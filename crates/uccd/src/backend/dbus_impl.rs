@@ -649,19 +649,35 @@ impl UccdBackend for LiveUccdBackend {
                 },
             );
             if !persisted {
-                if !self.rollback_aborted() {
-                    if let Some(prev_enabled) = prev_hw {
-                        self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
-                        let rb_res = self.platform.set_webcam(prev_enabled);
-                        self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
-                        if let Err(err) = rb_res {
-                            tracing::warn!(
-                                prev_enabled,
-                                error = %err,
-                                "set_webcam: failed rolling back hardware webcam state"
-                            );
-                        }
+                let rollback_failed = if self.rollback_aborted() {
+                    true
+                } else if let Some(prev_enabled) = prev_hw {
+                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                    let rb_res = self.platform.set_webcam(prev_enabled);
+                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                    if let Err(err) = rb_res {
+                        tracing::warn!(
+                            prev_enabled,
+                            error = %err,
+                            "set_webcam: failed rolling back hardware webcam state"
+                        );
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    true
+                };
+                drop(_reconcile_guard);
+                if rollback_failed {
+                    self.set_mode_reapply_pending(true);
+                    self.facade.state_store().commit_transition(|st| {
+                        st.applied.mode_reapply_pending = true;
+                        if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                            *st.transition_status =
+                                ucc_daemon_core::TransitionStatus::PartialDegraded;
+                        }
+                    });
                 }
                 return false;
             }
@@ -686,7 +702,6 @@ impl UccdBackend for LiveUccdBackend {
                     *base = enabled;
                 }
             }
-            drop(_reconcile_guard);
             if self.facade.is_profile_journal_blocked() {
                 return false;
             }

@@ -847,7 +847,46 @@ impl LiveUccdBackend {
 
         let mut repair_ok = true;
 
-        let cpu_rb = std::mem::take(&mut undo.cpu_rollback);
+        let raw_cpu_rb = std::mem::take(&mut undo.cpu_rollback);
+        let latest_manages_freq = latest.profile.cpu.min_freq_khz.is_some()
+            || latest.profile.cpu.max_freq_khz.is_some()
+            || latest.profile.cpu.min_freq_sentinel.is_some()
+            || latest.profile.cpu.max_freq_sentinel.is_some();
+        let onlining_dirs: std::collections::HashSet<std::path::PathBuf> = raw_cpu_rb
+            .iter()
+            .filter_map(|(p, prev)| {
+                (p.file_name().and_then(|n| n.to_str()) == Some("online") && prev.trim() == "1")
+                    .then(|| p.parent().map(|d| d.to_path_buf()))
+                    .flatten()
+            })
+            .collect();
+        let cpu_rb: Vec<(std::path::PathBuf, String)> = raw_cpu_rb
+            .into_iter()
+            .filter(|(p, _)| {
+                let fname = p.file_name().and_then(|n| n.to_str());
+                if latest_manages_freq
+                    && matches!(fname, Some("scaling_min_freq" | "scaling_max_freq"))
+                {
+                    return false;
+                }
+                if let Some(cpufreq_dir) = p.parent() {
+                    if cpufreq_dir.file_name().and_then(|n| n.to_str()) == Some("cpufreq") {
+                        if let Some(cpu_dir) = cpufreq_dir.parent() {
+                            if !onlining_dirs.contains(cpu_dir)
+                                && self
+                                    .sysfs
+                                    .read(&cpu_dir.join("online"))
+                                    .ok()
+                                    .is_some_and(|v| v.trim() == "0")
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            })
+            .collect();
         if !self.rollback_cpu_writes(cpu_rb) {
             repair_ok = false;
         }

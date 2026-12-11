@@ -19,7 +19,23 @@ use ucc_hardware::{
     MockBleTransport, SavedCoolerIdentity,
 };
 
+#[cfg(not(windows))]
 pub(super) const AQUARIS_CONFIG_PATH: &str = "/etc/ucc/aquaris.json";
+
+pub(super) fn default_aquaris_config_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        ucc_config::resolve_platform_paths(ucc_config::PathPlatform::host(), |k| {
+            std::env::var(k).ok()
+        })
+        .system_config_dir
+        .join("aquaris.json")
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from(AQUARIS_CONFIG_PATH)
+    }
+}
 pub(super) const MAX_CUSTOM_FAN_PROFILES: usize = 64;
 const WC_CONNECT_DEBOUNCE: Duration = Duration::from_secs(3);
 const WC_DISCONNECT_DEBOUNCE: Duration = Duration::from_secs(10);
@@ -554,8 +570,22 @@ pub fn load_saved_cooler_config(path: &Path) -> Option<SavedCoolerConfig> {
                 .bits(),
         );
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
     if !meta.is_file() || meta.len() > MAX_AQUARIS_CONFIG_BYTES {
         return None;
     }
@@ -2761,6 +2791,14 @@ pub async fn run_water_cooler_ble_loop(
             }
             continue;
         }
+        if backend.facade.is_profile_journal_blocked() {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            continue;
+        }
         let wc_enabled = backend.water_cooler_enabled.load(Ordering::SeqCst);
         if wc_enabled != last_wc_enabled {
             last_wc_enabled = wc_enabled;
@@ -2795,7 +2833,7 @@ pub async fn run_water_cooler_ble_loop(
             }
         } else if active_session.is_none() && backend.allows_runtime_mutation() {
             let saved = crate::orchestrator::run_detached_blocking_value("uccd-wc-cfg", || {
-                load_saved_cooler_identity(Path::new(AQUARIS_CONFIG_PATH))
+                load_saved_cooler_identity(&default_aquaris_config_path())
             })
             .await
             .unwrap_or_else(|err| {

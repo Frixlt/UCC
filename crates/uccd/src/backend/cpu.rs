@@ -576,13 +576,25 @@ impl LiveUccdBackend {
                     fully_applied = false;
                 }
                 let cpufreq = dir.join("cpufreq");
+                let epp_path = cpufreq.join("energy_performance_preference");
+                let pre_gov_epp = if apply_gov || apply_epp {
+                    self.sysfs
+                        .read(&epp_path)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                } else {
+                    None
+                };
+                let mut gov_changed = false;
                 if apply_gov {
+                    let prev_rb_len = rollback.len();
                     self.write_cpu_with_rollback_checked(
                         &cpufreq.join("scaling_governor"),
                         &cpu.governor,
                         &mut rollback,
                         allow_during_shutdown_rollback,
                     )?;
+                    gov_changed = rollback.len() > prev_rb_len;
                 }
                 if apply_epp {
                     if self.rollback_aborted()
@@ -590,7 +602,6 @@ impl LiveUccdBackend {
                     {
                         return Err("Shutdown or suspend in progress".to_string());
                     }
-                    let epp_path = cpufreq.join("energy_performance_preference");
                     match self.sysfs.read(&epp_path) {
                         Ok(prev_epp) => {
                             if self.rollback_aborted()
@@ -599,6 +610,8 @@ impl LiveUccdBackend {
                             {
                                 return Err("Shutdown or suspend in progress".to_string());
                             }
+                            let baseline_epp =
+                                pre_gov_epp.as_deref().unwrap_or_else(|| prev_epp.trim());
                             // Intentionally still issue the sysfs write even when `prev_epp`
                             // matches the target so write faults (e.g. EIO) trigger full profile
                             // transaction rollback; no-op rollback entries are suppressed below.
@@ -618,6 +631,9 @@ impl LiveUccdBackend {
                                             cpu.energy_performance_preference,
                                             dir.display()
                                         );
+                                        if gov_changed && baseline_epp != prev_epp.trim() {
+                                            rollback.push((epp_path, baseline_epp.to_string()));
+                                        }
                                     } else {
                                         warn!(
                                             "Ignoring EBUSY while writing EPP '{}' on {}; governor likely owns EPP",
@@ -632,8 +648,8 @@ impl LiveUccdBackend {
                                         epp_path.display()
                                     ));
                                 }
-                            } else if prev_epp.trim() != cpu.energy_performance_preference.trim() {
-                                rollback.push((epp_path, prev_epp.trim().to_string()));
+                            } else if baseline_epp != cpu.energy_performance_preference.trim() {
+                                rollback.push((epp_path, baseline_epp.to_string()));
                             }
                         }
                         Err(e) => {
@@ -641,6 +657,17 @@ impl LiveUccdBackend {
                                 "Failed reading baseline {}: {e}",
                                 epp_path.display()
                             ));
+                        }
+                    }
+                } else if gov_changed {
+                    if let Some(orig_epp) = pre_gov_epp {
+                        if self
+                            .sysfs
+                            .read(&epp_path)
+                            .ok()
+                            .is_some_and(|cur| cur.trim() != orig_epp)
+                        {
+                            rollback.push((epp_path, orig_epp));
                         }
                     }
                 }

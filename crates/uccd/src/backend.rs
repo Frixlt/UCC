@@ -952,8 +952,13 @@ impl LiveUccdBackend {
         }
         let (signal_tx, _) = broadcast::channel(256);
         let clock: Arc<dyn Clock> = Arc::new(RealClock);
+        let tx_journal_path = if cfg!(windows) && deps.sys_root == Path::new("/") {
+            ucc_config::default_runtime_dir().join("tx_journal.json")
+        } else {
+            deps.sys_root.join("var/lib/ucc/tx_journal.json")
+        };
         let tx_journal = Arc::new(ucc_daemon_core::TxJournal::new_with_boot_id(
-            deps.sys_root.join("var/lib/ucc/tx_journal.json"),
+            tx_journal_path,
             clock.boot_id(),
         ));
 
@@ -1195,7 +1200,7 @@ impl LiveUccdBackend {
             uwcc_info,
             Some(dmi),
         );
-        backend.load_aquaris_saved_state_from(Path::new(cooling::AQUARIS_CONFIG_PATH));
+        backend.load_aquaris_saved_state_from(&cooling::default_aquaris_config_path());
 
         // Initialize NVML on a tracked background thread and attach it once ready, aborting
         // cleanly if daemon shutdown begins before initialization completes.
@@ -2374,6 +2379,10 @@ impl LiveUccdBackend {
                     false
                 };
                 if !marked && !self.is_ec_poisoned() && !self.is_vendor_unsupported() {
+                    let _ = self
+                        .facade
+                        .arbiter()
+                        .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
                     self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                 }
             }
@@ -2407,6 +2416,10 @@ impl LiveUccdBackend {
                     false
                 };
                 if !marked && !self.is_ec_poisoned() && !self.is_vendor_unsupported() {
+                    let _ = self
+                        .facade
+                        .arbiter()
+                        .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
                     self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                 }
             }
@@ -2447,8 +2460,10 @@ impl LiveUccdBackend {
     /// Returns `true` when runtime mutation is permitted for the current activation state (`R5`).
     #[must_use]
     pub(crate) fn allows_runtime_mutation(&self) -> bool {
-        self.facade
-            .allows_runtime_mutation(self.was_hardware_activated())
+        !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+            && self
+                .facade
+                .allows_runtime_mutation(self.was_hardware_activated())
     }
 
     /// Returns `true` when resume reconciliation is permitted for the current activation state (`R5`).
@@ -2778,6 +2793,10 @@ impl LiveUccdBackend {
                                 || self.startup_degraded.load(Ordering::SeqCst),
                         );
                         if !marked && !self.is_ec_poisoned() && !self.is_vendor_unsupported() {
+                            let _ = self
+                                .facade
+                                .arbiter()
+                                .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
                             self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                         }
                     }
@@ -2949,6 +2968,10 @@ impl LiveUccdBackend {
                         false
                     };
                     if !marked && !self.is_ec_poisoned() && !self.is_vendor_unsupported() {
+                        let _ = self
+                            .facade
+                            .arbiter()
+                            .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
                         self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                     }
                 }
