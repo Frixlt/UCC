@@ -1742,7 +1742,7 @@ impl LiveUccdBackend {
         // `update_settings` so concurrent front-lightbar and lid-logo saves serialize cleanly,
         // never observe an unpersisted failed state, and preserve all omitted fields.
         let mut rollback_failed = false;
-        let Some((actual_json, my_seq)) = ({
+        let Some(()) = ({
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
@@ -1828,8 +1828,15 @@ impl LiveUccdBackend {
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                 }
                 None
+            } else if self.facade.is_profile_journal_blocked() {
+                None
             } else {
-                Some((lb.settings_json().to_string(), my_seq))
+                if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
+                    self.emit_signal(DbusSignalEvent::LightbarSettingsChanged {
+                        json: lb.settings_json().to_string(),
+                    });
+                }
+                Some(())
             }
         }) else {
             if rollback_failed {
@@ -1843,12 +1850,6 @@ impl LiveUccdBackend {
             }
             return false;
         };
-        if self.facade.is_profile_journal_blocked() {
-            return false;
-        }
-        if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
-            self.emit_signal(DbusSignalEvent::LightbarSettingsChanged { json: actual_json });
-        }
         true
     }
 

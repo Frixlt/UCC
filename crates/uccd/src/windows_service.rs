@@ -385,7 +385,7 @@ impl Drop for PowerEventDispatcher {
             cvar.notify_all();
         }
         if let Some(handle) = self.worker.take() {
-            let deadline = self.backend.clock.now() + std::time::Duration::from_secs(2);
+            let deadline = self.backend.clock.now() + std::time::Duration::from_secs(1);
             crate::backend::join_thread_with_deadline(
                 "uccd-win-power",
                 handle,
@@ -708,7 +708,7 @@ impl Drop for BackendShutdownGuard<'_> {
         if !self.backend.was_hardware_activated() {
             return;
         }
-        let deadline = self.backend.clock.now() + std::time::Duration::from_secs(2);
+        let deadline = self.backend.clock.now() + std::time::Duration::from_millis(1500);
         if !self.backend.wait_in_flight_hw_ops_until(deadline) {
             self.backend.mark_shutdown_wait_expired();
             tracing::warn!(
