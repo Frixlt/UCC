@@ -1079,19 +1079,47 @@ async fn hydrate_uccd_state(
     Some(result)
 }
 
+fn write_stderr_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+fn write_stdout_line(line: &str) -> i32 {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(err) = writeln!(stdout, "{line}") {
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            write_stderr_line(&format!(
+                "ucc-session-agent: failed writing to stdout: {err}"
+            ));
+            return 1;
+        }
+    }
+    0
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("ucc-session-agent {}", env!("CARGO_PKG_VERSION"));
+        let code = write_stdout_line(&format!("ucc-session-agent {}", env!("CARGO_PKG_VERSION")));
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("UCC desktop notification relay and KDE/Hyprland display-refresh suggestions. No notification content is retained.");
+        let code = write_stdout_line("UCC desktop notification relay and KDE/Hyprland display-refresh suggestions. No notification content is retained.");
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
     if ucc_config::is_read_only_preview() {
-        println!("Session relay disabled in read-only preview.");
+        let code = write_stdout_line("Session relay disabled in read-only preview.");
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
 
@@ -1108,7 +1136,9 @@ async fn main() {
             return;
         }
         Err(err) => {
-            eprintln!("Error: failed to acquire single-instance lock: {err}");
+            write_stderr_line(&format!(
+                "Error: failed to acquire single-instance lock: {err}"
+            ));
             shutdown_task.abort();
             std::process::exit(1);
         }

@@ -1480,6 +1480,14 @@ pub fn convert_offline_import(
         .and_then(|m| m.get("tuxedo_profiles"))
         .and_then(Value::as_object);
 
+    for val in profiles.values_mut() {
+        if let Value::String(s) = val {
+            let parsed = serde_json::from_str::<Value>(s)?;
+            let obj = require_object(&parsed, "Invalid base profile")?.clone();
+            *val = Value::Object(obj);
+        }
+    }
+
     let mut report_profiles = Map::new();
     let mut unresolved_profiles = Vec::new();
     let mut per_mode = Map::new();
@@ -2556,27 +2564,11 @@ pub fn write_offline_import_bundle(
         match parent_dir.sync_all() {
             Ok(()) => break,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err)
-                if matches!(
-                    err.raw_os_error().map(nix::errno::Errno::from_raw),
-                    Some(
-                        nix::errno::Errno::EINVAL
-                            | nix::errno::Errno::EOPNOTSUPP
-                            | nix::errno::Errno::ENOSYS
-                    )
-                ) =>
-            {
-                tracing::debug!(
-                    path = %parent.display(),
-                    "Parent directory fsync unsupported on underlying filesystem"
-                );
-                break;
-            }
             Err(err) => {
                 tracing::warn!(
                     path = %parent.display(),
                     error = %err,
-                    "Failed to sync parent directory after writing offline import bundle"
+                    "Failed to sync parent directory after writing offline import bundle; durability uncertain"
                 );
                 return Err(ConfigError::DurabilityUncertain {
                     path: parent.to_path_buf(),
@@ -2584,6 +2576,21 @@ pub fn write_offline_import_bundle(
                 });
             }
         }
+    }
+    #[cfg(windows)]
+    {
+        crate::persistence::windows_io::sync_parent_dir(parent)?;
+        crate::persistence::windows_io::sync_parent_dir(output_dir)?;
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        return Err(ConfigError::DurabilityUncertain {
+            path: parent.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "parent directory durability cannot be verified on this target",
+            ),
+        });
     }
     Ok(())
 }

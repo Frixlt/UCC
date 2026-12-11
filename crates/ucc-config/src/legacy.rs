@@ -454,16 +454,34 @@ impl SettingsManager {
             }
         }
 
+        let mut backup_perm_err: Option<String> = None;
         for backup_file in &candidate_backups {
-            if let Ok(content) = read_bounded_to_string(backup_file) {
-                if let Some(settings) = self.parse_settings_json(&content) {
-                    return Ok(settings);
+            match read_bounded_to_string(backup_file) {
+                Ok(content) => {
+                    if let Some(settings) = self.parse_settings_json(&content) {
+                        return Ok(settings);
+                    }
                 }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied
+                        && backup_perm_err.is_none() =>
+                {
+                    backup_perm_err = Some(err.to_string());
+                }
+                Err(_) => {}
             }
         }
 
         if let Some(io_err) = primary_io_err {
+            if io_err.kind() == std::io::ErrorKind::NotFound {
+                if let Some(msg) = backup_perm_err {
+                    return Err(ConfigError::PermissionDenied(msg));
+                }
+            }
             return Err(ConfigError::Io(io_err));
+        }
+        if let Some(msg) = backup_perm_err {
+            return Err(ConfigError::PermissionDenied(msg));
         }
 
         Err(ConfigError::ParseError)

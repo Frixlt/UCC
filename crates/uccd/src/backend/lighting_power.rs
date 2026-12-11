@@ -16,7 +16,8 @@ pub(super) type KeyboardRollbackSnapshot = (
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KeyboardRollbackOutcome {
     Restored,
-    SupersededOrAborted,
+    Superseded,
+    Aborted,
     HardwareFailed,
 }
 use std::path::Path;
@@ -207,12 +208,12 @@ impl LiveUccdBackend {
         F: FnOnce(&mut UccSettings) -> Option<T>,
         C: FnOnce(),
     {
-        if self.write_aborted_by_shutdown() || self.facade.is_profile_journal_blocked() {
+        if self.write_aborted_by_shutdown() || self.is_tx_journal_blocked() {
             tracing::warn!("update_settings aborted by shutdown or journal durability block");
             return None;
         }
         let mgr = self.lock_mutex(&self.config_manager);
-        if self.write_aborted_by_shutdown() || self.facade.is_profile_journal_blocked() {
+        if self.write_aborted_by_shutdown() || self.is_tx_journal_blocked() {
             tracing::warn!("update_settings aborted by shutdown or journal durability block");
             return None;
         }
@@ -537,8 +538,11 @@ impl LiveUccdBackend {
         if self.is_ec_poisoned() {
             return KeyboardRollbackOutcome::HardwareFailed;
         }
-        if self.rollback_aborted() || superseded {
-            return KeyboardRollbackOutcome::SupersededOrAborted;
+        if superseded {
+            return KeyboardRollbackOutcome::Superseded;
+        }
+        if self.rollback_aborted() {
+            return KeyboardRollbackOutcome::Aborted;
         }
         let blank_kb = self.effective_lid_lighting_policy().0;
         let (ok, blanked_under_lid) = {
@@ -546,11 +550,11 @@ impl LiveUccdBackend {
             if self.is_ec_poisoned() {
                 return KeyboardRollbackOutcome::HardwareFailed;
             }
-            if self.rollback_aborted()
-                || expected_seq
-                    .is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq)
-            {
-                return KeyboardRollbackOutcome::SupersededOrAborted;
+            if expected_seq.is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq) {
+                return KeyboardRollbackOutcome::Superseded;
+            }
+            if self.rollback_aborted() {
+                return KeyboardRollbackOutcome::Aborted;
             }
             self.apply_keyboard_rollback_locked(&mut ctrl, snap, blank_kb)
         };
@@ -831,17 +835,20 @@ impl LiveUccdBackend {
     }
 
     pub fn seed_initial_lid_state(&self, closed: bool) {
-        self.lid_closed.store(closed, Ordering::SeqCst);
-        let _ = self
-            .facade
-            .display_controller()
-            .set_lid_closed(self.is_lid_closed());
+        {
+            let _lid_pub_guard = self.lock_mutex(&self.lid_publish_lock);
+            self.lid_closed.store(closed, Ordering::SeqCst);
+            let _ = self
+                .facade
+                .display_controller()
+                .set_lid_closed(self.is_lid_closed());
+        }
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.is_ec_poisoned()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || !self.allows_runtime_mutation()
         {
             return;
@@ -852,17 +859,13 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.is_ec_poisoned()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || !self.allows_runtime_mutation()
         {
             self.set_lightbar_animating(false);
             return;
         }
-        let effective_closed = self.is_lid_closed();
-        let _ = self
-            .facade
-            .display_controller()
-            .set_lid_closed(effective_closed);
+        let effective_closed = self.publish_current_lid_state_to_display();
         if let Err(err) = lb.set_lid_closed(effective_closed) {
             tracing::warn!(
                 "Failed to sync initial lid state ({effective_closed}) to lightbar: {err}"
@@ -875,6 +878,16 @@ impl LiveUccdBackend {
         self.lid_closed.load(Ordering::SeqCst)
     }
 
+    /// Atomically reads `lid_closed` and publishes it to `display_controller` under
+    /// `lid_publish_lock` so concurrent `on_lid_state_changed` and resume cannot publish
+    /// a stale lid state out of order (`R20-R5-02`).
+    pub(super) fn publish_current_lid_state_to_display(&self) -> bool {
+        let _lid_guard = self.lock_mutex(&self.lid_publish_lock);
+        let closed = self.lid_closed.load(Ordering::SeqCst);
+        let _ = self.facade.display_controller().set_lid_closed(closed);
+        closed
+    }
+
     /// Blanks keyboard backlight, lid logo, and optional water cooler LED in RAM on lid close (`M8.10`),
     /// restoring previous live states when reopened without mutating `settings.json`.
     /// Returns `true` when the lid state actually transitioned.
@@ -884,18 +897,17 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
         {
+            let _lid_guard = self.lock_mutex(&self.lid_publish_lock);
             self.lid_closed.store(closed, Ordering::SeqCst);
-            let _ = self
-                .facade
-                .display_controller()
-                .set_lid_closed(self.is_lid_closed());
+            let _ = self.facade.display_controller().set_lid_closed(closed);
             return false;
         }
-        let prev = self.lid_closed.swap(closed, Ordering::SeqCst);
-        let _ = self
-            .facade
-            .display_controller()
-            .set_lid_closed(self.is_lid_closed());
+        let prev = {
+            let _lid_guard = self.lock_mutex(&self.lid_publish_lock);
+            let prev = self.lid_closed.swap(closed, Ordering::SeqCst);
+            let _ = self.facade.display_controller().set_lid_closed(closed);
+            prev
+        };
         if prev == closed {
             return false;
         }
@@ -909,9 +921,9 @@ impl LiveUccdBackend {
                 false,
             );
         }
-        if self.facade.is_profile_journal_blocked() || !self.allows_runtime_mutation() {
+        if self.is_tx_journal_blocked() || !self.allows_runtime_mutation() {
             if !closed
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && !self.is_ec_poisoned()
                 && !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -928,14 +940,14 @@ impl LiveUccdBackend {
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                 if self.write_aborted_by_shutdown()
                     || self.is_ec_poisoned()
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || !self.allows_runtime_mutation()
                 {
                     self.set_lightbar_animating(false);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
-                        && !self.facade.is_profile_journal_blocked()
+                        && !self.is_tx_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                     {
                         let epoch = self.sleep_epoch.load(Ordering::SeqCst);
@@ -997,7 +1009,7 @@ impl LiveUccdBackend {
                 && !self.is_vendor_unsupported()
                 && !self.write_aborted_by_shutdown()
                 && !self.is_ec_poisoned()
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.allows_runtime_mutation()
                 && !self.is_lid_closed()
@@ -1005,7 +1017,7 @@ impl LiveUccdBackend {
                 let mut kb = self.lock_mutex(&self.keyboard_ctrl);
                 if !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.allows_runtime_mutation()
                     && !self.is_lid_closed()
@@ -1031,7 +1043,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || !self.allows_runtime_mutation()
             || !self.is_lid_closed()
         {
@@ -1041,7 +1053,7 @@ impl LiveUccdBackend {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown()
                 || self.is_ec_poisoned()
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.allows_runtime_mutation()
             {
@@ -1060,7 +1072,7 @@ impl LiveUccdBackend {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if !self.write_aborted_by_shutdown()
                 && !self.is_ec_poisoned()
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.allows_runtime_mutation()
                 && self.is_lid_closed()
@@ -1101,7 +1113,7 @@ impl LiveUccdBackend {
         if blank_wc_led_on_lid_close && self.is_water_cooler_connected_now() {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
             if !self.write_aborted_by_shutdown()
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.allows_runtime_mutation()
                 && self.is_lid_closed()
@@ -1193,7 +1205,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || !self.allows_runtime_mutation()
         {
             return;
@@ -1202,7 +1214,7 @@ impl LiveUccdBackend {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if !self.write_aborted_by_shutdown()
                 && !self.is_ec_poisoned()
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.allows_runtime_mutation()
             {
@@ -1214,7 +1226,7 @@ impl LiveUccdBackend {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if !self.write_aborted_by_shutdown()
                 && !self.is_ec_poisoned()
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.allows_runtime_mutation()
                 && !self.is_lid_closed()
@@ -1246,7 +1258,7 @@ impl LiveUccdBackend {
         {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
             if !self.write_aborted_by_shutdown()
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.allows_runtime_mutation()
                 && !self.is_lid_closed()
@@ -1319,7 +1331,7 @@ impl LiveUccdBackend {
             Superseded,
         }
 
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -1327,7 +1339,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return false;
         }
@@ -1350,7 +1362,7 @@ impl LiveUccdBackend {
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
                 || !self.allows_runtime_mutation()
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
             {
                 return false;
             }
@@ -1578,11 +1590,14 @@ impl LiveUccdBackend {
                             *self.lock_mutex(&self.last_direct_kb_snapshot) = Some(snap);
                             self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
                         }
-                        KeyboardRollbackOutcome::HardwareFailed => {
+                        KeyboardRollbackOutcome::HardwareFailed
+                        | KeyboardRollbackOutcome::Aborted => {
                             rollback_hw_failed = true;
                         }
-                        KeyboardRollbackOutcome::SupersededOrAborted => {}
+                        KeyboardRollbackOutcome::Superseded => {}
                     }
+                } else if !passive_mode && !ucc_config::is_read_only_preview() {
+                    rollback_hw_failed = true;
                 }
                 drop(_reconcile_guard);
                 if rollback_hw_failed
@@ -1604,7 +1619,7 @@ impl LiveUccdBackend {
                 return false;
             }
         }
-        let journal_blocked = self.facade.is_profile_journal_blocked();
+        let journal_blocked = self.is_tx_journal_blocked();
         if !journal_blocked && !is_superseded() {
             if let Some(updated) = updated_profile {
                 self.emit_profile_changed(&updated);
@@ -1612,7 +1627,7 @@ impl LiveUccdBackend {
         }
         drop(_reconcile_guard);
 
-        if journal_blocked || self.facade.is_profile_journal_blocked() {
+        if journal_blocked || self.is_tx_journal_blocked() {
             return false;
         }
         if !passive_mode && !blanked_under_lid && !is_superseded() {
@@ -1620,13 +1635,13 @@ impl LiveUccdBackend {
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && self.allows_runtime_mutation()
             {
                 lb.keyboard_changed();
             }
         }
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return false;
         }
         true
@@ -1705,7 +1720,7 @@ impl LiveUccdBackend {
             Some(())
         })
         .is_some()
-            && !self.facade.is_profile_journal_blocked()
+            && !self.is_tx_journal_blocked()
     }
 
     pub(super) fn set_lightbar_settings_json_impl(&self, json_str: &str) -> bool {
@@ -1748,7 +1763,7 @@ impl LiveUccdBackend {
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
                 || !self.allows_runtime_mutation()
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
             {
                 return false;
             }
@@ -1828,7 +1843,7 @@ impl LiveUccdBackend {
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                 }
                 None
-            } else if self.facade.is_profile_journal_blocked() {
+            } else if self.is_tx_journal_blocked() {
                 None
             } else {
                 if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
@@ -1839,7 +1854,10 @@ impl LiveUccdBackend {
                 Some(())
             }
         }) else {
-            if rollback_failed {
+            if rollback_failed
+                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 self.set_mode_reapply_pending(true);
                 self.facade.state_store().commit_transition(|st| {
                     st.applied.mode_reapply_pending = true;
@@ -1867,7 +1885,7 @@ impl LiveUccdBackend {
             || self.is_vendor_unsupported()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || self.is_lid_closed()
             || !self.allows_runtime_mutation()
         {
@@ -1887,7 +1905,7 @@ impl LiveUccdBackend {
             || self.is_vendor_unsupported()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || self.is_lid_closed()
         {
             return None;
@@ -1916,7 +1934,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || self.is_vendor_unsupported()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || ucc_config::is_read_only_preview()
         {
             self.lightbar_animating.store(false, Ordering::SeqCst);
@@ -2075,7 +2093,7 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || !self.allows_runtime_resume_reconcile()
         {
             return;
@@ -2140,7 +2158,7 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return false;
         }
         let effective_mode = self.current_decision().effective;
@@ -2148,7 +2166,7 @@ impl LiveUccdBackend {
             && !self.write_aborted_by_shutdown()
             && !self.cooler_suspending.load(Ordering::SeqCst)
             && self.allows_runtime_mutation()
-            && !self.facade.is_profile_journal_blocked()
+            && !self.is_tx_journal_blocked()
             && self.power_devices.revision() == committed_pd_rev
         {
             self.power_devices.apply(effective_mode.mode_name());
@@ -2165,7 +2183,7 @@ impl LiveUccdBackend {
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.allows_runtime_mutation()
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
                 && self.power_devices.revision() == committed_pd_rev
             {
@@ -2184,7 +2202,7 @@ impl LiveUccdBackend {
                 }
             }
         }
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return false;
         }
         self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
@@ -2265,6 +2283,6 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        !self.facade.is_profile_journal_blocked()
+        !self.is_tx_journal_blocked()
     }
 }

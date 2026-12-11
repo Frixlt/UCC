@@ -14,6 +14,16 @@ use ucc_config::ConfigManager;
 use ucc_hardware::{DmiInfo, PlatformError, RealSysfs, Sysfs};
 use uccd::{select_platform_backend, ENV_PLATFORM_BACKEND};
 
+fn write_stdout_line(line: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(err) = writeln!(stdout, "{line}") {
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("ucc-hardware: failed writing to stdout: {err}");
+        }
+    }
+}
+
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 2 || (args[1] != "--audit" && args[1] != "--fan-auto") {
@@ -22,7 +32,7 @@ fn run() -> i32 {
     }
 
     if args[1] == "--fan-auto" && ucc_config::is_read_only_preview() {
-        println!("Firmware fan control restore: SKIPPED (UCC_READ_ONLY_PREVIEW)");
+        write_stdout_line("Firmware fan control restore: SKIPPED (UCC_READ_ONLY_PREVIEW)");
         return 0;
     }
 
@@ -65,15 +75,20 @@ fn run() -> i32 {
             eprintln!("ucc-hardware: failed to restore firmware fan auto control: {err}");
             ok = false;
         }
-        println!(
+        write_stdout_line(&format!(
             "Firmware fan control restore: {}",
             if ok { "OK" } else { "FAILED" }
-        );
+        ));
         return if ok { 0 } else { 1 };
     }
 
+    // Oneshot read-only --audit must not execute `UwccBackend::drop` EC teardown writes,
+    // which would clobber a running `uccd` daemon's active EC state on exit or unwind.
+    let backend = std::mem::ManuallyDrop::new(backend);
     let fan_count = backend.capabilities().device.number_of_fans.max(1);
     let mut ok = true;
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
     for fan in 0..fan_count {
         let speed = match backend.read_fan_speed_percent(fan) {
             Ok(v) => i32::from(v),
@@ -89,14 +104,17 @@ fn run() -> i32 {
                 -1
             }
         };
-        match backend.read_fan_rpm(fan) {
-            Ok(rpm) => println!("fan={fan} EC-duty={speed} temp={temp} rpm={rpm}"),
-            Err(_) => println!("fan={fan} EC-duty={speed} temp={temp}"),
+        let write_res = match backend.read_fan_rpm(fan) {
+            Ok(rpm) => writeln!(stdout, "fan={fan} EC-duty={speed} temp={temp} rpm={rpm}"),
+            Err(_) => writeln!(stdout, "fan={fan} EC-duty={speed} temp={temp}"),
+        };
+        if let Err(err) = write_res {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                break;
+            }
+            ok = false;
         }
     }
-    // Oneshot read-only --audit must not execute `UwccBackend::drop` EC teardown writes,
-    // which would clobber a running `uccd` daemon's active EC state on exit.
-    std::mem::forget(backend);
     if ok {
         0
     } else {

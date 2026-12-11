@@ -180,7 +180,7 @@ impl LiveUccdBackend {
 
     pub(super) fn set_sensor_data_collection_status_impl(&self, status: bool) -> bool {
         if self
-            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_err()
         {
             return false;
@@ -189,7 +189,7 @@ impl LiveUccdBackend {
             return false;
         };
         if self
-            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_err()
         {
             return false;
@@ -210,7 +210,7 @@ impl LiveUccdBackend {
             },
         )
         .is_some()
-            && !self.facade.is_profile_journal_blocked()
+            && !self.is_tx_journal_blocked()
     }
 
     pub(super) fn set_mode_button_action_impl(&self, action: &str) -> bool {
@@ -267,23 +267,37 @@ impl LiveUccdBackend {
             })
             .is_some();
         if !persisted {
-            if !self.is_vendor_unsupported()
-                && self.platform.is_available()
-                && !self.rollback_aborted()
-            {
-                if let Err(err) = self.platform.set_mode_enable(prev_enable) {
+            let mut rollback_failed = false;
+            if !self.is_vendor_unsupported() && self.platform.is_available() {
+                if self.rollback_aborted() {
+                    rollback_failed = true;
+                } else if let Err(err) = self.platform.set_mode_enable(prev_enable) {
                     if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
                         tracing::warn!(
                             prev_enable,
                             error = %err,
                             "set_mode_button_action: failed rolling back set_mode_enable"
                         );
+                        rollback_failed = true;
                     }
                 }
             }
+            drop(_reconcile_guard);
+            if rollback_failed
+                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                self.set_mode_reapply_pending(true);
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
+            }
             return false;
         }
-        !self.facade.is_profile_journal_blocked()
+        !self.is_tx_journal_blocked()
     }
 
     pub(super) fn get_hotkey_actions_json_impl(&self) -> String {
@@ -378,23 +392,38 @@ impl LiveUccdBackend {
                 })
                 .is_some();
             if !persisted {
-                if !self.is_vendor_unsupported()
-                    && self.platform.is_available()
-                    && !self.rollback_aborted()
-                {
-                    if let Err(err) = self.platform.set_mode_enable(prev_enable) {
+                let mut rollback_failed = false;
+                if !self.is_vendor_unsupported() && self.platform.is_available() {
+                    if self.rollback_aborted() {
+                        rollback_failed = true;
+                    } else if let Err(err) = self.platform.set_mode_enable(prev_enable) {
                         if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
                             tracing::warn!(
                                 prev_enable,
                                 error = %err,
                                 "set_hotkey_action(mode_button): failed rolling back set_mode_enable"
                             );
+                            rollback_failed = true;
                         }
                     }
                 }
+                drop(_reconcile_guard);
+                if rollback_failed
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    self.set_mode_reapply_pending(true);
+                    self.facade.state_store().commit_transition(|st| {
+                        st.applied.mode_reapply_pending = true;
+                        if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                            *st.transition_status =
+                                ucc_daemon_core::TransitionStatus::PartialDegraded;
+                        }
+                    });
+                }
                 return false;
             }
-            return !self.facade.is_profile_journal_blocked();
+            return !self.is_tx_journal_blocked();
         }
 
         self.update_settings(|s| {
@@ -411,7 +440,17 @@ impl LiveUccdBackend {
             Some(())
         })
         .is_some()
-            && !self.facade.is_profile_journal_blocked()
+            && !self.is_tx_journal_blocked()
+    }
+}
+
+struct TempFanCurvesReconcileGuard<'a>(&'a LiveUccdBackend);
+
+impl Drop for TempFanCurvesReconcileGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.facade.needs_temp_fan_curves_reconcile() {
+            self.0.notify_power_event();
+        }
     }
 }
 
@@ -669,7 +708,10 @@ impl UccdBackend for LiveUccdBackend {
                     true
                 };
                 drop(_reconcile_guard);
-                if rollback_failed {
+                if rollback_failed
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
                     self.set_mode_reapply_pending(true);
                     self.facade.state_store().commit_transition(|st| {
                         st.applied.mode_reapply_pending = true;
@@ -702,7 +744,7 @@ impl UccdBackend for LiveUccdBackend {
                     *base = enabled;
                 }
             }
-            if self.facade.is_profile_journal_blocked() {
+            if self.is_tx_journal_blocked() {
                 return false;
             }
             if changed {
@@ -1055,6 +1097,7 @@ impl UccdBackend for LiveUccdBackend {
             {
                 return false;
             }
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             let ok = self.write_rw(&self.power_policy).set_manual_mode(mode_val);
             if ok {
                 self.reconcile_power_state(false);
@@ -1099,6 +1142,7 @@ impl UccdBackend for LiveUccdBackend {
             {
                 return false;
             }
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             let owner = if sender.is_empty() { "local" } else { sender };
             let ok = {
                 let mut policy = self.write_rw(&self.power_policy);
@@ -1127,7 +1171,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_active_profile(&self, id: &str) -> bool {
-        if !self.allows_runtime_mutation()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
             || self.facade.active_temp_profile_lease_target().is_some()
         {
             return false;
@@ -1144,6 +1190,7 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
         for _ in 0..3 {
             if self.facade.active_temp_profile_lease_target().is_some() {
                 return false;
@@ -1169,12 +1216,7 @@ impl UccdBackend for LiveUccdBackend {
                 // By contract (daemon_concurrency_and_faults stress_2/stress_5): a superseded
                 // profile switch that reconciled cleanly to the newer committed profile returns
                 // true rather than surfacing a spurious error to clients.
-                ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => {
-                    if self.facade.needs_temp_fan_curves_reconcile() {
-                        self.notify_power_event();
-                    }
-                    return true;
-                }
+                ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => return true,
                 ApplyOutcome::StaleRevision => continue,
                 ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return false,
             }
@@ -1183,7 +1225,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn apply_profile(&self, profile_json: &str) -> bool {
-        if !self.allows_runtime_mutation()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
             || self.facade.active_temp_profile_lease_target().is_some()
         {
             return false;
@@ -1209,6 +1253,7 @@ impl UccdBackend for LiveUccdBackend {
         if self.facade.active_temp_profile_lease_target().is_some() {
             return false;
         }
+        let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
         let initial_state = self.get_power_state();
         match self.apply_profile_internal(
             &profile,
@@ -1221,12 +1266,7 @@ impl UccdBackend for LiveUccdBackend {
         ) {
             // By contract (daemon_concurrency_and_faults stress_2/stress_5): clean superseded
             // reconciliation succeeds rather than erroring.
-            ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => {
-                if self.facade.needs_temp_fan_curves_reconcile() {
-                    self.notify_power_event();
-                }
-                true
-            }
+            ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => true,
             ApplyOutcome::StaleRevision | ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
                 false
             }
@@ -1511,7 +1551,7 @@ impl UccdBackend for LiveUccdBackend {
             if profile_id.trim().is_empty() {
                 let cleared = self
                     .update_settings(|s| {
-                        if self.facade.is_profile_journal_blocked()
+                        if self.is_tx_journal_blocked()
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || !self.allows_runtime_mutation()
                         {
@@ -1533,10 +1573,12 @@ impl UccdBackend for LiveUccdBackend {
                         || dec.effective.as_str() == key.as_str()
                     {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
+                        self.notify_power_event();
                     }
                 }
-                return cleared && !self.facade.is_profile_journal_blocked();
+                return cleared && !self.is_tx_journal_blocked();
             }
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             for _ in 0..3 {
                 let resolved = {
                     let s = self.read_rw(&self.settings);
@@ -1561,12 +1603,7 @@ impl UccdBackend for LiveUccdBackend {
                         Some(&prof),
                         TempProfileOp::Clear,
                     ) {
-                        ApplyOutcome::Committed => {
-                            if self.facade.needs_temp_fan_curves_reconcile() {
-                                self.notify_power_event();
-                            }
-                            return true;
-                        }
+                        ApplyOutcome::Committed => return true,
                         ApplyOutcome::StaleRevision => continue,
                         ApplyOutcome::SupersededReconciled
                         | ApplyOutcome::Failed
@@ -1575,7 +1612,7 @@ impl UccdBackend for LiveUccdBackend {
                 } else {
                     let updated = self
                         .update_settings(|s| {
-                            if self.facade.is_profile_journal_blocked()
+                            if self.is_tx_journal_blocked()
                                 || self.cooler_suspending.load(Ordering::SeqCst)
                                 || !self.allows_runtime_mutation()
                                 || !s.profiles.contains_key(&prof.id)
@@ -1591,8 +1628,9 @@ impl UccdBackend for LiveUccdBackend {
                             != self.facade.state_store().load().desired.base_profile_id
                     {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
+                        self.notify_power_event();
                     }
-                    return updated && !self.facade.is_profile_journal_blocked();
+                    return updated && !self.is_tx_journal_blocked();
                 }
             }
             false
@@ -1643,6 +1681,7 @@ impl UccdBackend for LiveUccdBackend {
             if deserializer.end().is_err() {
                 return false;
             }
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             for _ in 0..3 {
                 let mut updates: Vec<(String, String)> = Vec::with_capacity(map.len());
                 let mut resolved_profiles: Vec<(String, UccProfile)> =
@@ -1693,12 +1732,7 @@ impl UccdBackend for LiveUccdBackend {
                         Some(&active_prof),
                         TempProfileOp::Clear,
                     ) {
-                        ApplyOutcome::Committed => {
-                            if self.facade.needs_temp_fan_curves_reconcile() {
-                                self.notify_power_event();
-                            }
-                            return true;
-                        }
+                        ApplyOutcome::Committed => return true,
                         ApplyOutcome::StaleRevision => continue,
                         ApplyOutcome::SupersededReconciled
                         | ApplyOutcome::Failed
@@ -1707,7 +1741,7 @@ impl UccdBackend for LiveUccdBackend {
                 } else {
                     let updated = self
                         .update_settings(|s| {
-                            if self.facade.is_profile_journal_blocked()
+                            if self.is_tx_journal_blocked()
                                 || self.cooler_suspending.load(Ordering::SeqCst)
                                 || !self.allows_runtime_mutation()
                                 || updates.iter().any(|(_, prof_id)| {
@@ -1738,9 +1772,10 @@ impl UccdBackend for LiveUccdBackend {
                             != self.facade.state_store().load().desired.base_profile_id;
                         if cleared_active || base_changed {
                             *self.lock_mutex(&self.last_applied_profile_state) = None;
+                            self.notify_power_event();
                         }
                     }
-                    return updated && !self.facade.is_profile_journal_blocked();
+                    return updated && !self.is_tx_journal_blocked();
                 }
             }
             false
@@ -1860,6 +1895,10 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let mut updated_active_after_delete: Option<(UccProfile, u64)> = None;
+        let unique_removed_name: std::cell::RefCell<(Option<String>, Vec<String>)> =
+            std::cell::RefCell::new((None, Vec::new()));
         let deleted = self
             .update_settings_with_commit(
                 |s| {
@@ -1868,27 +1907,76 @@ impl UccdBackend for LiveUccdBackend {
                     {
                         return None;
                     }
-                    s.custom_keyboard_profiles
+                    let removed = s
+                        .custom_keyboard_profiles
                         .as_mut()
                         .and_then(|m| m.remove(id))?;
+                    let trimmed_name = removed.name.trim();
+                    let name_still_present = !trimmed_name.is_empty()
+                        && s.custom_keyboard_profiles.as_ref().is_some_and(|m| {
+                            m.values()
+                                .any(|e| e.name.trim().eq_ignore_ascii_case(trimmed_name))
+                        });
+                    let colliding_keys: Vec<String> = if trimmed_name.is_empty() {
+                        Vec::new()
+                    } else {
+                        s.custom_keyboard_profiles
+                            .as_ref()
+                            .map(|m| {
+                                m.keys()
+                                    .filter(|k| k.trim().eq_ignore_ascii_case(trimmed_name))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let removed_name = (!trimmed_name.is_empty() && !name_still_present)
+                        .then(|| trimmed_name.to_string());
+                    let matches_removed = |val: &str| {
+                        let t = val.trim();
+                        t == id
+                            || (removed_name
+                                .as_deref()
+                                .is_some_and(|n| t.eq_ignore_ascii_case(n))
+                                && !colliding_keys.iter().any(|k| k == t))
+                    };
                     for prof in s.profiles.values_mut() {
-                        if prof.selected_keyboard_profile.as_deref().map(str::trim) == Some(id) {
+                        if prof
+                            .selected_keyboard_profile
+                            .as_deref()
+                            .is_some_and(matches_removed)
+                        {
                             prof.selected_keyboard_profile = None;
                         }
-                        if prof.keyboard.keyboard_profile_id.trim() == id {
+                        if matches_removed(&prof.keyboard.keyboard_profile_id) {
                             prof.keyboard.keyboard_profile_id.clear();
                         }
                     }
+                    *unique_removed_name.borrow_mut() = (removed_name, colliding_keys);
                     Some(())
                 },
                 || {
+                    let removed_info = unique_removed_name.borrow();
+                    let (ref removed_name, ref colliding_keys) = *removed_info;
+                    let matches_removed = |val: &str| {
+                        let t = val.trim();
+                        t == id
+                            || (removed_name
+                                .as_deref()
+                                .is_some_and(|n| t.eq_ignore_ascii_case(n))
+                                && !colliding_keys.iter().any(|k| k == t))
+                    };
                     let mut active = self.write_rw(&self.active_profile);
                     let mut active_changed = false;
-                    if active.selected_keyboard_profile.as_deref().map(str::trim) == Some(id) {
+                    if active
+                        .selected_keyboard_profile
+                        .as_deref()
+                        .is_some_and(matches_removed)
+                    {
                         active.selected_keyboard_profile = None;
                         active_changed = true;
                     }
-                    if active.keyboard.keyboard_profile_id.trim() == id {
+                    if matches_removed(&active.keyboard.keyboard_profile_id) {
                         active.keyboard.keyboard_profile_id.clear();
                         active_changed = true;
                     }
@@ -1897,10 +1985,21 @@ impl UccdBackend for LiveUccdBackend {
                     if let Some(ref prof) = updated {
                         self.sync_latest_committed_profile(prof);
                     }
+                    updated_active_after_delete = updated
+                        .map(|prof| (prof, self.profile_commit_epoch.load(Ordering::SeqCst)));
                 },
             )
             .is_some();
-        deleted && !self.facade.is_profile_journal_blocked()
+        if deleted && !self.is_tx_journal_blocked() {
+            if let Some((ref prof, commit_epoch)) = updated_active_after_delete {
+                if self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch {
+                    self.emit_profile_changed(prof);
+                }
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn get_custom_fan_profiles_json(&self) -> String {
@@ -2348,17 +2447,36 @@ impl UccdBackend for LiveUccdBackend {
                     })
                     .is_some();
                 if !persisted {
-                    if !self.rollback_aborted() {
-                        if let Some(prev) = prev_val {
-                            if let Err(err) = self.sysfs.write(&path, &prev) {
-                                tracing::warn!(
-                                    path = %path.display(),
-                                    prev,
-                                    error = %err,
-                                    "set_fn_lock_status: failed rolling back sysfs value"
-                                );
-                            }
+                    let rollback_failed = if self.rollback_aborted() {
+                        true
+                    } else if let Some(prev) = prev_val {
+                        if let Err(err) = self.sysfs.write(&path, &prev) {
+                            tracing::warn!(
+                                path = %path.display(),
+                                prev,
+                                error = %err,
+                                "set_fn_lock_status: failed rolling back sysfs value"
+                            );
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        true
+                    };
+                    drop(_reconcile_guard);
+                    if rollback_failed
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        self.set_mode_reapply_pending(true);
+                        self.facade.state_store().commit_transition(|st| {
+                            st.applied.mode_reapply_pending = true;
+                            if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                                *st.transition_status =
+                                    ucc_daemon_core::TransitionStatus::PartialDegraded;
+                            }
+                        });
                     }
                     return Err("Failed to persist Fn-Lock status".to_string());
                 }
@@ -2380,22 +2498,41 @@ impl UccdBackend for LiveUccdBackend {
                     })
                     .is_some();
                 if !persisted {
-                    if !self.rollback_aborted() {
-                        if let Some(prev) = prev_val {
-                            if let Err(err) = self.platform.set_fn_lock(prev) {
-                                tracing::warn!(
-                                    prev,
-                                    error = %err,
-                                    "set_fn_lock_status: failed rolling back platform fn_lock value"
-                                );
-                            }
+                    let rollback_failed = if self.rollback_aborted() {
+                        true
+                    } else if let Some(prev) = prev_val {
+                        if let Err(err) = self.platform.set_fn_lock(prev) {
+                            tracing::warn!(
+                                prev,
+                                error = %err,
+                                "set_fn_lock_status: failed rolling back platform fn_lock value"
+                            );
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        true
+                    };
+                    drop(_reconcile_guard);
+                    if rollback_failed
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        self.set_mode_reapply_pending(true);
+                        self.facade.state_store().commit_transition(|st| {
+                            st.applied.mode_reapply_pending = true;
+                            if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                                *st.transition_status =
+                                    ucc_daemon_core::TransitionStatus::PartialDegraded;
+                            }
+                        });
                     }
                     return Err("Failed to persist Fn-Lock status".to_string());
                 }
                 self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
             }
-            if self.facade.is_profile_journal_blocked() {
+            if self.is_tx_journal_blocked() {
                 return Err("Fn-Lock settings durability uncertain".to_string());
             }
             Ok(())
@@ -2406,7 +2543,7 @@ impl UccdBackend for LiveUccdBackend {
     fn set_sensor_data_collection_status(&self, status: bool) -> Result<(), String> {
         if self.set_sensor_data_collection_status_impl(status) {
             Ok(())
-        } else if let Err(msg) = self.check_mutation_gate(MutationGatePolicy::PreLock) {
+        } else if let Err(msg) = self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal) {
             Err(msg.to_string())
         } else {
             Err("Failed to persist sensor data collection status".to_string())
@@ -2418,12 +2555,12 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_dgpu_d0_metrics(&self, status: bool) -> Result<(), String> {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .map_err(str::to_string)?;
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Err("Daemon shutting down".to_string());
         };
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .map_err(str::to_string)?;
         if self
             .update_settings_with_commit(
@@ -2445,7 +2582,7 @@ impl UccdBackend for LiveUccdBackend {
         {
             return Err("Failed to persist dGPU D0 metrics setting".to_string());
         }
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return Err("dGPU D0 metrics settings durability uncertain".to_string());
         }
         Ok(())
@@ -2617,7 +2754,7 @@ impl UccdBackend for LiveUccdBackend {
                     (prev, active.clone())
                 };
                 self.sync_latest_committed_profile(&updated);
-                if self.facade.is_profile_journal_blocked() {
+                if self.is_tx_journal_blocked() {
                     return false;
                 }
                 if prev_profile_enabled != enable {
@@ -2764,12 +2901,12 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_monitor_history_horizon(&self, seconds: i32) -> Result<(), String> {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .map_err(str::to_string)?;
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Err("Daemon shutting down".to_string());
         };
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .map_err(str::to_string)?;
         let clamped = seconds.clamp(
             MetricsHistoryStore::MIN_HORIZON_S,
@@ -2794,7 +2931,7 @@ impl UccdBackend for LiveUccdBackend {
         {
             return Err("Failed to persist monitor history horizon".to_string());
         }
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return Err("Monitor history horizon settings durability uncertain".to_string());
         }
         Ok(())
@@ -3056,6 +3193,40 @@ impl UccdBackend for LiveUccdBackend {
             &env.request.payload,
             ActionPayload::Core(CoreCommand::ClearTempProfile | CoreCommand::ReleaseLease { .. })
         );
+        let is_profile_core_cmd = matches!(
+            &env.request.payload,
+            ActionPayload::Core(cmd) if Self::is_profile_core_command(cmd)
+        );
+        if !ucc_config::is_read_only_preview()
+            && is_profile_core_cmd
+            && self.is_tx_journal_blocked()
+        {
+            drop(pre_registered_tracker);
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: env.correlation_id,
+                outcome: ActionOutcome::Rejected(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "profile mutations blocked until durable TxJournal recovery completes",
+                )),
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
+        if !ucc_config::is_read_only_preview()
+            && !is_clear_or_release
+            && !self.allows_runtime_mutation()
+        {
+            drop(pre_registered_tracker);
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: env.correlation_id,
+                outcome: ActionOutcome::Rejected(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "runtime hardware mutation is fenced",
+                )),
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
         let is_set_temp = matches!(
             &env.request.payload,
             ActionPayload::Core(CoreCommand::SetTempProfile { .. })
@@ -3496,7 +3667,10 @@ impl LiveUccdBackend {
         } else {
             self.allows_runtime_mutation()
         };
-        if !allowed || (!from_lease && self.facade.active_temp_profile_lease_target().is_some()) {
+        if !allowed
+            || self.is_tx_journal_blocked()
+            || (!from_lease && self.facade.active_temp_profile_lease_target().is_some())
+        {
             return false;
         }
         let exec = || -> bool {
@@ -3516,6 +3690,9 @@ impl LiveUccdBackend {
                     }
                     let phys_src = self.detect_physical_power_source();
                     if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+                        if !from_lease {
+                            return false;
+                        }
                         let dec = self.current_decision_state_for(phys_src);
                         let base_id = self.base_profile_id_for_decision(&dec);
                         return self.apply_reconciled_lease_profile(
@@ -3524,7 +3701,7 @@ impl LiveUccdBackend {
                             allow_during_resume,
                         );
                     }
-                    let committed = {
+                    let Some((committed_phys_src, wc_connected, dec_revision)) = ({
                         let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                         let still_allowed = if allow_during_resume {
                             self.allows_runtime_resume_reconcile()
@@ -3534,11 +3711,14 @@ impl LiveUccdBackend {
                         if self.write_aborted_by_shutdown()
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || !still_allowed
-                            || self.facade.is_profile_journal_blocked()
+                            || self.is_tx_journal_blocked()
+                            || self.facade.active_temp_profile_lease_target().is_some()
                         {
                             return false;
                         }
-                        let dec = self.current_decision_state_for(phys_src);
+                        let committed_phys_src = self.detect_physical_power_source();
+                        let dec = self.current_decision_state_for(committed_phys_src);
+                        let wc_connected = dec.water_cooler_connected;
                         let apply_state = dec.profile_state.as_str().to_string();
                         let phys_fallback = dec.effective.as_str().to_string();
                         let target_profile = {
@@ -3587,21 +3767,45 @@ impl LiveUccdBackend {
                                 Some((&self.profile_commit_epoch, commit_epoch)),
                             );
                         self.emit_profile_changed(&committed);
-                        true
-                    };
-                    if !committed {
+                        Some((committed_phys_src, wc_connected, dec.revision))
+                    }) else {
                         return false;
+                    };
+                    if self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                        && self.detect_physical_power_source() == committed_phys_src
+                    {
+                        let policy_guard = self.read_rw(&self.power_policy);
+                        if policy_guard.revision() == dec_revision
+                            && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                        {
+                            let policy_json = policy_guard
+                                .evaluate(committed_phys_src, wc_connected)
+                                .status
+                                .to_string();
+                            let mut last = self.lock_mutex(&self.last_policy_json);
+                            let had_prev = last.is_some();
+                            if last.as_deref() != Some(policy_json.as_str()) {
+                                *last = Some(policy_json.clone());
+                                if had_prev {
+                                    self.emit_signal(DbusSignalEvent::PowerPolicyChanged {
+                                        json: policy_json,
+                                    });
+                                }
+                            }
+                        }
                     }
-                    let policy_json = self.current_decision_for(phys_src).status.to_string();
-                    *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
-                    self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
                     if self.facade.needs_temp_fan_curves_reconcile() {
                         self.notify_power_event();
                     }
                     return true;
                 }
-                return self.reconcile_power_state_checked(true, allow_during_resume);
+                let applied = self.reconcile_power_state_checked(true, allow_during_resume);
+                if self.facade.needs_temp_fan_curves_reconcile() {
+                    self.notify_power_event();
+                }
+                return applied;
             }
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             for _ in 0..3 {
                 if !from_lease && self.facade.active_temp_profile_lease_target().is_some() {
                     return false;
@@ -3627,12 +3831,7 @@ impl LiveUccdBackend {
                     },
                     allow_during_resume,
                 ) {
-                    ApplyOutcome::Committed => {
-                        if self.facade.needs_temp_fan_curves_reconcile() {
-                            self.notify_power_event();
-                        }
-                        return true;
-                    }
+                    ApplyOutcome::Committed => return true,
                     ApplyOutcome::SupersededReconciled
                     | ApplyOutcome::Failed
                     | ApplyOutcome::OutcomeUnknown => return false,
@@ -3829,6 +4028,7 @@ impl LiveUccdBackend {
                 }
                 registered
             };
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             if ok {
                 self.reconcile_power_state(false);
             }
@@ -3916,7 +4116,7 @@ impl LiveUccdBackend {
             .to_string();
         let mut validation_err: Option<ActionError> = None;
         let persisted = self.update_settings(|s| {
-            if self.facade.is_profile_journal_blocked()
+            if self.is_tx_journal_blocked()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.allows_runtime_mutation()
             {
@@ -3943,7 +4143,7 @@ impl LiveUccdBackend {
             return Err(err);
         }
         match persisted {
-            Some(persisted_id) if !self.facade.is_profile_journal_blocked() => {
+            Some(persisted_id) if !self.is_tx_journal_blocked() => {
                 Ok(serde_json::json!({ "profile_id": persisted_id }))
             }
             _ => Err(ActionError::retryable(
@@ -3994,7 +4194,7 @@ impl LiveUccdBackend {
         use ucc_contracts::{ActionError, ActionErrorCode, CoreCommand};
 
         let is_profile_cmd = Self::is_profile_core_command(cmd);
-        if is_profile_cmd && self.facade.is_profile_journal_blocked() {
+        if is_profile_cmd && self.is_tx_journal_blocked() {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "profile journal recovery blocks mutations until reconciled",
@@ -4188,7 +4388,7 @@ impl LiveUccdBackend {
             }
         }?;
 
-        if is_profile_cmd && self.facade.is_profile_journal_blocked() {
+        if is_profile_cmd && self.is_tx_journal_blocked() {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "settings durability uncertain",

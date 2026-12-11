@@ -400,7 +400,14 @@ fn main() {
     }
     match run_check(&args[1], &args[2]) {
         Ok(summary) => {
-            println!("{summary}");
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            if let Err(err) = writeln!(stdout, "{summary}") {
+                if err.kind() != std::io::ErrorKind::BrokenPipe {
+                    eprintln!("ucc-import-check: failed writing to stdout: {err}");
+                    std::process::exit(1);
+                }
+            }
         }
         Err(err) => {
             eprintln!("Import rejected: {err}");

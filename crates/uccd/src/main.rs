@@ -317,10 +317,10 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     let pid_path = resolved_path.as_path();
     if let Ok(meta) = fs::symlink_metadata(pid_path) {
         if meta.file_type().is_symlink() {
-            eprintln!(
+            write_stderr_line(&format!(
                 "PID file {} is a symlink; refusing to stop.",
                 pid_path.display()
-            );
+            ));
             return 1;
         }
     }
@@ -330,10 +330,10 @@ fn stop_daemon(pid_path: &Path) -> i32 {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
 
     let Ok(file) = opts.open(pid_path) else {
-        eprintln!(
+        write_stderr_line(&format!(
             "PID file not found ({}). Daemon may not be running.",
             pid_path.display()
-        );
+        ));
         return 1;
     };
 
@@ -343,27 +343,29 @@ fn stop_daemon(pid_path: &Path) -> i32 {
             (st.st_dev, st.st_ino)
         }
         _ => {
-            eprintln!(
+            write_stderr_line(&format!(
                 "PID file {} failed ownership or regular-file verification; refusing to stop.",
                 pid_path.display()
-            );
+            ));
             return 1;
         }
     };
 
     let mut pid_str = String::new();
     if file.take(64).read_to_string(&mut pid_str).is_err() {
-        eprintln!("Failed to read PID file");
+        write_stderr_line("Failed to read PID file");
         return 1;
     }
 
     let Ok(pid_raw) = pid_str.trim().parse::<i32>() else {
-        eprintln!("Invalid PID in file: '{}'", pid_str.trim());
+        write_stderr_line(&format!("Invalid PID in file: '{}'", pid_str.trim()));
         return 1;
     };
 
     if pid_raw <= 1 {
-        eprintln!("Invalid PID ({pid_raw}); refusing to send signal to system processes.");
+        write_stderr_line(&format!(
+            "Invalid PID ({pid_raw}); refusing to send signal to system processes."
+        ));
         return 1;
     }
     let pid = Pid::from_raw(pid_raw);
@@ -375,12 +377,14 @@ fn stop_daemon(pid_path: &Path) -> i32 {
         PidfdOpenOutcome::Opened(fd) => Some(fd),
         PidfdOpenOutcome::Unsupported => None,
         PidfdOpenOutcome::NotFound => {
-            eprintln!("Daemon process (PID {pid_raw}) is not running.");
+            write_stderr_line(&format!("Daemon process (PID {pid_raw}) is not running."));
             remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
             return 0;
         }
         PidfdOpenOutcome::Error(err) => {
-            eprintln!("Failed to open pidfd for PID {pid_raw}: {err}; refusing to signal.");
+            write_stderr_line(&format!(
+                "Failed to open pidfd for PID {pid_raw}: {err}; refusing to signal."
+            ));
             return 1;
         }
     };
@@ -392,7 +396,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
 
     // Check if running when pidfd is unavailable.
     if check_alive_via_kill && matches!(kill(pid, None), Err(Errno::ESRCH)) {
-        eprintln!("Daemon process (PID {pid_raw}) is not running.");
+        write_stderr_line(&format!("Daemon process (PID {pid_raw}) is not running."));
         remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
         return 0;
     }
@@ -400,7 +404,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     let initial_starttime = match verify_daemon_process(pid_raw, current_uid, None) {
         Ok(st) => st,
         Err(msg) => {
-            eprintln!("{msg}");
+            write_stderr_line(&msg);
             return 1;
         }
     };
@@ -420,14 +424,14 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     };
 
     // Send SIGTERM.
-    println!("Sending SIGTERM to PID {pid_raw}...");
+    write_stdout_line(&format!("Sending SIGTERM to PID {pid_raw}..."));
     if let Err(err) = send_signal(Signal::SIGTERM) {
         if err == Errno::ESRCH {
-            println!("uccd daemon stopped.");
+            write_stdout_line("uccd daemon stopped.");
             remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
             return 0;
         }
-        eprintln!("Failed to send SIGTERM to PID {pid_raw}: {err}");
+        write_stderr_line(&format!("Failed to send SIGTERM to PID {pid_raw}: {err}"));
         return 1;
     }
 
@@ -438,7 +442,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     let mut attempt: usize = 0;
     loop {
         if matches!(kill(pid, None), Err(Errno::ESRCH)) {
-            println!("uccd daemon stopped.");
+            write_stdout_line("uccd daemon stopped.");
             remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
             return 0;
         }
@@ -450,7 +454,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
             })
             .is_some_and(|st| st == initial_starttime);
         if !same_instance {
-            println!("uccd daemon stopped (PID {pid_raw} exited).");
+            write_stdout_line(&format!("uccd daemon stopped (PID {pid_raw} exited)."));
             remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
             return 0;
         }
@@ -465,39 +469,71 @@ fn stop_daemon(pid_path: &Path) -> i32 {
 
     // Re-verify process identity and starttime before escalating to SIGKILL.
     if let Err(msg) = verify_daemon_process(pid_raw, current_uid, Some(initial_starttime)) {
-        eprintln!("Skipping SIGKILL: {msg}");
+        write_stderr_line(&format!("Skipping SIGKILL: {msg}"));
         remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
         return 0;
     }
 
-    eprintln!("Daemon did not exit gracefully within 8s. Sending SIGKILL...");
+    write_stderr_line("Daemon did not exit gracefully within 8s. Sending SIGKILL...");
     if let Err(err) = send_signal(Signal::SIGKILL) {
         if err != Errno::ESRCH {
-            eprintln!("Failed to send SIGKILL to PID {pid_raw}: {err}");
+            write_stderr_line(&format!("Failed to send SIGKILL to PID {pid_raw}: {err}"));
             return 1;
         }
     }
     std::thread::sleep(Duration::from_millis(200));
     remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
-    println!("uccd daemon force-killed.");
+    write_stdout_line("uccd daemon force-killed.");
     0
 }
 
-fn print_usage(prog: &str) {
-    println!("Usage: {prog} [OPTIONS]");
-    println!("Options:");
-    println!("  -v, --version  Show version information");
-    println!("  -h, --help     Show this help message");
-    println!("      --debug    Run in debug mode (foreground with verbose logging)");
-    println!("      --start    Start the daemon (default)");
-    println!("      --stop     Stop the running daemon");
-    #[cfg(windows)]
-    println!("      --console  Run interactively in the console instead of as a Windows service");
+fn write_stdout_lines(lines: &[&str]) -> i32 {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    for line in lines {
+        if let Err(err) = writeln!(stdout, "{line}") {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return 0;
+            }
+            write_stderr_line(&format!("uccd: failed writing to stdout: {err}"));
+            return 1;
+        }
+    }
+    0
 }
 
-fn print_version() {
-    println!("{} version {}", DAEMON_NAME, env!("CARGO_PKG_VERSION"));
-    println!("Daemon for ucc-rusted (Uniwill/Clevo/TUXEDO Control Center)");
+#[cfg(unix)]
+fn write_stdout_line(line: &str) {
+    let _ = write_stdout_lines(&[line]);
+}
+
+fn write_stderr_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+fn print_usage(prog: &str) -> i32 {
+    let header = format!("Usage: {prog} [OPTIONS]");
+    let lines: &[&str] = &[
+        header.as_str(),
+        "Options:",
+        "  -v, --version  Show version information",
+        "  -h, --help     Show this help message",
+        "      --debug    Run in debug mode (foreground with verbose logging)",
+        "      --start    Start the daemon (default)",
+        "      --stop     Stop the running daemon",
+        #[cfg(windows)]
+        "      --console  Run interactively in the console instead of as a Windows service",
+    ];
+    write_stdout_lines(lines)
+}
+
+fn print_version() -> i32 {
+    let ver = format!("{} version {}", DAEMON_NAME, env!("CARGO_PKG_VERSION"));
+    write_stdout_lines(&[
+        ver.as_str(),
+        "Daemon for ucc-rusted (Uniwill/Clevo/TUXEDO Control Center)",
+    ])
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -511,11 +547,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for arg in args.iter().skip(1) {
         match arg.as_str() {
             "-v" | "--version" => {
-                print_version();
+                let code = print_version();
+                if code != 0 {
+                    std::process::exit(code);
+                }
                 return Ok(());
             }
             "-h" | "--help" => {
-                print_usage(prog);
+                let code = print_usage(prog);
+                if code != 0 {
+                    std::process::exit(code);
+                }
                 return Ok(());
             }
             "--debug" => {
@@ -534,8 +576,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 console_mode = true;
             }
             other => {
-                eprintln!("Unknown argument: {other}");
-                print_usage(prog);
+                write_stderr_line(&format!("Unknown argument: {other}"));
+                let _ = print_usage(prog);
                 std::process::exit(1);
             }
         }
@@ -549,12 +591,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let code = stop_daemon(&pid_path);
         #[cfg(windows)]
         let code = {
-            eprintln!("--stop is not supported on Windows; use `sc stop uccd` or Services.");
+            write_stderr_line(
+                "--stop is not supported on Windows; use `sc stop uccd` or Services.",
+            );
             1
         };
         #[cfg(not(any(unix, windows)))]
         let code = {
-            eprintln!("--stop is not supported on this platform");
+            write_stderr_line("--stop is not supported on this platform");
             1
         };
         std::process::exit(code);

@@ -188,9 +188,12 @@ pub struct PlatformP0SafetyPort {
     platform: Arc<dyn PlatformBackend>,
     skip_hardware: bool,
     has_fan_control: bool,
+    pwup_ok: AtomicBool,
+    mode_enable_ok: AtomicBool,
     ran_fans_auto: AtomicBool,
     ran_p0_port: AtomicBool,
     panicked: AtomicBool,
+    suspend_handed_off: Option<Arc<AtomicBool>>,
 }
 
 impl PlatformP0SafetyPort {
@@ -204,10 +207,19 @@ impl PlatformP0SafetyPort {
             platform,
             skip_hardware,
             has_fan_control,
+            pwup_ok: AtomicBool::new(false),
+            mode_enable_ok: AtomicBool::new(false),
             ran_fans_auto: AtomicBool::new(false),
             ran_p0_port: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
+            suspend_handed_off: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_suspend_handed_off(mut self, flag: Option<Arc<AtomicBool>>) -> Self {
+        self.suspend_handed_off = flag;
+        self
     }
 
     #[must_use]
@@ -247,7 +259,11 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             return Ok(());
         }
         self.ran_p0_port.store(true, Ordering::Release);
-        self.run_guarded(true, || self.platform.set_pwup(enable, u32::from(level)))
+        let res = self.run_guarded(true, || self.platform.set_pwup(enable, u32::from(level)));
+        if res.is_ok() {
+            self.pwup_ok.store(true, Ordering::Release);
+        }
+        res
     }
 
     fn set_mode_enable(&self, enable: bool) -> Result<(), String> {
@@ -255,7 +271,11 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             return Ok(());
         }
         self.ran_p0_port.store(true, Ordering::Release);
-        self.run_guarded(true, || self.platform.set_mode_enable(enable))
+        let res = self.run_guarded(true, || self.platform.set_mode_enable(enable));
+        if res.is_ok() {
+            self.mode_enable_ok.store(true, Ordering::Release);
+        }
+        res
     }
 
     fn set_fans_auto(&self) -> Result<(), String> {
@@ -264,7 +284,7 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             return Ok(());
         }
         self.ran_p0_port.store(true, Ordering::Release);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.platform.set_fans_auto()
         })) {
             Ok(Ok(())) => {
@@ -277,7 +297,16 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
                 self.panicked.store(true, Ordering::Release);
                 Err("platform P0 callback panicked".to_string())
             }
+        };
+        if res.is_ok()
+            && self.pwup_ok.load(Ordering::Acquire)
+            && self.mode_enable_ok.load(Ordering::Acquire)
+        {
+            if let Some(ref flag) = self.suspend_handed_off {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
+        res
     }
 }
 
@@ -366,11 +395,12 @@ impl DbusWatcherState {
 struct FacadeAtomics {
     next_correlation_id: AtomicU64,
     session_epoch: AtomicU64,
-    journal_recovery_blocked: AtomicBool,
+    journal_recovery_blocked: Arc<AtomicBool>,
     degraded_run_epoch: AtomicU64,
     reconciled_epoch: AtomicU64,
     pending_degraded_starts: std::sync::atomic::AtomicUsize,
     dbus_watcher_state_epoch: AtomicU64,
+    read_only_preview_configured: bool,
     /// Serializes `try_mark_running` (`Starting -> Running`) against `mark_resuming`
     /// (`Suspended -> Resuming`) so `try_mark_running` cannot race into
     /// `LifecycleCoordinator::mark_running` after `Resuming` begins (`R4-P2`).
@@ -467,6 +497,7 @@ impl UccdFacade {
             Arc::clone(&state_store),
             ucc_daemon_core::lifecycle::MAX_P0_TIMEOUT,
         ));
+        let journal_recovery_blocked = Arc::new(AtomicBool::new(false));
         let cancel_arbiter = Arc::clone(&arbiter);
         let cancel_state = Arc::clone(&state_store);
         let tx_engine = Arc::new(
@@ -498,6 +529,7 @@ impl UccdFacade {
         let blocked = post_replay.applied.durability_unknown
             || (post_replay.applied.mode_reapply_pending
                 && post_replay.transition_status == TransitionStatus::Unknown);
+        journal_recovery_blocked.store(blocked, Ordering::Release);
         Self {
             state_store,
             lease_manager,
@@ -513,13 +545,14 @@ impl UccdFacade {
             atomics: FacadeAtomics {
                 next_correlation_id: AtomicU64::new(1),
                 session_epoch: AtomicU64::new(1),
-                journal_recovery_blocked: AtomicBool::new(blocked),
+                journal_recovery_blocked,
                 degraded_run_epoch: AtomicU64::new(0),
                 reconciled_epoch: AtomicU64::new(0),
                 pending_degraded_starts: std::sync::atomic::AtomicUsize::new(0),
                 dbus_watcher_state_epoch: AtomicU64::new(u64::from(
                     DbusWatcherState::Unattached as u8,
                 )),
+                read_only_preview_configured: read_only_preview,
                 starting_transition_lock: std::sync::Mutex::new(()),
             },
         }
@@ -573,11 +606,12 @@ impl UccdFacade {
         self.atomics
             .journal_recovery_blocked
             .store(true, Ordering::Release);
-        self.state_store.commit_transition(|st| {
+        let (rev, _) = self.state_store.commit_transition(|st| {
             st.applied.durability_unknown = true;
             st.applied.mode_reapply_pending = true;
             st.mark_unknown_outcome();
         });
+        self.event_bus.notify_stream(rev);
     }
 
     /// Returns `true` when startup journal recovery failed (`durability_unknown`) or left
@@ -820,7 +854,8 @@ impl UccdFacade {
             .atomics
             .next_correlation_id
             .fetch_add(1, Ordering::Relaxed);
-        let read_only_preview = ucc_config::is_read_only_preview();
+        let read_only_preview =
+            self.atomics.read_only_preview_configured || ucc_config::is_read_only_preview();
         self.executor.set_read_only_preview(read_only_preview);
         let request = ActionRequest::parse_pre_auth(request_json).map_err(|err| {
             ExecuteActionResponseDto {
@@ -1145,11 +1180,29 @@ impl UccdFacade {
         base_profile_id: &str,
         mode_reapply_pending: bool,
     ) -> bool {
-        self.commit_reconciled_temp_profile_with_pending_at_epoch(
+        self.commit_reconciled_temp_profile_inner(
             target_id,
             base_profile_id,
             mode_reapply_pending,
             None,
+            false,
+        )
+    }
+
+    /// Commits a reconciled legacy (non-lease) temporary profile retry when no `TempProfile`
+    /// lease is currently active (`R21-R3-02`).
+    pub fn commit_reconciled_legacy_temp_profile_with_pending(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+    ) -> bool {
+        self.commit_reconciled_temp_profile_inner(
+            target_id,
+            base_profile_id,
+            mode_reapply_pending,
+            None,
+            true,
         )
     }
 
@@ -1161,6 +1214,23 @@ impl UccdFacade {
         base_profile_id: &str,
         mode_reapply_pending: bool,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
+    ) -> bool {
+        self.commit_reconciled_temp_profile_inner(
+            target_id,
+            base_profile_id,
+            mode_reapply_pending,
+            commit_epoch_guard,
+            false,
+        )
+    }
+
+    fn commit_reconciled_temp_profile_inner(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+        allow_legacy_temp: bool,
     ) -> bool {
         if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
             if epoch_src.load(Ordering::SeqCst) != expected_epoch {
@@ -1241,9 +1311,15 @@ impl UccdFacade {
                         .filter(|s| !s.trim().is_empty())
                         .map(ToOwned::to_owned)
                 });
-            let expected = active_lease_target.as_deref().unwrap_or(base_profile_id);
-            if expected != target_id {
-                return Err(());
+            if allow_legacy_temp {
+                if active_lease_target.is_some() {
+                    return Err(());
+                }
+            } else {
+                let expected = active_lease_target.as_deref().unwrap_or(base_profile_id);
+                if expected != target_id {
+                    return Err(());
+                }
             }
             if base_changed {
                 st.desired.base_profile_id = base_profile_id.to_string();
@@ -1258,6 +1334,8 @@ impl UccdFacade {
                     } else if can_converge_status {
                         *st.transition_status = TransitionStatus::Converged;
                     }
+                }
+                if status_changed || committed_changed {
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
                 }
@@ -1516,15 +1594,19 @@ impl UccdFacade {
     /// Commits a state revision bump after a production hardware controller confirms execution.
     #[must_use]
     pub fn record_hardware_applied(&self, correlation_id: u64) -> ExecuteActionResponseDto {
-        let rev = self
-            .state_store
-            .try_commit_transition_result(None, |st| {
-                st.desired.revisions.profile_gen =
-                    st.desired.revisions.profile_gen.saturating_add(1);
-                Ok::<_, ()>(())
-            })
-            .map(|(rev, _, _)| rev)
-            .unwrap_or_else(|_| self.state_store.load().published_revision);
+        let now_ns = self.clock.awake_now().as_nanos();
+        let rev = match self.state_store.try_commit_transition_result(None, |st| {
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+            Ok::<_, ()>(())
+        }) {
+            Ok((rev, _, _)) => {
+                self.event_bus.notify_stream(rev);
+                rev
+            }
+            Err(_) => self.state_store.load().published_revision,
+        };
         ExecuteActionResponseDto {
             contract_version: CONTRACT_VERSION,
             correlation_id,
@@ -1778,14 +1860,31 @@ impl UccdFacade {
         >,
         bool,
     ) {
+        self.suspend_with_platform_and_handoff(platform, skip_hardware, None)
+    }
+
+    /// Transitions the core lifecycle to `Suspended` via `PlatformP0SafetyPort`, atomically
+    /// publishing `suspend_handed_off` inside the P0 triad before `LifecycleCoordinator::suspend`
+    /// notifies `shutdown_cv` (`R22-R5-01`).
+    pub fn suspend_with_platform_and_handoff(
+        &self,
+        platform: Arc<dyn PlatformBackend>,
+        skip_hardware: bool,
+        suspend_handed_off: Option<Arc<AtomicBool>>,
+    ) -> (
+        Result<
+            ucc_daemon_core::lifecycle::P0TriadReport,
+            ucc_daemon_core::lifecycle::LifecycleError,
+        >,
+        bool,
+    ) {
         self.lifecycle
             .record_suspend_clock(self.clock.awake_now(), self.clock.boot_now());
         let has_fan_control = platform.capabilities().device.fan_control;
-        let port = Arc::new(PlatformP0SafetyPort::new(
-            platform,
-            skip_hardware,
-            has_fan_control,
-        ));
+        let port = Arc::new(
+            PlatformP0SafetyPort::new(platform, skip_hardware, has_fan_control)
+                .with_suspend_handed_off(suspend_handed_off),
+        );
         let res = self.lifecycle.suspend(Arc::clone(&port));
         let ran_p0_triad = port.ran_fans_auto()
             || (!has_fan_control
@@ -1847,7 +1946,12 @@ impl UccdFacade {
         let report = self.lifecycle.shutdown(Arc::clone(&port));
         let ran_fans_auto = port.ran_fans_auto();
         let ran_p0_port = port.ran_p0_port();
-        let panicked = port.panicked();
+        let panicked = port.panicked()
+            || report.errors.iter().any(|e| {
+                e.ends_with("platform P0 callback panicked")
+                    || e.ends_with(": panicked")
+                    || e == "shutdown panicked before completion"
+            });
         if !(report.pwup_ok && report.mode_enable_ok && report.fans_auto_ok) {
             tracing::warn!(
                 pwup_ok = report.pwup_ok,
@@ -1961,6 +2065,7 @@ impl UccdFacade {
                 ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
             )
             && !durability_unknown
+            && !self.is_profile_journal_blocked()
             && HardwareDomain::ALL.iter().all(|&d| {
                 !matches!(
                     self.arbiter.domain_health(d),
@@ -1989,7 +2094,28 @@ impl UccdFacade {
     where
         FP: FnOnce() -> ucc_daemon_core::PersistOutcome,
     {
-        self.tx_engine.execute(req, persist_fn)
+        if self.is_profile_journal_blocked() {
+            return ucc_daemon_core::TxExecutionReport {
+                tx_id: 0,
+                outcome: ucc_contracts::TxOutcome::Unknown,
+                superseded: false,
+                durability_unknown: true,
+                mode_reapply_pending: true,
+                entries: Vec::new(),
+                detail: "Profile transaction blocked: journal durability unknown or unresolved recovery pending".to_string(),
+            };
+        }
+        let report = self.tx_engine.execute(req, || {
+            if self.is_profile_journal_blocked() {
+                return ucc_daemon_core::PersistOutcome::RecoveryRequired {
+                    reason: "Profile transaction blocked: journal durability unknown or unresolved recovery pending".to_string(),
+                };
+            }
+            persist_fn()
+        });
+        self.event_bus
+            .notify_stream(self.state_store.load().published_revision);
+        report
     }
 
     /// Returns a reference to the underlying `DeterministicClock`.

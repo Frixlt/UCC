@@ -146,7 +146,12 @@ impl LiveUccdBackend {
         }
         if let Some((_, first_cpu)) = Self::discover_all_cpu_dirs_for(sysfs, sys_root)
             .into_iter()
-            .next()
+            .find(|(_, dir)| {
+                sysfs
+                    .read(&dir.join("online"))
+                    .map(|v| v.trim() != "0")
+                    .unwrap_or(true)
+            })
         {
             let cpufreq = first_cpu.join("cpufreq");
             if let Ok(gov) = sysfs.read(&cpufreq.join("scaling_governor")) {
