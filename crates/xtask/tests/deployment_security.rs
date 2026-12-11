@@ -33,11 +33,79 @@ fn filter_slash_comment_lines(text: &str) -> String {
         .join("\n")
 }
 
+fn extract_yaml_job<'a>(workflow: &'a str, job_name: &str) -> &'a str {
+    let mut offset = 0usize;
+    let mut job_start: Option<usize> = None;
+    let mut block_scalar_indent: Option<usize> = None;
+    for raw_line in workflow.split_inclusive('\n') {
+        let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed_start = line_no_nl.trim_start();
+        let indent = line_no_nl.len() - trimmed_start.len();
+        if let Some(bi) = block_scalar_indent {
+            if !trimmed_start.is_empty() && indent <= bi {
+                block_scalar_indent = None;
+            } else {
+                offset += raw_line.len();
+                continue;
+            }
+        }
+        let no_comment = xtask::strip_toml_comment(trimmed_start).trim_end();
+        if let Some(js) = job_start {
+            if !no_comment.is_empty()
+                && ((indent == 0 && no_comment.ends_with(':'))
+                    || (indent == 2 && no_comment.ends_with(':')))
+            {
+                return &workflow[js..offset];
+            }
+        } else if indent == 2 && no_comment == format!("{job_name}:") {
+            job_start = Some(offset);
+        }
+        if let Some((_, val)) = no_comment.split_once(':') {
+            let v = val.trim();
+            if v.starts_with('|') || v.starts_with('>') {
+                block_scalar_indent = Some(indent);
+            }
+        }
+        offset += raw_line.len();
+    }
+    let start = job_start.unwrap_or_else(|| panic!("workflow missing job `{job_name}:`"));
+    &workflow[start..]
+}
+
+fn find_gh_expr_close(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_sq = false;
+    while i < bytes.len() {
+        if in_sq {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn assert_no_secrets_in_run_expressions(workflow_name: &str, line: &str, line_no: usize) {
     let mut rest = line;
     while let Some(start) = rest.find("${{") {
         let after_open = &rest[start + 3..];
-        let (expr, next) = match after_open.find("}}") {
+        let (expr, next) = match find_gh_expr_close(after_open) {
             Some(end) => (&after_open[..end], &after_open[end + 2..]),
             None => (after_open, ""),
         };
@@ -99,34 +167,62 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
     );
 
     let pkgbuild = fs::read_to_string(workspace_root().join("PKGBUILD")).expect("read PKGBUILD");
-    let pb_epoch: u64 = pkgbuild
+    let pb_epoch_raw = pkgbuild
         .lines()
-        .find_map(|l| l.trim().strip_prefix("epoch="))
-        .and_then(|v| v.trim_matches(|c| c == '\'' || c == '"').parse().ok())
-        .unwrap_or(0);
+        .filter_map(|l| {
+            let clean = xtask::strip_toml_comment(l).trim().to_string();
+            clean
+                .strip_prefix("epoch=")
+                .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
+        })
+        .next_back();
+    let pb_epoch: u64 = match pb_epoch_raw.as_deref() {
+        Some(v) if !v.is_empty() => v
+            .parse()
+            .unwrap_or_else(|e| panic!("PKGBUILD invalid epoch `{v}`: {e}")),
+        _ => 0,
+    };
     let pb_ver = pkgbuild
         .lines()
-        .find_map(|l| l.trim().strip_prefix("pkgver="))
-        .expect("PKGBUILD missing pkgver=")
-        .trim_matches(|c| c == '\'' || c == '"');
+        .filter_map(|l| {
+            let clean = xtask::strip_toml_comment(l).trim().to_string();
+            clean
+                .strip_prefix("pkgver=")
+                .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
+        })
+        .next_back()
+        .expect("PKGBUILD missing pkgver=");
     assert!(
-        pb_epoch > 0 || parse_semver_triple(pb_ver) > (0, 3, 0),
+        pb_epoch > 0 || parse_semver_triple(&pb_ver) > (0, 3, 0),
         "R14: PKGBUILD epoch={pb_epoch} pkgver={pb_ver} is not monotonic above 0.3.0"
     );
 
     let spec = fs::read_to_string(workspace_root().join("ucc.spec")).expect("read ucc.spec");
-    let spec_epoch: u64 = spec
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("Epoch:"))
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0);
+    let spec_epoch_raw = spec.lines().find_map(|l| {
+        let clean = xtask::strip_toml_comment(l);
+        clean
+            .trim()
+            .strip_prefix("Epoch:")
+            .map(|v| v.trim().to_string())
+    });
+    let spec_epoch: u64 = match spec_epoch_raw.as_deref() {
+        Some(v) if !v.is_empty() => v
+            .parse()
+            .unwrap_or_else(|e| panic!("ucc.spec invalid Epoch `{v}`: {e}")),
+        _ => 0,
+    };
     let spec_ver = spec
         .lines()
-        .find_map(|l| l.trim().strip_prefix("Version:"))
-        .expect("ucc.spec missing Version:")
-        .trim();
+        .find_map(|l| {
+            let clean = xtask::strip_toml_comment(l);
+            clean
+                .trim()
+                .strip_prefix("Version:")
+                .map(|v| v.trim().to_string())
+        })
+        .expect("ucc.spec missing Version:");
     assert!(
-        spec_epoch > 0 || parse_semver_triple(spec_ver) > (0, 3, 0),
+        spec_epoch > 0 || parse_semver_triple(&spec_ver) > (0, 3, 0),
         "R14: ucc.spec Epoch={spec_epoch} Version={spec_ver} is not monotonic above 0.3.0"
     );
 }
@@ -150,6 +246,8 @@ fn r15_debian_control_does_not_require_removed_policykit_1_only() {
         if let Some(rest) = line.strip_prefix("Depends:") {
             in_depends = true;
             depends_value.push_str(rest.trim());
+        } else if in_depends && line.starts_with('#') {
+            continue;
         } else if in_depends && (line.starts_with(' ') || line.starts_with('\t')) {
             depends_value.push(' ');
             depends_value.push_str(line.trim());
@@ -162,6 +260,12 @@ fn r15_debian_control_does_not_require_removed_policykit_1_only() {
         "R15: `Package: ucc` stanza in debian/control must declare a non-empty Depends: field"
     );
 
+    fn extract_deb_pkg(alt: &str) -> &str {
+        alt.trim()
+            .split([' ', '\t', '(', ':', '['])
+            .next()
+            .unwrap_or("")
+    }
     let dep_items: Vec<&str> = depends_value
         .split(',')
         .map(str::trim)
@@ -169,7 +273,7 @@ fn r15_debian_control_does_not_require_removed_policykit_1_only() {
         .collect();
     let has_polkitd = dep_items.iter().any(|item| {
         item.split('|')
-            .map(|alt| alt.split_whitespace().next().unwrap_or(""))
+            .map(extract_deb_pkg)
             .any(|pkg| pkg == "polkitd")
     });
     assert!(
@@ -177,10 +281,7 @@ fn r15_debian_control_does_not_require_removed_policykit_1_only() {
         "R15: `Package: ucc` Depends must include `polkitd`, got: {depends_value}"
     );
     for item in &dep_items {
-        let alts: Vec<&str> = item
-            .split('|')
-            .map(|alt| alt.split_whitespace().next().unwrap_or(""))
-            .collect();
+        let alts: Vec<&str> = item.split('|').map(extract_deb_pkg).collect();
         if alts.contains(&"policykit-1") {
             assert!(
                 alts.contains(&"polkitd"),
@@ -226,21 +327,11 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display())),
     );
 
-    let verify_pos = workflow
-        .find("\n  verify:\n")
-        .expect("R17: release.yml must define a verify job");
+    let verify_block = extract_yaml_job(&workflow, "verify");
+    let dist_only = extract_yaml_job(&workflow, "dist");
     let dist_pos = workflow
         .find("\n  dist:\n")
         .expect("R17: release.yml must define a dist job");
-    let publish_pos = workflow
-        .find(
-            "
-  publish:
-",
-        )
-        .expect("R17: release.yml must define a publish job");
-    let verify_block = &workflow[verify_pos..dist_pos];
-    let dist_only = &workflow[dist_pos..publish_pos];
     let dist_block = &workflow[dist_pos..];
 
     let tag_step_header = "\n      - name: Verify release tag matches manifest version\n";
@@ -475,28 +566,13 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
         fs::read_to_string(workspace_root().join("Cargo.toml")).expect("read Cargo.toml");
     let msrv = cargo_toml
         .lines()
-        .find_map(|l| l.trim().strip_prefix("rust-version = "))
-        .expect("Cargo.toml missing rust-version")
-        .trim()
-        .trim_matches('"');
-    let msrv_job_start = build_yml
-        .find("\n  rust-msrv:\n")
-        .expect("build.yml missing rust-msrv job");
-    let msrv_job_rest = &build_yml[msrv_job_start + 1..];
-    let msrv_job_end = msrv_job_rest[1..]
-        .lines()
-        .enumerate()
-        .find_map(|(i, l)| {
-            if i > 0 && l.starts_with("  ") && !l.starts_with("   ") && l.trim_end().ends_with(':')
-            {
-                let offset = msrv_job_rest[1..].find(l)?;
-                Some(offset + 1)
-            } else {
-                None
-            }
+        .find_map(|l| {
+            let clean = xtask::strip_toml_comment(l);
+            let (k, v) = clean.split_once('=')?;
+            (k.trim() == "rust-version").then(|| v.trim().trim_matches('"').to_string())
         })
-        .unwrap_or(msrv_job_rest.len());
-    let msrv_job = &msrv_job_rest[..msrv_job_end];
+        .expect("Cargo.toml missing rust-version");
+    let msrv_job = extract_yaml_job(&build_yml, "rust-msrv");
     let expected_exact = format!("RUSTUP_TOOLCHAIN: \"{msrv}\"");
     let expected_patch0 = format!("RUSTUP_TOOLCHAIN: \"{msrv}.0\"");
     let has_msrv_toolchain = msrv_job.contains(&expected_exact)
@@ -524,13 +600,13 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
         }
         let content = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-        let mut run_indent: Option<usize> = None;
+        let mut scalar_indent: Option<usize> = None;
         for (idx, line) in content.lines().enumerate() {
             let trimmed_start = line.trim_start();
             let indent = line.len() - trimmed_start.len();
-            if let Some(ri) = run_indent {
-                if !trimmed_start.is_empty() && indent <= ri {
-                    run_indent = None;
+            if let Some(si) = scalar_indent {
+                if !trimmed_start.is_empty() && indent <= si {
+                    scalar_indent = None;
                 } else {
                     continue;
                 }
@@ -539,42 +615,53 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let without_dash = trimmed
+            let without_dash_start = trimmed_start
                 .strip_prefix('-')
                 .map(str::trim_start)
-                .unwrap_or(trimmed);
-            if without_dash.starts_with("run:") {
-                let run_col = line.len() - without_dash.len();
-                run_indent = Some(run_col);
-                continue;
-            }
-            let Some(rest) = without_dash.strip_prefix("uses:") else {
-                continue;
-            };
-            let rest_no_comment = xtask::strip_toml_comment(rest).trim();
-            let raw_spec = rest_no_comment.split_whitespace().next().unwrap_or("");
-            let spec = raw_spec
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| {
-                    raw_spec
-                        .strip_prefix('\'')
-                        .and_then(|s| s.strip_suffix('\''))
-                })
-                .unwrap_or(raw_spec);
-            let Some((_, rev)) = spec.split_once('@') else {
-                panic!(
-                    "{}:{} uses entry missing '@<sha>': {trimmed}",
+                .unwrap_or(trimmed_start);
+            let key_col = line.len() - without_dash_start.len();
+            let without_dash = without_dash_start.trim_end();
+            let candidate = without_dash
+                .strip_prefix('{')
+                .and_then(|inner| inner.strip_suffix('}'))
+                .map(str::trim)
+                .unwrap_or(without_dash);
+            if let Some((raw_k, raw_v)) = candidate.split_once(':') {
+                let k_unquoted = raw_k.trim().trim_matches(|c| c == '"' || c == '\'');
+                let v_clean = xtask::strip_toml_comment(raw_v).trim();
+                if v_clean.starts_with('|') || v_clean.starts_with('>') {
+                    scalar_indent = Some(key_col);
+                    continue;
+                }
+                if k_unquoted != "uses" {
+                    continue;
+                }
+                let rest = raw_v.split(',').next().unwrap_or(raw_v);
+                let rest_no_comment = xtask::strip_toml_comment(rest).trim();
+                let raw_spec = rest_no_comment.split_whitespace().next().unwrap_or("");
+                let spec = raw_spec
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| {
+                        raw_spec
+                            .strip_prefix('\'')
+                            .and_then(|s| s.strip_suffix('\''))
+                    })
+                    .unwrap_or(raw_spec);
+                let Some((_, rev)) = spec.split_once('@') else {
+                    panic!(
+                        "{}:{} uses entry missing '@<sha>': {trimmed}",
+                        path.display(),
+                        idx + 1
+                    );
+                };
+                assert!(
+                    rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{}:{} action must be pinned to a 40-char commit SHA, got: {spec}",
                     path.display(),
                     idx + 1
                 );
-            };
-            assert!(
-                rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
-                "{}:{} action must be pinned to a 40-char commit SHA, got: {spec}",
-                path.display(),
-                idx + 1
-            );
+            }
         }
     }
 }
@@ -595,22 +682,9 @@ fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
         "release.yml must keep least-privilege top-level permissions: contents: read"
     );
 
-    let verify_pos = workflow
-        .find("\n  verify:\n")
-        .expect("release.yml must define verify job");
-    let dist_pos = workflow
-        .find("\n  dist:\n")
-        .expect("release.yml must define dist job");
-    let publish_pos = workflow
-        .find("\n  publish:\n")
-        .expect("release.yml must define publish job");
-    let arch_pos = workflow
-        .find("\n  arch-packages:\n")
-        .expect("release.yml must define arch-packages job");
-
-    let verify_block = &workflow[verify_pos..dist_pos];
-    let dist_block = &workflow[dist_pos..publish_pos];
-    let publish_block = &workflow[publish_pos..arch_pos];
+    let verify_block = extract_yaml_job(&workflow, "verify");
+    let dist_block = extract_yaml_job(&workflow, "dist");
+    let publish_block = extract_yaml_job(&workflow, "publish");
 
     assert!(
         verify_block.contains("cargo test --workspace --release --locked"),
@@ -784,12 +858,22 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
             if trimmed.starts_with('#') {
                 continue;
             }
-            let without_dash = trimmed
+            let without_dash_start = trimmed
                 .strip_prefix('-')
                 .map(str::trim_start)
                 .unwrap_or(trimmed);
-            if without_dash.starts_with("run:") {
-                let run_col = line.len() - without_dash.len();
+            let run_col = line.len() - without_dash_start.len();
+            let candidate = without_dash_start
+                .trim_end()
+                .strip_prefix('{')
+                .and_then(|inner| inner.strip_suffix('}'))
+                .map(str::trim)
+                .unwrap_or(without_dash_start.trim_end());
+            let is_run_key = candidate.split(',').any(|pair| {
+                pair.split_once(':')
+                    .is_some_and(|(k, _)| k.trim().trim_matches(|c| c == '"' || c == '\'') == "run")
+            });
+            if is_run_key {
                 run_indent = Some(run_col);
                 run_start_line = idx + 1;
                 run_buf.clear();
@@ -1052,41 +1136,48 @@ fn r10_001_release_workflow_wires_out_of_band_evidence_dir_and_export_ignore() {
     let rel = filter_hash_comment_lines(
         &std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap(),
     );
-    let verify_pos = rel.find("\n  verify:\n").expect("verify job");
-    let dist_pos = rel.find("\n  dist:\n").expect("dist job");
-    let gui_pos = rel.find("\n  gui-and-ctest:\n").expect("gui-and-ctest job");
-    let pub_pos = rel.find("\n  publish:\n").expect("publish job");
-    let arch_pkgs_pos = rel.find("\n  arch-packages:\n").expect("arch-packages job");
-    let arch_pos = rel
-        .find("\n  publish-arch-repo:\n")
-        .expect("publish-arch-repo job");
-    let verify_block = &rel[verify_pos..dist_pos];
-    let dist_block = &rel[dist_pos..gui_pos];
-    let pub_block = &rel[pub_pos..arch_pkgs_pos];
-    let arch_block = &rel[arch_pos..];
+    let verify_block = extract_yaml_job(&rel, "verify");
+    let dist_block = extract_yaml_job(&rel, "dist");
+    let pub_block = extract_yaml_job(&rel, "publish");
+    let arch_block = extract_yaml_job(&rel, "publish-arch-repo");
     assert!(
         verify_block.contains("evidence-v${VERSION}") && verify_block.contains("--evidence-dir"),
         "verify must download out-of-band evidence-v${{VERSION}} and pass --evidence-dir (R7-001/R10-01)"
     );
-    // Every check_arch_docs.py invocation in each job must pass --evidence-dir directly
-    // or via an EXTRA_GATE_FLAGS array defined with --evidence-dir in the same job.
     for (job_name, block) in [
         ("verify", verify_block),
         ("dist", dist_block),
         ("publish", pub_block),
         ("publish-arch-repo", arch_block),
     ] {
-        let defines_extra_ev = block.contains("EXTRA_GATE_FLAGS=(")
-            && block
-                .lines()
-                .any(|l| l.contains("EXTRA_GATE_FLAGS=") && l.contains("--evidence-dir"));
-        for line in block.lines() {
-            if line.contains("scripts/check_arch_docs.py") {
-                assert!(
-                    line.contains("--evidence-dir")
-                        || (line.contains("EXTRA_GATE_FLAGS") && defines_extra_ev),
-                    "job `{job_name}` check_arch_docs.py invocation must pass --evidence-dir: {line}"
-                );
+        for step in block.split("\n      - ") {
+            let defines_extra_ev = step.contains("EXTRA_GATE_FLAGS=(")
+                && step
+                    .lines()
+                    .any(|l| l.contains("EXTRA_GATE_FLAGS=") && l.contains("--evidence-dir"));
+            let mut joined_lines: Vec<String> = Vec::new();
+            let mut acc = String::new();
+            for l in step.lines() {
+                let t = l.trim_end();
+                if let Some(prefix) = t.strip_suffix('\\') {
+                    acc.push_str(prefix);
+                    acc.push(' ');
+                } else {
+                    acc.push_str(t);
+                    joined_lines.push(std::mem::take(&mut acc));
+                }
+            }
+            if !acc.is_empty() {
+                joined_lines.push(acc);
+            }
+            for cmd in joined_lines {
+                if cmd.contains("scripts/check_arch_docs.py") {
+                    assert!(
+                        cmd.contains("--evidence-dir")
+                            || (cmd.contains("EXTRA_GATE_FLAGS") && defines_extra_ev),
+                        "job `{job_name}` check_arch_docs.py invocation must pass --evidence-dir in same step: {cmd}"
+                    );
+                }
             }
         }
     }

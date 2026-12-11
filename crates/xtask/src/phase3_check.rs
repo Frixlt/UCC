@@ -3285,9 +3285,9 @@ fn resolve_workspace_member_dirs(
             }
             norm_target_segs.push(seg);
         }
-        if (rel_member.contains('*') || rel_member.contains('?'))
-            && pattern_matches_crate_under_target(tools_dir, &norm_target_segs, false, 0)
-        {
+        let is_glob =
+            rel_member.contains('*') || rel_member.contains('?') || rel_member.contains('[');
+        if is_glob && pattern_matches_crate_under_target(tools_dir, &norm_target_segs, false, 0) {
             violations.push(format!(
                 "tools/Cargo.toml: workspace member `{rel_member}` must not reference `target/`"
             ));
@@ -3299,7 +3299,7 @@ fn resolve_workspace_member_dirs(
             continue;
         }
         if matched.is_empty() {
-            if rel_member.contains('*') || rel_member.contains('?') {
+            if is_glob {
                 violations.push(format!(
                     "tools/Cargo.toml: workspace member glob `{rel_member}` matched no crates"
                 ));

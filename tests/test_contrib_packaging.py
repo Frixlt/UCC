@@ -271,14 +271,14 @@ class Repro1d07126ContribTest(unittest.TestCase):
                 continue
             if_match = re.match(r'^if\s*\((.*)\)\s*$', line, flags=re.IGNORECASE)
             if if_match:
-                cond_stack.append(if_match.group(1))
+                cond_stack.append((if_match.group(1), False))
                 continue
             elif_match = re.match(r'^elseif\s*\((.*)\)\s*$', line, flags=re.IGNORECASE)
             if elif_match and cond_stack:
-                cond_stack[-1] = elif_match.group(1)
+                cond_stack[-1] = (elif_match.group(1), False)
                 continue
             if re.match(r'^else\s*\(\s*\)\s*$', line, flags=re.IGNORECASE) and cond_stack:
-                cond_stack[-1] = f'NOT ({cond_stack[-1]})'
+                cond_stack[-1] = (cond_stack[-1][0], True)
                 continue
             if re.match(r'^endif\s*\(.*\)\s*$', line, flags=re.IGNORECASE) and cond_stack:
                 cond_stack.pop()
@@ -289,19 +289,24 @@ class Repro1d07126ContribTest(unittest.TestCase):
                     re.search(rf'\bNAME\s+{re.escape(target)}\b', line)
                 ):
                     is_preview_gated = any(
-                        re.search(r'\bNOT\s+UCC_READ_ONLY_PREVIEW\b', c)
-                        for c in cond_stack
+                        (not is_else and re.search(r'\bNOT\s+UCC_READ_ONLY_PREVIEW\b', c))
+                        or (
+                            is_else
+                            and re.search(r'\bUCC_READ_ONLY_PREVIEW\b', c)
+                            and not re.search(r'\bNOT\s+UCC_READ_ONLY_PREVIEW\b', c)
+                        )
+                        for c, is_else in cond_stack
                     )
-                    gated[target] = (idx, is_preview_gated)
+                    gated.setdefault(target, []).append((idx, is_preview_gated))
 
         for target in write_targets:
             self.assertIn(target, gated, f'N32: expected CTest registration for {target} in tests/CMakeLists.txt')
-            line_no, is_gated = gated[target]
-            self.assertTrue(
-                is_gated,
-                f'N32: write-expecting CTest target {target} (tests/CMakeLists.txt:{line_no}) '
-                f'is not gated under if(NOT UCC_READ_ONLY_PREVIEW)',
-            )
+            for line_no, is_gated in gated[target]:
+                self.assertTrue(
+                    is_gated,
+                    f'N32: write-expecting CTest target {target} (tests/CMakeLists.txt:{line_no}) '
+                    f'is not gated under if(NOT UCC_READ_ONLY_PREVIEW)',
+                )
 
     def test_m_ext_10_cmake_build_tray_defaults_off_per_adr03(self):
         cmake_path = SOURCE / 'CMakeLists.txt'

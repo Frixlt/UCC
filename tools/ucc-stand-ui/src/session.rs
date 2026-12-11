@@ -709,6 +709,16 @@ impl StandSession {
         &mut self,
         steps: &[ProfileTxStep],
     ) -> Result<ProfileTxReport, StandUiError> {
+        for step in steps {
+            if matches!(
+                step.resource,
+                ResourceKey::Custom(ref name) if name == PLANT_SNAPSHOT_RESOURCE_KEY
+            ) {
+                return Err(StandUiError::InvalidActionParameter(format!(
+                    "reserved internal resource key '{PLANT_SNAPSHOT_RESOURCE_KEY}' cannot be mutated"
+                )));
+            }
+        }
         let deadline_ns = self
             .runtime
             .clock
@@ -716,12 +726,19 @@ impl StandSession {
             .as_nanos()
             .checked_add(self.step_dt_ns)
             .ok_or(StandUiError::ClockOverflow)?;
+        if steps.is_empty() {
+            let mut scratch = SimRuntime::try_restore(
+                &self.active_branch.frames[self.active_branch.cursor].snapshot,
+            )
+            .map_err(StandUiError::RestoreFailed)?;
+            return Ok(
+                scratch.execute_profile_tx(steps, OpDeadline::Awake(AwakeInstant(deadline_ns)))
+            );
+        }
         let report = self
             .runtime
             .execute_profile_tx(steps, OpDeadline::Awake(AwakeInstant(deadline_ns)));
-        if !steps.is_empty() {
-            self.commit_live_mutation_to_cursor();
-        }
+        self.commit_live_mutation_to_cursor();
         Ok(report)
     }
 
@@ -1408,5 +1425,54 @@ mod tests {
                 .ambient_temp_c,
             25.0
         );
+    }
+
+    #[test]
+    fn execute_profile_tx_rejects_reserved_plant_key_and_keeps_empty_tx_pure() {
+        let mut session = StandSession::new(67, "tx-hygiene");
+        session.run_steps(2).unwrap();
+        let pre_sha = session.inspector_view().snapshot_sha256;
+
+        // R5-P1-1: reserved PLANT_SNAPSHOT_RESOURCE_KEY must be rejected before mutating runtime.
+        let err = session
+            .execute_profile_tx(&[ProfileTxStep {
+                resource: ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()),
+                target_value: ResourceValue::Int(1),
+            }])
+            .unwrap_err();
+        assert!(matches!(err, StandUiError::InvalidActionParameter(_)));
+        assert_eq!(session.runtime().snapshot().digest_sha256_hex(), pre_sha);
+        session.create_branch("other").unwrap();
+        session.switch_branch("main").unwrap();
+
+        // R5-P2-1: empty tx must not diverge live runtime from active_branch.frames[cursor].
+        let _report = session.execute_profile_tx(&[]).unwrap();
+        assert_eq!(session.runtime().snapshot().digest_sha256_hex(), pre_sha);
+        assert_eq!(session.inspector_view().snapshot_sha256, pre_sha);
+    }
+
+    #[test]
+    fn play_steps_rolls_back_atomically_on_mid_burst_clock_overflow() {
+        let mut session = StandSession::new(91, "play-overflow");
+        let mut clock = PlaybackClock::new();
+        session.step_forward().unwrap();
+        let cur_awake = session.runtime.clock.awake_now().as_nanos();
+        let target_start = u64::MAX - 750_000_000;
+        session
+            .runtime
+            .clock
+            .advance_awake(target_start - cur_awake);
+        session.commit_live_mutation_to_cursor();
+        let pre_cursor = session.active_branch.cursor;
+        let pre_len = session.active_frames().len();
+        let pre_sha = session.runtime().snapshot().digest_sha256_hex();
+
+        let err = session.play_steps(2, &mut clock).unwrap_err();
+        assert!(matches!(err, StandUiError::ClockOverflow));
+        assert_eq!(session.active_branch.cursor, pre_cursor);
+        assert_eq!(session.active_frames().len(), pre_len);
+        assert_eq!(session.runtime().snapshot().digest_sha256_hex(), pre_sha);
+        assert_eq!(clock.status(), OperationStatus::failed(0));
+        assert_eq!(clock.control().signal(), PlaybackSignal::Continue);
     }
 }

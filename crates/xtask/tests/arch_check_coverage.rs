@@ -2428,6 +2428,7 @@ fn r2_round24_clock_hygiene_handles_clock_now_fn_items_blocks_and_cross_file_con
 fn r2_round25_clock_hygiene_propagation_false_positive_and_wrappers() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
+    seed_all_clock_targets_clean(root);
 
     // Entrypoint defines pub const SYS_CLOCK and private const PRIV_CLK.
     write_file(
@@ -2505,6 +2506,11 @@ mod tests {
     );
 
     let rep = check_clock_hygiene(root);
+    assert!(
+        rep.error.is_none(),
+        "unexpected CLOCK_HYGIENE error: {:?}",
+        rep.error
+    );
     assert!(!rep.passed);
     let files: Vec<&str> = rep.violations.iter().map(|v| v.file.as_str()).collect();
     assert!(
@@ -2524,5 +2530,115 @@ mod tests {
     assert!(
         worker_lines.len() >= 10,
         "expected all worker.rs bypasses flagged, got lines {worker_lines:?}: {rep:?}"
+    );
+}
+
+#[test]
+fn r2_round26_clock_hygiene_bypasses_and_false_positives() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    seed_all_clock_targets_clean(root);
+
+    // R2-P1-1: 2-hop cross-file pub const -> pub static chain
+    write_file(
+        root,
+        "crates/ucc-hardware/src/a.rs",
+        "use crate::traits::RealClock;\npub const CLK_A: RealClock = RealClock;\n",
+    );
+    write_file(
+        root,
+        "crates/ucc-hardware/src/b.rs",
+        "use crate::traits::Clock;\npub static CLK_B: &dyn Clock = &crate::a::CLK_A;\n",
+    );
+    write_file(
+        root,
+        "crates/ucc-hardware/src/c.rs",
+        "pub fn bypass_chain() { let _ = crate::b::CLK_B.now(); }\n",
+    );
+
+    // R2-P1-2: cast, index, array pat, ref pat bindings
+    write_file(
+        root,
+        "crates/uccd/src/bindings_bypass.rs",
+        r#"
+use ucc_hardware::traits::{Clock, RealClock};
+pub fn bypass_cast() { let c = &RealClock as &dyn Clock; let _ = c.now(); }
+pub fn bypass_index() { let c = [RealClock][0]; let _ = c.now(); }
+pub fn bypass_array_pat() { let [c] = [RealClock]; let _ = c.now(); }
+pub fn bypass_ref_pat() { let &c = &RealClock; let _ = c.now(); }
+"#,
+    );
+
+    // R2-P1-3: qualified associated-type projection alias
+    write_file(
+        root,
+        "crates/uccd/src/proj_alias.rs",
+        r#"
+trait IdTrait { type Out; }
+impl<T> IdTrait for T { type Out = T; }
+type Sneaky = <std::time::Instant as IdTrait>::Out;
+pub fn bypass_proj() -> std::time::Instant { Sneaky::now() }
+"#,
+    );
+
+    // R2-P2-1, R2-P2-2, R2-P2-3: clean code that must NOT trigger false positives
+    write_file(
+        root,
+        "crates/uccd/src/clean_fp.rs",
+        r#"
+use ucc_hardware::traits::{Clock, RealClock};
+struct MockClock<T>(std::marker::PhantomData<T>);
+impl<T> MockClock<T> { pub fn now() -> u64 { 0 } }
+pub fn ok_generic_instant() -> u64 { MockClock::<std::time::Instant>::now() }
+pub fn make_clock() -> RealClock { let clock = RealClock; clock }
+pub fn tick(clock: &dyn Clock) -> std::time::Instant { clock.now() }
+pub fn sample<C: Clock>(c: Option<&C>) -> Option<std::time::Instant> { c.map(Clock::now) }
+"#,
+    );
+
+    let rep = check_clock_hygiene(root);
+    assert!(rep.error.is_none(), "unexpected error: {:?}", rep.error);
+    assert!(!rep.passed);
+
+    let by_file = |f: &str| rep.violations.iter().filter(|v| v.file == f).count();
+    assert_eq!(
+        by_file("crates/ucc-hardware/src/c.rs"),
+        1,
+        "R2-P1-1 2-hop const/static chain must be caught"
+    );
+    assert_eq!(
+        by_file("crates/uccd/src/bindings_bypass.rs"),
+        4,
+        "R2-P1-2 cast/index/array/ref bindings must all be caught: {:?}",
+        rep.violations
+    );
+    assert_eq!(
+        by_file("crates/uccd/src/proj_alias.rs"),
+        1,
+        "R2-P1-3 associated-type projection alias must be caught"
+    );
+    assert_eq!(
+        by_file("crates/uccd/src/clean_fp.rs"),
+        0,
+        "R2-P2-1..3 must not false-positive: {:?}",
+        rep.violations
+    );
+
+    // R2-P3-1: Unicode identifier adjacent to 0o400000 must not false-positive
+    write_file(
+        root,
+        "crates/uccd/src/unicode_ident.rs",
+        "pub fn ok() -> u64 { let café0o400000 = 1; café0o400000 }\n",
+    );
+    let oct_rep = check_no_hardcoded_o_nofollow_octal(root);
+    assert!(
+        oct_rep.error.is_none(),
+        "unexpected octal error: {:?}",
+        oct_rep.error
+    );
+    assert!(
+        oct_rep.passed,
+        "Unicode ident café0o400000 must not false-positive: {:?}",
+        oct_rep.violations
     );
 }

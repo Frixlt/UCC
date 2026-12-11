@@ -8369,7 +8369,15 @@ class TestBoundedAndNofollowIo(unittest.TestCase):
             subdir.mkdir()
 
             digest = check_arch_docs._sha256_regular_file_nofollow(real)
-            self.assertEqual(len(digest), 64)
+            self.assertEqual(digest, hashlib.sha256(b"payload").hexdigest())
+        if hasattr(os, "mkfifo"):
+            with tempfile.TemporaryDirectory() as fifo_tmp:
+                fifo = Path(fifo_tmp) / "pipe.fifo"
+                os.mkfifo(fifo)
+                with self.assertRaises(OSError):
+                    check_arch_docs._read_text_bounded(fifo, disallow_symlink=True)
+                with self.assertRaises(OSError):
+                    check_arch_docs._sha256_regular_file_nofollow(fifo)
             with self.assertRaises(OSError):
                 check_arch_docs._sha256_regular_file_nofollow(link)
             with self.assertRaises(OSError):
