@@ -1476,9 +1476,7 @@ impl LiveUccdBackend {
     where
         F: FnOnce(&mut ucc_hardware::CoolerController) -> bool,
     {
-        if self.facade.is_profile_journal_blocked()
-            || self.facade.is_manual_thermal_override_blocked()
-        {
+        if self.is_tx_journal_blocked() || self.facade.is_manual_thermal_override_blocked() {
             return false;
         }
         let (prev_fan, was_auto) = {
@@ -1496,7 +1494,7 @@ impl LiveUccdBackend {
                     prof.fan.manual_pump_voltage = Some(code);
                 }
             },
-        ) || self.facade.is_profile_journal_blocked()
+        ) || self.is_tx_journal_blocked()
         {
             return false;
         }
@@ -1505,7 +1503,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.allows_runtime_mutation()
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
                 || self.facade.is_manual_thermal_override_blocked()
             {
                 false
@@ -1516,7 +1514,7 @@ impl LiveUccdBackend {
         if !ok {
             if !self.write_aborted_by_shutdown() {
                 if !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                     && self.allows_runtime_mutation()
                 {
                     if !self.persist_active_profile_and_settings(
@@ -1569,7 +1567,7 @@ impl LiveUccdBackend {
                 status: "manual".to_string(),
             });
         }
-        !self.facade.is_profile_journal_blocked()
+        !self.is_tx_journal_blocked()
     }
 
     fn current_wc_control_temp_c(&self) -> i32 {
@@ -1831,7 +1829,7 @@ impl LiveUccdBackend {
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                     || !self.allows_runtime_mutation()
                 {
                     ok = false;
@@ -1863,7 +1861,7 @@ impl LiveUccdBackend {
         };
         if !ok && !self.write_aborted_by_shutdown() {
             if !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && self.allows_runtime_mutation()
             {
                 self.rollback_water_cooler_led_setting(&desired_led, &prev_led);
@@ -1882,7 +1880,7 @@ impl LiveUccdBackend {
                 });
             }
         }
-        ok && !self.facade.is_profile_journal_blocked()
+        ok && !self.is_tx_journal_blocked()
     }
 
     fn rollback_water_cooler_led_setting(
@@ -1935,7 +1933,7 @@ impl LiveUccdBackend {
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                     || !self.allows_runtime_mutation()
                 {
                     ok = false;
@@ -1953,7 +1951,7 @@ impl LiveUccdBackend {
         };
         if !ok && !self.write_aborted_by_shutdown() {
             if !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && self.allows_runtime_mutation()
             {
                 self.rollback_water_cooler_led_setting(&desired_led, &prev_led);
@@ -1972,7 +1970,7 @@ impl LiveUccdBackend {
                 });
             }
         }
-        ok && !self.facade.is_profile_journal_blocked()
+        ok && !self.is_tx_journal_blocked()
     }
 
     pub(super) fn turn_off_water_cooler_fan_impl(&self) -> bool {
@@ -2010,7 +2008,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_water_cooler_auto_control_impl(&self, enabled: bool) -> bool {
-        if self.facade.is_profile_journal_blocked()
+        if self.is_tx_journal_blocked()
             || (!enabled && self.facade.is_manual_thermal_override_blocked())
         {
             return false;
@@ -2018,7 +2016,7 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if self.facade.is_profile_journal_blocked()
+        if self.is_tx_journal_blocked()
             || (!enabled && self.facade.is_manual_thermal_override_blocked())
         {
             return false;
@@ -2027,7 +2025,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || (!enabled && self.facade.is_manual_thermal_override_blocked())
         {
             return false;
@@ -2038,7 +2036,7 @@ impl LiveUccdBackend {
             |prof| {
                 prof.fan.auto_control_wc = enabled;
             },
-        ) || self.facade.is_profile_journal_blocked()
+        ) || self.is_tx_journal_blocked()
         {
             return false;
         }
@@ -2047,7 +2045,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.allows_runtime_mutation()
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
                 || (!enabled && self.facade.is_manual_thermal_override_blocked())
             {
                 (false, None, false)
@@ -2072,7 +2070,7 @@ impl LiveUccdBackend {
         if !applied {
             if !self.write_aborted_by_shutdown() {
                 if !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                     && self.allows_runtime_mutation()
                 {
                     if !self.persist_active_profile_and_settings(
@@ -2112,7 +2110,7 @@ impl LiveUccdBackend {
                 status: if enabled { "auto" } else { "manual" }.to_string(),
             });
         }
-        !self.facade.is_profile_journal_blocked()
+        !self.is_tx_journal_blocked()
     }
 
     /// Resolves base temporary fan curves under `hw_reconcile_lock` + `temporary_fan_curves`:
@@ -2145,9 +2143,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_fan_profile_cpu_impl(&self, points_json: &str) -> bool {
-        if self.facade.is_profile_journal_blocked()
-            || self.facade.is_manual_thermal_override_blocked()
-        {
+        if self.is_tx_journal_blocked() || self.facade.is_manual_thermal_override_blocked() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -2166,7 +2162,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || self.facade.is_manual_thermal_override_blocked()
             || self.has_active_temp_fan_curves_lease()
         {
@@ -2183,9 +2179,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_fan_profile_dgpu_impl(&self, points_json: &str) -> bool {
-        if self.facade.is_profile_journal_blocked()
-            || self.facade.is_manual_thermal_override_blocked()
-        {
+        if self.is_tx_journal_blocked() || self.facade.is_manual_thermal_override_blocked() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -2204,7 +2198,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || self.facade.is_manual_thermal_override_blocked()
             || self.has_active_temp_fan_curves_lease()
         {
@@ -2234,9 +2228,7 @@ impl LiveUccdBackend {
         reject_if_leased: bool,
         clear_applied_lease: bool,
     ) -> bool {
-        if self.facade.is_profile_journal_blocked()
-            || self.facade.is_manual_thermal_override_blocked()
-        {
+        if self.is_tx_journal_blocked() || self.facade.is_manual_thermal_override_blocked() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -2317,7 +2309,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.allows_runtime_mutation()
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
                 || self.facade.is_manual_thermal_override_blocked()
                 || (reject_if_leased && self.has_active_temp_fan_curves_lease())
             {
@@ -2383,7 +2375,7 @@ impl LiveUccdBackend {
     }
 
     fn revert_fan_profiles_impl_inner(&self, reject_if_leased: bool) -> bool {
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -2394,7 +2386,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.allows_runtime_mutation()
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
                 || (reject_if_leased && self.has_active_temp_fan_curves_lease())
             {
                 return false;
@@ -2439,7 +2431,7 @@ impl LiveUccdBackend {
         };
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || json_str.len() > 1024 * 1024
         {
             return false;
@@ -2502,7 +2494,7 @@ impl LiveUccdBackend {
                 },
             )
             .is_none()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return false;
         }
@@ -2511,7 +2503,7 @@ impl LiveUccdBackend {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
                 || !self.allows_runtime_mutation()
             {
                 false
@@ -2584,7 +2576,7 @@ impl LiveUccdBackend {
         if self.facade.needs_temp_fan_curves_reconcile() {
             self.notify_power_event();
         }
-        !self.facade.is_profile_journal_blocked()
+        !self.is_tx_journal_blocked()
     }
 
     pub(super) fn delete_custom_fan_profile_impl(&self, id: &str) -> bool {
@@ -2594,7 +2586,7 @@ impl LiveUccdBackend {
         };
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return false;
         }
@@ -2615,7 +2607,7 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        !self.facade.is_profile_journal_blocked()
+        !self.is_tx_journal_blocked()
     }
 
     /// Toggles platform water-cooler `PWUP` when supported by the active backend (`M14` / `ADR-05`).
@@ -2634,8 +2626,7 @@ impl LiveUccdBackend {
             return;
         }
         if enabled
-            && (!self.water_cooler_connected.load(Ordering::SeqCst)
-                || self.facade.is_profile_journal_blocked())
+            && (!self.water_cooler_connected.load(Ordering::SeqCst) || self.is_tx_journal_blocked())
         {
             return;
         }
@@ -2657,7 +2648,7 @@ impl LiveUccdBackend {
                 }
                 if enabled
                     && (!self.water_cooler_connected.load(Ordering::SeqCst)
-                        || self.facade.is_profile_journal_blocked())
+                        || self.is_tx_journal_blocked())
                 {
                     return;
                 }
@@ -2904,7 +2895,7 @@ pub async fn run_water_cooler_ble_loop(
             }
         } else if active_session.is_none()
             && backend.allows_runtime_mutation()
-            && !backend.facade.is_profile_journal_blocked()
+            && !backend.is_tx_journal_blocked()
         {
             let saved = crate::orchestrator::run_detached_blocking_value("uccd-wc-cfg", || {
                 load_saved_cooler_identity(&default_aquaris_config_path())
@@ -2935,7 +2926,7 @@ pub async fn run_water_cooler_ble_loop(
                     if backend.cooler_suspending.load(Ordering::SeqCst)
                         || !backend.water_cooler_enabled.load(Ordering::SeqCst)
                         || !backend.allows_runtime_mutation()
-                        || backend.facade.is_profile_journal_blocked()
+                        || backend.is_tx_journal_blocked()
                         || *stop_rx.borrow()
                         || backend.shutting_down.load(Ordering::SeqCst)
                     {
@@ -3019,7 +3010,7 @@ pub async fn run_water_cooler_ble_loop(
                 if let Some(since) = connect_since {
                     if backend.clock.elapsed_since(since) >= WC_CONNECT_DEBOUNCE
                         && backend.allows_runtime_mutation()
-                        && !backend.facade.is_profile_journal_blocked()
+                        && !backend.is_tx_journal_blocked()
                         && !backend.water_cooler_connected.swap(true, Ordering::SeqCst)
                     {
                         sync_wc_pwup_blocking(&backend, true).await;
@@ -3044,8 +3035,8 @@ pub async fn run_water_cooler_ble_loop(
                     }
                 }
 
-                let allow_runtime = backend.allows_runtime_mutation()
-                    && !backend.facade.is_profile_journal_blocked();
+                let allow_runtime =
+                    backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
                 let packets = if allow_runtime {
                     backend.drain_cooler_commands()
                 } else {
@@ -3073,8 +3064,8 @@ pub async fn run_water_cooler_ble_loop(
                                 }
                             }
                         }
-                        let runtime_allowed = backend.allows_runtime_mutation()
-                            && !backend.facade.is_profile_journal_blocked();
+                        let runtime_allowed =
+                            backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
                         let emergency_only_allowed = !runtime_allowed
                             && is_emergency_wc_packet(&pkt)
                             && (backend.thermal_watchdog_fenced.load(Ordering::SeqCst)
@@ -3137,7 +3128,7 @@ pub async fn run_water_cooler_ble_loop(
             backoff_idx = 0;
             let base = Duration::from_millis(BLE_BACKOFF_MS[0]);
             let allow_runtime_sleep =
-                backend.allows_runtime_mutation() && !backend.facade.is_profile_journal_blocked();
+                backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
             if active_session.is_some() {
                 let cooler = backend.lock_mutex(&backend.cooler_controller);
                 if cooler.pending_len() > 0

@@ -313,7 +313,7 @@ impl LiveUccdBackend {
         }
         // #57 (C05 / M16.TRANS): Fail closed on all live profile mutations when startup journal
         // replay detected corruption, incompatible schema, or unresolved transactions.
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             warn!(
                 profile_id = %profile.id,
                 "Profile apply blocked: durable TxJournal recovery required or durability_unknown"
@@ -629,7 +629,7 @@ impl LiveUccdBackend {
                             if self.write_aborted_by_shutdown() || !lifecycle_ok {
                                 return ApplyOutcome::Failed;
                             }
-                            if self.facade.is_profile_journal_blocked() {
+                            if self.is_tx_journal_blocked() {
                                 return ApplyOutcome::OutcomeUnknown;
                             }
                             if !self.is_vendor_unsupported() {
@@ -730,7 +730,7 @@ impl LiveUccdBackend {
                                     ApplyOutcome::Failed
                                 };
                             }
-                            if self.facade.is_profile_journal_blocked() {
+                            if self.is_tx_journal_blocked() {
                                 return ApplyOutcome::OutcomeUnknown;
                             }
                             if let Some(slot) = deleted_profile_name_out.as_deref_mut() {
@@ -779,7 +779,7 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown() || !lifecycle_ok {
                     return ApplyOutcome::Failed;
                 }
-                if self.facade.is_profile_journal_blocked() {
+                if self.is_tx_journal_blocked() {
                     return ApplyOutcome::OutcomeUnknown;
                 }
                 if !matches!(
@@ -877,7 +877,7 @@ impl LiveUccdBackend {
                             ApplyOutcome::Failed
                         };
                     }
-                    if self.facade.is_profile_journal_blocked() {
+                    if self.is_tx_journal_blocked() {
                         return ApplyOutcome::OutcomeUnknown;
                     }
                     if let Some(slot) = deleted_profile_name_out.as_deref_mut() {
@@ -2375,7 +2375,103 @@ impl LiveUccdBackend {
                 return outcome;
             }
             let cpu_seq_drifted = self.cpu_write_seq.load(Ordering::SeqCst) != post_phase1_cpu_seq;
-            if cpu_seq_drifted {
+            let collect_unmanaged_cpu_restores =
+                |managed: &std::collections::HashSet<std::path::PathBuf>,
+                 already_handled: &std::collections::HashSet<std::path::PathBuf>|
+                 -> (Vec<(std::path::PathBuf, String)>, Vec<std::path::PathBuf>) {
+                    let candidates: Vec<(std::path::PathBuf, String)> = {
+                        let inflight = self.lock_mutex(&self.in_flight_cpu_baselines);
+                        let mut earliest: std::collections::HashMap<
+                            std::path::PathBuf,
+                            (u64, String),
+                        > = std::collections::HashMap::new();
+                        for (id, path, prev) in inflight.iter() {
+                            if *id != tx_id
+                                && !managed.contains(path)
+                                && !already_handled.contains(path)
+                            {
+                                earliest
+                                    .entry(path.clone())
+                                    .and_modify(|cur| {
+                                        if *id < cur.0 {
+                                            *cur = (*id, prev.clone());
+                                        }
+                                    })
+                                    .or_insert_with(|| (*id, prev.clone()));
+                            }
+                        }
+                        earliest
+                            .into_iter()
+                            .map(|(path, (_, prev))| (path, prev))
+                            .collect()
+                    };
+                    let onlining_dirs: std::collections::HashSet<std::path::PathBuf> = candidates
+                        .iter()
+                        .filter_map(|(path, prev)| {
+                            (path.file_name().and_then(|n| n.to_str()) == Some("online")
+                                && prev.trim() == "1")
+                                .then(|| path.parent().map(std::path::Path::to_path_buf))
+                                .flatten()
+                        })
+                        .collect();
+                    let mut to_restore = Vec::new();
+                    let mut skipped_offline = Vec::new();
+                    for (path, prev) in candidates {
+                        let is_cpufreq = path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            == Some("cpufreq");
+                        let cpu_is_offline = is_cpufreq
+                            && path
+                                .parent()
+                                .and_then(|p| p.parent())
+                                .is_some_and(|cpu_dir| {
+                                    !onlining_dirs.contains(cpu_dir)
+                                        && self
+                                            .sysfs
+                                            .read(&cpu_dir.join("online"))
+                                            .is_ok_and(|v| v.trim() == "0")
+                                });
+                        if cpu_is_offline {
+                            skipped_offline.push(path);
+                        } else {
+                            to_restore.push((path, prev));
+                        }
+                    }
+                    (to_restore, skipped_offline)
+                };
+            let mut restored_any_governor = false;
+            if cpu_seq_drifted || has_other_in_flight_tx {
+                // Restore unmanaged CPU baselines (e.g. a competing `performance` governor)
+                // BEFORE re-applying managed CPU settings so managed EPP writes do not hit EBUSY.
+                let (unmanaged_restores, _) = collect_unmanaged_cpu_restores(
+                    &cpu_managed_paths,
+                    &restored_unmanaged_cpu_paths,
+                );
+                if !unmanaged_restores.is_empty() {
+                    restored_any_governor = unmanaged_restores.iter().any(|(path, _)| {
+                        path.file_name().and_then(|n| n.to_str()) == Some("scaling_governor")
+                    });
+                    for (path, _) in &unmanaged_restores {
+                        restored_unmanaged_cpu_paths.insert(path.clone());
+                    }
+                    if !self.rollback_cpu_writes(unmanaged_restores) {
+                        warn!(
+                            profile_id = %profile.id,
+                            "Phase 3 unmanaged CPU baseline restoration failed; rolling back under hw_reconcile_lock"
+                        );
+                        return self.rollback_phase3_error_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        );
+                    }
+                }
+            }
+            if cpu_seq_drifted || restored_any_governor {
                 match self.apply_cpu_settings_deferred_rollback(profile, Some(tx_id)) {
                     Ok(res) => {
                         cpu_fully_applied = res.fully_applied;
@@ -2407,28 +2503,16 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if cpu_seq_drifted || has_other_in_flight_tx {
-                let unmanaged_restores: Vec<(std::path::PathBuf, String)> = {
-                    let inflight = self.lock_mutex(&self.in_flight_cpu_baselines);
-                    let mut earliest: std::collections::HashMap<std::path::PathBuf, (u64, String)> =
-                        std::collections::HashMap::new();
-                    for (id, path, prev) in inflight.iter() {
-                        if *id != tx_id && !cpu_managed_paths.contains(path) {
-                            earliest
-                                .entry(path.clone())
-                                .and_modify(|cur| {
-                                    if *id < cur.0 {
-                                        *cur = (*id, prev.clone());
-                                    }
-                                })
-                                .or_insert_with(|| (*id, prev.clone()));
-                        }
-                    }
-                    earliest
-                        .into_iter()
-                        .map(|(path, (_, prev))| (path, prev))
-                        .collect()
-                };
+            if cpu_seq_drifted || restored_any_governor || has_other_in_flight_tx {
+                // Second pass: restore any unmanaged cpufreq baselines on cores newly brought
+                // online above, and mark remaining offlined-core cpufreq paths for commit pruning.
+                let (unmanaged_restores, skipped_offline) = collect_unmanaged_cpu_restores(
+                    &cpu_managed_paths,
+                    &restored_unmanaged_cpu_paths,
+                );
+                for path in skipped_offline {
+                    restored_unmanaged_cpu_paths.insert(path);
+                }
                 if !unmanaged_restores.is_empty() {
                     for (path, _) in &unmanaged_restores {
                         restored_unmanaged_cpu_paths.insert(path.clone());
@@ -2436,7 +2520,7 @@ impl LiveUccdBackend {
                     if !self.rollback_cpu_writes(unmanaged_restores) {
                         warn!(
                             profile_id = %profile.id,
-                            "Phase 3 unmanaged CPU baseline restoration failed; rolling back under hw_reconcile_lock"
+                            "Phase 3 post-apply unmanaged CPU baseline restoration failed; rolling back under hw_reconcile_lock"
                         );
                         return self.rollback_phase3_error_locked(
                             allow_during_resume,
@@ -2804,7 +2888,7 @@ impl LiveUccdBackend {
             // C05 (#57 / #76): Re-check latched journal durability fence under `hw_reconcile_lock`
             // so a concurrent in-flight transaction cannot commit after another transaction already
             // latched `journal_recovery_blocked` / `durability_unknown`.
-            if self.facade.is_profile_journal_blocked() {
+            if self.is_tx_journal_blocked() {
                 drop(cfg_mgr_guard);
                 return ApplyOutcome::OutcomeUnknown;
             }
@@ -3576,7 +3660,7 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || !lifecycle_allows()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return false;
         }
@@ -3734,7 +3818,7 @@ impl LiveUccdBackend {
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
                     || !lifecycle_allows()
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                 {
                     break;
                 }
@@ -3982,7 +4066,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !lifecycle_allows()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return applied_profile_now;
         }
@@ -4021,7 +4105,7 @@ impl LiveUccdBackend {
             let hard_abort = self.write_aborted_by_shutdown()
                 || self.is_ec_poisoned()
                 || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
                 || self.facade.arbiter().p0_latch_active()
                 || matches!(
                     self.facade.arbiter().ownership(),
@@ -4061,7 +4145,7 @@ impl LiveUccdBackend {
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
                     || !lifecycle_allows()
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                 {
                     *self.lock_mutex(&self.last_power_device_revision) =
                         prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
@@ -4080,7 +4164,7 @@ impl LiveUccdBackend {
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
                     || !lifecycle_allows()
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                     || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
                 {
                     return applied_profile_now;
@@ -4090,7 +4174,7 @@ impl LiveUccdBackend {
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
                     || !lifecycle_allows()
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                     || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
                 {
                     return applied_profile_now;
@@ -4134,7 +4218,7 @@ impl LiveUccdBackend {
     }
 
     fn sync_saved_profile_wc_flag(&self, wc_on: bool, prev_enabled: bool) {
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return;
         }
         let mut new_enabled = prev_enabled;
@@ -4144,7 +4228,7 @@ impl LiveUccdBackend {
                 Some(())
             },
             || {
-                if self.facade.is_profile_journal_blocked() {
+                if self.is_tx_journal_blocked() {
                     return;
                 }
                 self.water_cooler_user_disabled
@@ -4157,10 +4241,7 @@ impl LiveUccdBackend {
                 };
             },
         );
-        if committed.is_some()
-            && !self.facade.is_profile_journal_blocked()
-            && new_enabled != prev_enabled
-        {
+        if committed.is_some() && !self.is_tx_journal_blocked() && new_enabled != prev_enabled {
             self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                 status: if new_enabled { "enabled" } else { "disabled" }.to_string(),
             });
@@ -4175,7 +4256,7 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || profile_json.len() > MAX_PROFILE_JSON_BYTES
         {
             return false;
@@ -4283,7 +4364,7 @@ impl LiveUccdBackend {
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || !self.allows_runtime_mutation()
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
             {
                 return false;
             }
@@ -4309,7 +4390,7 @@ impl LiveUccdBackend {
                     Some(())
                 })
                 .is_some();
-            return persisted && !self.facade.is_profile_journal_blocked();
+            return persisted && !self.is_tx_journal_blocked();
         }
         false
     }
@@ -4321,7 +4402,7 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return (false, false);
         }
@@ -4409,7 +4490,7 @@ impl LiveUccdBackend {
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || !self.allows_runtime_mutation()
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
             {
                 return (false, false);
             }
@@ -4425,7 +4506,7 @@ impl LiveUccdBackend {
                 }
                 Some(removed.name)
             });
-            if self.facade.is_profile_journal_blocked() {
+            if self.is_tx_journal_blocked() {
                 return (false, false);
             }
             if let Some(removed_name) = removed_name {
@@ -4670,7 +4751,7 @@ impl DurableProfileJournalGuard<'_> {
             false
         } else {
             // Unconditionally decrement the in-flight counter; preservation of unresolved
-            // crash-recovery records is guaranteed by `!self.facade.is_profile_journal_blocked()`
+            // crash-recovery records is guaranteed by `!self.is_tx_journal_blocked()`
             // and `r.unresolved_tx_ids.is_empty()` inside `replay_and_recover()`.
             if self.in_flight_counted {
                 io_state.0 = io_state.0.saturating_sub(1);

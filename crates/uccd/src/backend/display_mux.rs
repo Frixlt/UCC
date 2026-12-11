@@ -929,7 +929,7 @@ impl LiveUccdBackend {
             && !self.is_ec_poisoned()
             && !self.write_aborted_by_shutdown()
             && !self.cooler_suspending.load(Ordering::SeqCst)
-            && !self.facade.is_profile_journal_blocked()
+            && !self.is_tx_journal_blocked()
             && self.allows_runtime_mutation()
             && self.platform.is_available();
         let mux_res = if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
@@ -993,7 +993,7 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return false;
         }
@@ -1018,7 +1018,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return false;
         }

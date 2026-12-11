@@ -395,7 +395,7 @@ impl DbusWatcherState {
 struct FacadeAtomics {
     next_correlation_id: AtomicU64,
     session_epoch: AtomicU64,
-    journal_recovery_blocked: AtomicBool,
+    journal_recovery_blocked: Arc<AtomicBool>,
     degraded_run_epoch: AtomicU64,
     reconciled_epoch: AtomicU64,
     pending_degraded_starts: std::sync::atomic::AtomicUsize,
@@ -497,12 +497,16 @@ impl UccdFacade {
             Arc::clone(&state_store),
             ucc_daemon_core::lifecycle::MAX_P0_TIMEOUT,
         ));
+        let journal_recovery_blocked = Arc::new(AtomicBool::new(false));
         let cancel_arbiter = Arc::clone(&arbiter);
         let cancel_state = Arc::clone(&state_store);
+        let cancel_journal_blocked = Arc::clone(&journal_recovery_blocked);
         let tx_engine = Arc::new(
             ProfileTxEngine::new(Arc::clone(&state_store), journal).with_cancel_check(Arc::new(
                 move || {
-                    cancel_arbiter.p0_latch_active()
+                    cancel_journal_blocked.load(Ordering::Acquire)
+                        || cancel_state.load().applied.durability_unknown
+                        || cancel_arbiter.p0_latch_active()
                         || matches!(
                             cancel_arbiter.ownership(),
                             ucc_contracts::OwnershipState::Fenced(_)
@@ -528,6 +532,7 @@ impl UccdFacade {
         let blocked = post_replay.applied.durability_unknown
             || (post_replay.applied.mode_reapply_pending
                 && post_replay.transition_status == TransitionStatus::Unknown);
+        journal_recovery_blocked.store(blocked, Ordering::Release);
         Self {
             state_store,
             lease_manager,
@@ -543,7 +548,7 @@ impl UccdFacade {
             atomics: FacadeAtomics {
                 next_correlation_id: AtomicU64::new(1),
                 session_epoch: AtomicU64::new(1),
-                journal_recovery_blocked: AtomicBool::new(blocked),
+                journal_recovery_blocked,
                 degraded_run_epoch: AtomicU64::new(0),
                 reconciled_epoch: AtomicU64::new(0),
                 pending_degraded_starts: std::sync::atomic::AtomicUsize::new(0),
@@ -604,11 +609,12 @@ impl UccdFacade {
         self.atomics
             .journal_recovery_blocked
             .store(true, Ordering::Release);
-        self.state_store.commit_transition(|st| {
+        let (rev, _) = self.state_store.commit_transition(|st| {
             st.applied.durability_unknown = true;
             st.applied.mode_reapply_pending = true;
             st.mark_unknown_outcome();
         });
+        self.event_bus.notify_stream(rev);
     }
 
     /// Returns `true` when startup journal recovery failed (`durability_unknown`) or left
@@ -2100,7 +2106,14 @@ impl UccdFacade {
                 detail: "Profile transaction blocked: journal durability unknown or unresolved recovery pending".to_string(),
             };
         }
-        self.tx_engine.execute(req, persist_fn)
+        self.tx_engine.execute(req, || {
+            if self.is_profile_journal_blocked() {
+                return ucc_daemon_core::PersistOutcome::RecoveryRequired {
+                    reason: "Profile transaction blocked: journal durability unknown or unresolved recovery pending".to_string(),
+                };
+            }
+            persist_fn()
+        })
     }
 
     /// Returns a reference to the underlying `DeterministicClock`.

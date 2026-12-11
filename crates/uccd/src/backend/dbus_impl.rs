@@ -180,7 +180,7 @@ impl LiveUccdBackend {
 
     pub(super) fn set_sensor_data_collection_status_impl(&self, status: bool) -> bool {
         if self
-            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_err()
         {
             return false;
@@ -189,7 +189,7 @@ impl LiveUccdBackend {
             return false;
         };
         if self
-            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_err()
         {
             return false;
@@ -210,7 +210,7 @@ impl LiveUccdBackend {
             },
         )
         .is_some()
-            && !self.facade.is_profile_journal_blocked()
+            && !self.is_tx_journal_blocked()
     }
 
     pub(super) fn set_mode_button_action_impl(&self, action: &str) -> bool {
@@ -297,7 +297,7 @@ impl LiveUccdBackend {
             }
             return false;
         }
-        !self.facade.is_profile_journal_blocked()
+        !self.is_tx_journal_blocked()
     }
 
     pub(super) fn get_hotkey_actions_json_impl(&self) -> String {
@@ -423,7 +423,7 @@ impl LiveUccdBackend {
                 }
                 return false;
             }
-            return !self.facade.is_profile_journal_blocked();
+            return !self.is_tx_journal_blocked();
         }
 
         self.update_settings(|s| {
@@ -440,7 +440,7 @@ impl LiveUccdBackend {
             Some(())
         })
         .is_some()
-            && !self.facade.is_profile_journal_blocked()
+            && !self.is_tx_journal_blocked()
     }
 }
 
@@ -744,7 +744,7 @@ impl UccdBackend for LiveUccdBackend {
                     *base = enabled;
                 }
             }
-            if self.facade.is_profile_journal_blocked() {
+            if self.is_tx_journal_blocked() {
                 return false;
             }
             if changed {
@@ -1171,7 +1171,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_active_profile(&self, id: &str) -> bool {
-        if !self.allows_runtime_mutation()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
             || self.facade.active_temp_profile_lease_target().is_some()
         {
             return false;
@@ -1223,7 +1225,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn apply_profile(&self, profile_json: &str) -> bool {
-        if !self.allows_runtime_mutation()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
             || self.facade.active_temp_profile_lease_target().is_some()
         {
             return false;
@@ -1547,7 +1551,7 @@ impl UccdBackend for LiveUccdBackend {
             if profile_id.trim().is_empty() {
                 let cleared = self
                     .update_settings(|s| {
-                        if self.facade.is_profile_journal_blocked()
+                        if self.is_tx_journal_blocked()
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || !self.allows_runtime_mutation()
                         {
@@ -1572,7 +1576,7 @@ impl UccdBackend for LiveUccdBackend {
                         self.notify_power_event();
                     }
                 }
-                return cleared && !self.facade.is_profile_journal_blocked();
+                return cleared && !self.is_tx_journal_blocked();
             }
             let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             for _ in 0..3 {
@@ -1608,7 +1612,7 @@ impl UccdBackend for LiveUccdBackend {
                 } else {
                     let updated = self
                         .update_settings(|s| {
-                            if self.facade.is_profile_journal_blocked()
+                            if self.is_tx_journal_blocked()
                                 || self.cooler_suspending.load(Ordering::SeqCst)
                                 || !self.allows_runtime_mutation()
                                 || !s.profiles.contains_key(&prof.id)
@@ -1626,7 +1630,7 @@ impl UccdBackend for LiveUccdBackend {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                         self.notify_power_event();
                     }
-                    return updated && !self.facade.is_profile_journal_blocked();
+                    return updated && !self.is_tx_journal_blocked();
                 }
             }
             false
@@ -1737,7 +1741,7 @@ impl UccdBackend for LiveUccdBackend {
                 } else {
                     let updated = self
                         .update_settings(|s| {
-                            if self.facade.is_profile_journal_blocked()
+                            if self.is_tx_journal_blocked()
                                 || self.cooler_suspending.load(Ordering::SeqCst)
                                 || !self.allows_runtime_mutation()
                                 || updates.iter().any(|(_, prof_id)| {
@@ -1771,7 +1775,7 @@ impl UccdBackend for LiveUccdBackend {
                             self.notify_power_event();
                         }
                     }
-                    return updated && !self.facade.is_profile_journal_blocked();
+                    return updated && !self.is_tx_journal_blocked();
                 }
             }
             false
@@ -1986,7 +1990,7 @@ impl UccdBackend for LiveUccdBackend {
                 },
             )
             .is_some();
-        if deleted && !self.facade.is_profile_journal_blocked() {
+        if deleted && !self.is_tx_journal_blocked() {
             if let Some((ref prof, commit_epoch)) = updated_active_after_delete {
                 if self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch {
                     self.emit_profile_changed(prof);
@@ -2528,7 +2532,7 @@ impl UccdBackend for LiveUccdBackend {
                 }
                 self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
             }
-            if self.facade.is_profile_journal_blocked() {
+            if self.is_tx_journal_blocked() {
                 return Err("Fn-Lock settings durability uncertain".to_string());
             }
             Ok(())
@@ -2539,7 +2543,7 @@ impl UccdBackend for LiveUccdBackend {
     fn set_sensor_data_collection_status(&self, status: bool) -> Result<(), String> {
         if self.set_sensor_data_collection_status_impl(status) {
             Ok(())
-        } else if let Err(msg) = self.check_mutation_gate(MutationGatePolicy::PreLock) {
+        } else if let Err(msg) = self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal) {
             Err(msg.to_string())
         } else {
             Err("Failed to persist sensor data collection status".to_string())
@@ -2551,12 +2555,12 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_dgpu_d0_metrics(&self, status: bool) -> Result<(), String> {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .map_err(str::to_string)?;
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Err("Daemon shutting down".to_string());
         };
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .map_err(str::to_string)?;
         if self
             .update_settings_with_commit(
@@ -2578,7 +2582,7 @@ impl UccdBackend for LiveUccdBackend {
         {
             return Err("Failed to persist dGPU D0 metrics setting".to_string());
         }
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return Err("dGPU D0 metrics settings durability uncertain".to_string());
         }
         Ok(())
@@ -2750,7 +2754,7 @@ impl UccdBackend for LiveUccdBackend {
                     (prev, active.clone())
                 };
                 self.sync_latest_committed_profile(&updated);
-                if self.facade.is_profile_journal_blocked() {
+                if self.is_tx_journal_blocked() {
                     return false;
                 }
                 if prev_profile_enabled != enable {
@@ -2897,12 +2901,12 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_monitor_history_horizon(&self, seconds: i32) -> Result<(), String> {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .map_err(str::to_string)?;
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Err("Daemon shutting down".to_string());
         };
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .map_err(str::to_string)?;
         let clamped = seconds.clamp(
             MetricsHistoryStore::MIN_HORIZON_S,
@@ -2927,7 +2931,7 @@ impl UccdBackend for LiveUccdBackend {
         {
             return Err("Failed to persist monitor history horizon".to_string());
         }
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return Err("Monitor history horizon settings durability uncertain".to_string());
         }
         Ok(())
@@ -3629,7 +3633,10 @@ impl LiveUccdBackend {
         } else {
             self.allows_runtime_mutation()
         };
-        if !allowed || (!from_lease && self.facade.active_temp_profile_lease_target().is_some()) {
+        if !allowed
+            || self.is_tx_journal_blocked()
+            || (!from_lease && self.facade.active_temp_profile_lease_target().is_some())
+        {
             return false;
         }
         let exec = || -> bool {
@@ -3670,7 +3677,7 @@ impl LiveUccdBackend {
                         if self.write_aborted_by_shutdown()
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || !still_allowed
-                            || self.facade.is_profile_journal_blocked()
+                            || self.is_tx_journal_blocked()
                             || self.facade.active_temp_profile_lease_target().is_some()
                         {
                             return false;
@@ -4075,7 +4082,7 @@ impl LiveUccdBackend {
             .to_string();
         let mut validation_err: Option<ActionError> = None;
         let persisted = self.update_settings(|s| {
-            if self.facade.is_profile_journal_blocked()
+            if self.is_tx_journal_blocked()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.allows_runtime_mutation()
             {
@@ -4102,7 +4109,7 @@ impl LiveUccdBackend {
             return Err(err);
         }
         match persisted {
-            Some(persisted_id) if !self.facade.is_profile_journal_blocked() => {
+            Some(persisted_id) if !self.is_tx_journal_blocked() => {
                 Ok(serde_json::json!({ "profile_id": persisted_id }))
             }
             _ => Err(ActionError::retryable(
@@ -4153,7 +4160,7 @@ impl LiveUccdBackend {
         use ucc_contracts::{ActionError, ActionErrorCode, CoreCommand};
 
         let is_profile_cmd = Self::is_profile_core_command(cmd);
-        if is_profile_cmd && self.facade.is_profile_journal_blocked() {
+        if is_profile_cmd && self.is_tx_journal_blocked() {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "profile journal recovery blocks mutations until reconciled",
@@ -4347,7 +4354,7 @@ impl LiveUccdBackend {
             }
         }?;
 
-        if is_profile_cmd && self.facade.is_profile_journal_blocked() {
+        if is_profile_cmd && self.is_tx_journal_blocked() {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "settings durability uncertain",

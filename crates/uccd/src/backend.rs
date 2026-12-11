@@ -1634,7 +1634,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.allows_runtime_resume_reconcile()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return;
         }
@@ -1712,14 +1712,14 @@ impl LiveUccdBackend {
                     code = format_args!("0x{:04x}", raw_evt.code),
                     "EC DC adapter change event received; restoring charging state and reconciling power profile"
                 );
-                if self.allows_runtime_mutation() && !self.facade.is_profile_journal_blocked() {
+                if self.allows_runtime_mutation() && !self.is_tx_journal_blocked() {
                     self.restore_usb_sleep_charging_from_settings();
                 }
                 self.invalidate_power_supply_cache();
                 let applied_profile = self.reconcile_power_state_checked(true, false);
                 if !applied_profile
                     && self.allows_runtime_mutation()
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                 {
                     let active = self.read_rw(&self.active_profile).clone();
                     self.apply_charging_settings_for_profile(&active);
@@ -1741,12 +1741,16 @@ impl LiveUccdBackend {
                 self.sync_fan_state_from_ec();
             }
             "sync_fn_lock_from_ec" => {
-                if !self.is_vendor_unsupported() && self.allows_runtime_mutation() {
+                if !self.is_vendor_unsupported()
+                    && self.allows_runtime_mutation()
+                    && !self.is_tx_journal_blocked()
+                {
                     let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
                     if self.write_aborted_by_shutdown()
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
                         || !self.allows_runtime_mutation()
+                        || self.is_tx_journal_blocked()
                     {
                         return;
                     }
@@ -1829,7 +1833,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.allows_runtime_resume_reconcile()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || (skip_if_client_mutated
                 && self
                     .client_mutated_usb_sleep_charging
@@ -1899,7 +1903,7 @@ impl LiveUccdBackend {
                 if ucc_config::is_read_only_preview()
                     || self.write_aborted_by_shutdown()
                     || !self.allows_runtime_mutation()
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                 {
                     return;
                 }
@@ -1910,7 +1914,7 @@ impl LiveUccdBackend {
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || self.is_ec_poisoned()
                             || !self.allows_runtime_mutation()
-                            || self.facade.is_profile_journal_blocked()
+                            || self.is_tx_journal_blocked()
                         {
                             return;
                         }
@@ -2020,7 +2024,7 @@ impl LiveUccdBackend {
                 && !self.write_aborted_by_shutdown()
                 && !self.is_vendor_unsupported()
                 && self.allows_runtime_mutation()
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
                 && self.platform.is_available()
             {
                 let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -2028,7 +2032,7 @@ impl LiveUccdBackend {
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
                     || !self.allows_runtime_mutation()
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                 {
                     return;
                 }
@@ -2119,13 +2123,13 @@ impl LiveUccdBackend {
                         && !self.is_vendor_unsupported()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.allows_runtime_mutation()
-                        && !self.facade.is_profile_journal_blocked()
+                        && !self.is_tx_journal_blocked()
                     {
                         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
                         if self.write_aborted_by_shutdown()
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || !self.allows_runtime_mutation()
-                            || self.facade.is_profile_journal_blocked()
+                            || self.is_tx_journal_blocked()
                         {
                             return;
                         }
@@ -2173,7 +2177,7 @@ impl LiveUccdBackend {
                     && !self.write_aborted_by_shutdown()
                     && !self.is_vendor_unsupported()
                     && self.allows_runtime_mutation()
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                     && self.platform.is_available()
                 {
                     let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -2181,7 +2185,7 @@ impl LiveUccdBackend {
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
                         || !self.allows_runtime_mutation()
-                        || self.facade.is_profile_journal_blocked()
+                        || self.is_tx_journal_blocked()
                     {
                         return;
                     }
@@ -2199,7 +2203,7 @@ impl LiveUccdBackend {
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
                         || !self.allows_runtime_mutation()
-                        || self.facade.is_profile_journal_blocked()
+                        || self.is_tx_journal_blocked()
                     {
                         return;
                     }
@@ -2568,9 +2572,9 @@ impl LiveUccdBackend {
     /// has not yet completed.
     #[must_use]
     pub(crate) fn is_tx_journal_blocked(&self) -> bool {
-        self.facade.is_profile_journal_blocked()
-            || (!ucc_config::is_read_only_preview()
-                && !self.startup_tx_journal_recovered.load(Ordering::Acquire))
+        (!ucc_config::is_read_only_preview()
+            && !self.startup_tx_journal_recovered.load(Ordering::Acquire))
+            || self.facade.is_profile_journal_blocked()
     }
 
     /// Evaluates the centralized SSOT mutation gate for `policy` (`RC-1`, `R5`).
@@ -2856,24 +2860,15 @@ impl LiveUccdBackend {
     /// Applies saved lighting, initial profile, charging settings, wakeup policy, and fan control
     /// AFTER exclusive D-Bus name ownership. Runs strictly passive when `DeviceVendor::Unsupported`.
     pub fn activate_hardware(&self) {
-        struct ActivationPendingGuard<'a>(&'a LiveUccdBackend);
-        impl Drop for ActivationPendingGuard<'_> {
-            fn drop(&mut self) {
-                if self.0.was_hardware_activated()
-                    && !self.0.shutting_down.load(Ordering::SeqCst)
-                    && !self.0.cooler_suspending.load(Ordering::SeqCst)
-                {
-                    self.0.set_activation_pending(false);
-                }
-            }
-        }
-        let _activation_guard = ActivationPendingGuard(self);
         let total_started = self.clock.now();
         let should_abort = || {
             self.shutting_down.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)
         };
         if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
+            if !ucc_config::is_read_only_preview() && !should_abort() {
+                self.ensure_startup_tx_journal_recovered();
+            }
             self.hardware_activated.store(true, Ordering::SeqCst);
             if !should_abort() && !self.is_prime_degraded() && !self.is_telemetry_poll_in_flight() {
                 self.prime_read_only();
@@ -2980,7 +2975,7 @@ impl LiveUccdBackend {
                         && kb.is_available()
                         && !should_abort()
                         && !self.is_ec_poisoned()
-                        && !self.facade.is_profile_journal_blocked()
+                        && !self.is_tx_journal_blocked()
                     {
                         let _ = kb.apply_states(states);
                     }
@@ -3011,7 +3006,7 @@ impl LiveUccdBackend {
                     || self.lightbar_commit_seq.load(Ordering::SeqCst) > 0
                 {
                     // Client already mutated lightbar after activation_pending cleared.
-                } else if self.is_ec_poisoned() || self.facade.is_profile_journal_blocked() {
+                } else if self.is_ec_poisoned() || self.is_tx_journal_blocked() {
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                 } else {
                     let _ = lb.configure(lb_cfg);
@@ -3025,7 +3020,7 @@ impl LiveUccdBackend {
         }
 
         let wakeup_started = self.clock.now();
-        if !self.facade.is_profile_journal_blocked()
+        if !self.is_tx_journal_blocked()
             && !self.client_mutated_power_devices.load(Ordering::SeqCst)
         {
             let pd_val = self.read_rw(&self.settings).power_devices.clone();
@@ -3500,7 +3495,7 @@ impl LiveUccdBackend {
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return;
         }
@@ -3980,7 +3975,7 @@ impl LiveUccdBackend {
             && !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
             && !self.is_ec_poisoned()
-            && !self.facade.is_profile_journal_blocked()
+            && !self.is_tx_journal_blocked()
             && !self.cooler_suspending.load(Ordering::SeqCst)
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch
         {
@@ -3988,7 +3983,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.is_ec_poisoned()
                 || !self.allows_runtime_resume_reconcile()
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.sleep_epoch.load(Ordering::SeqCst) != epoch
             {
@@ -3996,7 +3991,7 @@ impl LiveUccdBackend {
                 if !self.allows_runtime_resume_reconcile()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                 {
@@ -4031,7 +4026,7 @@ impl LiveUccdBackend {
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                 {
@@ -4039,7 +4034,7 @@ impl LiveUccdBackend {
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
                         && self.allows_runtime_resume_reconcile()
-                        && !self.facade.is_profile_journal_blocked()
+                        && !self.is_tx_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                     {
@@ -4053,7 +4048,7 @@ impl LiveUccdBackend {
                     } else if !self.allows_runtime_resume_reconcile()
                         && !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
-                        && !self.facade.is_profile_journal_blocked()
+                        && !self.is_tx_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                     {
@@ -4264,7 +4259,7 @@ impl LiveUccdBackend {
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                 {
@@ -4272,7 +4267,7 @@ impl LiveUccdBackend {
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
                         && self.allows_runtime_resume_reconcile()
-                        && !self.facade.is_profile_journal_blocked()
+                        && !self.is_tx_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                         && !self.is_lid_closed()
@@ -4318,7 +4313,7 @@ impl LiveUccdBackend {
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                 {
@@ -4326,7 +4321,7 @@ impl LiveUccdBackend {
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
                         && self.allows_runtime_resume_reconcile()
-                        && !self.facade.is_profile_journal_blocked()
+                        && !self.is_tx_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                         && !self.is_lid_closed()
@@ -4374,7 +4369,7 @@ impl LiveUccdBackend {
                 && !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-                && !self.facade.is_profile_journal_blocked()
+                && !self.is_tx_journal_blocked()
             {
                 self.replay_active_cooler_profile();
             }
@@ -4398,7 +4393,7 @@ impl LiveUccdBackend {
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                 {
-                    if self.allows_runtime_mutation() && !self.facade.is_profile_journal_blocked() {
+                    if self.allows_runtime_mutation() && !self.is_tx_journal_blocked() {
                         let active = self.read_rw(&self.active_profile).clone();
                         self.apply_charging_settings_for_profile(&active);
                     }
@@ -4427,7 +4422,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.allows_runtime_resume_reconcile()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || (skip_if_client_mutated && self.client_mutated_fn_lock.load(Ordering::SeqCst))
         {
             return;

@@ -1510,7 +1510,7 @@ impl LiveUccdBackend {
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return false;
         }
@@ -1526,7 +1526,7 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || !self.allows_runtime_mutation()
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                 {
                     // R17-R7-P1: If we superseded an earlier in-flight writer and cannot reconcile
                     // hardware due to lifecycle/journal gating, latch PartialDegraded so hardware
@@ -1719,7 +1719,7 @@ impl LiveUccdBackend {
                 }
                 if !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                     && self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
                     && field_seq.seq.load(Ordering::SeqCst) == my_seq
                 {
@@ -1765,7 +1765,7 @@ impl LiveUccdBackend {
                         needs_degraded = true;
                     }
                 }
-                !self.facade.is_profile_journal_blocked()
+                !self.is_tx_journal_blocked()
             }
         }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
         if needs_degraded {
@@ -1785,7 +1785,7 @@ impl LiveUccdBackend {
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return false;
         }
@@ -1802,7 +1802,7 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || !self.allows_runtime_mutation()
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                 {
                     if in_flight.had_prior_in_flight()
                         && !self.write_aborted_by_shutdown()
@@ -1959,7 +1959,7 @@ impl LiveUccdBackend {
                 }
                 if !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                     && self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
                     && field_seq.seq.load(Ordering::SeqCst) == my_seq
                 {
@@ -2005,7 +2005,7 @@ impl LiveUccdBackend {
                         needs_degraded = true;
                     }
                 }
-                !self.facade.is_profile_journal_blocked()
+                !self.is_tx_journal_blocked()
             }
         }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
         if needs_degraded {
@@ -2029,7 +2029,7 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || !self.allows_runtime_resume_reconcile()
         {
             return;
@@ -2158,7 +2158,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return false;
         }
@@ -2179,7 +2179,7 @@ impl LiveUccdBackend {
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
                     || !self.allows_runtime_mutation()
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                 {
                     if in_flight.had_prior_in_flight()
                         && !self.write_aborted_by_shutdown()
@@ -2224,7 +2224,7 @@ impl LiveUccdBackend {
                     && field_seq.seq.load(Ordering::SeqCst) == my_seq
                     && !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.facade.is_profile_journal_blocked()
+                    && !self.is_tx_journal_blocked()
                 {
                     if !self.allows_runtime_mutation() {
                         tracing::warn!(
@@ -2262,7 +2262,7 @@ impl LiveUccdBackend {
                             self.reconcile_platform_charging_profile(prev_hw, Some(my_seq));
                     }
                 }
-                !self.facade.is_profile_journal_blocked()
+                !self.is_tx_journal_blocked()
             }
         }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
         if needs_degraded {
@@ -2404,7 +2404,7 @@ impl LiveUccdBackend {
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || (sysfs_paths.is_none() && self.is_ec_poisoned())
                 || !self.allows_runtime_mutation()
-                || self.facade.is_profile_journal_blocked()
+                || self.is_tx_journal_blocked()
             {
                 return Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
@@ -2687,7 +2687,7 @@ impl LiveUccdBackend {
                                         ActionErrorCode::HardwareUnavailable,
                                         "failed to persist charge threshold pair",
                                     ))
-                                } else if self.facade.is_profile_journal_blocked() {
+                                } else if self.is_tx_journal_blocked() {
                                     Err(ActionError::retryable(
                                         ActionErrorCode::HardwareUnavailable,
                                         "charge threshold settings durability uncertain",
@@ -2708,7 +2708,7 @@ impl LiveUccdBackend {
                                             }))
                                         } else if !self.write_aborted_by_shutdown()
                                             && !self.cooler_suspending.load(Ordering::SeqCst)
-                                            && !self.facade.is_profile_journal_blocked()
+                                            && !self.is_tx_journal_blocked()
                                         {
                                             if !self.allows_runtime_mutation() {
                                                 tracing::warn!(
@@ -3145,7 +3145,7 @@ impl LiveUccdBackend {
                                     ActionErrorCode::HardwareUnavailable,
                                     "failed to persist charge threshold pair",
                                 ))
-                            } else if self.facade.is_profile_journal_blocked() {
+                            } else if self.is_tx_journal_blocked() {
                                 Err(ActionError::retryable(
                                     ActionErrorCode::HardwareUnavailable,
                                     "charge threshold settings durability uncertain",
@@ -3163,7 +3163,7 @@ impl LiveUccdBackend {
                                         && !end_sup
                                         && !self.write_aborted_by_shutdown()
                                         && !self.cooler_suspending.load(Ordering::SeqCst)
-                                        && !self.facade.is_profile_journal_blocked()
+                                        && !self.is_tx_journal_blocked()
                                     {
                                         if !self.allows_runtime_mutation() {
                                             degraded_rollback = Some(

@@ -184,7 +184,7 @@ impl LiveUccdBackend {
             || self.write_aborted_by_shutdown()
             || ucc_config::is_read_only_preview()
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return;
         }
@@ -252,7 +252,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
             || !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
             || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
         {
@@ -410,13 +410,13 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_nvidia_power_offset_impl(&self, offset: i32) -> bool {
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -424,7 +424,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.allows_runtime_mutation()
-            || self.facade.is_profile_journal_blocked()
+            || self.is_tx_journal_blocked()
         {
             return false;
         }
@@ -496,7 +496,7 @@ impl LiveUccdBackend {
             }
         }
         drop(_reconcile_guard);
-        if self.facade.is_profile_journal_blocked() {
+        if self.is_tx_journal_blocked() {
             return false;
         }
         self.emit_profile_changed(&updated);
