@@ -1153,7 +1153,8 @@ impl StandSession {
         let rule_id = self
             .runtime
             .faults
-            .add_rule(target_resource, point, kind, max_fires);
+            .try_add_rule(target_resource, point, kind, max_fires)
+            .map_err(StandUiError::InvalidFaultRule)?;
         self.commit_live_mutation_to_cursor();
         Ok(rule_id)
     }

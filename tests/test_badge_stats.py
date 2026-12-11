@@ -528,7 +528,8 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             json_path = Path(tmp) / "badge.json"
             badge_stats._write_json(json_path, low_spdx_badge)
-            self.assertEqual(stat.S_IMODE(json_path.stat().st_mode), 0o644)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(json_path.stat().st_mode), 0o644)
 
     def test_check_freshness_cli_missing_existing_meta(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1953,12 +1954,12 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 cmd, 0, stdout="a" * 40 + "\n", stderr=""
             )
 
+        expected_dir = str(Path("/tmp/fake-repo").resolve())
         with unittest.mock.patch("badge_stats.subprocess.run", side_effect=fake_run):
-            resolved = badge_stats._resolve_commit_sha("/tmp/fake-repo", "aaaaaaa")
+            resolved = badge_stats._resolve_commit_sha(expected_dir, "aaaaaaa")
         self.assertEqual(resolved, "a" * 40)
         self.assertEqual(len(captured), 1)
         self.assertIn("-c", captured[0])
-        expected_dir = str(Path("/tmp/fake-repo").resolve())
         self.assertIn(f"safe.directory={expected_dir}", captured[0])
 
 
@@ -2034,6 +2035,7 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
         stats = badge_stats.parse_dbus_interface(src)
         self.assertEqual(stats, badge_stats.DbusApiStats(methods=2, signals=1))
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink test")
     def test_r3_round24_check_freshness_rejects_live_symlink_and_oversized_file(self) -> None:
         import argparse
 

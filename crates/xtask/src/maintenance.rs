@@ -2455,12 +2455,7 @@ impl<'a> DeploymentManager<'a> {
                         if err.kind() == io::ErrorKind::CrossesDevices
                             || err.raw_os_error() == Some(18)
                         {
-                            let retired_tmp = backup.join(".retired-ucc-settings.tmp");
-                            if retired_tmp.exists() {
-                                fs::remove_dir_all(&retired_tmp).map_err(|e| {
-                                    format!("Failed clearing stale retired temp dir: {e}")
-                                })?;
-                            }
+                            let retired_tmp = crate::unique_temp_path(&retired);
                             if let Err(copy_err) = copy_dir_recursive(&settings_dir, &retired_tmp) {
                                 let _ = fs::remove_dir_all(&retired_tmp);
                                 return Err(copy_err);
@@ -2477,6 +2472,12 @@ impl<'a> DeploymentManager<'a> {
                             })?;
                             fs::remove_dir_all(&settings_dir).map_err(|e| {
                                 format!("Failed removing /etc/ucc after cross-device copy: {e}")
+                            })?;
+                            crate::sync_parent_dir(&settings_dir).map_err(|e| {
+                                format!(
+                                    "Failed syncing parent directory for {}: {e}",
+                                    settings_dir.display()
+                                )
                             })?;
                         } else {
                             return Err(format!("Failed retiring /etc/ucc during rollback: {err}"));
@@ -2498,6 +2499,12 @@ impl<'a> DeploymentManager<'a> {
                 } else {
                     fs::remove_dir_all(&settings_dir)
                         .map_err(|e| format!("Failed removing /etc/ucc on rollback retry: {e}"))?;
+                    crate::sync_parent_dir(&settings_dir).map_err(|e| {
+                        format!(
+                            "Failed syncing parent directory for {}: {e}",
+                            settings_dir.display()
+                        )
+                    })?;
                 }
             }
             let previous_etc = backup.join("etc");
@@ -2823,8 +2830,7 @@ impl<'a> DesktopTransition<'a> {
     }
 
     pub fn activate(&self, preferences: &Path) -> Result<DesktopTransitionState, String> {
-        let desktop_override =
-            self.resolve_safe_home_path(".config/autostart/control-center.desktop", "activate")?;
+        self.resolve_safe_home_path(".config/autostart/control-center.desktop", "activate")?;
         for relative in DESKTOP_FILES {
             self.resolve_safe_home_path(relative, "activate")?;
         }
@@ -2996,6 +3002,15 @@ impl<'a> DesktopTransition<'a> {
                 }
             }
             if all_active {
+                let desktop_override = match self
+                    .resolve_safe_home_path(".config/autostart/control-center.desktop", "activate")
+                {
+                    Ok(path) => path,
+                    Err(err) => {
+                        rollback_started(&started_units, &state);
+                        return Err(err);
+                    }
+                };
                 if let Err(err) = write_private_file(
                     &desktop_override,
                     "[Desktop Entry]\nType=Application\nName=Control Center (replaced by UCC)\nHidden=true\n",
@@ -3031,6 +3046,53 @@ impl<'a> DesktopTransition<'a> {
         if state.phase == "restored" {
             return Err("Desktop transition has already been restored".to_string());
         }
+
+        // Preflight original desktop prerequisites before stopping UCC units or mutating $HOME.
+        let launch_sh_to_run = if state.old_units.iter().any(|u| u.starts_with("tuxedo-")) {
+            if run_unchecked(
+                self.runner,
+                "systemctl",
+                &["is-active", "tuxedo-power.service"],
+            )?
+            .status
+                != 0
+            {
+                return Err(
+                    "Restore the system deployment before restarting original desktop clients"
+                        .to_string(),
+                );
+            }
+            let source_path = Path::new(&state.source);
+            let source_meta = fs::symlink_metadata(source_path).map_err(|e| {
+                format!(
+                    "Failed inspecting original desktop source {}: {e}",
+                    source_path.display()
+                )
+            })?;
+            if source_meta.file_type().is_symlink() || !source_meta.is_dir() {
+                return Err(format!(
+                    "Refusing to launch from non-directory or symlinked source: {}",
+                    source_path.display()
+                ));
+            }
+            let launch_path = source_path.join("launch.sh");
+            let launch_meta = fs::symlink_metadata(&launch_path).map_err(|e| {
+                format!(
+                    "Failed inspecting desktop launch script {}: {e}",
+                    launch_path.display()
+                )
+            })?;
+            if launch_meta.file_type().is_symlink() || !launch_meta.is_file() {
+                return Err(format!(
+                    "Refusing to execute symlinked or non-regular launch script: {}",
+                    launch_path.display()
+                ));
+            }
+            Some(launch_path.display().to_string())
+        } else {
+            None
+        };
+
         let mut stop_args: Vec<&str> = vec!["--user", "stop"];
         stop_args.extend(DESKTOP_STOP_UNITS);
         let stop_out = run_unchecked(self.runner, "systemctl", &stop_args)?;
@@ -3094,47 +3156,7 @@ impl<'a> DesktopTransition<'a> {
         }
         run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[])?;
 
-        if state.old_units.iter().any(|u| u.starts_with("tuxedo-")) {
-            if run_unchecked(
-                self.runner,
-                "systemctl",
-                &["is-active", "tuxedo-power.service"],
-            )?
-            .status
-                != 0
-            {
-                return Err(
-                    "Restore the system deployment before restarting original desktop clients"
-                        .to_string(),
-                );
-            }
-            let source_path = Path::new(&state.source);
-            let source_meta = fs::symlink_metadata(source_path).map_err(|e| {
-                format!(
-                    "Failed inspecting original desktop source {}: {e}",
-                    source_path.display()
-                )
-            })?;
-            if source_meta.file_type().is_symlink() || !source_meta.is_dir() {
-                return Err(format!(
-                    "Refusing to launch from non-directory or symlinked source: {}",
-                    source_path.display()
-                ));
-            }
-            let launch_path = source_path.join("launch.sh");
-            let launch_meta = fs::symlink_metadata(&launch_path).map_err(|e| {
-                format!(
-                    "Failed inspecting desktop launch script {}: {e}",
-                    launch_path.display()
-                )
-            })?;
-            if launch_meta.file_type().is_symlink() || !launch_meta.is_file() {
-                return Err(format!(
-                    "Refusing to execute symlinked or non-regular launch script: {}",
-                    launch_path.display()
-                ));
-            }
-            let launch_sh = launch_path.display().to_string();
+        if let Some(launch_sh) = launch_sh_to_run {
             run_checked(self.runner, "bash", &["--", &launch_sh], &[])?;
         }
 

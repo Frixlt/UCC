@@ -11,6 +11,7 @@ import json
 import os
 import stat
 from pathlib import Path, PurePosixPath
+from typing import Any
 import posixpath
 import re
 import struct
@@ -777,11 +778,13 @@ def _open_file_nofollow(
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_BINARY", 0)
     )
-    if disallow_symlink:
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if disallow_symlink:
+        flags |= o_nofollow
+        if o_nofollow == 0 and path.is_symlink():
+            raise OSError(errno.ELOOP, "refusing symlink", str(path))
+
     can_dir_fd = (
         disallow_symlink
         and o_dir != 0
@@ -792,8 +795,12 @@ def _open_file_nofollow(
         try:
             rel = path.relative_to(root)
         except ValueError:
-            rel = None
-        if rel is not None and rel.parts:
+            raise OSError(
+                errno.EXDEV,
+                f"path {path} is not relative to root {root}",
+                str(path),
+            )
+        if rel.parts:
             cur_fd = os.open(str(root), os.O_RDONLY | o_dir)
             try:
                 for part in rel.parts[:-1]:
@@ -1093,12 +1100,16 @@ def _load_trust_anchors(
     *,
     min_trust_floor_epoch: int | None = None,
     disallow_symlink: bool = False,
+    root: Path | None = None,
 ) -> tuple[dict[str, dict], list[str]]:
     """Load composite public trust anchors (`ML-DSA-87 + Ed25519`, schema_version=3) for release evidence verification."""
     try:
-        if not path.is_file():
-            return {}, [f"trust anchors file not found: `{path}`."]
-        raw = _loads_strict_json(_read_text_bounded(path, disallow_symlink=disallow_symlink, root=_containing_root(path, path.parent)))
+        effective_root = _containing_root(path, root) if root is not None else None
+        raw = _loads_strict_json(
+            _read_text_bounded(path, disallow_symlink=disallow_symlink, root=effective_root)
+        )
+    except FileNotFoundError:
+        return {}, [f"trust anchors file not found: `{path}`."]
     except Exception as exc:
         return {}, [f"invalid trust anchors JSON `{path}`: {exc}."]
     if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw.get("schema_version") != EVIDENCE_SCHEMA_VERSION:
@@ -1408,28 +1419,36 @@ def _resolve_evidence_artifact_file(
             return oob
 
     if prefer_artifacts_dir and artifacts_dir is not None:
-        if _has_symlink_component(artifacts_dir, norm_rel):
+        if artifacts_dir.is_symlink() or _has_symlink_component(artifacts_dir, norm_rel):
             return None
         art_path = _resolve_repo_relative_file(artifacts_dir, norm_rel, disallow_symlink=True)
         if art_path is not None:
             return art_path
+        if os.path.lexists(artifacts_dir / norm_rel):
+            return None
         if _has_symlink_component(repo_root, norm_rel):
             return None
         art_path = _resolve_repo_relative_file(repo_root, norm_rel, disallow_symlink=True)
         if art_path is not None:
             return art_path
+        if os.path.lexists(repo_root / norm_rel):
+            return None
     else:
         if _has_symlink_component(repo_root, norm_rel):
             return None
         art_path = _resolve_repo_relative_file(repo_root, norm_rel, disallow_symlink=True)
         if art_path is not None:
             return art_path
+        if os.path.lexists(repo_root / norm_rel):
+            return None
         if artifacts_dir is not None:
-            if _has_symlink_component(artifacts_dir, norm_rel):
+            if artifacts_dir.is_symlink() or _has_symlink_component(artifacts_dir, norm_rel):
                 return None
             art_path = _resolve_repo_relative_file(artifacts_dir, norm_rel, disallow_symlink=True)
             if art_path is not None:
                 return art_path
+            if os.path.lexists(artifacts_dir / norm_rel):
+                return None
 
     if not from_evidence_dir and evidence_dir is not None:
         oob, sym_rejected = _resolve_oob_artifact_candidates(evidence_dir, norm_rel)
@@ -4177,7 +4196,7 @@ def check_firmware_leak_guard(
         files = tracked_files
 
     root_resolved = repo_root.resolve()
-    root_str = str(repo_root)
+    root_str = str(root_resolved)
     verified_dirs: dict[str, bool] = {"": True}
     for rel in files:
         if "\x00" in rel:

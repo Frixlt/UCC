@@ -81,9 +81,177 @@ fn split_yaml_flow_pairs(s: &str) -> Vec<&str> {
     out
 }
 
+/// Strips a YAML `#` comment outside single/double quotes (only at start of line or after whitespace).
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
+                return &line[..i];
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn is_yaml_block_scalar_header(val: &str) -> bool {
+    let v = val.trim();
+    let Some(rest) = v.strip_prefix('|').or_else(|| v.strip_prefix('>')) else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(['-', '+']);
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = rest.trim_start_matches(['-', '+']);
+    rest.is_empty()
+}
+
+/// Extracts balanced top-level `{ ... }` YAML flow-mapping interiors outside quotes,
+/// ignoring GitHub Actions `${{ ... }}` expressions.
+fn extract_yaml_flow_map_interiors(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 2 < bytes.len() && bytes[i + 1] == b'{' && bytes[i + 2] == b'{' {
+            if let Some(rel_close) = find_gh_expr_close(&s[i + 3..]) {
+                i = i + 3 + rel_close + 2;
+                continue;
+            }
+        }
+        match b {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'{' => {
+                if depth == 0 {
+                    start = i + 1;
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(&s[start..i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth > 0 && start <= s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+fn yaml_flow_brace_delta(s: &str) -> isize {
+    let bytes = s.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut delta = 0isize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 2 < bytes.len() && bytes[i + 1] == b'{' && bytes[i + 2] == b'{' {
+            if let Some(rel_close) = find_gh_expr_close(&s[i + 3..]) {
+                i = i + 3 + rel_close + 2;
+                continue;
+            }
+        }
+        match b {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'{' => delta += 1,
+            b'}' => delta -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    delta
+}
+
 fn extract_yaml_job<'a>(workflow: &'a str, job_name: &str) -> &'a str {
     let mut offset = 0usize;
     let mut in_jobs = false;
+    let mut job_indent: Option<usize> = None;
     let mut job_start: Option<usize> = None;
     let mut block_scalar_indent: Option<usize> = None;
     let exact_key = format!("{job_name}:");
@@ -100,24 +268,24 @@ fn extract_yaml_job<'a>(workflow: &'a str, job_name: &str) -> &'a str {
                 continue;
             }
         }
-        let no_comment = xtask::strip_toml_comment(trimmed_start).trim_end();
+        let no_comment = strip_yaml_comment(trimmed_start).trim_end();
         if let Some(js) = job_start {
-            if !no_comment.is_empty() && indent <= 2 {
+            if !no_comment.is_empty() && indent <= job_indent.unwrap_or(2) {
                 return &workflow[js..offset];
             }
-        } else {
-            if indent == 0 && !no_comment.is_empty() {
-                in_jobs = no_comment == "jobs:";
-            } else if in_jobs
-                && indent == 2
+        } else if indent == 0 && !no_comment.is_empty() {
+            in_jobs = no_comment == "jobs:";
+            job_indent = None;
+        } else if in_jobs && !no_comment.is_empty() {
+            let expected_indent = *job_indent.get_or_insert(indent);
+            if indent == expected_indent
                 && (no_comment == exact_key || no_comment.starts_with(&inline_prefix))
             {
                 job_start = Some(offset);
             }
         }
         if let Some((_, val)) = no_comment.split_once(':') {
-            let v = val.trim();
-            if v.starts_with('|') || v.starts_with('>') {
+            if is_yaml_block_scalar_header(val) {
                 block_scalar_indent = Some(indent);
             }
         }
@@ -233,9 +401,16 @@ fn parse_semver_triple(raw: &str) -> (u64, u64, u64) {
         .parse::<u64>()
         .unwrap_or_else(|e| panic!("invalid semver minor in `{raw}`: {e}"));
     let patch = match parts.get(2) {
-        Some(p) => p
-            .parse::<u64>()
-            .unwrap_or_else(|e| panic!("invalid semver patch in `{raw}`: {e}")),
+        Some(p) => {
+            let digits_end = p.find(|c: char| !c.is_ascii_digit()).unwrap_or(p.len());
+            assert!(
+                digits_end > 0,
+                "invalid semver patch in `{raw}`: missing leading digits"
+            );
+            p[..digits_end]
+                .parse::<u64>()
+                .unwrap_or_else(|e| panic!("invalid semver patch in `{raw}`: {e}"))
+        }
         None => 0,
     };
     (major, minor, patch)
@@ -280,7 +455,7 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
     let mut pb_ver_raw: Option<String> = None;
     let mut pb_brace_depth = 0usize;
     for l in pkgbuild.lines() {
-        let clean = xtask::strip_toml_comment(l);
+        let clean = strip_yaml_comment(l);
         let trimmed = clean.trim();
         if pb_brace_depth == 0 {
             if let Some(v) = trimmed.strip_prefix("epoch=") {
@@ -289,12 +464,55 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
                 pb_ver_raw = Some(v.trim().trim_matches(|c| c == '\'' || c == '"').to_string());
             }
         }
-        for ch in trimmed.chars() {
-            match ch {
-                '{' => pb_brace_depth += 1,
-                '}' => pb_brace_depth = pb_brace_depth.saturating_sub(1),
+        let b = trimmed.as_bytes();
+        let mut bi = 0usize;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        while bi < b.len() {
+            if in_sq {
+                if b[bi] == b'\'' {
+                    in_sq = false;
+                }
+                bi += 1;
+                continue;
+            }
+            if in_dq {
+                if b[bi] == b'\\' && bi + 1 < b.len() {
+                    bi += 2;
+                    continue;
+                }
+                if b[bi] == b'"' {
+                    in_dq = false;
+                }
+                bi += 1;
+                continue;
+            }
+            match b[bi] {
+                b'\\' if bi + 1 < b.len() => {
+                    bi += 2;
+                    continue;
+                }
+                b'\'' => in_sq = true,
+                b'"' => in_dq = true,
+                b'$' if bi + 1 < b.len() && b[bi + 1] == b'{' => {
+                    // Skip parameter expansion `${...}` without altering function brace depth.
+                    let mut pdepth = 1usize;
+                    bi += 2;
+                    while bi < b.len() && pdepth > 0 {
+                        if b[bi] == b'{' {
+                            pdepth += 1;
+                        } else if b[bi] == b'}' {
+                            pdepth -= 1;
+                        }
+                        bi += 1;
+                    }
+                    continue;
+                }
+                b'{' => pb_brace_depth += 1,
+                b'}' => pb_brace_depth = pb_brace_depth.saturating_sub(1),
                 _ => {}
             }
+            bi += 1;
         }
     }
     let pb_epoch: u64 = match pb_epoch_raw.as_deref() {
@@ -336,11 +554,11 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
         })
         .collect();
     let spec_epoch_raw = spec_header_lines.iter().find_map(|l| {
-        let clean = xtask::strip_toml_comment(l);
-        clean
-            .trim()
-            .strip_prefix("Epoch:")
-            .map(|v| v.trim().to_string())
+        let clean = strip_yaml_comment(l);
+        let (k, v) = clean.trim().split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("epoch")
+            .then(|| v.trim().to_string())
     });
     let spec_epoch: u64 = match spec_epoch_raw.as_deref() {
         Some(v) if !v.is_empty() => v
@@ -351,11 +569,11 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
     let spec_ver = spec_header_lines
         .iter()
         .find_map(|l| {
-            let clean = xtask::strip_toml_comment(l);
-            clean
-                .trim()
-                .strip_prefix("Version:")
-                .map(|v| v.trim().to_string())
+            let clean = strip_yaml_comment(l);
+            let (k, v) = clean.trim().split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("version")
+                .then(|| v.trim().to_string())
         })
         .expect("ucc.spec preamble missing Version:");
     assert!(
@@ -692,13 +910,14 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
                 return None;
             }
             let (k, v) = t.split_once('=')?;
-            (k.trim() == "rust-version").then(|| v.trim().trim_matches('"').to_string())
+            (k.trim() == "rust-version")
+                .then(|| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
         })
         .expect("Cargo.toml [workspace.package] missing rust-version");
     let msrv_job = extract_yaml_job(&build_yml, "rust-msrv");
     let expected_patch0 = format!("{msrv}.0");
     let has_msrv_toolchain = msrv_job.lines().any(|l| {
-        let trimmed = l.trim();
+        let trimmed = strip_yaml_comment(l).trim();
         let Some((k, v)) = trimmed.split_once(':') else {
             return false;
         };
@@ -751,30 +970,30 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
                 .map(str::trim_start)
                 .unwrap_or(trimmed_start);
             let key_col = line.len() - without_dash_start.len();
-            let without_dash = xtask::strip_toml_comment(without_dash_start).trim_end();
-            let is_flow_map = without_dash.contains('{');
+            let without_dash = strip_yaml_comment(without_dash_start).trim_end();
+            let flow_interiors = extract_yaml_flow_map_interiors(without_dash);
+            let is_flow_map = !flow_interiors.is_empty();
             let mut pairs: Vec<&str> = Vec::new();
-            let mut flow_rest = without_dash;
-            if let Some(brace_pos) = flow_rest.find('{') {
-                // Collect outer key before `{` if any, plus all flow-map entries inside `{...}` (single or multi-line, including `steps: [{ uses: ... }]`).
-                let before_brace = flow_rest[..brace_pos].trim();
-                if !before_brace.is_empty() {
-                    pairs.push(before_brace);
+            if is_flow_map {
+                // Collect outer key before `{` if any, plus all balanced flow-map entries inside `{...}`.
+                if let Some(brace_pos) = without_dash.find('{') {
+                    let before_brace = without_dash[..brace_pos].trim();
+                    if !before_brace.is_empty() {
+                        pairs.push(before_brace);
+                    }
                 }
-                while let Some(ob) = flow_rest.find('{') {
-                    let after_ob = &flow_rest[ob + 1..];
-                    let (inner, next_slice) = match after_ob.find('}') {
-                        Some(cb) => (&after_ob[..cb], &after_ob[cb + 1..]),
-                        None => (after_ob, ""),
-                    };
+                for inner in flow_interiors {
                     pairs.extend(split_yaml_flow_pairs(inner));
-                    flow_rest = next_slice;
                 }
             } else {
                 let stripped_closing = without_dash.trim_end_matches(|c: char| {
                     c == '}' || c == ']' || c == ',' || c.is_whitespace()
                 });
-                if stripped_closing.contains(',') {
+                if stripped_closing.contains(',')
+                    && !stripped_closing.split_once(':').is_some_and(|(k, _)| {
+                        k.trim().trim_matches(|c| c == '"' || c == '\'') == "run"
+                    })
+                {
                     pairs.extend(split_yaml_flow_pairs(stripped_closing));
                 } else {
                     pairs.push(stripped_closing);
@@ -992,6 +1211,7 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         let mut run_indent: Option<usize> = None;
         let mut run_buf = String::new();
         let mut run_start_line = 0usize;
+        let mut flow_depth: isize = 0;
         for (idx, line) in wf_raw.lines().enumerate() {
             let trimmed = line.trim_start();
             let indent = line.len() - trimmed.len();
@@ -1014,30 +1234,40 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
                 .map(str::trim_start)
                 .unwrap_or(trimmed);
             let run_col = line.len() - without_dash_start.len();
-            let without_dash_clean = xtask::strip_toml_comment(without_dash_start).trim_end();
-            if without_dash_clean.contains('{') {
-                // Flow map / flow sequence (e.g. `steps: [{ run: ..., env: ... }]`): check ONLY the `run` value(s).
-                let mut flow_rest = without_dash_clean;
-                while let Some(ob) = flow_rest.find('{') {
-                    let after_ob = &flow_rest[ob + 1..];
-                    let (inner, next_slice) = match after_ob.find('}') {
-                        Some(cb) => (&after_ob[..cb], &after_ob[cb + 1..]),
-                        None => (after_ob, ""),
-                    };
-                    for pair in split_yaml_flow_pairs(inner) {
-                        if let Some((k, v)) = pair.split_once(':') {
-                            if k.trim().trim_matches(|c| c == '"' || c == '\'') == "run" {
-                                assert_no_secrets_in_run_expressions(wf_name, v, idx + 1);
+            let without_dash_clean = strip_yaml_comment(without_dash_start).trim_end();
+            let is_direct_run_key = !without_dash_clean.starts_with('{')
+                && !without_dash_clean.starts_with('[')
+                && without_dash_clean.split_once(':').is_some_and(|(k, _)| {
+                    k.trim().trim_matches(|c| c == '"' || c == '\'') == "run"
+                });
+            let starts_flow_container = without_dash_clean.starts_with('{')
+                || without_dash_clean.starts_with('[')
+                || without_dash_clean.split_once(':').is_some_and(|(_, v)| {
+                    let vt = v.trim_start();
+                    vt.starts_with('{') || vt.starts_with('[')
+                });
+            if is_direct_run_key && flow_depth == 0 {
+                run_indent = Some(run_col);
+                run_start_line = idx + 1;
+                run_buf.clear();
+                run_buf.push_str(line);
+                run_buf.push('\n');
+            } else if starts_flow_container || flow_depth > 0 {
+                let interiors = extract_yaml_flow_map_interiors(without_dash_clean);
+                if !interiors.is_empty() {
+                    for inner in interiors {
+                        for pair in split_yaml_flow_pairs(inner) {
+                            if let Some((k, v)) = pair.split_once(':') {
+                                if k.trim().trim_matches(|c| c == '"' || c == '\'') == "run" {
+                                    assert_no_secrets_in_run_expressions(wf_name, v, idx + 1);
+                                }
                             }
                         }
                     }
-                    flow_rest = next_slice;
-                }
-            } else {
-                let stripped_closing = without_dash_clean.trim_end_matches(|c: char| {
-                    c == '}' || c == ']' || c == ',' || c.is_whitespace()
-                });
-                if stripped_closing.contains(',') {
+                } else {
+                    let stripped_closing = without_dash_clean.trim_end_matches(|c: char| {
+                        c == '}' || c == ']' || c == ',' || c.is_whitespace()
+                    });
                     for pair in split_yaml_flow_pairs(stripped_closing) {
                         if let Some((k, v)) = pair.split_once(':') {
                             if k.trim().trim_matches(|c| c == '"' || c == '\'') == "run" {
@@ -1045,16 +1275,8 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
                             }
                         }
                     }
-                } else if stripped_closing
-                    .split_once(':')
-                    .is_some_and(|(k, _)| k.trim().trim_matches(|c| c == '"' || c == '\'') == "run")
-                {
-                    run_indent = Some(run_col);
-                    run_start_line = idx + 1;
-                    run_buf.clear();
-                    run_buf.push_str(line);
-                    run_buf.push('\n');
                 }
+                flow_depth = (flow_depth + yaml_flow_brace_delta(without_dash_clean)).max(0);
             }
         }
         if run_indent.is_some() {
@@ -1292,8 +1514,10 @@ fn r10_001_release_workflow_wires_out_of_band_evidence_dir_and_export_ignore() {
             if !acc.is_empty() {
                 joined_lines.push(acc);
             }
+            let mut checked_invocations = 0usize;
             for cmd in joined_lines {
                 if cmd.contains("scripts/check_arch_docs.py") {
+                    checked_invocations += 1;
                     assert!(
                         cmd.contains("--evidence-dir")
                             || (cmd.contains("EXTRA_GATE_FLAGS") && defines_extra_ev),
@@ -1301,7 +1525,17 @@ fn r10_001_release_workflow_wires_out_of_band_evidence_dir_and_export_ignore() {
                     );
                 }
             }
+            if step.contains("scripts/check_arch_docs.py") {
+                assert!(
+                    checked_invocations > 0,
+                    "job `{job_name}` step mentioned check_arch_docs.py but no invocation was checked"
+                );
+            }
         }
+        assert!(
+            block.contains("scripts/check_arch_docs.py"),
+            "job `{job_name}` must invoke scripts/check_arch_docs.py"
+        );
     }
     assert!(
         dist_block.contains("--evidence-dir")

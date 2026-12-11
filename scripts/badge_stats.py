@@ -261,6 +261,52 @@ def _clean_rust_for_zbus(text: str) -> str:
     return "".join(out)
 
 
+def _open_file_nofollow(
+    path: Path,
+    *,
+    root: Path | None = None,
+    allow_symlink: bool = False,
+) -> int:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    if not allow_symlink:
+        flags |= o_nofollow
+        if o_nofollow == 0 and path.is_symlink():
+            raise OSError(errno.ELOOP, "refusing symlink", str(path))
+
+    can_dir_fd = (
+        not allow_symlink
+        and o_dir != 0
+        and o_nofollow != 0
+        and (os.open in getattr(os, "supports_dir_fd", set()))
+    )
+    if can_dir_fd and root is not None:
+        try:
+            rel = path.relative_to(root)
+        except ValueError:
+            raise OSError(
+                errno.EXDEV,
+                f"path {path} is not relative to root {root}",
+                str(path),
+            )
+        if rel.parts:
+            cur_fd = os.open(str(root), os.O_RDONLY | o_dir)
+            try:
+                for part in rel.parts[:-1]:
+                    next_fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = next_fd
+                return os.open(rel.parts[-1], flags, dir_fd=cur_fd)
+            finally:
+                os.close(cur_fd)
+    return os.open(str(path), flags)
+
+
 def _read_regular_text_bounded(
     path: Path,
     *,
@@ -268,13 +314,13 @@ def _read_regular_text_bounded(
     errors: str = "strict",
     label: str = "file",
     allow_symlink: bool = False,
+    root: Path | None = None,
 ) -> str:
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    if not allow_symlink:
-        flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(path), flags)
+        fd = _open_file_nofollow(path, root=root, allow_symlink=allow_symlink)
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Invalid {label} ({path}): expected regular file ({exc})") from exc
         raise ValueError(f"Invalid {label} ({path}): {exc}") from exc
     try:
         with os.fdopen(fd, "rb") as fh:
@@ -385,14 +431,14 @@ def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxSta
     for rel in sorted(tracked):
         if rel.startswith(SPDX_EXCLUDED_PREFIXES):
             continue
-        path = repo_root / rel
+        root_resolved = Path(resolved_repo_dir)
+        path = root_resolved / rel
         if path.suffix.lower() not in SPDX_SOURCE_EXTS and path.name != "CMakeLists.txt":
             continue
         if path.is_symlink():
             continue
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(str(path), flags)
+            fd = _open_file_nofollow(path, root=root_resolved, allow_symlink=False)
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.ENOENT, errno.ENOTDIR):
                 continue
@@ -584,16 +630,26 @@ def is_stale_publish(
     return False, "candidate run is current"
 
 
-def _reject_symlink_path_components(path: Path) -> None:
-    # Reject symlinks on the target leaf and any existing parent component.
-    cur = path
-    checked: list[Path] = []
-    while True:
-        checked.append(cur)
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    for candidate in reversed(checked):
+def _reject_symlink_path_components(path: Path, *, base_dir: Path | None = None) -> None:
+    # Always reject a symlink at the target leaf itself.
+    # If `base_dir` is provided, also reject any symlink components beneath `base_dir`
+    # without failing on legitimate OS-level symlinks above it (e.g. macOS `/var -> /private/var`).
+    candidates: list[Path] = []
+    if base_dir is not None:
+        try:
+            rel = path.relative_to(base_dir)
+        except ValueError:
+            rel = None
+        if rel is not None:
+            cur = base_dir
+            for part in rel.parts:
+                cur = cur / part
+                candidates.append(cur)
+        else:
+            candidates.append(path)
+    else:
+        candidates.append(path)
+    for candidate in candidates:
         try:
             st = os.lstat(candidate)
         except FileNotFoundError:
@@ -602,8 +658,13 @@ def _reject_symlink_path_components(path: Path) -> None:
             raise OSError(errno.ELOOP, f"refusing symlink path component: {candidate}")
 
 
-def _write_json(path: Path, payload: dict[str, object]) -> None:
-    _reject_symlink_path_components(path)
+def _write_json(
+    path: Path,
+    payload: dict[str, object],
+    *,
+    base_dir: Path | None = None,
+) -> None:
+    _reject_symlink_path_components(path, base_dir=base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     tmp_path: Path | None = None
@@ -742,16 +803,14 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
     existing_meta: dict[str, object] | None = None
     prev_sha: str | None = None
     try:
-        st = os.lstat(meta_path)
-    except FileNotFoundError as exc:
-        if exc.errno != errno.ENOENT:
-            raise ValueError(f"Invalid existing_meta ({meta_path}): {exc}") from exc
-    except OSError as exc:
-        raise ValueError(f"Invalid existing_meta ({meta_path}): {exc}") from exc
-    else:
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Invalid existing_meta ({meta_path}): expected regular file")
         existing_meta = _load_json_dict(meta_path, "existing_meta")
+    except ValueError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, FileNotFoundError) and cause.errno == errno.ENOENT:
+            existing_meta = None
+        else:
+            raise
+    if existing_meta is not None:
         prev_sha, _prev_ts, _prev_run = _validate_existing_meta(existing_meta)
 
     existing_is_descendant = False

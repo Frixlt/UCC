@@ -1035,11 +1035,22 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
                 owned_pre = preprocess_rust_source(content, true, true);
                 &owned_pre
             };
-            let (cv, crv) = collect_real_clock_bindings(
+            let (file_cv, file_crv) = collect_real_clock_bindings(
                 pre_code,
                 &real_clock_names,
                 &global_const_real_clocks,
                 &global_const_ref_real_clocks,
+                RealClockBindingScope::FileConstStatic,
+            );
+            let mut seeded_cv = global_const_real_clocks.clone();
+            seeded_cv.extend(file_cv);
+            let mut seeded_crv = global_const_ref_real_clocks.clone();
+            seeded_crv.extend(file_crv);
+            let (cv, crv) = collect_real_clock_bindings(
+                pre_code,
+                &real_clock_names,
+                &seeded_cv,
+                &seeded_crv,
                 RealClockBindingScope::PubConstStatic,
             );
             global_const_real_clocks.extend(cv);
@@ -1212,12 +1223,67 @@ fn extract_pat_ident(pat: &str) -> Option<(&str, bool, bool)> {
         }
         break;
     }
+    // Handle `@`-binding patterns (e.g., `c @ _`, `ref c @ Some(_)`).
+    if let Some((lhs, _rhs)) = s.split_once('@') {
+        let lhs = lhs.trim();
+        if !lhs.is_empty() {
+            let lhs_clean = lhs.strip_prefix("r#").unwrap_or(lhs);
+            if !lhs_clean.is_empty() && lhs_clean != "_" && lhs_clean.bytes().all(is_ident_continue)
+            {
+                return Some((lhs_clean, is_ref, pat_deref));
+            }
+        }
+    }
+    // Unwrap single-argument enum/tuple-struct patterns like `Some(c)`, `Ok(c)`, `Err(c)`,
+    // `Option::Some(ref c)`, etc.
+    if let Some(open_p) = s.find('(') {
+        if s.ends_with(')') && open_p > 0 {
+            let prefix = s[..open_p].trim();
+            let last_seg = prefix.rsplit("::").next().unwrap_or(prefix).trim();
+            if matches!(last_seg, "Some" | "Ok" | "Err") {
+                let inner = s[open_p + 1..s.len() - 1].trim();
+                if let Some((inner_ident, inner_ref, inner_deref)) = extract_pat_ident(inner) {
+                    return Some((inner_ident, is_ref || inner_ref, pat_deref || inner_deref));
+                }
+            }
+        }
+    }
     let s = s.strip_prefix("r#").unwrap_or(s);
     if !s.is_empty() && s != "_" && s.bytes().all(is_ident_continue) {
         Some((s, is_ref, pat_deref))
     } else {
         None
     }
+}
+
+/// Strips a `match` arm guard (`if <cond>`) separated by any ASCII whitespace outside delimiters.
+fn strip_match_arm_guard(pat_raw: &str) -> &str {
+    let bytes = pat_raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut pd = 0usize;
+    let mut bd = 0usize;
+    let mut kd = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b'{' => bd += 1,
+            b'}' => bd = bd.saturating_sub(1),
+            b'[' => kd += 1,
+            b']' => kd = kd.saturating_sub(1),
+            b'i' if pd == 0 && bd == 0 && kd == 0 && i + 1 < len && bytes[i + 1] == b'f' => {
+                let left_ws = i > 0 && bytes[i - 1].is_ascii_whitespace();
+                let right_ws = i + 2 < len && bytes[i + 2].is_ascii_whitespace();
+                if left_ws && right_ws {
+                    return pat_raw[..i].trim();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    pat_raw.trim()
 }
 
 fn rhs_resolves_to_real_clock(
@@ -1288,6 +1354,32 @@ fn rhs_resolves_to_real_clock(
                 if !tail.is_empty() {
                     rhs = tail;
                     continue;
+                }
+            }
+        }
+        // Unwrap 1-arg wrapper constructors like `Some(RealClock)`, `Ok(RealClock)`, `Err(RealClock)`.
+        if let Some(open_p) = rhs.find('(') {
+            if rhs.ends_with(')') && open_p > 0 {
+                let mut depth = 0usize;
+                let mut matches_end = true;
+                for (idx, b) in rhs.bytes().enumerate().skip(open_p) {
+                    if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 && idx + 1 < rhs.len() {
+                            matches_end = false;
+                            break;
+                        }
+                    }
+                }
+                if matches_end {
+                    let prefix = rhs[..open_p].trim();
+                    let last_seg = prefix.rsplit("::").next().unwrap_or(prefix).trim();
+                    if matches!(last_seg, "Some" | "Ok" | "Err") {
+                        rhs = rhs[open_p + 1..rhs.len() - 1].trim();
+                        continue;
+                    }
                 }
             }
         }
@@ -1776,74 +1868,66 @@ fn collect_real_clock_bindings(
                     continue;
                 }
             }
-            // Strip leading `&` / `&mut` destructuring on patterns (e.g. `let &c = &RealClock;`).
-            let mut pat_deref = false;
-            while cursor < bytes.len() && bytes[cursor] == b'&' {
-                pat_deref = true;
-                cursor += 1;
-                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                    cursor += 1;
-                }
-                if code[cursor..].starts_with("mut") {
-                    let after_mut = cursor + 3;
-                    if after_mut < bytes.len() && bytes[after_mut].is_ascii_whitespace() {
-                        cursor = after_mut;
-                        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                            cursor += 1;
-                        }
-                    }
-                }
-            }
-
-            let mut pat_is_ref = false;
-            if code[cursor..].starts_with("ref") {
-                let after_ref = cursor + 3;
-                if after_ref < bytes.len() && bytes[after_ref].is_ascii_whitespace() {
-                    pat_is_ref = true;
-                    cursor = after_ref;
-                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                        cursor += 1;
-                    }
-                }
-            }
-            if code[cursor..].starts_with("mut") {
-                let after_mut = cursor + 3;
-                if after_mut < bytes.len() && bytes[after_mut].is_ascii_whitespace() {
-                    cursor = after_mut;
-                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                        cursor += 1;
-                    }
-                }
-            }
-            if code[cursor..].starts_with("r#") {
-                cursor += 2;
-            }
-            let Some((var_name, after_var)) = read_ident(bytes, cursor) else {
-                continue;
-            };
-            if var_name == "_" {
-                continue;
-            }
-            cursor = after_var;
+            let pat_start = cursor;
             let mut found_eq = None;
+            let mut pat_pd = 0usize;
+            let mut pat_kd = 0usize;
             while cursor < bytes.len() {
                 let b = bytes[cursor];
-                if b == b'=' {
-                    if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'=' {
+                match b {
+                    b'(' => pat_pd += 1,
+                    b')' => pat_pd = pat_pd.saturating_sub(1),
+                    b'[' => pat_kd += 1,
+                    b']' => pat_kd = pat_kd.saturating_sub(1),
+                    b'=' if pat_pd == 0 && pat_kd == 0 => {
+                        if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'=' {
+                            break;
+                        }
+                        found_eq = Some(cursor);
                         break;
                     }
-                    found_eq = Some(cursor);
-                    break;
-                }
-                if b == b';' || b == b'{' || b == b'}' {
-                    break;
+                    b';' | b'{' | b'}' if pat_pd == 0 && pat_kd == 0 => break,
+                    _ => {}
                 }
                 cursor += 1;
             }
             let Some(eq_pos) = found_eq else {
                 continue;
             };
-            let type_ann_slice = code[after_var..eq_pos].trim();
+            let lhs_full = code[pat_start..eq_pos].trim();
+            // Split optional `: Type` annotation at top level (ignoring `::` path separators).
+            let mut colon_split = None;
+            {
+                let lb = lhs_full.as_bytes();
+                let mut lp = 0usize;
+                let mut lk = 0usize;
+                let mut li = 0usize;
+                while li < lb.len() {
+                    match lb[li] {
+                        b'(' => lp += 1,
+                        b')' => lp = lp.saturating_sub(1),
+                        b'[' => lk += 1,
+                        b']' => lk = lk.saturating_sub(1),
+                        b':' if lp == 0 && lk == 0 => {
+                            if li + 1 < lb.len() && lb[li + 1] == b':' {
+                                li += 2;
+                                continue;
+                            }
+                            colon_split = Some(li);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    li += 1;
+                }
+            }
+            let (pat_only, type_ann_slice) = match colon_split {
+                Some(ci) => (lhs_full[..ci].trim(), lhs_full[ci..].trim()),
+                None => (lhs_full, ""),
+            };
+            let Some((var_name, pat_is_ref, pat_deref)) = extract_pat_ident(pat_only) else {
+                continue;
+            };
             let (type_ann_is_real_clock, type_ann_is_ref) =
                 if let Some(ty) = type_ann_slice.strip_prefix(':') {
                     let (clean_ty, ty_is_ref) = strip_type_wrappers(ty);
@@ -1882,7 +1966,16 @@ fn collect_real_clock_bindings(
                 }
                 rhs_end += 1;
             }
-            let rhs_slice = &code[rhs_start..rhs_end];
+            let mut rhs_slice = code[rhs_start..rhs_end].trim();
+            // Strip `else { ... }` tail for `let Pat = expr else { ... };`
+            if let Some(else_idx) = rhs_slice.rfind("else") {
+                let left_ok =
+                    else_idx > 0 && rhs_slice.as_bytes()[else_idx - 1].is_ascii_whitespace();
+                let after_else = rhs_slice[else_idx + 4..].trim_start();
+                if left_ok && after_else.starts_with('{') && after_else.ends_with('}') {
+                    rhs_slice = rhs_slice[..else_idx].trim();
+                }
+            }
             if type_ann_is_real_clock {
                 let rhs_is_ref = rhs_slice.trim_start().starts_with('&');
                 vars.insert(var_name.to_string());
@@ -1902,6 +1995,7 @@ fn collect_real_clock_bindings(
             let mut cur = after_match;
             let mut pd = 0usize;
             let mut kd = 0usize;
+            let mut bd_scrut = 0usize;
             let mut open_brace = None;
             while cur < bytes.len() {
                 match bytes[cur] {
@@ -1909,11 +2003,18 @@ fn collect_real_clock_bindings(
                     b')' => pd = pd.saturating_sub(1),
                     b'[' => kd += 1,
                     b']' => kd = kd.saturating_sub(1),
-                    b'{' if pd == 0 && kd == 0 => {
-                        open_brace = Some(cur);
-                        break;
+                    b'{' if pd == 0 && kd == 0 && bd_scrut == 0 => {
+                        if code[after_match..cur].trim().is_empty() {
+                            // Leading block expression as match scrutinee: `match { RealClock } { ... }`
+                            bd_scrut = 1;
+                        } else {
+                            open_brace = Some(cur);
+                            break;
+                        }
                     }
-                    b';' if pd == 0 && kd == 0 => break,
+                    b'{' if pd == 0 && kd == 0 => bd_scrut += 1,
+                    b'}' if pd == 0 && kd == 0 => bd_scrut = bd_scrut.saturating_sub(1),
+                    b';' if pd == 0 && kd == 0 && bd_scrut == 0 => break,
                     _ => {}
                 }
                 cur += 1;
@@ -1962,7 +2063,7 @@ fn collect_real_clock_bindings(
                     && bbytes[bi + 1] == b'>'
                 {
                     let pat_raw = body[arm_start..bi].trim();
-                    let pat_no_guard = pat_raw.split(" if ").next().unwrap_or(pat_raw).trim();
+                    let pat_no_guard = strip_match_arm_guard(pat_raw);
                     if let Some((vname, pat_is_ref, pat_deref)) = extract_pat_ident(pat_no_guard) {
                         vars.insert(vname.to_string());
                         if pat_is_ref || (!pat_deref && rhs_is_ref) {
@@ -1986,7 +2087,7 @@ fn collect_real_clock_bindings(
                             arm_start = bi + 1;
                         }
                     }
-                    b',' if in_arm_body && apd == 0 && abd == 0 && akd == 0 => {
+                    b',' if apd == 0 && abd == 0 && akd == 0 => {
                         in_arm_body = false;
                         arm_start = bi + 1;
                     }
@@ -2372,7 +2473,8 @@ fn scan_rust_source_for_direct_real_clock(
         while let Some(rel) = code[scan..].find("fn") {
             let fpos = scan + rel;
             scan = fpos + 2;
-            let left_ok = fpos == 0 || !is_ident_continue(bytes[fpos - 1]);
+            let is_raw_ident = fpos >= 2 && bytes[fpos - 2] == b'r' && bytes[fpos - 1] == b'#';
+            let left_ok = !is_raw_ident && (fpos == 0 || !is_ident_continue(bytes[fpos - 1]));
             let right_ok = fpos + 2 < bytes.len() && bytes[fpos + 2].is_ascii_whitespace();
             if !left_ok || !right_ok {
                 continue;
@@ -2507,8 +2609,19 @@ fn scan_rust_source_for_direct_real_clock(
             if !is_global_binding {
                 if let Some(span) = enclosing_fn_span(pos) {
                     let (fn_vars, _) = fn_local_cache.entry(span).or_insert_with(|| {
+                        let mut slice_bytes = code.as_bytes()[span.0..span.1].to_vec();
+                        for &(ns, ne) in &fn_spans {
+                            if ns >= span.0 && ne <= span.1 && (ns, ne) != span {
+                                for b in &mut slice_bytes[(ns - span.0)..(ne - span.0)] {
+                                    if *b != b'\n' {
+                                        *b = b' ';
+                                    }
+                                }
+                            }
+                        }
+                        let masked = String::from_utf8_lossy(&slice_bytes);
                         collect_local_real_clock_vars(
-                            &code[span.0..span.1],
+                            &masked,
                             real_clock_names,
                             &file_and_global_consts,
                             &file_and_global_const_refs,
@@ -2831,8 +2944,19 @@ fn scan_rust_source_for_direct_real_clock(
                 let arg_slice = &code[open_paren + 1..close_idx];
                 let mentions_real_clock_arg = if let Some(span) = enclosing_fn_span(pos) {
                     let (fn_vars, fn_ref_vars) = fn_local_cache.entry(span).or_insert_with(|| {
+                        let mut slice_bytes = code.as_bytes()[span.0..span.1].to_vec();
+                        for &(ns, ne) in &fn_spans {
+                            if ns >= span.0 && ne <= span.1 && (ns, ne) != span {
+                                for b in &mut slice_bytes[(ns - span.0)..(ne - span.0)] {
+                                    if *b != b'\n' {
+                                        *b = b' ';
+                                    }
+                                }
+                            }
+                        }
+                        let masked = String::from_utf8_lossy(&slice_bytes);
                         collect_local_real_clock_vars(
-                            &code[span.0..span.1],
+                            &masked,
                             real_clock_names,
                             &file_and_global_consts,
                             &file_and_global_const_refs,
@@ -4408,7 +4532,7 @@ fn scan_rust_source_for_instant_now_with_generics(
                         impl_header_targets_instant(bytes, end, instant_aliases);
                 }
 
-                let transparent_match_end: Option<usize> =
+                let transparent_match_end: (Option<usize>, bool) =
                     if let Some(param_map) = transparent_generics.get(ident) {
                         let p0 = skip_ws(bytes, end);
                         let lt_opt = if p0 < len && bytes[p0] == b'<' {
@@ -4443,19 +4567,24 @@ fn scan_rust_source_for_instant_now_with_generics(
                                             )
                                         })
                                 });
-                                matches.then_some(close_gt + 1)
+                                if matches {
+                                    (Some(close_gt + 1), false)
+                                } else {
+                                    (None, true)
+                                }
                             } else {
-                                None
+                                (None, false)
                             }
                         } else {
-                            None
+                            (None, false)
                         }
                     } else {
-                        None
+                        (None, false)
                     };
+                let (transparent_match_end, transparent_explicit_override) = transparent_match_end;
 
                 if ident == "Instant"
-                    || instant_aliases.contains(ident)
+                    || (instant_aliases.contains(ident) && !transparent_explicit_override)
                     || (ident == "Self" && in_instant_impl_until_depth.is_some())
                     || transparent_match_end.is_some()
                 {
@@ -4535,7 +4664,9 @@ fn scan_rust_source_for_instant_now_with_generics(
                                             | "box"
                                     )
                                 } else {
-                                    bytes[before_lt - 1] != b':'
+                                    !(before_lt >= 2
+                                        && bytes[before_lt - 1] == b':'
+                                        && bytes[before_lt - 2] == b':')
                                 }
                             } else {
                                 false

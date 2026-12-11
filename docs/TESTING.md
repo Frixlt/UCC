@@ -158,13 +158,13 @@ All CMake test builds compile with `-DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS"` (
 
 ### Pre-Building Rust Interop & Importer Fixtures
 
-Cross-language tests `test_rust_uccd_interop` and `test_gui_rust_e2e` launch the Rust daemon example `interop_daemon`, and `test_import_check` invokes `ucc-import-check`:
+Cross-language tests `test_rust_uccd_interop` and `test_gui_rust_e2e` launch the Rust daemon example `interop_daemon`, `test_import_check` invokes `ucc-import-check`, and session-agent tests invoke `ucc-session-agent`:
 
 ```bash
-cargo build -p uccd --example interop_daemon --bin ucc-import-check --locked
+cargo build -p uccd --example interop_daemon --bin ucc-import-check -p ucc-session-agent --bin ucc-session-agent --locked
 ```
 
-Pass the compiled binaries through `UCC_INTEROP_DAEMON_BIN` (defaults to `target/debug/examples/interop_daemon`) and `UCC_IMPORT_CHECK_BIN` (defaults to building/locating `target/debug/ucc-import-check`).
+Pass the compiled binaries through `UCC_INTEROP_DAEMON_BIN` (defaults to `target/debug/examples/interop_daemon`), `UCC_IMPORT_CHECK_BIN` (defaults to building/locating `target/debug/ucc-import-check`), and `UCC_SESSION_AGENT_BIN` (defaults to `target/debug/ucc-session-agent`).
 
 ### Normal Suite (`-DUCC_READ_ONLY_PREVIEW=OFF`)
 
@@ -186,6 +186,7 @@ bash scripts/check_gui_ldd.sh "$BUILD_DIR/bin/ucc-gui"
 # Full CTest run
 UCC_INTEROP_DAEMON_BIN="${CARGO_TARGET_DIR:-target}/debug/examples/interop_daemon" \
 UCC_IMPORT_CHECK_BIN="${CARGO_TARGET_DIR:-target}/debug/ucc-import-check" \
+UCC_SESSION_AGENT_BIN="${CARGO_TARGET_DIR:-target}/debug/ucc-session-agent" \
   ctest --test-dir "$BUILD_DIR" --output-on-failure --parallel "$(nproc)"
 ```
 
@@ -230,7 +231,7 @@ cmake -S . -B "$BUILD_RUST_RT" -G Ninja \
   -DBUILD_TESTS=ON
 cmake --build "$BUILD_RUST_RT" --parallel "$(nproc)" --target ucc-gui test_gui_instance
 bash scripts/check_gui_ldd.sh "$BUILD_RUST_RT/bin/ucc-gui"
-ctest --test-dir "$BUILD_RUST_RT" -R "^(test_gui_instance|test_gui_ldd_invariants)$" --output-on-failure
+ctest --test-dir "$BUILD_RUST_RT" -R "^test_gui_instance$" --output-on-failure
 ```
 
 ### Automated `ucc-gui` `ldd` Invariant Check (`M12.7` / `ADR-01`)
@@ -349,12 +350,12 @@ The repository ships **8** GitHub Actions workflows (pinning all **17** unique a
 | --- | --- | --- |
 | `changes` | `ubuntu-24.04` | Runs `scripts/check_pkgbuild_sha_only.py` (`pkgbuild_sha_only`) to fast-path `PKGBUILD` `_release_sha256`-only PRs. |
 | `docs-hygiene` | `ubuntu-24.04` | Tracked-ignored file check, JSON validation (`docs/rust/**/*.json`, `specs/**/*.json`, `evidence/**/*.json`, `ucc-gnome/metadata.json`, `ucc-gui/resources/keyboard-layout.json`), `scripts/check_arch_docs.py`, `scripts/badge_stats.py`, `tests/test_pkgbuild_sha_only.py`, `bash -n` & `shellcheck` across scripts/`PKGBUILD`/`ucc.install`, and `SPDX-License-Identifier` header check. |
-| `security-audit` | `ubuntu-24.04`, Rust `1.99.1` | `cargo audit` and `cargo deny --locked check`. |
-| `uwcc-kernel-uapi` | `ubuntu-24.04`, Rust `1.99.1` | C11 (`gnu11`) and C++20 `uwcc.h` UAPI ABI layout assertions, `rustfmt --edition 2021 --check` on `kernel/uwcc-rs/src/*.rs`, `rustc --test` on `ring_buffer.rs` and `validation.rs`, and Arch `PKGBUILD`/DKMS/udev/modprobe/`modules-load` checks. |
-| `rust-primary` | `ubuntu-24.04`, Rust `1.99.1` | `cargo fmt --all -- --check`, `cargo run -p xtask --locked -- check-versions` / `arch-check` / `baseline-check` / `phase2-check` / `phase3-check` / `semantic-check --inventory-only` / `parser-check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'`, and `tools/Cargo.toml` `sim-mode-a` clippy/test/`ucc-e6-verify` checks. |
+| `security-audit` | `ubuntu-24.04`, Rust `1.99.1` | `cargo audit` (root & `tools/Cargo.lock`) and `cargo deny --locked check` (root & `tools/Cargo.toml`). |
+| `uwcc-kernel-uapi` | `ubuntu-24.04`, Rust `1.99.1` | C11 (`gnu11`) and C++20 `uwcc.h` UAPI ABI layout assertions, `rustfmt --edition 2021 --check` on `kernel/uwcc-rs/src/{uwcc_rs,ring_buffer,validation}.rs`, `rustc --test` on `ring_buffer.rs` and `validation.rs` (with `validation_gen.rs`), and DKMS/udev/modprobe/`modules-load` checks. |
+| `rust-primary` | `ubuntu-24.04`, Rust `1.99.1` | `cargo fmt --all -- --check`, `target/debug/xtask` (`check-versions`, `arch-check`, `baseline-check`, `phase2-check`, `phase3-check`, `semantic-check --inventory-only`, `parser-check`), `tools/Cargo.toml` `sim-mode-a` fmt/clippy/test/`ucc-e6-verify` + `tests/test_arch_docs.py`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `dbus-run-session -- cargo test --workspace --locked --no-fail-fast`. |
 | `rust-interop-fixtures` | `ubuntu-24.04`, Rust `1.99.1` | Builds `interop_daemon`, `ucc-import-check`, and `ucc-session-agent` (`--locked`) and uploads them as the `interop-daemon` artifact for the CMake job. |
-| `rust-msrv` | `ubuntu-24.04`, Rust `1.89.0` (`RUSTUP_TOOLCHAIN=1.89.0`) | Verifies `rustc 1.89.0` is active and runs `dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'`. |
-| `build` | `ubuntu-24.04` (`needs: [rust-interop-fixtures]`), matrix `Debug` & `RelWithDebInfo` | Builds and tests natively on `ubuntu-24.04` as unprivileged `runner` with `-DUCC_WERROR=ON -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" -DBUILD_GUI=ON -DBUILD_GNOME=ON -DBUILD_TESTS=ON`, runs `scripts/check_gui_ldd.sh` and full CTest (with `UCC_INTEROP_DAEMON_BIN`, `UCC_IMPORT_CHECK_BIN` & `UCC_SESSION_AGENT_BIN`). On `RelWithDebInfo`, additionally verifies standalone `-DUCC_PACKAGE_RUST_RUNTIME=ON` and `-DUCC_READ_ONLY_PREVIEW=ON` builds and uploads `compile_commands.json`. |
+| `rust-msrv` | `ubuntu-24.04`, Rust `1.89.0` (`RUSTUP_TOOLCHAIN=1.89.0`) | Verifies `rustc 1.89.0` is active, runs `cargo clippy --workspace --locked -- -D clippy::correctness`, `dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'`, and `cargo test --manifest-path tools/Cargo.toml --workspace --locked --no-fail-fast`. |
+| `build` | `ubuntu-24.04` (`needs: [changes, rust-interop-fixtures]`), matrix `Debug` & `RelWithDebInfo` | Builds and tests natively on `ubuntu-24.04` as unprivileged `runner` with `-DUCC_WERROR=ON -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" -DBUILD_GUI=ON -DBUILD_GNOME=ON -DBUILD_TESTS=ON -DUCC_STRICT_TEST_DEPS=ON -DUCC_SESSION_AGENT_BIN=...`, runs `scripts/check_gui_ldd.sh` and full CTest (with `UCC_INTEROP_DAEMON_BIN`, `UCC_IMPORT_CHECK_BIN`, `UCC_SESSION_AGENT_BIN` & `UCC_REQUIRE_SESSION_AGENT_TEST=1`). On `RelWithDebInfo`, additionally verifies standalone `-DUCC_PACKAGE_RUST_RUNTIME=ON` and `-DUCC_READ_ONLY_PREVIEW=ON` builds and uploads `compile_commands.json`. |
 | `publish-badges` | `ubuntu-24.04` (`main` push after all checks pass) | Generates Shields.io JSON badges via `scripts/badge_stats.py` and updates the orphan `badges` branch. |
 
 ### `.github/workflows/windows-check.yml` (`Windows Port & Cross-Platform Check`)

@@ -766,7 +766,9 @@ def qmp_suspend_wakeup_watcher(
             with state_lock:
                 qmp_state["error"] = str(exc)
     except OSError as exc:
-        if not stop_ev.is_set():
+        with state_lock:
+            shutdown_expected = stop_ev.is_set() or bool(qmp_state.get("request_quit"))
+        if not shutdown_expected:
             with state_lock:
                 qmp_state["error"] = str(exc)
 
@@ -896,6 +898,10 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(
                 f"QEMU -acpitable file= splits on ':' and cannot accept path: {aml_path}"
             )
+        if len(os.fsencode(qmp_sock)) >= 108:
+            raise ValueError(
+                f"QMP AF_UNIX socket path exceeds 107-byte sun_path limit: {qmp_sock}"
+            )
         accel = "kvm" if kvm_ok else "tcg"
         qemu_cmd = [str(qemu_bin), *qemu_extra, "-M", "q35"]
         if kvm_ok:
@@ -925,8 +931,10 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
                 f"file,id=ecobs,path={_escape_qemu_opt(str(obs_log))}",
                 "-device",
                 "isa-debugcon,iobase=0x502,chardev=ecobs",
-                "-qmp",
-                f"unix:{_escape_qemu_opt(str(qmp_sock))},server=on,wait=off",
+                "-chardev",
+                f"socket,id=qmp0,path={_escape_qemu_opt(str(qmp_sock))},server=on,wait=off",
+                "-mon",
+                "chardev=qmp0,mode=control",
             ]
         )
 
@@ -972,14 +980,20 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             def _drain_serial() -> None:
                 nonlocal serial_bytes, serial_truncated, saw_init_done, saw_power_down, done_seen_at
                 assert proc is not None and proc.stdout is not None
+                carry = ""
                 while True:
-                    ln = proc.stdout.readline(65536)
+                    try:
+                        ln = proc.stdout.readline(65536)
+                    except ValueError:
+                        break
                     if not ln:
                         break
+                    window = carry + ln
+                    carry = "" if ln.endswith("\n") else window[-64:]
                     with state_lock:
-                        if "===UWCC_DRIVER_VM_INIT_DONE:" in ln:
+                        if "===UWCC_DRIVER_VM_INIT_DONE:" in window:
                             saw_init_done = True
-                        if "reboot: Power down" in ln:
+                        if "reboot: Power down" in window:
                             saw_power_down = True
                         if saw_init_done and saw_power_down and done_seen_at is None:
                             done_seen_at = time.monotonic()
@@ -1051,10 +1065,11 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
                     pass
             if serial_thread is not None and serial_thread.is_alive():
                 serial_thread.join(timeout=2.0)
-            if proc is not None and proc.stdout is not None and (
-                serial_thread is None or not serial_thread.is_alive()
-            ):
-                proc.stdout.close()
+            if proc is not None and proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except (OSError, ValueError):
+                    pass
             qmp_stop.set()
             if qmp_started:
                 qmp_thread.join(timeout=2.0)
@@ -1272,23 +1287,27 @@ def _decompress_cmd_bounded(
     max_bytes: int | None = None,
     timeout_s: float = 60.0,
 ) -> bytes:
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
-    sel = selectors.DefaultSelector()
+    in_view = memoryview(input_bytes) if input_bytes is not None else None
+    in_off = 0
     stdout_chunks: list[bytes] = []
     stdout_len = 0
     stderr_chunks: list[bytes] = []
     stderr_kept = 0
     max_stderr_keep = 64 * 1024
-    in_view = memoryview(input_bytes) if input_bytes is not None else None
-    in_off = 0
     limit = MAX_KERNEL_MODULE_BYTES if max_bytes is None else max_bytes
     deadline = time.monotonic() + timeout_s
+    sel = selectors.DefaultSelector()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except Exception:
+        sel.close()
+        raise
+    assert proc.stdout is not None and proc.stderr is not None
     try:
         os.set_blocking(proc.stdout.fileno(), False)
         os.set_blocking(proc.stderr.fileno(), False)

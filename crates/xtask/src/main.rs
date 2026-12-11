@@ -2448,16 +2448,25 @@ fn is_rpm_spec_section_boundary(line: &str) -> bool {
 fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, String> {
     match kind {
         ManifestKind::CargoToml => {
+            let mut scanner = xtask::TomlLineScanner::new();
             let mut in_workspace_pkg = false;
             for line in content.lines() {
-                let trimmed = xtask::strip_toml_comment(line).trim();
-                if trimmed.starts_with('[') {
-                    in_workspace_pkg = trimmed == "[workspace.package]";
+                let stripped = scanner.strip_line(line);
+                let trimmed = stripped.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((segs, is_arr)) = xtask::parse_toml_table_header(trimmed) {
+                    in_workspace_pkg = !is_arr
+                        && segs.len() == 2
+                        && segs[0] == "workspace"
+                        && segs[1] == "package";
                     continue;
                 }
                 if in_workspace_pkg {
                     if let Some((key, val)) = trimmed.split_once('=') {
-                        if key.trim() == "version" {
+                        let k_segs = xtask::split_toml_key_path(key);
+                        if k_segs.len() == 1 && k_segs[0] == "version" {
                             return parse_quoted_string_strict(val);
                         }
                     }
@@ -2812,18 +2821,28 @@ fn rewrite_manifest_version(
     let mut lines: Vec<String> = content.lines().map(ToString::to_string).collect();
     match kind {
         ManifestKind::CargoToml => {
+            let mut scanner = xtask::TomlLineScanner::new();
             let mut in_workspace_pkg = false;
             let mut replaced = false;
             for line in &mut lines {
-                let code = xtask::strip_toml_comment(line);
-                let trimmed = code.trim();
-                if trimmed.starts_with('[') {
-                    in_workspace_pkg = trimmed == "[workspace.package]";
+                let was_ml = scanner.in_multiline_string();
+                let stripped = scanner.strip_line(line);
+                let trimmed = stripped.trim();
+                if was_ml || trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((segs, is_arr)) = xtask::parse_toml_table_header(trimmed) {
+                    in_workspace_pkg = !is_arr
+                        && segs.len() == 2
+                        && segs[0] == "workspace"
+                        && segs[1] == "package";
                     continue;
                 }
                 if in_workspace_pkg {
+                    let code = xtask::strip_toml_comment(line);
                     if let Some((key, val)) = trimmed.split_once('=') {
-                        if key.trim() == "version" {
+                        let k_segs = xtask::split_toml_key_path(key);
+                        if k_segs.len() == 1 && k_segs[0] == "version" {
                             let _ = parse_quoted_string_strict(val)?;
                             let leading_ws = &code[..code.len() - code.trim_start().len()];
                             let updated = format_with_preserved_comment(

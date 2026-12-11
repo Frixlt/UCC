@@ -44,12 +44,30 @@ fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
         &std::fs::read_to_string(root.join("rust-toolchain.toml"))
             .expect("rust-toolchain.toml must exist"),
     );
+    let pinned_channel = toolchain
+        .lines()
+        .find_map(|l| {
+            let (k, v) = xtask::strip_toml_comment(l).split_once('=')?;
+            (k.trim() == "channel")
+                .then(|| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+        })
+        .expect("rust-toolchain.toml must define channel");
     assert!(
-        !toolchain.contains("channel = \"stable\""),
-        "rust-toolchain.toml must pin an exact Rust version rather than floating 'stable':\n{toolchain}"
+        !matches!(pinned_channel.as_str(), "stable" | "beta" | "nightly")
+            && pinned_channel.split('.').count() == 3
+            && pinned_channel.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+        "rust-toolchain.toml must pin an exact major.minor.patch Rust version rather than floating `{pinned_channel}`:\n{toolchain}"
     );
-    assert!(
-        toolchain.contains("profile = \"minimal\""),
+    let profile = toolchain
+        .lines()
+        .find_map(|l| {
+            let (k, v) = xtask::strip_toml_comment(l).split_once('=')?;
+            (k.trim() == "profile")
+                .then(|| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+        })
+        .expect("rust-toolchain.toml must define profile");
+    assert_eq!(
+        profile, "minimal",
         "rust-toolchain.toml should use profile = \"minimal\" to skip downloading rust-docs"
     );
 
@@ -88,8 +106,7 @@ fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
 #[test]
 fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
     let root = repo_root();
-    let top_cmake =
-        filter_hash_comment_lines(&std::fs::read_to_string(root.join("CMakeLists.txt")).unwrap());
+    let top_cmake_raw = std::fs::read_to_string(root.join("CMakeLists.txt")).unwrap();
     let gui_cmake = filter_hash_comment_lines(
         &std::fs::read_to_string(root.join("ucc-gui/CMakeLists.txt")).unwrap(),
     );
@@ -101,29 +118,41 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
         !root.join("ucc-gui/qml").exists(),
         "retired ucc-gui/qml/ directory should be removed per ADR-01"
     );
-    // Strip inline `#` comments outside double quotes (CMake does not use `'` as a quote delimiter).
-    fn strip_cmake_inline_comment(line: &str) -> &str {
-        let bytes = line.as_bytes();
+    // Strip `#` comments across the whole file while tracking multi-line double-quoted strings.
+    fn strip_cmake_line_comments_multiline_dq(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        let bytes = src.as_bytes();
         let mut i = 0usize;
         let mut in_dq = false;
+        let mut prev_esc = false;
         while i < bytes.len() {
-            let b = bytes[i];
             if in_dq {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if b == b'"' {
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                if prev_esc {
+                    prev_esc = false;
+                } else if ch == '\\' {
+                    prev_esc = true;
+                } else if ch == '"' {
                     in_dq = false;
                 }
-            } else if b == b'"' {
-                in_dq = true;
-            } else if b == b'#' {
-                return &line[..i];
+                i += ch.len_utf8();
+                continue;
             }
-            i += 1;
+            if bytes[i] == b'#' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            let ch = src[i..].chars().next().unwrap();
+            if ch == '"' {
+                in_dq = true;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        line
+        out
     }
     fn find_cmake_closing_paren(s: &str) -> Option<usize> {
         let bytes = s.as_bytes();
@@ -206,36 +235,34 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
         }
         out
     }
-    let top_cmake_no_brackets = strip_cmake_bracket_comments(&top_cmake);
-    let top_cmake_clean: String = top_cmake_no_brackets
-        .lines()
-        .map(strip_cmake_inline_comment)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let top_cmake_no_brackets = strip_cmake_bracket_comments(&top_cmake_raw);
+    let top_cmake_clean = strip_cmake_line_comments_multiline_dq(&top_cmake_no_brackets);
     let top_cmake_bytes = top_cmake_clean.as_bytes();
     let mut qt6_calls = 0usize;
     let mut cursor = 0usize;
     let mut in_dq = false;
     let mut prev_esc = false;
     while cursor < top_cmake_bytes.len() {
+        let ch = top_cmake_clean[cursor..].chars().next().unwrap();
         if in_dq {
             if prev_esc {
                 prev_esc = false;
-            } else if top_cmake_bytes[cursor] == b'\\' {
+            } else if ch == '\\' {
                 prev_esc = true;
-            } else if top_cmake_bytes[cursor] == b'"' {
+            } else if ch == '"' {
                 in_dq = false;
             }
-            cursor += 1;
+            cursor += ch.len_utf8();
             continue;
         }
-        if top_cmake_bytes[cursor] == b'"' {
+        if ch == '"' {
             in_dq = true;
             cursor += 1;
             continue;
         }
         let needle_len = "find_package".len();
         if cursor + needle_len <= top_cmake_bytes.len()
+            && top_cmake_clean.is_char_boundary(cursor + needle_len)
             && top_cmake_clean[cursor..cursor + needle_len].eq_ignore_ascii_case("find_package")
         {
             let left_ok = cursor == 0
@@ -276,7 +303,7 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
                 }
             }
         }
-        cursor += 1;
+        cursor += ch.len_utf8();
     }
     assert!(
         qt6_calls > 0,
@@ -407,11 +434,15 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         "every uccd.service ReadOnlyPaths entry must start with '-' to ignore ENOENT: {uccd_ro_entries:?}"
     );
     assert!(
-        uccd_svc.contains("ReadOnlyPaths=-/usr/lib/modules"),
+        uccd_ro_entries.contains(&"-/usr/lib/modules"),
         "uccd.service must expose /usr/lib/modules read-only so GetDriverHealthJSON can run modinfo for #50"
     );
     assert!(
-        uccd_svc.contains("systemd-suspend.service"),
+        uccd_svc
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("After="))
+            .flat_map(|v| v.split_whitespace())
+            .any(|unit| unit == "systemd-suspend.service"),
         "uccd.service must order After= sleep units to avoid racing resume restore"
     );
     assert!(
@@ -1298,8 +1329,57 @@ fn integration_tests_must_not_use_real_sysfs() {
             }
             let content = std::fs::read_to_string(&file)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+            let mut in_block_comment = 0usize;
             for (idx, line) in content.lines().enumerate() {
-                let code = line.split("//").next().unwrap_or("");
+                let bytes = line.as_bytes();
+                let mut code = String::with_capacity(line.len());
+                let mut i = 0usize;
+                let mut in_dq = false;
+                while i < bytes.len() {
+                    if in_block_comment > 0 {
+                        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                            in_block_comment += 1;
+                            i += 2;
+                            continue;
+                        }
+                        if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                            in_block_comment -= 1;
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if in_dq {
+                        let ch = line[i..].chars().next().unwrap();
+                        code.push(ch);
+                        if ch == '\\' && i + 1 < bytes.len() {
+                            let next_ch = line[i + 1..].chars().next().unwrap();
+                            code.push(next_ch);
+                            i += 1 + next_ch.len_utf8();
+                            continue;
+                        }
+                        if ch == '"' {
+                            in_dq = false;
+                        }
+                        i += ch.len_utf8();
+                        continue;
+                    }
+                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                        break;
+                    }
+                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        in_block_comment += 1;
+                        i += 2;
+                        continue;
+                    }
+                    let ch = line[i..].chars().next().unwrap();
+                    if ch == '"' {
+                        in_dq = true;
+                    }
+                    code.push(ch);
+                    i += ch.len_utf8();
+                }
                 if code.contains("RealSysfs") {
                     violations.push(format!("{}:{}: {}", file.display(), idx + 1, line.trim()));
                 }
@@ -1607,6 +1687,24 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
             ti += 1;
             continue;
         }
+        if b == b'\\' && ti + 1 < tbytes.len() {
+            at_cmd_start = false;
+            ti += 2;
+            continue;
+        }
+        if b == b'#'
+            && (ti == 0
+                || tbytes[ti - 1].is_ascii_whitespace()
+                || matches!(
+                    tbytes[ti - 1],
+                    b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'\n'
+                ))
+        {
+            while ti < tbytes.len() && tbytes[ti] != b'\n' {
+                ti += 1;
+            }
+            continue;
+        }
         if b == b'\'' {
             in_sq = true;
             at_cmd_start = false;
@@ -1619,7 +1717,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
             ti += 1;
             continue;
         }
-        if b == b';' || b == b'\n' {
+        if matches!(b, b';' | b'\n' | b'&' | b'|' | b'(' | b'{' | b')' | b'}') {
             at_cmd_start = true;
             ti += 1;
             continue;
@@ -1634,8 +1732,12 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                 ti += 1;
             }
             let kw = &tail[start_tok..ti];
-            let boundary_after =
-                ti == tbytes.len() || tbytes[ti].is_ascii_whitespace() || tbytes[ti] == b';';
+            let boundary_after = ti == tbytes.len()
+                || tbytes[ti].is_ascii_whitespace()
+                || matches!(
+                    tbytes[ti],
+                    b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'#'
+                );
             if boundary_after {
                 match kw {
                     "if" => {
@@ -1883,6 +1985,15 @@ fn strip_nix_comments(src: &str) -> String {
             continue;
         }
         if in_multiline_str {
+            if src[i..].starts_with("''\\") {
+                let mut step = 3;
+                if i + 3 < src.len() {
+                    step += src[i + 3..].chars().next().unwrap().len_utf8();
+                }
+                out.push_str(&src[i..i + step]);
+                i += step;
+                continue;
+            }
             if src[i..].starts_with("''$") || src[i..].starts_with("'''") {
                 out.push_str(&src[i..i + 3]);
                 i += 3;
@@ -1980,17 +2091,25 @@ fn extract_balanced_nix_block<'a>(src: &'a str, header: &str) -> &'a str {
                 i += 2;
                 continue;
             }
+            let ch = src[i..].chars().next().unwrap();
             if prev_esc {
                 prev_esc = false;
-            } else if bytes[i] == b'\\' {
+            } else if ch == '\\' {
                 prev_esc = true;
-            } else if bytes[i] == b'"' {
+            } else if ch == '"' {
                 in_str = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if in_multiline {
+            if src[i..].starts_with("''\\") {
+                i += 3;
+                if i < src.len() {
+                    i += src[i..].chars().next().unwrap().len_utf8();
+                }
+                continue;
+            }
             if src[i..].starts_with("''$") || src[i..].starts_with("'''") {
                 i += 3;
                 continue;
@@ -2006,7 +2125,7 @@ fn extract_balanced_nix_block<'a>(src: &'a str, header: &str) -> &'a str {
                 i += 2;
                 continue;
             }
-            i += 1;
+            i += src[i..].chars().next().unwrap().len_utf8();
             continue;
         }
         if bytes[i] == b'#' {
@@ -2028,16 +2147,17 @@ fn extract_balanced_nix_block<'a>(src: &'a str, header: &str) -> &'a str {
             i += 2;
             continue;
         }
-        match bytes[i] {
-            b'"' => in_str = true,
-            b'{' => {
+        let ch = src[i..].chars().next().unwrap();
+        match ch {
+            '"' => in_str = true,
+            '{' => {
                 if let Some(top) = interp_stack.last_mut() {
                     top.1 += 1;
                 } else {
                     depth += 1;
                 }
             }
-            b'}' => {
+            '}' => {
                 if let Some(top) = interp_stack.last_mut() {
                     if top.1 == 0 {
                         let ret_ml = top.0;
@@ -2053,13 +2173,21 @@ fn extract_balanced_nix_block<'a>(src: &'a str, header: &str) -> &'a str {
                 } else {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
+                        let after = src[i + 1..].trim_start();
+                        if let Some(after_merge) = after.strip_prefix("//") {
+                            if after_merge.trim_start().starts_with('{') {
+                                let offset_to_brace = src[i + 1..].find('{').unwrap();
+                                i = i + 1 + offset_to_brace;
+                                continue;
+                            }
+                        }
                         return &src[start..=i];
                     }
                 }
             }
             _ => {}
         }
-        i += 1;
+        i += ch.len_utf8();
     }
     panic!("nix block `{header}` has unbalanced braces");
 }
@@ -2078,24 +2206,33 @@ fn parse_nix_top_level_attrs(section: &str) -> Vec<(String, String)> {
     let mut in_indented = false;
     let mut brace_d = 0usize;
     let mut bracket_d = 0usize;
+    let mut paren_d = 0usize;
     let mut interp_stack: Vec<(bool, usize)> = Vec::new();
     while i < bytes.len() {
-        let b = bytes[i];
+        let ch = cleaned[i..].chars().next().unwrap();
         if in_dq {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+            if ch == '\\' && i + 1 < bytes.len() {
+                let next_ch = cleaned[i + 1..].chars().next().unwrap();
+                i += 1 + next_ch.len_utf8();
                 continue;
             }
-            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if ch == '$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
                 in_dq = false;
                 interp_stack.push((false, 0));
                 i += 2;
                 continue;
             }
-            if b == b'"' {
+            if ch == '"' {
                 in_dq = false;
             }
         } else if in_indented {
+            if cleaned[i..].starts_with("''\\") {
+                i += 3;
+                if i < cleaned.len() {
+                    i += cleaned[i..].chars().next().unwrap().len_utf8();
+                }
+                continue;
+            }
             if cleaned[i..].starts_with("''$") || cleaned[i..].starts_with("'''") {
                 i += 3;
                 continue;
@@ -2106,27 +2243,34 @@ fn parse_nix_top_level_attrs(section: &str) -> Vec<(String, String)> {
                 i += 2;
                 continue;
             }
-            if b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            if cleaned[i..].starts_with("''") {
                 in_indented = false;
                 i += 2;
                 continue;
             }
         } else {
-            if b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            if cleaned[i..].starts_with("''") {
                 in_indented = true;
                 i += 2;
                 continue;
             }
-            match b {
-                b'"' => in_dq = true,
-                b'{' => {
+            match ch {
+                '"' => in_dq = true,
+                '{' => {
                     if let Some(top) = interp_stack.last_mut() {
                         top.1 += 1;
+                    } else if brace_d == 0
+                        && bracket_d == 0
+                        && paren_d == 0
+                        && cleaned[start..i].trim() == "//"
+                    {
+                        // Attrset merge `} // { ... }`: skip merge boundary and continue parsing attrs.
+                        start = i + 1;
                     } else {
                         brace_d += 1;
                     }
                 }
-                b'}' => {
+                '}' => {
                     if let Some(top) = interp_stack.last_mut() {
                         if top.1 == 0 {
                             let ret_ml = top.0;
@@ -2139,13 +2283,22 @@ fn parse_nix_top_level_attrs(section: &str) -> Vec<(String, String)> {
                         } else {
                             top.1 -= 1;
                         }
+                    } else if brace_d == 0 && bracket_d == 0 && paren_d == 0 {
+                        // Closing brace before `// { ... }` merge boundary.
+                        start = i + 1;
                     } else {
                         brace_d = brace_d.saturating_sub(1);
                     }
                 }
-                b'[' if interp_stack.is_empty() => bracket_d += 1,
-                b']' if interp_stack.is_empty() => bracket_d = bracket_d.saturating_sub(1),
-                b';' if interp_stack.is_empty() && brace_d == 0 && bracket_d == 0 => {
+                '[' if interp_stack.is_empty() => bracket_d += 1,
+                ']' if interp_stack.is_empty() => bracket_d = bracket_d.saturating_sub(1),
+                '(' if interp_stack.is_empty() => paren_d += 1,
+                ')' if interp_stack.is_empty() => paren_d = paren_d.saturating_sub(1),
+                ';' if interp_stack.is_empty()
+                    && brace_d == 0
+                    && bracket_d == 0
+                    && paren_d == 0 =>
+                {
                     let stmt = cleaned[start..i].trim();
                     if let Some((k, v)) = stmt.split_once('=') {
                         let key = k.trim().trim_matches('"');
@@ -2159,7 +2312,7 @@ fn parse_nix_top_level_attrs(section: &str) -> Vec<(String, String)> {
                 _ => {}
             }
         }
-        i += 1;
+        i += ch.len_utf8();
     }
     attrs
 }

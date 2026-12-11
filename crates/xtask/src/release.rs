@@ -233,6 +233,102 @@ fn first_shell_token_span(s: &str) -> Result<Option<(usize, usize)>, String> {
     Ok((start < i).then_some((start, i)))
 }
 
+/// Strips a Bash `#` comment outside single/double quotes.
+///
+/// In POSIX/Bash shell syntax, `#` starts a comment only when unquoted and either
+/// at the beginning of a word (start of line or preceded by whitespace or a shell
+/// metacharacter `; ( ) & | < >`). Parameter expansions like `${#arr[@]}` or
+/// unquoted `foo#bar` are preserved intact.
+fn strip_bash_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'#' => {
+                let starts_comment = i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t' | b';' | b'(' | b')' | b'&' | b'|' | b'<' | b'>'
+                    );
+                if starts_comment {
+                    return &line[..i];
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    line
+}
+
+fn sha256sums_references_release_var(lines: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < lines.len() {
+        let code = strip_bash_comment(&lines[i]);
+        let trimmed = code.trim_start();
+        let Some(rest) = trimmed.strip_prefix("sha256sums=(") else {
+            i += 1;
+            continue;
+        };
+        let mut combined = String::new();
+        if let Some(close_pos) = find_unquoted_close_paren(rest) {
+            combined.push_str(&rest[..close_pos]);
+            i += 1;
+        } else {
+            combined.push_str(rest);
+            i += 1;
+            while i < lines.len() {
+                let line_code = strip_bash_comment(&lines[i]);
+                if let Some(close_pos) = find_unquoted_close_paren(line_code) {
+                    combined.push(' ');
+                    combined.push_str(&line_code[..close_pos]);
+                    i += 1;
+                    break;
+                }
+                combined.push(' ');
+                combined.push_str(line_code);
+                i += 1;
+            }
+        }
+        if combined.contains("$_release_sha256") || combined.contains("${_release_sha256}") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Rewrites the release tarball SHA-256 checksum in a `PKGBUILD` with `sha256`.
 ///
 /// Supports both:
@@ -250,7 +346,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     // First, check for the `_release_sha256=...` variable pattern used with `UCC_TARBALL_SHA256`.
     let mut release_var_count = 0usize;
     for line in &mut lines {
-        let code = crate::strip_toml_comment(line);
+        let code = strip_bash_comment(line);
         let comment_suffix = &line[code.len()..];
         if let Some(rest) = code.strip_prefix("_release_sha256=") {
             let tok_end = if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
@@ -267,6 +363,12 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
         }
     }
     if release_var_count == 1 {
+        if !sha256sums_references_release_var(&lines) {
+            return Err(
+                "Found _release_sha256= in PKGBUILD, but no sha256sums=(...) entry references $_release_sha256"
+                    .to_string(),
+            );
+        }
         let mut out = lines.join("\n");
         if trailing_nl {
             out.push('\n');
@@ -283,7 +385,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     let mut replaced_count = 0usize;
     let mut i = 0usize;
     while i < lines.len() {
-        let code = crate::strip_toml_comment(&lines[i]);
+        let code = strip_bash_comment(&lines[i]);
         let indent_len = code.len() - code.trim_start().len();
         let code_trimmed_end = code.trim_end();
         let trimmed = &code_trimmed_end[indent_len..];
@@ -335,7 +437,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
 
         let mut j = i + 1;
         while j < lines.len() {
-            let line_code = crate::strip_toml_comment(&lines[j]);
+            let line_code = strip_bash_comment(&lines[j]);
             if let Some(close_pos) = find_unquoted_close_paren(line_code) {
                 if first_token_loc.is_none() {
                     if let Some((rel_s, rel_e)) = first_shell_token_span(&line_code[..close_pos])? {
@@ -722,6 +824,7 @@ prepare() {
         let content = concat!(
             "pkgname=ucc-rusted\n",
             "_release_sha256='SKIP'; export _release_sha256 # keep comment\n",
+            "sha256sums=(\"${UCC_TARBALL_SHA256:-$_release_sha256}\")\n",
             "build() {\n",
             "  _release_sha256='local-value'\n",
             "}\n",
@@ -730,15 +833,20 @@ prepare() {
         assert_eq!(
             updated,
             format!(
-                "pkgname=ucc-rusted\n_release_sha256='{SAMPLE_HASH_A}'; export _release_sha256 # keep comment\nbuild() {{\n  _release_sha256='local-value'\n}}\n"
+                "pkgname=ucc-rusted\n_release_sha256='{SAMPLE_HASH_A}'; export _release_sha256 # keep comment\nsha256sums=(\"${{UCC_TARBALL_SHA256:-$_release_sha256}}\")\nbuild() {{\n  _release_sha256='local-value'\n}}\n"
             )
         );
 
-        let unquoted = "pkgname=ucc-rusted\n_release_sha256=SKIP; echo ok # note\n";
+        let unquoted = "pkgname=ucc-rusted\n_release_sha256=SKIP; echo ok # note\nsha256sums=(\"$_release_sha256\")\n";
         assert_eq!(
             rewrite_pkgbuild_sha256(unquoted, SAMPLE_HASH_A).unwrap(),
-            format!("pkgname=ucc-rusted\n_release_sha256='{SAMPLE_HASH_A}'; echo ok # note\n")
+            format!("pkgname=ucc-rusted\n_release_sha256='{SAMPLE_HASH_A}'; echo ok # note\nsha256sums=(\"$_release_sha256\")\n")
         );
+
+        let unreferenced = "pkgname=ucc-rusted\n_release_sha256='SKIP'\nsha256sums=('SKIP')\n";
+        let err = rewrite_pkgbuild_sha256(unreferenced, SAMPLE_HASH_A)
+            .expect_err("unused _release_sha256 must fail closed");
+        assert!(err.contains("no sha256sums=(...) entry references $_release_sha256"));
     }
     #[cfg(unix)]
     #[test]

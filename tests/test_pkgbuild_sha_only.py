@@ -1163,5 +1163,30 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
             self.assertEqual(proc_push.stdout, "pkgbuild_sha_only=false\n")
 
 
+    @unittest.skipIf(os.name == "nt", "POSIX O_NOFOLLOW/O_NONBLOCK/FIFO semantics")
+    def test_github_output_rejects_symlink_fifo_dir_and_devnull(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            target = root / "real.txt"
+            target.write_text("orig\n", encoding="utf-8")
+            sym = root / "sym_out.txt"
+            sym.symlink_to(target)
+            fifo = root / "out.fifo"
+            os.mkfifo(fifo)
+            sub_dir = root / "out_dir"
+            sub_dir.mkdir()
+
+            for bad_path in (sym, fifo, sub_dir, pathlib.Path("/dev/null")):
+                with self.assertRaises(OSError, msg=f"expected OSError for {bad_path}"):
+                    main(
+                        [
+                            "--event-name",
+                            "push",
+                            "--github-output",
+                            str(bad_path),
+                        ]
+                    )
+            self.assertEqual(target.read_text(encoding="utf-8"), "orig\n")
+
 if __name__ == "__main__":
     unittest.main()

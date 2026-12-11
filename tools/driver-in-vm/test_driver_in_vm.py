@@ -750,23 +750,27 @@ class CausalVmRestoreTests(unittest.TestCase):
         ):
             with tempfile.TemporaryDirectory() as tmp:
                 sock_path = pathlib.Path(tmp) / "qmp.sock"
-                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                srv.bind(str(sock_path))
-                srv.listen(1)
-                stop_ev = threading.Event()
-                qmp_state: dict[str, object] = {}
-                lock = threading.Lock()
-                t = threading.Thread(
-                    target=RUNNER.qmp_suspend_wakeup_watcher,
-                    args=(sock_path, stop_ev, qmp_state, lock),
-                    daemon=True,
-                )
-                t.start()
-                conn, _ = srv.accept()
-                conn.sendall(payload)
-                t.join(timeout=5)
-                conn.close()
-                srv.close()
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                    srv.bind(str(sock_path))
+                    srv.listen(1)
+                    stop_ev = threading.Event()
+                    qmp_state: dict[str, object] = {}
+                    lock = threading.Lock()
+                    t = threading.Thread(
+                        target=RUNNER.qmp_suspend_wakeup_watcher,
+                        args=(sock_path, stop_ev, qmp_state, lock),
+                        daemon=True,
+                    )
+                    t.start()
+                    try:
+                        conn, _ = srv.accept()
+                        with conn:
+                            conn.sendall(payload)
+                            t.join(timeout=5)
+                    finally:
+                        stop_ev.set()
+                        t.join(timeout=5)
+                    self.assertFalse(t.is_alive())
                 self.assertIn(expected_err, str(qmp_state.get("error", "")))
 
 
@@ -835,106 +839,119 @@ class CausalVmRestoreTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             sock_path = pathlib.Path(tmp) / "qmp.sock"
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(str(sock_path))
-            srv.listen(1)
-            received_cmds: list[str] = []
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(sock_path))
+                srv.listen(1)
+                received_cmds: list[str] = []
 
-            def server_thread() -> None:
-                conn, _ = srv.accept()
-                with conn:
-                    conn.sendall(b'{"QMP": {"version": {"qemu": {}}}}\n')
-                    buf = b""
-                    while b"\n" not in buf:
-                        buf += conn.recv(4096)
-                    received_cmds.append(json.loads(buf.splitlines()[0])["execute"])
-                    conn.sendall(b'{"return": {}}\n')
-                    conn.sendall(b'{"event": "SUSPEND"}\n')
-                    buf = b""
-                    while b"\n" not in buf:
-                        buf += conn.recv(4096)
-                    received_cmds.append(json.loads(buf.splitlines()[0])["execute"])
-                    conn.sendall(b'{"return": {}}\n')
-                    conn.sendall(b'{"event": "WAKEUP"}\n')
-                    conn.settimeout(2.0)
-                    try:
+                def server_thread() -> None:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.sendall(b'{"QMP": {"version": {"qemu": {}}}}\n')
                         buf = b""
                         while b"\n" not in buf:
-                            chunk = conn.recv(4096)
-                            if not chunk:
-                                break
-                            buf += chunk
-                        if buf:
-                            received_cmds.append(json.loads(buf.splitlines()[0])["execute"])
-                            conn.sendall(b'{"return": {}}\n')
-                    except OSError:
-                        pass
-                srv.close()
+                            buf += conn.recv(4096)
+                        received_cmds.append(json.loads(buf.splitlines()[0])["execute"])
+                        conn.sendall(b'{"return": {}}\n')
+                        conn.sendall(b'{"event": "SUSPEND"}\n')
+                        buf = b""
+                        while b"\n" not in buf:
+                            buf += conn.recv(4096)
+                        received_cmds.append(json.loads(buf.splitlines()[0])["execute"])
+                        conn.sendall(b'{"return": {}}\n')
+                        conn.sendall(b'{"event": "WAKEUP"}\n')
+                        conn.settimeout(2.0)
+                        try:
+                            buf = b""
+                            while b"\n" not in buf:
+                                chunk = conn.recv(4096)
+                                if not chunk:
+                                    break
+                                buf += chunk
+                            if buf:
+                                received_cmds.append(json.loads(buf.splitlines()[0])["execute"])
+                                conn.sendall(b'{"return": {}}\n')
+                        except OSError:
+                            pass
 
-            t = threading.Thread(target=server_thread, daemon=True)
-            t.start()
-            lock = threading.Lock()
-            state = {
-                "suspend_observed": False,
-                "wakeup_observed": False,
-                "request_quit": False,
-                "error": None,
-            }
-            stop_ev = threading.Event()
-            wt = threading.Thread(
-                target=RUNNER.qmp_suspend_wakeup_watcher,
-                args=(sock_path, stop_ev, state, lock, 5.0),
-                daemon=True,
-            )
-            wt.start()
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                with lock:
-                    if state["wakeup_observed"]:
-                        state["request_quit"] = True
-                        break
-                time.sleep(0.02)
-            wt.join(timeout=5.0)
-            t.join(timeout=5.0)
-            self.assertIsNone(state["error"])
-            self.assertTrue(state["suspend_observed"])
-            self.assertTrue(state["wakeup_observed"])
-            self.assertIn("qmp_capabilities", received_cmds)
-            self.assertIn("system_wakeup", received_cmds)
-            self.assertIn("quit", received_cmds)
+                t = threading.Thread(target=server_thread, daemon=True)
+                t.start()
+                lock = threading.Lock()
+                state = {
+                    "suspend_observed": False,
+                    "wakeup_observed": False,
+                    "request_quit": False,
+                    "error": None,
+                }
+                stop_ev = threading.Event()
+                wt = threading.Thread(
+                    target=RUNNER.qmp_suspend_wakeup_watcher,
+                    args=(sock_path, stop_ev, state, lock, 5.0),
+                    daemon=True,
+                )
+                wt.start()
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        with lock:
+                            if state["wakeup_observed"]:
+                                state["request_quit"] = True
+                                break
+                        time.sleep(0.02)
+                    wt.join(timeout=5.0)
+                    t.join(timeout=5.0)
+                finally:
+                    stop_ev.set()
+                    wt.join(timeout=5.0)
+                    t.join(timeout=5.0)
+                self.assertFalse(wt.is_alive())
+                self.assertFalse(t.is_alive())
+                self.assertIsNone(state["error"])
+                self.assertTrue(state["suspend_observed"])
+                self.assertTrue(state["wakeup_observed"])
+                self.assertIn("qmp_capabilities", received_cmds)
+                self.assertIn("system_wakeup", received_cmds)
+                self.assertIn("quit", received_cmds)
 
             # Verify MAX_QMP_BUF_BYTES overflow guard records buffer exceeded error.
             orig_cap = RUNNER.MAX_QMP_BUF_BYTES
             try:
                 RUNNER.MAX_QMP_BUF_BYTES = 64
                 sock_path2 = pathlib.Path(tmp) / "qmp_cap.sock"
-                srv2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                srv2.bind(str(sock_path2))
-                srv2.listen(1)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv2:
+                    srv2.bind(str(sock_path2))
+                    srv2.listen(1)
 
-                def cap_server() -> None:
-                    conn2, _ = srv2.accept()
-                    with conn2:
-                        conn2.sendall(b"X" * 128)
-                    srv2.close()
+                    def cap_server() -> None:
+                        conn2, _ = srv2.accept()
+                        with conn2:
+                            conn2.sendall(b"X" * 128)
 
-                t2 = threading.Thread(target=cap_server, daemon=True)
-                t2.start()
-                state2 = {
-                    "suspend_observed": False,
-                    "wakeup_observed": False,
-                    "request_quit": False,
-                    "error": None,
-                }
-                wt2 = threading.Thread(
-                    target=RUNNER.qmp_suspend_wakeup_watcher,
-                    args=(sock_path2, threading.Event(), state2, threading.Lock(), 5.0),
-                    daemon=True,
-                )
-                wt2.start()
-                wt2.join(timeout=5.0)
-                t2.join(timeout=5.0)
-                self.assertIn("buffer exceeded", str(state2["error"]))
+                    t2 = threading.Thread(target=cap_server, daemon=True)
+                    t2.start()
+                    state2 = {
+                        "suspend_observed": False,
+                        "wakeup_observed": False,
+                        "request_quit": False,
+                        "error": None,
+                    }
+                    stop_ev2 = threading.Event()
+                    wt2 = threading.Thread(
+                        target=RUNNER.qmp_suspend_wakeup_watcher,
+                        args=(sock_path2, stop_ev2, state2, threading.Lock(), 5.0),
+                        daemon=True,
+                    )
+                    wt2.start()
+                    try:
+                        wt2.join(timeout=5.0)
+                        t2.join(timeout=5.0)
+                    finally:
+                        stop_ev2.set()
+                        wt2.join(timeout=5.0)
+                        t2.join(timeout=5.0)
+                    self.assertFalse(wt2.is_alive())
+                    self.assertFalse(t2.is_alive())
+                    self.assertIn("buffer exceeded", str(state2["error"]))
             finally:
                 RUNNER.MAX_QMP_BUF_BYTES = orig_cap
 
@@ -999,8 +1016,29 @@ class CausalVmRestoreTests(unittest.TestCase):
                 RUNNER._decompress_cmd_bounded(
                     [sys.executable, "-c", "import time; time.sleep(5)"],
                     pathlib.Path("/dev/null"),
+                    input_bytes=b"payload" * 128,
                     max_bytes=16,
                     timeout_s=0.2,
+                )
+            gc.collect()
+
+            out_stdin = RUNNER._decompress_cmd_bounded(
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+                pathlib.Path("/dev/null"),
+                input_bytes=b"hello-stdin",
+                max_bytes=64,
+                timeout_s=5.0,
+            )
+            self.assertEqual(out_stdin, b"hello-stdin")
+            gc.collect()
+
+            with self.assertRaisesRegex(RuntimeError, "safety bound"):
+                RUNNER._decompress_cmd_bounded(
+                    [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'y' * 64)"],
+                    pathlib.Path("/dev/null"),
+                    input_bytes=b"z" * 1024,
+                    max_bytes=16,
+                    timeout_s=5.0,
                 )
             gc.collect()
 

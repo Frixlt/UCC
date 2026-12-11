@@ -778,6 +778,390 @@ pub fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+/// Stateful TOML line scanner that tracks `"""..."""` and `'''...'''` multiline
+/// strings across lines and strips `# ...` comments outside strings.
+#[derive(Default, Debug, Clone)]
+pub struct TomlLineScanner {
+    in_ml_dq: bool,
+    in_ml_sq: bool,
+}
+
+impl TomlLineScanner {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Processes a single TOML line, returning only the active TOML code outside
+    /// multiline-string bodies and comments.
+    pub fn strip_line(&mut self, line: &str) -> String {
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0usize;
+        let mut in_dq = false;
+        let mut in_sq = false;
+
+        while i < len {
+            if self.in_ml_dq {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                    i += 3;
+                    // Consume up to 2 extra quotes belonging to the closing delimiter.
+                    let mut extra = 0usize;
+                    while extra < 2 && i < len && bytes[i] == b'"' {
+                        i += 1;
+                        extra += 1;
+                    }
+                    self.in_ml_dq = false;
+                    out.push_str("\"\"");
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if self.in_ml_sq {
+                if i + 2 < len
+                    && bytes[i] == b'\''
+                    && bytes[i + 1] == b'\''
+                    && bytes[i + 2] == b'\''
+                {
+                    i += 3;
+                    let mut extra = 0usize;
+                    while extra < 2 && i < len && bytes[i] == b'\'' {
+                        i += 1;
+                        extra += 1;
+                    }
+                    self.in_ml_sq = false;
+                    out.push_str("''");
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if in_dq {
+                let start = i;
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    out.push_str(&line[start..i]);
+                    continue;
+                }
+                let ch = line[i..].chars().next().unwrap_or('\0');
+                let ch_len = ch.len_utf8();
+                out.push(ch);
+                i += ch_len;
+                if ch == '"' {
+                    in_dq = false;
+                }
+                continue;
+            }
+            if in_sq {
+                let ch = line[i..].chars().next().unwrap_or('\0');
+                let ch_len = ch.len_utf8();
+                out.push(ch);
+                i += ch_len;
+                if ch == '\'' {
+                    in_sq = false;
+                }
+                continue;
+            }
+            if bytes[i] == b'#' {
+                break;
+            }
+            if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                self.in_ml_dq = true;
+                i += 3;
+                continue;
+            }
+            if i + 2 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
+                self.in_ml_sq = true;
+                i += 3;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_dq = true;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                in_sq = true;
+                out.push('\'');
+                i += 1;
+                continue;
+            }
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn in_multiline_string(&self) -> bool {
+        self.in_ml_dq || self.in_ml_sq
+    }
+}
+
+/// Splits a dotted TOML key path (e.g. `workspace . "package"` or `"rust-version".workspace`)
+/// into unquoted segment names.
+pub fn split_toml_key_path(raw: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut seg = String::new();
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    seg.push(bytes[i + 1] as char);
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = raw[i..].chars().next().unwrap_or('\0');
+                    seg.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            segs.push(seg);
+        } else if bytes[i] == b'\'' {
+            i += 1;
+            let start = i;
+            while i < len && bytes[i] != b'\'' {
+                i += 1;
+            }
+            segs.push(raw[start..i].to_string());
+            if i < len {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < len && bytes[i] != b'.' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            segs.push(raw[start..i].to_string());
+        }
+    }
+    segs
+}
+
+/// Parses a standard TOML `[table.header]` (or `[[array.of.tables]]`) line into
+/// normalized key segments, tolerating arbitrary whitespace around brackets and dots.
+pub fn parse_toml_table_header(trimmed: &str) -> Option<(Vec<String>, bool)> {
+    if let Some(inner) = trimmed
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+    {
+        let segs = split_toml_key_path(inner);
+        return (!segs.is_empty()).then_some((segs, true));
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let segs = split_toml_key_path(inner);
+        return (!segs.is_empty()).then_some((segs, false));
+    }
+    None
+}
+
+fn toml_bracket_brace_deltas(s: &str) -> (isize, isize) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut b_delta = 0isize;
+    let mut brace_delta = 0isize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+        } else {
+            match b {
+                b'"' => in_dq = true,
+                b'\'' => in_sq = true,
+                b'[' => b_delta += 1,
+                b']' => b_delta -= 1,
+                b'{' => brace_delta += 1,
+                b'}' => brace_delta -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (b_delta, brace_delta)
+}
+
+fn split_once_eq_outside_quotes(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+        } else {
+            match b {
+                b'"' => in_dq = true,
+                b'\'' => in_sq = true,
+                b'=' => return Some((&s[..i], &s[i + 1..])),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn glob_match_segment(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn expand_workspace_member_glob(
+    workspace_root: &std::path::Path,
+    pattern: &str,
+    label: &str,
+) -> Result<Vec<String>, String> {
+    let parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let mut current: Vec<(std::path::PathBuf, String)> =
+        vec![(workspace_root.to_path_buf(), String::new())];
+    for seg in parts {
+        let mut next = Vec::new();
+        let is_glob = seg.contains('*') || seg.contains('?');
+        for (dir, rel) in current {
+            if is_glob {
+                let entries = std::fs::read_dir(&dir).map_err(|e| {
+                    format!("{label} failed to expand workspace member glob `{pattern}`: {e}")
+                })?;
+                let mut names: Vec<String> = Vec::new();
+                for entry in entries {
+                    let entry = entry.map_err(|e| {
+                        format!("{label} failed to read entry for glob `{pattern}`: {e}")
+                    })?;
+                    if let Ok(name) = entry.file_name().into_string() {
+                        if glob_match_segment(seg, &name) {
+                            names.push(name);
+                        }
+                    }
+                }
+                names.sort();
+                for name in names {
+                    let child = dir.join(&name);
+                    let meta = std::fs::symlink_metadata(&child).map_err(|e| {
+                        format!(
+                            "{label} failed to inspect glob match {}: {e}",
+                            child.display()
+                        )
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "{label} refuses symlinked workspace member directory component: {}",
+                            child.display()
+                        ));
+                    }
+                    if meta.is_dir() {
+                        let new_rel = if rel.is_empty() {
+                            name
+                        } else {
+                            format!("{rel}/{name}")
+                        };
+                        next.push((child, new_rel));
+                    }
+                }
+            } else {
+                let child = dir.join(seg);
+                let meta = std::fs::symlink_metadata(&child).map_err(|e| {
+                    format!(
+                        "{label} failed to inspect workspace member path {}: {e}",
+                        child.display()
+                    )
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "{label} refuses symlinked workspace member directory component: {}",
+                        child.display()
+                    ));
+                }
+                if meta.is_dir() {
+                    let new_rel = if rel.is_empty() {
+                        seg.to_string()
+                    } else {
+                        format!("{rel}/{seg}")
+                    };
+                    next.push((child, new_rel));
+                }
+            }
+        }
+        current = next;
+    }
+    let matched: Vec<String> = current
+        .into_iter()
+        .filter(|(dir, _)| dir.join("Cargo.toml").exists())
+        .map(|(_, rel)| rel)
+        .collect();
+    if matched.is_empty() {
+        return Err(format!(
+            "{label} workspace member glob `{pattern}` matched no crates"
+        ));
+    }
+    Ok(matched)
+}
+
 /// Verifies that `<workspace_root>/Cargo.toml` declares a workspace `rust-version >= 1.89`,
 /// discovers every member listed in `[workspace] members = [...]`, and confirms each member's
 /// `Cargo.toml` inherits `rust-version.workspace = true` inside `[package]`.
@@ -863,15 +1247,19 @@ pub fn verify_workspace_msrv_and_members(
     let root_cargo = read_regular_to_string_nofollow(&workspace_root.join("Cargo.toml"))
         .map_err(|e| format!("{label} Cargo.toml must exist: {e}"))?;
 
-    let mut section = "";
+    let mut scanner = TomlLineScanner::new();
+    let mut section: Vec<String> = Vec::new();
     let mut ver_str: Option<String> = None;
     let mut found_members = false;
     let mut in_members = false;
     let mut members_closed = false;
     let mut members_buf = String::new();
+    let mut open_brackets = 0isize;
+    let mut open_braces = 0isize;
 
     for raw_line in root_cargo.lines() {
-        let code = strip_toml_comment(raw_line).trim();
+        let stripped = scanner.strip_line(raw_line);
+        let code = stripped.trim();
         if code.is_empty() {
             continue;
         }
@@ -886,18 +1274,26 @@ pub fn verify_workspace_msrv_and_members(
             }
             continue;
         }
-        if code.starts_with('[') {
-            section = code;
+        if open_brackets > 0 || open_braces > 0 {
+            let (bd, brd) = toml_bracket_brace_deltas(code);
+            open_brackets = (open_brackets + bd).max(0);
+            open_braces = (open_braces + brd).max(0);
             continue;
         }
-        if section == "[workspace.package]" && ver_str.is_none() {
-            if let Some(rest) = code.strip_prefix("rust-version") {
-                let rest = rest.trim_start();
-                if let Some(val_part) = rest.strip_prefix('=') {
-                    let val = val_part.trim();
-                    let unquoted = if let Some(inner) =
-                        val.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-                    {
+        if let Some((hdr_segs, _is_array)) = parse_toml_table_header(code) {
+            section = hdr_segs;
+            continue;
+        }
+        let (bd, brd) = toml_bracket_brace_deltas(code);
+        if let Some((raw_k, raw_v)) = split_once_eq_outside_quotes(code) {
+            let mut full_segs = section.clone();
+            full_segs.extend(split_toml_key_path(raw_k));
+            let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
+            let val = raw_v.trim();
+            if seg_refs.as_slice() == ["workspace", "package", "rust-version"] && ver_str.is_none()
+            {
+                let unquoted =
+                    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
                         (!inner.is_empty() && !inner.contains('"')).then_some(inner)
                     } else if let Some(inner) =
                         val.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
@@ -907,30 +1303,27 @@ pub fn verify_workspace_msrv_and_members(
                         None
                     }
                     .ok_or_else(|| format!("{label} rust-version must be a quoted string"))?;
-                    ver_str = Some(unquoted.to_string());
-                }
+                ver_str = Some(unquoted.to_string());
+                continue;
             }
-        } else if section == "[workspace]" && !found_members {
-            if let Some(rest) = code.strip_prefix("members") {
-                let rest = rest.trim_start();
-                if let Some(after_eq) = rest.strip_prefix('=') {
-                    let after_eq = after_eq.trim_start();
-                    if let Some(after_bracket) = after_eq.strip_prefix('[') {
-                        found_members = true;
-                        in_members = true;
-                        if let Some(close_idx) = find_closing_bracket_outside_quotes(after_bracket)
-                        {
-                            members_buf.push_str(&after_bracket[..close_idx]);
-                            in_members = false;
-                            members_closed = true;
-                        } else {
-                            members_buf.push_str(after_bracket);
-                            members_buf.push('\n');
-                        }
+            if seg_refs.as_slice() == ["workspace", "members"] && !found_members {
+                if let Some(after_bracket) = val.strip_prefix('[') {
+                    found_members = true;
+                    in_members = true;
+                    if let Some(close_idx) = find_closing_bracket_outside_quotes(after_bracket) {
+                        members_buf.push_str(&after_bracket[..close_idx]);
+                        in_members = false;
+                        members_closed = true;
+                    } else {
+                        members_buf.push_str(after_bracket);
+                        members_buf.push('\n');
                     }
+                    continue;
                 }
             }
         }
+        open_brackets = bd.max(0);
+        open_braces = brd.max(0);
     }
 
     let ver_str = ver_str.ok_or_else(|| {
@@ -970,7 +1363,7 @@ pub fn verify_workspace_msrv_and_members(
             "{label} closing bracket for workspace members missing"
         ));
     }
-    let mut members = Vec::new();
+    let mut raw_members = Vec::new();
     for item in split_commas_outside_quotes(&members_buf) {
         let trimmed = item.trim();
         if trimmed.is_empty() {
@@ -988,7 +1381,7 @@ pub fn verify_workspace_msrv_and_members(
                 None
             };
         match parsed {
-            Some(member) => members.push(member),
+            Some(member) => raw_members.push(member),
             None => {
                 return Err(format!(
                     "{label} unrecognized workspace member entry in members = [...]: {trimmed}"
@@ -996,15 +1389,16 @@ pub fn verify_workspace_msrv_and_members(
             }
         }
     }
-    if members.is_empty() {
+    if raw_members.is_empty() {
         return Err(format!(
             "{label} workspace members = [...] must list workspace crates"
         ));
     }
 
-    for unquoted in &members {
-        let rel = std::path::Path::new(unquoted);
-        if unquoted.is_empty()
+    let mut members = Vec::new();
+    for entry in &raw_members {
+        let rel = std::path::Path::new(entry);
+        if entry.is_empty()
             || rel.is_absolute()
             || rel.components().any(|c| {
                 matches!(
@@ -1016,9 +1410,18 @@ pub fn verify_workspace_msrv_and_members(
             })
         {
             return Err(format!(
-                "{label} workspace member path must be relative inside workspace: {unquoted}"
+                "{label} workspace member path must be relative inside workspace: {entry}"
             ));
         }
+        if entry.contains('*') || entry.contains('?') {
+            members.extend(expand_workspace_member_glob(workspace_root, entry, label)?);
+        } else {
+            members.push(entry.clone());
+        }
+    }
+
+    for unquoted in &members {
+        let rel = std::path::Path::new(unquoted);
         let mut walk = workspace_root.to_path_buf();
         for comp in rel.components() {
             if let std::path::Component::Normal(seg) = comp {
@@ -1040,40 +1443,73 @@ pub fn verify_workspace_msrv_and_members(
         let manifest = walk.join("Cargo.toml");
         let content = read_regular_to_string_nofollow(&manifest)
             .map_err(|e| format!("Failed to read {}: {e}", manifest.display()))?;
-        let mut in_package = false;
+        let mut m_scanner = TomlLineScanner::new();
+        let mut m_section: Vec<String> = Vec::new();
         let mut inherits_msrv = false;
+        let mut pending_stmt = String::new();
+        let mut m_brackets = 0isize;
+        let mut m_braces = 0isize;
+
+        let check_member_stmt = |stmt: &str, m_section: &[String]| -> bool {
+            if let Some((raw_k, raw_v)) = split_once_eq_outside_quotes(stmt) {
+                let mut full_segs = m_section.to_vec();
+                full_segs.extend(split_toml_key_path(raw_k));
+                let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
+                let v = raw_v.trim();
+                if seg_refs.as_slice() == ["package", "rust-version", "workspace"] && v == "true" {
+                    return true;
+                }
+                if seg_refs.as_slice() == ["package", "rust-version"] {
+                    if let Some(inner) = v.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                        return split_commas_outside_quotes(inner).into_iter().any(|kv| {
+                            split_once_eq_outside_quotes(kv).is_some_and(|(ek, ev)| {
+                                let k_segs = split_toml_key_path(ek);
+                                k_segs.len() == 1 && k_segs[0] == "workspace" && ev.trim() == "true"
+                            })
+                        });
+                    }
+                }
+            }
+            false
+        };
+
         for raw_line in content.lines() {
-            let code = strip_toml_comment(raw_line).trim();
+            let stripped = m_scanner.strip_line(raw_line);
+            let code = stripped.trim();
             if code.is_empty() {
                 continue;
             }
-            if code.starts_with('[') {
-                in_package = code == "[package]";
-                continue;
-            }
-            if in_package {
-                if let Some((key, val)) = code.split_once('=') {
-                    let k = key.trim();
-                    let v = val.trim();
-                    if k == "rust-version.workspace" && v == "true" {
+            if m_brackets > 0 || m_braces > 0 {
+                pending_stmt.push(' ');
+                pending_stmt.push_str(code);
+                let (bd, brd) = toml_bracket_brace_deltas(code);
+                m_brackets += bd;
+                m_braces += brd;
+                if m_brackets <= 0 && m_braces <= 0 {
+                    if check_member_stmt(&pending_stmt, &m_section) {
                         inherits_msrv = true;
                         break;
                     }
-                    if k == "rust-version" {
-                        if let Some(inner) = v.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                            let ws_true =
-                                split_commas_outside_quotes(inner).into_iter().any(|kv| {
-                                    kv.split_once('=').is_some_and(|(ek, ev)| {
-                                        ek.trim() == "workspace" && ev.trim() == "true"
-                                    })
-                                });
-                            if ws_true {
-                                inherits_msrv = true;
-                                break;
-                            }
-                        }
-                    }
+                    pending_stmt.clear();
+                    m_brackets = 0;
+                    m_braces = 0;
                 }
+                continue;
+            }
+            if let Some((hdr_segs, _)) = parse_toml_table_header(code) {
+                m_section = hdr_segs;
+                continue;
+            }
+            let (bd, brd) = toml_bracket_brace_deltas(code);
+            if bd > 0 || brd > 0 {
+                pending_stmt = code.to_string();
+                m_brackets = bd;
+                m_braces = brd;
+                continue;
+            }
+            if check_member_stmt(code, &m_section) {
+                inherits_msrv = true;
+                break;
             }
         }
         if !inherits_msrv {

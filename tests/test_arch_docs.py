@@ -8340,6 +8340,7 @@ UNBLOCKED only here
 
 
 
+@unittest.skipIf(os.name == "nt", "POSIX O_NOFOLLOW/ELOOP/EINVAL semantics")
 class TestBoundedAndNofollowIo(unittest.TestCase):
     def test_read_text_bounded_rejects_symlink_dir_and_oversized(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

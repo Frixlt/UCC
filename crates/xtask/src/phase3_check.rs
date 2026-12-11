@@ -491,6 +491,67 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                     }
                     i = semi + 1;
                 }
+            } else if ident == "struct" {
+                let p_name = skip_ws(bytes, end);
+                let Some((struct_name, after_name)) = read_rust_ident(bytes, p_name) else {
+                    continue;
+                };
+                if struct_name == "UccdFacade" {
+                    continue;
+                }
+                let mut j = skip_ws(bytes, after_name);
+                if j < len && bytes[j] == b'<' {
+                    let mut angle = 0usize;
+                    while j < len {
+                        match bytes[j] {
+                            b'<' => angle += 1,
+                            b'>' => {
+                                angle = angle.saturating_sub(1);
+                                if angle == 0 {
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                            b';' | b'{' => break,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    j = skip_ws(bytes, j);
+                }
+                if j < len && bytes[j] == b'(' {
+                    let open_p = j;
+                    let mut pd = 0usize;
+                    let mut close_p = None;
+                    let mut k = open_p;
+                    while k < len {
+                        match bytes[k] {
+                            b'(' => pd += 1,
+                            b')' => {
+                                pd = pd.saturating_sub(1);
+                                if pd == 0 {
+                                    close_p = Some(k);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if let Some(cp) = close_p {
+                        let inner = cleaned[open_p + 1..cp].trim();
+                        let fields: Vec<&str> = split_top_level_fields(inner)
+                            .into_iter()
+                            .map(|f| strip_leading_visibility(strip_leading_attributes(f)))
+                            .filter(|f| !f.is_empty())
+                            .collect();
+                        if fields.len() == 1 {
+                            let entry = aliases.entry(struct_name.to_string()).or_default();
+                            entry.push(fields[0].to_string());
+                        }
+                        i = cp + 1;
+                    }
+                }
             } else if ident == "use" {
                 let p_tree = skip_ws(bytes, end);
                 if p_tree >= len || bytes[p_tree] == b'<' {
@@ -1035,7 +1096,8 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
     }
 
     let mut cleaned_files: Vec<(String, String)> = Vec::new();
-    let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut uccd_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut uccd_sources: Vec<String> = Vec::new();
 
     for file in &files {
         let rel = file
@@ -1046,18 +1108,21 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
         match crate::read_regular_to_string_nofollow(file) {
             Ok(content) => {
                 let cleaned = preprocess_rust_source(&content, true, true);
-                collect_type_and_use_aliases(&cleaned, &mut aliases);
+                collect_type_and_use_aliases(&cleaned, &mut uccd_aliases);
                 if cleaned.contains("UccdFacade") {
-                    cleaned_files.push((rel, cleaned));
+                    cleaned_files.push((rel, cleaned.clone()));
                 }
+                uccd_sources.push(cleaned);
             }
             Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
         }
     }
 
-    // Also collect cross-crate `type`/`use` aliases across sibling workspace crates
-    // (`crates/*/src` excluding `uccd` and `xtask`) so lock aliases defined in workspace
-    // dependencies cannot hide a business lock in `UccdFacade`.
+    // Collect cross-crate `type`/`use` aliases per sibling workspace crate
+    // (`crates/*/src` excluding `uccd` and `xtask`), and only merge aliases from
+    // sibling crates actually referenced by `crates/uccd/src` to avoid false
+    // positives on common type names in unrelated crates.
+    let mut dep_aliases_by_crate: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     let crates_dir = repo_root.join("crates");
     match check_path_no_symlinks(repo_root, "crates") {
         Ok(Some(meta)) if meta.is_dir() => match fs::read_dir(&crates_dir) {
@@ -1088,6 +1153,9 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                             let mut dep_files = Vec::new();
                             match collect_rs_files(&dep_src, &mut dep_files) {
                                 Ok(()) => {
+                                    let crate_ident = name.replace('-', "_");
+                                    let entry =
+                                        dep_aliases_by_crate.entry(crate_ident).or_default();
                                     for file in &dep_files {
                                         let rel = file
                                             .strip_prefix(repo_root)
@@ -1098,10 +1166,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                                             Ok(content) => {
                                                 let cleaned =
                                                     preprocess_rust_source(&content, true, true);
-                                                collect_type_and_use_aliases(
-                                                    &cleaned,
-                                                    &mut aliases,
-                                                );
+                                                collect_type_and_use_aliases(&cleaned, entry);
                                             }
                                             Err(err) => violations
                                                 .push(format!("{rel}: failed reading file: {err}")),
@@ -1123,8 +1188,32 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
     }
 
     for (rel, cleaned) in &cleaned_files {
+        let mut effective_aliases = uccd_aliases.clone();
+        for (crate_ident, dep_map) in &dep_aliases_by_crate {
+            let crate_referenced = uccd_sources
+                .iter()
+                .any(|src| src.contains(crate_ident.as_str()));
+            if !crate_referenced {
+                continue;
+            }
+            for (k, vals) in dep_map {
+                // Only merge cross-crate alias if it is imported/mentioned in the facade file
+                // or referenced by an existing uccd alias (transitive re-export).
+                let mentioned = cleaned.contains(k.as_str())
+                    || uccd_aliases
+                        .values()
+                        .flatten()
+                        .any(|rhs| rhs.contains(k.as_str()));
+                if mentioned {
+                    effective_aliases
+                        .entry(k.clone())
+                        .or_default()
+                        .extend(vals.iter().cloned());
+                }
+            }
+        }
         if let Some((defs_checked, found_violations)) =
-            check_uccd_facade_struct_with_aliases(rel, cleaned, &aliases)
+            check_uccd_facade_struct_with_aliases(rel, cleaned, &effective_aliases)
         {
             checked += defs_checked;
             violations.extend(found_violations);
@@ -2201,29 +2290,34 @@ fn has_allow_disallowed_types(cleaned: &str) -> bool {
     scan_tools_hygiene_tokens(cleaned).1
 }
 
-/// Combines multi-line TOML array statements returned by `decode_toml_statements`.
+/// Combines multi-line TOML array and inline-table (TOML 1.1) statements returned by `decode_toml_statements`.
 fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
     let raw_stmts = decode_toml_statements(content);
     let mut stmts: Vec<(usize, String)> = Vec::new();
     let mut pending_line = 0usize;
     let mut pending_buf = String::new();
     let mut open_brackets = 0isize;
+    let mut open_braces = 0isize;
 
     for (line_no, stmt) in raw_stmts {
-        if open_brackets > 0 {
+        if open_brackets > 0 || open_braces > 0 {
             pending_buf.push(' ');
             pending_buf.push_str(&stmt);
-            open_brackets += bracket_delta_outside_strings(&stmt);
-            if open_brackets <= 0 {
+            let (b_delta, brace_delta) = toml_delimiter_deltas_outside_strings(&stmt);
+            open_brackets += b_delta;
+            open_braces += brace_delta;
+            if open_brackets <= 0 && open_braces <= 0 {
                 stmts.push((pending_line, std::mem::take(&mut pending_buf)));
                 open_brackets = 0;
+                open_braces = 0;
             }
         } else {
-            let delta = bracket_delta_outside_strings(&stmt);
-            if delta > 0 && !(stmt.starts_with('[') && stmt.ends_with(']')) {
+            let (b_delta, brace_delta) = toml_delimiter_deltas_outside_strings(&stmt);
+            if (b_delta > 0 || brace_delta > 0) && !(stmt.starts_with('[') && stmt.ends_with(']')) {
                 pending_line = line_no;
                 pending_buf = stmt;
-                open_brackets = delta;
+                open_brackets = b_delta;
+                open_braces = brace_delta;
             } else {
                 stmts.push((line_no, stmt));
             }
@@ -3726,12 +3820,13 @@ fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
     Some(items)
 }
 
-/// Counts net bracket depth `[` minus `]` outside quoted strings.
-fn bracket_delta_outside_strings(s: &str) -> isize {
+/// Counts net bracket (`[`/`]`) and brace (`{`/`}`) depths outside quoted strings.
+fn toml_delimiter_deltas_outside_strings(s: &str) -> (isize, isize) {
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut delta = 0isize;
+    let mut bracket_delta = 0isize;
+    let mut brace_delta = 0isize;
     while i < len {
         match bytes[i] {
             b'"' => {
@@ -3757,17 +3852,25 @@ fn bracket_delta_outside_strings(s: &str) -> isize {
                 }
             }
             b'[' => {
-                delta += 1;
+                bracket_delta += 1;
                 i += 1;
             }
             b']' => {
-                delta -= 1;
+                bracket_delta -= 1;
+                i += 1;
+            }
+            b'{' => {
+                brace_delta += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_delta -= 1;
                 i += 1;
             }
             _ => i += 1,
         }
     }
-    delta
+    (bracket_delta, brace_delta)
 }
 
 #[derive(Default)]

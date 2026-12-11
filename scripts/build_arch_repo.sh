@@ -356,31 +356,38 @@ run_build_only() {
     "cd ${q_dkms_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_dkms_pkgdest} BUILDDIR=${q_dkms_dir} PKGEXT='.pkg.tar.zst' makepkg --noconfirm --nodeps"
 
   mkdir -p "$ARCH_OUT_DIR"
-  rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig \
-    "${ARCH_OUT_DIR}/ucc-rusted.db"* "${ARCH_OUT_DIR}/ucc-rusted.files"* \
-    "${ARCH_OUT_DIR}/SHA256SUMS" "${ARCH_OUT_DIR}/arch-packages-manifest.sha256" "${ARCH_OUT_DIR}/VERSION.txt" \
-    "${ARCH_OUT_DIR}/KEY_FINGERPRINT.txt" "${ARCH_OUT_DIR}/ucc-rusted.gpg" \
-    "${OUT_DIR}/ucc-rusted.gpg"
 
   if ! [[ ! -L "${WORK_DIR}/pkgs" && ! -L "${WORK_DIR}/pkgs/ucc-rusted" && ! -L "${WORK_DIR}/pkgs/uwcc-dkms" ]]; then
     echo "ERROR: package output directory is a symlink under ${WORK_DIR}/pkgs" >&2
     exit 1
   fi
 
+  local -a staged_tmps=()
+  local -a staged_names=()
   shopt -s nullglob
   local copied_main=0
-  local pkg base_name safe_name
+  local pkg base_name safe_name tmp_pkg
   for pkg in "${WORK_DIR}/pkgs/ucc-rusted"/ucc-rusted-*.pkg.tar.zst; do
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
     if ! [[ ! -L "$pkg" && -f "$pkg" ]] || [[ "$(readlink -f "$pkg")" != "${WORK_DIR}/pkgs/"* ]]; then
+      rm -f "${staged_tmps[@]}"
       echo "ERROR: built package entry is not a regular file inside ${WORK_DIR}/pkgs: ${pkg}" >&2
       exit 1
     fi
     base_name="$(basename "$pkg")"
     safe_name="${base_name//:/_}"
-    cp --no-dereference "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
+    tmp_pkg="$(mktemp "${ARCH_OUT_DIR}/.tmp.pkg.XXXXXX")"
+    ACTIVE_TMP_FILE="$tmp_pkg"
+    if ! cp --no-dereference "$pkg" "$tmp_pkg" || ! chmod 0644 "$tmp_pkg"; then
+      rm -f "$tmp_pkg" "${staged_tmps[@]}"
+      ACTIVE_TMP_FILE=""
+      exit 1
+    fi
+    ACTIVE_TMP_FILE=""
+    staged_tmps+=("$tmp_pkg")
+    staged_names+=("$safe_name")
     copied_main=$((copied_main + 1))
   done
 
@@ -390,20 +397,42 @@ run_build_only() {
       continue
     fi
     if ! [[ ! -L "$pkg" && -f "$pkg" ]] || [[ "$(readlink -f "$pkg")" != "${WORK_DIR}/pkgs/"* ]]; then
+      rm -f "${staged_tmps[@]}"
       echo "ERROR: built package entry is not a regular file inside ${WORK_DIR}/pkgs: ${pkg}" >&2
       exit 1
     fi
     base_name="$(basename "$pkg")"
     safe_name="${base_name//:/_}"
-    cp --no-dereference "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
+    tmp_pkg="$(mktemp "${ARCH_OUT_DIR}/.tmp.pkg.XXXXXX")"
+    ACTIVE_TMP_FILE="$tmp_pkg"
+    if ! cp --no-dereference "$pkg" "$tmp_pkg" || ! chmod 0644 "$tmp_pkg"; then
+      rm -f "$tmp_pkg" "${staged_tmps[@]}"
+      ACTIVE_TMP_FILE=""
+      exit 1
+    fi
+    ACTIVE_TMP_FILE=""
+    staged_tmps+=("$tmp_pkg")
+    staged_names+=("$safe_name")
     copied_dkms=$((copied_dkms + 1))
   done
   shopt -u nullglob
 
   if [[ "$copied_main" -eq 0 || "$copied_dkms" -eq 0 ]]; then
+    rm -f "${staged_tmps[@]}"
     echo "ERROR: expected both ucc-rusted (${copied_main}) and uwcc-dkms (${copied_dkms}) packages" >&2
     exit 1
   fi
+
+  rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig \
+    "${ARCH_OUT_DIR}/ucc-rusted.db"* "${ARCH_OUT_DIR}/ucc-rusted.files"* \
+    "${ARCH_OUT_DIR}/SHA256SUMS" "${ARCH_OUT_DIR}/arch-packages-manifest.sha256" "${ARCH_OUT_DIR}/VERSION.txt" \
+    "${ARCH_OUT_DIR}/KEY_FINGERPRINT.txt" "${ARCH_OUT_DIR}/ucc-rusted.gpg" \
+    "${OUT_DIR}/ucc-rusted.gpg" "${OUT_DIR}/index.html" "${OUT_DIR}/.nojekyll"
+
+  local idx
+  for idx in "${!staged_tmps[@]}"; do
+    mv -f "${staged_tmps[$idx]}" "${ARCH_OUT_DIR}/${staged_names[$idx]}"
+  done
 
   atomic_write_cmd "${ARCH_OUT_DIR}/VERSION.txt" printf '%s\n' "$VERSION"
   pushd "$ARCH_OUT_DIR" >/dev/null
@@ -531,13 +560,19 @@ run_sign_packages() {
   shopt -u nullglob
 
   echo "==> Signing Arch binary packages (${#pkgs[@]}) with key ${GPG_FPR}"
-  rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig
   pushd "$ARCH_OUT_DIR" >/dev/null
-  local pkg
+  local pkg sig_file
   for pkg in ./*.pkg.tar.zst; do
     gpg_detach_sign "$pkg"
     gpg --batch --verify "${pkg}.sig" "$pkg"
   done
+  shopt -s nullglob
+  for sig_file in ./*.pkg.tar.zst.sig; do
+    if [[ ! -f "${sig_file%.sig}" ]]; then
+      rm -f "$sig_file"
+    fi
+  done
+  shopt -u nullglob
   popd >/dev/null
 
   export_public_key
@@ -551,6 +586,10 @@ run_index_db() {
     exit 1
   fi
 
+  if [[ -n "$VERSION" ]]; then
+    verify_expected_packages
+  fi
+
   pushd "$ARCH_OUT_DIR" >/dev/null
   shopt -s nullglob
   local pkgs=(./*.pkg.tar.zst)
@@ -560,29 +599,49 @@ run_index_db() {
     exit 1
   fi
 
-  rm -f ucc-rusted.db* ucc-rusted.files*
-  local repo_add_help
-  repo_add_help="$(repo-add --help 2>&1 || true)"
-  if [[ "$repo_add_help" == *"--include-sigs"* ]]; then
-    repo-add --include-sigs ucc-rusted.db.tar.gz "${pkgs[@]}"
-  else
-    repo-add ucc-rusted.db.tar.gz "${pkgs[@]}"
-  fi
-
-  # GitHub Pages does not serve pacman symlinks reliably; materialize regular files.
-  local link_name target_file
-  for link_name in ucc-rusted.db ucc-rusted.files; do
-    if [[ -L "$link_name" ]]; then
-      target_file="$(readlink -f "$link_name")"
-      atomic_write_cmd "$link_name" cat "$target_file"
+  local pkg base_name
+  for pkg in "${pkgs[@]}"; do
+    if [[ -L "$pkg" || ! -f "$pkg" ]]; then
+      echo "ERROR: package entry is not a regular file: ${pkg}" >&2
+      exit 1
+    fi
+    base_name="${pkg#./}"
+    if [[ "$base_name" == *:* ]]; then
+      echo "ERROR: package filename '${base_name}' contains ':' (unsupported by artifacts/NTFS)" >&2
+      exit 1
     fi
   done
 
-  if [[ -s SHA256SUMS ]]; then
-    sha256sum -c SHA256SUMS
-  else
-    atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
+  if [[ ! -s SHA256SUMS ]]; then
+    echo "ERROR: missing or empty SHA256SUMS in ${ARCH_OUT_DIR}; run build-only first" >&2
+    exit 1
   fi
+  sha256sum -c SHA256SUMS
+
+  local db_stage_dir
+  db_stage_dir="$(mktemp -d "${ARCH_OUT_DIR}/.tmp.db.XXXXXX")"
+  local repo_add_help
+  repo_add_help="$(repo-add --help 2>&1 || true)"
+  if [[ "$repo_add_help" == *"--include-sigs"* ]]; then
+    if ! repo-add --include-sigs "${db_stage_dir}/ucc-rusted.db.tar.gz" "${pkgs[@]}"; then
+      rm -rf "$db_stage_dir"
+      exit 1
+    fi
+  else
+    if ! repo-add "${db_stage_dir}/ucc-rusted.db.tar.gz" "${pkgs[@]}"; then
+      rm -rf "$db_stage_dir"
+      exit 1
+    fi
+  fi
+
+  # Atomically publish staged DB archives and materialized regular files (GitHub Pages does not serve symlinks reliably).
+  chmod 0644 "${db_stage_dir}/ucc-rusted.db.tar.gz" "${db_stage_dir}/ucc-rusted.files.tar.gz"
+  atomic_write_cmd "./ucc-rusted.db" cat "${db_stage_dir}/ucc-rusted.db.tar.gz"
+  atomic_write_cmd "./ucc-rusted.files" cat "${db_stage_dir}/ucc-rusted.files.tar.gz"
+  mv -f "${db_stage_dir}/ucc-rusted.db.tar.gz" "./ucc-rusted.db.tar.gz"
+  mv -f "${db_stage_dir}/ucc-rusted.files.tar.gz" "./ucc-rusted.files.tar.gz"
+  rm -rf "$db_stage_dir"
+  rm -f ucc-rusted.db*.old ucc-rusted.files*.old ucc-rusted.db*.sig ucc-rusted.files*.sig
   popd >/dev/null
   chmod -R a+rX "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
@@ -764,12 +823,19 @@ verify_pacman_db_contents() {
     local field="$2"
     awk -v target="%${field}%" '
       /^%[A-Z0-9_]+%$/ {
+        in_target = 0
         seen[$0]++
         if (seen[$0] > 1) { err = 1; exit 3 }
         if ($0 == target) {
           if (getline val <= 0 || val == "" || val ~ /^%[A-Z0-9_]+%$/) { err = 1; exit 4 }
           out = val
+          in_target = 1
         }
+        next
+      }
+      in_target {
+        if ($0 != "") { err = 1; exit 5 }
+        in_target = 0
       }
       END {
         if (!err && out != "") { print out }
@@ -828,8 +894,13 @@ verify_pacman_db_contents() {
       echo "ERROR: malformed or duplicate section header in files db entry '${entry}'" >&2
       exit 1
     fi
-    if [[ "$files_db_file" != "$db_file" || "$files_db_sha" != "$db_sha" ]]; then
-      echo "ERROR: files db entry '${entry}' (%FILENAME%='${files_db_file}', %SHA256SUM%='${files_db_sha}') does not match ucc-rusted.db.tar.gz ('${db_file}', '${db_sha}')" >&2
+    local files_db_pgpsig
+    if ! files_db_pgpsig="$(_extract_unique_desc_field "$files_desc_content" "PGPSIG")"; then
+      echo "ERROR: malformed or duplicate %PGPSIG% section in files db entry '${entry}'" >&2
+      exit 1
+    fi
+    if [[ "$files_db_file" != "$db_file" || "$files_db_sha" != "$db_sha" || "$files_db_pgpsig" != "$db_pgpsig" ]]; then
+      echo "ERROR: files db entry '${entry}' (%FILENAME%='${files_db_file}', %SHA256SUM%='${files_db_sha}', %PGPSIG% parity) does not match ucc-rusted.db.tar.gz ('${db_file}', '${db_sha}')" >&2
       exit 1
     fi
 
