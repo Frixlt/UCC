@@ -1705,12 +1705,16 @@ acceptance_tests = ["test_x"]
                 sub.mkdir()
                 (sub / "f.txt").write_text("x", encoding="utf-8")
                 link_dir = root / "linkdir"
-                os.symlink(sub, link_dir)
-                with mock.patch.object(check_arch_docs.os, "O_NOFOLLOW", 0, create=True):
-                    with self.assertRaises(OSError):
-                        check_arch_docs._open_file_nofollow(
-                            link_dir / "f.txt", root=root, disallow_symlink=True
-                        )
+                try:
+                    os.symlink(sub, link_dir, target_is_directory=True)
+                except (OSError, NotImplementedError):
+                    pass
+                else:
+                    with mock.patch.object(check_arch_docs.os, "O_NOFOLLOW", 0, create=True):
+                        with self.assertRaises(OSError):
+                            check_arch_docs._open_file_nofollow(
+                                link_dir / "f.txt", root=root, disallow_symlink=True
+                            )
 
     def test_jp2_strict_structure_and_direct_ico_icns_acpi_checks(self) -> None:
         jp2_sig = b"\x00\x00\x00\x0cjP  \r\n\x87\n"

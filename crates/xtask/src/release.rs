@@ -173,6 +173,10 @@ fn find_unquoted_close_paren(s: &str) -> Option<usize> {
             if ch == '\'' {
                 in_single = false;
             }
+        } else if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
         } else if ch == '"' {
             in_double = true;
         } else if ch == '\'' {
@@ -634,22 +638,22 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             first_token_loc = Some((i, start_col + rel_s, start_col + rel_e));
         }
 
+        let mut in_single = false;
+        let mut in_double = false;
+        let _ = scan_bash_array_line(&code[start_col..], &mut in_single, &mut in_double);
         let mut j = i + 1;
         while j < lines.len() {
-            let line_code = strip_bash_comment(&lines[j]);
-            if let Some(close_pos) = find_unquoted_close_paren(line_code) {
-                if first_token_loc.is_none() {
-                    if let Some((rel_s, rel_e)) = first_shell_token_span(&line_code[..close_pos])? {
-                        first_token_loc = Some((j, rel_s, rel_e));
-                    }
-                }
-                closed_line = Some(j);
-                break;
-            }
-            if first_token_loc.is_none() {
-                if let Some((rel_s, rel_e)) = first_shell_token_span(line_code)? {
+            let was_quoted = in_single || in_double;
+            let (scanned, is_closed) =
+                scan_bash_array_line(&lines[j], &mut in_single, &mut in_double);
+            if !was_quoted && first_token_loc.is_none() {
+                if let Some((rel_s, rel_e)) = first_shell_token_span(&scanned)? {
                     first_token_loc = Some((j, rel_s, rel_e));
                 }
+            }
+            if is_closed {
+                closed_line = Some(j);
+                break;
             }
             j += 1;
         }

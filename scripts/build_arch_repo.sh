@@ -452,6 +452,18 @@ run_build_only() {
   ls -la "$ARCH_OUT_DIR"
 }
 
+_validate_sha256sums_format() {
+  local sums_file="$1"
+  local re='^[0-9a-fA-F]{64} [ *](\./)?[^[:space:]\]+$'
+  local line
+  while IFS= read -r line; do
+    if ! [[ "$line" =~ $re ]]; then
+      echo "ERROR: malformed or unsafe entry in ${sums_file}: '${line}'" >&2
+      return 1
+    fi
+  done < "$sums_file"
+}
+
 verify_expected_packages() {
   if [[ -z "$VERSION" ]]; then
     echo "ERROR: missing required argument --version for package verification in mode ${MODE}" >&2
@@ -490,9 +502,10 @@ verify_expected_packages() {
         exit 1
       fi
     done
+    _validate_sha256sums_format SHA256SUMS
     local expected_sums actual_sums
     expected_sums="$(printf '%s\n' "${pkgs[@]#./}" | LC_ALL=C sort)"
-    actual_sums="$(awk '{sub(/^\.\//, "", $2); print $2}' SHA256SUMS | LC_ALL=C sort)"
+    actual_sums="$(awk '{f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); print f}' SHA256SUMS | LC_ALL=C sort)"
     if [[ "$(wc -l < SHA256SUMS)" -ne 2 || "$actual_sums" != "$expected_sums" ]]; then
       echo "ERROR: SHA256SUMS entries do not exactly match the 2 expected Arch packages" >&2
       exit 1
@@ -620,12 +633,19 @@ run_index_db() {
       echo "ERROR: package filename '${base_name}' contains ':' (unsupported by artifacts/NTFS)" >&2
       exit 1
     fi
+    if [[ -e "${pkg}.sig" || -L "${pkg}.sig" ]]; then
+      if [[ -L "${pkg}.sig" || ! -f "${pkg}.sig" || ! -s "${pkg}.sig" ]]; then
+        echo "ERROR: package signature is not a non-empty regular file: ${pkg}.sig" >&2
+        exit 1
+      fi
+    fi
   done
 
   if [[ -L SHA256SUMS || ! -f SHA256SUMS || ! -s SHA256SUMS ]]; then
     echo "ERROR: missing or empty SHA256SUMS in ${ARCH_OUT_DIR}; run build-only first" >&2
     exit 1
   fi
+  _validate_sha256sums_format SHA256SUMS
   local expected_pkgs_list actual_pkgs_list
   expected_pkgs_list="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); print f }' SHA256SUMS | LC_ALL=C sort)"
   actual_pkgs_list="$(printf '%s\n' "${pkgs[@]#./}" | LC_ALL=C sort)"
@@ -876,7 +896,8 @@ verify_pacman_db_contents() {
       echo "ERROR: missing %FILENAME% or %SHA256SUM% in db entry '${entry}'" >&2
       exit 1
     fi
-    expected_sha="$(awk -v target="$db_file" '{f=$2; sub(/^\.\//, "", f); if (f==target) {print $1; exit}}' SHA256SUMS)"
+    _validate_sha256sums_format SHA256SUMS
+    expected_sha="$(awk -v target="$db_file" '{f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f==target) {print $1; exit}}' SHA256SUMS)"
     if [[ -z "$expected_sha" || "$db_sha" != "$expected_sha" ]]; then
       echo "ERROR: db entry '${entry}' (${db_file}) SHA256 '${db_sha}' does not match verified SHA256SUMS ('${expected_sha}')" >&2
       exit 1

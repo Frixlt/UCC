@@ -1701,7 +1701,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
     let mut ti = 0usize;
     let mut in_sq = false;
     let mut in_dq = false;
-    fn skip_shell_param_exp(bytes: &[u8], mut i: usize) -> usize {
+    fn skip_shell_param_exp(bytes: &[u8], mut i: usize, in_double_quote: bool) -> usize {
         // Assumes bytes[i - 2..i] == b"${"
         let mut depth = 1usize;
         let mut sq = false;
@@ -1717,7 +1717,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                 if c == b'\\' && i + 1 < bytes.len() {
                     i += 2;
                 } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    i = skip_shell_param_exp(bytes, i + 2);
+                    i = skip_shell_param_exp(bytes, i + 2, true);
                 } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
                     i = skip_shell_cmd_sub(bytes, i + 2);
                 } else if c == b'"' {
@@ -1728,7 +1728,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                 }
             } else if c == b'\\' && i + 1 < bytes.len() {
                 i += 2;
-            } else if c == b'\'' {
+            } else if !in_double_quote && c == b'\'' {
                 sq = true;
                 i += 1;
             } else if c == b'"' {
@@ -1751,7 +1751,9 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
     fn skip_shell_cmd_sub(bytes: &[u8], mut i: usize) -> usize {
         // Assumes bytes[i - 2..i] == b"$("
         let mut depth = 1usize;
-        let mut case_depth = 0usize;
+        // Stack of active `case` blocks: (paren_depth, expect_pattern).
+        let mut case_scopes: Vec<(usize, bool)> = Vec::new();
+        let mut at_cmd_start = true;
         let mut sq = false;
         let mut dq = false;
         while i < bytes.len() && depth > 0 {
@@ -1765,7 +1767,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                 if c == b'\\' && i + 1 < bytes.len() {
                     i += 2;
                 } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    i = skip_shell_param_exp(bytes, i + 2);
+                    i = skip_shell_param_exp(bytes, i + 2, true);
                 } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
                     i = skip_shell_cmd_sub(bytes, i + 2);
                 } else if c == b'"' {
@@ -1775,6 +1777,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                     i += 1;
                 }
             } else if c == b'\\' && i + 1 < bytes.len() {
+                at_cmd_start = false;
                 i += 2;
             } else if c == b'#'
                 && (i == 0
@@ -1789,12 +1792,70 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                 }
             } else if c == b'\'' {
                 sq = true;
+                at_cmd_start = false;
                 i += 1;
             } else if c == b'"' {
                 dq = true;
+                at_cmd_start = false;
                 i += 1;
             } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                i = skip_shell_param_exp(bytes, i + 2);
+                i = skip_shell_param_exp(bytes, i + 2, false);
+                at_cmd_start = false;
+            } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                i = skip_shell_cmd_sub(bytes, i + 2);
+                at_cmd_start = false;
+            } else if c == b';'
+                && i + 1 < bytes.len()
+                && (bytes[i + 1] == b';' || bytes[i + 1] == b'&')
+            {
+                if let Some((d, expect_pat)) = case_scopes.last_mut() {
+                    if *d == depth {
+                        *expect_pat = true;
+                    }
+                }
+                at_cmd_start = true;
+                i += if bytes[i + 1] == b';' && i + 2 < bytes.len() && bytes[i + 2] == b'&' {
+                    3
+                } else {
+                    2
+                };
+            } else if matches!(c, b';' | b'\n' | b'&' | b'|' | b'{') {
+                at_cmd_start = true;
+                i += 1;
+            } else if c == b'(' {
+                if case_scopes.last() == Some(&(depth, true)) {
+                    // Optional leading `(` in a POSIX `case` pattern list.
+                    at_cmd_start = false;
+                } else {
+                    depth += 1;
+                    at_cmd_start = true;
+                }
+                i += 1;
+            } else if c == b')' {
+                if case_scopes.last() == Some(&(depth, true)) {
+                    // `case ... in pat)` terminator inside `$(...)`, not closing `$(...)`.
+                    case_scopes.last_mut().unwrap().1 = false;
+                    at_cmd_start = true;
+                    i += 1;
+                } else {
+                    depth -= 1;
+                    at_cmd_start = true;
+                    i += 1;
+                }
+            } else if c == b'}' {
+                at_cmd_start = false;
+                i += 1;
+            } else if c.is_ascii_whitespace()
+                || (at_cmd_start
+                    && c == b'!'
+                    && (i + 1 == bytes.len()
+                        || bytes[i + 1].is_ascii_whitespace()
+                        || matches!(
+                            bytes[i + 1],
+                            b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'#' | b'\n'
+                        )))
+            {
+                i += 1;
             } else if c.is_ascii_alphabetic()
                 && (i == 0
                     || bytes[i - 1].is_ascii_whitespace()
@@ -1814,31 +1875,36 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                         b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'#' | b'\n'
                     );
                 if boundary_after {
-                    if &bytes[start..i] == b"case" {
-                        case_depth += 1;
-                    } else if &bytes[start..i] == b"esac" {
-                        case_depth = case_depth.saturating_sub(1);
+                    let word = &bytes[start..i];
+                    if at_cmd_start && word == b"case" {
+                        case_scopes.push((depth, false));
+                        at_cmd_start = false;
+                    } else if word == b"in" && case_scopes.last() == Some(&(depth, false)) {
+                        case_scopes.last_mut().unwrap().1 = true;
+                        at_cmd_start = true;
+                    } else if at_cmd_start
+                        && word == b"esac"
+                        && case_scopes.last().is_some_and(|&(d, _)| d == depth)
+                    {
+                        case_scopes.pop();
+                        at_cmd_start = false;
+                    } else {
+                        at_cmd_start =
+                            at_cmd_start && matches!(word, b"then" | b"do" | b"else" | b"elif");
                     }
-                }
-            } else if c == b'(' {
-                depth += 1;
-                i += 1;
-            } else if c == b')' {
-                if depth == 1 && case_depth > 0 {
-                    // `case ... in pat)` terminator inside `$(...)`, not closing `$(...)`.
-                    i += 1;
                 } else {
-                    depth -= 1;
-                    i += 1;
+                    at_cmd_start = false;
                 }
             } else {
+                at_cmd_start = false;
                 i += 1;
             }
         }
         i
     }
     let mut at_cmd_start = true;
-    let mut case_depth = 0usize;
+    // Stack of active `case` blocks: `true` while expecting a `pat)` pattern, `false` in body/header.
+    let mut case_scopes: Vec<bool> = Vec::new();
     while ti < tbytes.len() {
         let b = tbytes[ti];
         if in_sq {
@@ -1854,7 +1920,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                 continue;
             }
             if b == b'$' && ti + 1 < tbytes.len() && tbytes[ti + 1] == b'{' {
-                ti = skip_shell_param_exp(tbytes, ti + 2);
+                ti = skip_shell_param_exp(tbytes, ti + 2, true);
                 continue;
             }
             if b == b'$' && ti + 1 < tbytes.len() && tbytes[ti + 1] == b'(' {
@@ -1899,7 +1965,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
         }
         // Skip `${...}` parameter expansions so braces/keywords inside them do not affect command boundaries.
         if b == b'$' && ti + 1 < tbytes.len() && tbytes[ti + 1] == b'{' {
-            ti = skip_shell_param_exp(tbytes, ti + 2);
+            ti = skip_shell_param_exp(tbytes, ti + 2, false);
             at_cmd_start = false;
             continue;
         }
@@ -1909,7 +1975,28 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
             at_cmd_start = false;
             continue;
         }
-        if matches!(b, b';' | b'\n' | b'&' | b'|' | b'(' | b')' | b'{') {
+        if b == b';' && ti + 1 < tbytes.len() && (tbytes[ti + 1] == b';' || tbytes[ti + 1] == b'&')
+        {
+            if let Some(expect_pat) = case_scopes.last_mut() {
+                *expect_pat = true;
+            }
+            at_cmd_start = true;
+            ti += if tbytes[ti + 1] == b';' && ti + 2 < tbytes.len() && tbytes[ti + 2] == b'&' {
+                3
+            } else {
+                2
+            };
+            continue;
+        }
+        if b == b')' {
+            if case_scopes.last() == Some(&true) {
+                *case_scopes.last_mut().unwrap() = false;
+            }
+            at_cmd_start = true;
+            ti += 1;
+            continue;
+        }
+        if matches!(b, b';' | b'\n' | b'&' | b'|' | b'(' | b'{') {
             at_cmd_start = true;
             ti += 1;
             continue;
@@ -1919,11 +2006,31 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
             ti += 1;
             continue;
         }
+        if at_cmd_start
+            && b == b'!'
+            && (ti + 1 == tbytes.len()
+                || tbytes[ti + 1].is_ascii_whitespace()
+                || matches!(
+                    tbytes[ti + 1],
+                    b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'#' | b'\n'
+                ))
+        {
+            ti += 1;
+            continue;
+        }
         if b.is_ascii_whitespace() {
             ti += 1;
             continue;
         }
-        if at_cmd_start && b.is_ascii_alphabetic() {
+        if (at_cmd_start || case_scopes.last() == Some(&false))
+            && b.is_ascii_alphabetic()
+            && (ti == 0
+                || tbytes[ti - 1].is_ascii_whitespace()
+                || matches!(
+                    tbytes[ti - 1],
+                    b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'\n'
+                ))
+        {
             let start_tok = ti;
             while ti < tbytes.len() && (tbytes[ti].is_ascii_alphanumeric() || tbytes[ti] == b'_') {
                 ti += 1;
@@ -1935,47 +2042,48 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                     tbytes[ti],
                     b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'#'
                 );
-            let mut look = ti;
-            while look < tbytes.len() && tbytes[look].is_ascii_whitespace() {
-                look += 1;
-            }
-            let is_case_pattern =
-                case_depth > 0 && look < tbytes.len() && matches!(tbytes[look], b')' | b'|');
-            if boundary_after && !is_case_pattern {
-                match kw {
-                    "case" => {
-                        case_depth += 1;
-                        at_cmd_start = false;
-                    }
-                    "esac" => {
-                        case_depth = case_depth.saturating_sub(1);
-                        at_cmd_start = false;
-                    }
-                    "if" => {
-                        if_depth += 1;
-                        at_cmd_start = false;
-                    }
-                    "then" | "do" => {
-                        at_cmd_start = true;
-                    }
-                    "else" | "elif" => {
-                        assert_ne!(
-                            if_depth, 1,
-                            "debian/ucc.postrm purge if-block must not contain `{kw}` branch"
-                        );
-                        at_cmd_start = kw == "else";
-                    }
-                    "fi" => {
-                        if_depth = if_depth.saturating_sub(1);
-                        if if_depth == 0 {
-                            purge_end_offset = Some(ti);
-                            break;
+            if boundary_after && !at_cmd_start && kw == "in" && case_scopes.last() == Some(&false) {
+                *case_scopes.last_mut().unwrap() = true;
+                at_cmd_start = true;
+            } else if boundary_after && at_cmd_start {
+                let in_case_pattern = case_scopes.last() == Some(&true);
+                if kw == "esac" && !case_scopes.is_empty() {
+                    case_scopes.pop();
+                    at_cmd_start = false;
+                } else if !in_case_pattern {
+                    match kw {
+                        "case" => {
+                            case_scopes.push(false);
+                            at_cmd_start = false;
                         }
-                        at_cmd_start = false;
+                        "if" => {
+                            if_depth += 1;
+                            at_cmd_start = false;
+                        }
+                        "then" | "do" => {
+                            at_cmd_start = true;
+                        }
+                        "else" | "elif" => {
+                            assert_ne!(
+                                if_depth, 1,
+                                "debian/ucc.postrm purge if-block must not contain `{kw}` branch"
+                            );
+                            at_cmd_start = kw == "else";
+                        }
+                        "fi" => {
+                            if_depth = if_depth.saturating_sub(1);
+                            if if_depth == 0 {
+                                purge_end_offset = Some(ti);
+                                break;
+                            }
+                            at_cmd_start = false;
+                        }
+                        _ => {
+                            at_cmd_start = false;
+                        }
                     }
-                    _ => {
-                        at_cmd_start = false;
-                    }
+                } else {
+                    at_cmd_start = false;
                 }
             } else {
                 at_cmd_start = false;

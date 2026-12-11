@@ -273,7 +273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .next()
                 .ok_or("install-runtime requires a binary directory")?;
             install_runtime(Path::new(&dest), Path::new(&bins))?;
-            stage_cli_assets(Path::new(&dest))?;
+            stage_uccd_manpage(Path::new(&dest))?;
         }
         "dist-cli" | "assets" => {
             parse_positional_args(task.as_str(), args, 0, 0)?;
@@ -714,13 +714,15 @@ fn stage_cli_manpage_and_completions(dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    stage_cli_manpage_and_completions(dest)?;
-
+fn stage_uccd_manpage(dest: &Path) -> io::Result<()> {
     let man8_dir = dest.join("share/man/man8");
     fs::create_dir_all(&man8_dir)?;
-    copy_repo_file_atomic(&repo_root().join("uccd/uccd.8"), &man8_dir.join("uccd.8"))?;
+    copy_repo_file_atomic(&repo_root().join("uccd/uccd.8"), &man8_dir.join("uccd.8"))
+}
 
+fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    stage_cli_manpage_and_completions(dest)?;
+    stage_uccd_manpage(dest)?;
     Ok(())
 }
 
@@ -2062,7 +2064,10 @@ fn copy_file_atomic_with_open(
         ensure_opened_executable(src, &src_meta)?;
     }
     #[cfg(unix)]
-    let mode = Some(src_meta.permissions().mode() & 0o777);
+    let mode = {
+        let _ = &src_meta;
+        Some(if require_executable { 0o755 } else { 0o644 })
+    };
     #[cfg(not(unix))]
     let mode = {
         let _ = &src_meta;
@@ -2092,7 +2097,10 @@ fn copy_and_hash_file(src: &Path, dst: &Path) -> io::Result<(u64, String)> {
     let (src_file, src_meta) = xtask::open_regular_file_nonblock(src)?;
     ensure_opened_executable(src, &src_meta)?;
     #[cfg(unix)]
-    let mode = Some(src_meta.permissions().mode() & 0o777);
+    let mode = {
+        let _ = &src_meta;
+        Some(0o755)
+    };
     #[cfg(not(unix))]
     let mode = {
         let _ = &src_meta;

@@ -1092,6 +1092,7 @@ fn split_once_eq_outside_quotes(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+#[cfg(test)]
 fn glob_match_segment(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -1126,108 +1127,30 @@ fn expand_workspace_member_glob(
     label: &str,
 ) -> Result<Vec<String>, String> {
     let parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let mut current: Vec<(std::path::PathBuf, String)> =
-        vec![(workspace_root.to_path_buf(), String::new())];
-    let mut seen_wildcard = false;
-    for seg in parts {
-        let mut next = Vec::new();
-        let is_glob = seg.contains('*') || seg.contains('?');
-        for (dir, rel) in current {
-            if is_glob {
-                let entries = std::fs::read_dir(&dir).map_err(|e| {
-                    format!("{label} failed to expand workspace member glob `{pattern}`: {e}")
-                })?;
-                let mut names: Vec<String> = Vec::new();
-                for entry in entries {
-                    let entry = entry.map_err(|e| {
-                        format!("{label} failed to read entry for glob `{pattern}`: {e}")
-                    })?;
-                    if let Ok(name) = entry.file_name().into_string() {
-                        if glob_match_segment(seg, &name) {
-                            names.push(name);
-                        }
-                    }
-                }
-                names.sort();
-                for name in names {
-                    let child = dir.join(&name);
-                    let meta = std::fs::symlink_metadata(&child).map_err(|e| {
-                        format!(
-                            "{label} failed to inspect glob match {}: {e}",
-                            child.display()
-                        )
-                    })?;
-                    if meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "{label} refuses symlinked workspace member directory component: {}",
-                            child.display()
-                        ));
-                    }
-                    if meta.is_dir() {
-                        let new_rel = if rel.is_empty() {
-                            name
-                        } else {
-                            format!("{rel}/{name}")
-                        };
-                        next.push((child, new_rel));
-                    }
-                }
-            } else {
-                let child = dir.join(seg);
-                let meta = match std::fs::symlink_metadata(&child) {
-                    Ok(meta) => meta,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && seen_wildcard => {
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "{label} failed to inspect workspace member path {}: {e}",
-                            child.display()
-                        ));
-                    }
-                };
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "{label} refuses symlinked workspace member directory component: {}",
-                        child.display()
-                    ));
-                }
-                if meta.is_dir() {
-                    let new_rel = if rel.is_empty() {
-                        seg.to_string()
-                    } else {
-                        format!("{rel}/{seg}")
-                    };
-                    next.push((child, new_rel));
-                }
-            }
-        }
-        if is_glob {
-            seen_wildcard = true;
-        }
-        current = next;
-    }
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    crate::arch_check::expand_workspace_member_pattern(workspace_root, &parts, &mut dirs)
+        .map_err(|e| format!("{label} failed to expand workspace member glob `{pattern}`: {e}"))?;
     let mut matched: Vec<String> = Vec::new();
-    for (dir, rel) in current {
-        let manifest = dir.join("Cargo.toml");
-        match std::fs::symlink_metadata(&manifest) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "{label} refuses symlinked workspace member manifest: {}",
-                    manifest.display()
-                ));
-            }
-            Ok(meta) if meta.is_file() => matched.push(rel),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "{label} failed to inspect workspace member manifest {}: {e}",
-                    manifest.display()
-                ));
-            }
+    for dir in dirs {
+        let rel = dir.strip_prefix(workspace_root).map_err(|_| {
+            format!(
+                "{label} workspace member glob `{pattern}` escaped workspace root: {}",
+                dir.display()
+            )
+        })?;
+        let rel_str = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if !rel_str.is_empty() && !matched.contains(&rel_str) {
+            matched.push(rel_str);
         }
     }
+    matched.sort();
     if matched.is_empty() {
         return Err(format!(
             "{label} workspace member glob `{pattern}` matched no crates"
@@ -1453,7 +1376,7 @@ pub fn verify_workspace_msrv_and_members(
                 "{label} workspace member path must be relative inside workspace: {entry}"
             ));
         }
-        if entry.contains('*') || entry.contains('?') {
+        if entry.contains('*') || entry.contains('?') || entry.contains('[') {
             members.extend(expand_workspace_member_glob(workspace_root, entry, label)?);
         } else {
             members.push(entry.clone());

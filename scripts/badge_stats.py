@@ -766,7 +766,9 @@ def cmd_parse_ctest(args: argparse.Namespace) -> int:
 def cmd_scan_repo(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     interface_path = repo_root / "crates/ucc-dbus/src/interface.rs"
-    dbus = parse_dbus_interface(_read_regular_text_bounded(interface_path, label="dbus_interface"))
+    dbus = parse_dbus_interface(
+        _read_regular_text_bounded(interface_path, label="dbus_interface", root=repo_root)
+    )
     spdx = scan_spdx_coverage(repo_root, require_full=not args.allow_missing_spdx)
     payload = {
         "dbus": asdict(dbus),

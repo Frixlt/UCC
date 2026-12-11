@@ -1223,6 +1223,32 @@ fn strip_let_else_tail(rhs: &str) -> &str {
     rhs
 }
 
+fn pair_pat_and_rhs_with_rest<'a>(
+    pat_parts: &[&'a str],
+    rhs_parts: &[&'a str],
+) -> Vec<(&'a str, &'a str)> {
+    if let Some(rest_idx) = pat_parts.iter().position(|p| p.trim() == "..") {
+        let mut pairs = Vec::new();
+        for (&p, &r) in pat_parts[..rest_idx].iter().zip(rhs_parts.iter()) {
+            pairs.push((p, r));
+        }
+        let tail_pat = &pat_parts[rest_idx + 1..];
+        let tail_start = rhs_parts.len().saturating_sub(tail_pat.len());
+        if tail_start >= rest_idx {
+            for (&p, &r) in tail_pat.iter().zip(rhs_parts[tail_start..].iter()) {
+                pairs.push((p, r));
+            }
+        }
+        pairs
+    } else {
+        pat_parts
+            .iter()
+            .copied()
+            .zip(rhs_parts.iter().copied())
+            .collect()
+    }
+}
+
 fn split_top_level_commas(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -1760,14 +1786,26 @@ fn collect_real_clock_bindings(
                 let mut rhs_end = rhs_start;
                 let mut paren_d = 0usize;
                 let mut brace_d = 0usize;
+                let mut bracket_d = 0usize;
                 while rhs_end < bytes.len() {
                     match bytes[rhs_end] {
                         b'(' => paren_d += 1,
                         b')' => paren_d = paren_d.saturating_sub(1),
-                        b'{' if cond_let && paren_d == 0 && brace_d == 0 => break,
+                        b'{' if cond_let && paren_d == 0 && brace_d == 0 && bracket_d == 0 => break,
                         b'{' => brace_d += 1,
                         b'}' => brace_d = brace_d.saturating_sub(1),
-                        b';' if paren_d == 0 && brace_d == 0 => break,
+                        b'[' => bracket_d += 1,
+                        b']' => bracket_d = bracket_d.saturating_sub(1),
+                        b'&' if cond_let
+                            && paren_d == 0
+                            && brace_d == 0
+                            && bracket_d == 0
+                            && rhs_end + 1 < bytes.len()
+                            && bytes[rhs_end + 1] == b'&' =>
+                        {
+                            break
+                        }
+                        b';' if paren_d == 0 && brace_d == 0 && bracket_d == 0 => break,
                         _ => {}
                     }
                     rhs_end += 1;
@@ -1780,7 +1818,7 @@ fn collect_real_clock_bindings(
                     let rhs_inner = &rhs_trim[1..rhs_trim.len() - 1];
                     let pat_parts = split_top_level_commas(pat_inner);
                     let rhs_parts = split_top_level_commas(rhs_inner);
-                    for (pat_elem, rhs_elem) in pat_parts.iter().zip(rhs_parts.iter()) {
+                    for (pat_elem, rhs_elem) in pair_pat_and_rhs_with_rest(&pat_parts, &rhs_parts) {
                         if let Some((vname, pat_is_ref, pat_deref)) = extract_pat_ident(pat_elem) {
                             if let Some(rhs_is_ref) = rhs_resolves_to_real_clock(
                                 rhs_elem,
@@ -1854,6 +1892,15 @@ fn collect_real_clock_bindings(
                                 b'}' => brace_d = brace_d.saturating_sub(1),
                                 b'[' => bracket_d += 1,
                                 b']' => bracket_d = bracket_d.saturating_sub(1),
+                                b'&' if cond_let
+                                    && paren_d == 0
+                                    && brace_d == 0
+                                    && bracket_d == 0
+                                    && rhs_end + 1 < bytes.len()
+                                    && bytes[rhs_end + 1] == b'&' =>
+                                {
+                                    break
+                                }
                                 b';' if paren_d == 0 && brace_d == 0 && bracket_d == 0 => break,
                                 _ => {}
                             }
@@ -1912,7 +1959,9 @@ fn collect_real_clock_bindings(
                                 }
                             } else {
                                 let rhs_parts = split_top_level_commas(rhs_inner);
-                                for (pat_elem, rhs_elem) in pat_parts.iter().zip(rhs_parts.iter()) {
+                                for (pat_elem, rhs_elem) in
+                                    pair_pat_and_rhs_with_rest(&pat_parts, &rhs_parts)
+                                {
                                     if let Some((vname, pat_is_ref, pat_deref)) =
                                         extract_pat_ident(pat_elem)
                                     {
@@ -2028,6 +2077,15 @@ fn collect_real_clock_bindings(
                     b'}' => brace_d = brace_d.saturating_sub(1),
                     b'[' => bracket_d += 1,
                     b']' => bracket_d = bracket_d.saturating_sub(1),
+                    b'&' if cond_let
+                        && paren_d == 0
+                        && brace_d == 0
+                        && bracket_d == 0
+                        && rhs_end + 1 < bytes.len()
+                        && bytes[rhs_end + 1] == b'&' =>
+                    {
+                        break
+                    }
                     b';' if paren_d == 0 && brace_d == 0 && bracket_d == 0 => break,
                     _ => {}
                 }
