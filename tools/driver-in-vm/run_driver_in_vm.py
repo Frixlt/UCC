@@ -1194,7 +1194,7 @@ def resolve_wmi_module_path(
                 for line in dep_raw.decode("utf-8", errors="ignore").splitlines():
                     mod_rel = line.split(":", 1)[0].strip()
                     mod_posix = pathlib.PurePosixPath(mod_rel)
-                    if not mod_rel or mod_posix.is_absolute() or ".." in mod_posix.parts:
+                    if not mod_rel or "\x00" in mod_rel or mod_posix.is_absolute() or ".." in mod_posix.parts:
                         continue
                     name = mod_posix.name
                     if name in ("wmi.ko", "wmi.ko.zst", "wmi.ko.xz", "wmi.ko.gz"):
