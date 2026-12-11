@@ -2131,6 +2131,117 @@ mod tests {
     }
 
     #[test]
+    fn f20_rebased_holdout_pre_rebase_overlap_is_rejected_in_certification_mode() {
+        let truth = ThermalPlantParams::default();
+        let bounds = ParameterBounds::default();
+        let thresholds = CalibrationThresholds::default();
+        let units = RawUnits::default();
+
+        let make_sched = |start_ns: u64| -> Vec<(u64, f64, f64, f64, u8, u8)> {
+            (0..=25)
+                .map(|k| {
+                    let cpu_w = if k < 8 {
+                        70.0
+                    } else if k < 18 {
+                        40.0
+                    } else {
+                        105.0
+                    };
+                    let gpu_w = if k < 10 { 65.0 } else { 25.0 };
+                    let fan = if k < 10 { 70 } else { 45 };
+                    let pump = if k < 12 { 60 } else { 20 };
+                    (start_ns + k * 1_000_000_000, cpu_w, gpu_w, 24.0, fan, pump)
+                })
+                .collect()
+        };
+
+        let train = generate_synthetic_trajectory(&truth, &make_sched(0)).unwrap();
+        let train_prov = SeriesProvenance {
+            acquisition_id: "acq-train-overlap".to_owned(),
+            run_id: "run-train-overlap".to_owned(),
+            source_digest_sha256: compute_series_source_digest_sha256(&train, &units),
+            interval_start_ns: train.first().unwrap().boot_ns,
+            interval_end_ns: train.last().unwrap().boot_ns,
+            raw_units: units.clone(),
+            rebased_from_start_ns: None,
+        };
+
+        // Case 1: Strict pre-rebase overlap [0..=25s] vs [10s..=35s], rebased to 2000s.
+        let overlap_start = 10_000_000_000u64;
+        let overlap_holdout =
+            generate_synthetic_trajectory(&truth, &make_sched(overlap_start)).unwrap();
+        let overlap_prov = SeriesProvenance {
+            acquisition_id: "acq-holdout-overlap".to_owned(),
+            run_id: "run-holdout-overlap".to_owned(),
+            source_digest_sha256: compute_series_source_digest_sha256(&overlap_holdout, &units),
+            interval_start_ns: overlap_holdout.first().unwrap().boot_ns,
+            interval_end_ns: overlap_holdout.last().unwrap().boot_ns,
+            raw_units: units.clone(),
+            rebased_from_start_ns: None,
+        };
+        let (rebased_overlap, rebased_overlap_prov) = rebase_trajectory_preserving_provenance(
+            &overlap_holdout,
+            &overlap_prov,
+            2_000_000_000_000,
+        )
+        .unwrap();
+        let overlap_ds = CertifiedCalibrationDataset {
+            train: train.clone(),
+            holdout: rebased_overlap,
+            train_provenance: train_prov.clone(),
+            holdout_provenance: rebased_overlap_prov,
+        };
+        assert!(matches!(
+            calibrate_thermal_plant_with_mode(
+                &overlap_ds,
+                truth,
+                bounds,
+                thresholds,
+                5,
+                CalibrationMode::Certification
+            ),
+            Err(CalibrationError::SplitTimestampOverlap { boot_ns }) if boot_ns == overlap_start
+        ));
+
+        // Case 2: Boundary-touching pre-rebase intervals [0..=25s] vs [25s..=50s], rebased to 2000s.
+        let boundary_start = train_prov.interval_end_ns;
+        let boundary_holdout =
+            generate_synthetic_trajectory(&truth, &make_sched(boundary_start)).unwrap();
+        let boundary_prov = SeriesProvenance {
+            acquisition_id: "acq-holdout-boundary".to_owned(),
+            run_id: "run-holdout-boundary".to_owned(),
+            source_digest_sha256: compute_series_source_digest_sha256(&boundary_holdout, &units),
+            interval_start_ns: boundary_holdout.first().unwrap().boot_ns,
+            interval_end_ns: boundary_holdout.last().unwrap().boot_ns,
+            raw_units: units.clone(),
+            rebased_from_start_ns: None,
+        };
+        let (rebased_boundary, rebased_boundary_prov) = rebase_trajectory_preserving_provenance(
+            &boundary_holdout,
+            &boundary_prov,
+            2_000_000_000_000,
+        )
+        .unwrap();
+        let boundary_ds = CertifiedCalibrationDataset {
+            train,
+            holdout: rebased_boundary,
+            train_provenance: train_prov,
+            holdout_provenance: rebased_boundary_prov,
+        };
+        assert!(matches!(
+            calibrate_thermal_plant_with_mode(
+                &boundary_ds,
+                truth,
+                bounds,
+                thresholds,
+                5,
+                CalibrationMode::Certification
+            ),
+            Err(CalibrationError::SplitTimestampOverlap { boot_ns }) if boot_ns == boundary_start
+        ));
+    }
+
+    #[test]
     fn f47_initial_heatsink_temp_follows_quasi_steady_state_balance_at_high_load() {
         let params = ThermalPlantParams::default();
         let solver = BackwardEulerSolver::default();

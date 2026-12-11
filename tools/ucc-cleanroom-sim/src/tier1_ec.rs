@@ -1732,4 +1732,36 @@ mod tests {
             .any(|e| matches!(e.change, ActuatorChange::FanDuty { channel: 0, .. })));
         assert_ne!(ec.observe().cpu_fan_duty_raw, 180);
     }
+
+    #[test]
+    fn tier1_wave4_aborted_ramfan_handshake_clears_stale_trigger() {
+        let mut ec = Tier1EcModel::new();
+        ec.step_thermal(1_000, 70, 50).unwrap();
+        let mut custom = RamFanTable::default();
+        for i in 0..RAMFAN_TABLE_POINTS {
+            custom.cpu.duty_raw[i] = 180;
+            custom.gpu.duty_raw[i] = 180;
+        }
+        ec.load_ramfan_table(&custom, true, 1_100).unwrap();
+        ec.step_thermal(1_200, 70, 50).unwrap();
+        assert_eq!(ec.observe().cpu_fan_duty_raw, 180);
+
+        // Partial handshake armed, then aborted by overwriting MAGIC_0 with non-magic value.
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_0, 0xFD, 1_300)
+            .unwrap();
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_TRIGGER, 2, 1_400)
+            .unwrap();
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_0, 180, 1_500)
+            .unwrap();
+
+        // Subsequent magic writes without a fresh trigger must NOT fire a stale reload.
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_0, 0xFD, 1_600)
+            .unwrap();
+        let evs = ec
+            .write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_1, 0xC9, 1_700)
+            .unwrap();
+        assert_eq!(ec.read_reg(ec_reg::RAMFAN_CPU_DUTY_BASE).unwrap(), 180);
+        assert_eq!(ec.observe().cpu_fan_duty_raw, 180);
+        assert!(evs.is_empty());
+    }
 }

@@ -126,8 +126,7 @@ impl SimRuntime {
         }
     }
 
-    /// Records a non-`Pass` verdict on `oracle.verdict` while preserving strict
-    /// Contract `C11` dominance (`Violation > InfrastructureError > Inconclusive > Pass`).
+    /// Upper bound on retained `Verdict::Violation` reason strings.
     pub(crate) const MAX_VIOLATION_REASONS: usize = 128;
 
     fn push_violation_reason(reasons: &mut Vec<String>, msg: String) {
@@ -136,6 +135,8 @@ impl SimRuntime {
         }
     }
 
+    /// Records a non-`Pass` verdict on `oracle.verdict` while preserving strict
+    /// Contract `C11` dominance (`Violation > InfrastructureError > Inconclusive > Pass`).
     fn record_non_pass_verdict(&mut self, verdict: &Verdict) {
         match (&mut self.oracle.verdict, verdict) {
             (
