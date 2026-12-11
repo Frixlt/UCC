@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -750,6 +751,21 @@ def compute_hybrid_key_fingerprint(ed25519_pk_hex: str, ml_dsa_87_pk_hex: str) -
 MAX_ARCH_TEXT_READ_BYTES = 32 * 1024 * 1024
 
 
+def _sha256_regular_file_nofollow(path: Path) -> str:
+    """Hash a regular file using O_NONBLOCK | O_NOFOLLOW + fstat(S_ISREG)."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
 def _read_text_bounded(
     path: Path,
     *,
@@ -1024,12 +1040,13 @@ def _load_trust_anchors(
     path: Path,
     *,
     min_trust_floor_epoch: int | None = None,
+    disallow_symlink: bool = False,
 ) -> tuple[dict[str, dict], list[str]]:
     """Load composite public trust anchors (`ML-DSA-87 + Ed25519`, schema_version=3) for release evidence verification."""
     try:
         if not path.is_file():
             return {}, [f"trust anchors file not found: `{path}`."]
-        raw = _loads_strict_json(_read_text_bounded(path))
+        raw = _loads_strict_json(_read_text_bounded(path, disallow_symlink=disallow_symlink))
     except Exception as exc:
         return {}, [f"invalid trust anchors JSON `{path}`: {exc}."]
     if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw.get("schema_version") != EVIDENCE_SCHEMA_VERSION:
@@ -1333,18 +1350,18 @@ def _resolve_evidence_artifact_file(
             return oob
 
     if prefer_artifacts_dir and artifacts_dir is not None:
-        art_path = _resolve_repo_relative_file(artifacts_dir, norm_rel)
+        art_path = _resolve_repo_relative_file(artifacts_dir, norm_rel, disallow_symlink=True)
         if art_path is not None:
             return art_path
-        art_path = _resolve_repo_relative_file(repo_root, norm_rel)
+        art_path = _resolve_repo_relative_file(repo_root, norm_rel, disallow_symlink=True)
         if art_path is not None:
             return art_path
     else:
-        art_path = _resolve_repo_relative_file(repo_root, norm_rel)
+        art_path = _resolve_repo_relative_file(repo_root, norm_rel, disallow_symlink=True)
         if art_path is not None:
             return art_path
         if artifacts_dir is not None:
-            art_path = _resolve_repo_relative_file(artifacts_dir, norm_rel)
+            art_path = _resolve_repo_relative_file(artifacts_dir, norm_rel, disallow_symlink=True)
             if art_path is not None:
                 return art_path
 
@@ -1539,7 +1556,7 @@ def _verify_signed_evidence_record(
     if ev_path is None:
         return [f"{prefix}: evidence file does not resolve inside repo root `evidence/` (or is a symlink)."]
     try:
-        rec = _loads_strict_json(_read_text_bounded(ev_path))
+        rec = _loads_strict_json(_read_text_bounded(ev_path, disallow_symlink=True))
     except Exception as exc:
         return [f"{prefix}: invalid evidence JSON ({exc})."]
     if not isinstance(rec, dict):
@@ -1630,8 +1647,7 @@ def _verify_signed_evidence_record(
                 if artifact_sha_cache is not None and art_path in artifact_sha_cache:
                     actual_sha = artifact_sha_cache[art_path]
                 else:
-                    with open(art_path, "rb") as art_fh:
-                        actual_sha = hashlib.file_digest(art_fh, "sha256").hexdigest()
+                    actual_sha = _sha256_regular_file_nofollow(art_path)
                     if artifact_sha_cache is not None:
                         artifact_sha_cache[art_path] = actual_sha
             except OSError as exc:
@@ -1836,7 +1852,7 @@ def check_release_evidence_gate(
                     ]
                 else:
                     anchors, anchors_errors = _load_trust_anchors(
-                        resolved_ta, min_trust_floor_epoch=ext_floor
+                        resolved_ta, min_trust_floor_epoch=ext_floor, disallow_symlink=True
                     )
             if anchors_errors:
                 errors.extend(f"BLOCKED [{target_release}]: {e}" for e in anchors_errors)
@@ -1920,7 +1936,7 @@ def _verify_candidate_evidence_ref(
         return [f"{prefix}: evidence file does not exist, is a symlink, or escapes `evidence/`."]
     eff_has_git = has_git if has_git is not None else (repo_root / ".git").exists()
     try:
-        rec = _loads_strict_json(_read_text_bounded(ev_path))
+        rec = _loads_strict_json(_read_text_bounded(ev_path, disallow_symlink=True))
     except Exception as exc:
         return [f"{prefix}: invalid evidence JSON ({exc})."]
     if not isinstance(rec, dict):
@@ -2048,8 +2064,7 @@ def _verify_candidate_evidence_ref(
                 if artifact_sha_cache is not None and art_path in artifact_sha_cache:
                     actual_sha = artifact_sha_cache[art_path]
                 else:
-                    with open(art_path, "rb") as art_fh:
-                        actual_sha = hashlib.file_digest(art_fh, "sha256").hexdigest()
+                    actual_sha = _sha256_regular_file_nofollow(art_path)
                     if artifact_sha_cache is not None:
                         artifact_sha_cache[art_path] = actual_sha
             except OSError as exc:
@@ -2377,15 +2392,14 @@ def check_candidate_manifest(
 
             if lookup_rel is not None:
                 base_dir = artifacts_dir if artifacts_dir is not None else repo_root
-                resolved_art = _resolve_repo_relative_file(base_dir, lookup_rel)
+                resolved_art = _resolve_repo_relative_file(base_dir, lookup_rel, disallow_symlink=True)
                 if resolved_art is None:
                     errors.append(
                         f"candidate manifest artifact `{art_label}` (`{lookup_rel}`): file does not exist or escapes root `{base_dir}`."
                     )
                 elif isinstance(art_sha, str) and HEX_64_RE.match(art_sha):
                     try:
-                        with open(resolved_art, "rb") as fh:
-                            actual_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+                        actual_sha = _sha256_regular_file_nofollow(resolved_art)
                         artifact_sha_cache[resolved_art] = actual_sha
                     except OSError as exc:
                         errors.append(
@@ -2748,7 +2762,7 @@ def check_candidate_manifest(
                     ]
                 else:
                     anchors, anchor_errs = _load_trust_anchors(
-                        resolved_ta, min_trust_floor_epoch=ext_floor
+                        resolved_ta, min_trust_floor_epoch=ext_floor, disallow_symlink=True
                     )
         else:
             anchor_errs = []
@@ -4417,7 +4431,7 @@ def check_repo_consistency(
                     )
             if resolved_ta is not None and not branch_floor_errs:
                 design_anchors, design_anchor_errs = _load_trust_anchors(
-                    resolved_ta, min_trust_floor_epoch=branch_ext_floor
+                    resolved_ta, min_trust_floor_epoch=branch_ext_floor, disallow_symlink=True
                 )
                 if design_anchor_errs:
                     errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)

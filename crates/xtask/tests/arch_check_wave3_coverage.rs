@@ -1210,6 +1210,16 @@ fn phase2_check_handles_empty_and_unreadable_safety_contract_preload() {
             );
             let report = run_phase2_check(root);
             assert!(!report.passed);
+            assert!(
+                report
+                    .safety_contract_citations
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Failed reading"),
+                "expected unreadable safety contract error: {:?}",
+                report.safety_contract_citations
+            );
         }
     }
 }

@@ -8337,5 +8337,44 @@ UNBLOCKED only here
             with self.assertRaises(ValueError):
                 check_arch_docs._loads_strict_json('{"x": NaN}')
 
+
+
+class TestBoundedAndNofollowIo(unittest.TestCase):
+    def test_read_text_bounded_rejects_symlink_dir_and_oversized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "real.txt"
+            real.write_text("hello", encoding="utf-8")
+            link = root / "link.txt"
+            link.symlink_to(real)
+            subdir = root / "dir"
+            subdir.mkdir()
+
+            self.assertEqual(check_arch_docs._read_text_bounded(real, disallow_symlink=True), "hello")
+            with self.assertRaises(OSError):
+                check_arch_docs._read_text_bounded(link, disallow_symlink=True)
+            with self.assertRaises(OSError):
+                check_arch_docs._read_text_bounded(subdir, disallow_symlink=True)
+            with self.assertRaisesRegex(OSError, "safety bound"):
+                check_arch_docs._read_text_bounded(real, max_bytes=3)
+
+    def test_sha256_regular_file_nofollow_rejects_symlink_and_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "art.bin"
+            real.write_bytes(b"payload")
+            link = root / "art.link"
+            link.symlink_to(real)
+            subdir = root / "subdir"
+            subdir.mkdir()
+
+            digest = check_arch_docs._sha256_regular_file_nofollow(real)
+            self.assertEqual(len(digest), 64)
+            with self.assertRaises(OSError):
+                check_arch_docs._sha256_regular_file_nofollow(link)
+            with self.assertRaises(OSError):
+                check_arch_docs._sha256_regular_file_nofollow(subdir)
+
+
 if __name__ == "__main__":
     unittest.main()
