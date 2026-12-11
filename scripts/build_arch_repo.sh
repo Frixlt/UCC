@@ -365,6 +365,11 @@ run_build_only() {
     echo "ERROR: package output directory is a symlink under ${WORK_DIR}/pkgs" >&2
     exit 1
   fi
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -KILL -u builder 2>/dev/null || true
+  fi
+  chown -R --no-dereference root:root "${WORK_DIR}/pkgs/ucc-rusted" "${WORK_DIR}/pkgs/uwcc-dkms"
+  chmod 0755 "${WORK_DIR}/pkgs/ucc-rusted" "${WORK_DIR}/pkgs/uwcc-dkms"
 
   local -a staged_tmps=()
   local -a staged_names=()
@@ -456,7 +461,7 @@ _validate_sha256sums_format() {
   local sums_file="$1"
   local re='^[0-9a-fA-F]{64} [ *](\./)?[^[:space:]\]+$'
   local line
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n "$line" ]]; do
     if ! [[ "$line" =~ $re ]]; then
       echo "ERROR: malformed or unsafe entry in ${sums_file}: '${line}'" >&2
       return 1

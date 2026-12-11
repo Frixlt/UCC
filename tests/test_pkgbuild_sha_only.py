@@ -880,6 +880,7 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
             self.assertIn(":100644 100755 ", raw)
             self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
 
+    @unittest.skipIf(os.name == "nt", "requires POSIX symlink support")
     def test_symlink_commit_returns_false(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = pathlib.Path(tmp)

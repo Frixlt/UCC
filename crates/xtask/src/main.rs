@@ -1968,11 +1968,15 @@ fn stage_release_metadata(
     let sbom_path = doc_dir.join("SBOM.json");
     let prev_manifest =
         xtask::read_optional_regular_bytes_nofollow(&manifest_path, xtask::MAX_REGULAR_TEXT_BYTES)?;
-    xtask::atomic_write_bytes(&manifest_path, manifest.as_bytes(), None)?;
-    if let Err(err) = xtask::atomic_write_bytes(&sbom_path, sbom.as_bytes(), None) {
+    #[cfg(unix)]
+    let file_mode = Some(0o644);
+    #[cfg(not(unix))]
+    let file_mode = None;
+    xtask::atomic_write_bytes(&manifest_path, manifest.as_bytes(), file_mode)?;
+    if let Err(err) = xtask::atomic_write_bytes(&sbom_path, sbom.as_bytes(), file_mode) {
         match prev_manifest {
             Some(prev) => {
-                if let Err(rb_err) = xtask::atomic_write_bytes(&manifest_path, &prev, None) {
+                if let Err(rb_err) = xtask::atomic_write_bytes(&manifest_path, &prev, file_mode) {
                     eprintln!(
                         "warning: rollback of {} failed: {rb_err}",
                         manifest_path.display()
@@ -2204,7 +2208,11 @@ fn generate_all_completions(out_dir: &Path) -> Result<(), Box<dyn std::error::Er
         let path = out_dir.join(filename);
         let mut buf = Vec::new();
         ucc_cli::cli::generate_completions(shell, &mut buf);
-        xtask::atomic_write_with(&path, None, |f| f.write_all(&buf))?;
+        #[cfg(unix)]
+        let file_mode = Some(0o644);
+        #[cfg(not(unix))]
+        let file_mode = None;
+        xtask::atomic_write_with(&path, file_mode, |f| f.write_all(&buf))?;
         println!("Generated completion: {}", path.display());
     }
 
@@ -2215,7 +2223,11 @@ fn generate_all_manpages(out_dir: &Path) -> Result<(), Box<dyn std::error::Error
     fs::create_dir_all(out_dir)?;
 
     let path = out_dir.join("ucc-cli.1");
-    xtask::atomic_write_with(&path, None, |f| {
+    #[cfg(unix)]
+    let file_mode = Some(0o644);
+    #[cfg(not(unix))]
+    let file_mode = None;
+    xtask::atomic_write_with(&path, file_mode, |f| {
         let mut writer = io::BufWriter::new(f);
         ucc_cli::cli::generate_manpage(&mut writer)?;
         writer.flush()

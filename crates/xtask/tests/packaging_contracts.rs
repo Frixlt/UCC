@@ -1748,11 +1748,18 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
         }
         i
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CaseState {
+        ExpectIn,
+        ExpectPatternStart,
+        ExpectPatternCont,
+        InBody,
+    }
     fn skip_shell_cmd_sub(bytes: &[u8], mut i: usize) -> usize {
         // Assumes bytes[i - 2..i] == b"$("
         let mut depth = 1usize;
-        // Stack of active `case` blocks: (paren_depth, expect_pattern).
-        let mut case_scopes: Vec<(usize, bool)> = Vec::new();
+        // Stack of active `case` blocks: (paren_depth, state).
+        let mut case_scopes: Vec<(usize, CaseState)> = Vec::new();
         let mut at_cmd_start = true;
         let mut sq = false;
         let mut dq = false;
@@ -1777,6 +1784,9 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                     i += 1;
                 }
             } else if c == b'\\' && i + 1 < bytes.len() {
+                if case_scopes.last() == Some(&(depth, CaseState::ExpectPatternStart)) {
+                    case_scopes.last_mut().unwrap().1 = CaseState::ExpectPatternCont;
+                }
                 at_cmd_start = false;
                 i += 2;
             } else if c == b'#'
@@ -1791,26 +1801,38 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                     i += 1;
                 }
             } else if c == b'\'' {
+                if case_scopes.last() == Some(&(depth, CaseState::ExpectPatternStart)) {
+                    case_scopes.last_mut().unwrap().1 = CaseState::ExpectPatternCont;
+                }
                 sq = true;
                 at_cmd_start = false;
                 i += 1;
             } else if c == b'"' {
+                if case_scopes.last() == Some(&(depth, CaseState::ExpectPatternStart)) {
+                    case_scopes.last_mut().unwrap().1 = CaseState::ExpectPatternCont;
+                }
                 dq = true;
                 at_cmd_start = false;
                 i += 1;
             } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if case_scopes.last() == Some(&(depth, CaseState::ExpectPatternStart)) {
+                    case_scopes.last_mut().unwrap().1 = CaseState::ExpectPatternCont;
+                }
                 i = skip_shell_param_exp(bytes, i + 2, false);
                 at_cmd_start = false;
             } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                if case_scopes.last() == Some(&(depth, CaseState::ExpectPatternStart)) {
+                    case_scopes.last_mut().unwrap().1 = CaseState::ExpectPatternCont;
+                }
                 i = skip_shell_cmd_sub(bytes, i + 2);
                 at_cmd_start = false;
             } else if c == b';'
                 && i + 1 < bytes.len()
                 && (bytes[i + 1] == b';' || bytes[i + 1] == b'&')
             {
-                if let Some((d, expect_pat)) = case_scopes.last_mut() {
+                if let Some((d, st)) = case_scopes.last_mut() {
                     if *d == depth {
-                        *expect_pat = true;
+                        *st = CaseState::ExpectPatternStart;
                     }
                 }
                 at_cmd_start = true;
@@ -1819,12 +1841,31 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                 } else {
                     2
                 };
+            } else if c == b'|'
+                && case_scopes.last().is_some_and(|&(d, st)| {
+                    d == depth
+                        && matches!(
+                            st,
+                            CaseState::ExpectPatternStart | CaseState::ExpectPatternCont
+                        )
+                })
+            {
+                case_scopes.last_mut().unwrap().1 = CaseState::ExpectPatternCont;
+                at_cmd_start = false;
+                i += 1;
             } else if matches!(c, b';' | b'\n' | b'&' | b'|' | b'{') {
                 at_cmd_start = true;
                 i += 1;
             } else if c == b'(' {
-                if case_scopes.last() == Some(&(depth, true)) {
+                if case_scopes.last().is_some_and(|&(d, st)| {
+                    d == depth
+                        && matches!(
+                            st,
+                            CaseState::ExpectPatternStart | CaseState::ExpectPatternCont
+                        )
+                }) {
                     // Optional leading `(` in a POSIX `case` pattern list.
+                    case_scopes.last_mut().unwrap().1 = CaseState::ExpectPatternCont;
                     at_cmd_start = false;
                 } else {
                     depth += 1;
@@ -1832,9 +1873,15 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                 }
                 i += 1;
             } else if c == b')' {
-                if case_scopes.last() == Some(&(depth, true)) {
+                if case_scopes.last().is_some_and(|&(d, st)| {
+                    d == depth
+                        && matches!(
+                            st,
+                            CaseState::ExpectPatternStart | CaseState::ExpectPatternCont
+                        )
+                }) {
                     // `case ... in pat)` terminator inside `$(...)`, not closing `$(...)`.
-                    case_scopes.last_mut().unwrap().1 = false;
+                    case_scopes.last_mut().unwrap().1 = CaseState::InBody;
                     at_cmd_start = true;
                     i += 1;
                 } else {
@@ -1876,26 +1923,47 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                     );
                 if boundary_after {
                     let word = &bytes[start..i];
-                    if at_cmd_start && word == b"case" {
-                        case_scopes.push((depth, false));
-                        at_cmd_start = false;
-                    } else if word == b"in" && case_scopes.last() == Some(&(depth, false)) {
-                        case_scopes.last_mut().unwrap().1 = true;
+                    let cur_case = case_scopes
+                        .last()
+                        .and_then(|&(d, st)| (d == depth).then_some(st));
+                    if word == b"in" && cur_case == Some(CaseState::ExpectIn) {
+                        case_scopes.last_mut().unwrap().1 = CaseState::ExpectPatternStart;
                         at_cmd_start = true;
                     } else if at_cmd_start
                         && word == b"esac"
-                        && case_scopes.last().is_some_and(|&(d, _)| d == depth)
+                        && matches!(
+                            cur_case,
+                            Some(CaseState::ExpectPatternStart | CaseState::InBody)
+                        )
                     {
                         case_scopes.pop();
                         at_cmd_start = false;
+                    } else if matches!(
+                        cur_case,
+                        Some(CaseState::ExpectPatternStart | CaseState::ExpectPatternCont)
+                    ) {
+                        case_scopes.last_mut().unwrap().1 = CaseState::ExpectPatternCont;
+                        at_cmd_start = false;
+                    } else if at_cmd_start && word == b"case" {
+                        case_scopes.push((depth, CaseState::ExpectIn));
+                        at_cmd_start = false;
                     } else {
-                        at_cmd_start =
-                            at_cmd_start && matches!(word, b"then" | b"do" | b"else" | b"elif");
+                        at_cmd_start = at_cmd_start
+                            && matches!(
+                                word,
+                                b"if" | b"elif" | b"else" | b"then" | b"do" | b"while" | b"until"
+                            );
                     }
                 } else {
+                    if case_scopes.last() == Some(&(depth, CaseState::ExpectPatternStart)) {
+                        case_scopes.last_mut().unwrap().1 = CaseState::ExpectPatternCont;
+                    }
                     at_cmd_start = false;
                 }
             } else {
+                if case_scopes.last() == Some(&(depth, CaseState::ExpectPatternStart)) {
+                    case_scopes.last_mut().unwrap().1 = CaseState::ExpectPatternCont;
+                }
                 at_cmd_start = false;
                 i += 1;
             }
@@ -1903,8 +1971,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
         i
     }
     let mut at_cmd_start = true;
-    // Stack of active `case` blocks: `true` while expecting a `pat)` pattern, `false` in body/header.
-    let mut case_scopes: Vec<bool> = Vec::new();
+    let mut case_scopes: Vec<CaseState> = Vec::new();
     while ti < tbytes.len() {
         let b = tbytes[ti];
         if in_sq {
@@ -1934,6 +2001,9 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
             continue;
         }
         if b == b'\\' && ti + 1 < tbytes.len() {
+            if case_scopes.last() == Some(&CaseState::ExpectPatternStart) {
+                *case_scopes.last_mut().unwrap() = CaseState::ExpectPatternCont;
+            }
             at_cmd_start = false;
             ti += 2;
             continue;
@@ -1952,12 +2022,18 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
             continue;
         }
         if b == b'\'' {
+            if case_scopes.last() == Some(&CaseState::ExpectPatternStart) {
+                *case_scopes.last_mut().unwrap() = CaseState::ExpectPatternCont;
+            }
             in_sq = true;
             at_cmd_start = false;
             ti += 1;
             continue;
         }
         if b == b'"' {
+            if case_scopes.last() == Some(&CaseState::ExpectPatternStart) {
+                *case_scopes.last_mut().unwrap() = CaseState::ExpectPatternCont;
+            }
             in_dq = true;
             at_cmd_start = false;
             ti += 1;
@@ -1965,20 +2041,26 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
         }
         // Skip `${...}` parameter expansions so braces/keywords inside them do not affect command boundaries.
         if b == b'$' && ti + 1 < tbytes.len() && tbytes[ti + 1] == b'{' {
+            if case_scopes.last() == Some(&CaseState::ExpectPatternStart) {
+                *case_scopes.last_mut().unwrap() = CaseState::ExpectPatternCont;
+            }
             ti = skip_shell_param_exp(tbytes, ti + 2, false);
             at_cmd_start = false;
             continue;
         }
         // Skip `$(...)` command substitutions as a single word token.
         if b == b'$' && ti + 1 < tbytes.len() && tbytes[ti + 1] == b'(' {
+            if case_scopes.last() == Some(&CaseState::ExpectPatternStart) {
+                *case_scopes.last_mut().unwrap() = CaseState::ExpectPatternCont;
+            }
             ti = skip_shell_cmd_sub(tbytes, ti + 2);
             at_cmd_start = false;
             continue;
         }
         if b == b';' && ti + 1 < tbytes.len() && (tbytes[ti + 1] == b';' || tbytes[ti + 1] == b'&')
         {
-            if let Some(expect_pat) = case_scopes.last_mut() {
-                *expect_pat = true;
+            if let Some(st) = case_scopes.last_mut() {
+                *st = CaseState::ExpectPatternStart;
             }
             at_cmd_start = true;
             ti += if tbytes[ti + 1] == b';' && ti + 2 < tbytes.len() && tbytes[ti + 2] == b'&' {
@@ -1988,9 +2070,23 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
             };
             continue;
         }
+        if matches!(b, b'|' | b'(')
+            && matches!(
+                case_scopes.last(),
+                Some(CaseState::ExpectPatternStart | CaseState::ExpectPatternCont)
+            )
+        {
+            *case_scopes.last_mut().unwrap() = CaseState::ExpectPatternCont;
+            at_cmd_start = false;
+            ti += 1;
+            continue;
+        }
         if b == b')' {
-            if case_scopes.last() == Some(&true) {
-                *case_scopes.last_mut().unwrap() = false;
+            if matches!(
+                case_scopes.last(),
+                Some(CaseState::ExpectPatternStart | CaseState::ExpectPatternCont)
+            ) {
+                *case_scopes.last_mut().unwrap() = CaseState::InBody;
             }
             at_cmd_start = true;
             ti += 1;
@@ -2006,23 +2102,20 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
             ti += 1;
             continue;
         }
-        if at_cmd_start
-            && b == b'!'
-            && (ti + 1 == tbytes.len()
-                || tbytes[ti + 1].is_ascii_whitespace()
-                || matches!(
-                    tbytes[ti + 1],
-                    b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'#' | b'\n'
-                ))
+        if b.is_ascii_whitespace()
+            || (at_cmd_start
+                && b == b'!'
+                && (ti + 1 == tbytes.len()
+                    || tbytes[ti + 1].is_ascii_whitespace()
+                    || matches!(
+                        tbytes[ti + 1],
+                        b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'#' | b'\n'
+                    )))
         {
             ti += 1;
             continue;
         }
-        if b.is_ascii_whitespace() {
-            ti += 1;
-            continue;
-        }
-        if (at_cmd_start || case_scopes.last() == Some(&false))
+        if (at_cmd_start || case_scopes.last() == Some(&CaseState::ExpectIn))
             && b.is_ascii_alphabetic()
             && (ti == 0
                 || tbytes[ti - 1].is_ascii_whitespace()
@@ -2042,25 +2135,36 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                     tbytes[ti],
                     b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'#'
                 );
-            if boundary_after && !at_cmd_start && kw == "in" && case_scopes.last() == Some(&false) {
-                *case_scopes.last_mut().unwrap() = true;
+            if boundary_after && kw == "in" && case_scopes.last() == Some(&CaseState::ExpectIn) {
+                *case_scopes.last_mut().unwrap() = CaseState::ExpectPatternStart;
                 at_cmd_start = true;
             } else if boundary_after && at_cmd_start {
-                let in_case_pattern = case_scopes.last() == Some(&true);
-                if kw == "esac" && !case_scopes.is_empty() {
+                let cur_case = case_scopes.last().copied();
+                if kw == "esac"
+                    && matches!(
+                        cur_case,
+                        Some(CaseState::ExpectPatternStart | CaseState::InBody)
+                    )
+                {
                     case_scopes.pop();
                     at_cmd_start = false;
-                } else if !in_case_pattern {
+                } else if matches!(
+                    cur_case,
+                    Some(CaseState::ExpectPatternStart | CaseState::ExpectPatternCont)
+                ) {
+                    *case_scopes.last_mut().unwrap() = CaseState::ExpectPatternCont;
+                    at_cmd_start = false;
+                } else {
                     match kw {
                         "case" => {
-                            case_scopes.push(false);
+                            case_scopes.push(CaseState::ExpectIn);
                             at_cmd_start = false;
                         }
                         "if" => {
                             if_depth += 1;
-                            at_cmd_start = false;
+                            at_cmd_start = true;
                         }
-                        "then" | "do" => {
+                        "then" | "do" | "while" | "until" => {
                             at_cmd_start = true;
                         }
                         "else" | "elif" => {
@@ -2068,7 +2172,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                                 if_depth, 1,
                                 "debian/ucc.postrm purge if-block must not contain `{kw}` branch"
                             );
-                            at_cmd_start = kw == "else";
+                            at_cmd_start = true;
                         }
                         "fi" => {
                             if_depth = if_depth.saturating_sub(1);
@@ -2082,13 +2186,17 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                             at_cmd_start = false;
                         }
                     }
-                } else {
-                    at_cmd_start = false;
                 }
             } else {
+                if case_scopes.last() == Some(&CaseState::ExpectPatternStart) {
+                    *case_scopes.last_mut().unwrap() = CaseState::ExpectPatternCont;
+                }
                 at_cmd_start = false;
             }
             continue;
+        }
+        if case_scopes.last() == Some(&CaseState::ExpectPatternStart) {
+            *case_scopes.last_mut().unwrap() = CaseState::ExpectPatternCont;
         }
         at_cmd_start = false;
         ti += 1;

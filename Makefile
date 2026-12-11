@@ -18,6 +18,10 @@ ifeq ($(VERSION),)
   VERSION := 1.0.0
 endif
 
+ifeq ($(shell printf '%s' '$(subst ',''',$(VERSION))' | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._+-]*$$' && echo ok),)
+  $(error Invalid VERSION '$(VERSION)': must match ^[0-9A-Za-z][0-9A-Za-z._+-]*$$)
+endif
+
 # Get git hash for archive naming
 GITHASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
@@ -75,24 +79,25 @@ clean:
 
 distclean: clean
 	@echo "Removing distribution artifacts..."
-	@rm -f $(ARCHIVE) ucc-*.tar.gz
+	@rm -f "$(ARCHIVE)" ucc-*.tar.gz
 	@rm -rf dist
 	@echo "Distclean complete"
 
 dist:
 	@echo "Creating source archive: $(ARCHIVE)"
 	@mkdir -p dist
-	@rm -rf $(DIST_TMPDIR); mkdir -p $(DIST_TMPDIR)
+	@rm -rf "$(DIST_TMPDIR)" && mkdir -p "$(DIST_TMPDIR)"
 	@echo "Preparing source tree in $(DIST_TMPDIR)/ucc-$(VERSION)..."
-	@bash -euo pipefail -c 'git archive --format=tar --prefix="ucc-$(VERSION)/" HEAD | tar xf - -C "$(DIST_TMPDIR)"'
-	@printf '%s\n' "$(GITHASH)" > $(DIST_TMPDIR)/ucc-$(VERSION)/.release-commit
-	@bash contrib/package-rust-vendor.sh $(DIST_TMPDIR)/ucc-$(VERSION)
+	@VERSION="$(VERSION)" DIST_TMPDIR="$(DIST_TMPDIR)" bash -euo pipefail -c 'git archive --format=tar --prefix="ucc-$${VERSION}/" HEAD | tar xf - -C "$${DIST_TMPDIR}"'
+	@printf '%s\n' "$(GITHASH)" > "$(DIST_TMPDIR)/ucc-$(VERSION)/.release-commit"
+	@bash contrib/package-rust-vendor.sh "$(DIST_TMPDIR)/ucc-$(VERSION)"
 	@SOURCE_DATE_EPOCH="$$(git log -1 --format=%ct HEAD 2>/dev/null || date +%s)" \
-	  LC_ALL=C bash -euo pipefail -c 'umask 022 && tar --sort=name --mtime="@$$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=go=rX,u+rw,a-s -cf - -C "$(DIST_TMPDIR)" "ucc-$(VERSION)" | gzip -n > "dist/$(ARCHIVE)"'
-	@rm -rf $(DIST_TMPDIR)
+	  VERSION="$(VERSION)" DIST_TMPDIR="$(DIST_TMPDIR)" ARCHIVE="$(ARCHIVE)" \
+	  LC_ALL=C bash -euo pipefail -c 'umask 022 && tar --sort=name --mtime="@$${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner --mode=go=rX,u+rw,a-s -cf - -C "$${DIST_TMPDIR}" "ucc-$${VERSION}" | gzip -n > "dist/$${ARCHIVE}"'
+	@rm -rf "$(DIST_TMPDIR)"
 	@echo "Created dist/$(ARCHIVE)"
-	@cd dist && sha256sum $(ARCHIVE) > $(ARCHIVE).sha256
-	@echo "SHA256: $$(cat dist/$(ARCHIVE).sha256)"
+	@cd dist && sha256sum "$(ARCHIVE)" > "$(ARCHIVE).sha256"
+	@echo "SHA256: $$(cat "dist/$(ARCHIVE).sha256")"
 
 print-name:
 	@echo $(DISTNAME)
@@ -100,7 +105,7 @@ print-name:
 rpm: dist
 	@echo "Building RPM packages..."
 	@mkdir -p $(addprefix dist/rpmbuild/,BUILD BUILDROOT RPMS SOURCES SPECS SRPMS)
-	@cp dist/$(ARCHIVE) dist/rpmbuild/SOURCES/
+	@cp "dist/$(ARCHIVE)" dist/rpmbuild/SOURCES/
 	@# Create modified spec file with correct version, release, and source filename
 	@sed -e 's/^%global dist_version .*/%global dist_version $(VERSION)/' \
 	     -e 's/^Version:.*/Version:        $(RPM_VERSION)/' \
@@ -119,7 +124,7 @@ rpm: dist
 srpm: dist
 	@echo "Building SRPM package..."
 	@mkdir -p $(addprefix dist/rpmbuild/,BUILD BUILDROOT RPMS SOURCES SPECS SRPMS)
-	@cp dist/$(ARCHIVE) dist/rpmbuild/SOURCES/
+	@cp "dist/$(ARCHIVE)" dist/rpmbuild/SOURCES/
 	@# Create modified spec file with correct version, release, and source filename
 	@sed -e 's/^%global dist_version .*/%global dist_version $(VERSION)/' \
 	     -e 's/^Version:.*/Version:        $(RPM_VERSION)/' \
@@ -137,10 +142,10 @@ srpm: dist
 deb: dist
 	@echo "Building Debian packages..."
 	@mkdir -p dist/deb
-	@rm -rf dist/deb/ucc-$(VERSION)
-	@cd dist/deb && tar xzf ../$(ARCHIVE)
-	@sed -i '1s/(\([^:)]*:\)\?[^)]*)/(\1$(DEB_VERSION)+$(RELEASE_TS))/' dist/deb/ucc-$(VERSION)/debian/changelog
-	@cd dist/deb/ucc-$(VERSION) && debuild -uc -us
+	@rm -rf "dist/deb/ucc-$(VERSION)"
+	@cd dist/deb && tar xzf "../$(ARCHIVE)"
+	@sed -i '1s/(\([^:)]*:\)\?[^)]*)/(\1$(DEB_VERSION)+$(RELEASE_TS))/' "dist/deb/ucc-$(VERSION)/debian/changelog"
+	@cd "dist/deb/ucc-$(VERSION)" && debuild -uc -us
 	@echo "Debian packages created in dist/deb/"
 
 arch:

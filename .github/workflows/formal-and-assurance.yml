@@ -155,12 +155,12 @@ jobs:
       - name: Install Rust nightly toolchain for ASan smoke
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-10-13
           components: rust-src
 
       - name: Run Rust nightly -Zsanitizer=address smoke tests
         env:
-          RUSTUP_TOOLCHAIN: nightly
+          RUSTUP_TOOLCHAIN: nightly-2026-10-13
           RUSTFLAGS: "-Zsanitizer=address"
         run: |
           set -euo pipefail

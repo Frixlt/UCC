@@ -1223,11 +1223,110 @@ fn strip_let_else_tail(rhs: &str) -> &str {
     rhs
 }
 
+fn is_let_chain_and_and(code: &str, rhs_start: usize, rhs_end: usize) -> bool {
+    let prefix = code[rhs_start..rhs_end].trim_end();
+    if prefix.is_empty() {
+        return false;
+    }
+    if prefix.ends_with(|c: char| {
+        matches!(
+            c,
+            '&' | '|'
+                | '!'
+                | '='
+                | ','
+                | ';'
+                | '('
+                | '['
+                | '{'
+                | '+'
+                | '-'
+                | '*'
+                | '/'
+                | '%'
+                | '^'
+                | '<'
+                | '>'
+                | ':'
+        )
+    }) {
+        return false;
+    }
+    let word_start = prefix
+        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .map_or(0, |i| i + 1);
+    !matches!(
+        &prefix[word_start..],
+        "mut" | "return" | "break" | "yield" | "in" | "as"
+    )
+}
+
+fn strip_leading_amp_mut(mut s: &str) -> (&str, bool) {
+    let mut stripped = false;
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(after_amp) = trimmed.strip_prefix('&') {
+            stripped = true;
+            let after_ws = after_amp.trim_start();
+            if let Some(after_mut) = after_ws.strip_prefix("mut") {
+                if after_mut.is_empty()
+                    || (!after_mut.as_bytes()[0].is_ascii_alphanumeric()
+                        && after_mut.as_bytes()[0] != b'_')
+                {
+                    s = after_mut;
+                    continue;
+                }
+            }
+            s = after_ws;
+            continue;
+        }
+        return (trimmed, stripped);
+    }
+}
+
+fn skip_pat_ref_prefix(code: &str, mut cursor: usize) -> (usize, bool) {
+    let bytes = code.as_bytes();
+    let mut stripped = false;
+    loop {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && bytes[cursor] == b'&' {
+            stripped = true;
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if code[cursor..].starts_with("mut") {
+                let after = cursor + 3;
+                if after == bytes.len()
+                    || (!bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_')
+                {
+                    cursor = after;
+                }
+            }
+            continue;
+        }
+        return (cursor, stripped);
+    }
+}
+
+fn is_rest_pattern(pat: &str) -> bool {
+    let mut pt = pat.trim();
+    while let Some(inner) = pt.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        pt = inner.trim();
+    }
+    pt == ".."
+        || pt
+            .strip_suffix("..")
+            .is_some_and(|before| before.trim_end().ends_with('@'))
+}
+
 fn pair_pat_and_rhs_with_rest<'a>(
     pat_parts: &[&'a str],
     rhs_parts: &[&'a str],
 ) -> Vec<(&'a str, &'a str)> {
-    if let Some(rest_idx) = pat_parts.iter().position(|p| p.trim() == "..") {
+    if let Some(rest_idx) = pat_parts.iter().position(|p| is_rest_pattern(p)) {
         let mut pairs = Vec::new();
         for (&p, &r) in pat_parts[..rest_idx].iter().zip(rhs_parts.iter()) {
             pairs.push((p, r));
@@ -1743,9 +1842,10 @@ fn collect_real_clock_bindings(
                 continue;
             }
 
-            // Support simple tuple destructuring `let (a, b) = (e1, e2);`
-            if bytes[cursor] == b'(' {
-                let open_p = cursor;
+            // Support simple tuple destructuring `let (a, b) = (e1, e2);` (and `&(...)` patterns)
+            let (tup_cursor, tup_pat_deref) = skip_pat_ref_prefix(code, cursor);
+            if tup_cursor < bytes.len() && bytes[tup_cursor] == b'(' {
+                let open_p = tup_cursor;
                 let mut depth = 0usize;
                 let mut close_p = None;
                 for (idx, &b) in bytes.iter().enumerate().skip(open_p) {
@@ -1803,7 +1903,11 @@ fn collect_real_clock_bindings(
                             && rhs_end + 1 < bytes.len()
                             && bytes[rhs_end + 1] == b'&' =>
                         {
-                            break
+                            if is_let_chain_and_and(code, rhs_start, rhs_end) {
+                                break;
+                            }
+                            rhs_end += 2;
+                            continue;
                         }
                         b';' if paren_d == 0 && brace_d == 0 && bracket_d == 0 => break,
                         _ => {}
@@ -1814,10 +1918,12 @@ fn collect_real_clock_bindings(
                 if !const_static_only && !cond_let {
                     rhs_trim = strip_let_else_tail(rhs_trim);
                 }
-                if rhs_trim.starts_with('(') && rhs_trim.ends_with(')') && rhs_trim.len() >= 2 {
-                    let rhs_inner = &rhs_trim[1..rhs_trim.len() - 1];
+                let (rhs_val, rhs_had_ref) = strip_leading_amp_mut(rhs_trim);
+                if rhs_val.starts_with('(') && rhs_val.ends_with(')') && rhs_val.len() >= 2 {
+                    let rhs_inner = &rhs_val[1..rhs_val.len() - 1];
                     let pat_parts = split_top_level_commas(pat_inner);
                     let rhs_parts = split_top_level_commas(rhs_inner);
+                    let inherited_ref = rhs_had_ref && !tup_pat_deref;
                     for (pat_elem, rhs_elem) in pair_pat_and_rhs_with_rest(&pat_parts, &rhs_parts) {
                         if let Some((vname, pat_is_ref, pat_deref)) = extract_pat_ident(pat_elem) {
                             if let Some(rhs_is_ref) = rhs_resolves_to_real_clock(
@@ -1827,7 +1933,7 @@ fn collect_real_clock_bindings(
                                 &ref_vars,
                             ) {
                                 vars.insert(vname.to_string());
-                                if pat_is_ref || (!pat_deref && rhs_is_ref) {
+                                if pat_is_ref || (!pat_deref && (rhs_is_ref || inherited_ref)) {
                                     ref_vars.insert(vname.to_string());
                                 }
                             }
@@ -1837,9 +1943,10 @@ fn collect_real_clock_bindings(
                 continue;
             }
 
-            // Handle array destructuring `let [c, ...] = [RealClock, ...];`
-            if !const_static_only && cursor < bytes.len() && bytes[cursor] == b'[' {
-                let open_b = cursor;
+            // Handle array destructuring `let [c, ...] = [RealClock, ...];` (and `&[...]` patterns)
+            let (arr_cursor, arr_pat_deref) = skip_pat_ref_prefix(code, cursor);
+            if !const_static_only && arr_cursor < bytes.len() && bytes[arr_cursor] == b'[' {
+                let open_b = arr_cursor;
                 let mut depth = 0usize;
                 let mut close_b = None;
                 for (idx, &b) in bytes.iter().enumerate().skip(open_b) {
@@ -1899,7 +2006,11 @@ fn collect_real_clock_bindings(
                                     && rhs_end + 1 < bytes.len()
                                     && bytes[rhs_end + 1] == b'&' =>
                                 {
-                                    break
+                                    if is_let_chain_and_and(code, rhs_start, rhs_end) {
+                                        break;
+                                    }
+                                    rhs_end += 2;
+                                    continue;
                                 }
                                 b';' if paren_d == 0 && brace_d == 0 && bracket_d == 0 => break,
                                 _ => {}
@@ -1910,11 +2021,11 @@ fn collect_real_clock_bindings(
                         if !const_static_only && !cond_let {
                             rhs_trim = strip_let_else_tail(rhs_trim);
                         }
-                        if rhs_trim.starts_with('[')
-                            && rhs_trim.ends_with(']')
-                            && rhs_trim.len() >= 2
+                        let (rhs_val, rhs_had_ref) = strip_leading_amp_mut(rhs_trim);
+                        if rhs_val.starts_with('[') && rhs_val.ends_with(']') && rhs_val.len() >= 2
                         {
-                            let rhs_inner = &rhs_trim[1..rhs_trim.len() - 1];
+                            let rhs_inner = &rhs_val[1..rhs_val.len() - 1];
+                            let inherited_ref = rhs_had_ref && !arr_pat_deref;
                             let pat_parts = split_top_level_commas(pat_inner);
                             // Handle repeat array literal `[elem; N]` as well as comma-separated `[a, b]`.
                             let mut semi_pos = None;
@@ -1951,7 +2062,9 @@ fn collect_real_clock_bindings(
                                             extract_pat_ident(pat_elem)
                                         {
                                             vars.insert(vname.to_string());
-                                            if pat_is_ref || (!pat_deref && rhs_is_ref) {
+                                            if pat_is_ref
+                                                || (!pat_deref && (rhs_is_ref || inherited_ref))
+                                            {
                                                 ref_vars.insert(vname.to_string());
                                             }
                                         }
@@ -1972,7 +2085,9 @@ fn collect_real_clock_bindings(
                                             &ref_vars,
                                         ) {
                                             vars.insert(vname.to_string());
-                                            if pat_is_ref || (!pat_deref && rhs_is_ref) {
+                                            if pat_is_ref
+                                                || (!pat_deref && (rhs_is_ref || inherited_ref))
+                                            {
                                                 ref_vars.insert(vname.to_string());
                                             }
                                         }
@@ -2084,7 +2199,11 @@ fn collect_real_clock_bindings(
                         && rhs_end + 1 < bytes.len()
                         && bytes[rhs_end + 1] == b'&' =>
                     {
-                        break
+                        if is_let_chain_and_and(code, rhs_start, rhs_end) {
+                            break;
+                        }
+                        rhs_end += 2;
+                        continue;
                     }
                     b';' if paren_d == 0 && brace_d == 0 && bracket_d == 0 => break,
                     _ => {}

@@ -232,6 +232,10 @@ fn first_shell_token_span(s: &str) -> Result<Option<(usize, usize)>, String> {
         return Ok(Some((start, i)));
     }
     while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b')' && bytes[i] != b';' {
+        if bytes[i] == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
         i += 1;
     }
     Ok((start < i).then_some((start, i)))

@@ -1217,6 +1217,10 @@ pub fn verify_workspace_msrv_and_members(
     let mut in_members = false;
     let mut members_closed = false;
     let mut members_buf = String::new();
+    let mut found_exclude = false;
+    let mut in_exclude = false;
+    let mut exclude_closed = false;
+    let mut exclude_buf = String::new();
     let mut open_brackets = 0isize;
     let mut open_braces = 0isize;
 
@@ -1234,6 +1238,17 @@ pub fn verify_workspace_msrv_and_members(
             } else {
                 members_buf.push_str(code);
                 members_buf.push('\n');
+            }
+            continue;
+        }
+        if in_exclude {
+            if let Some(close_idx) = find_closing_bracket_outside_quotes(code) {
+                exclude_buf.push_str(&code[..close_idx]);
+                in_exclude = false;
+                exclude_closed = true;
+            } else {
+                exclude_buf.push_str(code);
+                exclude_buf.push('\n');
             }
             continue;
         }
@@ -1280,6 +1295,21 @@ pub fn verify_workspace_msrv_and_members(
                     } else {
                         members_buf.push_str(after_bracket);
                         members_buf.push('\n');
+                    }
+                    continue;
+                }
+            }
+            if seg_refs.as_slice() == ["workspace", "exclude"] && !found_exclude {
+                if let Some(after_bracket) = val.strip_prefix('[') {
+                    found_exclude = true;
+                    in_exclude = true;
+                    if let Some(close_idx) = find_closing_bracket_outside_quotes(after_bracket) {
+                        exclude_buf.push_str(&after_bracket[..close_idx]);
+                        in_exclude = false;
+                        exclude_closed = true;
+                    } else {
+                        exclude_buf.push_str(after_bracket);
+                        exclude_buf.push('\n');
                     }
                     continue;
                 }
@@ -1358,7 +1388,68 @@ pub fn verify_workspace_msrv_and_members(
         ));
     }
 
+    let mut excluded_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if found_exclude {
+        if !exclude_closed {
+            return Err(format!(
+                "{label} closing bracket for workspace exclude missing"
+            ));
+        }
+        for item in split_commas_outside_quotes(&exclude_buf) {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed =
+                if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    (!inner.is_empty() && !inner.contains('"')).then(|| inner.to_string())
+                } else if let Some(inner) = trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                {
+                    (!inner.is_empty() && !inner.contains('\'')).then(|| inner.to_string())
+                } else {
+                    None
+                };
+            let Some(ex_entry) = parsed else {
+                return Err(format!(
+                    "{label} unrecognized workspace exclude entry in exclude = [...]: {trimmed}"
+                ));
+            };
+            let rel = std::path::Path::new(&ex_entry);
+            if ex_entry.is_empty()
+                || rel.is_absolute()
+                || rel.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
+            {
+                return Err(format!(
+                    "{label} workspace exclude path must be relative inside workspace: {ex_entry}"
+                ));
+            }
+            if ex_entry.contains('*') || ex_entry.contains('?') || ex_entry.contains('[') {
+                let segments: Vec<&str> = ex_entry
+                    .split('/')
+                    .filter(|seg| !seg.is_empty() && *seg != ".")
+                    .collect();
+                crate::arch_check::expand_workspace_exclude_pattern(
+                    workspace_root,
+                    &segments,
+                    &mut excluded_dirs,
+                )?;
+            } else {
+                excluded_dirs.push(workspace_root.join(&ex_entry));
+            }
+        }
+    }
+
     let mut members = Vec::new();
+    let mut seen_members = std::collections::BTreeSet::new();
     for entry in &raw_members {
         let rel = std::path::Path::new(entry);
         if entry.is_empty()
@@ -1377,8 +1468,16 @@ pub fn verify_workspace_msrv_and_members(
             ));
         }
         if entry.contains('*') || entry.contains('?') || entry.contains('[') {
-            members.extend(expand_workspace_member_glob(workspace_root, entry, label)?);
-        } else {
+            for expanded in expand_workspace_member_glob(workspace_root, entry, label)? {
+                let member_path = workspace_root.join(&expanded);
+                let is_excluded = excluded_dirs
+                    .iter()
+                    .any(|ex| member_path == *ex || member_path.starts_with(ex));
+                if !is_excluded && seen_members.insert(expanded.clone()) {
+                    members.push(expanded);
+                }
+            }
+        } else if seen_members.insert(entry.clone()) {
             members.push(entry.clone());
         }
     }

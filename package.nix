@@ -126,6 +126,9 @@ stdenv.mkDerivation {
       --replace-fail '"/bin/systemctl",' '"/bin/systemctl", "${systemdMinimal}/bin/systemctl",' \
       --replace-fail '"/sbin/iw",' '"/sbin/iw", "${iw}/bin/iw",' \
       --replace-fail 'Self::new("/sys", "/proc", default_process_runner(), "/usr/bin")' 'Self::new("/sys", "/proc", default_process_runner(), "/run/current-system/sw/bin")'
+    substituteInPlace crates/uccd/src/backend/system_info.rs \
+      --replace-fail 'const MODINFO_BINS: [&str; 3] = ["/usr/sbin/modinfo", "/sbin/modinfo", "/usr/bin/modinfo"];' 'const MODINFO_BINS: [&str; 4] = ["/run/current-system/sw/bin/modinfo", "/usr/sbin/modinfo", "/sbin/modinfo", "/usr/bin/modinfo"];' \
+      --replace-fail 'self.sys_root.join("usr/share/ucc/installed_version")' 'self.sys_root.join("run/current-system/sw/share/ucc/installed_version")'
   '';
 
   postBuild = ''
