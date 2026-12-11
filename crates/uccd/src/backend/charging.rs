@@ -2741,6 +2741,53 @@ impl LiveUccdBackend {
                                                             != my_end_seq;
                                                     if !start_sup_after && !end_sup_after {
                                                         pair_ok
+                                                    } else if start_sup_after && end_sup_after {
+                                                        let desired_start = self
+                                                            .lock_mutex(&self.charging_commit_state)
+                                                            .start_threshold
+                                                            .unwrap_or(start);
+                                                        let cur_end = self
+                                                            .sysfs
+                                                            .read(&end_path)
+                                                            .ok()
+                                                            .and_then(|v| {
+                                                                v.trim().parse::<u8>().ok()
+                                                            });
+                                                        if cur_end
+                                                            .is_some_and(|ce| desired_start >= ce)
+                                                        {
+                                                            let end_ok = self
+                                                                .reconcile_charging_u8_to_committed(
+                                                                    &end_path,
+                                                                    false,
+                                                                    end,
+                                                                    Some(my_end_seq),
+                                                                );
+                                                            let start_ok = self
+                                                                .reconcile_charging_u8_to_committed(
+                                                                    &start_path,
+                                                                    true,
+                                                                    start,
+                                                                    Some(my_start_seq),
+                                                                );
+                                                            end_ok && start_ok
+                                                        } else {
+                                                            let start_ok = self
+                                                                .reconcile_charging_u8_to_committed(
+                                                                    &start_path,
+                                                                    true,
+                                                                    start,
+                                                                    Some(my_start_seq),
+                                                                );
+                                                            let end_ok = self
+                                                                .reconcile_charging_u8_to_committed(
+                                                                    &end_path,
+                                                                    false,
+                                                                    end,
+                                                                    Some(my_end_seq),
+                                                                );
+                                                            start_ok && end_ok
+                                                        }
                                                     } else {
                                                         let start_ok = if start_sup_after {
                                                             self.reconcile_charging_u8_to_committed(
@@ -2925,7 +2972,7 @@ impl LiveUccdBackend {
                             let unchanged = self.platform.read_charge_thresholds().ok()
                                 == Some((prev_start, prev_end));
                             let restored = unchanged
-                                || self.restore_ec_charge_pair_hardware(prev_start, prev_end);
+                                || self.restore_ec_charge_pair_hardware(prev_start, prev_end, true);
                             if restored {
                                 clean_rollback = Some("EC charge threshold write failed");
                             } else {
@@ -2947,8 +2994,8 @@ impl LiveUccdBackend {
                         };
                         if !readback_ok {
                             if let Some((prev_start, prev_end)) = eff_prev_ec {
-                                let restored =
-                                    self.restore_ec_charge_pair_hardware(prev_start, prev_end);
+                                let restored = self
+                                    .restore_ec_charge_pair_hardware(prev_start, prev_end, true);
                                 if restored {
                                     clean_rollback = Some("EC charge threshold readback mismatch");
                                 } else {
@@ -2979,10 +3026,10 @@ impl LiveUccdBackend {
                                             (cur_s, prev_end)
                                         };
                                         if rb_s < rb_e {
-                                            self.restore_ec_charge_pair_hardware(rb_s, rb_e)
+                                            self.restore_ec_charge_pair_hardware(rb_s, rb_e, true)
                                         } else if cur_s == start && cur_e == end {
                                             self.restore_ec_charge_pair_hardware(
-                                                prev_start, prev_end,
+                                                prev_start, prev_end, true,
                                             )
                                         } else {
                                             false
@@ -3047,10 +3094,12 @@ impl LiveUccdBackend {
                                                 (cur_s, prev_end)
                                             };
                                             if rb_s < rb_e {
-                                                self.restore_ec_charge_pair_hardware(rb_s, rb_e)
+                                                self.restore_ec_charge_pair_hardware(
+                                                    rb_s, rb_e, true,
+                                                )
                                             } else if cur_s == start && cur_e == end {
                                                 self.restore_ec_charge_pair_hardware(
-                                                    prev_start, prev_end,
+                                                    prev_start, prev_end, true,
                                                 )
                                             } else {
                                                 false
@@ -3076,8 +3125,9 @@ impl LiveUccdBackend {
                                 ))
                             } else if !persisted {
                                 if let Some((prev_start, prev_end)) = eff_prev_ec {
-                                    let restored =
-                                        self.restore_ec_charge_pair_hardware(prev_start, prev_end);
+                                    let restored = self.restore_ec_charge_pair_hardware(
+                                        prev_start, prev_end, true,
+                                    );
                                     if restored {
                                         clean_rollback =
                                             Some("failed to persist charge threshold pair");
@@ -3121,7 +3171,8 @@ impl LiveUccdBackend {
                                                 ActionErrorCode::HardwareUnavailable,
                                                 "EC charge threshold pair drift re-apply blocked by lifecycle",
                                             ))
-                                        } else if !self.restore_ec_charge_pair_hardware(start, end)
+                                        } else if !self
+                                            .restore_ec_charge_pair_hardware(start, end, false)
                                             && !self.write_aborted_by_shutdown()
                                             && !self.cooler_suspending.load(Ordering::SeqCst)
                                         {
@@ -3254,8 +3305,18 @@ impl LiveUccdBackend {
         obs_start == Some(prev_start) && obs_end == Some(prev_end)
     }
 
-    fn restore_ec_charge_pair_hardware(&self, prev_start: u8, prev_end: u8) -> bool {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+    fn restore_ec_charge_pair_hardware(
+        &self,
+        prev_start: u8,
+        prev_end: u8,
+        allow_during_shutdown_rollback: bool,
+    ) -> bool {
+        let shutdown_blocked = if allow_during_shutdown_rollback {
+            self.shutdown_wait_expired.load(Ordering::SeqCst)
+        } else {
+            self.write_aborted_by_shutdown()
+        };
+        if shutdown_blocked
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
         {

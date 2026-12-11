@@ -1024,60 +1024,60 @@ impl LiveUccdBackend {
         }
         let prev_boot_mode = self.platform.read_mux_state().ok().map(|m| m.boot_mode);
         let prev_pending_change = *self.lock_mutex(&self.pending_mux_boot_mode);
-        let prev_pending = prev_pending_change.map(|p| p.mode);
+        let platform_change_pending = prev_pending_change.is_some_and(|p| p.cold_reboot_required);
+        let prev_efi_pending = prev_pending_change
+            .filter(|p| !p.cold_reboot_required)
+            .map(|p| p.mode);
 
-        match ucc_hardware::try_write_uniwill_oem_mux_mode(
-            &self.sys_root,
-            parsed,
-            prev_boot_mode,
-            prev_pending,
-        ) {
-            Ok(ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged)
-                if prev_pending_change
-                    .is_some_and(|p| p.cold_reboot_required && p.mode != parsed) =>
-            {
-                // Platform backend has a different mode staged; fall through so ACPI/SMM is updated.
-            }
-            Ok(
-                outcome @ (ucc_hardware::UniwillOemMuxWriteOutcome::Written
-                | ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged),
-            ) => {
-                tracing::info!(
-                    mode = %parsed.as_str(),
-                    "Display MUX boot mode staged via Uniwill OemMagicVariable EFI path"
-                );
-                let is_unchanged =
-                    matches!(outcome, ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged);
-                let preserve_existing_pending =
-                    prev_boot_mode != Some(parsed) && is_unchanged && prev_pending == Some(parsed);
-                if !preserve_existing_pending {
-                    let matches_boot_mode = match prev_boot_mode {
-                        Some(prev) if prev == parsed => true,
-                        Some(prev) if is_unchanged && prev_pending != Some(parsed) => {
-                            ucc_hardware::oem_mux_mode_matches_boot_mode(parsed, prev)
-                        }
-                        _ => false,
-                    };
-                    let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
-                    *guard = if matches_boot_mode {
-                        None
-                    } else {
-                        Some(super::PendingMuxChange {
-                            mode: parsed,
-                            cold_reboot_required: false,
-                        })
-                    };
+        if !platform_change_pending {
+            match ucc_hardware::try_write_uniwill_oem_mux_mode(
+                &self.sys_root,
+                parsed,
+                prev_boot_mode,
+                prev_efi_pending,
+            ) {
+                Ok(
+                    outcome @ (ucc_hardware::UniwillOemMuxWriteOutcome::Written
+                    | ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged),
+                ) => {
+                    tracing::info!(
+                        mode = %parsed.as_str(),
+                        "Display MUX boot mode staged via Uniwill OemMagicVariable EFI path"
+                    );
+                    let is_unchanged =
+                        matches!(outcome, ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged);
+                    let preserve_existing_pending = prev_boot_mode != Some(parsed)
+                        && is_unchanged
+                        && prev_efi_pending == Some(parsed);
+                    if !preserve_existing_pending {
+                        let matches_boot_mode = match prev_boot_mode {
+                            Some(prev) if prev == parsed => true,
+                            Some(prev) if is_unchanged && prev_efi_pending != Some(parsed) => {
+                                ucc_hardware::oem_mux_mode_matches_boot_mode(parsed, prev)
+                            }
+                            _ => false,
+                        };
+                        let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
+                        *guard = if matches_boot_mode {
+                            None
+                        } else {
+                            Some(super::PendingMuxChange {
+                                mode: parsed,
+                                cold_reboot_required: false,
+                            })
+                        };
+                    }
+                    *self.lock_mutex(&self.prime_state_cache) = None;
+                    return true;
                 }
-                *self.lock_mutex(&self.prime_state_cache) = None;
-                return true;
-            }
-            Ok(ucc_hardware::UniwillOemMuxWriteOutcome::NotApplicable) => {}
-            Err(err) => {
-                tracing::warn!(
-                    mode = %parsed.as_str(),
-                    error = %err,
-                    "Uniwill OemMagicVariable MUX write failed; falling back to platform backend"
-                );
+                Ok(ucc_hardware::UniwillOemMuxWriteOutcome::NotApplicable) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        mode = %parsed.as_str(),
+                        error = %err,
+                        "Uniwill OemMagicVariable MUX write failed; falling back to platform backend"
+                    );
+                }
             }
         }
 

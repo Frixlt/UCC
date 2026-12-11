@@ -14,6 +14,16 @@ use ucc_config::ConfigManager;
 use ucc_hardware::{DmiInfo, PlatformError, RealSysfs, Sysfs};
 use uccd::{select_platform_backend, ENV_PLATFORM_BACKEND};
 
+fn write_stdout_line(line: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(err) = writeln!(stdout, "{line}") {
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("ucc-hardware: failed writing to stdout: {err}");
+        }
+    }
+}
+
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 2 || (args[1] != "--audit" && args[1] != "--fan-auto") {
@@ -22,7 +32,7 @@ fn run() -> i32 {
     }
 
     if args[1] == "--fan-auto" && ucc_config::is_read_only_preview() {
-        println!("Firmware fan control restore: SKIPPED (UCC_READ_ONLY_PREVIEW)");
+        write_stdout_line("Firmware fan control restore: SKIPPED (UCC_READ_ONLY_PREVIEW)");
         return 0;
     }
 
@@ -65,10 +75,10 @@ fn run() -> i32 {
             eprintln!("ucc-hardware: failed to restore firmware fan auto control: {err}");
             ok = false;
         }
-        println!(
+        write_stdout_line(&format!(
             "Firmware fan control restore: {}",
             if ok { "OK" } else { "FAILED" }
-        );
+        ));
         return if ok { 0 } else { 1 };
     }
 

@@ -400,6 +400,7 @@ struct FacadeAtomics {
     reconciled_epoch: AtomicU64,
     pending_degraded_starts: std::sync::atomic::AtomicUsize,
     dbus_watcher_state_epoch: AtomicU64,
+    read_only_preview_configured: bool,
     /// Serializes `try_mark_running` (`Starting -> Running`) against `mark_resuming`
     /// (`Suspended -> Resuming`) so `try_mark_running` cannot race into
     /// `LifecycleCoordinator::mark_running` after `Resuming` begins (`R4-P2`).
@@ -549,6 +550,7 @@ impl UccdFacade {
                 dbus_watcher_state_epoch: AtomicU64::new(u64::from(
                     DbusWatcherState::Unattached as u8,
                 )),
+                read_only_preview_configured: read_only_preview,
                 starting_transition_lock: std::sync::Mutex::new(()),
             },
         }
@@ -849,7 +851,8 @@ impl UccdFacade {
             .atomics
             .next_correlation_id
             .fetch_add(1, Ordering::Relaxed);
-        let read_only_preview = ucc_config::is_read_only_preview();
+        let read_only_preview =
+            self.atomics.read_only_preview_configured || ucc_config::is_read_only_preview();
         self.executor.set_read_only_preview(read_only_preview);
         let request = ActionRequest::parse_pre_auth(request_json).map_err(|err| {
             ExecuteActionResponseDto {

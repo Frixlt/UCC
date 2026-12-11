@@ -2791,9 +2791,7 @@ async fn sync_wc_pwup_blocking(backend: &Arc<LiveUccdBackend>, enabled: bool) {
     let b = Arc::clone(backend);
     if let Err(err) = crate::orchestrator::run_detached_blocking("uccd-wc-pwup", move || {
         if let Some(_guard) = b.enter_worker_hw_op() {
-            if !b.cooler_suspending.load(Ordering::SeqCst) {
-                b.sync_water_cooler_pwup(enabled);
-            }
+            b.sync_water_cooler_pwup(enabled);
         }
     })
     .await

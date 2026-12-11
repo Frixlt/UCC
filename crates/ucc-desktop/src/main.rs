@@ -1351,18 +1351,28 @@ fn resolve_fan_auto_on_snapshot(
     }
 }
 
+fn write_stdout_line(line: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(err) = writeln!(stdout, "{line}") {
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("ucc-desktop-tray: failed writing to stdout: {err}");
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("ucc-desktop-tray {}", env!("CARGO_PKG_VERSION"));
+        write_stdout_line(&format!("ucc-desktop-tray {}", env!("CARGO_PKG_VERSION")));
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
+        write_stdout_line(&format!(
             "ucc-desktop-tray {} — StatusNotifierItem system tray for UCC",
             env!("CARGO_PKG_VERSION")
-        );
+        ));
         return;
     }
 

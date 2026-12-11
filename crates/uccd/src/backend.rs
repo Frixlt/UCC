@@ -761,10 +761,26 @@ pub struct LiveUccdBackend {
     pub(super) signal_tx: broadcast::Sender<DbusSignalEvent>,
 }
 
+impl Drop for LiveUccdBackend {
+    fn drop(&mut self) {
+        let skip_platform_drop = self.uwcc_info.is_some()
+            && (!self.was_hardware_activated()
+                || ucc_config::is_read_only_preview()
+                || self.is_vendor_unsupported()
+                || self.is_ec_poisoned());
+        if skip_platform_drop {
+            // Keep an Arc clone alive so `UwccBackend::drop` never executes live EC teardown
+            // writes on pre-ownership failure, read-only preview, unsupported vendor, or poisoned
+            // EC shutdown (zero `unsafe` required under `forbid(unsafe_code)`).
+            std::mem::forget(Arc::clone(&self.platform));
+        }
+    }
+}
+
 impl LiveUccdBackend {
     /// Builds a backend from explicit dependencies (`MockPlatformBackend`, `MockSysfs`, temp config, etc.).
     pub fn new(deps: UccdDependencies) -> Self {
-        Self::new_with_preloaded_config(deps, None, None, None)
+        Self::new_with_preloaded_config(deps, None, None, None, false)
     }
 
     /// Overrides the monotonic clock used by this backend (useful for deterministic tests).
@@ -802,6 +818,7 @@ impl LiveUccdBackend {
         preloaded: Option<(UccSettings, bool, bool)>,
         uwcc_info: Option<UwccInfo>,
         preloaded_dmi: Option<DmiInfo>,
+        defer_startup_journal_compact: bool,
     ) -> Self {
         let capabilities = deps.platform.capabilities();
         let chassis_dmi = if let Some(dmi) = preloaded_dmi {
@@ -967,33 +984,37 @@ impl LiveUccdBackend {
             clock.boot_id(),
         ));
 
-        let seed_tx_id = match tx_journal.replay_and_recover() {
-            Ok(r) => {
-                // UCC-04: Preserve all unresolved journal records (including prior-boot records)
-                // on disk so `ProfileTxEngine::new` latches fail-closed durability/reapply state.
-                // Startup compaction runs strictly when `r.unresolved_tx_ids.is_empty()`.
-                if !r.unresolved_tx_ids.is_empty() {
-                    tracing::warn!(
-                        unresolved_tx_ids = ?r.unresolved_tx_ids,
-                        current_boot_tx_ids = ?r.unresolved_current_boot_tx_ids,
-                        prior_boot_tx_ids = ?r.unresolved_prior_boot_tx_ids,
-                        "TxJournal replay found unresolved transactions; preserving journal fail-closed"
-                    );
-                } else if !ucc_config::is_read_only_preview()
-                    && r.unresolved_tx_ids.is_empty()
-                    && std::fs::metadata(tx_journal.path())
-                        .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
-                        .unwrap_or(false)
-                {
-                    if let Err(err) = tx_journal.compact(&[]) {
-                        tracing::warn!(%err, "TxJournal compact failed at half-capacity threshold");
+        let seed_tx_id = if ucc_config::is_read_only_preview() {
+            1
+        } else {
+            match tx_journal.replay_and_recover() {
+                Ok(r) => {
+                    // UCC-04: Preserve all unresolved journal records (including prior-boot records)
+                    // on disk so `ProfileTxEngine::new` latches fail-closed durability/reapply state.
+                    // Startup compaction is deferred to `activate_hardware()` after exclusive D-Bus
+                    // ownership is established so a rival process cannot compact the primary's journal.
+                    if !r.unresolved_tx_ids.is_empty() {
+                        tracing::warn!(
+                            unresolved_tx_ids = ?r.unresolved_tx_ids,
+                            current_boot_tx_ids = ?r.unresolved_current_boot_tx_ids,
+                            prior_boot_tx_ids = ?r.unresolved_prior_boot_tx_ids,
+                            "TxJournal replay found unresolved transactions; preserving journal fail-closed"
+                        );
+                    } else if !defer_startup_journal_compact
+                        && std::fs::metadata(tx_journal.path())
+                            .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
+                            .unwrap_or(false)
+                    {
+                        if let Err(err) = tx_journal.compact(&[]) {
+                            tracing::warn!(%err, "TxJournal compact failed at half-capacity threshold");
+                        }
                     }
+                    r.max_tx_id.saturating_add(1).max(1)
                 }
-                r.max_tx_id.saturating_add(1).max(1)
-            }
-            Err(err) => {
-                tracing::warn!(%err, "TxJournal replay_and_recover failed; resetting seed tx id");
-                1
+                Err(err) => {
+                    tracing::warn!(%err, "TxJournal replay_and_recover failed; resetting seed tx id");
+                    1
+                }
             }
         };
         Self {
@@ -1208,6 +1229,7 @@ impl LiveUccdBackend {
             Some((settings, recovered, has_persisted_config)),
             uwcc_info,
             Some(dmi),
+            true,
         );
         backend.load_aquaris_saved_state_from(&cooling::default_aquaris_config_path());
 
@@ -2863,6 +2885,22 @@ impl LiveUccdBackend {
         if should_abort() {
             return;
         }
+        if !self.facade.is_profile_journal_blocked() {
+            let io_guard = self.lock_mutex(&self.tx_journal_io_lock);
+            if io_guard.0 == 0
+                && std::fs::metadata(self.tx_journal.path())
+                    .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
+                    .unwrap_or(false)
+            {
+                if let Ok(r) = self.tx_journal.replay_and_recover() {
+                    if r.unresolved_tx_ids.is_empty() {
+                        if let Err(err) = self.tx_journal.compact(&[]) {
+                            tracing::warn!(%err, "TxJournal compact failed at half-capacity threshold");
+                        }
+                    }
+                }
+            }
+        }
         self.hardware_activated.store(true, Ordering::SeqCst);
         self.capture_initial_cpu_defaults();
         self.capture_initial_tdp_defaults();
@@ -3202,12 +3240,20 @@ impl LiveUccdBackend {
         {
             crate::sleep_state::create_windows_dir_all_no_reparse(parent)
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
+            use nix::errno::Errno;
+            use nix::fcntl::{openat, OFlag};
+            use nix::libc;
+            use nix::sys::stat::{fchmod, fstat, mkdirat, Mode};
+            use nix::unistd::geteuid;
+            use std::os::unix::fs::OpenOptionsExt;
             use std::path::Component;
-            let (mut cur, rel_path) = match parent.strip_prefix(&self.sys_root) {
+
+            let (anchor, rel_path) = match parent.strip_prefix(&self.sys_root) {
                 Ok(rel) => (self.sys_root.clone(), rel),
-                Err(_) => (PathBuf::new(), parent),
+                Err(_) if parent.is_absolute() => (PathBuf::from("/"), parent),
+                Err(_) => (PathBuf::from("."), parent),
             };
             let components: Vec<Component<'_>> = rel_path.components().collect();
             if components.iter().any(|c| matches!(c, Component::ParentDir)) {
@@ -3219,75 +3265,91 @@ impl LiveUccdBackend {
                     ),
                 ));
             }
+            let owner_uid = geteuid().as_raw();
+            let anchor_file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(&anchor)?;
+            let mut cur_fd: std::os::fd::OwnedFd = anchor_file.into();
             let last_normal_idx = components
                 .iter()
                 .rposition(|c| matches!(c, Component::Normal(_)));
-            for (idx, comp) in components.into_iter().enumerate() {
-                match comp {
-                    Component::Prefix(_) | Component::RootDir => {
-                        cur.push(comp);
-                    }
-                    Component::CurDir => {}
-                    Component::ParentDir => unreachable!(),
-                    Component::Normal(_) => {
-                        cur.push(comp);
-                        let is_leaf = Some(idx) == last_normal_idx;
-                        match std::fs::symlink_metadata(&cur) {
-                            Ok(meta) => {
-                                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                                    return Err(std::io::Error::new(
-                                        std::io::ErrorKind::InvalidInput,
-                                        format!(
-                                            "Transaction journal parent component {} is a symlink or non-directory",
-                                            cur.display()
-                                        ),
-                                    ));
-                                }
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                let mut builder = std::fs::DirBuilder::new();
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::DirBuilderExt;
-                                    builder.mode(if is_leaf { 0o700 } else { 0o755 });
-                                }
-                                match builder.create(&cur) {
-                                    Ok(()) => {}
-                                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                                    Err(e) => return Err(e),
-                                }
-                                let meta = std::fs::symlink_metadata(&cur)?;
-                                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                                    return Err(std::io::Error::new(
-                                        std::io::ErrorKind::InvalidInput,
-                                        format!(
-                                            "Transaction journal parent component {} is a symlink or non-directory",
-                                            cur.display()
-                                        ),
-                                    ));
-                                }
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
-                }
-            }
-            #[cfg(unix)]
-            {
-                use nix::libc;
-                use nix::sys::stat::{fchmod, fstat, Mode};
-                use nix::unistd::geteuid;
-                use std::os::unix::fs::OpenOptionsExt;
+            let open_flags =
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
 
-                let dir_file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(parent)?;
-                let owner_uid = geteuid().as_raw();
-                let mut st = fstat(&dir_file).map_err(std::io::Error::from)?;
+            for (idx, comp) in components.into_iter().enumerate() {
+                let Component::Normal(name) = comp else {
+                    continue;
+                };
+                let is_leaf = Some(idx) == last_normal_idx;
+                let next_fd = match openat(&cur_fd, name, open_flags, Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(Errno::ENOENT) => {
+                        let mode = Mode::from_bits_truncate(if is_leaf { 0o700 } else { 0o755 });
+                        match mkdirat(&cur_fd, name, mode) {
+                            Ok(()) | Err(Errno::EEXIST) => {}
+                            Err(err) => return Err(std::io::Error::from(err)),
+                        }
+                        openat(&cur_fd, name, open_flags, Mode::empty()).map_err(|err| {
+                            if matches!(err, Errno::ELOOP | Errno::ENOTDIR) {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "Transaction journal parent component {} is a symlink or non-directory",
+                                        Path::new(name).display()
+                                    ),
+                                )
+                            } else {
+                                std::io::Error::from(err)
+                            }
+                        })?
+                    }
+                    Err(Errno::ELOOP | Errno::ENOTDIR) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "Transaction journal parent component {} is a symlink or non-directory",
+                                Path::new(name).display()
+                            ),
+                        ));
+                    }
+                    Err(err) => return Err(std::io::Error::from(err)),
+                };
+                let st = fstat(&next_fd).map_err(std::io::Error::from)?;
                 if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
                     || st.st_uid != owner_uid
                     || (st.st_mode & 0o022) != 0
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Unsafe transaction journal parent directory component {}",
+                            Path::new(name).display()
+                        ),
+                    ));
+                }
+                cur_fd = next_fd;
+            }
+
+            let mut st = fstat(&cur_fd).map_err(std::io::Error::from)?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || st.st_uid != owner_uid
+                || (st.st_mode & 0o022) != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Unsafe transaction journal parent directory {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            if (st.st_mode & 0o077) != 0 {
+                fchmod(&cur_fd, Mode::from_bits_truncate(0o700)).map_err(std::io::Error::from)?;
+                st = fstat(&cur_fd).map_err(std::io::Error::from)?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                    || st.st_uid != owner_uid
+                    || (st.st_mode & 0o077) != 0
                 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
@@ -3296,23 +3358,6 @@ impl LiveUccdBackend {
                             parent.display()
                         ),
                     ));
-                }
-                if (st.st_mode & 0o077) != 0 {
-                    fchmod(&dir_file, Mode::from_bits_truncate(0o700))
-                        .map_err(std::io::Error::from)?;
-                    st = fstat(&dir_file).map_err(std::io::Error::from)?;
-                    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
-                        || st.st_uid != owner_uid
-                        || (st.st_mode & 0o077) != 0
-                    {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            format!(
-                                "Unsafe transaction journal parent directory {}",
-                                parent.display()
-                            ),
-                        ));
-                    }
                 }
             }
             Ok(())

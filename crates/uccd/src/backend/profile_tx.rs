@@ -1283,12 +1283,9 @@ impl LiveUccdBackend {
                 let pre_odm_seq = self.odm_write_seq.load(Ordering::SeqCst);
                 let odm_ok = odm_write_verified(code, hw_odm_prev_present);
                 post_phase2_odm_seq = pre_odm_seq.wrapping_add(2);
-                undo.wrote_odm = odm_ok;
-                if undo.wrote_odm {
-                    undo.tdps_written = undo.prev_tdps.len();
-                }
+                undo.wrote_odm = true;
+                undo.tdps_written = undo.prev_tdps.len();
                 if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
-                    undo.wrote_odm = true;
                     return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
@@ -1309,7 +1306,6 @@ impl LiveUccdBackend {
                         code,
                         "Profile apply failed: ODM profile write mismatch (no prior ODM)"
                     );
-                    undo.wrote_odm = true;
                     if !self.rollback_tx(undo, Some(start_epoch)) {
                         *rollback_failed = true;
                         warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
@@ -1598,8 +1594,7 @@ impl LiveUccdBackend {
                 self.set_display_brightness_internal_counted(profile.display.brightness, false);
             post_phase2_brightness_seq = pre_brightness_seq.wrapping_add(br_own_writes);
             if !br_ok {
-                undo.wrote_brightness =
-                    self.brightness_write_seq.load(Ordering::SeqCst) != pre_brightness_seq;
+                undo.wrote_brightness = br_own_writes > 0;
                 if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
                     return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
@@ -2479,9 +2474,10 @@ impl LiveUccdBackend {
                 && self.discover_backlight_device().is_some()
             {
                 if profile.display.use_brightness {
-                    let pre_br_seq = self.brightness_write_seq.load(Ordering::SeqCst);
-                    if !self.set_display_brightness_internal(profile.display.brightness) {
-                        if self.brightness_write_seq.load(Ordering::SeqCst) != pre_br_seq {
+                    let (br_ok, br_own_writes) = self
+                        .set_display_brightness_internal_counted(profile.display.brightness, false);
+                    if !br_ok {
+                        if br_own_writes > 0 {
                             undo.wrote_brightness = true;
                         }
                         warn!(

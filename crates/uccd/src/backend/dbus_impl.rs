@@ -1910,8 +1910,10 @@ impl UccdBackend for LiveUccdBackend {
                     let trimmed_name = removed.name.trim();
                     let name_still_present = !trimmed_name.is_empty()
                         && s.custom_keyboard_profiles.as_ref().is_some_and(|m| {
-                            m.values()
-                                .any(|e| e.name.trim().eq_ignore_ascii_case(trimmed_name))
+                            m.iter().any(|(k, e)| {
+                                k.trim().eq_ignore_ascii_case(trimmed_name)
+                                    || e.name.trim().eq_ignore_ascii_case(trimmed_name)
+                            })
                         });
                     let removed_name = (!trimmed_name.is_empty() && !name_still_present)
                         .then(|| trimmed_name.to_string());
@@ -3743,7 +3745,7 @@ impl LiveUccdBackend {
                     return true;
                 }
                 let applied = self.reconcile_power_state_checked(true, allow_during_resume);
-                if applied && self.facade.needs_temp_fan_curves_reconcile() {
+                if self.facade.needs_temp_fan_curves_reconcile() {
                     self.notify_power_event();
                 }
                 return applied;
