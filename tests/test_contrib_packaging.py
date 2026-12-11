@@ -660,12 +660,38 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
             'release.yml must not pass --skip-makepkg-check in arch-packages (F-26)',
         )
 
-        # Verify all 3 check_arch_docs.py invocations pass --expected-revision.
-        arch_doc_calls = [
-            line.strip()
-            for line in raw.splitlines()
-            if 'scripts/check_arch_docs.py' in line and not line.lstrip().startswith('#')
-        ]
+        # Verify all check_arch_docs.py invocations across parsed job steps pass --expected-revision
+        # (including multi-line backslash-continued shell commands).
+        arch_doc_calls: list[str] = []
+        for job_cfg in jobs.values():
+            if not isinstance(job_cfg, dict):
+                continue
+            for step in job_cfg.get('steps') or []:
+                if not isinstance(step, dict):
+                    continue
+                run_script = step.get('run')
+                if not isinstance(run_script, str) or 'scripts/check_arch_docs.py' not in run_script:
+                    continue
+                logical_lines: list[str] = []
+                buf = ''
+                for raw_line in run_script.splitlines():
+                    stripped = raw_line.strip()
+                    if not stripped or stripped.startswith('#'):
+                        if buf:
+                            logical_lines.append(buf)
+                            buf = ''
+                        continue
+                    if stripped.endswith('\\'):
+                        buf += stripped[:-1] + ' '
+                    else:
+                        buf += stripped
+                        logical_lines.append(buf)
+                        buf = ''
+                if buf:
+                    logical_lines.append(buf)
+                for cmd in logical_lines:
+                    if 'scripts/check_arch_docs.py' in cmd:
+                        arch_doc_calls.append(cmd)
         self.assertGreaterEqual(
             len(arch_doc_calls),
             3,

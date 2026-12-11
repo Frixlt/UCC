@@ -157,51 +157,126 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
         }
         None
     }
-    let top_cmake_clean: String = top_cmake
+    fn strip_cmake_bracket_comments(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0usize;
+        let mut in_dq = false;
+        let mut prev_esc = false;
+        while i < bytes.len() {
+            if in_dq {
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                if prev_esc {
+                    prev_esc = false;
+                } else if ch == '\\' {
+                    prev_esc = true;
+                } else if ch == '"' {
+                    in_dq = false;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+            if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                let mut eq_count = 0usize;
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j] == b'=' {
+                    eq_count += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'[' {
+                    let close_seq = format!("]{}]", "=".repeat(eq_count));
+                    if let Some(rel_end) = src[j + 1..].find(&close_seq) {
+                        for b in src[i..j + 1 + rel_end + close_seq.len()].bytes() {
+                            if b == b'\n' {
+                                out.push('\n');
+                            }
+                        }
+                        i = j + 1 + rel_end + close_seq.len();
+                        continue;
+                    }
+                }
+            }
+            let ch = src[i..].chars().next().unwrap();
+            if ch == '"' {
+                in_dq = true;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+    let top_cmake_no_brackets = strip_cmake_bracket_comments(&top_cmake);
+    let top_cmake_clean: String = top_cmake_no_brackets
         .lines()
         .map(strip_cmake_inline_comment)
         .collect::<Vec<_>>()
         .join("\n");
-    let top_cmake_lower = top_cmake_clean.to_ascii_lowercase();
+    let top_cmake_bytes = top_cmake_clean.as_bytes();
     let mut qt6_calls = 0usize;
     let mut cursor = 0usize;
-    while let Some(rel) = top_cmake_lower[cursor..].find("find_package") {
-        let pos = cursor + rel;
-        let left_ok = pos == 0
-            || !top_cmake_clean.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                && top_cmake_clean.as_bytes()[pos - 1] != b'_';
-        let after_pos = pos + "find_package".len();
-        cursor = after_pos;
-        if !left_ok {
+    let mut in_dq = false;
+    let mut prev_esc = false;
+    while cursor < top_cmake_bytes.len() {
+        if in_dq {
+            if prev_esc {
+                prev_esc = false;
+            } else if top_cmake_bytes[cursor] == b'\\' {
+                prev_esc = true;
+            } else if top_cmake_bytes[cursor] == b'"' {
+                in_dq = false;
+            }
+            cursor += 1;
             continue;
         }
-        let after = &top_cmake_clean[after_pos..];
-        let trimmed = after.trim_start();
-        if let Some(body_start) = trimmed.strip_prefix('(') {
-            let body_end = find_cmake_closing_paren(body_start)
-                .expect("unclosed find_package(...) in CMakeLists.txt");
-            let tokens: Vec<&str> = body_start[..body_end]
-                .split(|c: char| c.is_ascii_whitespace() || c == ';')
-                .map(|t| t.trim_matches('"'))
-                .filter(|t| !t.is_empty())
-                .collect();
-            if let Some(pkg) = tokens.first().copied() {
-                assert!(
-                    !matches!(pkg, "Qt6Qml" | "Qt6Quick" | "Qt6QuickControls2"),
-                    "top-level CMakeLists.txt must not directly find_package({pkg})"
-                );
-                if pkg == "Qt6" {
-                    qt6_calls += 1;
-                    for forbidden_qt in ["Qml", "Quick", "QuickControls2"] {
+        if top_cmake_bytes[cursor] == b'"' {
+            in_dq = true;
+            cursor += 1;
+            continue;
+        }
+        let needle_len = "find_package".len();
+        if cursor + needle_len <= top_cmake_bytes.len()
+            && top_cmake_clean[cursor..cursor + needle_len].eq_ignore_ascii_case("find_package")
+        {
+            let left_ok = cursor == 0
+                || (!top_cmake_bytes[cursor - 1].is_ascii_alphanumeric()
+                    && top_cmake_bytes[cursor - 1] != b'_');
+            let after_pos = cursor + needle_len;
+            let right_ok = after_pos == top_cmake_bytes.len()
+                || (!top_cmake_bytes[after_pos].is_ascii_alphanumeric()
+                    && top_cmake_bytes[after_pos] != b'_');
+            if left_ok && right_ok {
+                let after = &top_cmake_clean[after_pos..];
+                let trimmed = after.trim_start();
+                if let Some(body_start) = trimmed.strip_prefix('(') {
+                    let body_end = find_cmake_closing_paren(body_start)
+                        .expect("unclosed find_package(...) in CMakeLists.txt");
+                    let tokens: Vec<&str> = body_start[..body_end]
+                        .split(|c: char| c.is_ascii_whitespace() || c == ';')
+                        .map(|t| t.trim_matches('"'))
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    if let Some(pkg) = tokens.first().copied() {
                         assert!(
-                            !tokens.contains(&forbidden_qt),
-                            "top-level CMakeLists.txt must not require Qt6 component `{forbidden_qt}`: {tokens:?}"
+                            !matches!(pkg, "Qt6Qml" | "Qt6Quick" | "Qt6QuickControls2"),
+                            "top-level CMakeLists.txt must not directly find_package({pkg})"
                         );
+                        if pkg == "Qt6" {
+                            qt6_calls += 1;
+                            for forbidden_qt in ["Qml", "Quick", "QuickControls2"] {
+                                assert!(
+                                    !tokens.contains(&forbidden_qt),
+                                    "top-level CMakeLists.txt must not require Qt6 component `{forbidden_qt}`: {tokens:?}"
+                                );
+                            }
+                        }
                     }
+                    cursor = top_cmake_clean.len() - body_start.len() + body_end + 1;
+                    continue;
                 }
             }
-            cursor = top_cmake_clean.len() - body_start.len() + body_end + 1;
         }
+        cursor += 1;
     }
     assert!(
         qt6_calls > 0,
@@ -1506,20 +1581,96 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
     );
     let mut if_depth = 0usize;
     let mut purge_end_offset = None;
-    let mut pos_in_tail = 0usize;
     let tail = &deb_postrm[purge_idx..];
-    for raw_line in tail.split_inclusive('\n') {
-        let t = raw_line.trim();
-        if t.starts_with("if ") || t == "if" {
-            if_depth += 1;
-        } else if t == "fi" || t.starts_with("fi ") || t.starts_with("fi;") {
-            if_depth = if_depth.saturating_sub(1);
-            if if_depth == 0 {
-                purge_end_offset = Some(pos_in_tail + raw_line.len());
-                break;
+    let tbytes = tail.as_bytes();
+    let mut ti = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut at_cmd_start = true;
+    while ti < tbytes.len() {
+        let b = tbytes[ti];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
             }
+            ti += 1;
+            continue;
         }
-        pos_in_tail += raw_line.len();
+        if in_dq {
+            if b == b'\\' && ti + 1 < tbytes.len() {
+                ti += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            ti += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_sq = true;
+            at_cmd_start = false;
+            ti += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+            at_cmd_start = false;
+            ti += 1;
+            continue;
+        }
+        if b == b';' || b == b'\n' {
+            at_cmd_start = true;
+            ti += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            ti += 1;
+            continue;
+        }
+        if at_cmd_start && b.is_ascii_alphabetic() {
+            let start_tok = ti;
+            while ti < tbytes.len() && (tbytes[ti].is_ascii_alphanumeric() || tbytes[ti] == b'_') {
+                ti += 1;
+            }
+            let kw = &tail[start_tok..ti];
+            let boundary_after =
+                ti == tbytes.len() || tbytes[ti].is_ascii_whitespace() || tbytes[ti] == b';';
+            if boundary_after {
+                match kw {
+                    "if" => {
+                        if_depth += 1;
+                        at_cmd_start = false;
+                    }
+                    "then" | "do" => {
+                        at_cmd_start = true;
+                    }
+                    "else" | "elif" => {
+                        assert_ne!(
+                            if_depth, 1,
+                            "debian/ucc.postrm purge if-block must not contain `{kw}` branch"
+                        );
+                        at_cmd_start = kw == "else";
+                    }
+                    "fi" => {
+                        if_depth = if_depth.saturating_sub(1);
+                        if if_depth == 0 {
+                            purge_end_offset = Some(ti);
+                            break;
+                        }
+                        at_cmd_start = false;
+                    }
+                    _ => {
+                        at_cmd_start = false;
+                    }
+                }
+            } else {
+                at_cmd_start = false;
+            }
+            continue;
+        }
+        at_cmd_start = false;
+        ti += 1;
     }
     let after_purge =
         &tail[purge_end_offset.expect("debian/ucc.postrm purge if-block missing closing fi")..];
@@ -1708,8 +1859,17 @@ fn strip_nix_comments(src: &str) -> String {
     let mut in_str = false;
     let mut in_multiline_str = false;
     let mut prev_esc = false;
+    // Track `${ ... }` interpolations: each entry is `(return_to_multiline, inner_brace_depth)`.
+    let mut interp_stack: Vec<(bool, usize)> = Vec::new();
     while i < bytes.len() {
         if in_str {
+            if !prev_esc && bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                out.push_str("${");
+                in_str = false;
+                interp_stack.push((false, 0));
+                i += 2;
+                continue;
+            }
             let ch = src[i..].chars().next().unwrap();
             out.push(ch);
             if prev_esc {
@@ -1723,9 +1883,16 @@ fn strip_nix_comments(src: &str) -> String {
             continue;
         }
         if in_multiline_str {
-            if src[i..].starts_with("'''") {
-                out.push_str("'''");
+            if src[i..].starts_with("''$") || src[i..].starts_with("'''") {
+                out.push_str(&src[i..i + 3]);
                 i += 3;
+                continue;
+            }
+            if src[i..].starts_with("${") {
+                out.push_str("${");
+                in_multiline_str = false;
+                interp_stack.push((true, 0));
+                i += 2;
                 continue;
             }
             if src[i..].starts_with("''") {
@@ -1765,6 +1932,24 @@ fn strip_nix_comments(src: &str) -> String {
         let ch = src[i..].chars().next().unwrap();
         if ch == '"' {
             in_str = true;
+        } else if ch == '{' {
+            if let Some(top) = interp_stack.last_mut() {
+                top.1 += 1;
+            }
+        } else if ch == '}' {
+            if let Some(top) = interp_stack.last_mut() {
+                if top.1 == 0 {
+                    let ret_ml = top.0;
+                    interp_stack.pop();
+                    if ret_ml {
+                        in_multiline_str = true;
+                    } else {
+                        in_str = true;
+                    }
+                } else {
+                    top.1 -= 1;
+                }
+            }
         }
         out.push(ch);
         i += ch.len_utf8();
@@ -1785,9 +1970,16 @@ fn extract_balanced_nix_block<'a>(src: &'a str, header: &str) -> &'a str {
     let mut in_str = false;
     let mut in_multiline = false;
     let mut prev_esc = false;
+    let mut interp_stack: Vec<(bool, usize)> = Vec::new();
     let mut i = open;
     while i < bytes.len() {
         if in_str {
+            if !prev_esc && bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                in_str = false;
+                interp_stack.push((false, 0));
+                i += 2;
+                continue;
+            }
             if prev_esc {
                 prev_esc = false;
             } else if bytes[i] == b'\\' {
@@ -1799,8 +1991,14 @@ fn extract_balanced_nix_block<'a>(src: &'a str, header: &str) -> &'a str {
             continue;
         }
         if in_multiline {
-            if src[i..].starts_with("'''") {
+            if src[i..].starts_with("''$") || src[i..].starts_with("'''") {
                 i += 3;
+                continue;
+            }
+            if src[i..].starts_with("${") {
+                in_multiline = false;
+                interp_stack.push((true, 0));
+                i += 2;
                 continue;
             }
             if src[i..].starts_with("''") {
@@ -1832,11 +2030,31 @@ fn extract_balanced_nix_block<'a>(src: &'a str, header: &str) -> &'a str {
         }
         match bytes[i] {
             b'"' => in_str = true,
-            b'{' => depth += 1,
+            b'{' => {
+                if let Some(top) = interp_stack.last_mut() {
+                    top.1 += 1;
+                } else {
+                    depth += 1;
+                }
+            }
             b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return &src[start..=i];
+                if let Some(top) = interp_stack.last_mut() {
+                    if top.1 == 0 {
+                        let ret_ml = top.0;
+                        interp_stack.pop();
+                        if ret_ml {
+                            in_multiline = true;
+                        } else {
+                            in_str = true;
+                        }
+                    } else {
+                        top.1 -= 1;
+                    }
+                } else {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return &src[start..=i];
+                    }
                 }
             }
             _ => {}
@@ -1846,20 +2064,21 @@ fn extract_balanced_nix_block<'a>(src: &'a str, header: &str) -> &'a str {
     panic!("nix block `{header}` has unbalanced braces");
 }
 
-fn parse_nix_scalars(section: &str) -> std::collections::BTreeMap<String, String> {
+fn parse_nix_top_level_attrs(section: &str) -> Vec<(String, String)> {
     let cleaned_full = strip_nix_comments(section);
     let cleaned = match (cleaned_full.find('{'), cleaned_full.rfind('}')) {
         (Some(open), Some(close)) if open < close => &cleaned_full[open + 1..close],
         _ => cleaned_full.as_str(),
     };
     let bytes = cleaned.as_bytes();
-    let mut map = std::collections::BTreeMap::new();
+    let mut attrs = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
     let mut in_dq = false;
     let mut in_indented = false;
     let mut brace_d = 0usize;
     let mut bracket_d = 0usize;
+    let mut interp_stack: Vec<(bool, usize)> = Vec::new();
     while i < bytes.len() {
         let b = bytes[i];
         if in_dq {
@@ -1867,15 +2086,27 @@ fn parse_nix_scalars(section: &str) -> std::collections::BTreeMap<String, String
                 i += 2;
                 continue;
             }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                in_dq = false;
+                interp_stack.push((false, 0));
+                i += 2;
+                continue;
+            }
             if b == b'"' {
                 in_dq = false;
             }
         } else if in_indented {
+            if cleaned[i..].starts_with("''$") || cleaned[i..].starts_with("'''") {
+                i += 3;
+                continue;
+            }
+            if cleaned[i..].starts_with("${") {
+                in_indented = false;
+                interp_stack.push((true, 0));
+                i += 2;
+                continue;
+            }
             if b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
-                    i += 3;
-                    continue;
-                }
                 in_indented = false;
                 i += 2;
                 continue;
@@ -1888,17 +2119,39 @@ fn parse_nix_scalars(section: &str) -> std::collections::BTreeMap<String, String
             }
             match b {
                 b'"' => in_dq = true,
-                b'{' => brace_d += 1,
-                b'}' => brace_d = brace_d.saturating_sub(1),
-                b'[' => bracket_d += 1,
-                b']' => bracket_d = bracket_d.saturating_sub(1),
-                b';' if brace_d == 0 && bracket_d == 0 => {
+                b'{' => {
+                    if let Some(top) = interp_stack.last_mut() {
+                        top.1 += 1;
+                    } else {
+                        brace_d += 1;
+                    }
+                }
+                b'}' => {
+                    if let Some(top) = interp_stack.last_mut() {
+                        if top.1 == 0 {
+                            let ret_ml = top.0;
+                            interp_stack.pop();
+                            if ret_ml {
+                                in_indented = true;
+                            } else {
+                                in_dq = true;
+                            }
+                        } else {
+                            top.1 -= 1;
+                        }
+                    } else {
+                        brace_d = brace_d.saturating_sub(1);
+                    }
+                }
+                b'[' if interp_stack.is_empty() => bracket_d += 1,
+                b']' if interp_stack.is_empty() => bracket_d = bracket_d.saturating_sub(1),
+                b';' if interp_stack.is_empty() && brace_d == 0 && bracket_d == 0 => {
                     let stmt = cleaned[start..i].trim();
                     if let Some((k, v)) = stmt.split_once('=') {
-                        let key = k.trim();
+                        let key = k.trim().trim_matches('"');
                         let val = v.trim();
-                        if !key.is_empty() && !val.starts_with('[') && !val.starts_with('{') {
-                            map.insert(key.to_string(), val.to_string());
+                        if !key.is_empty() {
+                            attrs.push((key.to_string(), val.to_string()));
                         }
                     }
                     start = i + 1;
@@ -1908,36 +2161,29 @@ fn parse_nix_scalars(section: &str) -> std::collections::BTreeMap<String, String
         }
         i += 1;
     }
+    attrs
+}
+
+fn parse_nix_scalars(section: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for (key, val) in parse_nix_top_level_attrs(section) {
+        if !val.starts_with('[') && !val.starts_with('{') {
+            map.insert(key, val);
+        }
+    }
     map
 }
 
 fn parse_nix_string_list(section: &str, key: &str) -> Vec<String> {
-    let cleaned = strip_nix_comments(section);
-    let bytes = cleaned.as_bytes();
-    let mut search = 0usize;
-    let mut list_start = None;
-    while let Some(rel) = cleaned[search..].find(key) {
-        let pos = search + rel;
-        let end_k = pos + key.len();
-        search = end_k;
-        let left_ok =
-            pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
-        let right_ok =
-            end_k < bytes.len() && !bytes[end_k].is_ascii_alphanumeric() && bytes[end_k] != b'_';
-        if !left_ok || !right_ok {
-            continue;
-        }
-        let after_k = cleaned[end_k..].trim_start();
-        if let Some(after_eq) = after_k.strip_prefix('=') {
-            let after_eq_trim = after_eq.trim_start();
-            if let Some(after_br) = after_eq_trim.strip_prefix('[') {
-                list_start = Some(cleaned.len() - after_br.len());
-                break;
-            }
-        }
-    }
-    let start = list_start.unwrap_or_else(|| panic!("nix section missing `{key} = [`"));
-    let rest = &cleaned[start..];
+    let raw_val = parse_nix_top_level_attrs(section)
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| panic!("nix section missing `{key} = [...]`"));
+    let rest = raw_val
+        .strip_prefix('[')
+        .unwrap_or_else(|| panic!("nix list `{key}` must start with `[`, got `{raw_val}`"));
     let mut items = Vec::new();
     let mut chars = rest.chars().peekable();
     let mut bracket_depth = 1usize;
@@ -1974,11 +2220,10 @@ fn parse_nix_string_list(section: &str, key: &str) -> Vec<String> {
         }
     }
     assert_eq!(bracket_depth, 0, "nix list `{key}` has unbalanced brackets");
-    let next_non_ws = chars.find(|c| !c.is_whitespace());
-    assert_eq!(
-        next_non_ws,
-        Some(';'),
-        "nix list `{key}` must terminate with `;` (concatenation like `++ [...]` is forbidden in audited hardening lists)"
+    let trailing: String = chars.collect();
+    assert!(
+        trailing.trim().is_empty(),
+        "nix list `{key}` must not have trailing tokens after `]` (concatenation like `++ [...]` is forbidden): `{trailing}`"
     );
     items
 }
@@ -1995,9 +2240,8 @@ fn t_pkg_nixos_module_matches_uccd_service_hardening() {
     let session_svc = filter_systemd_comment_lines(
         &std::fs::read_to_string(root.join("packaging/systemd/ucc-session-agent.service")).unwrap(),
     );
-    let nix_mod = filter_hash_comment_lines(
-        &std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap(),
-    );
+    let nix_mod =
+        strip_nix_comments(&std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap());
     let uccd_section = extract_balanced_nix_block(&nix_mod, "systemd.services.uccd =");
     let sleep_section = extract_balanced_nix_block(&nix_mod, "systemd.services.uccd-sleep =");
     let uccd_svc_cfg = extract_balanced_nix_block(uccd_section, "serviceConfig =");

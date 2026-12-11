@@ -2416,6 +2416,11 @@ fn check_tools_workspace_cargo_toml(
                                     }
                                     if toml_lint_value_is_deny(ev) {
                                         has_deny = true;
+                                    } else {
+                                        violations.push(
+                                            "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must be set to `deny` or `forbid` (non-deny level is forbidden)"
+                                                .to_string(),
+                                        );
                                     }
                                 }
                                 ["disallowed_types" | "disallowed-types", "level"] => {
@@ -2423,6 +2428,11 @@ fn check_tools_workspace_cargo_toml(
                                         matches!(val.as_str(), "deny" | "forbid")
                                     }) {
                                         has_deny = true;
+                                    } else {
+                                        violations.push(
+                                            "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must be set to `deny` or `forbid` (non-deny level is forbidden)"
+                                                .to_string(),
+                                        );
                                     }
                                 }
                                 ["disallowed_types" | "disallowed-types", "priority"] => {
@@ -2547,13 +2557,24 @@ fn check_tools_workspace_cargo_toml(
                 }
                 if toml_lint_value_is_deny(rhs) {
                     has_deny = true;
+                } else {
+                    violations.push(
+                        "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must be set to `deny` or `forbid` (non-deny level is forbidden)"
+                            .to_string(),
+                    );
                 }
             }
-            ["workspace", "lints", "clippy", "disallowed_types" | "disallowed-types", "level"]
+            ["workspace", "lints", "clippy", "disallowed_types" | "disallowed-types", "level"] => {
                 if parse_toml_string_literal(rhs)
-                    .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid")) =>
-            {
-                has_deny = true;
+                    .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid"))
+                {
+                    has_deny = true;
+                } else {
+                    violations.push(
+                        "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must be set to `deny` or `forbid` (non-deny level is forbidden)"
+                            .to_string(),
+                    );
+                }
             }
             ["workspace", "lints", "clippy", "disallowed_types" | "disallowed-types", "priority"] => {
                 if let Some(p) = parse_toml_i64(rhs) {

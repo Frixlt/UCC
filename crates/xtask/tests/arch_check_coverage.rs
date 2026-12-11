@@ -2808,3 +2808,144 @@ pub fn tick_arr(c2: &dyn Clock) -> std::time::Instant { c2.now() }
         );
     }
 }
+
+#[test]
+fn r2_round28_clock_hygiene_bypasses_and_false_positives() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    seed_all_clock_targets_clean(root);
+
+    // R2-P1-1: qualified angle after expression-prefix keyword (`return <std::time::Instant>::now()`)
+    write_file(
+        root,
+        "crates/uccd/src/kw_qual.rs",
+        "pub fn bypass_return_qual() -> std::time::Instant { return <std::time::Instant>::now(); }
+",
+    );
+
+    // R2-P1-2: transparent generic with lifetime argument (`Id::<'static, std::time::Instant>::now()`)
+    write_file(
+        root,
+        "crates/uccd/src/lt_transparent.rs",
+        r#"
+type Id<'a, T> = T;
+pub fn bypass_lt_transparent() -> std::time::Instant {
+    Id::<'static, std::time::Instant>::now()
+}
+"#,
+    );
+
+    // R2-P1-3: qualified path with raw identifier segment (`<std::r#time::Instant>::now()`)
+    write_file(
+        root,
+        "crates/uccd/src/raw_seg.rs",
+        "pub fn bypass_raw_seg() -> std::time::Instant { <std::r#time::Instant>::now() }
+",
+    );
+
+    // R2-P1-4: fn pointer type parameter `_f: fn () -> ()` must not truncate outer fn span
+    write_file(
+        root,
+        "crates/uccd/src/fn_ptr_param.rs",
+        r#"
+use ucc_hardware::traits::{Clock, RealClock};
+pub fn bypass_fn_ptr(c: RealClock, _f: fn () -> ()) -> std::time::Instant {
+    c.now()
+}
+"#,
+    );
+
+    // R2-P1-5: `use ... as ...` alias of global pub const RealClock
+    write_file(
+        root,
+        "crates/ucc-hardware/src/const_def.rs",
+        "use crate::traits::RealClock;
+pub const PROD_CLK: RealClock = RealClock;
+",
+    );
+    write_file(
+        root,
+        "crates/uccd/src/const_alias_use.rs",
+        r#"
+use ucc_hardware::const_def::PROD_CLK as MY_CLK;
+use ucc_hardware::traits::Clock;
+pub fn bypass_const_alias() -> std::time::Instant {
+    MY_CLK.now()
+}
+"#,
+    );
+
+    // R2-P1-6: `match RealClock { c => c.now() }` and `if let c = RealClock { c.now() }`
+    write_file(
+        root,
+        "crates/uccd/src/match_if_let.rs",
+        r#"
+use ucc_hardware::traits::{Clock, RealClock};
+pub fn bypass_match() -> std::time::Instant {
+    match RealClock {
+        c => c.now(),
+    }
+}
+pub fn bypass_if_let() -> std::time::Instant {
+    if let c = RealClock {
+        return c.now();
+    }
+    unreachable!()
+}
+"#,
+    );
+
+    // R2-P2-1: `let` inside const initializer block + `<` inside array length const block must not cause FP
+    write_file(
+        root,
+        "crates/uccd/src/clean_r28_fp.rs",
+        r#"
+use ucc_hardware::traits::{Clock, RealClock};
+const _INIT: () = {
+    let clock = RealClock;
+    let _ = clock;
+};
+pub fn with_const_expr(_a: [u8; { if 1 < 2 { 1 } else { 2 } }], clock: &dyn Clock) -> std::time::Instant {
+    clock.now()
+}
+pub fn tick(clock: &dyn Clock) -> std::time::Instant {
+    clock.now()
+}
+"#,
+    );
+
+    let rep = check_clock_hygiene(root);
+    assert!(rep.error.is_none(), "unexpected error: {:?}", rep.error);
+    assert!(!rep.passed);
+
+    for expected_file in [
+        "crates/uccd/src/kw_qual.rs",
+        "crates/uccd/src/lt_transparent.rs",
+        "crates/uccd/src/raw_seg.rs",
+        "crates/uccd/src/fn_ptr_param.rs",
+        "crates/uccd/src/const_alias_use.rs",
+    ] {
+        assert!(
+            rep.violations.iter().any(|v| v.file == expected_file),
+            "expected bypass violation in {expected_file}, got: {:?}",
+            rep.violations
+        );
+    }
+    let match_if_let_count = rep
+        .violations
+        .iter()
+        .filter(|v| v.file == "crates/uccd/src/match_if_let.rs")
+        .count();
+    assert!(
+        match_if_let_count >= 2,
+        "expected both match and if-let bypasses flagged in match_if_let.rs, got {match_if_let_count}: {:?}",
+        rep.violations
+    );
+    assert!(
+        !rep.violations
+            .iter()
+            .any(|v| v.file == "crates/uccd/src/clean_r28_fp.rs"),
+        "unexpected false positive in clean_r28_fp.rs: {:?}",
+        rep.violations
+    );
+}

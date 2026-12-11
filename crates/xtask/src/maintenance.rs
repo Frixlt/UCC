@@ -2416,6 +2416,9 @@ impl<'a> DeploymentManager<'a> {
 
     pub fn rollback(&mut self) -> Result<(), String> {
         let mut state = self.state.clone().ok_or("Missing deployment state")?;
+        if state.phase == "rolled-back" {
+            return Ok(());
+        }
         let backup = self.backup.clone().ok_or("Missing backup path")?;
 
         if state.package_install_started && !state.package_installed {

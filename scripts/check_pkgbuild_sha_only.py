@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import errno
+import os
 import pathlib
+import stat
 import re
 import subprocess
 import sys
@@ -286,7 +289,22 @@ def main(argv: list[str] | None = None) -> int:
     print(output_line)
     if args.github_output:
         out_path = pathlib.Path(args.github_output)
-        with out_path.open("a", encoding="utf-8") as fh:
+        open_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(str(out_path), open_flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", str(out_path))
+        except BaseException:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write(output_line + "\n")
     return 0
 

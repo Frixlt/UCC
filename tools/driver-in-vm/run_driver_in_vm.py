@@ -892,6 +892,10 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         qmp_sock = workdir / "qmp.sock"
 
         kvm_ok = os.access("/dev/kvm", os.R_OK | os.W_OK)
+        if ":" in str(aml_path):
+            raise ValueError(
+                f"QEMU -acpitable file= splits on ':' and cannot accept path: {aml_path}"
+            )
         accel = "kvm" if kvm_ok else "tcg"
         qemu_cmd = [str(qemu_bin), *qemu_extra, "-M", "q35"]
         if kvm_ok:

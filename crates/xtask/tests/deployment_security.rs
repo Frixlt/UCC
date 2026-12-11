@@ -156,6 +156,50 @@ fn find_gh_expr_close(s: &str) -> Option<usize> {
     None
 }
 
+fn gh_expr_references_secrets(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    let mut in_sq = false;
+    while i < bytes.len() {
+        if in_sq {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            if expr[start..i].eq_ignore_ascii_case("secrets") {
+                let mut prev = start;
+                while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+                    prev -= 1;
+                }
+                if prev == 0 || bytes[prev - 1] != b'.' {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn assert_no_secrets_in_run_expressions(workflow_name: &str, line: &str, line_no: usize) {
     let mut rest = line;
     while let Some(start) = rest.find("${{") {
@@ -164,15 +208,8 @@ fn assert_no_secrets_in_run_expressions(workflow_name: &str, line: &str, line_no
             Some(end) => (&after_open[..end], &after_open[end + 2..]),
             None => (after_open, ""),
         };
-        let compact: String = expr
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase();
         assert!(
-            !compact.contains("secrets.")
-                && !compact.contains("secrets[")
-                && !compact.contains("tojson(secrets)"),
+            !gh_expr_references_secrets(expr),
             "{workflow_name}:{line_no} must pass secrets via env:, not inside run: expression '${{{{ {expr} }}}}'"
         );
         rest = next;
@@ -184,10 +221,23 @@ fn parse_semver_triple(raw: &str) -> (u64, u64, u64) {
         .split(|c| ['-', '+', '~'].contains(&c))
         .next()
         .unwrap_or(raw);
-    let mut parts = base.split('.');
-    let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let patch = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let parts: Vec<&str> = base.split('.').collect();
+    assert!(
+        parts.len() >= 2 && parts.len() <= 3,
+        "invalid semver version `{raw}` (expected major.minor[.patch])"
+    );
+    let major = parts[0]
+        .parse::<u64>()
+        .unwrap_or_else(|e| panic!("invalid semver major in `{raw}`: {e}"));
+    let minor = parts[1]
+        .parse::<u64>()
+        .unwrap_or_else(|e| panic!("invalid semver minor in `{raw}`: {e}"));
+    let patch = match parts.get(2) {
+        Some(p) => p
+            .parse::<u64>()
+            .unwrap_or_else(|e| panic!("invalid semver patch in `{raw}`: {e}")),
+        None => 0,
+    };
     (major, minor, patch)
 }
 
@@ -212,7 +262,11 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
     let raw_version = &first_line[start + 1..start + 1 + end];
 
     let (epoch, version_part) = match raw_version.split_once(':') {
-        Some((ep, rest)) => (ep.parse::<u64>().unwrap_or(0), rest),
+        Some((ep, rest)) => (
+            ep.parse::<u64>()
+                .unwrap_or_else(|e| panic!("debian/changelog invalid epoch `{ep}`: {e}")),
+            rest,
+        ),
         None => (0, raw_version),
     };
     let parsed = parse_semver_triple(version_part);
@@ -222,38 +276,66 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
     );
 
     let pkgbuild = fs::read_to_string(workspace_root().join("PKGBUILD")).expect("read PKGBUILD");
-    let pb_epoch_raw = pkgbuild
-        .lines()
-        .filter_map(|l| {
-            let clean = xtask::strip_toml_comment(l).trim().to_string();
-            clean
-                .strip_prefix("epoch=")
-                .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
-        })
-        .next_back();
+    let mut pb_epoch_raw: Option<String> = None;
+    let mut pb_ver_raw: Option<String> = None;
+    let mut pb_brace_depth = 0usize;
+    for l in pkgbuild.lines() {
+        let clean = xtask::strip_toml_comment(l);
+        let trimmed = clean.trim();
+        if pb_brace_depth == 0 {
+            if let Some(v) = trimmed.strip_prefix("epoch=") {
+                pb_epoch_raw = Some(v.trim().trim_matches(|c| c == '\'' || c == '"').to_string());
+            } else if let Some(v) = trimmed.strip_prefix("pkgver=") {
+                pb_ver_raw = Some(v.trim().trim_matches(|c| c == '\'' || c == '"').to_string());
+            }
+        }
+        for ch in trimmed.chars() {
+            match ch {
+                '{' => pb_brace_depth += 1,
+                '}' => pb_brace_depth = pb_brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
     let pb_epoch: u64 = match pb_epoch_raw.as_deref() {
         Some(v) if !v.is_empty() => v
             .parse()
             .unwrap_or_else(|e| panic!("PKGBUILD invalid epoch `{v}`: {e}")),
         _ => 0,
     };
-    let pb_ver = pkgbuild
-        .lines()
-        .filter_map(|l| {
-            let clean = xtask::strip_toml_comment(l).trim().to_string();
-            clean
-                .strip_prefix("pkgver=")
-                .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
-        })
-        .next_back()
-        .expect("PKGBUILD missing pkgver=");
+    let pb_ver = pb_ver_raw.expect("PKGBUILD missing top-level pkgver=");
     assert!(
         pb_epoch > 0 || parse_semver_triple(&pb_ver) > (0, 3, 0),
         "R14: PKGBUILD epoch={pb_epoch} pkgver={pb_ver} is not monotonic above 0.3.0"
     );
 
     let spec = fs::read_to_string(workspace_root().join("ucc.spec")).expect("read ucc.spec");
-    let spec_epoch_raw = spec.lines().find_map(|l| {
+    let spec_header_lines: Vec<&str> = spec
+        .lines()
+        .take_while(|l| {
+            let t = l.trim_start();
+            let first_word = t.split_whitespace().next().unwrap_or("");
+            !matches!(
+                first_word,
+                "%description"
+                    | "%prep"
+                    | "%build"
+                    | "%install"
+                    | "%check"
+                    | "%files"
+                    | "%changelog"
+                    | "%package"
+                    | "%pre"
+                    | "%post"
+                    | "%preun"
+                    | "%postun"
+                    | "%pretrans"
+                    | "%posttrans"
+                    | "%clean"
+            ) && !first_word.starts_with("%trigger")
+        })
+        .collect();
+    let spec_epoch_raw = spec_header_lines.iter().find_map(|l| {
         let clean = xtask::strip_toml_comment(l);
         clean
             .trim()
@@ -266,8 +348,8 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
             .unwrap_or_else(|e| panic!("ucc.spec invalid Epoch `{v}`: {e}")),
         _ => 0,
     };
-    let spec_ver = spec
-        .lines()
+    let spec_ver = spec_header_lines
+        .iter()
         .find_map(|l| {
             let clean = xtask::strip_toml_comment(l);
             clean
@@ -275,7 +357,7 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
                 .strip_prefix("Version:")
                 .map(|v| v.trim().to_string())
         })
-        .expect("ucc.spec missing Version:");
+        .expect("ucc.spec preamble missing Version:");
     assert!(
         spec_epoch > 0 || parse_semver_triple(&spec_ver) > (0, 3, 0),
         "R14: ucc.spec Epoch={spec_epoch} Version={spec_ver} is not monotonic above 0.3.0"
@@ -384,10 +466,6 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
 
     let verify_block = extract_yaml_job(&workflow, "verify");
     let dist_only = extract_yaml_job(&workflow, "dist");
-    let dist_pos = workflow
-        .find("\n  dist:\n")
-        .expect("R17: release.yml must define a dist job");
-    let dist_block = &workflow[dist_pos..];
 
     let tag_step_header = "\n      - name: Verify release tag matches manifest version\n";
     let tag_step_start = verify_block.find(tag_step_header).expect(
@@ -430,28 +508,9 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
         dist_only.contains("fetch-depth: 0"),
         "release.yml dist job must fetch full git history (fetch-depth: 0) for candidate-manifest GA git-ancestry verification"
     );
-    let publish_marker = "
-  publish:
-";
-    let arch_marker = "
-  arch-packages:
-";
-    let publish_start = dist_block
-        .find(publish_marker)
-        .expect("release.yml must define publish job");
-    let arch_start = dist_block
-        .find(arch_marker)
-        .expect("release.yml must define arch-packages job");
-    let publish_only = &dist_block[publish_start..arch_start];
-    let arch_block = &dist_block[arch_start..];
-    let arch_repo_start = arch_block
-        .find(
-            "
-  publish-arch-repo:",
-        )
-        .expect("release.yml must define publish-arch-repo job after arch-packages");
-    let arch_packages_only = &arch_block[..arch_repo_start];
-    let publish_arch_repo_only = &arch_block[arch_repo_start..];
+    let publish_only = extract_yaml_job(&workflow, "publish");
+    let arch_packages_only = extract_yaml_job(&workflow, "arch-packages");
+    let publish_arch_repo_only = extract_yaml_job(&workflow, "publish-arch-repo");
     assert!(
         publish_only.contains("fetch-depth: 0"),
         "release.yml publish job must fetch full git history (fetch-depth: 0) for pre-publish GA git-ancestry verification"
@@ -619,22 +678,39 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
     );
     let cargo_toml =
         fs::read_to_string(workspace_root().join("Cargo.toml")).expect("read Cargo.toml");
+    let mut in_ws_pkg = false;
     let msrv = cargo_toml
         .lines()
         .find_map(|l| {
             let clean = xtask::strip_toml_comment(l);
-            let (k, v) = clean.split_once('=')?;
+            let t = clean.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                in_ws_pkg = t == "[workspace.package]";
+                return None;
+            }
+            if !in_ws_pkg {
+                return None;
+            }
+            let (k, v) = t.split_once('=')?;
             (k.trim() == "rust-version").then(|| v.trim().trim_matches('"').to_string())
         })
-        .expect("Cargo.toml missing rust-version");
+        .expect("Cargo.toml [workspace.package] missing rust-version");
     let msrv_job = extract_yaml_job(&build_yml, "rust-msrv");
-    let expected_exact = format!("RUSTUP_TOOLCHAIN: \"{msrv}\"");
-    let expected_patch0 = format!("RUSTUP_TOOLCHAIN: \"{msrv}.0\"");
-    let has_msrv_toolchain = msrv_job.contains(&expected_exact)
-        || (msrv.matches('.').count() == 1 && msrv_job.contains(&expected_patch0));
+    let expected_patch0 = format!("{msrv}.0");
+    let has_msrv_toolchain = msrv_job.lines().any(|l| {
+        let trimmed = l.trim();
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return false;
+        };
+        if k.trim().trim_matches(|c| c == '"' || c == '\'') != "RUSTUP_TOOLCHAIN" {
+            return false;
+        }
+        let val = v.trim().trim_matches(|c| c == '"' || c == '\'');
+        val == msrv || (msrv.matches('.').count() == 1 && val == expected_patch0)
+    });
     assert!(
         has_msrv_toolchain,
-        ".github/workflows/build.yml rust-msrv job must set {expected_exact} (or {expected_patch0}) matching Cargo.toml rust-version"
+        ".github/workflows/build.yml rust-msrv job must set RUSTUP_TOOLCHAIN matching Cargo.toml [workspace.package] rust-version `{msrv}`"
     );
     assert!(
         !build_yml.contains("neon/docker-images/plasma:unstable"),
@@ -676,14 +752,41 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
                 .unwrap_or(trimmed_start);
             let key_col = line.len() - without_dash_start.len();
             let without_dash = xtask::strip_toml_comment(without_dash_start).trim_end();
-            let is_flow_map = without_dash.starts_with('{') && without_dash.ends_with('}');
-            let pairs: Vec<&str> = if is_flow_map {
-                split_yaml_flow_pairs(&without_dash[1..without_dash.len() - 1])
+            let is_flow_map = without_dash.contains('{');
+            let mut pairs: Vec<&str> = Vec::new();
+            let mut flow_rest = without_dash;
+            if let Some(brace_pos) = flow_rest.find('{') {
+                // Collect outer key before `{` if any, plus all flow-map entries inside `{...}` (single or multi-line, including `steps: [{ uses: ... }]`).
+                let before_brace = flow_rest[..brace_pos].trim();
+                if !before_brace.is_empty() {
+                    pairs.push(before_brace);
+                }
+                while let Some(ob) = flow_rest.find('{') {
+                    let after_ob = &flow_rest[ob + 1..];
+                    let (inner, next_slice) = match after_ob.find('}') {
+                        Some(cb) => (&after_ob[..cb], &after_ob[cb + 1..]),
+                        None => (after_ob, ""),
+                    };
+                    pairs.extend(split_yaml_flow_pairs(inner));
+                    flow_rest = next_slice;
+                }
             } else {
-                vec![without_dash]
-            };
+                let stripped_closing = without_dash.trim_end_matches(|c: char| {
+                    c == '}' || c == ']' || c == ',' || c.is_whitespace()
+                });
+                if stripped_closing.contains(',') {
+                    pairs.extend(split_yaml_flow_pairs(stripped_closing));
+                } else {
+                    pairs.push(stripped_closing);
+                }
+            }
             for pair in pairs {
-                let Some((raw_k, raw_v)) = pair.split_once(':') else {
+                let pair_clean = pair
+                    .trim()
+                    .trim_start_matches(['{', '[', ','])
+                    .trim_end_matches(['}', ']', ','])
+                    .trim();
+                let Some((raw_k, raw_v)) = pair_clean.split_once(':') else {
                     continue;
                 };
                 let k_unquoted = raw_k.trim().trim_matches(|c| c == '"' || c == '\'');
@@ -799,22 +902,9 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
     let workflow = filter_hash_comment_lines(&raw_workflow);
 
-    let verify_pos = workflow
-        .find("\n  verify:\n")
-        .expect("release.yml must define verify job");
-    let dist_pos = workflow
-        .find("\n  dist:\n")
-        .expect("release.yml must define dist job");
-    let arch_pos = workflow
-        .find("\n  arch-packages:\n")
-        .expect("release.yml must define arch-packages job");
-    let pages_pos = workflow
-        .find("\n  publish-arch-repo:\n")
-        .expect("release.yml must define publish-arch-repo job");
-
-    let verify_block = &workflow[verify_pos..dist_pos];
-    let arch_block = &workflow[arch_pos..pages_pos];
-    let pages_block = &workflow[pages_pos..];
+    let verify_block = extract_yaml_job(&workflow, "verify");
+    let arch_block = extract_yaml_job(&workflow, "arch-packages");
+    let pages_block = extract_yaml_job(&workflow, "publish-arch-repo");
 
     assert!(
         verify_block.contains("bash -n scripts/build_arch_repo.sh")
@@ -925,21 +1015,46 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
                 .unwrap_or(trimmed);
             let run_col = line.len() - without_dash_start.len();
             let without_dash_clean = xtask::strip_toml_comment(without_dash_start).trim_end();
-            let candidate = without_dash_clean
-                .strip_prefix('{')
-                .and_then(|inner| inner.strip_suffix('}'))
-                .map(str::trim)
-                .unwrap_or(without_dash_clean);
-            let is_run_key = split_yaml_flow_pairs(candidate).into_iter().any(|pair| {
-                pair.split_once(':')
+            if without_dash_clean.contains('{') {
+                // Flow map / flow sequence (e.g. `steps: [{ run: ..., env: ... }]`): check ONLY the `run` value(s).
+                let mut flow_rest = without_dash_clean;
+                while let Some(ob) = flow_rest.find('{') {
+                    let after_ob = &flow_rest[ob + 1..];
+                    let (inner, next_slice) = match after_ob.find('}') {
+                        Some(cb) => (&after_ob[..cb], &after_ob[cb + 1..]),
+                        None => (after_ob, ""),
+                    };
+                    for pair in split_yaml_flow_pairs(inner) {
+                        if let Some((k, v)) = pair.split_once(':') {
+                            if k.trim().trim_matches(|c| c == '"' || c == '\'') == "run" {
+                                assert_no_secrets_in_run_expressions(wf_name, v, idx + 1);
+                            }
+                        }
+                    }
+                    flow_rest = next_slice;
+                }
+            } else {
+                let stripped_closing = without_dash_clean.trim_end_matches(|c: char| {
+                    c == '}' || c == ']' || c == ',' || c.is_whitespace()
+                });
+                if stripped_closing.contains(',') {
+                    for pair in split_yaml_flow_pairs(stripped_closing) {
+                        if let Some((k, v)) = pair.split_once(':') {
+                            if k.trim().trim_matches(|c| c == '"' || c == '\'') == "run" {
+                                assert_no_secrets_in_run_expressions(wf_name, v, idx + 1);
+                            }
+                        }
+                    }
+                } else if stripped_closing
+                    .split_once(':')
                     .is_some_and(|(k, _)| k.trim().trim_matches(|c| c == '"' || c == '\'') == "run")
-            });
-            if is_run_key {
-                run_indent = Some(run_col);
-                run_start_line = idx + 1;
-                run_buf.clear();
-                run_buf.push_str(line);
-                run_buf.push('\n');
+                {
+                    run_indent = Some(run_col);
+                    run_start_line = idx + 1;
+                    run_buf.clear();
+                    run_buf.push_str(line);
+                    run_buf.push('\n');
+                }
             }
         }
         if run_indent.is_some() {
@@ -959,45 +1074,9 @@ fn issue53_release_workflow_routes_rc_staging_and_protects_ga_and_pages_channels
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display())),
     );
 
-    let verify_pos = workflow
-        .find(
-            "
-  verify:
-",
-        )
-        .expect("release.yml must define verify job");
-    let dist_pos = workflow
-        .find(
-            "
-  dist:
-",
-        )
-        .expect("release.yml must define dist job");
-    let publish_pos = workflow
-        .find(
-            "
-  publish:
-",
-        )
-        .expect("release.yml must define publish job");
-    let arch_pos = workflow
-        .find(
-            "
-  arch-packages:
-",
-        )
-        .expect("release.yml must define arch-packages job");
-    let pages_pos = workflow
-        .find(
-            "
-  publish-arch-repo:
-",
-        )
-        .expect("release.yml must define publish-arch-repo job");
-
-    let verify_block = &workflow[verify_pos..dist_pos];
-    let publish_block = &workflow[publish_pos..arch_pos];
-    let pages_block = &workflow[pages_pos..];
+    let verify_block = extract_yaml_job(&workflow, "verify");
+    let publish_block = extract_yaml_job(&workflow, "publish");
+    let pages_block = extract_yaml_job(&workflow, "publish-arch-repo");
 
     assert!(
         verify_block.contains(
@@ -1037,21 +1116,8 @@ fn a4_rc_004_ci_and_cmake_enforce_mandatory_session_agent_prerequisite() {
             .expect("read .github/workflows/build.yml"),
     );
 
-    let fixtures_pos = build_yml
-        .find("\n  rust-interop-fixtures:\n")
-        .expect("build.yml must define rust-interop-fixtures job");
-    let msrv_pos = build_yml
-        .find("\n  rust-msrv:\n")
-        .expect("build.yml must define rust-msrv job");
-    let build_pos = build_yml
-        .find("\n  build:\n")
-        .expect("build.yml must define build job");
-    let badges_pos = build_yml
-        .find("\n  publish-badges:\n")
-        .expect("build.yml must define publish-badges job");
-
-    let fixtures_block = &build_yml[fixtures_pos..msrv_pos];
-    let build_block = &build_yml[build_pos..badges_pos];
+    let fixtures_block = extract_yaml_job(&build_yml, "rust-interop-fixtures");
+    let build_block = extract_yaml_job(&build_yml, "build");
 
     assert!(
         fixtures_block.contains("-p ucc-session-agent --bin ucc-session-agent"),
@@ -1143,10 +1209,7 @@ fn r17_release_workflow_enforces_trust_floor_and_sidecar_integrity() {
         &std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap(),
     );
 
-    let arch_repo_pos = rel
-        .find("publish-arch-repo:")
-        .expect("release.yml must define publish-arch-repo");
-    let arch_repo_section = &rel[arch_repo_pos..];
+    let arch_repo_section = extract_yaml_job(&rel, "publish-arch-repo");
     let gate_pos = arch_repo_section
         .find("--require-external-trust-floor")
         .expect(
@@ -1160,9 +1223,7 @@ fn r17_release_workflow_enforces_trust_floor_and_sidecar_integrity() {
         "UCC-20 trust floor gate must run before ARCH_REPO_GPG_KEY signing"
     );
 
-    let pub_pos = rel.find("\n  publish:\n").expect("publish job");
-    let arch_pkgs_pos = rel.find("\n  arch-packages:\n").expect("arch-packages job");
-    let pub_block = &rel[pub_pos..arch_pkgs_pos];
+    let pub_block = extract_yaml_job(&rel, "publish");
     assert!(
         pub_block.contains("actual_sidecar != expected_line")
             && pub_block.contains("Promoted sidecar")

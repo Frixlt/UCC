@@ -751,10 +751,64 @@ def compute_hybrid_key_fingerprint(ed25519_pk_hex: str, ml_dsa_87_pk_hex: str) -
 MAX_ARCH_TEXT_READ_BYTES = 32 * 1024 * 1024
 
 
-def _sha256_regular_file_nofollow(path: Path) -> str:
-    """Hash a regular file using O_NONBLOCK | O_NOFOLLOW + fstat(S_ISREG)."""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags)
+def _containing_root(path: Path, *candidates: Path | None) -> Path | None:
+    """Return the first resolved candidate root that contains `path`, or None."""
+    for cand in candidates:
+        if cand is None:
+            continue
+        try:
+            rc = cand.resolve()
+            path.relative_to(rc)
+            return rc
+        except (ValueError, OSError):
+            continue
+    return None
+
+
+def _open_file_nofollow(
+    path: Path,
+    *,
+    root: Path | None = None,
+    disallow_symlink: bool = True,
+) -> int:
+    """Open a file read-only with O_BINARY | O_NONBLOCK and optional dir_fd O_DIRECTORY | O_NOFOLLOW traversal."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    if disallow_symlink:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    can_dir_fd = (
+        disallow_symlink
+        and o_dir != 0
+        and o_nofollow != 0
+        and (os.open in getattr(os, "supports_dir_fd", set()))
+    )
+    if can_dir_fd and root is not None:
+        try:
+            rel = path.relative_to(root)
+        except ValueError:
+            rel = None
+        if rel is not None and rel.parts:
+            cur_fd = os.open(str(root), os.O_RDONLY | o_dir)
+            try:
+                for part in rel.parts[:-1]:
+                    next_fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = next_fd
+                return os.open(rel.parts[-1], flags, dir_fd=cur_fd)
+            finally:
+                os.close(cur_fd)
+    return os.open(str(path), flags)
+
+
+def _sha256_regular_file_nofollow(path: Path, *, root: Path | None = None) -> str:
+    """Hash a regular file using O_BINARY | O_NONBLOCK | O_NOFOLLOW + fstat(S_ISREG)."""
+    fd = _open_file_nofollow(path, root=root, disallow_symlink=True)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -771,12 +825,10 @@ def _read_text_bounded(
     *,
     max_bytes: int = MAX_ARCH_TEXT_READ_BYTES,
     disallow_symlink: bool = False,
+    root: Path | None = None,
 ) -> str:
     """Read a UTF-8 regular file with a strict byte bound and optional O_NOFOLLOW."""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    if disallow_symlink:
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags)
+    fd = _open_file_nofollow(path, root=root, disallow_symlink=disallow_symlink)
     with os.fdopen(fd, "rb") as fh:
         st = os.fstat(fh.fileno())
         if not stat.S_ISREG(st.st_mode):
@@ -1046,7 +1098,7 @@ def _load_trust_anchors(
     try:
         if not path.is_file():
             return {}, [f"trust anchors file not found: `{path}`."]
-        raw = _loads_strict_json(_read_text_bounded(path, disallow_symlink=disallow_symlink))
+        raw = _loads_strict_json(_read_text_bounded(path, disallow_symlink=disallow_symlink, root=_containing_root(path, path.parent)))
     except Exception as exc:
         return {}, [f"invalid trust anchors JSON `{path}`: {exc}."]
     if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw.get("schema_version") != EVIDENCE_SCHEMA_VERSION:
@@ -1285,6 +1337,8 @@ def _resolve_evidence_file(
         )
         if oob is not None:
             return oob, True
+        if os.path.lexists(evidence_dir / norm_rel):
+            return None, True
         if norm_rel.startswith("evidence/"):
             stripped = norm_rel[len("evidence/") :]
             if _has_symlink_component(evidence_dir, stripped):
@@ -1292,6 +1346,8 @@ def _resolve_evidence_file(
             oob_flat = _resolve_repo_relative_file(evidence_dir, stripped, disallow_symlink=True)
             if oob_flat is not None:
                 return oob_flat, True
+            if os.path.lexists(evidence_dir / stripped):
+                return None, True
     in_repo = _resolve_repo_relative_file(
         repo_root, norm_rel, allowed_subdir="evidence", disallow_symlink=True
     )
@@ -1319,6 +1375,8 @@ def _resolve_oob_artifact_candidates(evidence_dir: Path, norm_rel: str) -> tuple
         resolved = _resolve_repo_relative_file(evidence_dir, cand, disallow_symlink=True)
         if resolved is not None:
             return resolved, False
+        if os.path.lexists(evidence_dir / cand):
+            return None, True
     return None, False
 
 
@@ -1564,7 +1622,7 @@ def _verify_signed_evidence_record(
     if ev_path is None:
         return [f"{prefix}: evidence file does not resolve inside repo root `evidence/` (or is a symlink)."]
     try:
-        rec = _loads_strict_json(_read_text_bounded(ev_path, disallow_symlink=True))
+        rec = _loads_strict_json(_read_text_bounded(ev_path, disallow_symlink=True, root=_containing_root(ev_path, evidence_dir, repo_root)))
     except Exception as exc:
         return [f"{prefix}: invalid evidence JSON ({exc})."]
     if not isinstance(rec, dict):
@@ -1655,7 +1713,7 @@ def _verify_signed_evidence_record(
                 if artifact_sha_cache is not None and art_path in artifact_sha_cache:
                     actual_sha = artifact_sha_cache[art_path]
                 else:
-                    actual_sha = _sha256_regular_file_nofollow(art_path)
+                    actual_sha = _sha256_regular_file_nofollow(art_path, root=_containing_root(art_path, evidence_dir, repo_root))
                     if artifact_sha_cache is not None:
                         artifact_sha_cache[art_path] = actual_sha
             except OSError as exc:
@@ -1944,7 +2002,7 @@ def _verify_candidate_evidence_ref(
         return [f"{prefix}: evidence file does not exist, is a symlink, or escapes `evidence/`."]
     eff_has_git = has_git if has_git is not None else (repo_root / ".git").exists()
     try:
-        rec = _loads_strict_json(_read_text_bounded(ev_path, disallow_symlink=True))
+        rec = _loads_strict_json(_read_text_bounded(ev_path, disallow_symlink=True, root=_containing_root(ev_path, evidence_dir, repo_root)))
     except Exception as exc:
         return [f"{prefix}: invalid evidence JSON ({exc})."]
     if not isinstance(rec, dict):
@@ -2072,7 +2130,7 @@ def _verify_candidate_evidence_ref(
                 if artifact_sha_cache is not None and art_path in artifact_sha_cache:
                     actual_sha = artifact_sha_cache[art_path]
                 else:
-                    actual_sha = _sha256_regular_file_nofollow(art_path)
+                    actual_sha = _sha256_regular_file_nofollow(art_path, root=_containing_root(art_path, artifacts_dir, evidence_dir, repo_root))
                     if artifact_sha_cache is not None:
                         artifact_sha_cache[art_path] = actual_sha
             except OSError as exc:
@@ -2407,7 +2465,7 @@ def check_candidate_manifest(
                     )
                 elif isinstance(art_sha, str) and HEX_64_RE.match(art_sha):
                     try:
-                        actual_sha = _sha256_regular_file_nofollow(resolved_art)
+                        actual_sha = _sha256_regular_file_nofollow(resolved_art, root=_containing_root(resolved_art, artifacts_dir, evidence_dir, repo_root))
                         artifact_sha_cache[resolved_art] = actual_sha
                     except OSError as exc:
                         errors.append(
@@ -2572,7 +2630,7 @@ def check_candidate_manifest(
             else:
                 srp_file = verified_artifact_paths[norm_srp]
                 try:
-                    srp_text = _read_text_bounded(srp_file, disallow_symlink=True)
+                    srp_text = _read_text_bounded(srp_file, disallow_symlink=True, root=_containing_root(srp_file, artifacts_dir, evidence_dir, repo_root))
                     expected_srp_sha = artifact_sha_cache.get(srp_file)
                     actual_srp_sha = hashlib.sha256(srp_text.encode("utf-8")).hexdigest()
                     if expected_srp_sha is not None and actual_srp_sha != expected_srp_sha:
@@ -4160,9 +4218,14 @@ def check_firmware_leak_guard(
             continue
 
         max_read_bytes = 16 * 1024 * 1024
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            with open(full_path, "rb", opener=lambda p, _f: os.open(p, open_flags)) as fh:
+            with open(
+                full_path,
+                "rb",
+                opener=lambda p, _f: _open_file_nofollow(
+                    Path(p), root=root_resolved, disallow_symlink=True
+                ),
+            ) as fh:
                 st = os.fstat(fh.fileno())
                 if not stat.S_ISREG(st.st_mode):
                     continue

@@ -493,6 +493,24 @@ style.level = "warn"
     let report2 = run_phase3_check(root2);
     assert!(!report2.passed);
     assert!(!report2.tools_workspace_hygiene.passed);
+    assert!(
+        report2
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("style") && v.contains("non-deny")),
+        "expected style non-deny violation in Fixture 2, got: {:?}",
+        report2.tools_workspace_hygiene.violations
+    );
+    assert!(
+        report2
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("tools/clippy.toml") && v.contains("std::collections::HashMap")),
+        "expected missing HashMap ban violation in Fixture 2, got: {:?}",
+        report2.tools_workspace_hygiene.violations
+    );
 
     // Fixture 3: unclosed single-quoted string in `members` array.
     let tmp3 = TempDir::new().unwrap();
@@ -505,6 +523,43 @@ style.level = "warn"
     .unwrap();
     let report3 = run_phase3_check(root3);
     assert!(!report3.tools_workspace_hygiene.passed);
+    assert!(
+        report3
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("tools/: no workspace crates found")),
+        "expected missing/invalid members violation in Fixture 3, got: {:?}",
+        report3.tools_workspace_hygiene.violations
+    );
+
+    // Fixture 4 (R1-P1-1): conflicting `disallowed_types = "deny"` and `disallowed-types = "allow"`.
+    let tmp4 = TempDir::new().unwrap();
+    let root4 = tmp4.path();
+    fs::create_dir_all(root4.join("tools")).unwrap();
+    fs::write(
+        root4.join("tools/Cargo.toml"),
+        r#"
+[workspace]
+members = []
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed-types = "allow"
+"#,
+    )
+    .unwrap();
+    let report4 = run_phase3_check(root4);
+    assert!(!report4.tools_workspace_hygiene.passed);
+    assert!(
+        report4
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("disallowed_types") && v.contains("non-deny")),
+        "expected conflicting disallowed_types non-deny violation in Fixture 4, got: {:?}",
+        report4.tools_workspace_hygiene.violations
+    );
 }
 
 #[cfg(unix)]

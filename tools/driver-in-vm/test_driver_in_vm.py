@@ -973,33 +973,39 @@ class CausalVmRestoreTests(unittest.TestCase):
         import gc
         import subprocess
         import sys
+        import warnings
 
-        out = RUNNER._decompress_cmd_bounded(
-            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok')"],
-            pathlib.Path("/dev/null"),
-            max_bytes=16,
-            timeout_s=5.0,
-        )
-        self.assertEqual(out, b"ok")
-        gc.collect()
-
-        with self.assertRaisesRegex(RuntimeError, "safety bound"):
-            RUNNER._decompress_cmd_bounded(
-                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 64)"],
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            out = RUNNER._decompress_cmd_bounded(
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok')"],
                 pathlib.Path("/dev/null"),
                 max_bytes=16,
                 timeout_s=5.0,
             )
-        gc.collect()
+            self.assertEqual(out, b"ok")
+            gc.collect()
 
-        with self.assertRaises(subprocess.TimeoutExpired):
-            RUNNER._decompress_cmd_bounded(
-                [sys.executable, "-c", "import time; time.sleep(5)"],
-                pathlib.Path("/dev/null"),
-                max_bytes=16,
-                timeout_s=0.2,
-            )
-        gc.collect()
+            with self.assertRaisesRegex(RuntimeError, "safety bound"):
+                RUNNER._decompress_cmd_bounded(
+                    [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 64)"],
+                    pathlib.Path("/dev/null"),
+                    max_bytes=16,
+                    timeout_s=5.0,
+                )
+            gc.collect()
+
+            with self.assertRaises(subprocess.TimeoutExpired):
+                RUNNER._decompress_cmd_bounded(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    pathlib.Path("/dev/null"),
+                    max_bytes=16,
+                    timeout_s=0.2,
+                )
+            gc.collect()
+
+        res_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(res_warnings, [], f"unexpected ResourceWarning(s): {res_warnings}")
 
 
 if __name__ == "__main__":

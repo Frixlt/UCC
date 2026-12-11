@@ -1958,7 +1958,8 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
         self.assertEqual(resolved, "a" * 40)
         self.assertEqual(len(captured), 1)
         self.assertIn("-c", captured[0])
-        self.assertIn("safe.directory=/tmp/fake-repo", captured[0])
+        expected_dir = str(Path("/tmp/fake-repo").resolve())
+        self.assertIn(f"safe.directory={expected_dir}", captured[0])
 
 
 
