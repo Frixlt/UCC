@@ -1023,7 +1023,8 @@ impl LiveUccdBackend {
             return false;
         }
         let prev_boot_mode = self.platform.read_mux_state().ok().map(|m| m.boot_mode);
-        let prev_pending = self.lock_mutex(&self.pending_mux_boot_mode).map(|p| p.mode);
+        let prev_pending_change = *self.lock_mutex(&self.pending_mux_boot_mode);
+        let prev_pending = prev_pending_change.map(|p| p.mode);
 
         match ucc_hardware::try_write_uniwill_oem_mux_mode(
             &self.sys_root,
@@ -1031,6 +1032,12 @@ impl LiveUccdBackend {
             prev_boot_mode,
             prev_pending,
         ) {
+            Ok(ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged)
+                if prev_pending_change
+                    .is_some_and(|p| p.cold_reboot_required && p.mode != parsed) =>
+            {
+                // Platform backend has a different mode staged; fall through so ACPI/SMM is updated.
+            }
             Ok(
                 outcome @ (ucc_hardware::UniwillOemMuxWriteOutcome::Written
                 | ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged),

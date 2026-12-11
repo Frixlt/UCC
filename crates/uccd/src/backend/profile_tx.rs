@@ -1192,7 +1192,7 @@ impl LiveUccdBackend {
         };
         undo.cpu_rollback = cpu_res.rollback;
         let mut cpu_fully_applied = cpu_res.fully_applied;
-        let post_phase1_cpu_seq = pre_phase1_cpu_seq.wrapping_add(2);
+        let post_phase1_cpu_seq = pre_phase1_cpu_seq.wrapping_add(cpu_res.own_write_seq_bumps);
 
         if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
             return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
@@ -1901,12 +1901,13 @@ impl LiveUccdBackend {
             undo.pre_kb_direct_commit_seq = self.kb_direct_commit_seq.load(Ordering::SeqCst);
             match self.apply_profile_keyboard(committed_profile, Some(tx_id), allow_during_resume) {
                 Ok((applied, snap)) => {
+                    let recorded_baseline = snap.is_some();
                     if let Some(s) = snap {
                         undo.prev_kb = Some(s);
                     }
                     undo.wrote_kb = applied;
                     if applied {
-                        kb_own_writes = 2;
+                        kb_own_writes = if recorded_baseline { 3 } else { 2 };
                     }
                 }
                 Err((wrote_hw, snap)) => {

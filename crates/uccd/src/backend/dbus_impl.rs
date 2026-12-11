@@ -1894,6 +1894,7 @@ impl UccdBackend for LiveUccdBackend {
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let mut updated_active_after_delete: Option<(UccProfile, u64)> = None;
+        let unique_removed_name: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
         let deleted = self
             .update_settings_with_commit(
                 |s| {
@@ -1902,27 +1903,60 @@ impl UccdBackend for LiveUccdBackend {
                     {
                         return None;
                     }
-                    s.custom_keyboard_profiles
+                    let removed = s
+                        .custom_keyboard_profiles
                         .as_mut()
                         .and_then(|m| m.remove(id))?;
+                    let trimmed_name = removed.name.trim();
+                    let name_still_present = !trimmed_name.is_empty()
+                        && s.custom_keyboard_profiles.as_ref().is_some_and(|m| {
+                            m.values()
+                                .any(|e| e.name.trim().eq_ignore_ascii_case(trimmed_name))
+                        });
+                    let removed_name = (!trimmed_name.is_empty() && !name_still_present)
+                        .then(|| trimmed_name.to_string());
+                    let matches_removed = |val: &str| {
+                        let t = val.trim();
+                        t == id
+                            || removed_name
+                                .as_deref()
+                                .is_some_and(|n| t.eq_ignore_ascii_case(n))
+                    };
                     for prof in s.profiles.values_mut() {
-                        if prof.selected_keyboard_profile.as_deref().map(str::trim) == Some(id) {
+                        if prof
+                            .selected_keyboard_profile
+                            .as_deref()
+                            .is_some_and(matches_removed)
+                        {
                             prof.selected_keyboard_profile = None;
                         }
-                        if prof.keyboard.keyboard_profile_id.trim() == id {
+                        if matches_removed(&prof.keyboard.keyboard_profile_id) {
                             prof.keyboard.keyboard_profile_id.clear();
                         }
                     }
+                    *unique_removed_name.borrow_mut() = removed_name;
                     Some(())
                 },
                 || {
+                    let removed_name = unique_removed_name.borrow();
+                    let matches_removed = |val: &str| {
+                        let t = val.trim();
+                        t == id
+                            || removed_name
+                                .as_deref()
+                                .is_some_and(|n| t.eq_ignore_ascii_case(n))
+                    };
                     let mut active = self.write_rw(&self.active_profile);
                     let mut active_changed = false;
-                    if active.selected_keyboard_profile.as_deref().map(str::trim) == Some(id) {
+                    if active
+                        .selected_keyboard_profile
+                        .as_deref()
+                        .is_some_and(matches_removed)
+                    {
                         active.selected_keyboard_profile = None;
                         active_changed = true;
                     }
-                    if active.keyboard.keyboard_profile_id.trim() == id {
+                    if matches_removed(&active.keyboard.keyboard_profile_id) {
                         active.keyboard.keyboard_profile_id.clear();
                         active_changed = true;
                     }
@@ -3610,7 +3644,7 @@ impl LiveUccdBackend {
                             allow_during_resume,
                         );
                     }
-                    let Some((committed_phys_src, wc_connected, dec_revision, policy_json)) = ({
+                    let Some((committed_phys_src, wc_connected, dec_revision)) = ({
                         let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                         let still_allowed = if allow_during_resume {
                             self.allows_runtime_resume_reconcile()
@@ -3626,8 +3660,8 @@ impl LiveUccdBackend {
                             return false;
                         }
                         let committed_phys_src = self.detect_physical_power_source();
-                        let wc_connected = self.water_cooler_connected.load(Ordering::SeqCst);
                         let dec = self.current_decision_state_for(committed_phys_src);
+                        let wc_connected = dec.water_cooler_connected;
                         let apply_state = dec.profile_state.as_str().to_string();
                         let phys_fallback = dec.effective.as_str().to_string();
                         let target_profile = {
@@ -3676,11 +3710,7 @@ impl LiveUccdBackend {
                                 Some((&self.profile_commit_epoch, commit_epoch)),
                             );
                         self.emit_profile_changed(&committed);
-                        let policy_json = self
-                            .current_decision_for(committed_phys_src)
-                            .status
-                            .to_string();
-                        Some((committed_phys_src, wc_connected, dec.revision, policy_json))
+                        Some((committed_phys_src, wc_connected, dec.revision))
                     }) else {
                         return false;
                     };
@@ -3691,11 +3721,20 @@ impl LiveUccdBackend {
                         if policy_guard.revision() == dec_revision
                             && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
                         {
-                            *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
-                            drop(policy_guard);
-                            self.emit_signal(DbusSignalEvent::PowerPolicyChanged {
-                                json: policy_json,
-                            });
+                            let policy_json = policy_guard
+                                .evaluate(committed_phys_src, wc_connected)
+                                .status
+                                .to_string();
+                            let mut last = self.lock_mutex(&self.last_policy_json);
+                            let had_prev = last.is_some();
+                            if last.as_deref() != Some(policy_json.as_str()) {
+                                *last = Some(policy_json.clone());
+                                if had_prev {
+                                    self.emit_signal(DbusSignalEvent::PowerPolicyChanged {
+                                        json: policy_json,
+                                    });
+                                }
+                            }
                         }
                     }
                     if self.facade.needs_temp_fan_curves_reconcile() {
@@ -3703,7 +3742,11 @@ impl LiveUccdBackend {
                     }
                     return true;
                 }
-                return self.reconcile_power_state_checked(true, allow_during_resume);
+                let applied = self.reconcile_power_state_checked(true, allow_during_resume);
+                if applied && self.facade.needs_temp_fan_curves_reconcile() {
+                    self.notify_power_event();
+                }
+                return applied;
             }
             for _ in 0..3 {
                 if !from_lease && self.facade.active_temp_profile_lease_target().is_some() {

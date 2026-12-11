@@ -1934,7 +1934,12 @@ impl UccdFacade {
         let report = self.lifecycle.shutdown(Arc::clone(&port));
         let ran_fans_auto = port.ran_fans_auto();
         let ran_p0_port = port.ran_p0_port();
-        let panicked = port.panicked();
+        let panicked = port.panicked()
+            || report.errors.iter().any(|e| {
+                e.ends_with("platform P0 callback panicked")
+                    || e.ends_with(": panicked")
+                    || e == "shutdown panicked before completion"
+            });
         if !(report.pwup_ok && report.mode_enable_ok && report.fans_auto_ok) {
             tracing::warn!(
                 pwup_ok = report.pwup_ok,

@@ -1422,11 +1422,19 @@ impl LiveUccdBackend {
                     && self.water_cooler_enabled.load(Ordering::SeqCst)
                 {
                     let watchdog_fenced = self.thermal_watchdog_fenced.load(Ordering::SeqCst);
-                    if (!epoch_invalidated() && self.allows_runtime_mutation()) || watchdog_fenced {
-                        // R7-P1 #2: While P0 watchdog-fenced, force failsafe `0` inside the
-                        // cooler lock so `apply_profile_temperature` can never clear
-                        // `overheat_override` or enqueue normal/quiet curves.
-                        let effective_temp = if watchdog_fenced { 0 } else { max_temp };
+                    let thermal_blocked = self.facade.is_manual_thermal_override_blocked();
+                    if (!epoch_invalidated() && self.allows_runtime_mutation())
+                        || watchdog_fenced
+                        || thermal_blocked
+                    {
+                        // R7-P1 #2 / R23-R7-01: While P0 watchdog-fenced or thermally overridden,
+                        // force failsafe `0` inside the cooler lock so a concurrent tick can never
+                        // clear `overheat_override` or enqueue normal/quiet curves.
+                        let effective_temp = if watchdog_fenced || thermal_blocked {
+                            0
+                        } else {
+                            max_temp
+                        };
                         let _ = cooler.apply_profile_temperature(&fan_profile, effective_temp);
                     }
                 }
@@ -2630,7 +2638,6 @@ impl LiveUccdBackend {
             return;
         }
         if !enabled && self.water_cooler_connected.load(Ordering::SeqCst) {
-            self.pwup_disable_pending.store(false, Ordering::SeqCst);
             return;
         }
         let mut completed = false;
@@ -2676,7 +2683,9 @@ impl LiveUccdBackend {
                 match self.platform.set_pwup(enabled, level) {
                     Ok(()) => {
                         completed = true;
-                        self.pwup_disable_pending.store(false, Ordering::SeqCst);
+                        let still_connected = self.water_cooler_connected.load(Ordering::SeqCst);
+                        self.pwup_disable_pending
+                            .store(enabled && !still_connected, Ordering::SeqCst);
                         self.invalidate_nvml_power_caches();
                         debug!(
                             enabled,
@@ -2742,6 +2751,22 @@ impl LiveUccdBackend {
         let _ = cooler.flush_ready(&sink, now);
         sink.packets()
     }
+
+    /// Atomically checks `is_overheat_override_active()` and drains emergency failsafe packets
+    /// under a single `cooler_controller` lock acquisition (`R23-R7-04`).
+    fn drain_emergency_cooler_commands(&self) -> Vec<[u8; 8]> {
+        let now = self.clock.now();
+        let mut cooler = self.lock_mutex(&self.cooler_controller);
+        if !cooler.is_overheat_override_active() || cooler.pending_len() == 0 {
+            return Vec::new();
+        }
+        let sink = MockBleTransport::new(true);
+        let _ = cooler.flush_ready(&sink, now);
+        sink.packets()
+            .into_iter()
+            .filter(is_emergency_wc_packet)
+            .collect()
+    }
 }
 
 async fn sync_wc_power_and_targets(backend: &Arc<LiveUccdBackend>, replay_targets: bool) {
@@ -2773,6 +2798,9 @@ async fn sync_wc_pwup_blocking(backend: &Arc<LiveUccdBackend>, enabled: bool) {
     })
     .await
     {
+        if !enabled && !backend.water_cooler_connected.load(Ordering::SeqCst) {
+            backend.pwup_disable_pending.store(true, Ordering::SeqCst);
+        }
         warn!(
             enabled,
             "sync_water_cooler_pwup blocking task failed: {err}"
@@ -3018,23 +3046,14 @@ pub async fn run_water_cooler_ble_loop(
 
                 let allow_runtime = backend.allows_runtime_mutation()
                     && !backend.facade.is_profile_journal_blocked();
-                let emergency_admit = backend
-                    .lock_mutex(&backend.cooler_controller)
-                    .is_overheat_override_active();
                 let packets = if allow_runtime {
                     backend.drain_cooler_commands()
-                } else if emergency_admit {
-                    // R7-P1 #2 / R21-R7-02: While P0 watchdog-fenced or thermally overridden
-                    // without runtime mutation admission (e.g. journal-blocked during overheat),
-                    // admit only emergency failsafe packets (100% fan / 11V pump) so stale
-                    // normal/quiet/RGB packets cannot slip through.
-                    backend
-                        .drain_cooler_commands()
-                        .into_iter()
-                        .filter(is_emergency_wc_packet)
-                        .collect()
                 } else {
-                    Vec::new()
+                    // R7-P1 #2 / R21-R7-02 / R23-R7-04: Without runtime mutation admission
+                    // (e.g. watchdog-fenced or journal-blocked during overheat), atomically verify
+                    // `is_overheat_override_active()` under the same `cooler_controller` lock and
+                    // admit only emergency failsafe packets (100% fan / 11V pump).
+                    backend.drain_emergency_cooler_commands()
                 };
                 let mut failed = false;
                 let mut aborted = false;

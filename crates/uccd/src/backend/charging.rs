@@ -119,6 +119,9 @@ impl ChargingRollback {
         self.type_op_seq = later.type_op_seq.or(self.type_op_seq);
         self.profile_op_seq = later.profile_op_seq.or(self.profile_op_seq);
         self.priority_op_seq = later.priority_op_seq.or(self.priority_op_seq);
+        self.own_write_seq_bumps = self
+            .own_write_seq_bumps
+            .wrapping_add(later.own_write_seq_bumps);
     }
 
     pub(super) fn committed_op_seqs(&self) -> super::CommittedChargingOpSeqs {
@@ -2721,14 +2724,58 @@ impl LiveUccdBackend {
                                                 ))
                                             } else {
                                                 let reapplied = if !start_sup && !end_sup {
-                                                    self.restore_charge_pair_hardware(
-                                                        &start_path,
-                                                        &end_path,
-                                                        start,
-                                                        end,
-                                                        raise_end_first,
-                                                        false,
-                                                    )
+                                                    let pair_ok = self
+                                                        .restore_charge_pair_hardware(
+                                                            &start_path,
+                                                            &end_path,
+                                                            start,
+                                                            end,
+                                                            raise_end_first,
+                                                            false,
+                                                        );
+                                                    let start_sup_after =
+                                                        start_seq_ctl.seq.load(Ordering::SeqCst)
+                                                            != my_start_seq;
+                                                    let end_sup_after =
+                                                        end_seq_ctl.seq.load(Ordering::SeqCst)
+                                                            != my_end_seq;
+                                                    if !start_sup_after && !end_sup_after {
+                                                        pair_ok
+                                                    } else {
+                                                        let start_ok = if start_sup_after {
+                                                            self.reconcile_charging_u8_to_committed(
+                                                                &start_path,
+                                                                true,
+                                                                start,
+                                                                Some(my_start_seq),
+                                                            )
+                                                        } else {
+                                                            self.sysfs
+                                                                .read(&start_path)
+                                                                .ok()
+                                                                .and_then(|v| {
+                                                                    v.trim().parse::<u8>().ok()
+                                                                })
+                                                                == Some(start)
+                                                        };
+                                                        let end_ok = if end_sup_after {
+                                                            self.reconcile_charging_u8_to_committed(
+                                                                &end_path,
+                                                                false,
+                                                                end,
+                                                                Some(my_end_seq),
+                                                            )
+                                                        } else {
+                                                            self.sysfs
+                                                                .read(&end_path)
+                                                                .ok()
+                                                                .and_then(|v| {
+                                                                    v.trim().parse::<u8>().ok()
+                                                                })
+                                                                == Some(end)
+                                                        };
+                                                        start_ok && end_ok
+                                                    }
                                                 } else if !start_sup {
                                                     let peer_ok = self
                                                         .sysfs
@@ -2862,7 +2909,11 @@ impl LiveUccdBackend {
                 let eff_prev_ec = _ec_baseline_guards
                     .as_ref()
                     .map(|((_, ps), (_, pe))| (*ps, *pe));
-                match self.platform.set_charge_thresholds(start, end) {
+                let pre_ec_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
+                self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+                let ec_set_res = self.platform.set_charge_thresholds(start, end);
+                self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+                match ec_set_res {
                     Err(ucc_hardware::PlatformError::Unsupported(msg)) => Err(
                         ActionError::non_retryable(ActionErrorCode::CapabilityUnavailable, msg),
                     ),
@@ -2919,19 +2970,23 @@ impl LiveUccdBackend {
                             let end_sup = end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
                             if start_sup != end_sup {
                                 let restored = if let Some((prev_start, prev_end)) = eff_prev_ec {
-                                    let (cur_s, cur_e) = self
-                                        .platform
-                                        .read_charge_thresholds()
-                                        .unwrap_or((start, end));
-                                    let (rb_s, rb_e) = if !start_sup {
-                                        (prev_start, cur_e)
-                                    } else {
-                                        (cur_s, prev_end)
-                                    };
-                                    if rb_s < rb_e {
-                                        self.restore_ec_charge_pair_hardware(rb_s, rb_e)
-                                    } else if cur_s == start && cur_e == end {
-                                        self.restore_ec_charge_pair_hardware(prev_start, prev_end)
+                                    if let Ok((cur_s, cur_e)) =
+                                        self.platform.read_charge_thresholds()
+                                    {
+                                        let (rb_s, rb_e) = if !start_sup {
+                                            (prev_start, cur_e)
+                                        } else {
+                                            (cur_s, prev_end)
+                                        };
+                                        if rb_s < rb_e {
+                                            self.restore_ec_charge_pair_hardware(rb_s, rb_e)
+                                        } else if cur_s == start && cur_e == end {
+                                            self.restore_ec_charge_pair_hardware(
+                                                prev_start, prev_end,
+                                            )
+                                        } else {
+                                            false
+                                        }
                                     } else {
                                         false
                                     }
@@ -2983,21 +3038,23 @@ impl LiveUccdBackend {
                                 if start_sup != end_sup {
                                     let restored = if let Some((prev_start, prev_end)) = eff_prev_ec
                                     {
-                                        let (cur_s, cur_e) = self
-                                            .platform
-                                            .read_charge_thresholds()
-                                            .unwrap_or((start, end));
-                                        let (rb_s, rb_e) = if !start_sup {
-                                            (prev_start, cur_e)
-                                        } else {
-                                            (cur_s, prev_end)
-                                        };
-                                        if rb_s < rb_e {
-                                            self.restore_ec_charge_pair_hardware(rb_s, rb_e)
-                                        } else if cur_s == start && cur_e == end {
-                                            self.restore_ec_charge_pair_hardware(
-                                                prev_start, prev_end,
-                                            )
+                                        if let Ok((cur_s, cur_e)) =
+                                            self.platform.read_charge_thresholds()
+                                        {
+                                            let (rb_s, rb_e) = if !start_sup {
+                                                (prev_start, cur_e)
+                                            } else {
+                                                (cur_s, prev_end)
+                                            };
+                                            if rb_s < rb_e {
+                                                self.restore_ec_charge_pair_hardware(rb_s, rb_e)
+                                            } else if cur_s == start && cur_e == end {
+                                                self.restore_ec_charge_pair_hardware(
+                                                    prev_start, prev_end,
+                                                )
+                                            } else {
+                                                false
+                                            }
                                         } else {
                                             false
                                         }
@@ -3042,10 +3099,57 @@ impl LiveUccdBackend {
                                     "charge threshold settings durability uncertain",
                                 ))
                             } else {
-                                Ok(serde_json::json!({
-                                    "start_percent": start,
-                                    "end_percent": end,
-                                }))
+                                let expected_post_ec_seq = pre_ec_write_seq.wrapping_add(2);
+                                if self.charging_write_seq.load(Ordering::SeqCst)
+                                    != expected_post_ec_seq
+                                {
+                                    let start_sup =
+                                        start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
+                                    let end_sup =
+                                        end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
+                                    if !start_sup
+                                        && !end_sup
+                                        && !self.write_aborted_by_shutdown()
+                                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                                        && !self.facade.is_profile_journal_blocked()
+                                    {
+                                        if !self.allows_runtime_mutation() {
+                                            degraded_rollback = Some(
+                                                "EC charge threshold pair drift re-apply blocked by lifecycle",
+                                            );
+                                            Err(ActionError::retryable(
+                                                ActionErrorCode::HardwareUnavailable,
+                                                "EC charge threshold pair drift re-apply blocked by lifecycle",
+                                            ))
+                                        } else if !self.restore_ec_charge_pair_hardware(start, end)
+                                            && !self.write_aborted_by_shutdown()
+                                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                                        {
+                                            degraded_rollback = Some(
+                                                "EC charge threshold pair drift re-apply failed",
+                                            );
+                                            Err(ActionError::retryable(
+                                                ActionErrorCode::HardwareUnavailable,
+                                                "EC charge threshold pair drift re-apply failed",
+                                            ))
+                                        } else {
+                                            Ok(serde_json::json!({
+                                                "start_percent": start,
+                                                "end_percent": end,
+                                            }))
+                                        }
+                                    } else {
+                                        Ok(serde_json::json!({
+                                            "start_percent": start,
+                                            "end_percent": end,
+                                        }))
+                                    }
+                                } else {
+                                    Ok(serde_json::json!({
+                                        "start_percent": start,
+                                        "end_percent": end,
+                                    }))
+                                }
                             }
                         }
                     }
@@ -3157,11 +3261,10 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        if self
-            .platform
-            .set_charge_thresholds(prev_start, prev_end)
-            .is_err()
-        {
+        self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+        let res = self.platform.set_charge_thresholds(prev_start, prev_end);
+        self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+        if res.is_err() {
             return false;
         }
         match self.platform.read_charge_thresholds() {

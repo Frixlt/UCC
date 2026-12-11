@@ -511,6 +511,7 @@ pub(super) enum ApplyOutcome {
 pub(super) struct CpuApplyResult {
     pub(super) rollback: Vec<(PathBuf, String)>,
     pub(super) fully_applied: bool,
+    pub(super) own_write_seq_bumps: u64,
 }
 
 pub(super) type SystemInfoStaticCache = (
@@ -3203,39 +3204,116 @@ impl LiveUccdBackend {
         }
         #[cfg(not(windows))]
         {
-            match std::fs::symlink_metadata(parent) {
-                Ok(meta) => {
-                    if meta.file_type().is_dir() {
-                        return Ok(());
+            use std::path::Component;
+            let (mut cur, rel_path) = match parent.strip_prefix(&self.sys_root) {
+                Ok(rel) => (self.sys_root.clone(), rel),
+                Err(_) => (PathBuf::new(), parent),
+            };
+            let components: Vec<Component<'_>> = rel_path.components().collect();
+            if components.iter().any(|c| matches!(c, Component::ParentDir)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to traverse parent-directory component in {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            let last_normal_idx = components
+                .iter()
+                .rposition(|c| matches!(c, Component::Normal(_)));
+            for (idx, comp) in components.into_iter().enumerate() {
+                match comp {
+                    Component::Prefix(_) | Component::RootDir => {
+                        cur.push(comp);
                     }
+                    Component::CurDir => {}
+                    Component::ParentDir => unreachable!(),
+                    Component::Normal(_) => {
+                        cur.push(comp);
+                        let is_leaf = Some(idx) == last_normal_idx;
+                        match std::fs::symlink_metadata(&cur) {
+                            Ok(meta) => {
+                                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidInput,
+                                        format!(
+                                            "Transaction journal parent component {} is a symlink or non-directory",
+                                            cur.display()
+                                        ),
+                                    ));
+                                }
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                let mut builder = std::fs::DirBuilder::new();
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::DirBuilderExt;
+                                    builder.mode(if is_leaf { 0o700 } else { 0o755 });
+                                }
+                                match builder.create(&cur) {
+                                    Ok(()) => {}
+                                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                                    Err(e) => return Err(e),
+                                }
+                                let meta = std::fs::symlink_metadata(&cur)?;
+                                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidInput,
+                                        format!(
+                                            "Transaction journal parent component {} is a symlink or non-directory",
+                                            cur.display()
+                                        ),
+                                    ));
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+            }
+            #[cfg(unix)]
+            {
+                use nix::libc;
+                use nix::sys::stat::{fchmod, fstat, Mode};
+                use nix::unistd::geteuid;
+                use std::os::unix::fs::OpenOptionsExt;
+
+                let dir_file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(parent)?;
+                let owner_uid = geteuid().as_raw();
+                let mut st = fstat(&dir_file).map_err(std::io::Error::from)?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                    || st.st_uid != owner_uid
+                    || (st.st_mode & 0o022) != 0
+                {
                     return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
+                        std::io::ErrorKind::PermissionDenied,
                         format!(
-                            "Transaction journal parent {} is a symlink or non-directory",
+                            "Unsafe transaction journal parent directory {}",
                             parent.display()
                         ),
                     ));
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(parent)?;
-            let meta = std::fs::symlink_metadata(parent)?;
-            if !meta.file_type().is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "Transaction journal parent {} is a symlink or non-directory",
-                        parent.display()
-                    ),
-                ));
+                if (st.st_mode & 0o077) != 0 {
+                    fchmod(&dir_file, Mode::from_bits_truncate(0o700))
+                        .map_err(std::io::Error::from)?;
+                    st = fstat(&dir_file).map_err(std::io::Error::from)?;
+                    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                        || st.st_uid != owner_uid
+                        || (st.st_mode & 0o077) != 0
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "Unsafe transaction journal parent directory {}",
+                                parent.display()
+                            ),
+                        ));
+                    }
+                }
             }
             Ok(())
         }

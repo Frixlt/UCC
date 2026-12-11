@@ -453,6 +453,7 @@ impl LiveUccdBackend {
             return Ok(CpuApplyResult {
                 rollback: Vec::new(),
                 fully_applied: true,
+                own_write_seq_bumps: 0,
             });
         }
         let enabled = self
@@ -463,6 +464,7 @@ impl LiveUccdBackend {
             return Ok(CpuApplyResult {
                 rollback: Vec::new(),
                 fully_applied: true,
+                own_write_seq_bumps: 0,
             });
         }
 
@@ -476,6 +478,7 @@ impl LiveUccdBackend {
             return Ok(CpuApplyResult {
                 rollback: Vec::new(),
                 fully_applied: true,
+                own_write_seq_bumps: 0,
             });
         }
 
@@ -835,6 +838,7 @@ impl LiveUccdBackend {
                 Ok(CpuApplyResult {
                     rollback,
                     fully_applied,
+                    own_write_seq_bumps: 2,
                 })
             }
             Err(err) => {
