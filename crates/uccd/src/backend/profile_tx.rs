@@ -1191,6 +1191,9 @@ impl LiveUccdBackend {
             }
         };
         undo.cpu_rollback = cpu_res.rollback;
+        let mut cpu_managed_paths = cpu_res.managed_paths;
+        let mut restored_unmanaged_cpu_paths: std::collections::HashSet<std::path::PathBuf> =
+            std::collections::HashSet::new();
         let mut cpu_fully_applied = cpu_res.fully_applied;
         let post_phase1_cpu_seq = pre_phase1_cpu_seq.wrapping_add(cpu_res.own_write_seq_bumps);
 
@@ -2371,10 +2374,12 @@ impl LiveUccdBackend {
             ) {
                 return outcome;
             }
-            if self.cpu_write_seq.load(Ordering::SeqCst) != post_phase1_cpu_seq {
+            let cpu_seq_drifted = self.cpu_write_seq.load(Ordering::SeqCst) != post_phase1_cpu_seq;
+            if cpu_seq_drifted {
                 match self.apply_cpu_settings_deferred_rollback(profile, Some(tx_id)) {
                     Ok(res) => {
                         cpu_fully_applied = res.fully_applied;
+                        cpu_managed_paths.extend(res.managed_paths);
                         for (path, prev) in res.rollback {
                             if !undo.cpu_rollback.iter().any(|(p, _)| p == &path) {
                                 undo.cpu_rollback.push((path, prev));
@@ -2391,6 +2396,47 @@ impl LiveUccdBackend {
                             profile_id = %profile.id,
                             error = %err,
                             "Phase 3 CPU re-verification failed; rolling back under hw_reconcile_lock"
+                        );
+                        return self.rollback_phase3_error_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        );
+                    }
+                }
+            }
+            if cpu_seq_drifted || has_other_in_flight_tx {
+                let unmanaged_restores: Vec<(std::path::PathBuf, String)> = {
+                    let inflight = self.lock_mutex(&self.in_flight_cpu_baselines);
+                    let mut earliest: std::collections::HashMap<std::path::PathBuf, (u64, String)> =
+                        std::collections::HashMap::new();
+                    for (id, path, prev) in inflight.iter() {
+                        if *id != tx_id && !cpu_managed_paths.contains(path) {
+                            earliest
+                                .entry(path.clone())
+                                .and_modify(|cur| {
+                                    if *id < cur.0 {
+                                        *cur = (*id, prev.clone());
+                                    }
+                                })
+                                .or_insert_with(|| (*id, prev.clone()));
+                        }
+                    }
+                    earliest
+                        .into_iter()
+                        .map(|(path, (_, prev))| (path, prev))
+                        .collect()
+                };
+                if !unmanaged_restores.is_empty() {
+                    for (path, _) in &unmanaged_restores {
+                        restored_unmanaged_cpu_paths.insert(path.clone());
+                    }
+                    if !self.rollback_cpu_writes(unmanaged_restores) {
+                        warn!(
+                            profile_id = %profile.id,
+                            "Phase 3 unmanaged CPU baseline restoration failed; rolling back under hw_reconcile_lock"
                         );
                         return self.rollback_phase3_error_locked(
                             allow_during_resume,
@@ -3413,6 +3459,19 @@ impl LiveUccdBackend {
             } else {
                 None
             };
+            self.prune_managed_in_flight_charging_baselines(committed_profile, tx_id);
+            {
+                let mut inflight = self.lock_mutex(&self.in_flight_cpu_baselines);
+                inflight.retain(|(id, path, _)| {
+                    *id != tx_id
+                        && !cpu_managed_paths.contains(path)
+                        && !restored_unmanaged_cpu_paths.contains(path)
+                });
+            }
+            // Drop this transaction's in-flight baseline entries BEFORE bumping
+            // `profile_commit_epoch` so a subsequent transaction starting at `new_epoch`
+            // never inherits this transaction's pre-commit baselines.
+            drop(_tx_guard);
             let new_epoch = self
                 .profile_commit_epoch
                 .fetch_add(1, Ordering::SeqCst)
@@ -3433,11 +3492,6 @@ impl LiveUccdBackend {
                     .map(super::charging::ChargingRollback::committed_op_seqs)
                     .unwrap_or_default(),
             });
-            self.prune_managed_in_flight_charging_baselines(committed_profile, tx_id);
-            {
-                let mut inflight = self.lock_mutex(&self.in_flight_cpu_baselines);
-                inflight.retain(|(id, _, _)| *id == tx_id);
-            }
             if undo.wrote_odm || rewrote_odm_in_phase3 {
                 self.invalidate_nvml_power_caches();
             }
@@ -3491,7 +3545,6 @@ impl LiveUccdBackend {
                 tx_committed_active_rev,
                 &guard,
             );
-            drop(_tx_guard);
         }
         let _ = self.tick_fans_once();
         ApplyOutcome::Committed

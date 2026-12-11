@@ -545,6 +545,7 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return Ok(CpuApplyResult {
                 rollback: Vec::new(),
+                managed_paths: HashSet::new(),
                 fully_applied: true,
                 own_write_seq_bumps: 0,
             });
@@ -556,6 +557,7 @@ impl LiveUccdBackend {
         if !enabled {
             return Ok(CpuApplyResult {
                 rollback: Vec::new(),
+                managed_paths: HashSet::new(),
                 fully_applied: true,
                 own_write_seq_bumps: 0,
             });
@@ -570,6 +572,7 @@ impl LiveUccdBackend {
         if all_cpus.is_empty() {
             return Ok(CpuApplyResult {
                 rollback: Vec::new(),
+                managed_paths: HashSet::new(),
                 fully_applied: true,
                 own_write_seq_bumps: 0,
             });
@@ -614,6 +617,7 @@ impl LiveUccdBackend {
         self.capture_initial_cpu_defaults();
         let cpu_root = self.sys_root.join("sys/devices/system/cpu");
         let mut rollback: Vec<(PathBuf, String)> = Vec::new();
+        let mut managed_paths: HashSet<PathBuf> = HashSet::new();
         let mut fully_applied = true;
         self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
         let res = (|| -> Result<(), String> {
@@ -621,6 +625,9 @@ impl LiveUccdBackend {
             for (id, dir) in &all_cpus {
                 if *id > 0 && desired_online.contains(id) {
                     let online_path = dir.join("online");
+                    if self.sysfs.exists(&online_path) {
+                        managed_paths.insert(online_path.clone());
+                    }
                     if self.sysfs.read(&online_path).is_ok_and(|v| v.trim() != "1") {
                         self.write_cpu_with_rollback_checked(
                             &online_path,
@@ -636,6 +643,7 @@ impl LiveUccdBackend {
             // 2. Apply turbo / boost / HWP flags (Intel + AMD).
             let no_turbo_path = cpu_root.join("intel_pstate/no_turbo");
             if self.sysfs.exists(&no_turbo_path) {
+                managed_paths.insert(no_turbo_path.clone());
                 self.write_cpu_with_rollback_checked(
                     &no_turbo_path,
                     if cpu.no_turbo { "1" } else { "0" },
@@ -646,6 +654,7 @@ impl LiveUccdBackend {
             }
             let amd_boost_path = cpu_root.join("cpufreq/boost");
             if self.sysfs.exists(&amd_boost_path) {
+                managed_paths.insert(amd_boost_path.clone());
                 self.write_cpu_with_rollback_checked(
                     &amd_boost_path,
                     if cpu.no_turbo { "0" } else { "1" },
@@ -656,6 +665,7 @@ impl LiveUccdBackend {
             }
             let hwp_path = cpu_root.join("intel_pstate/hwp_dynamic_boost");
             if self.sysfs.exists(&hwp_path) {
+                managed_paths.insert(hwp_path.clone());
                 self.write_cpu_with_rollback_checked(
                     &hwp_path,
                     if cpu.hwp_dynamic_boost { "1" } else { "0" },
@@ -685,11 +695,22 @@ impl LiveUccdBackend {
                 } else {
                     None
                 };
+                // Record the pre-transaction EPP baseline *before* writing `scaling_governor`,
+                // because switching to `"performance"` implicitly mutates EPP in the kernel.
+                let resolved_pre_gov_epp = if apply_gov {
+                    pre_gov_epp
+                        .as_deref()
+                        .map(|orig| self.record_in_flight_cpu_baseline(tx_id, &epp_path, orig))
+                } else {
+                    None
+                };
                 let mut gov_changed = false;
                 if apply_gov {
+                    let gov_path = cpufreq.join("scaling_governor");
+                    managed_paths.insert(gov_path.clone());
                     let prev_rb_len = rollback.len();
                     self.write_cpu_with_rollback_checked(
-                        &cpufreq.join("scaling_governor"),
+                        &gov_path,
                         &cpu.governor,
                         &mut rollback,
                         allow_during_shutdown_rollback,
@@ -698,11 +719,12 @@ impl LiveUccdBackend {
                     gov_changed = rollback.len() > prev_rb_len;
                 }
                 if apply_epp {
+                    managed_paths.insert(epp_path.clone());
                     if self.rollback_aborted()
                         || (!allow_during_shutdown_rollback && self.write_aborted_by_shutdown())
                     {
                         if gov_changed {
-                            if let Some(orig_epp) = pre_gov_epp {
+                            if let Some(orig_epp) = resolved_pre_gov_epp.or(pre_gov_epp) {
                                 rollback.push((epp_path, orig_epp));
                             }
                         }
@@ -715,7 +737,7 @@ impl LiveUccdBackend {
                                     && self.write_aborted_by_shutdown())
                             {
                                 if gov_changed {
-                                    if let Some(orig_epp) = pre_gov_epp {
+                                    if let Some(orig_epp) = resolved_pre_gov_epp.or(pre_gov_epp) {
                                         if orig_epp != prev_epp.trim() {
                                             rollback.push((epp_path, orig_epp));
                                         }
@@ -723,13 +745,17 @@ impl LiveUccdBackend {
                                 }
                                 return Err("Shutdown or suspend in progress".to_string());
                             }
-                            let baseline_epp_raw =
-                                pre_gov_epp.as_deref().unwrap_or_else(|| prev_epp.trim());
-                            let baseline_epp = self.record_in_flight_cpu_baseline(
-                                tx_id,
-                                &epp_path,
-                                baseline_epp_raw,
-                            );
+                            let baseline_epp = if let Some(resolved) = resolved_pre_gov_epp {
+                                resolved
+                            } else {
+                                let baseline_epp_raw =
+                                    pre_gov_epp.as_deref().unwrap_or_else(|| prev_epp.trim());
+                                self.record_in_flight_cpu_baseline(
+                                    tx_id,
+                                    &epp_path,
+                                    baseline_epp_raw,
+                                )
+                            };
                             // Intentionally still issue the sysfs write even when `prev_epp`
                             // matches the target so write faults (e.g. EIO) trigger full profile
                             // transaction rollback; no-op rollback entries are suppressed below.
@@ -778,7 +804,7 @@ impl LiveUccdBackend {
                         }
                         Err(e) => {
                             if gov_changed {
-                                if let Some(orig_epp) = pre_gov_epp {
+                                if let Some(orig_epp) = resolved_pre_gov_epp.or(pre_gov_epp) {
                                     rollback.push((epp_path.clone(), orig_epp));
                                 }
                             }
@@ -789,7 +815,7 @@ impl LiveUccdBackend {
                         }
                     }
                 } else if gov_changed {
-                    if let Some(orig_epp) = pre_gov_epp {
+                    if let Some(orig_epp) = resolved_pre_gov_epp.or(pre_gov_epp) {
                         if self
                             .sysfs
                             .read(&epp_path)
@@ -865,6 +891,13 @@ impl LiveUccdBackend {
                     _ => false,
                 };
 
+                if prev_min_raw.is_some() && target_min.is_some() {
+                    managed_paths.insert(min_path.clone());
+                }
+                if prev_max_raw.is_some() && target_max.is_some() {
+                    managed_paths.insert(max_path.clone());
+                }
+
                 if min_first {
                     if let (Some(prev_raw), Some(v)) = (prev_min_raw.as_deref(), target_min) {
                         if cur_min != Some(v) {
@@ -923,6 +956,7 @@ impl LiveUccdBackend {
                 if *id > 0 && !desired_online.contains(id) {
                     let online_path = dir.join("online");
                     if self.sysfs.exists(&online_path) {
+                        managed_paths.insert(online_path.clone());
                         self.write_cpu_with_rollback_checked(
                             &online_path,
                             "0",
@@ -945,6 +979,7 @@ impl LiveUccdBackend {
                 }
                 Ok(CpuApplyResult {
                     rollback,
+                    managed_paths,
                     fully_applied,
                     own_write_seq_bumps: 2,
                 })

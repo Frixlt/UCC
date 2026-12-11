@@ -1331,6 +1331,8 @@ impl UccdFacade {
                     } else if can_converge_status {
                         *st.transition_status = TransitionStatus::Converged;
                     }
+                }
+                if status_changed || committed_changed {
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
                 }
@@ -1589,11 +1591,14 @@ impl UccdFacade {
     /// Commits a state revision bump after a production hardware controller confirms execution.
     #[must_use]
     pub fn record_hardware_applied(&self, correlation_id: u64) -> ExecuteActionResponseDto {
+        let now_ns = self.clock.awake_now().as_nanos();
         let rev = self
             .state_store
             .try_commit_transition_result(None, |st| {
                 st.desired.revisions.profile_gen =
                     st.desired.revisions.profile_gen.saturating_add(1);
+                st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
                 Ok::<_, ()>(())
             })
             .map(|(rev, _, _)| rev)
@@ -2084,6 +2089,17 @@ impl UccdFacade {
     where
         FP: FnOnce() -> ucc_daemon_core::PersistOutcome,
     {
+        if self.is_profile_journal_blocked() {
+            return ucc_daemon_core::TxExecutionReport {
+                tx_id: 0,
+                outcome: ucc_contracts::TxOutcome::Unknown,
+                superseded: false,
+                durability_unknown: true,
+                mode_reapply_pending: true,
+                entries: Vec::new(),
+                detail: "Profile transaction blocked: journal durability unknown or unresolved recovery pending".to_string(),
+            };
+        }
         self.tx_engine.execute(req, persist_fn)
     }
 

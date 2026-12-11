@@ -515,6 +515,7 @@ pub(super) enum ApplyOutcome {
 
 pub(super) struct CpuApplyResult {
     pub(super) rollback: Vec<(PathBuf, String)>,
+    pub(super) managed_paths: std::collections::HashSet<PathBuf>,
     pub(super) fully_applied: bool,
     pub(super) own_write_seq_bumps: u64,
 }
@@ -1012,12 +1013,17 @@ impl LiveUccdBackend {
                     // Startup replay/compaction is deferred to `activate_hardware()` in production
                     // until exclusive D-Bus ownership is established so a rival process cannot mutate
                     // or truncate the primary's journal.
+                    let next_tx_id = r.max_tx_id.checked_add(1);
                     if !r.unresolved_tx_ids.is_empty() {
                         tracing::warn!(
                             unresolved_tx_ids = ?r.unresolved_tx_ids,
                             current_boot_tx_ids = ?r.unresolved_current_boot_tx_ids,
                             prior_boot_tx_ids = ?r.unresolved_prior_boot_tx_ids,
                             "TxJournal replay found unresolved transactions; preserving journal fail-closed"
+                        );
+                    } else if next_tx_id.is_none() {
+                        tracing::warn!(
+                            "TxJournal tx_id space exhausted; preserving journal fail-closed"
                         );
                     } else if std::fs::symlink_metadata(tx_journal.path())
                         .map(|m| {
@@ -1030,7 +1036,7 @@ impl LiveUccdBackend {
                             tracing::warn!(%err, "TxJournal compact failed at half-capacity threshold");
                         }
                     }
-                    r.max_tx_id.saturating_add(1).max(1)
+                    next_tx_id.unwrap_or(u64::MAX).max(1)
                 }
                 Err(err) => {
                     tracing::warn!(%err, "TxJournal replay_and_recover failed; resetting seed tx id");
@@ -2558,6 +2564,15 @@ impl LiveUccdBackend {
             .allows_runtime_resume_reconcile(self.was_hardware_activated())
     }
 
+    /// Returns `true` when journal durability is blocked or deferred startup journal recovery
+    /// has not yet completed.
+    #[must_use]
+    pub(crate) fn is_tx_journal_blocked(&self) -> bool {
+        self.facade.is_profile_journal_blocked()
+            || (!ucc_config::is_read_only_preview()
+                && !self.startup_tx_journal_recovered.load(Ordering::Acquire))
+    }
+
     /// Evaluates the centralized SSOT mutation gate for `policy` (`RC-1`, `R5`).
     pub fn check_mutation_gate(&self, policy: MutationGatePolicy) -> Result<(), &'static str> {
         match policy {
@@ -2575,7 +2590,7 @@ impl LiveUccdBackend {
             }
             MutationGatePolicy::PreLockWithJournal => {
                 self.check_mutation_gate(MutationGatePolicy::PreLock)?;
-                if self.facade.is_profile_journal_blocked() {
+                if self.is_tx_journal_blocked() {
                     return Err("daemon lifecycle or journal state does not permit mutations");
                 }
                 Ok(())
@@ -2587,7 +2602,7 @@ impl LiveUccdBackend {
                 if self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
                     || !self.allows_runtime_mutation()
-                    || self.facade.is_profile_journal_blocked()
+                    || self.is_tx_journal_blocked()
                 {
                     return Err("daemon lifecycle or journal state does not permit mutations");
                 }
@@ -2844,7 +2859,8 @@ impl LiveUccdBackend {
         struct ActivationPendingGuard<'a>(&'a LiveUccdBackend);
         impl Drop for ActivationPendingGuard<'_> {
             fn drop(&mut self) {
-                if !self.0.shutting_down.load(Ordering::SeqCst)
+                if self.0.was_hardware_activated()
+                    && !self.0.shutting_down.load(Ordering::SeqCst)
                     && !self.0.cooler_suspending.load(Ordering::SeqCst)
                 {
                     self.0.set_activation_pending(false);
@@ -3332,12 +3348,12 @@ impl LiveUccdBackend {
                         }
                     }
                 }
+                if mark_journal_blocked {
+                    self.facade.mark_journal_durability_unknown();
+                }
                 self.startup_tx_journal_recovered
                     .store(true, Ordering::Release);
             }
-        }
-        if mark_journal_blocked {
-            self.facade.mark_journal_durability_unknown();
         }
     }
 

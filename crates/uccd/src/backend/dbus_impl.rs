@@ -1097,6 +1097,7 @@ impl UccdBackend for LiveUccdBackend {
             {
                 return false;
             }
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             let ok = self.write_rw(&self.power_policy).set_manual_mode(mode_val);
             if ok {
                 self.reconcile_power_state(false);
@@ -1141,6 +1142,7 @@ impl UccdBackend for LiveUccdBackend {
             {
                 return false;
             }
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             let owner = if sender.is_empty() { "local" } else { sender };
             let ok = {
                 let mut policy = self.write_rw(&self.power_policy);
@@ -1567,6 +1569,7 @@ impl UccdBackend for LiveUccdBackend {
                         || dec.effective.as_str() == key.as_str()
                     {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
+                        self.notify_power_event();
                     }
                 }
                 return cleared && !self.facade.is_profile_journal_blocked();
@@ -1621,6 +1624,7 @@ impl UccdBackend for LiveUccdBackend {
                             != self.facade.state_store().load().desired.base_profile_id
                     {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
+                        self.notify_power_event();
                     }
                     return updated && !self.facade.is_profile_journal_blocked();
                 }
@@ -1764,6 +1768,7 @@ impl UccdBackend for LiveUccdBackend {
                             != self.facade.state_store().load().desired.base_profile_id;
                         if cleared_active || base_changed {
                             *self.lock_mutex(&self.last_applied_profile_state) = None;
+                            self.notify_power_event();
                         }
                     }
                     return updated && !self.facade.is_profile_journal_blocked();
@@ -3982,6 +3987,7 @@ impl LiveUccdBackend {
                 }
                 registered
             };
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             if ok {
                 self.reconcile_power_state(false);
             }
