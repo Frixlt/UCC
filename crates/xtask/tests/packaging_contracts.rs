@@ -1467,15 +1467,26 @@ fn t_pkg_nixos_module_matches_uccd_service_hardening() {
         .next()
         .expect("nix/nixos-module.nix must define systemd.services.uccd-sleep");
 
-    assert!(uccd_svc.contains("ProtectKernelTunables=yes"));
     assert!(
-        uccd_section.contains("ProtectKernelTunables = true;"),
-        "nix/nixos-module.nix services.uccd must match ProtectKernelTunables = true"
+        !uccd_svc.contains("CAP_SYS_RAWIO") && !uccd_section.contains("CAP_SYS_RAWIO"),
+        "uccd.service and nix/nixos-module.nix services.uccd must not grant CAP_SYS_RAWIO"
     );
-    assert!(
-        !uccd_section.contains("CAP_SYS_RAWIO"),
-        "nix/nixos-module.nix services.uccd must not grant CAP_SYS_RAWIO"
-    );
+    for required in [
+        "ProtectKernelTunables=yes",
+        "NoNewPrivileges=true",
+        "ProtectSystem=strict",
+        "DevicePolicy=closed",
+        "DeviceAllow=char-misc rw",
+        "CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_LINUX_IMMUTABLE",
+        "SystemCallFilter=@system-service",
+        "SystemCallFilter=~@mount @reboot @swap @clock @module @debug @obsolete @cpu-emulation",
+        "SystemCallErrorNumber=EPERM",
+    ] {
+        assert!(
+            uccd_svc.contains(required),
+            "uccd/uccd.service missing hardening directive: {required}"
+        );
+    }
     let sleep_svc = filter_systemd_comment_lines(
         &std::fs::read_to_string(root.join("uccd/uccd-sleep.service")).unwrap(),
     );
@@ -1485,8 +1496,15 @@ fn t_pkg_nixos_module_matches_uccd_service_hardening() {
     );
     for required in [
         "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
         "DevicePolicy=closed",
+        "DeviceAllow=char-misc rw",
+        "CapabilityBoundingSet=CAP_SYS_ADMIN",
         "SystemCallFilter=@system-service",
+        "SystemCallFilter=~@mount @reboot @swap @clock @module @debug @obsolete @cpu-emulation",
+        "SystemCallErrorNumber=EPERM",
     ] {
         assert!(
             sleep_svc.contains(required),
@@ -1502,18 +1520,45 @@ fn t_pkg_nixos_module_matches_uccd_service_hardening() {
         "nix/nixos-module.nix services.uccd-sleep ReadOnlyPaths must match uccd-sleep.service (no extra -/usr/lib/modules)"
     );
     for required in [
+        "ProtectKernelTunables = true;",
+        "NoNewPrivileges = true;",
+        r#"ProtectSystem = "strict";"#,
         "-/proc/acpi/wakeup",
         "PrivateIPC = true;",
         r#"KeyringMode = "private";"#,
         "TasksMax = 128;",
         r#"MemoryMax = "512M";"#,
         r#"DevicePolicy = "closed";"#,
+        r#""char-misc rw""#,
+        r#""CAP_NET_ADMIN""#,
+        r#""CAP_SYS_ADMIN""#,
+        r#""CAP_LINUX_IMMUTABLE""#,
         "SystemCallFilter = [",
+        r#""@system-service""#,
+        r#""~@mount @reboot @swap @clock @module @debug @obsolete @cpu-emulation""#,
         r#"SystemCallErrorNumber = "EPERM";"#,
     ] {
         assert!(
             uccd_section.contains(required),
             "nix/nixos-module.nix services.uccd missing hardening directive: {required}"
+        );
+    }
+    for required in [
+        "ProtectKernelTunables = true;",
+        "ProtectKernelModules = true;",
+        "NoNewPrivileges = true;",
+        r#"ProtectSystem = "strict";"#,
+        r#"DevicePolicy = "closed";"#,
+        r#""char-misc rw""#,
+        r#"CapabilityBoundingSet = [ "CAP_SYS_ADMIN" ];"#,
+        "SystemCallFilter = [",
+        r#""@system-service""#,
+        r#""~@mount @reboot @swap @clock @module @debug @obsolete @cpu-emulation""#,
+        r#"SystemCallErrorNumber = "EPERM";"#,
+    ] {
+        assert!(
+            sleep_section.contains(required),
+            "nix/nixos-module.nix services.uccd-sleep missing hardening directive: {required}"
         );
     }
 }

@@ -1119,29 +1119,8 @@ fn collect_local_real_clock_vars(
         let mut type_ann_is_real_clock = false;
         let mut type_ann_is_ref = false;
         if let Some(after_colon) = type_ann.strip_prefix(':') {
-            let mut ty = after_colon.trim();
-            while let Some(rest) = ty.strip_prefix('&') {
-                type_ann_is_ref = true;
-                ty = rest.trim();
-                // Skip optional lifetime `'a` / `'static` and optional `mut`.
-                if ty.starts_with('\'') {
-                    if let Some(ws_idx) = ty.find(|c: char| c.is_ascii_whitespace()) {
-                        ty = ty[ws_idx..].trim();
-                    }
-                }
-                if let Some(mrest) = ty.strip_prefix("mut") {
-                    if mrest.is_empty()
-                        || mrest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
-                    {
-                        ty = mrest.trim();
-                    }
-                }
-            }
-            let ty_clean: String = ty
-                .chars()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect::<String>()
-                .replace("r#", "");
+            let (ty_clean, ty_ref) = strip_type_wrappers(after_colon);
+            type_ann_is_ref = ty_ref;
             if !ty_clean.is_empty() && ty_clean.bytes().all(|b| is_ident_continue(b) || b == b':') {
                 if let Some(last_seg) = ty_clean.rsplit("::").next() {
                     if real_clock_names.contains(last_seg) {
@@ -1210,7 +1189,7 @@ fn collect_local_real_clock_vars(
             rhs_is_default_call = true;
             // Handle `<RealClock>` or `<RealClock as ...Default>` by extracting the Self type
             // from the original whitespace-preserving `rhs` before `::default()`.
-            if let Some(inner) = stripped.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+            if stripped.starts_with('<') && stripped.ends_with('>') {
                 // Find the `as` separator in whitespace-preserving `rhs` if present.
                 let orig_before_def = rhs
                     .rfind("::")
@@ -1219,40 +1198,29 @@ fn collect_local_real_clock_vars(
                     .trim_start_matches('<')
                     .trim_end_matches('>')
                     .trim();
-                let self_ty = orig_before_def
-                    .split_once(" as ")
-                    .or_else(|| orig_before_def.split_once("	as "))
-                    .or_else(|| {
-                        orig_before_def.split_once(
-                            "
-as ",
-                        )
-                    })
-                    .map(|(lhs, _)| lhs)
-                    .unwrap_or(inner);
-                rhs_target = self_ty
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
+                let self_ty = split_qualified_self_type(orig_before_def);
+                let (clean_self_ty, _) = strip_type_wrappers(self_ty);
+                rhs_target = clean_self_ty;
             } else {
                 rhs_target = stripped.to_string();
             }
         } else {
             rhs_target = compact_raw;
         }
+        let _ = rhs_is_default_call;
         let compact_clean = rhs_target.replace("r#", "");
-        if !compact_clean.is_empty()
+        if type_ann_is_real_clock {
+            vars.insert(var_name.to_string());
+            if pat_is_ref || is_ref || type_ann_is_ref {
+                ref_vars.insert(var_name.to_string());
+            }
+        } else if !compact_clean.is_empty()
             && compact_clean
                 .bytes()
                 .all(|b| is_ident_continue(b) || b == b':')
         {
             if let Some(last_seg) = compact_clean.rsplit("::").next() {
-                let matched_via_type_ann =
-                    rhs_is_default_call && last_seg == "Default" && type_ann_is_real_clock;
-                if real_clock_names.contains(last_seg)
-                    || vars.contains(last_seg)
-                    || matched_via_type_ann
-                {
+                if real_clock_names.contains(last_seg) || vars.contains(last_seg) {
                     let propagates_ref =
                         pat_is_ref || is_ref || type_ann_is_ref || ref_vars.contains(last_seg);
                     vars.insert(var_name.to_string());
@@ -1263,7 +1231,283 @@ as ",
             }
         }
     }
+    collect_typed_param_real_clock_vars(code, real_clock_names, &mut vars, &mut ref_vars);
     (vars, ref_vars)
+}
+
+fn strip_type_wrappers(mut ty: &str) -> (String, bool) {
+    let mut is_ref = false;
+    loop {
+        let prev = ty;
+        ty = ty.trim();
+        if ty.starts_with('(') && ty.ends_with(')') && ty.len() >= 2 {
+            let mut depth = 0usize;
+            let mut matches_end = true;
+            for (idx, b) in ty.bytes().enumerate() {
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && idx + 1 < ty.len() {
+                        matches_end = false;
+                        break;
+                    }
+                }
+            }
+            if matches_end && depth == 0 {
+                ty = ty[1..ty.len() - 1].trim();
+            }
+        }
+        if let Some(rest) = ty.strip_prefix('&') {
+            is_ref = true;
+            ty = rest.trim();
+            if ty.starts_with('\'') {
+                if let Some(ws_idx) = ty.find(|c: char| c.is_ascii_whitespace()) {
+                    ty = ty[ws_idx..].trim();
+                }
+            }
+            if let Some(mrest) = ty.strip_prefix("mut") {
+                if mrest.is_empty()
+                    || mrest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+                {
+                    ty = mrest.trim();
+                }
+            }
+        }
+        if ty == prev {
+            break;
+        }
+    }
+    let ty_clean: String = ty
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>()
+        .replace("r#", "");
+    (ty_clean, is_ref)
+}
+
+fn split_qualified_self_type(orig_before_def: &str) -> &str {
+    let bytes = orig_before_def.as_bytes();
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'<' => angle_depth += 1,
+            b'>' => angle_depth = angle_depth.saturating_sub(1),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            _ => {}
+        }
+        if angle_depth == 0
+            && paren_depth == 0
+            && i > 0
+            && i + 2 < bytes.len()
+            && &bytes[i..i + 2] == b"as"
+            && bytes[i - 1].is_ascii_whitespace()
+            && bytes[i + 2].is_ascii_whitespace()
+        {
+            return orig_before_def[..i].trim();
+        }
+    }
+    orig_before_def.trim()
+}
+
+fn collect_typed_params_from_slice(
+    params: &str,
+    real_clock_names: &std::collections::BTreeSet<String>,
+    vars: &mut std::collections::BTreeSet<String>,
+    ref_vars: &mut std::collections::BTreeSet<String>,
+) {
+    let bytes = params.as_bytes();
+    let mut start = 0usize;
+    let mut pdepth = 0usize;
+    let mut adepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut splits = Vec::new();
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => pdepth += 1,
+            b')' => pdepth = pdepth.saturating_sub(1),
+            b'<' => adepth += 1,
+            b'>' => adepth = adepth.saturating_sub(1),
+            b'[' => bdepth += 1,
+            b']' => bdepth = bdepth.saturating_sub(1),
+            b',' if pdepth == 0 && adepth == 0 && bdepth == 0 => {
+                splits.push(&params[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= params.len() {
+        splits.push(&params[start..]);
+    }
+    for param in splits {
+        let param = param.trim();
+        let Some((pat, ty)) = param.split_once(':') else {
+            continue;
+        };
+        if ty.starts_with(':') {
+            continue;
+        }
+        let mut pcur = pat.trim();
+        let mut pat_is_ref = false;
+        if let Some(rest) = pcur.strip_prefix("ref") {
+            if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                pat_is_ref = true;
+                pcur = rest.trim();
+            }
+        }
+        if let Some(rest) = pcur.strip_prefix("mut") {
+            if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                pcur = rest.trim();
+            }
+        }
+        if let Some(rest) = pcur.strip_prefix("r#") {
+            pcur = rest;
+        }
+        let pbytes = pcur.as_bytes();
+        let Some((var_name, after_var)) = read_ident(pbytes, 0) else {
+            continue;
+        };
+        if var_name == "_" || after_var != pbytes.len() {
+            continue;
+        }
+        let (ty_clean, ty_ref) = strip_type_wrappers(ty);
+        if !ty_clean.is_empty() && ty_clean.bytes().all(|b| is_ident_continue(b) || b == b':') {
+            if let Some(last_seg) = ty_clean.rsplit("::").next() {
+                if real_clock_names.contains(last_seg) {
+                    vars.insert(var_name.to_string());
+                    if pat_is_ref || ty_ref {
+                        ref_vars.insert(var_name.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_typed_param_real_clock_vars(
+    code: &str,
+    real_clock_names: &std::collections::BTreeSet<String>,
+    vars: &mut std::collections::BTreeSet<String>,
+    ref_vars: &mut std::collections::BTreeSet<String>,
+) {
+    let bytes = code.as_bytes();
+    // 1. Collect `fn name<...>(params)` bindings.
+    let mut scan = 0usize;
+    while let Some(rel) = code[scan..].find("fn") {
+        let pos = scan + rel;
+        let after_fn = pos + 2;
+        scan = after_fn;
+        let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+        let right_ok = after_fn < bytes.len() && bytes[after_fn].is_ascii_whitespace();
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let mut cur = after_fn;
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if code[cur..].starts_with("r#") {
+            cur += 2;
+        }
+        let Some((_, after_name)) = read_ident(bytes, cur) else {
+            continue;
+        };
+        cur = after_name;
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur < bytes.len() && bytes[cur] == b'<' {
+            let mut adepth = 0usize;
+            while cur < bytes.len() {
+                match bytes[cur] {
+                    b'<' => adepth += 1,
+                    b'>' => {
+                        adepth = adepth.saturating_sub(1);
+                        if adepth == 0 {
+                            cur += 1;
+                            break;
+                        }
+                    }
+                    b';' | b'{' | b'}' => break,
+                    _ => {}
+                }
+                cur += 1;
+            }
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+        }
+        if cur < bytes.len() && bytes[cur] == b'(' {
+            let open = cur;
+            let mut pdepth = 0usize;
+            let mut close = None;
+            while cur < bytes.len() {
+                match bytes[cur] {
+                    b'(' => pdepth += 1,
+                    b')' => {
+                        pdepth = pdepth.saturating_sub(1);
+                        if pdepth == 0 {
+                            close = Some(cur);
+                            break;
+                        }
+                    }
+                    b';' | b'{' | b'}' => break,
+                    _ => {}
+                }
+                cur += 1;
+            }
+            if let Some(close_idx) = close {
+                collect_typed_params_from_slice(
+                    &code[open + 1..close_idx],
+                    real_clock_names,
+                    vars,
+                    ref_vars,
+                );
+            }
+        }
+    }
+    // 2. Collect typed closure `|params|` bindings.
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'|' {
+            if i + 1 < bytes.len() && (bytes[i + 1] == b'|' || bytes[i + 1] == b'=') {
+                i += 2;
+                continue;
+            }
+            let open = i;
+            let mut cur = i + 1;
+            let mut pdepth = 0usize;
+            let mut adepth = 0usize;
+            let mut close = None;
+            while cur < bytes.len() {
+                match bytes[cur] {
+                    b'(' => pdepth += 1,
+                    b')' => pdepth = pdepth.saturating_sub(1),
+                    b'<' => adepth += 1,
+                    b'>' => adepth = adepth.saturating_sub(1),
+                    b'|' if pdepth == 0 && adepth == 0 => {
+                        close = Some(cur);
+                        break;
+                    }
+                    b';' | b'{' | b'}' => break,
+                    _ => {}
+                }
+                cur += 1;
+            }
+            if let Some(close_idx) = close {
+                let inner = &code[open + 1..close_idx];
+                if inner.contains(':') {
+                    collect_typed_params_from_slice(inner, real_clock_names, vars, ref_vars);
+                }
+                i = close_idx + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
 }
 
 fn scan_rust_source_for_direct_real_clock(
@@ -1372,6 +1616,13 @@ fn scan_rust_source_for_direct_real_clock(
             }
             if is_type_or_alias {
                 let mut assoc_cur = cursor;
+                // Handle `<(RealClock)>::...` and `<(RealClock) as TraitPath>::...`.
+                while assoc_cur < bytes.len() && bytes[assoc_cur] == b')' {
+                    assoc_cur += 1;
+                    while assoc_cur < bytes.len() && bytes[assoc_cur].is_ascii_whitespace() {
+                        assoc_cur += 1;
+                    }
+                }
                 // Handle `<RealClock>::...` and `<RealClock as TraitPath>::...`.
                 if code[assoc_cur..].starts_with("as") {
                     let after_as = assoc_cur + 2;
@@ -3447,6 +3698,43 @@ fn parse_workspace_exclude_from_toml(content: &str) -> Vec<String> {
     parse_workspace_array_from_toml(content, "exclude")
 }
 
+struct GlobCharClass {
+    next_pi: usize,
+    negated: bool,
+    ranges: Vec<(char, char)>,
+}
+
+fn parse_glob_char_class(p: &[char], start: usize) -> Option<GlobCharClass> {
+    let mut i = start + 1;
+    if i >= p.len() {
+        return None;
+    }
+    let negated = p[i] == '!' || p[i] == '^';
+    if negated {
+        i += 1;
+    }
+    let mut ranges = Vec::new();
+    let first = i;
+    while i < p.len() {
+        if p[i] == ']' && i > first {
+            return Some(GlobCharClass {
+                next_pi: i + 1,
+                negated,
+                ranges,
+            });
+        }
+        let c = p[i];
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            ranges.push((c, p[i + 2]));
+            i += 3;
+        } else {
+            ranges.push((c, c));
+            i += 1;
+        }
+    }
+    None
+}
+
 pub(crate) fn glob_segment_matches(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -3454,7 +3742,28 @@ pub(crate) fn glob_segment_matches(pattern: &str, text: &str) -> bool {
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && p[pi] == '[' {
+            if let Some(cls) = parse_glob_char_class(&p, pi) {
+                let ch = t[ti];
+                let in_class = cls.ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                if in_class != cls.negated {
+                    pi = cls.next_pi;
+                    ti += 1;
+                    continue;
+                }
+            } else if p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {
@@ -3528,12 +3837,8 @@ pub(crate) fn check_path_no_symlinks(
     Ok(None)
 }
 
-pub(crate) fn expand_workspace_member_pattern(
-    base: &Path,
-    segments: &[&str],
-    out: &mut Vec<PathBuf>,
-) -> Result<(), String> {
-    let mut collapsed: Vec<&str> = Vec::with_capacity(segments.len());
+fn collapse_glob_segments<'a>(segments: &[&'a str]) -> Vec<&'a str> {
+    let mut collapsed: Vec<&'a str> = Vec::with_capacity(segments.len());
     for &seg in segments {
         if seg.is_empty() || seg == "." {
             continue;
@@ -3543,7 +3848,25 @@ pub(crate) fn expand_workspace_member_pattern(
         }
         collapsed.push(seg);
     }
-    expand_workspace_member_pattern_inner(base, &collapsed, 0, out)
+    collapsed
+}
+
+pub(crate) fn expand_workspace_member_pattern(
+    base: &Path,
+    segments: &[&str],
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let collapsed = collapse_glob_segments(segments);
+    expand_workspace_member_pattern_inner(base, &collapsed, 0, true, out)
+}
+
+pub(crate) fn expand_workspace_exclude_pattern(
+    base: &Path,
+    segments: &[&str],
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let collapsed = collapse_glob_segments(segments);
+    expand_workspace_member_pattern_inner(base, &collapsed, 0, false, out)
 }
 
 fn read_validated_glob_subdirs<F>(base: &Path, filter: F) -> Result<Vec<PathBuf>, String>
@@ -3587,6 +3910,7 @@ fn expand_workspace_member_pattern_inner(
     base: &Path,
     segments: &[&str],
     depth: usize,
+    require_manifest: bool,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     if depth > MAX_DIR_DEPTH {
@@ -3597,6 +3921,10 @@ fn expand_workspace_member_pattern_inner(
     }
     if segments.is_empty() {
         if check_dir_not_symlink(base)? {
+            if !require_manifest {
+                out.push(base.to_path_buf());
+                return Ok(());
+            }
             let manifest = base.join("Cargo.toml");
             match fs::symlink_metadata(&manifest) {
                 Ok(m) if m.file_type().is_symlink() => {
@@ -3625,15 +3953,21 @@ fn expand_workspace_member_pattern_inner(
     let seg = segments[0];
     let rest = &segments[1..];
     if seg == "**" {
-        expand_workspace_member_pattern_inner(base, rest, depth, out)?;
+        expand_workspace_member_pattern_inner(base, rest, depth, require_manifest, out)?;
         let subdirs = read_validated_glob_subdirs(base, |_| true)?;
         for subdir in subdirs {
-            expand_workspace_member_pattern_inner(&subdir, segments, depth + 1, out)?;
+            expand_workspace_member_pattern_inner(
+                &subdir,
+                segments,
+                depth + 1,
+                require_manifest,
+                out,
+            )?;
         }
-    } else if seg.contains('*') || seg.contains('?') {
+    } else if seg.contains('*') || seg.contains('?') || seg.contains('[') {
         let subdirs = read_validated_glob_subdirs(base, |name| glob_segment_matches(seg, name))?;
         for subdir in subdirs {
-            expand_workspace_member_pattern_inner(&subdir, rest, depth + 1, out)?;
+            expand_workspace_member_pattern_inner(&subdir, rest, depth + 1, require_manifest, out)?;
         }
     } else {
         if seg == ".git" {
@@ -3641,7 +3975,7 @@ fn expand_workspace_member_pattern_inner(
         }
         let next = base.join(seg);
         if check_dir_not_symlink(&next)? {
-            expand_workspace_member_pattern_inner(&next, rest, depth + 1, out)?;
+            expand_workspace_member_pattern_inner(&next, rest, depth + 1, require_manifest, out)?;
         }
     }
     Ok(())
@@ -4270,9 +4604,9 @@ fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
         }
         if segments
             .iter()
-            .any(|s| *s == "**" || s.contains('*') || s.contains('?'))
+            .any(|s| *s == "**" || s.contains('*') || s.contains('?') || s.contains('['))
         {
-            expand_workspace_member_pattern(ws_root, &segments, &mut excluded_dirs)?;
+            expand_workspace_exclude_pattern(ws_root, &segments, &mut excluded_dirs)?;
         } else {
             let mut target = ws_root.to_path_buf();
             let mut all_dirs_exist = true;
