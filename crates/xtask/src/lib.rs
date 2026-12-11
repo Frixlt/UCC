@@ -801,11 +801,13 @@ impl TomlLineScanner {
         let mut i = 0usize;
         let mut in_dq = false;
         let mut in_sq = false;
+        let mut ml_open_pos: Option<usize> = None;
 
         while i < len {
             if self.in_ml_dq {
                 if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
+                    let next_ch = line[i + 1..].chars().next().unwrap_or('\0');
+                    i += 1 + next_ch.len_utf8();
                     continue;
                 }
                 if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
@@ -817,10 +819,15 @@ impl TomlLineScanner {
                         extra += 1;
                     }
                     self.in_ml_dq = false;
-                    out.push_str("\"\"");
+                    if let Some(open_pos) = ml_open_pos.take() {
+                        out.push_str(&line[open_pos..i]);
+                    } else {
+                        out.push_str("\"\"");
+                    }
                     continue;
                 }
-                i += 1;
+                let ch = line[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
                 continue;
             }
             if self.in_ml_sq {
@@ -836,16 +843,22 @@ impl TomlLineScanner {
                         extra += 1;
                     }
                     self.in_ml_sq = false;
-                    out.push_str("''");
+                    if let Some(open_pos) = ml_open_pos.take() {
+                        out.push_str(&line[open_pos..i]);
+                    } else {
+                        out.push_str("''");
+                    }
                     continue;
                 }
-                i += 1;
+                let ch = line[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
                 continue;
             }
             if in_dq {
                 let start = i;
                 if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
+                    let next_ch = line[i + 1..].chars().next().unwrap_or('\0');
+                    i += 1 + next_ch.len_utf8();
                     out.push_str(&line[start..i]);
                     continue;
                 }
@@ -873,11 +886,13 @@ impl TomlLineScanner {
             }
             if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
                 self.in_ml_dq = true;
+                ml_open_pos = Some(i);
                 i += 3;
                 continue;
             }
             if i + 2 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
                 self.in_ml_sq = true;
+                ml_open_pos = Some(i);
                 i += 3;
                 continue;
             }
@@ -925,8 +940,9 @@ pub fn split_toml_key_path(raw: &str) -> Vec<String> {
             let mut seg = String::new();
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
-                    seg.push(bytes[i + 1] as char);
-                    i += 2;
+                    let next_ch = raw[i + 1..].chars().next().unwrap_or('\0');
+                    seg.push(next_ch);
+                    i += 1 + next_ch.len_utf8();
                 } else if bytes[i] == b'"' {
                     i += 1;
                     break;
@@ -1080,6 +1096,7 @@ fn expand_workspace_member_glob(
     let parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
     let mut current: Vec<(std::path::PathBuf, String)> =
         vec![(workspace_root.to_path_buf(), String::new())];
+    let mut seen_wildcard = false;
     for seg in parts {
         let mut next = Vec::new();
         let is_glob = seg.contains('*') || seg.contains('?');
@@ -1125,12 +1142,18 @@ fn expand_workspace_member_glob(
                 }
             } else {
                 let child = dir.join(seg);
-                let meta = std::fs::symlink_metadata(&child).map_err(|e| {
-                    format!(
-                        "{label} failed to inspect workspace member path {}: {e}",
-                        child.display()
-                    )
-                })?;
+                let meta = match std::fs::symlink_metadata(&child) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && seen_wildcard => {
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "{label} failed to inspect workspace member path {}: {e}",
+                            child.display()
+                        ));
+                    }
+                };
                 if meta.file_type().is_symlink() {
                     return Err(format!(
                         "{label} refuses symlinked workspace member directory component: {}",
@@ -1146,6 +1169,9 @@ fn expand_workspace_member_glob(
                     next.push((child, new_rel));
                 }
             }
+        }
+        if is_glob {
+            seen_wildcard = true;
         }
         current = next;
     }
@@ -1772,5 +1798,31 @@ mod tests {
                 .expect_err("FIFO must fail closed");
             assert_eq!(fifo_err.kind(), io::ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn round30_toml_scanner_utf8_escape_triple_quotes_and_glob_literal_after_wildcard() {
+        let mut scanner = TomlLineScanner::new();
+        let escaped_utf8 = r#"key = "a\é" # comment"#;
+        assert_eq!(scanner.strip_line(escaped_utf8), r#"key = "a\é" "#);
+        assert_eq!(split_toml_key_path(r#""a\é".b"#), vec!["aé", "b"]);
+
+        let mut scanner2 = TomlLineScanner::new();
+        assert_eq!(
+            scanner2.strip_line(r#"version = """1.2.0""" # comment"#),
+            r#"version = """1.2.0""" "#
+        );
+        assert!(!scanner2.in_multiline_string());
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("crates/a/sub")).unwrap();
+        fs::write(
+            tmp.path().join("crates/a/sub/Cargo.toml"),
+            "[package]\nname = \"a-sub\"\nversion = \"1.2.0\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join("crates/b")).unwrap();
+        let expanded = expand_workspace_member_glob(tmp.path(), "crates/*/sub", "test").unwrap();
+        assert_eq!(expanded, vec!["crates/a/sub"]);
     }
 }

@@ -243,6 +243,74 @@ fn strip_bash_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut prev_escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            prev_escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                prev_escaped = false;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            prev_escaped = false;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => {
+                prev_escaped = true;
+                i += 2;
+            }
+            b'\'' => {
+                in_single = true;
+                prev_escaped = false;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                prev_escaped = false;
+                i += 1;
+            }
+            b'#' => {
+                let starts_comment = !prev_escaped
+                    && (i == 0
+                        || matches!(
+                            bytes[i - 1],
+                            b' ' | b'\t' | b';' | b'(' | b')' | b'&' | b'|' | b'<' | b'>'
+                        ));
+                if starts_comment {
+                    return &line[..i];
+                }
+                prev_escaped = false;
+                i += 1;
+            }
+            _ => {
+                prev_escaped = false;
+                i += 1;
+            }
+        }
+    }
+    line
+}
+
+fn shell_expr_references_var(expr: &str, var_name: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let var_bytes = var_name.as_bytes();
+    let is_var_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut in_single = false;
+    let mut in_double = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -260,37 +328,45 @@ fn strip_bash_comment(line: &str) -> &str {
             }
             if b == b'"' {
                 in_double = false;
+                i += 1;
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\\' if i + 1 < bytes.len() => {
+        } else {
+            if b == b'\\' && i + 1 < bytes.len() {
                 i += 2;
+                continue;
             }
-            b'\'' => {
+            if b == b'\'' {
                 in_single = true;
                 i += 1;
+                continue;
             }
-            b'"' => {
+            if b == b'"' {
                 in_double = true;
                 i += 1;
+                continue;
             }
-            b'#' => {
-                let starts_comment = i == 0
-                    || matches!(
-                        bytes[i - 1],
-                        b' ' | b'\t' | b';' | b'(' | b')' | b'&' | b'|' | b'<' | b'>'
-                    );
-                if starts_comment {
-                    return &line[..i];
-                }
-                i += 1;
-            }
-            _ => i += 1,
         }
+        if b == b'$' {
+            let after_dollar = i + 1;
+            if after_dollar < bytes.len() && bytes[after_dollar] == b'{' {
+                let name_start = after_dollar + 1;
+                if bytes[name_start..].starts_with(var_bytes) {
+                    let after_name = name_start + var_bytes.len();
+                    if after_name < bytes.len() && !is_var_char(bytes[after_name]) {
+                        return true;
+                    }
+                }
+            } else if bytes[after_dollar..].starts_with(var_bytes) {
+                let after_name = after_dollar + var_bytes.len();
+                if after_name == bytes.len() || !is_var_char(bytes[after_name]) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
     }
-    line
+    false
 }
 
 fn sha256sums_references_release_var(lines: &[String]) -> bool {
@@ -303,8 +379,10 @@ fn sha256sums_references_release_var(lines: &[String]) -> bool {
             continue;
         };
         let mut combined = String::new();
+        let mut closed = false;
         if let Some(close_pos) = find_unquoted_close_paren(rest) {
             combined.push_str(&rest[..close_pos]);
+            closed = true;
             i += 1;
         } else {
             combined.push_str(rest);
@@ -314,6 +392,7 @@ fn sha256sums_references_release_var(lines: &[String]) -> bool {
                 if let Some(close_pos) = find_unquoted_close_paren(line_code) {
                     combined.push(' ');
                     combined.push_str(&line_code[..close_pos]);
+                    closed = true;
                     i += 1;
                     break;
                 }
@@ -322,7 +401,7 @@ fn sha256sums_references_release_var(lines: &[String]) -> bool {
                 i += 1;
             }
         }
-        if combined.contains("$_release_sha256") || combined.contains("${_release_sha256}") {
+        if closed && shell_expr_references_var(&combined, "_release_sha256") {
             return true;
         }
     }
@@ -386,9 +465,9 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     let mut i = 0usize;
     while i < lines.len() {
         let code = strip_bash_comment(&lines[i]);
-        let indent_len = code.len() - code.trim_start().len();
         let code_trimmed_end = code.trim_end();
-        let trimmed = &code_trimmed_end[indent_len..];
+        let trimmed = code_trimmed_end.trim_start();
+        let indent_len = code_trimmed_end.len() - trimmed.len();
 
         let Some(rest) = trimmed.strip_prefix("sha256sums=(") else {
             i += 1;
@@ -889,5 +968,32 @@ prepare() {
             "FIFO rejection took too long: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn round30_release_indented_comment_var_quoting_and_escaped_space() {
+        // R5-P1-1: indented comment / whitespace line in fallback path must not panic.
+        let pkgbuild = "pkgname=ucc\n    # indented comment\n    \nsha256sums=('SKIP')\n";
+        let updated = rewrite_pkgbuild_sha256(pkgbuild, SAMPLE_HASH_A).unwrap();
+        assert!(updated.contains(&format!("sha256sums=('{SAMPLE_HASH_A}')")));
+
+        // R5-P2-1: single-quoted / prefix-collision / unterminated rejected; parameter expansion accepted.
+        let single_quoted = "_release_sha256='SKIP'\nsha256sums=('$_release_sha256')\n";
+        assert!(rewrite_pkgbuild_sha256(single_quoted, SAMPLE_HASH_A).is_err());
+
+        let prefix_collision = "_release_sha256='SKIP'\nsha256sums=(\"$_release_sha256_alt\")\n";
+        assert!(rewrite_pkgbuild_sha256(prefix_collision, SAMPLE_HASH_A).is_err());
+
+        let unterminated = "_release_sha256='SKIP'\nsha256sums=(\n  \"$_release_sha256\"\n";
+        assert!(rewrite_pkgbuild_sha256(unterminated, SAMPLE_HASH_A).is_err());
+
+        let default_expansion =
+            "_release_sha256='SKIP'\nsha256sums=(\"${_release_sha256:-SKIP}\")\n";
+        let ok = rewrite_pkgbuild_sha256(default_expansion, SAMPLE_HASH_A).unwrap();
+        assert!(ok.contains(&format!("_release_sha256='{SAMPLE_HASH_A}'")));
+
+        // R5-P3-2: `#` after escaped space is not a comment.
+        assert_eq!(strip_bash_comment(r"foo\ #bar"), r"foo\ #bar");
+        assert_eq!(strip_bash_comment("foo #bar"), "foo ");
     }
 }

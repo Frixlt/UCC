@@ -1273,9 +1273,10 @@ fn strip_match_arm_guard(pat_raw: &str) -> &str {
             b'[' => kd += 1,
             b']' => kd = kd.saturating_sub(1),
             b'i' if pd == 0 && bd == 0 && kd == 0 && i + 1 < len && bytes[i + 1] == b'f' => {
-                let left_ws = i > 0 && bytes[i - 1].is_ascii_whitespace();
-                let right_ws = i + 2 < len && bytes[i + 2].is_ascii_whitespace();
-                if left_ws && right_ws {
+                let is_raw_ident = i >= 2 && bytes[i - 2] == b'r' && bytes[i - 1] == b'#';
+                let left_ok = i > 0 && !is_raw_ident && !is_ident_continue(bytes[i - 1]);
+                let right_ok = i + 2 < len && !is_ident_continue(bytes[i + 2]);
+                if left_ok && right_ok {
                     return pat_raw[..i].trim();
                 }
             }
@@ -1601,6 +1602,8 @@ fn collect_real_clock_bindings(
     let const_static_only = scope != RealClockBindingScope::AllLocal;
     let mut vars = seed_vars.clone();
     let mut ref_vars = seed_ref_vars.clone();
+    let mut matched_vars = std::collections::BTreeSet::new();
+    let mut matched_ref_vars = std::collections::BTreeSet::new();
     if !const_static_only {
         collect_typed_param_real_clock_vars(code, real_clock_names, &mut vars, &mut ref_vars);
     }
@@ -1967,27 +1970,72 @@ fn collect_real_clock_bindings(
                 rhs_end += 1;
             }
             let mut rhs_slice = code[rhs_start..rhs_end].trim();
-            // Strip `else { ... }` tail for `let Pat = expr else { ... };`
-            if let Some(else_idx) = rhs_slice.rfind("else") {
-                let left_ok =
-                    else_idx > 0 && rhs_slice.as_bytes()[else_idx - 1].is_ascii_whitespace();
-                let after_else = rhs_slice[else_idx + 4..].trim_start();
-                if left_ok && after_else.starts_with('{') && after_else.ends_with('}') {
-                    rhs_slice = rhs_slice[..else_idx].trim();
+            // Strip `else { ... }` tail for `let Pat = expr else { ... };` without
+            // stripping the `else` branch of an `if ... else ...` initializer or nested `if/else`.
+            if !const_static_only && !cond_let {
+                let rb = rhs_slice.as_bytes();
+                let mut ri = 0usize;
+                let mut r_pd = 0usize;
+                let mut r_bd = 0usize;
+                let mut r_kd = 0usize;
+                let mut top_if_depth = 0usize;
+                while ri < rb.len() {
+                    match rb[ri] {
+                        b'(' => r_pd += 1,
+                        b')' => r_pd = r_pd.saturating_sub(1),
+                        b'{' => r_bd += 1,
+                        b'}' => r_bd = r_bd.saturating_sub(1),
+                        b'[' => r_kd += 1,
+                        b']' => r_kd = r_kd.saturating_sub(1),
+                        _ if r_pd == 0 && r_bd == 0 && r_kd == 0 => {
+                            let left_ok = ri == 0 || !is_ident_continue(rb[ri - 1]);
+                            if left_ok
+                                && rb[ri..].starts_with(b"if")
+                                && (ri + 2 == rb.len() || !is_ident_continue(rb[ri + 2]))
+                            {
+                                top_if_depth += 1;
+                                ri += 2;
+                                continue;
+                            }
+                            if left_ok
+                                && rb[ri..].starts_with(b"else")
+                                && (ri + 4 == rb.len() || !is_ident_continue(rb[ri + 4]))
+                            {
+                                if top_if_depth > 0 {
+                                    top_if_depth -= 1;
+                                    ri += 4;
+                                    continue;
+                                }
+                                let after_else = rhs_slice[ri + 4..].trim();
+                                if after_else.starts_with('{') && after_else.ends_with('}') {
+                                    rhs_slice = rhs_slice[..ri].trim();
+                                    break;
+                                }
+                                ri += 4;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    ri += 1;
                 }
             }
             if type_ann_is_real_clock {
                 let rhs_is_ref = rhs_slice.trim_start().starts_with('&');
                 vars.insert(var_name.to_string());
+                matched_vars.insert(var_name.to_string());
                 if pat_is_ref || (!pat_deref && (rhs_is_ref || type_ann_is_ref)) {
                     ref_vars.insert(var_name.to_string());
+                    matched_ref_vars.insert(var_name.to_string());
                 }
             } else if let Some(rhs_is_ref) =
                 rhs_resolves_to_real_clock(rhs_slice, real_clock_names, &vars, &ref_vars)
             {
                 vars.insert(var_name.to_string());
+                matched_vars.insert(var_name.to_string());
                 if pat_is_ref || (!pat_deref && (rhs_is_ref || type_ann_is_ref)) {
                     ref_vars.insert(var_name.to_string());
+                    matched_ref_vars.insert(var_name.to_string());
                 }
             }
         }
@@ -2100,7 +2148,11 @@ fn collect_real_clock_bindings(
             break;
         }
     }
-    (vars, ref_vars)
+    if scope == RealClockBindingScope::PubConstStatic {
+        (matched_vars, matched_ref_vars)
+    } else {
+        (vars, ref_vars)
+    }
 }
 
 fn strip_type_wrappers(mut ty: &str) -> (String, bool) {
@@ -3704,7 +3756,10 @@ fn finalize_generic_alias_apps(
                         }
                     }
                     TypeRhsTarget::Applied(next_ctor, next_args) => {
-                        if !next_ctor.is_empty() && next_ctor != alias_name {
+                        let explicit_transparent =
+                            !next_args.is_empty() && transparent_generics.contains_key(next_ctor);
+                        if !explicit_transparent && !next_ctor.is_empty() && next_ctor != alias_name
+                        {
                             pairs.push((alias_name.clone(), next_ctor.to_string()));
                         }
                         if let Some(inner_indices) = transparent_generics.get(next_ctor) {
@@ -3723,7 +3778,10 @@ fn finalize_generic_alias_apps(
     }
 
     for app in generic_apps {
-        if !app.ctor.is_empty()
+        let explicit_transparent =
+            !app.args.is_empty() && transparent_generics.contains_key(&app.ctor);
+        if !explicit_transparent
+            && !app.ctor.is_empty()
             && app.ctor != app.alias_name
             && !app.type_params.iter().any(|(p, _)| p == &app.ctor)
         {
@@ -3755,7 +3813,10 @@ fn finalize_generic_alias_apps(
                         }
                     }
                     TypeRhsTarget::Applied(next_ctor, next_args) => {
-                        if !next_ctor.is_empty()
+                        let explicit_transparent =
+                            !next_args.is_empty() && transparent_generics.contains_key(next_ctor);
+                        if !explicit_transparent
+                            && !next_ctor.is_empty()
                             && next_ctor != app.alias_name
                             && !app.type_params.iter().any(|(p, _)| p == next_ctor)
                         {
@@ -4313,12 +4374,14 @@ fn transparent_generic_arg_resolves_to_instant(
         .unwrap_or(head_raw)
         .trim()
         .trim_start_matches("r#");
-    if head_last == "Instant" || instant_aliases.contains(head_last) {
+    if head_last == "Instant" {
         return true;
     }
     if let Some(param_map) = transparent_generics.get(head_last) {
+        let mut has_explicit_args = false;
         let supplied_args: Vec<&str> = if let Some(lp) = lt_pos {
             if let Some(close) = find_matching_angle(bytes, lp) {
+                has_explicit_args = true;
                 split_top_level_generic_args(&trimmed[lp + 1..close])
                     .into_iter()
                     .filter(|arg| !arg.trim_start().starts_with('\''))
@@ -4342,6 +4405,12 @@ fn transparent_generic_arg_resolves_to_instant(
                 }
             }
         }
+        if has_explicit_args {
+            return false;
+        }
+    }
+    if instant_aliases.contains(head_last) {
+        return true;
     }
     false
 }
@@ -17351,6 +17420,91 @@ struct Fields {
             clock_report.violations.len() >= 3,
             "expected CLOCK_HYGIENE to catch array-len shift/comparison aliases & impl Self::now, got: {:?}",
             clock_report.violations
+        );
+    }
+
+    #[test]
+    fn round30_pub_const_isolation_let_else_if_expr_transparent_override_and_guard() {
+        // R2-P1-1: Private FileConstStatic seed must not leak into PubConstStatic return set.
+        let rc_names: std::collections::BTreeSet<String> =
+            ["RealClock".to_string()].into_iter().collect();
+        let empty = std::collections::BTreeSet::new();
+        let src =
+            "const LOCAL_CLK: RealClock = RealClock;\npub const PUB_CLK: RealClock = LOCAL_CLK;\n";
+        let (file_cv, file_crv) = collect_real_clock_bindings(
+            src,
+            &rc_names,
+            &empty,
+            &empty,
+            RealClockBindingScope::FileConstStatic,
+        );
+        let (pub_cv, _) = collect_real_clock_bindings(
+            src,
+            &rc_names,
+            &file_cv,
+            &file_crv,
+            RealClockBindingScope::PubConstStatic,
+        );
+        assert!(pub_cv.contains("PUB_CLK"));
+        assert!(
+            !pub_cv.contains("LOCAL_CLK"),
+            "private const must not leak: {pub_cv:?}"
+        );
+
+        // R2-P2-1: `let c = if cond { MockClock } else { RealClock };` must not strip `else { RealClock }`.
+        let if_src = "fn f(cond: bool) { let c = if cond { MockClock } else { RealClock }; let _ = c.now(); }\n";
+        let (vars, _) = collect_real_clock_bindings(
+            if_src,
+            &rc_names,
+            &empty,
+            &empty,
+            RealClockBindingScope::AllLocal,
+        );
+        assert!(
+            vars.contains("c"),
+            "if/else RealClock initializer must bind c: {vars:?}"
+        );
+
+        // R2-P3-1: `strip_match_arm_guard` without ASCII whitespace around `if`.
+        assert_eq!(strip_match_arm_guard("Some(c)if(true)"), "Some(c)");
+        assert_eq!(strip_match_arm_guard("c if(true)"), "c");
+
+        // R2-P2-2: Explicit override `Id<u32>` must not falsely resolve to `Instant`.
+        let alias_src = "use std::time::Instant;\ntype Id<T = Instant> = T;\ntype Outer<T = Instant> = Id<T>;\ntype Safe = Id<u32>;\nfn ok() { let _ = Outer::<Id<u32>>::now(); let _ = Safe::now(); }\n";
+        let mut pairs = Vec::new();
+        let mut tgen = std::collections::BTreeMap::new();
+        let mut gapps = Vec::new();
+        collect_instant_alias_info(alias_src, &mut pairs, &mut tgen, &mut gapps);
+        finalize_generic_alias_apps(&mut pairs, &mut tgen, &gapps);
+        let mut aliases: std::collections::BTreeSet<String> =
+            ["Instant".to_string()].into_iter().collect();
+        loop {
+            let before = aliases.len();
+            for (lhs, rhs) in &pairs {
+                if aliases.contains(rhs) {
+                    aliases.insert(lhs.clone());
+                }
+            }
+            if aliases.len() == before {
+                break;
+            }
+        }
+        assert!(
+            !aliases.contains("Safe"),
+            "Safe = Id<u32> must not alias Instant: {aliases:?}"
+        );
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now_with_generics(
+            "ok.rs",
+            alias_src,
+            Some(alias_src),
+            &aliases,
+            &tgen,
+            &mut violations,
+        );
+        assert!(
+            violations.is_empty(),
+            "explicit non-Instant override inside nested transparent generic must not false-positive: {violations:?}"
         );
     }
 }

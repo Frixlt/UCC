@@ -1065,7 +1065,11 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
                     pass
             if serial_thread is not None and serial_thread.is_alive():
                 serial_thread.join(timeout=2.0)
-            if proc is not None and proc.stdout is not None:
+            if (
+                proc is not None
+                and proc.stdout is not None
+                and (serial_thread is None or not serial_thread.is_alive())
+            ):
                 try:
                     proc.stdout.close()
                 except (OSError, ValueError):

@@ -136,10 +136,14 @@ GPG_TMP=""
 PASS_FILE=""
 GPG_FPR=""
 ACTIVE_TMP_FILE=""
+STAGED_TMP_PATHS=()
 
 cleanup() {
   if [[ -n "$ACTIVE_TMP_FILE" && -f "$ACTIVE_TMP_FILE" ]]; then
     rm -f "$ACTIVE_TMP_FILE"
+  fi
+  if [[ "${#STAGED_TMP_PATHS[@]}" -gt 0 ]]; then
+    rm -rf -- "${STAGED_TMP_PATHS[@]}"
   fi
   if [[ -n "$PASS_FILE" && -f "$PASS_FILE" ]]; then
     rm -f "$PASS_FILE"
@@ -379,6 +383,7 @@ run_build_only() {
     base_name="$(basename "$pkg")"
     safe_name="${base_name//:/_}"
     tmp_pkg="$(mktemp "${ARCH_OUT_DIR}/.tmp.pkg.XXXXXX")"
+    STAGED_TMP_PATHS+=("$tmp_pkg")
     ACTIVE_TMP_FILE="$tmp_pkg"
     if ! cp --no-dereference "$pkg" "$tmp_pkg" || ! chmod 0644 "$tmp_pkg"; then
       rm -f "$tmp_pkg" "${staged_tmps[@]}"
@@ -404,6 +409,7 @@ run_build_only() {
     base_name="$(basename "$pkg")"
     safe_name="${base_name//:/_}"
     tmp_pkg="$(mktemp "${ARCH_OUT_DIR}/.tmp.pkg.XXXXXX")"
+    STAGED_TMP_PATHS+=("$tmp_pkg")
     ACTIVE_TMP_FILE="$tmp_pkg"
     if ! cp --no-dereference "$pkg" "$tmp_pkg" || ! chmod 0644 "$tmp_pkg"; then
       rm -f "$tmp_pkg" "${staged_tmps[@]}"
@@ -433,6 +439,7 @@ run_build_only() {
   for idx in "${!staged_tmps[@]}"; do
     mv -f "${staged_tmps[$idx]}" "${ARCH_OUT_DIR}/${staged_names[$idx]}"
   done
+  STAGED_TMP_PATHS=()
 
   atomic_write_cmd "${ARCH_OUT_DIR}/VERSION.txt" printf '%s\n' "$VERSION"
   pushd "$ARCH_OUT_DIR" >/dev/null
@@ -616,10 +623,18 @@ run_index_db() {
     echo "ERROR: missing or empty SHA256SUMS in ${ARCH_OUT_DIR}; run build-only first" >&2
     exit 1
   fi
+  local expected_pkgs_list actual_pkgs_list
+  expected_pkgs_list="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); print f }' SHA256SUMS | LC_ALL=C sort)"
+  actual_pkgs_list="$(printf '%s\n' "${pkgs[@]#./}" | LC_ALL=C sort)"
+  if [[ "$expected_pkgs_list" != "$actual_pkgs_list" ]]; then
+    echo "ERROR: .pkg.tar.zst files in ${ARCH_OUT_DIR} do not exactly match SHA256SUMS" >&2
+    exit 1
+  fi
   sha256sum -c SHA256SUMS
 
   local db_stage_dir
   db_stage_dir="$(mktemp -d "${ARCH_OUT_DIR}/.tmp.db.XXXXXX")"
+  STAGED_TMP_PATHS+=("$db_stage_dir")
   local repo_add_help
   repo_add_help="$(repo-add --help 2>&1 || true)"
   if [[ "$repo_add_help" == *"--include-sigs"* ]]; then
@@ -641,6 +656,7 @@ run_index_db() {
   mv -f "${db_stage_dir}/ucc-rusted.db.tar.gz" "./ucc-rusted.db.tar.gz"
   mv -f "${db_stage_dir}/ucc-rusted.files.tar.gz" "./ucc-rusted.files.tar.gz"
   rm -rf "$db_stage_dir"
+  STAGED_TMP_PATHS=()
   rm -f ucc-rusted.db*.old ucc-rusted.files*.old ucc-rusted.db*.sig ucc-rusted.files*.sig
   popd >/dev/null
   chmod -R a+rX "$OUT_DIR"

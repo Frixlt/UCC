@@ -836,13 +836,23 @@ def _read_text_bounded(
 ) -> str:
     """Read a UTF-8 regular file with a strict byte bound and optional O_NOFOLLOW."""
     fd = _open_file_nofollow(path, root=root, disallow_symlink=disallow_symlink)
-    with os.fdopen(fd, "rb") as fh:
-        st = os.fstat(fh.fileno())
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"expected regular file: {path}")
         if st.st_size > max_bytes:
             raise OSError(f"file exceeds {max_bytes}-byte safety bound: {path}")
-        raw = fh.read(max_bytes + 1)
+        fh = os.fdopen(fd, "rb")
+        fd_owned = False
+        with fh:
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if len(raw) > max_bytes:
         raise OSError(f"file exceeds {max_bytes}-byte safety bound: {path}")
     return raw.decode("utf-8")
@@ -1937,7 +1947,10 @@ def check_release_evidence_gate(
                     ]
                 else:
                     anchors, anchors_errors = _load_trust_anchors(
-                        resolved_ta, min_trust_floor_epoch=ext_floor, disallow_symlink=True
+                        resolved_ta,
+                        min_trust_floor_epoch=ext_floor,
+                        disallow_symlink=True,
+                        root=repo_root,
                     )
             if anchors_errors:
                 errors.extend(f"BLOCKED [{target_release}]: {e}" for e in anchors_errors)
@@ -2855,7 +2868,10 @@ def check_candidate_manifest(
                     ]
                 else:
                     anchors, anchor_errs = _load_trust_anchors(
-                        resolved_ta, min_trust_floor_epoch=ext_floor, disallow_symlink=True
+                        resolved_ta,
+                        min_trust_floor_epoch=ext_floor,
+                        disallow_symlink=True,
+                        root=repo_root,
                     )
         else:
             anchor_errs = []
@@ -4532,6 +4548,7 @@ def check_repo_consistency(
                     resolved_ta,
                     min_trust_floor_epoch=branch_ext_floor,
                     disallow_symlink=(trust_anchors_path is None),
+                    root=(repo_root if trust_anchors_path is None else None),
                 )
                 if design_anchor_errs:
                     errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)

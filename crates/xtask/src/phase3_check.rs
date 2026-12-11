@@ -500,19 +500,42 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                     continue;
                 }
                 let mut j = skip_ws(bytes, after_name);
+                let generics_start = j;
+                let mut generics_end = j;
                 if j < len && bytes[j] == b'<' {
                     let mut angle = 0usize;
+                    let mut g_paren = 0usize;
+                    let mut g_bracket = 0usize;
+                    let mut g_brace = 0usize;
                     while j < len {
-                        match bytes[j] {
-                            b'<' => angle += 1,
-                            b'>' => {
+                        let b = bytes[j];
+                        if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
+                            j += 2;
+                            continue;
+                        }
+                        match b {
+                            b'<' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => angle += 1,
+                            b'>' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
                                 angle = angle.saturating_sub(1);
                                 if angle == 0 {
                                     j += 1;
+                                    generics_end = j;
                                     break;
                                 }
                             }
-                            b';' | b'{' => break,
+                            b'(' => g_paren += 1,
+                            b')' => g_paren = g_paren.saturating_sub(1),
+                            b'[' => g_bracket += 1,
+                            b']' => g_bracket = g_bracket.saturating_sub(1),
+                            b'{' => g_brace += 1,
+                            b'}' => g_brace = g_brace.saturating_sub(1),
+                            b';' if angle == 0
+                                && g_paren == 0
+                                && g_bracket == 0
+                                && g_brace == 0 =>
+                            {
+                                break;
+                            }
                             _ => {}
                         }
                         j += 1;
@@ -548,6 +571,13 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                         if fields.len() == 1 {
                             let entry = aliases.entry(struct_name.to_string()).or_default();
                             entry.push(fields[0].to_string());
+                            if generics_end > generics_start {
+                                for (_, default_ty) in extract_default_type_params(
+                                    &cleaned[generics_start..generics_end],
+                                ) {
+                                    entry.push(default_ty);
+                                }
+                            }
                         }
                         i = cp + 1;
                     }
@@ -1123,6 +1153,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
     // sibling crates actually referenced by `crates/uccd/src` to avoid false
     // positives on common type names in unrelated crates.
     let mut dep_aliases_by_crate: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    let mut dep_sources_by_crate: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let crates_dir = repo_root.join("crates");
     match check_path_no_symlinks(repo_root, "crates") {
         Ok(Some(meta)) if meta.is_dir() => match fs::read_dir(&crates_dir) {
@@ -1154,8 +1185,11 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                             match collect_rs_files(&dep_src, &mut dep_files) {
                                 Ok(()) => {
                                     let crate_ident = name.replace('-', "_");
-                                    let entry =
-                                        dep_aliases_by_crate.entry(crate_ident).or_default();
+                                    let entry = dep_aliases_by_crate
+                                        .entry(crate_ident.clone())
+                                        .or_default();
+                                    let src_entry =
+                                        dep_sources_by_crate.entry(crate_ident).or_default();
                                     for file in &dep_files {
                                         let rel = file
                                             .strip_prefix(repo_root)
@@ -1167,6 +1201,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                                                 let cleaned =
                                                     preprocess_rust_source(&content, true, true);
                                                 collect_type_and_use_aliases(&cleaned, entry);
+                                                src_entry.push(cleaned);
                                             }
                                             Err(err) => violations
                                                 .push(format!("{rel}: failed reading file: {err}")),
@@ -1187,29 +1222,80 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
         Err(err) => violations.push(format!("crates: {err}")),
     }
 
+    let mut initial_referenced_crates: BTreeSet<String> = dep_aliases_by_crate
+        .keys()
+        .filter(|crate_ident| {
+            uccd_sources
+                .iter()
+                .any(|src| src.contains(crate_ident.as_str()))
+        })
+        .cloned()
+        .collect();
+    // Propagate transitive sibling-crate references (e.g. `uccd -> crate_a -> crate_b`).
+    loop {
+        let mut added = false;
+        let snapshot: Vec<String> = initial_referenced_crates.iter().cloned().collect();
+        for ref_crate in &snapshot {
+            if let Some(ref_srcs) = dep_sources_by_crate.get(ref_crate) {
+                for candidate in dep_aliases_by_crate.keys() {
+                    if !initial_referenced_crates.contains(candidate)
+                        && ref_srcs.iter().any(|src| src.contains(candidate.as_str()))
+                    {
+                        initial_referenced_crates.insert(candidate.clone());
+                        added = true;
+                    }
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
     for (rel, cleaned) in &cleaned_files {
         let mut effective_aliases = uccd_aliases.clone();
-        for (crate_ident, dep_map) in &dep_aliases_by_crate {
-            let crate_referenced = uccd_sources
-                .iter()
-                .any(|src| src.contains(crate_ident.as_str()));
-            if !crate_referenced {
-                continue;
-            }
-            for (k, vals) in dep_map {
-                // Only merge cross-crate alias if it is imported/mentioned in the facade file
-                // or referenced by an existing uccd alias (transitive re-export).
-                let mentioned = cleaned.contains(k.as_str())
-                    || uccd_aliases
+        let mut referenced_crates = initial_referenced_crates.clone();
+        let mut merged_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        loop {
+            let mut changed = false;
+            for (crate_ident, dep_map) in &dep_aliases_by_crate {
+                let is_ref = referenced_crates.contains(crate_ident.as_str())
+                    || effective_aliases
                         .values()
                         .flatten()
-                        .any(|rhs| rhs.contains(k.as_str()));
-                if mentioned {
-                    effective_aliases
-                        .entry(k.clone())
-                        .or_default()
-                        .extend(vals.iter().cloned());
+                        .any(|rhs| rhs.contains(crate_ident.as_str()));
+                if !is_ref {
+                    continue;
                 }
+                if referenced_crates.insert(crate_ident.clone()) {
+                    changed = true;
+                }
+                for (k, vals) in dep_map {
+                    let key_pair = (crate_ident.clone(), k.clone());
+                    if merged_keys.contains(&key_pair) {
+                        continue;
+                    }
+                    // Merge cross-crate alias if imported/mentioned in the facade file
+                    // or referenced by any already-merged alias (multi-hop transitive re-export).
+                    let mentioned = cleaned.contains(k.as_str())
+                        || effective_aliases
+                            .values()
+                            .flatten()
+                            .any(|rhs| rhs.contains(k.as_str()));
+                    if mentioned {
+                        merged_keys.insert(key_pair);
+                        let entry = effective_aliases.entry(k.clone()).or_default();
+                        for v in vals {
+                            if !entry.contains(v) {
+                                entry.push(v.clone());
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
             }
         }
         if let Some((defs_checked, found_violations)) =
@@ -7005,6 +7091,49 @@ workspace = true
                 MAX_TOOLS_DIR_DEPTH + 1
             ),
             "depth > MAX_TOOLS_DIR_DEPTH with passed_target=false must return false (handled by expand_workspace_member_pattern)"
+        );
+    }
+
+    #[test]
+    fn round30_transitive_cross_crate_alias_and_newtype_struct_generics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("crates/uccd/src")).unwrap();
+        fs::create_dir_all(root.join("crates/crate-a/src")).unwrap();
+        fs::create_dir_all(root.join("crates/crate-b/src")).unwrap();
+        fs::write(
+            root.join("crates/crate-b/src/lib.rs"),
+            "pub type InnerLock = std::sync::Mutex<u32>;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/crate-a/src/lib.rs"),
+            "use crate_b::InnerLock;\npub type FacadeLock = InnerLock;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/uccd/src/lib.rs"),
+            "use crate_a::FacadeLock;\npub struct UccdFacade { lock: FacadeLock }\n",
+        )
+        .unwrap();
+        let rep = check_uccd_facade_complexity(root);
+        assert!(
+            !rep.passed,
+            "2-hop cross-crate transitive alias must be caught: {rep:?}"
+        );
+
+        let newtype_src = concat!(
+            "struct Wrap<F = fn() -> std::sync::Mutex<u8>, const N: usize = { 1 }>(F);\n",
+            "pub struct UccdFacade { w: Wrap }\n",
+        );
+        let cleaned = preprocess_rust_source(newtype_src, true, true);
+        let mut aliases = BTreeMap::new();
+        collect_type_and_use_aliases(&cleaned, &mut aliases);
+        let (_, violations) =
+            check_uccd_facade_struct_with_aliases("facade.rs", &cleaned, &aliases).unwrap();
+        assert!(
+            !violations.is_empty(),
+            "newtype struct with default type param and ->/{{}} in generics must be flagged"
         );
     }
 }

@@ -3093,6 +3093,59 @@ impl<'a> DesktopTransition<'a> {
             None
         };
 
+        // Preflight all restore targets and backup sources before stopping/disabling
+        // user units or mutating any files under $HOME.
+        let backup_files_root = self.directory.join("files");
+        if state.files.values().any(|&existed| existed) {
+            if let Ok(meta) = fs::symlink_metadata(&backup_files_root) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to restore through symlink: {}",
+                        backup_files_root.display()
+                    ));
+                }
+            }
+        }
+        let mut restore_plan: Vec<(PathBuf, Option<PathBuf>)> =
+            Vec::with_capacity(state.files.len());
+        for (relative, existed) in &state.files {
+            let target = self.resolve_safe_home_path(relative, "restore")?;
+            if *existed {
+                let safe_rel = sanitize_root_relative_path(relative)?;
+                let mut cur = backup_files_root.clone();
+                for comp in safe_rel.components() {
+                    cur.push(comp);
+                    let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                        format!(
+                            "Failed inspecting backup restore path {}: {e}",
+                            cur.display()
+                        )
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to restore through symlink: {}",
+                            cur.display()
+                        ));
+                    }
+                }
+                let final_meta = fs::symlink_metadata(&cur).map_err(|e| {
+                    format!(
+                        "Failed inspecting backup restore file {}: {e}",
+                        cur.display()
+                    )
+                })?;
+                if final_meta.file_type().is_symlink() || !final_meta.is_file() {
+                    return Err(format!(
+                        "Refusing to restore non-regular backup file: {}",
+                        cur.display()
+                    ));
+                }
+                restore_plan.push((target, Some(cur)));
+            } else {
+                restore_plan.push((target, None));
+            }
+        }
+
         let mut stop_args: Vec<&str> = vec!["--user", "stop"];
         stop_args.extend(DESKTOP_STOP_UNITS);
         let stop_out = run_unchecked(self.runner, "systemctl", &stop_args)?;
@@ -3116,36 +3169,9 @@ impl<'a> DesktopTransition<'a> {
             }
         }
 
-        let backup_files_root = self.directory.join("files");
-        for (relative, existed) in &state.files {
-            let target = self.resolve_safe_home_path(relative, "restore")?;
-            if *existed {
-                let safe_rel = sanitize_root_relative_path(relative)?;
-                let mut cur = backup_files_root.clone();
-                if let Ok(meta) = fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "Refusing to restore through symlink: {}",
-                            cur.display()
-                        ));
-                    }
-                }
-                for comp in safe_rel.components() {
-                    cur.push(comp);
-                    let meta = fs::symlink_metadata(&cur).map_err(|e| {
-                        format!(
-                            "Failed inspecting backup restore path {}: {e}",
-                            cur.display()
-                        )
-                    })?;
-                    if meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "Refusing to restore through symlink: {}",
-                            cur.display()
-                        ));
-                    }
-                }
-                copy_regular_file_atomic(&cur, &target)?;
+        for (target, backup_src) in restore_plan {
+            if let Some(src) = backup_src {
+                copy_regular_file_atomic(&src, &target)?;
             } else {
                 match fs::remove_file(&target) {
                     Ok(()) => {}

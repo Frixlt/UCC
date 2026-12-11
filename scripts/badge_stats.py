@@ -322,20 +322,29 @@ def _read_regular_text_bounded(
         if exc.errno == errno.ELOOP:
             raise ValueError(f"Invalid {label} ({path}): expected regular file ({exc})") from exc
         raise ValueError(f"Invalid {label} ({path}): {exc}") from exc
+    fd_owned = True
     try:
-        with os.fdopen(fd, "rb") as fh:
-            st = os.fstat(fh.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError(f"Invalid {label} ({path}): expected regular file")
-            if st.st_size > max_bytes:
-                raise ValueError(
-                    f"Invalid {label} ({path}): exceeds {max_bytes}-byte safety bound"
-                )
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Invalid {label} ({path}): expected regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"Invalid {label} ({path}): exceeds {max_bytes}-byte safety bound"
+            )
+        fh = os.fdopen(fd, "rb")
+        fd_owned = False
+        with fh:
             raw = fh.read(max_bytes + 1)
     except ValueError:
         raise
     except OSError as exc:
         raise ValueError(f"Invalid {label} ({path}): {exc}") from exc
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if len(raw) > max_bytes:
         raise ValueError(f"Invalid {label} ({path}): exceeds {max_bytes}-byte safety bound")
     return raw.decode("utf-8", errors=errors)
@@ -443,14 +452,23 @@ def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxSta
             if exc.errno in (errno.ELOOP, errno.ENOENT, errno.ENOTDIR):
                 continue
             raise ValueError(f"Failed to read tracked file {rel}: {exc}") from exc
+        fd_owned = True
         try:
-            with os.fdopen(fd, "rb") as fh:
-                st = os.fstat(fh.fileno())
-                if not stat.S_ISREG(st.st_mode):
-                    continue
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            fh = os.fdopen(fd, "rb")
+            fd_owned = False
+            with fh:
                 head_bytes = fh.read(SPDX_HEADER_MAX_BYTES)
         except OSError as exc:
             raise ValueError(f"Failed to read tracked file {rel}: {exc}") from exc
+        finally:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         checked += 1
         head_lines = head_bytes.decode("utf-8", errors="replace").splitlines()[:10]
         if not any(SPDX_HEADER_RE.search(line) for line in head_lines):
@@ -636,6 +654,7 @@ def _reject_symlink_path_components(path: Path, *, base_dir: Path | None = None)
     # without failing on legitimate OS-level symlinks above it (e.g. macOS `/var -> /private/var`).
     candidates: list[Path] = []
     if base_dir is not None:
+        candidates.append(base_dir)
         try:
             rel = path.relative_to(base_dir)
         except ValueError:
@@ -702,7 +721,8 @@ def cmd_parse_rust(args: argparse.Namespace) -> int:
     )
     payload = asdict(stats)
     if args.out:
-        _write_json(Path(args.out), payload)
+        out_path = Path(args.out)
+        _write_json(out_path, payload, base_dir=out_path.parent)
     print(json.dumps(payload))
     return 0
 
@@ -714,7 +734,8 @@ def cmd_parse_ctest(args: argparse.Namespace) -> int:
     )
     payload = asdict(stats)
     if args.out:
-        _write_json(Path(args.out), payload)
+        out_path = Path(args.out)
+        _write_json(out_path, payload, base_dir=out_path.parent)
     print(json.dumps(payload))
     return 0
 
@@ -735,7 +756,8 @@ def cmd_scan_repo(args: argparse.Namespace) -> int:
         },
     }
     if args.out:
-        _write_json(Path(args.out), payload)
+        out_path = Path(args.out)
+        _write_json(out_path, payload, base_dir=out_path.parent)
     print(json.dumps(payload))
     return 0
 
@@ -1013,9 +1035,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
         raise ValueError(f"Refusing to publish invalid SPDX stats: {spdx}")
 
     out_dir = Path(args.out_dir)
-    _write_json(out_dir / "tests.json", build_tests_badge(rust, ctest))
-    _write_json(out_dir / "dbus.json", build_dbus_badge(dbus))
-    _write_json(out_dir / "spdx.json", build_spdx_badge(spdx))
+    _write_json(out_dir / "tests.json", build_tests_badge(rust, ctest), base_dir=out_dir)
+    _write_json(out_dir / "dbus.json", build_dbus_badge(dbus), base_dir=out_dir)
+    _write_json(out_dir / "spdx.json", build_spdx_badge(spdx), base_dir=out_dir)
     _write_json(
         out_dir / "meta.json",
         {
@@ -1032,6 +1054,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
                 "percent": round(spdx.percent, 2),
             },
         },
+        base_dir=out_dir,
     )
     return 0
 

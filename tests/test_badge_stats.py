@@ -350,7 +350,17 @@ class DbusAndSpdxTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (tmp_repo / "README.md").write_text("# readme\n", encoding="utf-8")
-            os.symlink("missing.py", tmp_repo / "src" / "link.rs")
+            git_add_files = [
+                "src/ok.rs",
+                "CMakeLists.txt",
+                "src/missing.py",
+                "uccd/3rdparty/vendor.c",
+                "docs/gen.py",
+                "README.md",
+            ]
+            if os.name != "nt":
+                os.symlink("missing.py", tmp_repo / "src" / "link.rs")
+                git_add_files.append("src/link.rs")
 
             subprocess.run(
                 [
@@ -358,13 +368,7 @@ class DbusAndSpdxTests(unittest.TestCase):
                     "-C",
                     str(tmp_repo),
                     "add",
-                    "src/ok.rs",
-                    "CMakeLists.txt",
-                    "src/missing.py",
-                    "src/link.rs",
-                    "uccd/3rdparty/vendor.c",
-                    "docs/gen.py",
-                    "README.md",
+                    *git_add_files,
                 ],
                 check=True,
                 env=clean_env,
@@ -944,8 +948,9 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 0,
             )
 
-            for name in ("tests.json", "dbus.json", "spdx.json", "meta.json"):
-                self.assertEqual(stat.S_IMODE((out_dir / name).stat().st_mode), 0o644)
+            if os.name != "nt":
+                for name in ("tests.json", "dbus.json", "spdx.json", "meta.json"):
+                    self.assertEqual(stat.S_IMODE((out_dir / name).stat().st_mode), 0o644)
 
             tests_payload = json.loads((out_dir / "tests.json").read_text(encoding="utf-8"))
             self.assertEqual(tests_payload["message"], "1194 Rust · 25 CTest")
@@ -1886,7 +1891,10 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             dangling_meta = tmp_dir / "dangling-meta.json"
-            os.symlink(tmp_dir / "missing-target.json", dangling_meta)
+            try:
+                os.symlink(tmp_dir / "missing-target.json", dangling_meta)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlinks unavailable on this platform: {exc}")
             self.assertTrue(dangling_meta.is_symlink())
             self.assertFalse(dangling_meta.exists())
 
@@ -2087,6 +2095,23 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 with mock.patch("os.open", side_effect=PermissionError(errno.EACCES, "Permission denied")):
                     with self.assertRaisesRegex(ValueError, "Failed to read tracked file"):
                         badge_stats.scan_spdx_coverage(root, require_full=True)
+
+
+    def test_round30_read_regular_directory_and_symlinked_out_dir_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            subdir = td / "adir"
+            subdir.mkdir()
+            with self.assertRaisesRegex(ValueError, "expected regular file"):
+                badge_stats._read_regular_text_bounded(subdir, label="dir_test")
+
+            if os.name != "nt":
+                real_out = td / "real_out"
+                real_out.mkdir()
+                link_out = td / "link_out"
+                link_out.symlink_to(real_out)
+                with self.assertRaises(OSError):
+                    badge_stats._write_json(link_out / "tests.json", {"ok": 1}, base_dir=link_out)
 
 
 if __name__ == "__main__":

@@ -118,8 +118,9 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
         !root.join("ucc-gui/qml").exists(),
         "retired ucc-gui/qml/ directory should be removed per ADR-01"
     );
-    // Strip `#` comments across the whole file while tracking multi-line double-quoted strings.
-    fn strip_cmake_line_comments_multiline_dq(src: &str) -> String {
+    // Strip both `#[[...]]` bracket comments and `#` line comments in a single pass
+    // while tracking multi-line double-quoted strings.
+    fn strip_cmake_comments_single_pass(src: &str) -> String {
         let mut out = String::with_capacity(src.len());
         let bytes = src.as_bytes();
         let mut i = 0usize;
@@ -140,6 +141,26 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
                 continue;
             }
             if bytes[i] == b'#' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                    let mut eq_count = 0usize;
+                    let mut j = i + 2;
+                    while j < bytes.len() && bytes[j] == b'=' {
+                        eq_count += 1;
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'[' {
+                        let close_seq = format!("]{}]", "=".repeat(eq_count));
+                        if let Some(rel_end) = src[j + 1..].find(&close_seq) {
+                            for b in src[i..j + 1 + rel_end + close_seq.len()].bytes() {
+                                if b == b'\n' {
+                                    out.push('\n');
+                                }
+                            }
+                            i = j + 1 + rel_end + close_seq.len();
+                            continue;
+                        }
+                    }
+                }
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
@@ -186,57 +207,7 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
         }
         None
     }
-    fn strip_cmake_bracket_comments(src: &str) -> String {
-        let bytes = src.as_bytes();
-        let mut out = String::with_capacity(src.len());
-        let mut i = 0usize;
-        let mut in_dq = false;
-        let mut prev_esc = false;
-        while i < bytes.len() {
-            if in_dq {
-                let ch = src[i..].chars().next().unwrap();
-                out.push(ch);
-                if prev_esc {
-                    prev_esc = false;
-                } else if ch == '\\' {
-                    prev_esc = true;
-                } else if ch == '"' {
-                    in_dq = false;
-                }
-                i += ch.len_utf8();
-                continue;
-            }
-            if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                let mut eq_count = 0usize;
-                let mut j = i + 2;
-                while j < bytes.len() && bytes[j] == b'=' {
-                    eq_count += 1;
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'[' {
-                    let close_seq = format!("]{}]", "=".repeat(eq_count));
-                    if let Some(rel_end) = src[j + 1..].find(&close_seq) {
-                        for b in src[i..j + 1 + rel_end + close_seq.len()].bytes() {
-                            if b == b'\n' {
-                                out.push('\n');
-                            }
-                        }
-                        i = j + 1 + rel_end + close_seq.len();
-                        continue;
-                    }
-                }
-            }
-            let ch = src[i..].chars().next().unwrap();
-            if ch == '"' {
-                in_dq = true;
-            }
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        out
-    }
-    let top_cmake_no_brackets = strip_cmake_bracket_comments(&top_cmake_raw);
-    let top_cmake_clean = strip_cmake_line_comments_multiline_dq(&top_cmake_no_brackets);
+    let top_cmake_clean = strip_cmake_comments_single_pass(&top_cmake_raw);
     let top_cmake_bytes = top_cmake_clean.as_bytes();
     let mut qt6_calls = 0usize;
     let mut cursor = 0usize;
@@ -1330,11 +1301,11 @@ fn integration_tests_must_not_use_real_sysfs() {
             let content = std::fs::read_to_string(&file)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
             let mut in_block_comment = 0usize;
+            let mut in_dq = false;
             for (idx, line) in content.lines().enumerate() {
                 let bytes = line.as_bytes();
                 let mut code = String::with_capacity(line.len());
                 let mut i = 0usize;
-                let mut in_dq = false;
                 while i < bytes.len() {
                     if in_block_comment > 0 {
                         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
@@ -1372,6 +1343,27 @@ fn integration_tests_must_not_use_real_sysfs() {
                         in_block_comment += 1;
                         i += 2;
                         continue;
+                    }
+                    // Skip Rust character literals such as `'"'` or `'\''` so they do not toggle `in_dq`.
+                    if bytes[i] == b'\'' && i + 1 < bytes.len() {
+                        let after_open = i + 1;
+                        if bytes[after_open] == b'\\' && after_open + 1 < bytes.len() {
+                            let esc_ch = line[after_open + 1..].chars().next().unwrap();
+                            let close_idx = after_open + 1 + esc_ch.len_utf8();
+                            if close_idx < bytes.len() && bytes[close_idx] == b'\'' {
+                                code.push_str(&line[i..=close_idx]);
+                                i = close_idx + 1;
+                                continue;
+                            }
+                        } else if bytes[after_open] != b'\'' {
+                            let lit_ch = line[after_open..].chars().next().unwrap();
+                            let close_idx = after_open + lit_ch.len_utf8();
+                            if close_idx < bytes.len() && bytes[close_idx] == b'\'' {
+                                code.push_str(&line[i..=close_idx]);
+                                i = close_idx + 1;
+                                continue;
+                            }
+                        }
                     }
                     let ch = line[i..].chars().next().unwrap();
                     if ch == '"' {
@@ -1717,8 +1709,55 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
             ti += 1;
             continue;
         }
-        if matches!(b, b';' | b'\n' | b'&' | b'|' | b'(' | b'{' | b')' | b'}') {
+        // Skip `${...}` parameter expansions so braces/keywords inside them do not affect command boundaries.
+        if b == b'$' && ti + 1 < tbytes.len() && tbytes[ti + 1] == b'{' {
+            ti += 2;
+            let mut p_depth = 1usize;
+            while ti < tbytes.len() && p_depth > 0 {
+                match tbytes[ti] {
+                    b'\\' if ti + 1 < tbytes.len() => ti += 2,
+                    b'{' => {
+                        p_depth += 1;
+                        ti += 1;
+                    }
+                    b'}' => {
+                        p_depth -= 1;
+                        ti += 1;
+                    }
+                    _ => ti += 1,
+                }
+            }
+            at_cmd_start = false;
+            continue;
+        }
+        // Skip `$(...)` command substitutions as a single word token.
+        if b == b'$' && ti + 1 < tbytes.len() && tbytes[ti + 1] == b'(' {
+            ti += 2;
+            let mut c_depth = 1usize;
+            while ti < tbytes.len() && c_depth > 0 {
+                match tbytes[ti] {
+                    b'\\' if ti + 1 < tbytes.len() => ti += 2,
+                    b'(' => {
+                        c_depth += 1;
+                        ti += 1;
+                    }
+                    b')' => {
+                        c_depth -= 1;
+                        ti += 1;
+                    }
+                    _ => ti += 1,
+                }
+            }
+            at_cmd_start = false;
+            continue;
+        }
+        if matches!(b, b';' | b'\n' | b'&' | b'|' | b'(' | b'{') {
             at_cmd_start = true;
+            ti += 1;
+            continue;
+        }
+        if matches!(b, b')' | b'}') {
+            at_cmd_start = false;
             ti += 1;
             continue;
         }

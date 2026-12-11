@@ -200,6 +200,26 @@ fn extract_yaml_flow_map_interiors(s: &str) -> Vec<&str> {
     out
 }
 
+/// Recursively collects all YAML flow key-value pair fragments from a line,
+/// including sibling pairs outside `{...}` on continuation lines and nested flow maps.
+fn collect_yaml_flow_pairs_recursive<'a>(s: &'a str, out: &mut Vec<&'a str>, depth: usize) {
+    if depth >= 16 {
+        return;
+    }
+    for seg in split_yaml_flow_pairs(s) {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(trimmed);
+        for inner in extract_yaml_flow_map_interiors(trimmed) {
+            if inner != trimmed {
+                collect_yaml_flow_pairs_recursive(inner, out, depth + 1);
+            }
+        }
+    }
+}
+
 fn yaml_flow_brace_delta(s: &str) -> isize {
     let bytes = s.as_bytes();
     let mut in_sq = false;
@@ -975,16 +995,7 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
             let is_flow_map = !flow_interiors.is_empty();
             let mut pairs: Vec<&str> = Vec::new();
             if is_flow_map {
-                // Collect outer key before `{` if any, plus all balanced flow-map entries inside `{...}`.
-                if let Some(brace_pos) = without_dash.find('{') {
-                    let before_brace = without_dash[..brace_pos].trim();
-                    if !before_brace.is_empty() {
-                        pairs.push(before_brace);
-                    }
-                }
-                for inner in flow_interiors {
-                    pairs.extend(split_yaml_flow_pairs(inner));
-                }
+                collect_yaml_flow_pairs_recursive(without_dash, &mut pairs, 0);
             } else {
                 let stripped_closing = without_dash.trim_end_matches(|c: char| {
                     c == '}' || c == ']' || c == ',' || c.is_whitespace()
@@ -1253,26 +1264,17 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
                 run_buf.push_str(line);
                 run_buf.push('\n');
             } else if starts_flow_container || flow_depth > 0 {
-                let interiors = extract_yaml_flow_map_interiors(without_dash_clean);
-                if !interiors.is_empty() {
-                    for inner in interiors {
-                        for pair in split_yaml_flow_pairs(inner) {
-                            if let Some((k, v)) = pair.split_once(':') {
-                                if k.trim().trim_matches(|c| c == '"' || c == '\'') == "run" {
-                                    assert_no_secrets_in_run_expressions(wf_name, v, idx + 1);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let stripped_closing = without_dash_clean.trim_end_matches(|c: char| {
-                        c == '}' || c == ']' || c == ',' || c.is_whitespace()
-                    });
-                    for pair in split_yaml_flow_pairs(stripped_closing) {
-                        if let Some((k, v)) = pair.split_once(':') {
-                            if k.trim().trim_matches(|c| c == '"' || c == '\'') == "run" {
-                                assert_no_secrets_in_run_expressions(wf_name, v, idx + 1);
-                            }
+                let mut flow_pairs: Vec<&str> = Vec::new();
+                collect_yaml_flow_pairs_recursive(without_dash_clean, &mut flow_pairs, 0);
+                for pair in flow_pairs {
+                    let pair_clean = pair
+                        .trim()
+                        .trim_start_matches(['{', '[', ','])
+                        .trim_end_matches(['}', ']', ','])
+                        .trim();
+                    if let Some((k, v)) = pair_clean.split_once(':') {
+                        if k.trim().trim_matches(|c| c == '"' || c == '\'') == "run" {
+                            assert_no_secrets_in_run_expressions(wf_name, v, idx + 1);
                         }
                     }
                 }
