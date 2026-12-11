@@ -98,6 +98,25 @@ fn entry_exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
+/// Returns `true` if `p` exists without following symlinks, or if probing `p` fails with
+/// `PermissionDenied` (e.g., an unreadable parent directory). Used for custom/user paths so
+/// `ConfigManager::load()` surfaces `ConfigError::PermissionDenied` instead of silently falling
+/// back to defaults.
+fn entry_present_or_denied(p: &Path) -> bool {
+    match std::fs::symlink_metadata(p) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// Returns `true` if `p`'s immediate parent directory is itself a symlink/reparse point
+/// (including a dangling symlink, which causes `symlink_metadata(p)` to return `ENOENT`).
+fn parent_is_symlink(p: &Path) -> bool {
+    p.parent()
+        .and_then(|parent| std::fs::symlink_metadata(parent).ok())
+        .is_some_and(|meta| meta.file_type().is_symlink())
+}
+
 #[cfg(not(windows))]
 fn resolve_user_config_in_base(base: &Path) -> PathBuf {
     let path = base.join(USER_CONFIG_REL_PATH);
@@ -288,7 +307,12 @@ impl ConfigManager {
     /// unprivileged user's configuration.
     pub fn resolve_read_path_for_euid(&self, euid: u32) -> Option<PathBuf> {
         if let Some(ref p) = self.custom_path {
-            if entry_exists(p) || Self::backup_paths(p).iter().any(|b| entry_exists(b)) {
+            if entry_present_or_denied(p)
+                || parent_is_symlink(p)
+                || Self::backup_paths(p)
+                    .iter()
+                    .any(|b| entry_present_or_denied(b))
+            {
                 return Some(p.clone());
             }
             return None;
@@ -296,10 +320,10 @@ impl ConfigManager {
 
         if euid != 0 {
             if let Some(user_path) = user_config_path() {
-                if entry_exists(&user_path)
+                if entry_present_or_denied(&user_path)
                     || Self::backup_paths(&user_path)
                         .iter()
-                        .any(|b| entry_exists(b))
+                        .any(|b| entry_present_or_denied(b))
                 {
                     return Some(user_path);
                 }
@@ -817,8 +841,12 @@ impl ConfigManager {
 
     /// Loads settings from `path`. If `path` is corrupted (syntax error, truncated write,
     /// invalid types) or fails with a non-permission I/O error, attempts recovery by reading
-    /// from `<path>.bak` or `<path>.backup`. `ConfigError::PermissionDenied` errors (including
-    /// symlink/reparse-point rejections) are propagated immediately without backup fallback.
+    /// from `<path>.bak` or `<path>.backup`. A primary `ConfigError::PermissionDenied` error
+    /// (including symlink/reparse-point rejections) is propagated immediately without backup
+    /// fallback. When the primary fails with `Io(NotFound)` and no backup succeeds, the first
+    /// backup `PermissionDenied` error (if any) is surfaced instead of `NotFound`; when the
+    /// primary fails with a non-`NotFound` error (corruption, validation, or I/O), the primary
+    /// error takes precedence if all backups fail.
     /// Returns `Ok((settings, was_recovered))` where `was_recovered == true` indicates that
     /// the configuration was successfully restored from a backup file.
     pub fn load_with_recovery(path: &Path) -> Result<(UccSettings, bool), ConfigError> {

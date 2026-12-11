@@ -3388,6 +3388,10 @@ impl LiveUccdBackend {
             .pending_power_change_temp_profile_target(&base_id);
         {
             let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+            if self.sleep_epoch.load(Ordering::SeqCst) != epoch || self.write_aborted_by_shutdown()
+            {
+                return;
+            }
             self.cooler_suspending.store(true, Ordering::SeqCst);
             self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
             let _ = self
@@ -3772,6 +3776,7 @@ impl LiveUccdBackend {
                     if self.facade.state_store().load().observed.lifecycle
                         != ucc_contracts::LifecycleState::Starting
                         || self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                        || self.is_ec_poisoned()
                     {
                         self.hardware_activation_pending
                             .store(false, Ordering::SeqCst);

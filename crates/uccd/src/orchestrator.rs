@@ -1676,7 +1676,10 @@ impl DaemonRuntime {
                                 };
                                 #[cfg(target_os = "linux")]
                                 let mut drained_events = 0usize;
-                                for _ in 0..16 {
+                                let mut stop_unsupported = false;
+                                let poll_res = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| {
+                                        for _ in 0..16 {
                                     match wmi_backend.poll_uwcc_wmi_event() {
                                         Ok(Some(evt)) => {
                                             #[cfg(target_os = "linux")]
@@ -1863,7 +1866,8 @@ impl DaemonRuntime {
                                             tracing::info!(
                                                 "Stopping WMI poller thread: platform reported unsupported ({reason})"
                                             );
-                                            break 'poll_loop;
+                                            stop_unsupported = true;
+                                            break;
                                         }
                                         Err(err) => {
                                             let should_log = last_err_log.is_none_or(|t| {
@@ -1881,6 +1885,17 @@ impl DaemonRuntime {
                                             break;
                                         }
                                     }
+                                }
+                                    }),
+                                );
+                                if let Err(payload) = poll_res {
+                                    error!(
+                                        "WMI poller worker panicked: {}",
+                                        format_panic_payload(payload)
+                                    );
+                                }
+                                if stop_unsupported {
+                                    break 'poll_loop;
                                 }
                                 #[cfg(target_os = "linux")]
                                 if drained_events == 16 {
@@ -2537,11 +2552,20 @@ async fn run_logind_monitor_session(
                                 break;
                             }
                             res = prep => {
-                                if res.is_err() {
-                                    warn!(
-                                        epoch,
-                                        "PrepareForSleep(true) hardware teardown timed out after 4s; P0 fence remains active before releasing sleep inhibitor"
-                                    );
+                                match res {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => {
+                                        error!(
+                                            epoch,
+                                            "PrepareForSleep(true) hardware teardown worker failed: {err}"
+                                        );
+                                    }
+                                    Err(_) => {
+                                        warn!(
+                                            epoch,
+                                            "PrepareForSleep(true) hardware teardown timed out after 4s; P0 fence remains active before releasing sleep inhibitor"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2561,7 +2585,23 @@ async fn run_logind_monitor_session(
                                 exited_on_stop = true;
                                 break;
                             }
-                            _ = resume => {}
+                            res = resume => {
+                                match res {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => {
+                                        error!(
+                                            epoch,
+                                            "PrepareForSleep(false) hardware resume worker failed: {err}"
+                                        );
+                                    }
+                                    Err(_) => {
+                                        warn!(
+                                            epoch,
+                                            "PrepareForSleep(false) hardware resume worker timed out after 4s"
+                                        );
+                                    }
+                                }
+                            }
                         }
                         if sleep_inhibitor_fd.is_none() {
                             match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {

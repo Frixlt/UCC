@@ -196,6 +196,10 @@ impl LiveUccdBackend {
         }
         self.update_settings_with_commit(
             |s| {
+                if !self.allows_runtime_mutation() || self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    return None;
+                }
                 s.sensor_data_collection = Some(status);
                 Some(())
             },
@@ -265,9 +269,7 @@ impl LiveUccdBackend {
         if !persisted {
             if !self.is_vendor_unsupported()
                 && self.platform.is_available()
-                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_ec_poisoned()
+                && !self.rollback_aborted()
             {
                 if let Err(err) = self.platform.set_mode_enable(prev_enable) {
                     if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
@@ -378,9 +380,7 @@ impl LiveUccdBackend {
             if !persisted {
                 if !self.is_vendor_unsupported()
                     && self.platform.is_available()
-                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                    && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.is_ec_poisoned()
+                    && !self.rollback_aborted()
                 {
                     if let Err(err) = self.platform.set_mode_enable(prev_enable) {
                         if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
@@ -398,6 +398,9 @@ impl LiveUccdBackend {
         }
 
         self.update_settings(|s| {
+            if !self.allows_runtime_mutation() || self.cooler_suspending.load(Ordering::SeqCst) {
+                return None;
+            }
             if act_t == "default" || act_t == "firmware" {
                 s.experimental.hotkey_actions.remove(key_t);
             } else {
@@ -646,10 +649,7 @@ impl UccdBackend for LiveUccdBackend {
                 },
             );
             if !persisted {
-                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                    && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.is_ec_poisoned()
-                {
+                if !self.rollback_aborted() {
                     if let Some(prev_enabled) = prev_hw {
                         self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
                         let rb_res = self.platform.set_webcam(prev_enabled);
@@ -1035,9 +1035,8 @@ impl UccdBackend for LiveUccdBackend {
                 return false;
             };
             if self
-                .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+                .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                 .is_err()
-                || self.cooler_suspending.load(Ordering::SeqCst)
             {
                 return false;
             }
@@ -1080,9 +1079,8 @@ impl UccdBackend for LiveUccdBackend {
                 return false;
             };
             if self
-                .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+                .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                 .is_err()
-                || self.cooler_suspending.load(Ordering::SeqCst)
             {
                 return false;
             }
@@ -1847,6 +1845,11 @@ impl UccdBackend for LiveUccdBackend {
         let deleted = self
             .update_settings_with_commit(
                 |s| {
+                    if !self.allows_runtime_mutation()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        return None;
+                    }
                     s.custom_keyboard_profiles
                         .as_mut()
                         .and_then(|m| m.remove(id))?;
@@ -2327,10 +2330,7 @@ impl UccdBackend for LiveUccdBackend {
                     })
                     .is_some();
                 if !persisted {
-                    if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && !self.is_ec_poisoned()
-                    {
+                    if !self.rollback_aborted() {
                         if let Some(prev) = prev_val {
                             if let Err(err) = self.sysfs.write(&path, &prev) {
                                 tracing::warn!(
@@ -2362,10 +2362,7 @@ impl UccdBackend for LiveUccdBackend {
                     })
                     .is_some();
                 if !persisted {
-                    if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && !self.is_ec_poisoned()
-                    {
+                    if !self.rollback_aborted() {
                         if let Some(prev) = prev_val {
                             if let Err(err) = self.platform.set_fn_lock(prev) {
                                 tracing::warn!(
@@ -2413,6 +2410,11 @@ impl UccdBackend for LiveUccdBackend {
         if self
             .update_settings_with_commit(
                 |s| {
+                    if !self.allows_runtime_mutation()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        return None;
+                    }
                     s.dgpu_d0_metrics = Some(status);
                     Some(())
                 },
@@ -2755,6 +2757,11 @@ impl UccdBackend for LiveUccdBackend {
         if self
             .update_settings_with_commit(
                 |s| {
+                    if !self.allows_runtime_mutation()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        return None;
+                    }
                     s.monitor_history_horizon_seconds = Some(clamped);
                     Some(())
                 },
@@ -3741,9 +3748,8 @@ impl LiveUccdBackend {
                 return false;
             };
             if self
-                .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+                .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                 .is_err()
-                || self.cooler_suspending.load(Ordering::SeqCst)
             {
                 return false;
             }

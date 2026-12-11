@@ -1512,19 +1512,6 @@ impl LiveUccdBackend {
                     || !self.allows_runtime_mutation()
                     || self.facade.is_profile_journal_blocked()
                 {
-                    if !self.write_aborted_by_shutdown()
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && self.allows_runtime_mutation()
-                        && field_seq.seq.load(Ordering::SeqCst) == my_seq
-                        && !self.reconcile_charging_u8_to_committed(
-                            path,
-                            is_start,
-                            prev_hw,
-                            Some(my_seq),
-                        )
-                    {
-                        needs_degraded = true;
-                    }
                     break 'reconcile false;
                 }
                 // R10-A2-003: Re-read the paired threshold under `hw_reconcile_lock` before writing sysfs
@@ -1547,19 +1534,6 @@ impl LiveUccdBackend {
                         peer_val >= 0 && i32::from(target) <= peer_val
                     };
                     if invariant_violated {
-                        if !self.write_aborted_by_shutdown()
-                            && !self.cooler_suspending.load(Ordering::SeqCst)
-                            && self.allows_runtime_mutation()
-                            && field_seq.seq.load(Ordering::SeqCst) == my_seq
-                            && !self.reconcile_charging_u8_to_committed(
-                                path,
-                                is_start,
-                                prev_hw,
-                                Some(my_seq),
-                            )
-                        {
-                            needs_degraded = true;
-                        }
                         break 'reconcile false;
                     }
                 }
@@ -1792,19 +1766,6 @@ impl LiveUccdBackend {
                     || !self.allows_runtime_mutation()
                     || self.facade.is_profile_journal_blocked()
                 {
-                    if !self.write_aborted_by_shutdown()
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && self.allows_runtime_mutation()
-                        && field_seq.seq.load(Ordering::SeqCst) == my_seq
-                        && !self.reconcile_charging_token_to_committed(
-                            path,
-                            kind,
-                            prev_hw,
-                            Some(my_seq),
-                        )
-                    {
-                        needs_degraded = true;
-                    }
                     break 'reconcile false;
                 }
                 let pre_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
@@ -2176,15 +2137,6 @@ impl LiveUccdBackend {
                     || !self.allows_runtime_mutation()
                     || self.facade.is_profile_journal_blocked()
                 {
-                    if !self.write_aborted_by_shutdown()
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && !self.is_ec_poisoned()
-                        && self.allows_runtime_mutation()
-                        && field_seq.seq.load(Ordering::SeqCst) == my_seq
-                    {
-                        needs_degraded |=
-                            self.reconcile_platform_charging_profile(prev_hw, Some(my_seq));
-                    }
                     break 'reconcile false;
                 }
                 let pre_write_seq = self.charging_write_seq.fetch_add(1, Ordering::SeqCst);

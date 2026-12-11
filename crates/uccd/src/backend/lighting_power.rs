@@ -1347,6 +1347,7 @@ impl LiveUccdBackend {
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
                 || !self.allows_runtime_mutation()
+                || self.facade.is_profile_journal_blocked()
             {
                 return false;
             }

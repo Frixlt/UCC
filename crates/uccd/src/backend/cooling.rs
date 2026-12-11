@@ -1427,22 +1427,52 @@ impl LiveUccdBackend {
         }
         let ok = {
             let mut ctrl = self.lock_mutex(&self.cooler_controller);
-            apply_ctrl(&mut ctrl)
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.allows_runtime_mutation()
+                || self.facade.is_profile_journal_blocked()
+                || self.facade.is_manual_thermal_override_blocked()
+            {
+                false
+            } else {
+                apply_ctrl(&mut ctrl)
+            }
         };
         if !ok {
-            if !self.persist_active_profile_and_settings(
-                |_| {},
-                |prof| {
-                    prof.fan.auto_control_wc = prev_fan.auto_control_wc;
-                    prof.fan.manual_fan_speed = prev_fan.manual_fan_speed;
-                    prof.fan.manual_pump_voltage = prev_fan.manual_pump_voltage;
-                },
-            ) {
-                tracing::error!(
-                    "Failed to roll back persisted water cooler manual settings after hardware apply failure"
-                );
-                self.set_mode_reapply_pending(true);
-                self.facade.mark_journal_durability_unknown();
+            if !self.write_aborted_by_shutdown() {
+                if !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.facade.is_profile_journal_blocked()
+                    && self.allows_runtime_mutation()
+                {
+                    if !self.persist_active_profile_and_settings(
+                        |_| {},
+                        |prof| {
+                            prof.fan.auto_control_wc = prev_fan.auto_control_wc;
+                            prof.fan.manual_fan_speed = prev_fan.manual_fan_speed;
+                            prof.fan.manual_pump_voltage = prev_fan.manual_pump_voltage;
+                        },
+                    ) {
+                        tracing::error!(
+                            "Failed to roll back persisted water cooler manual settings after hardware apply failure"
+                        );
+                        self.set_mode_reapply_pending(true);
+                        self.facade.mark_journal_durability_unknown();
+                    }
+                } else if self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.allows_runtime_mutation()
+                {
+                    warn!(
+                        "Skipped water cooler manual settings rollback due to suspend/lifecycle gate; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    self.set_mode_reapply_pending(true);
+                    self.facade.state_store().commit_transition(|st| {
+                        st.applied.mode_reapply_pending = true;
+                        if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                            *st.transition_status =
+                                ucc_daemon_core::TransitionStatus::PartialDegraded;
+                        }
+                    });
+                }
             }
             return false;
         }
@@ -1646,7 +1676,7 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_manual_thermal_override_blocked()
         {
             return false;
@@ -1672,7 +1702,7 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_manual_thermal_override_blocked()
         {
             return false;
@@ -1712,7 +1742,7 @@ impl LiveUccdBackend {
             |s| {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
-                    || !self.facade.allows_mutation()
+                    || !self.allows_runtime_mutation()
                 {
                     return None;
                 }
@@ -1725,7 +1755,7 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.facade.is_profile_journal_blocked()
-                    || !self.facade.allows_mutation()
+                    || !self.allows_runtime_mutation()
                 {
                     ok = false;
                     return;
@@ -1757,11 +1787,11 @@ impl LiveUccdBackend {
         if !ok && !self.write_aborted_by_shutdown() {
             if !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.facade.is_profile_journal_blocked()
-                && self.facade.allows_mutation()
+                && self.allows_runtime_mutation()
             {
                 self.rollback_water_cooler_led_setting(&desired_led, &prev_led);
             } else if self.cooler_suspending.load(Ordering::SeqCst)
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
             {
                 warn!(
                     "Skipped water_cooler_led settings rollback due to suspend/lifecycle gate; marking mode_reapply_pending and PartialDegraded"
@@ -1816,7 +1846,7 @@ impl LiveUccdBackend {
             |s| {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
-                    || !self.facade.allows_mutation()
+                    || !self.allows_runtime_mutation()
                 {
                     return None;
                 }
@@ -1829,7 +1859,7 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.facade.is_profile_journal_blocked()
-                    || !self.facade.allows_mutation()
+                    || !self.allows_runtime_mutation()
                 {
                     ok = false;
                     return;
@@ -1847,11 +1877,11 @@ impl LiveUccdBackend {
         if !ok && !self.write_aborted_by_shutdown() {
             if !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.facade.is_profile_journal_blocked()
-                && self.facade.allows_mutation()
+                && self.allows_runtime_mutation()
             {
                 self.rollback_water_cooler_led_setting(&desired_led, &prev_led);
             } else if self.cooler_suspending.load(Ordering::SeqCst)
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
             {
                 warn!(
                     "Skipped water_cooler_led settings rollback due to suspend/lifecycle gate; marking mode_reapply_pending and PartialDegraded"
@@ -1875,7 +1905,7 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_manual_thermal_override_blocked()
         {
             return false;
@@ -1892,7 +1922,7 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_manual_thermal_override_blocked()
         {
             return false;
@@ -1919,12 +1949,13 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
             || (!enabled && self.facade.is_manual_thermal_override_blocked())
         {
             return false;
         }
+        let prev_auto = self.read_rw(&self.active_profile).fan.auto_control_wc;
         if !self.persist_active_profile_and_settings(
             |_| {},
             |prof| {
@@ -1934,24 +1965,70 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let updated = {
-            let mut active = self.write_rw(&self.active_profile);
-            active.fan.auto_control_wc = enabled;
-            active.clone()
-        };
-        self.sync_latest_committed_profile(&updated);
-        let changed = {
+        let (applied, updated, changed) = {
             let mut ctrl = self.lock_mutex(&self.cooler_controller);
-            let next_mode = if enabled {
-                CoolerMode::Auto
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.allows_runtime_mutation()
+                || self.facade.is_profile_journal_blocked()
+                || (!enabled && self.facade.is_manual_thermal_override_blocked())
+            {
+                (false, None, false)
             } else {
-                CoolerMode::Manual
-            };
-            let ch = ctrl.mode() != next_mode;
-            ctrl.set_mode(next_mode);
-            self.apply_active_cooler_targets_locked(&mut ctrl, &updated);
-            ch
+                let updated = {
+                    let mut active = self.write_rw(&self.active_profile);
+                    active.fan.auto_control_wc = enabled;
+                    active.clone()
+                };
+                self.sync_latest_committed_profile(&updated);
+                let next_mode = if enabled {
+                    CoolerMode::Auto
+                } else {
+                    CoolerMode::Manual
+                };
+                let ch = ctrl.mode() != next_mode;
+                ctrl.set_mode(next_mode);
+                self.apply_active_cooler_targets_locked(&mut ctrl, &updated);
+                (true, Some(updated), ch)
+            }
         };
+        if !applied {
+            if !self.write_aborted_by_shutdown() {
+                if !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.facade.is_profile_journal_blocked()
+                    && self.allows_runtime_mutation()
+                {
+                    if !self.persist_active_profile_and_settings(
+                        |_| {},
+                        |prof| {
+                            prof.fan.auto_control_wc = prev_auto;
+                        },
+                    ) {
+                        tracing::error!(
+                            "Failed to roll back persisted water cooler auto_control_wc after gate abort"
+                        );
+                        self.set_mode_reapply_pending(true);
+                        self.facade.mark_journal_durability_unknown();
+                    }
+                } else if self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.allows_runtime_mutation()
+                {
+                    warn!(
+                        "Skipped water cooler auto_control_wc rollback due to suspend/lifecycle gate; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    self.set_mode_reapply_pending(true);
+                    self.facade.state_store().commit_transition(|st| {
+                        st.applied.mode_reapply_pending = true;
+                        if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                            *st.transition_status =
+                                ucc_daemon_core::TransitionStatus::PartialDegraded;
+                        }
+                    });
+                }
+            }
+            return false;
+        }
+        let updated = updated.expect("applied branch always populates updated profile");
         self.emit_profile_changed(&updated);
         if changed {
             self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
@@ -2011,7 +2088,7 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
             || self.facade.is_manual_thermal_override_blocked()
             || self.has_active_temp_fan_curves_lease()
@@ -2049,7 +2126,7 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
             || self.facade.is_manual_thermal_override_blocked()
             || self.has_active_temp_fan_curves_lease()
@@ -2162,7 +2239,7 @@ impl LiveUccdBackend {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
                 || self.facade.is_profile_journal_blocked()
                 || self.facade.is_manual_thermal_override_blocked()
                 || (reject_if_leased && self.has_active_temp_fan_curves_lease())
@@ -2239,7 +2316,7 @@ impl LiveUccdBackend {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
                 || self.facade.is_profile_journal_blocked()
                 || (reject_if_leased && self.has_active_temp_fan_curves_lease())
             {
@@ -2358,7 +2435,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.facade.is_profile_journal_blocked()
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
             {
                 false
             } else {
@@ -2471,7 +2548,7 @@ impl LiveUccdBackend {
             || self.is_ec_poisoned()
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
         {
             return;
         }
@@ -2489,7 +2566,7 @@ impl LiveUccdBackend {
                 if self.is_ec_poisoned()
                     || self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
-                    || !self.facade.allows_mutation()
+                    || !self.allows_runtime_mutation()
                 {
                     return;
                 }
