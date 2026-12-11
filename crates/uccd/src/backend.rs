@@ -403,6 +403,11 @@ impl<'a> InFlightTxGuard<'a> {
 
 impl Drop for InFlightTxGuard<'_> {
     fn drop(&mut self) {
+        let mut cpus = self
+            .backend
+            .lock_mutex(&self.backend.in_flight_cpu_baselines);
+        cpus.retain(|(id, _, _)| *id != self.tx_id);
+        drop(cpus);
         let mut tdps = self
             .backend
             .lock_mutex(&self.backend.in_flight_tdp_baselines);
@@ -738,6 +743,7 @@ pub struct LiveUccdBackend {
     pub(super) client_mutated_fn_lock: AtomicBool,
     pub(super) client_mutated_usb_sleep_charging: AtomicBool,
     pub(super) cpu_reapply_attempts: AtomicU32,
+    pub(super) in_flight_cpu_baselines: Mutex<Vec<(u64, PathBuf, String)>>,
     pub(super) in_flight_tdp_baselines: Mutex<Vec<(u64, usize, i32)>>,
     pub(super) in_flight_odm_baselines: Mutex<Vec<(u64, i32)>>,
     pub(super) in_flight_ctgp_baselines: Mutex<Vec<(u64, i32)>>,
@@ -763,7 +769,7 @@ pub struct LiveUccdBackend {
 
 impl Drop for LiveUccdBackend {
     fn drop(&mut self) {
-        let skip_platform_drop = self.uwcc_info.is_some()
+        let skip_platform_drop = self.platform.kind() == PlatformBackendKind::Uwcc
             && (!self.was_hardware_activated()
                 || ucc_config::is_read_only_preview()
                 || self.is_vendor_unsupported()
@@ -787,9 +793,19 @@ impl LiveUccdBackend {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         // Reuse the `TxJournal` already replayed and compacted by `new_with_preloaded_config`
         // instead of allocating a second handle and re-replaying the journal file on startup.
+        // In read-only preview, pass a non-existent noop path so `ProfileTxEngine::new` never
+        // truncates torn tails in-place on the live journal file.
+        let facade_journal = if ucc_config::is_read_only_preview() {
+            Arc::new(ucc_daemon_core::TxJournal::new_with_boot_id(
+                self.tx_journal.path().with_extension("preview_noop"),
+                clock.boot_id(),
+            ))
+        } else {
+            Arc::clone(&self.tx_journal)
+        };
         self.facade = Arc::new(crate::facade::UccdFacade::from_hardware_clock_with_journal(
             Arc::clone(&clock),
-            Arc::clone(&self.tx_journal),
+            facade_journal,
             crate::facade::capability_snapshot_from_platform(&self.capabilities),
             ucc_config::is_read_only_preview(),
         ));
@@ -984,15 +1000,17 @@ impl LiveUccdBackend {
             clock.boot_id(),
         ));
 
-        let seed_tx_id = if ucc_config::is_read_only_preview() {
+        let defer_journal_io = ucc_config::is_read_only_preview() || defer_startup_journal_compact;
+        let seed_tx_id = if defer_journal_io {
             1
         } else {
             match tx_journal.replay_and_recover() {
                 Ok(r) => {
                     // UCC-04: Preserve all unresolved journal records (including prior-boot records)
                     // on disk so `ProfileTxEngine::new` latches fail-closed durability/reapply state.
-                    // Startup compaction is deferred to `activate_hardware()` after exclusive D-Bus
-                    // ownership is established so a rival process cannot compact the primary's journal.
+                    // Startup replay/compaction is deferred to `activate_hardware()` in production
+                    // until exclusive D-Bus ownership is established so a rival process cannot mutate
+                    // or truncate the primary's journal.
                     if !r.unresolved_tx_ids.is_empty() {
                         tracing::warn!(
                             unresolved_tx_ids = ?r.unresolved_tx_ids,
@@ -1000,10 +1018,12 @@ impl LiveUccdBackend {
                             prior_boot_tx_ids = ?r.unresolved_prior_boot_tx_ids,
                             "TxJournal replay found unresolved transactions; preserving journal fail-closed"
                         );
-                    } else if !defer_startup_journal_compact
-                        && std::fs::metadata(tx_journal.path())
-                            .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
-                            .unwrap_or(false)
+                    } else if std::fs::symlink_metadata(tx_journal.path())
+                        .map(|m| {
+                            m.is_file()
+                                && m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2
+                        })
+                        .unwrap_or(false)
                     {
                         if let Err(err) = tx_journal.compact(&[]) {
                             tracing::warn!(%err, "TxJournal compact failed at half-capacity threshold");
@@ -1017,6 +1037,16 @@ impl LiveUccdBackend {
                 }
             }
         };
+        let facade_journal = if defer_journal_io {
+            // Pass a non-existent noop path so `ProfileTxEngine::new` never truncates torn tails
+            // in-place during read-only preview or before exclusive D-Bus ownership is acquired.
+            Arc::new(ucc_daemon_core::TxJournal::new_with_boot_id(
+                tx_journal.path().with_extension("deferred_noop"),
+                clock.boot_id(),
+            ))
+        } else {
+            Arc::clone(&tx_journal)
+        };
         Self {
             device_name: deps.device_name,
             platform: deps.platform,
@@ -1024,7 +1054,7 @@ impl LiveUccdBackend {
             clock: Arc::clone(&clock),
             facade: Arc::new(crate::facade::UccdFacade::from_hardware_clock_with_journal(
                 clock,
-                Arc::clone(&tx_journal),
+                facade_journal,
                 crate::facade::capability_snapshot_from_platform(&capabilities),
                 ucc_config::is_read_only_preview(),
             )),
@@ -1152,6 +1182,7 @@ impl LiveUccdBackend {
             client_mutated_fn_lock: AtomicBool::new(false),
             client_mutated_usb_sleep_charging: AtomicBool::new(false),
             cpu_reapply_attempts: AtomicU32::new(0),
+            in_flight_cpu_baselines: Mutex::new(Vec::new()),
             in_flight_tdp_baselines: Mutex::new(Vec::new()),
             in_flight_odm_baselines: Mutex::new(Vec::new()),
             in_flight_ctgp_baselines: Mutex::new(Vec::new()),
@@ -2885,20 +2916,72 @@ impl LiveUccdBackend {
         if should_abort() {
             return;
         }
-        if !self.facade.is_profile_journal_blocked() {
-            let io_guard = self.lock_mutex(&self.tx_journal_io_lock);
-            if io_guard.0 == 0
-                && std::fs::metadata(self.tx_journal.path())
-                    .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
-                    .unwrap_or(false)
+        if !ucc_config::is_read_only_preview() && !self.facade.is_profile_journal_blocked() {
+            let mut mark_journal_blocked = false;
             {
-                if let Ok(r) = self.tx_journal.replay_and_recover() {
-                    if r.unresolved_tx_ids.is_empty() {
-                        if let Err(err) = self.tx_journal.compact(&[]) {
-                            tracing::warn!(%err, "TxJournal compact failed at half-capacity threshold");
+                let mut io_guard = self.lock_mutex(&self.tx_journal_io_lock);
+                if io_guard.0 == 0 {
+                    let parent_ok = if !io_guard.1 {
+                        match self.ensure_tx_journal_parent_dir() {
+                            Ok(()) => {
+                                io_guard.1 = true;
+                                true
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    "Skipping startup TxJournal recovery/compaction: parent directory verification failed"
+                                );
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    if parent_ok {
+                        match self.tx_journal.replay_and_recover() {
+                            Ok(r) => {
+                                self.next_journal_tx_id.fetch_max(
+                                    r.max_tx_id.saturating_add(1).max(1),
+                                    Ordering::SeqCst,
+                                );
+                                if !r.unresolved_tx_ids.is_empty() {
+                                    tracing::warn!(
+                                        unresolved_tx_ids = ?r.unresolved_tx_ids,
+                                        current_boot_tx_ids = ?r.unresolved_current_boot_tx_ids,
+                                        prior_boot_tx_ids = ?r.unresolved_prior_boot_tx_ids,
+                                        "TxJournal replay on activation found unresolved transactions; latching fail-closed"
+                                    );
+                                    mark_journal_blocked = true;
+                                } else if std::fs::symlink_metadata(self.tx_journal.path())
+                                    .map(|m| {
+                                        m.is_file()
+                                            && m.len() as usize
+                                                >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2
+                                    })
+                                    .unwrap_or(false)
+                                {
+                                    if let Err(err) = self.tx_journal.compact(&[]) {
+                                        tracing::warn!(
+                                            %err,
+                                            "TxJournal compact failed at half-capacity threshold"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    "TxJournal replay_and_recover failed on activation; latching fail-closed"
+                                );
+                                mark_journal_blocked = true;
+                            }
                         }
                     }
                 }
+            }
+            if mark_journal_blocked {
+                self.facade.mark_journal_durability_unknown();
             }
         }
         self.hardware_activated.store(true, Ordering::SeqCst);

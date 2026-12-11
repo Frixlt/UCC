@@ -356,15 +356,63 @@ impl LiveUccdBackend {
     pub(super) fn rollback_cpu_writes(&self, writes: Vec<(PathBuf, String)>) -> bool {
         let mut ok = true;
         let mut ordered: Vec<(PathBuf, String)> = writes.into_iter().rev().collect();
-        ordered.sort_by_key(
-            |(path, prev)| match path.file_name().and_then(|n| n.to_str()) {
-                Some("online") if prev.trim() == "1" => 0u8,
-                Some("scaling_governor") => 1u8,
-                Some("energy_performance_preference") => 2u8,
-                Some("online") => 3u8,
-                _ => 1u8,
-            },
-        );
+        // Determine safe per-CPU `(scaling_min_freq, scaling_max_freq)` rollback order using
+        // live sysfs bounds so restoring a lower `max` or higher `min` never trips `EINVAL`/clamp.
+        let mut freq_targets: std::collections::HashMap<PathBuf, (Option<u64>, Option<u64>)> =
+            std::collections::HashMap::new();
+        for (path, prev) in &ordered {
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            match path.file_name().and_then(|n| n.to_str()) {
+                Some("scaling_min_freq") => {
+                    if let Ok(v) = prev.trim().parse::<u64>() {
+                        freq_targets.entry(parent.to_path_buf()).or_default().0 = Some(v);
+                    }
+                }
+                Some("scaling_max_freq") => {
+                    if let Ok(v) = prev.trim().parse::<u64>() {
+                        freq_targets.entry(parent.to_path_buf()).or_default().1 = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut min_first_by_dir: std::collections::HashMap<PathBuf, bool> =
+            std::collections::HashMap::new();
+        for (dir, (target_min, target_max)) in freq_targets {
+            let cur_min = self
+                .sysfs
+                .read(&dir.join("scaling_min_freq"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let cur_max = self
+                .sysfs
+                .read(&dir.join("scaling_max_freq"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let min_first = match (target_min, target_max, cur_min, cur_max) {
+                (_, Some(t_max), Some(c_min), _) if t_max < c_min => true,
+                (Some(t_min), _, _, Some(c_max)) if t_min > c_max => false,
+                _ => false,
+            };
+            min_first_by_dir.insert(dir, min_first);
+        }
+        ordered.sort_by_key(|(path, prev)| {
+            let min_first = path
+                .parent()
+                .and_then(|p| min_first_by_dir.get(p).copied())
+                .unwrap_or(false);
+            match path.file_name().and_then(|n| n.to_str()) {
+                Some("online") if prev.trim() == "1" => (0u8, 0u8),
+                Some("scaling_governor") => (1u8, 0u8),
+                Some("scaling_min_freq") => (1u8, if min_first { 1u8 } else { 2u8 }),
+                Some("scaling_max_freq") => (1u8, if min_first { 2u8 } else { 1u8 }),
+                Some("energy_performance_preference") => (2u8, 0u8),
+                Some("online") => (3u8, 0u8),
+                _ => (1u8, 3u8),
+            }
+        });
         for (path, prev) in ordered {
             if self.rollback_aborted() {
                 return false;

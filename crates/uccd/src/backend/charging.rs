@@ -2394,6 +2394,7 @@ impl LiveUccdBackend {
         let end_seq_ctl = self.charging_u8_seq(false);
 
         let mut degraded_rollback: Option<&'static str> = None;
+        let mut force_degraded = false;
         let mut clean_rollback: Option<&'static str> = None;
         let (result, my_start_seq, my_end_seq) = {
             let _start_in_flight = ChargingFieldInFlightGuard::enter(start_seq_ctl);
@@ -2902,6 +2903,7 @@ impl LiveUccdBackend {
                                                     degraded_rollback = Some(
                                                         "charge threshold pair drift re-apply failed",
                                                     );
+                                                    force_degraded = true;
                                                     Err(ActionError::retryable(
                                                         ActionErrorCode::HardwareUnavailable,
                                                         "charge threshold pair drift re-apply failed",
@@ -3214,7 +3216,7 @@ impl LiveUccdBackend {
         let is_latest_pair = start_seq == my_start_seq && end_seq == my_end_seq;
         let both_superseded = start_seq != my_start_seq && end_seq != my_end_seq;
         if let Some(reason) = degraded_rollback {
-            if !both_superseded {
+            if !both_superseded || force_degraded {
                 return Err(self.paired_charge_rollback_error(reason, false));
             }
             return Err(ActionError::retryable(

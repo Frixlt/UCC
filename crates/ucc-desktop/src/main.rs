@@ -1351,33 +1351,48 @@ fn resolve_fan_auto_on_snapshot(
     }
 }
 
-fn write_stdout_line(line: &str) {
+fn write_stderr_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+fn write_stdout_line(line: &str) -> i32 {
     use std::io::Write;
     let mut stdout = std::io::stdout().lock();
     if let Err(err) = writeln!(stdout, "{line}") {
         if err.kind() != std::io::ErrorKind::BrokenPipe {
-            eprintln!("ucc-desktop-tray: failed writing to stdout: {err}");
+            write_stderr_line(&format!(
+                "ucc-desktop-tray: failed writing to stdout: {err}"
+            ));
+            return 1;
         }
     }
+    0
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        write_stdout_line(&format!("ucc-desktop-tray {}", env!("CARGO_PKG_VERSION")));
+        let code = write_stdout_line(&format!("ucc-desktop-tray {}", env!("CARGO_PKG_VERSION")));
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        write_stdout_line(&format!(
+        let code = write_stdout_line(&format!(
             "ucc-desktop-tray {} — StatusNotifierItem system tray for UCC",
             env!("CARGO_PKG_VERSION")
         ));
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
 
     if is_running_as_root() {
-        eprintln!("Error: ucc-desktop-tray refuses to run as root");
+        write_stderr_line("Error: ucc-desktop-tray refuses to run as root");
         std::process::exit(1);
     }
 
@@ -1402,11 +1417,11 @@ async fn main() {
         res = tokio::time::timeout(startup_timeout, Connection::session()) => match res {
             Ok(Ok(c)) => c,
             Ok(Err(err)) => {
-                eprintln!("Error: failed to connect to session D-Bus: {err}");
+                write_stderr_line(&format!("Error: failed to connect to session D-Bus: {err}"));
                 std::process::exit(2);
             }
             Err(_) => {
-                eprintln!("Error: timed out connecting to session D-Bus");
+                write_stderr_line("Error: timed out connecting to session D-Bus");
                 std::process::exit(2);
             }
         }
@@ -1627,11 +1642,13 @@ async fn main() {
         ) => match res {
             Ok(Ok(h)) => h,
             Ok(Err(err)) => {
-                eprintln!("Error: failed to register StatusNotifierItem tray: {err}");
+                write_stderr_line(&format!(
+                    "Error: failed to register StatusNotifierItem tray: {err}"
+                ));
                 std::process::exit(1);
             }
             Err(_) => {
-                eprintln!("Error: timed out registering StatusNotifierItem tray");
+                write_stderr_line("Error: timed out registering StatusNotifierItem tray");
                 std::process::exit(1);
             }
         }

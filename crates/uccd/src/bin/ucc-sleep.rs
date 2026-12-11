@@ -180,23 +180,23 @@ mod unix_impl {
         match backend.set_pwup(false, 0) {
             Ok(()) | Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
             Err(err) => {
-                eprintln!(
+                super::write_stderr_line(&format!(
                     "ucc-sleep: warning: failed to disable PWUP during sleep transition: {err}"
-                );
+                ));
             }
         }
         match backend.set_mode_enable(false) {
             Ok(()) | Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
             Err(err) => {
-                eprintln!(
+                super::write_stderr_line(&format!(
                     "ucc-sleep: warning: failed to disable EC mode-enable (0x0741 BIT(0)) during sleep transition: {err}"
-                );
+                ));
             }
         }
         if let Err(err) = backend.set_fans_auto() {
-            eprintln!(
+            super::write_stderr_line(&format!(
                 "ucc-sleep: warning: failed to restore firmware fan auto control during sleep transition: {err}"
-            );
+            ));
         }
     }
 
@@ -375,7 +375,9 @@ mod unix_impl {
                     Ok(())
                 }
                 Err(err) => {
-                    eprintln!("ucc-sleep: clearing unreadable/corrupted sleep snapshot: {err}");
+                    super::write_stderr_line(&format!(
+                        "ucc-sleep: clearing unreadable/corrupted sleep snapshot: {err}"
+                    ));
                     let _ = store.clear();
                     restore_if_inactive();
                     Err(err)
@@ -386,10 +388,15 @@ mod unix_impl {
 
     pub fn main() {
         if let Err(err) = run() {
-            eprintln!("{err}");
+            super::write_stderr_line(&err);
             std::process::exit(1);
         }
     }
+}
+
+fn write_stderr_line(msg: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{msg}");
 }
 
 #[cfg(unix)]
@@ -399,6 +406,6 @@ fn main() {
 
 #[cfg(not(unix))]
 fn main() {
-    eprintln!("ucc-sleep is only supported on Unix platforms");
+    write_stderr_line("ucc-sleep is only supported on Unix platforms");
     std::process::exit(1);
 }

@@ -1208,8 +1208,16 @@ impl UccdBackend for LiveUccdBackend {
                     return true;
                 }
                 ApplyOutcome::StaleRevision => continue,
-                ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return false,
+                ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
+                    if self.facade.needs_temp_fan_curves_reconcile() {
+                        self.notify_power_event();
+                    }
+                    return false;
+                }
             }
+        }
+        if self.facade.needs_temp_fan_curves_reconcile() {
+            self.notify_power_event();
         }
         false
     }
@@ -1260,6 +1268,9 @@ impl UccdBackend for LiveUccdBackend {
                 true
             }
             ApplyOutcome::StaleRevision | ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
+                if self.facade.needs_temp_fan_curves_reconcile() {
+                    self.notify_power_event();
+                }
                 false
             }
         }
@@ -1602,7 +1613,12 @@ impl UccdBackend for LiveUccdBackend {
                         ApplyOutcome::StaleRevision => continue,
                         ApplyOutcome::SupersededReconciled
                         | ApplyOutcome::Failed
-                        | ApplyOutcome::OutcomeUnknown => return false,
+                        | ApplyOutcome::OutcomeUnknown => {
+                            if self.facade.needs_temp_fan_curves_reconcile() {
+                                self.notify_power_event();
+                            }
+                            return false;
+                        }
                     }
                 } else {
                     let updated = self
@@ -1734,7 +1750,12 @@ impl UccdBackend for LiveUccdBackend {
                         ApplyOutcome::StaleRevision => continue,
                         ApplyOutcome::SupersededReconciled
                         | ApplyOutcome::Failed
-                        | ApplyOutcome::OutcomeUnknown => return false,
+                        | ApplyOutcome::OutcomeUnknown => {
+                            if self.facade.needs_temp_fan_curves_reconcile() {
+                                self.notify_power_event();
+                            }
+                            return false;
+                        }
                     }
                 } else {
                     let updated = self
@@ -1894,7 +1915,8 @@ impl UccdBackend for LiveUccdBackend {
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let mut updated_active_after_delete: Option<(UccProfile, u64)> = None;
-        let unique_removed_name: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+        let unique_removed_name: std::cell::RefCell<(Option<String>, Vec<String>)> =
+            std::cell::RefCell::new((None, Vec::new()));
         let deleted = self
             .update_settings_with_commit(
                 |s| {
@@ -1910,19 +1932,31 @@ impl UccdBackend for LiveUccdBackend {
                     let trimmed_name = removed.name.trim();
                     let name_still_present = !trimmed_name.is_empty()
                         && s.custom_keyboard_profiles.as_ref().is_some_and(|m| {
-                            m.iter().any(|(k, e)| {
-                                k.trim().eq_ignore_ascii_case(trimmed_name)
-                                    || e.name.trim().eq_ignore_ascii_case(trimmed_name)
-                            })
+                            m.values()
+                                .any(|e| e.name.trim().eq_ignore_ascii_case(trimmed_name))
                         });
+                    let colliding_keys: Vec<String> = if trimmed_name.is_empty() {
+                        Vec::new()
+                    } else {
+                        s.custom_keyboard_profiles
+                            .as_ref()
+                            .map(|m| {
+                                m.keys()
+                                    .filter(|k| k.trim().eq_ignore_ascii_case(trimmed_name))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
                     let removed_name = (!trimmed_name.is_empty() && !name_still_present)
                         .then(|| trimmed_name.to_string());
                     let matches_removed = |val: &str| {
                         let t = val.trim();
                         t == id
-                            || removed_name
+                            || (removed_name
                                 .as_deref()
                                 .is_some_and(|n| t.eq_ignore_ascii_case(n))
+                                && !colliding_keys.iter().any(|k| k == t))
                     };
                     for prof in s.profiles.values_mut() {
                         if prof
@@ -1936,17 +1970,19 @@ impl UccdBackend for LiveUccdBackend {
                             prof.keyboard.keyboard_profile_id.clear();
                         }
                     }
-                    *unique_removed_name.borrow_mut() = removed_name;
+                    *unique_removed_name.borrow_mut() = (removed_name, colliding_keys);
                     Some(())
                 },
                 || {
-                    let removed_name = unique_removed_name.borrow();
+                    let removed_info = unique_removed_name.borrow();
+                    let (ref removed_name, ref colliding_keys) = *removed_info;
                     let matches_removed = |val: &str| {
                         let t = val.trim();
                         t == id
-                            || removed_name
+                            || (removed_name
                                 .as_deref()
                                 .is_some_and(|n| t.eq_ignore_ascii_case(n))
+                                && !colliding_keys.iter().any(|k| k == t))
                     };
                     let mut active = self.write_rw(&self.active_profile);
                     let mut active_changed = false;
@@ -3783,9 +3819,17 @@ impl LiveUccdBackend {
                     }
                     ApplyOutcome::SupersededReconciled
                     | ApplyOutcome::Failed
-                    | ApplyOutcome::OutcomeUnknown => return false,
+                    | ApplyOutcome::OutcomeUnknown => {
+                        if self.facade.needs_temp_fan_curves_reconcile() {
+                            self.notify_power_event();
+                        }
+                        return false;
+                    }
                     ApplyOutcome::StaleRevision => continue,
                 }
+            }
+            if self.facade.needs_temp_fan_curves_reconcile() {
+                self.notify_power_event();
             }
             false
         };
