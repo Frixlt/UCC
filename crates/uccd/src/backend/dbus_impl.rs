@@ -3193,6 +3193,33 @@ impl UccdBackend for LiveUccdBackend {
             &env.request.payload,
             ActionPayload::Core(CoreCommand::ClearTempProfile | CoreCommand::ReleaseLease { .. })
         );
+        if !ucc_config::is_read_only_preview() && self.is_tx_journal_blocked() {
+            drop(pre_registered_tracker);
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: env.correlation_id,
+                outcome: ActionOutcome::Rejected(ActionError::non_retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "profile transaction journal is blocked",
+                )),
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
+        if !ucc_config::is_read_only_preview()
+            && !is_clear_or_release
+            && !self.allows_runtime_mutation()
+        {
+            drop(pre_registered_tracker);
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: env.correlation_id,
+                outcome: ActionOutcome::Rejected(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "runtime hardware mutation is fenced by thermal watchdog",
+                )),
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
         let is_set_temp = matches!(
             &env.request.payload,
             ActionPayload::Core(CoreCommand::SetTempProfile { .. })

@@ -2866,7 +2866,10 @@ impl LiveUccdBackend {
                 || self.cooler_suspending.load(Ordering::SeqCst)
         };
         if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
-            if !ucc_config::is_read_only_preview() && !should_abort() {
+            if should_abort() {
+                return;
+            }
+            if !ucc_config::is_read_only_preview() {
                 self.ensure_startup_tx_journal_recovered();
             }
             self.hardware_activated.store(true, Ordering::SeqCst);
@@ -3958,9 +3961,9 @@ impl LiveUccdBackend {
         }
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(false);
-        if !self.was_hardware_activated()
+        if (!self.was_hardware_activated()
+            || !self.startup_tx_journal_recovered.load(Ordering::Acquire))
             && !ucc_config::is_read_only_preview()
-            && !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch
         {

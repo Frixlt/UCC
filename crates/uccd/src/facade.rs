@@ -500,13 +500,10 @@ impl UccdFacade {
         let journal_recovery_blocked = Arc::new(AtomicBool::new(false));
         let cancel_arbiter = Arc::clone(&arbiter);
         let cancel_state = Arc::clone(&state_store);
-        let cancel_journal_blocked = Arc::clone(&journal_recovery_blocked);
         let tx_engine = Arc::new(
             ProfileTxEngine::new(Arc::clone(&state_store), journal).with_cancel_check(Arc::new(
                 move || {
-                    cancel_journal_blocked.load(Ordering::Acquire)
-                        || cancel_state.load().applied.durability_unknown
-                        || cancel_arbiter.p0_latch_active()
+                    cancel_arbiter.p0_latch_active()
                         || matches!(
                             cancel_arbiter.ownership(),
                             ucc_contracts::OwnershipState::Fenced(_)
@@ -1598,17 +1595,18 @@ impl UccdFacade {
     #[must_use]
     pub fn record_hardware_applied(&self, correlation_id: u64) -> ExecuteActionResponseDto {
         let now_ns = self.clock.awake_now().as_nanos();
-        let rev = self
-            .state_store
-            .try_commit_transition_result(None, |st| {
-                st.desired.revisions.profile_gen =
-                    st.desired.revisions.profile_gen.saturating_add(1);
-                st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                Ok::<_, ()>(())
-            })
-            .map(|(rev, _, _)| rev)
-            .unwrap_or_else(|_| self.state_store.load().published_revision);
+        let rev = match self.state_store.try_commit_transition_result(None, |st| {
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+            Ok::<_, ()>(())
+        }) {
+            Ok((rev, _, _)) => {
+                self.event_bus.notify_stream(rev);
+                rev
+            }
+            Err(_) => self.state_store.load().published_revision,
+        };
         ExecuteActionResponseDto {
             contract_version: CONTRACT_VERSION,
             correlation_id,
@@ -2067,6 +2065,7 @@ impl UccdFacade {
                 ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
             )
             && !durability_unknown
+            && !self.is_profile_journal_blocked()
             && HardwareDomain::ALL.iter().all(|&d| {
                 !matches!(
                     self.arbiter.domain_health(d),
@@ -2106,14 +2105,17 @@ impl UccdFacade {
                 detail: "Profile transaction blocked: journal durability unknown or unresolved recovery pending".to_string(),
             };
         }
-        self.tx_engine.execute(req, || {
+        let report = self.tx_engine.execute(req, || {
             if self.is_profile_journal_blocked() {
                 return ucc_daemon_core::PersistOutcome::RecoveryRequired {
                     reason: "Profile transaction blocked: journal durability unknown or unresolved recovery pending".to_string(),
                 };
             }
             persist_fn()
-        })
+        });
+        self.event_bus
+            .notify_stream(self.state_store.load().published_revision);
+        report
     }
 
     /// Returns a reference to the underlying `DeterministicClock`.

@@ -2377,7 +2377,8 @@ impl LiveUccdBackend {
             let cpu_seq_drifted = self.cpu_write_seq.load(Ordering::SeqCst) != post_phase1_cpu_seq;
             let collect_unmanaged_cpu_restores =
                 |managed: &std::collections::HashSet<std::path::PathBuf>,
-                 already_handled: &std::collections::HashSet<std::path::PathBuf>|
+                 already_handled: &std::collections::HashSet<std::path::PathBuf>,
+                 include_epp: bool|
                  -> (Vec<(std::path::PathBuf, String)>, Vec<std::path::PathBuf>) {
                     let candidates: Vec<(std::path::PathBuf, String)> = {
                         let inflight = self.lock_mutex(&self.in_flight_cpu_baselines);
@@ -2417,6 +2418,11 @@ impl LiveUccdBackend {
                     let mut to_restore = Vec::new();
                     let mut skipped_offline = Vec::new();
                     for (path, prev) in candidates {
+                        let is_epp = path.file_name().and_then(|n| n.to_str())
+                            == Some("energy_performance_preference");
+                        if is_epp && !include_epp {
+                            continue;
+                        }
                         let is_cpufreq = path
                             .parent()
                             .and_then(|p| p.file_name())
@@ -2443,11 +2449,13 @@ impl LiveUccdBackend {
                 };
             let mut restored_any_governor = false;
             if cpu_seq_drifted || has_other_in_flight_tx {
-                // Restore unmanaged CPU baselines (e.g. a competing `performance` governor)
-                // BEFORE re-applying managed CPU settings so managed EPP writes do not hit EBUSY.
+                // Restore non-EPP unmanaged CPU baselines (e.g. a competing `performance` governor)
+                // BEFORE re-applying managed CPU settings so managed EPP writes do not hit EBUSY,
+                // while deferring unmanaged EPP until after managed governor is restored.
                 let (unmanaged_restores, _) = collect_unmanaged_cpu_restores(
                     &cpu_managed_paths,
                     &restored_unmanaged_cpu_paths,
+                    false,
                 );
                 if !unmanaged_restores.is_empty() {
                     restored_any_governor = unmanaged_restores.iter().any(|(path, _)| {
@@ -2504,11 +2512,72 @@ impl LiveUccdBackend {
                 }
             }
             if cpu_seq_drifted || restored_any_governor || has_other_in_flight_tx {
-                // Second pass: restore any unmanaged cpufreq baselines on cores newly brought
-                // online above, and mark remaining offlined-core cpufreq paths for commit pruning.
+                // Second pass: restore non-EPP unmanaged baselines on cores newly brought online
+                // above; if any `scaling_governor` was restored here, re-apply managed CPU
+                // settings so managed EPP is no longer blocked by EBUSY, then restore unmanaged EPP.
+                let (unmanaged_non_epp, _) = collect_unmanaged_cpu_restores(
+                    &cpu_managed_paths,
+                    &restored_unmanaged_cpu_paths,
+                    false,
+                );
+                let mut restored_governor_pass2 = false;
+                if !unmanaged_non_epp.is_empty() {
+                    restored_governor_pass2 = unmanaged_non_epp.iter().any(|(path, _)| {
+                        path.file_name().and_then(|n| n.to_str()) == Some("scaling_governor")
+                    });
+                    for (path, _) in &unmanaged_non_epp {
+                        restored_unmanaged_cpu_paths.insert(path.clone());
+                    }
+                    if !self.rollback_cpu_writes(unmanaged_non_epp) {
+                        warn!(
+                            profile_id = %profile.id,
+                            "Phase 3 post-apply unmanaged CPU baseline restoration failed; rolling back under hw_reconcile_lock"
+                        );
+                        return self.rollback_phase3_error_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        );
+                    }
+                }
+                if restored_governor_pass2 {
+                    match self.apply_cpu_settings_deferred_rollback(profile, Some(tx_id)) {
+                        Ok(res) => {
+                            cpu_fully_applied = res.fully_applied;
+                            cpu_managed_paths.extend(res.managed_paths);
+                            for (path, prev) in res.rollback {
+                                if !undo.cpu_rollback.iter().any(|(p, _)| p == &path) {
+                                    undo.cpu_rollback.push((path, prev));
+                                }
+                            }
+                        }
+                        Err((err, partial_rb)) => {
+                            for (path, prev) in partial_rb {
+                                if !undo.cpu_rollback.iter().any(|(p, _)| p == &path) {
+                                    undo.cpu_rollback.push((path, prev));
+                                }
+                            }
+                            warn!(
+                                profile_id = %profile.id,
+                                error = %err,
+                                "Phase 3 post-governor CPU re-verification failed; rolling back under hw_reconcile_lock"
+                            );
+                            return self.rollback_phase3_error_locked(
+                                allow_during_resume,
+                                &mut undo,
+                                start_epoch,
+                                rollback_failed,
+                                &guard,
+                            );
+                        }
+                    }
+                }
                 let (unmanaged_restores, skipped_offline) = collect_unmanaged_cpu_restores(
                     &cpu_managed_paths,
                     &restored_unmanaged_cpu_paths,
+                    true,
                 );
                 for path in skipped_offline {
                     restored_unmanaged_cpu_paths.insert(path);
@@ -2520,7 +2589,7 @@ impl LiveUccdBackend {
                     if !self.rollback_cpu_writes(unmanaged_restores) {
                         warn!(
                             profile_id = %profile.id,
-                            "Phase 3 post-apply unmanaged CPU baseline restoration failed; rolling back under hw_reconcile_lock"
+                            "Phase 3 post-apply unmanaged EPP restoration failed; rolling back under hw_reconcile_lock"
                         );
                         return self.rollback_phase3_error_locked(
                             allow_during_resume,
@@ -3173,6 +3242,10 @@ impl LiveUccdBackend {
                     }
                 }
                 ucc_contracts::TxOutcome::RolledBack => {
+                    if self.is_tx_journal_blocked() {
+                        drop(cfg_mgr_guard);
+                        return ApplyOutcome::OutcomeUnknown;
+                    }
                     drop(cfg_mgr_guard);
                     if let Some(aborted) = self.check_phase3_abort_locked(
                         allow_during_resume,

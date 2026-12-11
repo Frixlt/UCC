@@ -1480,6 +1480,14 @@ pub fn convert_offline_import(
         .and_then(|m| m.get("tuxedo_profiles"))
         .and_then(Value::as_object);
 
+    for val in profiles.values_mut() {
+        if let Value::String(s) = val {
+            let parsed = serde_json::from_str::<Value>(s)?;
+            let obj = require_object(&parsed, "Invalid base profile")?.clone();
+            *val = Value::Object(obj);
+        }
+    }
+
     let mut report_profiles = Map::new();
     let mut unresolved_profiles = Vec::new();
     let mut per_mode = Map::new();

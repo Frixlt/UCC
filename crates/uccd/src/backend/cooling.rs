@@ -2008,9 +2008,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_water_cooler_auto_control_impl(&self, enabled: bool) -> bool {
-        if self.is_tx_journal_blocked()
-            || (!enabled && self.facade.is_manual_thermal_override_blocked())
-        {
+        if !enabled && self.facade.is_manual_thermal_override_blocked() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -2143,7 +2141,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_fan_profile_cpu_impl(&self, points_json: &str) -> bool {
-        if self.is_tx_journal_blocked() || self.facade.is_manual_thermal_override_blocked() {
+        if self.facade.is_manual_thermal_override_blocked() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -2179,7 +2177,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_fan_profile_dgpu_impl(&self, points_json: &str) -> bool {
-        if self.is_tx_journal_blocked() || self.facade.is_manual_thermal_override_blocked() {
+        if self.facade.is_manual_thermal_override_blocked() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -2228,7 +2226,7 @@ impl LiveUccdBackend {
         reject_if_leased: bool,
         clear_applied_lease: bool,
     ) -> bool {
-        if self.is_tx_journal_blocked() || self.facade.is_manual_thermal_override_blocked() {
+        if self.facade.is_manual_thermal_override_blocked() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -2375,9 +2373,6 @@ impl LiveUccdBackend {
     }
 
     fn revert_fan_profiles_impl_inner(&self, reject_if_leased: bool) -> bool {
-        if self.is_tx_journal_blocked() {
-            return false;
-        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
