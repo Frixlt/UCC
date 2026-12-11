@@ -440,10 +440,26 @@ impl LiveUccdBackend {
         res
     }
 
-    fn rollback_aborted(&self) -> bool {
-        self.shutdown_wait_expired.load(Ordering::SeqCst)
+    pub(super) fn rollback_aborted(&self) -> bool {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.facade.arbiter().p0_latch_active()
+            || matches!(
+                self.facade.arbiter().ownership(),
+                ucc_contracts::OwnershipState::Fenced(_)
+                    | ucc_contracts::OwnershipState::Revoking(_)
+            )
+        {
+            return true;
+        }
+        matches!(
+            self.facade.state_store().load().observed.lifecycle,
+            ucc_contracts::LifecycleState::Suspending
+                | ucc_contracts::LifecycleState::Suspended
+                | ucc_contracts::LifecycleState::ShuttingDown
+                | ucc_contracts::LifecycleState::Stopped
+        )
     }
 
     fn mark_facade_partial_degraded(&self) {
@@ -1117,6 +1133,7 @@ impl LiveUccdBackend {
                     &latest.profile,
                     None,
                     allow_during_shutdown_rollback,
+                    true,
                 )
                 .is_err()
             {

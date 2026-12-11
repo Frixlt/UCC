@@ -1232,6 +1232,9 @@ impl LiveUccdBackend {
                     return ApplyOutcome::Failed;
                 }
                 let readback = set_ok.then(|| self.platform.read_tdp(idx));
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
+                }
                 if !matches!(readback, Some(Ok(actual)) if actual == w) {
                     warn!(
                         profile_id = %profile.id,
@@ -1335,6 +1338,13 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                     let readback = set_ok.then(|| self.platform.read_tdp(idx));
+                    if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                        return self.abort_apply_on_live_hw_abort(
+                            undo,
+                            start_epoch,
+                            rollback_failed,
+                        );
+                    }
                     if !matches!(readback, Some(Ok(actual)) if actual == w) {
                         warn!(
                             profile_id = %profile.id,
@@ -1443,6 +1453,13 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                     let readback = set_ok.then(|| self.platform.read_tdp(idx));
+                    if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                        return self.abort_apply_on_live_hw_abort(
+                            undo,
+                            start_epoch,
+                            rollback_failed,
+                        );
+                    }
                     if !matches!(readback, Some(Ok(actual)) if actual == w) {
                         warn!(
                             profile_id = %profile.id,
@@ -1847,7 +1864,7 @@ impl LiveUccdBackend {
         // Phase 2g: Keyboard backlight
         if Self::profile_has_keyboard(committed_profile) {
             undo.pre_kb_direct_commit_seq = self.kb_direct_commit_seq.load(Ordering::SeqCst);
-            match self.apply_profile_keyboard(committed_profile, Some(tx_id)) {
+            match self.apply_profile_keyboard(committed_profile, Some(tx_id), allow_during_resume) {
                 Ok((applied, snap)) => {
                     if let Some(s) = snap {
                         undo.prev_kb = Some(s);
@@ -2194,7 +2211,8 @@ impl LiveUccdBackend {
                 || (has_other_in_flight_tx && !Self::profile_has_keyboard(committed_profile))
             {
                 let kb_ok = if Self::profile_has_keyboard(committed_profile) {
-                    match self.apply_profile_keyboard(committed_profile, None) {
+                    match self.apply_profile_keyboard(committed_profile, None, allow_during_resume)
+                    {
                         Ok((applied, snap)) => {
                             if undo.prev_kb.is_none() {
                                 undo.prev_kb = snap;
@@ -3695,7 +3713,13 @@ impl LiveUccdBackend {
             let hard_abort = self.write_aborted_by_shutdown()
                 || self.is_ec_poisoned()
                 || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.facade.is_profile_journal_blocked();
+                || self.facade.is_profile_journal_blocked()
+                || self.facade.arbiter().p0_latch_active()
+                || matches!(
+                    self.facade.arbiter().ownership(),
+                    ucc_contracts::OwnershipState::Fenced(_)
+                        | ucc_contracts::OwnershipState::Revoking(_)
+                );
             if hard_abort || !lifecycle_allows() {
                 if hard_abort
                     || self.facade.state_store().load().observed.lifecycle
