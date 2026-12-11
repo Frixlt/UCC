@@ -2326,17 +2326,20 @@ fn toml_lint_priority(rhs: &str) -> Result<i64, String> {
 
 /// Checks `tools/Cargo.toml` for `[workspace.lints.clippy]` `disallowed_types = "deny"`
 /// and returns parsed `[workspace] members` entries.
-fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<String>) -> Vec<String> {
+fn check_tools_workspace_cargo_toml(
+    tools_dir: &Path,
+    violations: &mut Vec<String>,
+) -> (Vec<String>, bool) {
     let path = tools_dir.join("Cargo.toml");
     if let Err(err) = check_file_not_symlink(&path) {
         violations.push(format!("tools/Cargo.toml: {err}"));
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let content = match crate::read_regular_to_string_nofollow(&path) {
         Ok(c) => c,
         Err(err) => {
             violations.push(format!("tools/Cargo.toml: failed reading file: {err}"));
-            return Vec::new();
+            return (Vec::new(), false);
         }
     };
     let mut section_segs: Vec<String> = Vec::new();
@@ -2347,12 +2350,16 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
     let mut clippy_style_non_deny = false;
     let mut clippy_style_prio: i64 = 0;
     let mut members = Vec::new();
+    let mut has_root_package = false;
     for (_, stmt) in combine_multiline_toml_statements(&content) {
         if stmt.starts_with('[') && stmt.ends_with(']') {
             if stmt.starts_with("[[") && stmt.ends_with("]]") {
                 section_segs = vec!["[[".to_string()];
             } else {
                 section_segs = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+                if section_segs.first().map(String::as_str) == Some("package") {
+                    has_root_package = true;
+                }
             }
             continue;
         }
@@ -2361,6 +2368,9 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
         };
         let mut full_segs = section_segs.clone();
         full_segs.extend(split_toml_key_segments(lhs));
+        if full_segs.first().map(String::as_str) == Some("package") {
+            has_root_package = true;
+        }
         let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
         let rhs = rhs.trim();
         match seg_refs.as_slice() {
@@ -2648,7 +2658,7 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
                 .to_string(),
         );
     }
-    members
+    (members, has_root_package)
 }
 
 /// Splits a TOML array or inline-table body on top-level commas outside strings,
@@ -3506,11 +3516,14 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
         }
     }
 
-    let members = check_tools_workspace_cargo_toml(&tools_dir, &mut violations);
+    let (members, has_root_package) = check_tools_workspace_cargo_toml(&tools_dir, &mut violations);
     check_tools_clippy_toml(&tools_dir, &mut violations);
     check_no_shadowing_clippy_configs(repo_root, &tools_dir, &tools_dir, &mut violations);
 
     let mut crate_dirs = resolve_workspace_member_dirs(&tools_dir, &members, &mut violations);
+    if has_root_package {
+        crate_dirs.push(tools_dir.clone());
+    }
     let mut discovered_dirs = Vec::new();
     if let Err(err) = collect_tools_manifest_dirs(&tools_dir, &tools_dir, &mut discovered_dirs) {
         violations.push(format!("tools/: {err}"));
@@ -4727,7 +4740,7 @@ disallowed_types = { level = "allow", note = "level='deny'" }
         )
         .unwrap();
         let mut violations = Vec::new();
-        let members = check_tools_workspace_cargo_toml(&tools_dir, &mut violations);
+        let (members, _) = check_tools_workspace_cargo_toml(&tools_dir, &mut violations);
         assert!(
             violations.is_empty(),
             "expected dotted workspace keys to pass, got: {violations:?}"
@@ -5306,7 +5319,7 @@ path = "sub/escape.rs"
         )
         .unwrap();
         let mut v_hyphen = Vec::new();
-        let members_h = check_tools_workspace_cargo_toml(tmp_hyphen.path(), &mut v_hyphen);
+        let (members_h, _) = check_tools_workspace_cargo_toml(tmp_hyphen.path(), &mut v_hyphen);
         assert_eq!(members_h, vec!["a"]);
         assert!(
             v_hyphen.is_empty(),
@@ -5320,7 +5333,7 @@ path = "sub/escape.rs"
         )
         .unwrap();
         let mut v_inline = Vec::new();
-        let members_i = check_tools_workspace_cargo_toml(tmp_inline.path(), &mut v_inline);
+        let (members_i, _) = check_tools_workspace_cargo_toml(tmp_inline.path(), &mut v_inline);
         assert_eq!(members_i, vec!["a"]);
         assert!(
             v_inline.is_empty(),

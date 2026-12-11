@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import errno
 import hashlib
 import json
 import os
@@ -8370,18 +8371,22 @@ class TestBoundedAndNofollowIo(unittest.TestCase):
 
             digest = check_arch_docs._sha256_regular_file_nofollow(real)
             self.assertEqual(digest, hashlib.sha256(b"payload").hexdigest())
-        if hasattr(os, "mkfifo"):
-            with tempfile.TemporaryDirectory() as fifo_tmp:
-                fifo = Path(fifo_tmp) / "pipe.fifo"
-                os.mkfifo(fifo)
-                with self.assertRaises(OSError):
-                    check_arch_docs._read_text_bounded(fifo, disallow_symlink=True)
-                with self.assertRaises(OSError):
-                    check_arch_docs._sha256_regular_file_nofollow(fifo)
-            with self.assertRaises(OSError):
+            with self.assertRaises(OSError) as link_ctx:
                 check_arch_docs._sha256_regular_file_nofollow(link)
-            with self.assertRaises(OSError):
+            self.assertEqual(link_ctx.exception.errno, errno.ELOOP)
+            with self.assertRaises(OSError) as dir_ctx:
                 check_arch_docs._sha256_regular_file_nofollow(subdir)
+            self.assertEqual(dir_ctx.exception.errno, errno.EINVAL)
+            if hasattr(os, "mkfifo"):
+                fifo = root / "pipe.fifo"
+                os.mkfifo(fifo)
+                with self.assertRaises(OSError) as fifo_read_ctx:
+                    check_arch_docs._read_text_bounded(fifo, disallow_symlink=True)
+                self.assertNotIsInstance(fifo_read_ctx.exception, FileNotFoundError)
+                self.assertIn("regular file", str(fifo_read_ctx.exception))
+                with self.assertRaises(OSError) as fifo_sha_ctx:
+                    check_arch_docs._sha256_regular_file_nofollow(fifo)
+                self.assertEqual(fifo_sha_ctx.exception.errno, errno.EINVAL)
 
 
 if __name__ == "__main__":

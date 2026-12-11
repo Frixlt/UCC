@@ -797,7 +797,7 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
 
 
     def test_r8_01_driver_in_vm_qemu_installs_all_required_dependencies(self) -> None:
-        raw = (Path(__file__).resolve().parent.parent / '.github' / 'workflows' / 'formal-and-assurance.yml').read_text(encoding='utf-8')
+        raw = (SOURCE / '.github' / 'workflows' / 'formal-and-assurance.yml').read_text(encoding='utf-8')
         parsed = yaml.safe_load(raw)
         qemu_job = parsed['jobs']['driver-in-vm-qemu']
         qemu_text = yaml.safe_dump(qemu_job, width=4096)
@@ -818,7 +818,7 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
         )
 
     def test_r6_02_makefile_and_release_tarballs_normalize_permissions(self) -> None:
-        root = Path(__file__).resolve().parent.parent
+        root = SOURCE
         mk = (root / 'Makefile').read_text(encoding='utf-8')
         self.assertIn('--mode=go=rX,u+rw,a-s', mk, 'Makefile dist tar must normalize file permissions')
         self.assertIn('umask 022', mk, 'Makefile dist must set umask 022 for reproducible archives')

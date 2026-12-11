@@ -1350,17 +1350,25 @@ def _resolve_evidence_artifact_file(
             return oob
 
     if prefer_artifacts_dir and artifacts_dir is not None:
+        if _has_symlink_component(artifacts_dir, norm_rel):
+            return None
         art_path = _resolve_repo_relative_file(artifacts_dir, norm_rel, disallow_symlink=True)
         if art_path is not None:
             return art_path
+        if _has_symlink_component(repo_root, norm_rel):
+            return None
         art_path = _resolve_repo_relative_file(repo_root, norm_rel, disallow_symlink=True)
         if art_path is not None:
             return art_path
     else:
+        if _has_symlink_component(repo_root, norm_rel):
+            return None
         art_path = _resolve_repo_relative_file(repo_root, norm_rel, disallow_symlink=True)
         if art_path is not None:
             return art_path
         if artifacts_dir is not None:
+            if _has_symlink_component(artifacts_dir, norm_rel):
+                return None
             art_path = _resolve_repo_relative_file(artifacts_dir, norm_rel, disallow_symlink=True)
             if art_path is not None:
                 return art_path
@@ -4439,7 +4447,9 @@ def check_repo_consistency(
                     )
             if resolved_ta is not None and not branch_floor_errs:
                 design_anchors, design_anchor_errs = _load_trust_anchors(
-                    resolved_ta, min_trust_floor_epoch=branch_ext_floor, disallow_symlink=True
+                    resolved_ta,
+                    min_trust_floor_epoch=branch_ext_floor,
+                    disallow_symlink=(trust_anchors_path is None),
                 )
                 if design_anchor_errs:
                     errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)
