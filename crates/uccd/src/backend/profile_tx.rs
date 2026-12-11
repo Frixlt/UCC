@@ -82,7 +82,7 @@ impl LiveUccdBackend {
     ) -> bool {
         let shutdown_aborted = || {
             if allow_during_shutdown_rollback {
-                self.shutdown_wait_expired.load(Ordering::SeqCst)
+                self.rollback_aborted()
             } else {
                 self.write_aborted_by_shutdown()
             }
@@ -137,8 +137,7 @@ impl LiveUccdBackend {
             fc.set_same_speed(profile.fan.same_speed);
             fc.set_profile(self.fan_profile_from_ucc_profile(profile));
             if !fan_enabled {
-                if self.cooler_suspending.load(Ordering::SeqCst)
-                    || self.is_ec_poisoned()
+                if self.rollback_aborted()
                     || (!allow_during_shutdown_rollback && !self.allows_runtime_resume_reconcile())
                 {
                     device_ok = false;
@@ -178,7 +177,7 @@ impl LiveUccdBackend {
             } else {
                 ucc_hardware::CoolerMode::Manual
             });
-            if self.cooler_suspending.load(Ordering::SeqCst)
+            if self.rollback_aborted()
                 || (!allow_during_shutdown_rollback && !self.allows_runtime_resume_reconcile())
             {
                 device_ok = false;
@@ -496,7 +495,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn txn_aborted_for_live_hw(&self, lifecycle_ok: bool) -> bool {
-        self.shutting_down.load(Ordering::SeqCst)
+        self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !lifecycle_ok
@@ -508,7 +507,7 @@ impl LiveUccdBackend {
         start_epoch: u64,
         rollback_failed: &mut bool,
     ) -> ApplyOutcome {
-        if self.shutting_down.load(Ordering::SeqCst) {
+        if self.write_aborted_by_shutdown() {
             return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
         }
         *rollback_failed = true;
@@ -2016,7 +2015,25 @@ impl LiveUccdBackend {
                 || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq;
             if tdp_dirty && has_tdps {
                 for (idx, &target_w) in target_tdps.iter().enumerate() {
+                    if let Some(outcome) = self.check_phase3_abort_locked(
+                        allow_during_resume,
+                        &mut undo,
+                        start_epoch,
+                        rollback_failed,
+                        &guard,
+                    ) {
+                        return outcome;
+                    }
                     if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w) {
+                        if let Some(outcome) = self.check_phase3_abort_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        ) {
+                            return outcome;
+                        }
                         let ok = self.write_tdp_verified(idx, target_w);
                         expected_post_odm_tdp_seq = expected_post_odm_tdp_seq.wrapping_add(2);
                         if !ok {
@@ -2043,22 +2060,40 @@ impl LiveUccdBackend {
             {
                 for idx in managed_tdp_len..self.capabilities.tdp_channels {
                     if let Some(base_w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
-                        if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == base_w)
-                            && !self.write_tdp_verified(idx, base_w)
-                        {
-                            warn!(
-                                profile_id = %profile.id,
-                                channel = idx,
-                                base_w,
-                                "Phase 3 unmanaged TDP baseline restore failed; rolling back under hw_reconcile_lock"
-                            );
-                            return self.rollback_phase3_error_locked(
+                        if let Some(outcome) = self.check_phase3_abort_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        ) {
+                            return outcome;
+                        }
+                        if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == base_w) {
+                            if let Some(outcome) = self.check_phase3_abort_locked(
                                 allow_during_resume,
                                 &mut undo,
                                 start_epoch,
                                 rollback_failed,
                                 &guard,
-                            );
+                            ) {
+                                return outcome;
+                            }
+                            if !self.write_tdp_verified(idx, base_w) {
+                                warn!(
+                                    profile_id = %profile.id,
+                                    channel = idx,
+                                    base_w,
+                                    "Phase 3 unmanaged TDP baseline restore failed; rolling back under hw_reconcile_lock"
+                                );
+                                return self.rollback_phase3_error_locked(
+                                    allow_during_resume,
+                                    &mut undo,
+                                    start_epoch,
+                                    rollback_failed,
+                                    &guard,
+                                );
+                            }
                         }
                     }
                 }

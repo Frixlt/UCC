@@ -795,9 +795,7 @@ impl LiveUccdBackend {
     }
 
     fn reconcile_aborted(&self) -> bool {
-        self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
+        self.write_aborted_by_shutdown() || self.rollback_aborted()
     }
 
     fn abort_reconcile(&self) -> ApplyOutcome {

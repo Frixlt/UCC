@@ -305,14 +305,11 @@ impl LiveUccdBackend {
         rollback: &mut Vec<(PathBuf, String)>,
         allow_during_shutdown_rollback: bool,
     ) -> Result<(), String> {
-        let shutdown_aborted = || {
-            if allow_during_shutdown_rollback {
-                self.shutdown_wait_expired.load(Ordering::SeqCst)
-            } else {
-                self.write_aborted_by_shutdown()
-            }
+        let write_aborted = || {
+            self.rollback_aborted()
+                || (!allow_during_shutdown_rollback && self.write_aborted_by_shutdown())
         };
-        if shutdown_aborted() || self.cooler_suspending.load(Ordering::SeqCst) {
+        if write_aborted() {
             return Err("Shutdown or suspend in progress".to_string());
         }
         let prev = self
@@ -322,7 +319,7 @@ impl LiveUccdBackend {
         if prev.trim() == val.trim() {
             return Ok(());
         }
-        if shutdown_aborted() || self.cooler_suspending.load(Ordering::SeqCst) {
+        if write_aborted() {
             return Err("Shutdown or suspend in progress".to_string());
         }
         self.sysfs
@@ -343,12 +340,9 @@ impl LiveUccdBackend {
         if prev_trimmed == val.trim() {
             return Ok(());
         }
-        let shutdown_aborted = if allow_during_shutdown_rollback {
-            self.shutdown_wait_expired.load(Ordering::SeqCst)
-        } else {
-            self.write_aborted_by_shutdown()
-        };
-        if shutdown_aborted || self.cooler_suspending.load(Ordering::SeqCst) {
+        if self.rollback_aborted()
+            || (!allow_during_shutdown_rollback && self.write_aborted_by_shutdown())
+        {
             return Err("Shutdown or suspend in progress".to_string());
         }
         self.sysfs
@@ -372,9 +366,7 @@ impl LiveUccdBackend {
             },
         );
         for (path, prev) in ordered {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst)
-                || self.cooler_suspending.load(Ordering::SeqCst)
-            {
+            if self.rollback_aborted() {
                 return false;
             }
             let is_epp =
@@ -387,9 +379,7 @@ impl LiveUccdBackend {
             {
                 continue;
             }
-            if self.shutdown_wait_expired.load(Ordering::SeqCst)
-                || self.cooler_suspending.load(Ordering::SeqCst)
-            {
+            if self.rollback_aborted() {
                 return false;
             }
             self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -606,11 +596,9 @@ impl LiveUccdBackend {
                     let epp_path = cpufreq.join("energy_performance_preference");
                     match self.sysfs.read(&epp_path) {
                         Ok(prev_epp) => {
-                            if (if allow_during_shutdown_rollback {
-                                self.shutdown_wait_expired.load(Ordering::SeqCst)
-                            } else {
-                                self.write_aborted_by_shutdown()
-                            }) || self.cooler_suspending.load(Ordering::SeqCst)
+                            if self.rollback_aborted()
+                                || (!allow_during_shutdown_rollback
+                                    && self.write_aborted_by_shutdown())
                             {
                                 return Err("Shutdown or suspend in progress".to_string());
                             }
@@ -798,19 +786,15 @@ impl LiveUccdBackend {
                 if !rollback_internally_on_err {
                     return Err((err, rollback));
                 }
-                if self.shutdown_wait_expired.load(Ordering::SeqCst)
-                    || self.cooler_suspending.load(Ordering::SeqCst)
-                {
-                    if self.cooler_suspending.load(Ordering::SeqCst) {
-                        self.mark_rollback_dirty_if_live_abort();
-                    }
+                if self.rollback_aborted() {
+                    self.mark_rollback_dirty_if_live_abort();
                     return Err((err, Vec::new()));
                 }
                 if !self.rollback_cpu_writes(rollback) {
                     if self.shutdown_wait_expired.load(Ordering::SeqCst) {
                         return Err((err, Vec::new()));
                     }
-                    if !self.cooler_suspending.load(Ordering::SeqCst) {
+                    if !self.rollback_aborted() {
                         self.sync_active_profile_from_hw_readback();
                     }
                     self.mark_rollback_dirty_if_live_abort();
