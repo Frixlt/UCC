@@ -1320,7 +1320,14 @@ fn xtask_cli_wiring_enforce_unexpected_arg_parser_check_and_capture_gallery_defa
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(!out.stderr.is_empty());
+    let stderr_gal = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr_gal.contains("missing")
+            || stderr_gal.contains("not found")
+            || stderr_gal.contains("Failed")
+            || stderr_gal.contains("No such file"),
+        "expected missing-build error in stderr, got: {stderr_gal}"
+    );
 }
 
 #[test]

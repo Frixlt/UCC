@@ -1764,12 +1764,24 @@ pub fn generate_staged_sbom_json(
         }));
     }
     if let Some(comps) = doc.get_mut("components").and_then(|v| v.as_array_mut()) {
-        for (rel, byte_len, digest) in staged_entries {
+        let mut used_purls: std::collections::BTreeSet<String> = comps
+            .iter()
+            .filter_map(|c| c.get("purl").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        for (idx, (rel, byte_len, digest)) in staged_entries.iter().enumerate() {
             let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
             let mut purl = String::from("pkg:generic/ucc-staged/");
             push_purl_percent_encoded(&mut purl, name);
             purl.push('@');
             push_purl_percent_encoded(&mut purl, app_version);
+            if !used_purls.insert(purl.clone()) {
+                purl.push_str("?path=");
+                push_purl_percent_encoded(&mut purl, rel);
+                if !used_purls.insert(purl.clone()) {
+                    purl.push_str(&format!("&idx={idx}"));
+                    used_purls.insert(purl.clone());
+                }
+            }
             comps.push(serde_json::json!({
                 "type": "application",
                 "name": name,
@@ -1897,6 +1909,7 @@ fn stage_release_metadata(
     }
     manifest.push_str("  ]\n}\n");
     let sbom = generate_staged_sbom_json(root, &version, &all_entries, includes_gui)?;
+    xtask::maintenance::verify_cyclonedx_sbom_json(&sbom)?;
 
     let manifest_path = doc_dir.join("RELEASE_MANIFEST.json");
     let sbom_path = doc_dir.join("SBOM.json");

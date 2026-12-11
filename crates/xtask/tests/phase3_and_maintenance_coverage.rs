@@ -741,7 +741,12 @@ fn maintenance_desktop_transition_error_and_rollback_paths() {
     )
     .unwrap();
     let err = dt_ov.activate(&prefs).unwrap_err();
-    assert!(!err.is_empty());
+    assert!(
+        err.to_ascii_lowercase().contains("override")
+            || err.to_ascii_lowercase().contains("failed")
+            || err.to_ascii_lowercase().contains("write"),
+        "unexpected activate override error: {err}"
+    );
 
     // 5. activate rolls back desktop_override (both when prev_override_existed=true and false)
     // when self.save(&state) fails (state_dir made read-only during is-active).
@@ -1309,7 +1314,11 @@ fn xtask_cli_help_unknown_and_asset_generation_in_tempdir() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(!out.stderr.is_empty());
+    let stderr_unk = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr_unk.contains("Unknown") || stderr_unk.contains("Usage"),
+        "expected unknown-command/usage stderr, got: {stderr_unk}"
+    );
 
     // completions <tempdir> -> generates shell completions inside TempDir only.
     let comp_dir = tmp.path().join("completions");
@@ -1849,7 +1858,13 @@ fn maintenance_verify_bundle_invalid_caps_sha_and_prepare_deployment_errors() {
         output_dir: tmp.path().join("out"),
     };
     let err = prepare_deployment(&args, tmp.path(), &runner, false).unwrap_err();
-    assert!(!err.is_empty());
+    assert!(
+        err.contains("Failed")
+            || err.contains("missing")
+            || err.contains("not found")
+            || err.contains("preview"),
+        "unexpected prepare_deployment error: {err}"
+    );
 }
 
 #[test]

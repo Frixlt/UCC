@@ -1060,6 +1060,17 @@ fn collect_local_real_clock_vars(
         while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
+        let mut pat_is_ref = false;
+        if code[cursor..].starts_with("ref") {
+            let after_ref = cursor + 3;
+            if after_ref < bytes.len() && bytes[after_ref].is_ascii_whitespace() {
+                pat_is_ref = true;
+                cursor = after_ref;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+            }
+        }
         if code[cursor..].starts_with("mut") {
             let after_mut = cursor + 3;
             if after_mut < bytes.len() && bytes[after_mut].is_ascii_whitespace() {
@@ -1068,6 +1079,9 @@ fn collect_local_real_clock_vars(
                     cursor += 1;
                 }
             }
+        }
+        if code[cursor..].starts_with("r#") {
+            cursor += 2;
         }
         let Some((var_name, after_var)) = read_ident(bytes, cursor) else {
             continue;
@@ -1095,16 +1109,24 @@ fn collect_local_real_clock_vars(
         let Some(eq_pos) = found_eq else {
             continue;
         };
-        // Read RHS up to `;` at paren depth 0.
+        // Read RHS up to `;` at paren/brace depth 0 (allowing `RealClock {}` and `RealClock::default()`).
         let mut rhs_end = eq_pos + 1;
         let mut pdepth = 0usize;
+        let mut bdepth = 0usize;
         while rhs_end < bytes.len() {
             let b = bytes[rhs_end];
             if b == b'(' {
                 pdepth += 1;
             } else if b == b')' {
                 pdepth = pdepth.saturating_sub(1);
-            } else if (b == b';' || b == b'}') && pdepth == 0 {
+            } else if b == b'{' {
+                bdepth += 1;
+            } else if b == b'}' {
+                if bdepth == 0 && pdepth == 0 {
+                    break;
+                }
+                bdepth = bdepth.saturating_sub(1);
+            } else if b == b';' && pdepth == 0 && bdepth == 0 {
                 break;
             }
             rhs_end += 1;
@@ -1132,14 +1154,27 @@ fn collect_local_real_clock_vars(
                 break;
             }
         }
-        // Check if RHS is a path (e.g. `RealClock` or `ucc_hardware::traits::RealClock`)
+        // Check if RHS is a path (e.g. `RealClock`, `r#RealClock`, `RealClock {}`, `RealClock::default()`)
         // whose final segment is in `real_clock_names` or a previously bound local RealClock var
         // (excludes `Arc::new(RealClock)` and `RealClock::monotonic_now()`).
-        let compact: String = rhs.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        if !compact.is_empty() && compact.bytes().all(|b| is_ident_continue(b) || b == b':') {
-            if let Some(last_seg) = compact.rsplit("::").next() {
+        let mut compact: String = rhs.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if let Some(stripped) = compact.strip_suffix("{}") {
+            compact = stripped.to_string();
+        } else if let Some(stripped) = compact
+            .strip_suffix("::default()")
+            .or_else(|| compact.strip_suffix("::r#default()"))
+        {
+            compact = stripped.to_string();
+        }
+        let compact_clean = compact.replace("r#", "");
+        if !compact_clean.is_empty()
+            && compact_clean
+                .bytes()
+                .all(|b| is_ident_continue(b) || b == b':')
+        {
+            if let Some(last_seg) = compact_clean.rsplit("::").next() {
                 if real_clock_names.contains(last_seg) || vars.contains(last_seg) {
-                    let propagates_ref = is_ref || ref_vars.contains(last_seg);
+                    let propagates_ref = pat_is_ref || is_ref || ref_vars.contains(last_seg);
                     vars.insert(var_name.to_string());
                     if propagates_ref {
                         ref_vars.insert(var_name.to_string());
@@ -1248,8 +1283,88 @@ fn scan_rust_source_for_direct_real_clock(
             if is_os_boundary_entrypoint {
                 continue;
             }
-            // Check method-call syntax: `rc.now(...)` or `(rc).now(...)` across whitespace/newlines.
+            // Check associated/UFCS calls on RealClock (`RealClock::monotonic_now()`,
+            // `RealClock::now(...)`, `<RealClock>::now(...)`, `RealClock::default().now()`)
+            // and unit-struct braced literals (`RealClock {}.now()`).
             let mut cursor = end;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if is_type_or_alias {
+                let mut assoc_cur = cursor;
+                if assoc_cur < bytes.len() && bytes[assoc_cur] == b'>' {
+                    assoc_cur += 1;
+                    while assoc_cur < bytes.len() && bytes[assoc_cur].is_ascii_whitespace() {
+                        assoc_cur += 1;
+                    }
+                }
+                if code[assoc_cur..].starts_with("::") {
+                    assoc_cur += 2;
+                    while assoc_cur < bytes.len() && bytes[assoc_cur].is_ascii_whitespace() {
+                        assoc_cur += 1;
+                    }
+                    if code[assoc_cur..].starts_with("r#") {
+                        assoc_cur += 2;
+                    }
+                    for forbidden_fn in ["monotonic_now", "now"] {
+                        if forbidden_fn == "monotonic_now"
+                            && rel_path.starts_with("crates/ucc-hardware/src/")
+                        {
+                            continue;
+                        }
+                        if code[assoc_cur..].starts_with(forbidden_fn) {
+                            let after_fn = assoc_cur + forbidden_fn.len();
+                            if after_fn == bytes.len() || !is_ident_continue(bytes[after_fn]) {
+                                let mut p = after_fn;
+                                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                                    p += 1;
+                                }
+                                if p < bytes.len() && bytes[p] == b'(' {
+                                    let end_line = byte_offset_to_line(p);
+                                    record_violation(start_line, end_line);
+                                }
+                            }
+                        }
+                    }
+                    if code[assoc_cur..].starts_with("default") {
+                        let after_def = assoc_cur + "default".len();
+                        if after_def == bytes.len() || !is_ident_continue(bytes[after_def]) {
+                            let mut p = after_def;
+                            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                                p += 1;
+                            }
+                            if p < bytes.len() && bytes[p] == b'(' {
+                                let mut depth = 0usize;
+                                let mut close_p = None;
+                                for (idx, &b) in bytes.iter().enumerate().skip(p) {
+                                    if b == b'(' {
+                                        depth += 1;
+                                    } else if b == b')' {
+                                        depth = depth.saturating_sub(1);
+                                        if depth == 0 {
+                                            close_p = Some(idx);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(close_idx) = close_p {
+                                    cursor = close_idx + 1;
+                                }
+                            }
+                        }
+                    }
+                } else if cursor < bytes.len() && bytes[cursor] == b'{' {
+                    let mut bcur = cursor + 1;
+                    while bcur < bytes.len() && bytes[bcur].is_ascii_whitespace() {
+                        bcur += 1;
+                    }
+                    if bcur < bytes.len() && bytes[bcur] == b'}' {
+                        cursor = bcur + 1;
+                    }
+                }
+            }
+            // Check method-call syntax: `rc.now(...)`, `(rc).now(...)`, `RealClock {}.now(...)`,
+            // or `RealClock::default().now(...)` across whitespace/newlines.
             while cursor < bytes.len()
                 && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b')')
             {
@@ -1280,6 +1395,10 @@ fn scan_rust_source_for_direct_real_clock(
                 }
             }
         }
+    }
+
+    if is_os_boundary_entrypoint {
+        return;
     }
 
     // 2. Scan multi-line UFCS calls `Clock::now(...)`, `C::now(...)`, `<RealClock as Clock>::now(...)`,
@@ -3344,7 +3463,15 @@ where
         let entry =
             entry.map_err(|e| format!("Failed reading entry in {}: {e}", base.display()))?;
         let p = entry.path();
-        let is_dir = check_dir_not_symlink(&p)?;
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| format!("symlink_metadata failed for {}: {e}", p.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlink is forbidden: {}", p.display()));
+        }
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            return Err(format!("non-regular file is forbidden: {}", p.display()));
+        }
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             return Err(format!(
                 "non-UTF-8 entry name is forbidden in workspace glob directory: {}",

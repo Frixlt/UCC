@@ -1158,13 +1158,13 @@ def resolve_wmi_module_path(
             try:
                 for line in dep_file.read_text(encoding="utf-8", errors="ignore").splitlines():
                     mod_rel = line.split(":", 1)[0].strip()
-                    rel_posix = pathlib.PurePosixPath(mod_rel)
-                    if not mod_rel or rel_posix.is_absolute() or ".." in rel_posix.parts:
+                    mod_posix = pathlib.PurePosixPath(mod_rel)
+                    if not mod_rel or mod_posix.is_absolute() or ".." in mod_posix.parts:
                         continue
-                    name = pathlib.PurePosixPath(mod_rel).name
+                    name = mod_posix.name
                     if name in ("wmi.ko", "wmi.ko.zst", "wmi.ko.xz", "wmi.ko.gz"):
                         cand = root / mod_rel
-                        if cand.exists():
+                        if cand.is_file():
                             return cand
             except OSError:
                 pass
@@ -1174,7 +1174,9 @@ def resolve_wmi_module_path(
         for suffix in (".zst", ".xz", ".gz", ""):
             for root in roots:
                 candidates.append(root / subdir / f"wmi.ko{suffix}")
-    return next((p for p in candidates if p.exists()), candidates[0])
+    if not candidates:
+        raise FileNotFoundError(f"no module roots provided for kernel {kver}")
+    return next((p for p in candidates if p.is_file()), candidates[0])
 
 
 def decompress_kernel_module(mod_path: pathlib.Path) -> bytes:

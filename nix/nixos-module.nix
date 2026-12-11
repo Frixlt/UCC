@@ -244,30 +244,51 @@ in
         ProtectHome = true;
         PrivateTmp = true;
         NoNewPrivileges = true;
+        ProtectKernelTunables = true;
         ProtectKernelModules = true;
         ProtectKernelLogs = true;
         ProtectControlGroups = true;
         ProtectClock = true;
         ProtectHostname = true;
+        PrivateIPC = true;
+        KeyringMode = "private";
+        TasksMax = 64;
+        MemoryMax = "128M";
+        DevicePolicy = "closed";
+        DeviceAllow = [ "char-misc rw" ];
         RestrictNamespaces = true;
         RestrictSUIDSGID = true;
         RestrictRealtime = true;
         SystemCallArchitectures = "native";
+        SystemCallFilter = [
+          "@system-service"
+          "~@mount @reboot @swap @clock @module @debug @obsolete @cpu-emulation"
+        ];
+        SystemCallErrorNumber = "EPERM";
         LockPersonality = true;
         MemoryDenyWriteExecute = true;
         ReadOnlyPaths = [
           "-/proc/sys"
           "-/proc/sysrq-trigger"
           "-/sys/firmware"
+          "-/sys/module"
+          "-/sys/kernel"
+          "-/sys/power"
+          "-/sys/fs"
+          "-/proc/acpi"
+          "-/proc/irq"
+          "-/sys/bus"
+          "-/sys/class"
+          "-/sys/block"
+          "-/proc/bus"
+          "-/proc/fs"
         ];
         ReadWritePaths = [
           "/run/ucc"
           "/sys/devices"
+          "-/proc/acpi/wakeup"
         ];
-        CapabilityBoundingSet = [
-          "CAP_SYS_RAWIO"
-          "CAP_SYS_ADMIN"
-        ];
+        CapabilityBoundingSet = [ "CAP_SYS_ADMIN" ];
         RestrictAddressFamilies = [ "AF_UNIX" ];
       };
     };

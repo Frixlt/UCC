@@ -952,7 +952,7 @@ def _resolve_external_trust_floor(
             try:
                 raw_text = eff_file.read_text(encoding="utf-8").strip()
                 if raw_text.startswith("{"):
-                    obj = json.loads(raw_text)
+                    obj = _loads_strict_json(raw_text)
                     val = obj.get("trust_floor_epoch") if isinstance(obj, dict) else None
                 else:
                     val = int(raw_text, 10)
@@ -1002,7 +1002,7 @@ def _load_trust_anchors(
     try:
         if not path.is_file():
             return {}, [f"trust anchors file not found: `{path}`."]
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = _loads_strict_json(path.read_text(encoding="utf-8"))
     except Exception as exc:
         return {}, [f"invalid trust anchors JSON `{path}`: {exc}."]
     if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw.get("schema_version") != EVIDENCE_SCHEMA_VERSION:
@@ -1183,6 +1183,41 @@ def _resolve_in_repo_trust_anchors(repo_root: Path) -> Path | None:
     )
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise json.JSONDecodeError(f"duplicate JSON object key: {key!r}", "", 0)
+        obj[key] = val
+    return obj
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise json.JSONDecodeError(f"non-standard JSON constant is forbidden: {token!r}", "", 0)
+
+
+def _loads_strict_json(text: str) -> Any:
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+    )
+
+
+def _has_symlink_component(root: Path, norm_rel: str) -> bool:
+    cur = root
+    for part in norm_rel.split("/"):
+        if not part:
+            continue
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _resolve_evidence_file(
     repo_root: Path,
     evidence_rel: str,
@@ -1190,23 +1225,57 @@ def _resolve_evidence_file(
 ) -> tuple[Path | None, bool]:
     """Resolve an `evidence/*.evidence.json` file from out-of-band `evidence_dir` (if given) or in-repo `evidence/`.
 
-    Returns `(resolved_path, from_evidence_dir)`. Symlinks are always rejected for evidence files.
+    Returns `(resolved_path, from_evidence_dir)`. Symlinks are always rejected fail-closed
+    (never falling back from a symlinked OOB entry to a stale in-repo file).
     """
+    norm_rel = _normalize_rel_path(evidence_rel)
+    if norm_rel is None:
+        return None, False
     if evidence_dir is not None:
+        if not evidence_dir.is_dir() or evidence_dir.is_symlink():
+            return None, True
+        if _has_symlink_component(evidence_dir, norm_rel):
+            return None, True
         oob = _resolve_repo_relative_file(
-            evidence_dir, evidence_rel, allowed_subdir="evidence", disallow_symlink=True
+            evidence_dir, norm_rel, allowed_subdir="evidence", disallow_symlink=True
         )
         if oob is not None:
             return oob, True
-        if evidence_rel.startswith("evidence/"):
-            stripped = evidence_rel[len("evidence/") :]
+        if norm_rel.startswith("evidence/"):
+            stripped = norm_rel[len("evidence/") :]
+            if _has_symlink_component(evidence_dir, stripped):
+                return None, True
             oob_flat = _resolve_repo_relative_file(evidence_dir, stripped, disallow_symlink=True)
             if oob_flat is not None:
                 return oob_flat, True
     in_repo = _resolve_repo_relative_file(
-        repo_root, evidence_rel, allowed_subdir="evidence", disallow_symlink=True
+        repo_root, norm_rel, allowed_subdir="evidence", disallow_symlink=True
     )
     return in_repo, False
+
+
+def _resolve_oob_artifact_candidates(evidence_dir: Path, norm_rel: str) -> tuple[Path | None, bool]:
+    """Search `evidence_dir` for `norm_rel`, stripped `evidence/`, or flat `evidence/artifacts/<leaf>`.
+
+    Returns `(resolved_path, symlink_rejected)`. If any candidate hits a symlink, returns `(None, True)`
+    so callers fail closed instead of falling back to stale in-repo artifacts.
+    """
+    if not evidence_dir.is_dir() or evidence_dir.is_symlink():
+        return None, True
+    candidates: list[str] = [norm_rel]
+    if norm_rel.startswith("evidence/"):
+        candidates.append(norm_rel.removeprefix("evidence/"))
+    if norm_rel.startswith("evidence/artifacts/"):
+        art_leaf = norm_rel.removeprefix("evidence/artifacts/")
+        if "/" not in art_leaf:
+            candidates.append(art_leaf)
+    for cand in candidates:
+        if _has_symlink_component(evidence_dir, cand):
+            return None, True
+        resolved = _resolve_repo_relative_file(evidence_dir, cand, disallow_symlink=True)
+        if resolved is not None:
+            return resolved, False
+    return None, False
 
 
 def _resolve_evidence_artifact_file(
@@ -1221,64 +1290,43 @@ def _resolve_evidence_artifact_file(
     """Resolve an artifact referenced by a signed evidence record.
 
     When the evidence record came from out-of-band `evidence_dir`, check `evidence_dir`
-    FIRST (trying both `art_rel` and `art_rel.removeprefix("evidence/")`, always with
-    `disallow_symlink=True`) so out-of-band artifacts take precedence over stale in-repo
+    FIRST (trying normalized `art_rel`, `evidence/`-stripped, and flat `evidence/artifacts/<leaf>`,
+    always failing closed on symlinks) so out-of-band artifacts take precedence over stale in-repo
     files. Otherwise (or if not found in `evidence_dir`), fall back to `artifacts_dir`
     and `repo_root` matching existing precedence and symlink checks.
     """
+    norm_rel = _normalize_rel_path(art_rel)
+    if norm_rel is None:
+        return None
     if from_evidence_dir and evidence_dir is not None:
-        oob = _resolve_repo_relative_file(evidence_dir, art_rel, disallow_symlink=True)
+        oob, sym_rejected = _resolve_oob_artifact_candidates(evidence_dir, norm_rel)
+        if sym_rejected:
+            return None
         if oob is not None:
             return oob
-        if art_rel.startswith("evidence/"):
-            oob_flat = _resolve_repo_relative_file(
-                evidence_dir, art_rel.removeprefix("evidence/"), disallow_symlink=True
-            )
-            if oob_flat is not None:
-                return oob_flat
-        if art_rel.startswith("evidence/artifacts/"):
-            art_leaf = art_rel.removeprefix("evidence/artifacts/")
-            if "/" not in art_leaf:
-                oob_leaf = _resolve_repo_relative_file(
-                    evidence_dir, art_leaf, disallow_symlink=True
-                )
-                if oob_leaf is not None:
-                    return oob_leaf
 
     if prefer_artifacts_dir and artifacts_dir is not None:
-        art_path = _resolve_repo_relative_file(artifacts_dir, art_rel)
+        art_path = _resolve_repo_relative_file(artifacts_dir, norm_rel)
         if art_path is not None:
             return art_path
-        art_path = _resolve_repo_relative_file(repo_root, art_rel)
+        art_path = _resolve_repo_relative_file(repo_root, norm_rel)
         if art_path is not None:
             return art_path
     else:
-        art_path = _resolve_repo_relative_file(repo_root, art_rel)
+        art_path = _resolve_repo_relative_file(repo_root, norm_rel)
         if art_path is not None:
             return art_path
         if artifacts_dir is not None:
-            art_path = _resolve_repo_relative_file(artifacts_dir, art_rel)
+            art_path = _resolve_repo_relative_file(artifacts_dir, norm_rel)
             if art_path is not None:
                 return art_path
 
     if not from_evidence_dir and evidence_dir is not None:
-        oob = _resolve_repo_relative_file(evidence_dir, art_rel, disallow_symlink=True)
+        oob, sym_rejected = _resolve_oob_artifact_candidates(evidence_dir, norm_rel)
+        if sym_rejected:
+            return None
         if oob is not None:
             return oob
-        if art_rel.startswith("evidence/"):
-            oob_flat = _resolve_repo_relative_file(
-                evidence_dir, art_rel.removeprefix("evidence/"), disallow_symlink=True
-            )
-            if oob_flat is not None:
-                return oob_flat
-        if art_rel.startswith("evidence/artifacts/"):
-            art_leaf = art_rel.removeprefix("evidence/artifacts/")
-            if "/" not in art_leaf:
-                oob_leaf = _resolve_repo_relative_file(
-                    evidence_dir, art_leaf, disallow_symlink=True
-                )
-                if oob_leaf is not None:
-                    return oob_leaf
     return None
 
 
@@ -1464,7 +1512,7 @@ def _verify_signed_evidence_record(
     if ev_path is None:
         return [f"{prefix}: evidence file does not resolve inside repo root `evidence/` (or is a symlink)."]
     try:
-        rec = json.loads(ev_path.read_text(encoding="utf-8"))
+        rec = _loads_strict_json(ev_path.read_text(encoding="utf-8"))
     except Exception as exc:
         return [f"{prefix}: invalid evidence JSON ({exc})."]
     if not isinstance(rec, dict):
@@ -1845,7 +1893,7 @@ def _verify_candidate_evidence_ref(
         return [f"{prefix}: evidence file does not exist, is a symlink, or escapes `evidence/`."]
     eff_has_git = has_git if has_git is not None else (repo_root / ".git").exists()
     try:
-        rec = json.loads(ev_path.read_text(encoding="utf-8"))
+        rec = _loads_strict_json(ev_path.read_text(encoding="utf-8"))
     except Exception as exc:
         return [f"{prefix}: invalid evidence JSON ({exc})."]
     if not isinstance(rec, dict):
@@ -2094,7 +2142,7 @@ def _load_suite_policy(
         if not suite_policy_path.is_file():
             return None, [f"suite policy file not found: `{suite_policy_path}`."]
         try:
-            raw = json.loads(suite_policy_path.read_text(encoding="utf-8"))
+            raw = _loads_strict_json(suite_policy_path.read_text(encoding="utf-8"))
         except Exception as exc:
             return None, [f"invalid suite policy JSON `{suite_policy_path}`: {exc}."]
         if not isinstance(raw, dict):
@@ -2129,7 +2177,7 @@ def check_candidate_manifest(
     if not manifest_path.is_file():
         return [f"candidate manifest not found: `{manifest_path}`."]
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = _loads_strict_json(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
         return [f"invalid candidate manifest JSON `{manifest_path}`: {exc}."]
     if not isinstance(manifest, dict):
@@ -2475,7 +2523,7 @@ def check_candidate_manifest(
             else:
                 srp_file = verified_artifact_paths[norm_srp]
                 try:
-                    report_obj = json.loads(srp_file.read_text(encoding="utf-8"))
+                    report_obj = _loads_strict_json(srp_file.read_text(encoding="utf-8"))
                 except Exception as exc:
                     errors.append(
                         f"candidate manifest `suite_report_path` `{srp_raw}` is not valid JSON ({exc})."
@@ -2688,10 +2736,11 @@ def check_candidate_manifest(
         if not isinstance(ev_rel, str) or not ev_rel.strip():
             errors.append(f"candidate manifest `evidence_refs[{idx}]` must be a non-empty string.")
             continue
-        if ev_rel in seen_ev_refs:
+        ev_key = _normalize_rel_path(ev_rel) or ev_rel
+        if ev_key in seen_ev_refs:
             errors.append(f"candidate manifest duplicate evidence_ref `{ev_rel}`.")
             continue
-        seen_ev_refs.add(ev_rel)
+        seen_ev_refs.add(ev_key)
         if anchors_ok:
             errors.extend(
                 _verify_candidate_evidence_ref(
@@ -4741,8 +4790,13 @@ def main(argv: list[str] | None = None) -> int:
         ("--trust-floor-file", args.trust_floor_file),
         ("--suite-policy", args.suite_policy),
     ):
-        if opt_val is not None and not opt_val.strip():
-            parser.error(f"{opt_name} must be a non-empty path")
+        if opt_val is not None:
+            if "\x00" in opt_val:
+                parser.error(f"{opt_name} must not contain NUL bytes")
+            if not opt_val.strip():
+                parser.error(f"{opt_name} must be a non-empty path")
+    if args.min_trust_floor_epoch is not None and args.min_trust_floor_epoch < 1:
+        parser.error("--min-trust-floor-epoch must be an integer >= 1")
     if args.expected_revision is not None and not HEX_40_RE.match(args.expected_revision):
         parser.error("--expected-revision must be a 40-character lowercase hex Git commit SHA")
 
@@ -4751,7 +4805,17 @@ def main(argv: list[str] | None = None) -> int:
     pqc_resolved = Path(args.pqc_verifier).resolve() if args.pqc_verifier is not None else None
     cm_resolved = Path(args.candidate_manifest).resolve() if args.candidate_manifest is not None else None
     art_dir_resolved = Path(args.artifacts_dir).resolve() if args.artifacts_dir is not None else None
-    ev_dir_resolved = Path(args.evidence_dir).resolve() if args.evidence_dir is not None else None
+    if args.evidence_dir is not None:
+        raw_ev_dir = Path(args.evidence_dir)
+        if raw_ev_dir.is_symlink() or not raw_ev_dir.is_dir():
+            print(
+                f"error: --evidence-dir must be an existing non-symlink directory: {args.evidence_dir}",
+                file=sys.stderr,
+            )
+            return 1
+        ev_dir_resolved = raw_ev_dir.resolve()
+    else:
+        ev_dir_resolved = None
     tf_file_resolved = Path(args.trust_floor_file).resolve() if args.trust_floor_file is not None else None
     sp_file_resolved = Path(args.suite_policy).resolve() if args.suite_policy is not None else None
     norm_release_version = (

@@ -1045,8 +1045,8 @@ jobs:
           test -s arch-pages-site/arch/x86_64/SHA256SUMS
           compgen -G "arch-pages-site/arch/x86_64/ucc-rusted-*.pkg.tar.zst" >/dev/null
           compgen -G "arch-pages-site/arch/x86_64/uwcc-dkms-*.pkg.tar.zst" >/dev/null
-          (cd arch-pages-site/arch/x86_64 && sha256sum ./*.pkg.tar.zst > arch-packages-manifest.sha256 && sha256sum -c arch-packages-manifest.sha256)
           test -s arch-pages-site/arch/x86_64/arch-packages-manifest.sha256
+          (cd arch-pages-site/arch/x86_64 && sha256sum -c arch-packages-manifest.sha256)
           echo "packages_sha256=$(sha256sum arch-pages-site/arch/x86_64/SHA256SUMS | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
       - name: Upload unsigned Arch Linux package artifact

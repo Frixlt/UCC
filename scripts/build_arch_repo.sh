@@ -358,7 +358,7 @@ run_build_only() {
   mkdir -p "$ARCH_OUT_DIR"
   rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig \
     "${ARCH_OUT_DIR}/ucc-rusted.db"* "${ARCH_OUT_DIR}/ucc-rusted.files"* \
-    "${ARCH_OUT_DIR}/SHA256SUMS" "${ARCH_OUT_DIR}/VERSION.txt" \
+    "${ARCH_OUT_DIR}/SHA256SUMS" "${ARCH_OUT_DIR}/arch-packages-manifest.sha256" "${ARCH_OUT_DIR}/VERSION.txt" \
     "${ARCH_OUT_DIR}/KEY_FINGERPRINT.txt" "${ARCH_OUT_DIR}/ucc-rusted.gpg" \
     "${OUT_DIR}/ucc-rusted.gpg"
 
@@ -408,6 +408,8 @@ run_build_only() {
   atomic_write_cmd "${ARCH_OUT_DIR}/VERSION.txt" printf '%s\n' "$VERSION"
   pushd "$ARCH_OUT_DIR" >/dev/null
   atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
+  atomic_write_cmd "./arch-packages-manifest.sha256" sha256sum ./*.pkg.tar.zst
+  sha256sum -c "./arch-packages-manifest.sha256"
   popd >/dev/null
   verify_expected_packages
   chmod -R a+rX "$OUT_DIR"
