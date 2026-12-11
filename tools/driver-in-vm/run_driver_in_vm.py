@@ -1238,40 +1238,72 @@ def _read_file_bytes_bounded(path: pathlib.Path, max_bytes: int, *, label: str) 
     return data
 
 
-def _decompress_cmd_bounded(cmd: list[str], mod_path: pathlib.Path) -> bytes:
-    proc = subprocess.Popen(
+def _decompress_cmd_bounded(
+    cmd: list[str],
+    mod_path: pathlib.Path,
+    *,
+    max_bytes: int = MAX_KERNEL_MODULE_BYTES,
+    timeout: float = 60.0,
+) -> bytes:
+    with subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
-    try:
-        data = proc.stdout.read(MAX_KERNEL_MODULE_BYTES + 1)
-        if len(data) > MAX_KERNEL_MODULE_BYTES:
-            proc.kill()
-            proc.wait(timeout=5)
-            raise RuntimeError(
-                f"decompressed kernel module {mod_path} exceeds {MAX_KERNEL_MODULE_BYTES}-byte safety bound"
-            )
-        stderr = proc.stderr.read(64 * 1024)
-        rc = proc.wait(timeout=60)
-        if rc != 0:
-            raise subprocess.CalledProcessError(rc, cmd, output=data, stderr=stderr)
-        return data
-    except BaseException:
-        if proc.poll() is None:
-            proc.kill()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-        raise
+    ) as proc:
+        assert proc.stdout is not None and proc.stderr is not None
+        stdout_fd = proc.stdout.fileno()
+        stderr_fd = proc.stderr.fileno()
+        open_fds = [stdout_fd, stderr_fd]
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
+        deadline = time.monotonic() + timeout
+        try:
+            while open_fds:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise subprocess.TimeoutExpired(
+                        cmd, timeout, output=bytes(stdout_buf), stderr=bytes(stderr_buf)
+                    )
+                ready, _, _ = select.select(open_fds, [], [], min(remaining, 0.5))
+                for fd in ready:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        open_fds.remove(fd)
+                        continue
+                    if fd == stdout_fd:
+                        stdout_buf.extend(chunk)
+                        if len(stdout_buf) > max_bytes:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                            raise RuntimeError(
+                                f"decompressed kernel module {mod_path} exceeds {max_bytes}-byte safety bound"
+                            )
+                    else:
+                        if len(stderr_buf) < 64 * 1024:
+                            stderr_buf.extend(chunk[: 64 * 1024 - len(stderr_buf)])
+            remaining = max(0.1, deadline - time.monotonic())
+            rc = proc.wait(timeout=remaining)
+            data = bytes(stdout_buf)
+            stderr = bytes(stderr_buf)
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, cmd, output=data, stderr=stderr)
+            return data
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise
 
 
 def decompress_kernel_module(mod_path: pathlib.Path) -> bytes:
     """Read and decompress a kernel module (.zst, .xz, .gz, or raw .ko) with size bounds."""
-    # Verify compressed input file size before spawning a decompressor or reading into memory.
-    _read_file_bytes_bounded(mod_path, MAX_KERNEL_MODULE_BYTES, label="kernel module")
+    # Verify input file size before spawning a decompressor or reading into memory.
+    raw = _read_file_bytes_bounded(mod_path, MAX_KERNEL_MODULE_BYTES, label="kernel module")
     if mod_path.suffix == ".zst":
         return _decompress_cmd_bounded(["zstd", "-dc", "--", str(mod_path)], mod_path)
     if mod_path.suffix == ".xz":
@@ -1284,7 +1316,7 @@ def decompress_kernel_module(mod_path: pathlib.Path) -> bytes:
                 f"decompressed kernel module {mod_path} exceeds {MAX_KERNEL_MODULE_BYTES}-byte safety bound"
             )
         return data
-    return _read_file_bytes_bounded(mod_path, MAX_KERNEL_MODULE_BYTES, label="kernel module")
+    return raw
 
 
 def main() -> int:
