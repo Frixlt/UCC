@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
@@ -746,6 +747,32 @@ def compute_hybrid_key_fingerprint(ed25519_pk_hex: str, ml_dsa_87_pk_hex: str) -
     return hashlib.sha256(payload).hexdigest()
 
 
+MAX_ARCH_TEXT_READ_BYTES = 32 * 1024 * 1024
+
+
+def _read_text_bounded(
+    path: Path,
+    *,
+    max_bytes: int = MAX_ARCH_TEXT_READ_BYTES,
+    disallow_symlink: bool = False,
+) -> str:
+    """Read a UTF-8 regular file with a strict byte bound and optional O_NOFOLLOW."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if disallow_symlink:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"expected regular file: {path}")
+        if st.st_size > max_bytes:
+            raise OSError(f"file exceeds {max_bytes}-byte safety bound: {path}")
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise OSError(f"file exceeds {max_bytes}-byte safety bound: {path}")
+    return raw.decode("utf-8")
+
+
 def canonical_evidence_payload(record: dict) -> bytes:
     """Build deterministic length-prefixed canonical payload covered by hybrid ML-DSA-87 + Ed25519 signatures."""
     parts = [
@@ -950,7 +977,7 @@ def _resolve_external_trust_floor(
             errs.append(f"external trust floor file not found: `{eff_file}`.")
         else:
             try:
-                raw_text = eff_file.read_text(encoding="utf-8").strip()
+                raw_text = _read_text_bounded(eff_file).strip()
                 if raw_text.startswith("{"):
                     obj = _loads_strict_json(raw_text)
                     val = obj.get("trust_floor_epoch") if isinstance(obj, dict) else None
@@ -1002,7 +1029,7 @@ def _load_trust_anchors(
     try:
         if not path.is_file():
             return {}, [f"trust anchors file not found: `{path}`."]
-        raw = _loads_strict_json(path.read_text(encoding="utf-8"))
+        raw = _loads_strict_json(_read_text_bounded(path))
     except Exception as exc:
         return {}, [f"invalid trust anchors JSON `{path}`: {exc}."]
     if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw.get("schema_version") != EVIDENCE_SCHEMA_VERSION:
@@ -1512,7 +1539,7 @@ def _verify_signed_evidence_record(
     if ev_path is None:
         return [f"{prefix}: evidence file does not resolve inside repo root `evidence/` (or is a symlink)."]
     try:
-        rec = _loads_strict_json(ev_path.read_text(encoding="utf-8"))
+        rec = _loads_strict_json(_read_text_bounded(ev_path))
     except Exception as exc:
         return [f"{prefix}: invalid evidence JSON ({exc})."]
     if not isinstance(rec, dict):
@@ -1893,7 +1920,7 @@ def _verify_candidate_evidence_ref(
         return [f"{prefix}: evidence file does not exist, is a symlink, or escapes `evidence/`."]
     eff_has_git = has_git if has_git is not None else (repo_root / ".git").exists()
     try:
-        rec = _loads_strict_json(ev_path.read_text(encoding="utf-8"))
+        rec = _loads_strict_json(_read_text_bounded(ev_path))
     except Exception as exc:
         return [f"{prefix}: invalid evidence JSON ({exc})."]
     if not isinstance(rec, dict):
@@ -2142,7 +2169,7 @@ def _load_suite_policy(
         if not suite_policy_path.is_file():
             return None, [f"suite policy file not found: `{suite_policy_path}`."]
         try:
-            raw = _loads_strict_json(suite_policy_path.read_text(encoding="utf-8"))
+            raw = _loads_strict_json(_read_text_bounded(suite_policy_path))
         except Exception as exc:
             return None, [f"invalid suite policy JSON `{suite_policy_path}`: {exc}."]
         if not isinstance(raw, dict):
@@ -2177,7 +2204,7 @@ def check_candidate_manifest(
     if not manifest_path.is_file():
         return [f"candidate manifest not found: `{manifest_path}`."]
     try:
-        manifest = _loads_strict_json(manifest_path.read_text(encoding="utf-8"))
+        manifest = _loads_strict_json(_read_text_bounded(manifest_path))
     except Exception as exc:
         return [f"invalid candidate manifest JSON `{manifest_path}`: {exc}."]
     if not isinstance(manifest, dict):
@@ -2523,7 +2550,7 @@ def check_candidate_manifest(
             else:
                 srp_file = verified_artifact_paths[norm_srp]
                 try:
-                    report_obj = _loads_strict_json(srp_file.read_text(encoding="utf-8"))
+                    report_obj = _loads_strict_json(_read_text_bounded(srp_file))
                 except Exception as exc:
                     errors.append(
                         f"candidate manifest `suite_report_path` `{srp_raw}` is not valid JSON ({exc})."
@@ -4103,9 +4130,12 @@ def check_firmware_leak_guard(
             continue
 
         max_read_bytes = 16 * 1024 * 1024
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            with open(full_path, "rb") as fh:
+            with open(full_path, "rb", opener=lambda p, _f: os.open(p, open_flags)) as fh:
                 st = os.fstat(fh.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    continue
                 if st.st_size > max_read_bytes:
                     errors.append(
                         f"Leak-Guard (B5): tracked file exceeds {max_read_bytes} byte scan limit ({st.st_size} bytes): `{rel_posix}`."
@@ -4204,7 +4234,7 @@ def check_firmware_leak_guard(
 def _read_utf8_text(path: Path, rel: str, errors: list[str]) -> str | None:
     """Read a UTF-8 text file, appending a diagnostic error and returning None on failure."""
     try:
-        return path.read_text(encoding="utf-8")
+        return _read_text_bounded(path)
     except (OSError, UnicodeDecodeError) as exc:
         errors.append(f"Failed to read UTF-8 text `{rel}`: {exc}")
         return None

@@ -56,8 +56,13 @@
    - `tested_source_tree_sha`: `lp("tested_source_tree_sha") || lp(tested_source_tree_sha)` — 40-символьный hex Git SHA протестированного дерева исходного кода (криптографически привязывает post-source-tree evidence к `source_tree_sha` манифеста).
    - `target_triple`: `lp("target_triple") || lp(target_triple)` — целевой triple сборки/платформы (криптографически привязывает evidence к `target_triple` манифеста).
    - `component_digest`: `lp("component_digest") || lp(component_digest)` — 64-символьный hex SHA-256 дайджест переиспользуемого компонента (криптографически привязывает evidence к `component_digest` записи `reused_components` манифеста).
+   - `tested_subject_sha256`: `lp("tested_subject_sha256") || lp(tested_subject_sha256)` — 64-символьный hex SHA-256 дайджест протестированного субъекта/артефакта (`UCC-19` payload-coverage привязка).
+   - `subject_digests`: `lp("subject_digests") || lp(type_tag) || ...` — канонически сериализованная коллекция дайджестов протестированных субъектов (`UCC-19`):
+     - если `list`: `lp("list") || u64_be(len) || lp(item_0) || ...` для элементов `sorted(str(x))`;
+     - если `dict`: `lp("dict") || u64_be(len) || lp(k_0) || lp(str(v_0)) || ...` для ключей `sorted(str(k))`;
+     - для прочих типов: `lp("other") || lp(repr(val))`.
 3. **Побайтовая обратная совместимость:**
-   - Если любое из опциональных полей расширения отсутствует в записи или равно `null`, соответствующая пара `lp(field_name) || lp(field_value)` **не добавляется** в payload. При отсутствии всех трёх полей `canonical_evidence_payload` остаётся **побайтово идентичным** базовому формату `schema_version = 3`.
+   - Если любое из пяти опциональных полей расширения отсутствует в записи или равно `null`, соответствующая секция `lp(field_name) || ...` **не добавляется** в payload. При отсутствии всех пяти полей `canonical_evidence_payload` остаётся **побайтово идентичным** базовому формату `schema_version = 3`.
    - Тегирование именем поля (`lp(field_name)`) в сочетании с фиксированным каноническим порядком и 8-байтным big-endian length-prefix исключает неоднозначность границ, подмену одного опционального поля другим и отбрасывание полей после подписания.
 
 ## 3. Сравнение кандидатов зависимостей

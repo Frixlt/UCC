@@ -2014,5 +2014,60 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 self.assertEqual(rc, 1)
 
 
+    def test_r3_round24_dbus_stacked_attrs_and_raw_string_names(self) -> None:
+        src = """
+        #[zbus(signal)]
+        #[zbus(name = "ProfileChanged")]
+        async fn profile_changed() {}
+
+        #[zbus(property)]
+        #[zbus(name = "FanSpeed")]
+        async fn fan_speed(&self) -> u32 { 0 }
+
+        #[zbus(name = r"GetFoo")]
+        async fn get_foo(&self) {}
+
+        #[zbus(name = r#"GetBar"#)]
+        async fn get_bar(&self) {}
+        """
+        stats = badge_stats.parse_dbus_interface(src)
+        self.assertEqual(stats, badge_stats.DbusApiStats(methods=2, signals=1))
+
+    def test_r3_round24_check_freshness_rejects_live_symlink_and_oversized_file(self) -> None:
+        import argparse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            real = td / "real.json"
+            real.write_text(
+                json.dumps(
+                    {
+                        "commit_sha": "a" * 40,
+                        "commit_timestamp": 1700000000,
+                        "run_number": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            link = td / "meta_link.json"
+            link.symlink_to(real)
+            args = argparse.Namespace(
+                existing_meta=str(link),
+                commit_sha="b" * 40,
+                commit_timestamp=1700000100,
+                run_number=2,
+                repo_root=None,
+                github_output=None,
+            )
+            with self.assertRaisesRegex(ValueError, "expected regular file"):
+                badge_stats.cmd_check_freshness(args)
+
+            big = td / "big.json"
+            with big.open("wb") as fh:
+                fh.truncate(badge_stats.MAX_TEXT_READ_BYTES + 1)
+            with self.assertRaisesRegex(ValueError, "safety bound"):
+                badge_stats._load_json_dict(big, "big_meta")
+
+
 if __name__ == "__main__":
     unittest.main()

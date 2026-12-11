@@ -186,16 +186,33 @@ fn run_unchecked(
 }
 
 fn read_json_value(path: &Path) -> Result<Value, String> {
-    let (file, _) = crate::open_regular_file_nonblock(path)
+    let raw = crate::read_regular_to_string_nofollow(path)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    serde_json::from_reader(io::BufReader::new(file))
-        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
+    serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
 }
 
 fn read_regular_json<T: serde::de::DeserializeOwned>(path: &Path, ctx: &str) -> Result<T, String> {
-    let (file, _) = open_regular_file_nofollow(path, ctx, "read")?;
-    serde_json::from_reader(io::BufReader::new(file))
-        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
+    let (file, meta) = open_regular_file_nofollow(path, ctx, "read")?;
+    if meta.len() > crate::MAX_REGULAR_TEXT_BYTES {
+        return Err(format!(
+            "Refusing to read {} ({} bytes exceeds {}-byte limit)",
+            path.display(),
+            meta.len(),
+            crate::MAX_REGULAR_TEXT_BYTES
+        ));
+    }
+    let mut raw = String::new();
+    let mut limited = io::Read::take(file, crate::MAX_REGULAR_TEXT_BYTES + 1);
+    io::Read::read_to_string(&mut limited, &mut raw)
+        .map_err(|e| format!("Failed {ctx} {}: {e}", path.display()))?;
+    if raw.len() as u64 > crate::MAX_REGULAR_TEXT_BYTES {
+        return Err(format!(
+            "Refusing to read {} (exceeds {}-byte limit)",
+            path.display(),
+            crate::MAX_REGULAR_TEXT_BYTES
+        ));
+    }
+    serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
 }
 
 fn open_regular_file_nofollow(
@@ -358,7 +375,19 @@ fn ensure_dst_dir_not_symlink(dst: &Path) -> Result<(), String> {
     }
 }
 
+const MAX_COPY_DIR_DEPTH: usize = 64;
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir_recursive_inner(src, dst, 0)
+}
+
+fn copy_dir_recursive_inner(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+    if depth > MAX_COPY_DIR_DEPTH {
+        return Err(format!(
+            "Refusing to recursively copy {} beyond depth limit ({MAX_COPY_DIR_DEPTH})",
+            src.display()
+        ));
+    }
     let src_dir_meta =
         fs::symlink_metadata(src).map_err(|e| format!("Stat failed on {}: {e}", src.display()))?;
     if src_dir_meta.file_type().is_symlink() || !src_dir_meta.is_dir() {
@@ -407,7 +436,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             }
         } else if meta.is_dir() {
             ensure_dst_dir_not_symlink(&dst_path)?;
-            copy_dir_recursive(&src_path, &dst_path)?;
+            copy_dir_recursive_inner(&src_path, &dst_path, depth + 1)?;
         } else if meta.is_file() {
             copy_regular_file_atomic(&src_path, &dst_path)?;
         }
@@ -1143,9 +1172,26 @@ fn discover_sysfs_keyboard(sysfs_leds: &Path) -> Result<(Value, i64), String> {
         return Err("Cannot identify physical RGB keyboard LEDs".to_string());
     }
 
+    const MAX_SYSFS_ATTR_BYTES: u64 = 64 * 1024;
+    let read_sysfs_attr = |attr_path: &Path| -> Result<String, io::Error> {
+        let (file, _) = crate::open_regular_file_nonblock(attr_path)?;
+        let mut buf = String::new();
+        io::Read::read_to_string(
+            &mut io::Read::take(file, MAX_SYSFS_ATTR_BYTES + 1),
+            &mut buf,
+        )?;
+        if buf.len() as u64 > MAX_SYSFS_ATTR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sysfs attribute exceeds {MAX_SYSFS_ATTR_BYTES}-byte limit"),
+            ));
+        }
+        Ok(buf)
+    };
+
     let mut maxima = BTreeSet::new();
     for (_, path) in &nodes {
-        let max_text = fs::read_to_string(path.join("max_brightness"))
+        let max_text = read_sysfs_attr(&path.join("max_brightness"))
             .map_err(|e| format!("Failed reading max_brightness in {}: {e}", path.display()))?;
         let max_val = max_text
             .trim()
@@ -1158,7 +1204,7 @@ fn discover_sysfs_keyboard(sysfs_leds: &Path) -> Result<(Value, i64), String> {
     }
     let max_brightness = *maxima.iter().next().unwrap();
 
-    let bright_text = fs::read_to_string(nodes[0].1.join("brightness"))
+    let bright_text = read_sysfs_attr(&nodes[0].1.join("brightness"))
         .map_err(|e| format!("Failed reading brightness in {}: {e}", nodes[0].1.display()))?;
     let brightness = bright_text
         .trim()
@@ -1405,11 +1451,11 @@ pub fn prepare_deployment(
         .stdout
         .trim()
         .to_string();
-        let cmake_lists = fs::read_to_string(repo_root.join("CMakeLists.txt"))
+        let cmake_lists = crate::read_regular_to_string_nofollow(&repo_root.join("CMakeLists.txt"))
             .map_err(|e| format!("Failed reading CMakeLists.txt: {e}"))?;
         let base_version = parse_cmake_version(&cmake_lists)?;
         let commit_prefix: String = commit.chars().take(8).collect();
-        let pkgbuild_content = fs::read_to_string(repo_root.join("PKGBUILD"))
+        let pkgbuild_content = crate::read_regular_to_string_nofollow(&repo_root.join("PKGBUILD"))
             .map_err(|e| format!("Failed reading PKGBUILD: {e}"))?;
         let epoch = parse_pkgbuild_epoch(&pkgbuild_content)?;
         let version = format!("{base_version}.r{revision}.g{commit_prefix}-1");
@@ -1467,10 +1513,16 @@ pub fn prepare_deployment(
             0o644,
         )?;
         let install_script = repo_root.join("ucc.install");
-        if install_script.is_file() {
-            let install_content = fs::read_to_string(&install_script)
-                .map_err(|e| format!("Failed reading {}: {e}", install_script.display()))?;
-            write_private_file(&stage.join(".INSTALL"), &install_content, 0o644)?;
+        match fs::symlink_metadata(&install_script) {
+            Ok(_) => {
+                let install_content = crate::read_regular_to_string_nofollow(&install_script)
+                    .map_err(|e| format!("Failed reading {}: {e}", install_script.display()))?;
+                write_private_file(&stage.join(".INSTALL"), &install_content, 0o644)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("Failed stat {}: {e}", install_script.display()));
+            }
         }
 
         let package_name = format!("{PACKAGE_NAME}-{version}-x86_64.pkg.tar.zst");
@@ -2461,7 +2513,7 @@ pub fn install_user_systemd_units(
     let mut installed = Vec::with_capacity(USER_SYSTEMD_UNITS.len());
     for (unit_name, rel_src) in USER_SYSTEMD_UNITS {
         let src = repo_root.join(rel_src);
-        let content = fs::read_to_string(&src)
+        let content = crate::read_regular_to_string_nofollow(&src)
             .map_err(|e| format!("Failed reading user unit {}: {e}", src.display()))?;
         let dst = unit_dir.join(unit_name);
         write_private_file(&dst, &content, 0o644)?;

@@ -855,17 +855,31 @@ fn run_baseline_check_error_and_mismatch_paths() {
 
     #[cfg(unix)]
     {
-        // Symlinked spec file and symlinked kernel/uwcc-rs/Cargo.toml.
+        // 1. Symlinked perf-baseline spec file alone must be rejected.
         let real = root.join("real_spec.json");
         fs::write(&real, valid_perf_baseline_json().to_string()).expect("write");
         fs::remove_file(root.join(PERF_BASELINE_SPEC_REL_PATH)).expect("rm");
         make_symlink(&real, &root.join(PERF_BASELINE_SPEC_REL_PATH));
-        fs::remove_file(root.join("kernel/uwcc-rs/Cargo.toml")).expect("rm");
-        make_symlink(&real, &root.join("kernel/uwcc-rs/Cargo.toml"));
 
-        let rep = run_baseline_check(root);
-        assert!(!rep.passed);
-        assert!(rep.errors.iter().any(|e| e.contains("symlink")));
+        let rep_spec = run_baseline_check(root);
+        assert!(!rep_spec.passed);
+        assert!(rep_spec.errors.iter().any(|e| e.contains("symlink")));
+
+        // 2. Restore spec file and symlink a versioned manifest (`kernel/uwcc-rs/dkms.conf`) alone.
+        fs::remove_file(root.join(PERF_BASELINE_SPEC_REL_PATH)).expect("rm");
+        write_file(
+            root,
+            PERF_BASELINE_SPEC_REL_PATH,
+            &valid_perf_baseline_json().to_string(),
+        );
+        let real_dkms = root.join("real_dkms.conf");
+        fs::write(&real_dkms, "PACKAGE_VERSION=\"1.2.0\"\n").expect("write");
+        fs::remove_file(root.join("kernel/uwcc-rs/dkms.conf")).expect("rm");
+        make_symlink(&real_dkms, &root.join("kernel/uwcc-rs/dkms.conf"));
+
+        let rep_dkms = run_baseline_check(root);
+        assert!(!rep_dkms.passed);
+        assert!(rep_dkms.errors.iter().any(|e| e.contains("symlink")));
     }
 }
 
@@ -1137,7 +1151,7 @@ pub fn bad_mutations(arr: &mut [Wrapper<()>]) {
     assert!(
         rep.violations
             .iter()
-            .any(|v| v.contains("addr_of_mut") || v.contains("mut")),
+            .any(|v| v.contains(":52:") && v.contains("raw-mut borrow")),
         "expected citation raw-mut borrow violation: {rep:?}"
     );
 
@@ -1582,6 +1596,17 @@ fn safety_contract_manifest_inline_false_and_nested_delims() {
     assert!(
         violations.iter().any(|v| v.contains("serde_bad")),
         "expected violation for serde_bad, got: {violations:?}"
+    );
+    assert!(
+        !violations
+            .iter()
+            .any(|v| v.contains("`serde`") || v.contains("serde =")),
+        "allowlisted `serde` must not be flagged, got: {violations:?}"
+    );
+    assert_eq!(
+        violations.len(),
+        1,
+        "expected exactly one violation (serde_bad only), got: {violations:?}"
     );
 }
 
@@ -2320,5 +2345,81 @@ exclude = ["crates/exp-*"]
         report.workspace_crates, 2,
         "expected pkg-1 and pkg-2 only (pkg-3 excluded by [12], exp-a/nested excluded by container glob exp-*); errors: {:?}",
         report.errors
+    );
+}
+
+#[test]
+fn r2_round24_clock_hygiene_handles_clock_now_fn_items_blocks_and_cross_file_const() {
+    let single_file_cases = [
+        (
+            "paren_clock_now_call",
+            "pub fn f() { let _ = (Clock::now)(&RealClock); }",
+        ),
+        (
+            "combinator_clock_now",
+            "pub fn f() { let _ = Some(&RealClock).map(Clock::now); }",
+        ),
+        (
+            "fn_item_clock_now",
+            "pub fn f() { let g = Clock::now; let _ = g(&RealClock); }",
+        ),
+        (
+            "block_arg_clock_now",
+            "pub fn f() { let _ = Clock::now({ &RealClock }); }",
+        ),
+        (
+            "wrapped_arg_clock_now",
+            "pub fn f() { let _ = Clock::now(std::convert::identity(&RealClock)); }",
+        ),
+        (
+            "untyped_block_let",
+            "pub fn f() { let c = { RealClock }; let _ = c.now(); }",
+        ),
+        (
+            "untyped_block_ref_let",
+            "pub fn f() { let r = { &RealClock }; let _ = Clock::now(r); }",
+        ),
+    ];
+    for (name, body) in single_file_cases {
+        let dir = TempDir::new().unwrap();
+        seed_all_clock_targets_clean(dir.path());
+        write_file(
+            dir.path(),
+            "crates/uccd/src/worker.rs",
+            &format!("use ucc_hardware::traits::{{Clock, RealClock}};\n{body}\n"),
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(
+            report.error.is_none(),
+            "unexpected error for case {name}: {:?}",
+            report.error
+        );
+        assert!(
+            !report.passed && !report.violations.is_empty(),
+            "expected CLOCK_HYGIENE violation for case {name}: {body}"
+        );
+    }
+
+    let dir = TempDir::new().unwrap();
+    seed_all_clock_targets_clean(dir.path());
+    write_file(
+        dir.path(),
+        "crates/uccd/src/main.rs",
+        "use ucc_hardware::traits::RealClock;\npub const SYS_CLOCK: RealClock = RealClock;\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/uccd/src/worker.rs",
+        "use ucc_hardware::traits::Clock;\npub fn f() { let _ = crate::SYS_CLOCK.now(); }\n",
+    );
+    let report = check_clock_hygiene(dir.path());
+    assert!(
+        report.error.is_none(),
+        "unexpected error: {:?}",
+        report.error
+    );
+    assert!(
+        !report.passed && !report.violations.is_empty(),
+        "expected CLOCK_HYGIENE violation for cross-file const SYS_CLOCK"
     );
 }

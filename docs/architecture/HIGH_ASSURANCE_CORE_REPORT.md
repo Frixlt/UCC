@@ -295,8 +295,8 @@ All HA-11 baseline regressions were verified fixed and covered by automated test
 
 ### Handoff to Agent 2 (`uccd`, `ucc-config`, `ucc-dbus`, `ucc-cli`)
 1. **[P1 — `HA09-2`] Wire `TelemetryStore` 3s Watchdog & `ThermalSafetyState` in `uccd`:** `TelemetryStore::evaluate_sensor_watchdog_with`, `ThermalSafetyState`, `CoolingController`, and `PowerThermalController` have 0 references in `crates/uccd/src/`. Wire the 3s watchdog into `uccd`'s telemetry/cooling loop and gate manual fan/pump writes on `ThermalSafetyState`.
-2. **[P2 — `HA09-4`] Harmonize Charging Threshold Bounds & Wire EC Fallback:** Align `uccd/src/backend/dbus_impl.rs:1693,1729`, `uccd/src/backend/charging.rs:1923`, and `ucc-config/src/manager.rs:335-358` to `20..=95` / `20..=100` (`start < end`), and wire `PlatformBackend::set_charge_thresholds` fallback when battery sysfs is absent.
-3. **[P2 — `HA09-5`] Harmonize `SetNVIDIAPowerOffset` Bounds:** Align legacy D-Bus (`ucc-dbus/src/interface.rs:3288`) and sysfs path (`uccd/src/backend/nvml_cache.rs:405`) from `-1000..=1000 W` to `CoreCommand`'s `-50..=100 W`.
+2. **[P2 — `HA09-4`] Harmonize Charging Threshold Bounds & Wire EC Fallback:** Align `crates/uccd/src/backend/dbus_impl.rs:1693,1729`, `crates/uccd/src/backend/charging.rs:1923`, and `crates/ucc-config/src/manager.rs:335-358` to `20..=95` / `20..=100` (`start < end`), and wire `PlatformBackend::set_charge_thresholds` fallback when battery sysfs is absent.
+3. **[P2 — `HA09-5`] Harmonize `SetNVIDIAPowerOffset` Bounds:** Align legacy D-Bus (`crates/ucc-dbus/src/interface.rs:3288`) and sysfs path (`crates/uccd/src/backend/nvml_cache.rs:405`) from `-1000..=1000 W` to `CoreCommand`'s `-50..=100 W`.
 4. **[P3 — `HA-11`] Fractional `tablePump.temp` in `ucc-config`:** `crates/ucc-config/src/import.rs:1029` still uses `require_strict_int` on `tablePump.temp`; align with `ucc-core`'s finite-float rounding (`f64::round()`).
 
 ### Handoff to Agent 3 (Packaging, Windows Preview, Kernel `uwcc-rs`, GUI)

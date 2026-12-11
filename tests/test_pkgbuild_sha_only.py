@@ -485,7 +485,7 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
             ":100644 100644 1111111 2222222 M\tPKGBUILD\n"
             ":100644 100644 3333333 4444444 M\tkernel/uwcc-rs/packaging/arch/PKGBUILD\n"
         )
-        unified_ok = (
+        unified_missing_index = (
             "diff --git a/PKGBUILD b/PKGBUILD\n"
             "--- a/PKGBUILD\n"
             "+++ b/PKGBUILD\n"
@@ -493,6 +493,23 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
             f"-_release_sha256='{SHA_A}'\n"
             f"+_release_sha256='{SHA_B}'\n"
             "diff --git a/kernel/uwcc-rs/packaging/arch/PKGBUILD b/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+            "--- a/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+            "+++ b/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+            "@@ -22 +22 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+        )
+        self.assertFalse(is_pkgbuild_sha_only_diff(name_status, raw_diff, unified_missing_index))
+        unified_ok = (
+            "diff --git a/PKGBUILD b/PKGBUILD\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/PKGBUILD\n"
+            "+++ b/PKGBUILD\n"
+            "@@ -31 +31 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+            "diff --git a/kernel/uwcc-rs/packaging/arch/PKGBUILD b/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+            "index 3333333..4444444 100644\n"
             "--- a/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
             "+++ b/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
             "@@ -22 +22 @@\n"

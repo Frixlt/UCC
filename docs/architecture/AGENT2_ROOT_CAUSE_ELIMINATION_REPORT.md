@@ -76,8 +76,8 @@ Compatibility verified against `origin/ha/agent1-core-v1.2.0` (`95708101`): zero
 | Handoff ID | Priority | Scope | Status | Verification |
 | :--- | :---: | :--- | :---: | :--- |
 | **HA09-2** | P1 | Production wiring of `TelemetryStore` 3s sensor watchdog & `ThermalSafetyState` in `facade.rs`, `cooling.rs`, `orchestrator.rs` (blocks manual fan/WC overrides during `SensorInvalid`/`Emergency`, allows auto-restore) | **CLOSED** | `ha09_2_thermal_watchdog_three_second_escalation_and_recovery` (`m16_facade_and_leases.rs`) |
-| **HA09-4** | P2 | Charging thresholds aligned to `20..=95` / `20..=100` (`start < end`) in `dbus_impl.rs`, `charging.rs`, `ucc-config/src/manager.rs` + `PlatformBackend::set_charge_thresholds` EC fallback with readback & rollback | **CLOSED** | `ucc-config` + `uccd` integration & regression suites PASS |
-| **HA09-5** | P2 | GPU power offset bounds aligned from `-1000..=1000 W` to `-50..=100 W` in `ucc-dbus/src/interface.rs` & `uccd/src/backend/nvml_cache.rs` | **CLOSED** | `rca_arch_guard_ssot_mutation_gateway_and_policy_invariants` + `ucc-dbus`/`uccd` tests PASS |
+| **HA09-4** | P2 | Charging thresholds aligned to `20..=95` / `20..=100` (`start < end`) in `dbus_impl.rs`, `charging.rs`, `crates/ucc-config/src/manager.rs` + `PlatformBackend::set_charge_thresholds` EC fallback with readback & rollback | **CLOSED** | `ucc-config` + `uccd` integration & regression suites PASS |
+| **HA09-5** | P2 | GPU power offset bounds aligned from `-1000..=1000 W` to `-50..=100 W` in `crates/ucc-dbus/src/interface.rs` & `crates/uccd/src/backend/nvml_cache.rs` | **CLOSED** | `rca_arch_guard_ssot_mutation_gateway_and_policy_invariants` + `ucc-dbus`/`uccd` tests PASS |
 | **HA-11** | P3 | Fractional `tablePump.temp` (`f64::round()`, rejecting non-finite) aligned in `crates/ucc-config/src/import.rs` | **CLOSED** | `ha11_merge_tcc_table_pump_accepts_finite_float_temp_and_rejects_non_finite` (`offline_import.rs`) |
 
 ---

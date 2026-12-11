@@ -157,12 +157,13 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
         return False
 
     for section in sections:
+        has_index = bool(section[1])
         has_minus = bool(section[2])
         has_plus = bool(section[3])
         hunk_count = int(section[4])
         change_lines = section[5]
         assert isinstance(change_lines, list)
-        if not (has_minus and has_plus) or hunk_count != 1 or len(change_lines) != 2:
+        if not (has_index and has_minus and has_plus) or hunk_count != 1 or len(change_lines) != 2:
             return False
         if not (change_lines[0].startswith("-") and change_lines[1].startswith("+")):
             return False
