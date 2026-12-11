@@ -816,7 +816,9 @@ impl ConfigManager {
     }
 
     /// Loads settings from `path`. If `path` is corrupted (syntax error, truncated write,
-    /// invalid types) or unreadable, attempts recovery by reading from `<path>.bak` or `<path>.backup`.
+    /// invalid types) or fails with a non-permission I/O error, attempts recovery by reading
+    /// from `<path>.bak` or `<path>.backup`. `ConfigError::PermissionDenied` errors (including
+    /// symlink/reparse-point rejections) are propagated immediately without backup fallback.
     /// Returns `Ok((settings, was_recovered))` where `was_recovered == true` indicates that
     /// the configuration was successfully restored from a backup file.
     pub fn load_with_recovery(path: &Path) -> Result<(UccSettings, bool), ConfigError> {
@@ -824,12 +826,26 @@ impl ConfigManager {
             Ok(settings) => Ok((settings, false)),
             Err(primary_err @ ConfigError::PermissionDenied(_)) => Err(primary_err),
             Err(primary_err) => {
+                let mut backup_perm_err: Option<ConfigError> = None;
                 for bak_path in Self::backup_paths(path) {
-                    if let Ok(settings) = Self::load_from_path(&bak_path) {
-                        return Ok((settings, true));
+                    match Self::load_from_path(&bak_path) {
+                        Ok(settings) => return Ok((settings, true)),
+                        Err(err @ ConfigError::PermissionDenied(_))
+                            if backup_perm_err.is_none() =>
+                        {
+                            backup_perm_err = Some(err);
+                        }
+                        Err(_) => {}
                     }
                 }
-                Err(primary_err)
+                match (&primary_err, backup_perm_err) {
+                    (ConfigError::Io(io_err), Some(perm_err))
+                        if io_err.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        Err(perm_err)
+                    }
+                    _ => Err(primary_err),
+                }
             }
         }
     }

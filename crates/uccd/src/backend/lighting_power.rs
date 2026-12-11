@@ -531,36 +531,29 @@ impl LiveUccdBackend {
         let superseded = start_epoch
             .is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e)
             || expected_seq.is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq);
-        if self.shutdown_wait_expired.load(Ordering::SeqCst)
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || superseded
-        {
-            return KeyboardRollbackOutcome::SupersededOrAborted;
-        }
         if self.is_ec_poisoned() {
             return KeyboardRollbackOutcome::HardwareFailed;
+        }
+        if self.rollback_aborted() || superseded {
+            return KeyboardRollbackOutcome::SupersededOrAborted;
         }
         let blank_kb = self.effective_lid_lighting_policy().0;
         let (ok, blanked_under_lid) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if self.shutdown_wait_expired.load(Ordering::SeqCst)
-                || self.cooler_suspending.load(Ordering::SeqCst)
+            if self.is_ec_poisoned() {
+                return KeyboardRollbackOutcome::HardwareFailed;
+            }
+            if self.rollback_aborted()
                 || expected_seq
                     .is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq)
             {
                 return KeyboardRollbackOutcome::SupersededOrAborted;
             }
-            if self.is_ec_poisoned() {
-                return KeyboardRollbackOutcome::HardwareFailed;
-            }
             self.apply_keyboard_rollback_locked(&mut ctrl, snap, blank_kb)
         };
         if ok && !blanked_under_lid {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_ec_poisoned()
-            {
+            if !self.rollback_aborted() {
                 lb.keyboard_changed();
             }
         }
@@ -1609,20 +1602,27 @@ impl LiveUccdBackend {
         }
         drop(_reconcile_guard);
 
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         if !passive_mode && !blanked_under_lid && !is_superseded() {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
+                && !self.facade.is_profile_journal_blocked()
                 && self.allows_runtime_mutation()
             {
                 lb.keyboard_changed();
             }
         }
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         if let Some(updated) = updated_profile {
             self.emit_profile_changed(&updated);
         }
-        !self.facade.is_profile_journal_blocked()
+        true
     }
 
     pub(super) fn save_custom_keyboard_profile_impl(

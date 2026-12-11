@@ -3390,6 +3390,10 @@ impl LiveUccdBackend {
             let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
             self.cooler_suspending.store(true, Ordering::SeqCst);
             self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+            let _ = self
+                .facade
+                .arbiter()
+                .engage_p0_fence(ucc_contracts::OwnershipState::Revoking(0));
         }
         self.platform.reset_deadman_lease();
         self.lock_mutex(&self.cooler_controller)
@@ -3765,10 +3769,15 @@ impl LiveUccdBackend {
                     {
                         self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
                     }
-                    self.hardware_activation_pending
-                        .store(false, Ordering::SeqCst);
-                    *act_pending = false;
-                    act_cvar.notify_all();
+                    if self.facade.state_store().load().observed.lifecycle
+                        != ucc_contracts::LifecycleState::Starting
+                        || self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                    {
+                        self.hardware_activation_pending
+                            .store(false, Ordering::SeqCst);
+                        *act_pending = false;
+                        act_cvar.notify_all();
+                    }
                     true
                 }
             };
