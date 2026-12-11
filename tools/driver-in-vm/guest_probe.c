@@ -359,8 +359,8 @@ static void test_ioctl_ec_smrw_pwup_wmi_gpu_mux(void)
 	uint8_t val = 0;
 	struct uwcc_ec_reg reg;
 	struct uwcc_smrw smrw;
-	struct uwcc_pwup pwup;
-	struct uwcc_gpu_power gp;
+	struct uwcc_pwup pwup = {0};
+	struct uwcc_gpu_power gp = {0};
 	struct uwcc_mux_state mux;
 	struct uwcc_wmi_event ev1 = {0}, ev2 = {0};
 	struct pollfd pfd;

@@ -640,9 +640,8 @@ class CausalVmRestoreTests(unittest.TestCase):
             mod_root = td_path / "mods"
             mod_root.mkdir()
             (mod_root / "modules.dep").write_text(f"{evil_mod}:\n", encoding="utf-8")
-            resolved = RUNNER.resolve_wmi_module_path("6.12.0-test", (mod_root,))
-            self.assertNotEqual(resolved, evil_mod)
-            self.assertTrue(resolved.is_relative_to(mod_root))
+            with self.assertRaises(FileNotFoundError):
+                RUNNER.resolve_wmi_module_path("6.12.0-test", (mod_root,))
 
 
 
@@ -670,6 +669,44 @@ class CausalVmRestoreTests(unittest.TestCase):
 
             resolved = RUNNER.resolve_wmi_module_path("6.12.0-test", module_roots=(mod_root,))
             self.assertEqual(resolved, valid_wmi)
+
+
+
+    def test_resolve_wmi_module_path_fails_closed_on_fallback_symlink_escape(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+            secret = outside / "secret.zst"
+            secret.write_bytes(b"secret")
+
+            mod_root = base / "modules" / "6.12.0-test"
+            wmi_dir = mod_root / "kernel" / "drivers" / "platform" / "wmi"
+            wmi_dir.mkdir(parents=True)
+            (wmi_dir / "wmi.ko.zst").symlink_to(secret)
+
+            with self.assertRaises(FileNotFoundError):
+                RUNNER.resolve_wmi_module_path("6.12.0-test", module_roots=(mod_root,))
+
+    def test_validate_kver_rejects_dot_and_traversal(self) -> None:
+        for bad in (".", "..", "../6.12.0", "6.12.0/../x", "6.12/0", "", "-6.12.0"):
+            with self.assertRaises(ValueError):
+                RUNNER._validate_kver(bad)
+            with self.assertRaises(ValueError):
+                RUNNER.resolve_wmi_module_path(bad, module_roots=None)
+        RUNNER._validate_kver("6.12.0-arch1-1")
+
+    def test_parse_and_verify_observer_log_rejects_oversized_file(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            big = pathlib.Path(tmp) / "obs.log"
+            with big.open("wb") as fh:
+                fh.truncate(RUNNER.MAX_OBS_LOG_BYTES + 1)
+            with self.assertRaisesRegex(RuntimeError, "safety bound"):
+                RUNNER.parse_and_verify_observer_log(big)
 
 
 if __name__ == "__main__":

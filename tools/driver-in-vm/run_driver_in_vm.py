@@ -35,7 +35,12 @@ EXPECTED_GUEST_TESTS = (
     "pm_suspend_resume_restore",
     "f14_non_boost_and_tcc_no_deadman",
 )
-KVER_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+KVER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+
+
+def _validate_kver(kver: str) -> None:
+    if not isinstance(kver, str) or not KVER_RE.fullmatch(kver) or ".." in kver:
+        raise ValueError(f"invalid kernel version string: {kver!r}")
 
 OBS_LINE_RE = re.compile(r"^UWCC_OBS:([A-Z]) ([0-9A-F]{4}) ([0-9A-F]{4})$")
 MAX_TIMEOUT_SECS = 600
@@ -612,7 +617,12 @@ def parse_and_verify_observer_log(
     obs_path: pathlib.Path,
     guest_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    raw_lines = [ln.strip() for ln in obs_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    with obs_path.open("rb") as fh:
+        raw = fh.read(MAX_OBS_LOG_BYTES + 1)
+    if len(raw) > MAX_OBS_LOG_BYTES:
+        raise RuntimeError(f"observer log exceeds safety bound ({MAX_OBS_LOG_BYTES} bytes)")
+    text = raw.decode("utf-8", errors="replace")
+    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     events: list[dict[str, str]] = []
     for ln in raw_lines:
         m = OBS_LINE_RE.match(ln)
@@ -743,8 +753,7 @@ def check_dmesg_and_serial_tail(serial_out: str) -> str:
 
 def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
     kver = args.kver
-    if not KVER_RE.fullmatch(kver) or ".." in kver:
-        raise ValueError(f"invalid kernel version string: {kver!r}")
+    _validate_kver(kver)
     if (
         isinstance(args.timeout, bool)
         or not isinstance(args.timeout, int)
@@ -1143,6 +1152,8 @@ def resolve_wmi_module_path(
     module_roots: tuple[pathlib.Path, ...] | None = None,
 ) -> pathlib.Path:
     """Resolve host wmi.ko(.zst|.xz|.gz|) across Arch (platform/wmi) and Ubuntu/LTS (platform/x86)."""
+    if module_roots is None:
+        _validate_kver(kver)
     roots = (
         module_roots
         if module_roots is not None
@@ -1190,7 +1201,10 @@ def resolve_wmi_module_path(
                 candidates.append((root / subdir / f"wmi.ko{suffix}", root_real))
     if not candidates:
         raise FileNotFoundError(f"no module roots provided for kernel {kver}")
-    return next((p for p, root_real in candidates if _contained_file(p, root_real)), candidates[0][0])
+    for p, root_real in candidates:
+        if _contained_file(p, root_real):
+            return p
+    raise FileNotFoundError(f"contained wmi kernel module not found for kernel {kver}")
 
 
 def decompress_kernel_module(mod_path: pathlib.Path) -> bytes:

@@ -2198,6 +2198,7 @@ fn r2_round22_clock_hygiene_rejects_fn_items_const_static_and_qualified_default(
     ];
     for (name, body) in cases {
         let dir = TempDir::new().unwrap();
+        seed_all_clock_targets_clean(dir.path());
         write_file(
             dir.path(),
             "crates/uccd/src/worker.rs",
@@ -2205,8 +2206,119 @@ fn r2_round22_clock_hygiene_rejects_fn_items_const_static_and_qualified_default(
         );
         let report = check_clock_hygiene(dir.path());
         assert!(
+            report.error.is_none(),
+            "unexpected error for case {name}: {:?}",
+            report.error
+        );
+        assert!(
             !report.violations.is_empty(),
             "expected CLOCK_HYGIENE violation for case {name}: {body}"
         );
     }
+}
+
+#[test]
+fn r2_round23_clock_hygiene_handles_multiline_as_parens_typed_exprs_and_fn_params() {
+    let cases = [
+        (
+            "multiline_as_default_let",
+            "pub fn f() { let c = <RealClock as\nDefault>::default(); let _ = c.now(); }",
+        ),
+        (
+            "tab_as_default_let",
+            "pub fn f() { let c = <RealClock\tas\tDefault>::default(); let _ = c.now(); }",
+        ),
+        (
+            "paren_self_ty_default_let",
+            "pub fn f() { let c = <(RealClock) as Default>::default(); let _ = c.now(); }",
+        ),
+        (
+            "paren_ufcs_clock_now",
+            "pub fn f(c: &RealClock) { let _ = <(RealClock) as Clock>::now(c); }",
+        ),
+        (
+            "paren_type_ann_let",
+            "pub fn f() { let c: (RealClock) = Default::default(); let _ = c.now(); }",
+        ),
+        (
+            "typed_aliased_default_let",
+            "pub fn f() { let c: RealClock = D::default(); let _ = c.now(); }",
+        ),
+        (
+            "typed_block_expr_let",
+            "pub fn f() { let c: RealClock = { RealClock }; let _ = c.now(); }",
+        ),
+        (
+            "fn_param_value",
+            "pub fn f(c: RealClock) { let _ = c.now(); }",
+        ),
+        (
+            "fn_param_ref",
+            "pub fn f(c: &RealClock) { let _ = c.now(); }",
+        ),
+        (
+            "closure_param_typed",
+            "pub fn f() { let g = |c: RealClock| c.now(); let _ = g; }",
+        ),
+    ];
+    for (name, body) in cases {
+        let dir = TempDir::new().unwrap();
+        seed_all_clock_targets_clean(dir.path());
+        write_file(
+            dir.path(),
+            "crates/uccd/src/worker.rs",
+            &format!("use ucc_hardware::traits::{{Clock, RealClock}};\n{body}\n"),
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(
+            report.error.is_none(),
+            "unexpected error for case {name}: {:?}",
+            report.error
+        );
+        assert!(
+            !report.violations.is_empty(),
+            "expected CLOCK_HYGIENE violation for case {name}: {body}"
+        );
+    }
+}
+
+#[test]
+fn r2_round23_workspace_glob_char_class_and_container_dir_exclude() {
+    let dir = TempDir::new().unwrap();
+    // Workspace with member char-class glob `crates/pkg-[12]` and container-dir exclude `crates/exp-*`
+    // where `crates/exp-a` has no Cargo.toml, only `crates/exp-a/nested/Cargo.toml`.
+    write_file(
+        dir.path(),
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/pkg-[12]", "crates/exp-*/nested"]
+exclude = ["crates/exp-*"]
+"#,
+    );
+    write_file(
+        dir.path(),
+        "crates/pkg-1/Cargo.toml",
+        "[package]\nname = \"pkg-1\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/pkg-2/Cargo.toml",
+        "[package]\nname = \"pkg-2\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/pkg-3/Cargo.toml",
+        "[package]\nname = \"pkg-3\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/exp-a/nested/Cargo.toml",
+        "[package]\nname = \"exp-nested\"\n",
+    );
+    let report = run_baseline_check(dir.path());
+    assert_eq!(
+        report.workspace_crates, 2,
+        "expected pkg-1 and pkg-2 only (pkg-3 excluded by [12], exp-a/nested excluded by container glob exp-*); errors: {:?}",
+        report.errors
+    );
 }
