@@ -1162,27 +1162,10 @@ impl LiveUccdBackend {
             .effective;
         let phase1_pd_rev = self.power_devices.revision();
         let pre_phase1_cpu_seq = self.cpu_write_seq.load(Ordering::SeqCst);
-        let resolve_cpu_baselines = |entries: Vec<(std::path::PathBuf, String)>| {
-            let mut inflight = self.lock_mutex(&self.in_flight_cpu_baselines);
-            entries
-                .into_iter()
-                .map(|(path, prev)| {
-                    let baseline = if let Some((_, _, earliest)) =
-                        inflight.iter().find(|(_, p, _)| p == &path)
-                    {
-                        earliest.clone()
-                    } else {
-                        inflight.push((tx_id, path.clone(), prev.clone()));
-                        prev
-                    };
-                    (path, baseline)
-                })
-                .collect::<Vec<_>>()
-        };
-        let cpu_res = match self.apply_cpu_settings_deferred_rollback(profile) {
+        let cpu_res = match self.apply_cpu_settings_deferred_rollback(profile, Some(tx_id)) {
             Ok(res) => res,
             Err((err, partial_rb)) => {
-                undo.cpu_rollback = resolve_cpu_baselines(partial_rb);
+                undo.cpu_rollback = partial_rb;
                 warn!(
                     profile_id = %profile.id,
                     error = %err,
@@ -1207,7 +1190,7 @@ impl LiveUccdBackend {
                 return ApplyOutcome::Failed;
             }
         };
-        undo.cpu_rollback = resolve_cpu_baselines(cpu_res.rollback);
+        undo.cpu_rollback = cpu_res.rollback;
         let mut cpu_fully_applied = cpu_res.fully_applied;
         let post_phase1_cpu_seq = pre_phase1_cpu_seq.wrapping_add(cpu_res.own_write_seq_bumps);
 
@@ -2389,17 +2372,17 @@ impl LiveUccdBackend {
                 return outcome;
             }
             if self.cpu_write_seq.load(Ordering::SeqCst) != post_phase1_cpu_seq {
-                match self.apply_cpu_settings_deferred_rollback(profile) {
+                match self.apply_cpu_settings_deferred_rollback(profile, Some(tx_id)) {
                     Ok(res) => {
                         cpu_fully_applied = res.fully_applied;
-                        for (path, prev) in resolve_cpu_baselines(res.rollback) {
+                        for (path, prev) in res.rollback {
                             if !undo.cpu_rollback.iter().any(|(p, _)| p == &path) {
                                 undo.cpu_rollback.push((path, prev));
                             }
                         }
                     }
                     Err((err, partial_rb)) => {
-                        for (path, prev) in resolve_cpu_baselines(partial_rb) {
+                        for (path, prev) in partial_rb {
                             if !undo.cpu_rollback.iter().any(|(p, _)| p == &path) {
                                 undo.cpu_rollback.push((path, prev));
                             }
@@ -3451,6 +3434,10 @@ impl LiveUccdBackend {
                     .unwrap_or_default(),
             });
             self.prune_managed_in_flight_charging_baselines(committed_profile, tx_id);
+            {
+                let mut inflight = self.lock_mutex(&self.in_flight_cpu_baselines);
+                inflight.retain(|(id, _, _)| *id == tx_id);
+            }
             if undo.wrote_odm || rewrote_odm_in_phase3 {
                 self.invalidate_nvml_power_caches();
             }

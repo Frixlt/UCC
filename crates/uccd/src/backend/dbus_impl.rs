@@ -444,6 +444,16 @@ impl LiveUccdBackend {
     }
 }
 
+struct TempFanCurvesReconcileGuard<'a>(&'a LiveUccdBackend);
+
+impl Drop for TempFanCurvesReconcileGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.facade.needs_temp_fan_curves_reconcile() {
+            self.0.notify_power_event();
+        }
+    }
+}
+
 impl UccdBackend for LiveUccdBackend {
     fn get_device_name(&self) -> String {
         self.get_device_name_impl()
@@ -1176,6 +1186,7 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
         for _ in 0..3 {
             if self.facade.active_temp_profile_lease_target().is_some() {
                 return false;
@@ -1201,23 +1212,10 @@ impl UccdBackend for LiveUccdBackend {
                 // By contract (daemon_concurrency_and_faults stress_2/stress_5): a superseded
                 // profile switch that reconciled cleanly to the newer committed profile returns
                 // true rather than surfacing a spurious error to clients.
-                ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => {
-                    if self.facade.needs_temp_fan_curves_reconcile() {
-                        self.notify_power_event();
-                    }
-                    return true;
-                }
+                ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => return true,
                 ApplyOutcome::StaleRevision => continue,
-                ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
-                    if self.facade.needs_temp_fan_curves_reconcile() {
-                        self.notify_power_event();
-                    }
-                    return false;
-                }
+                ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return false,
             }
-        }
-        if self.facade.needs_temp_fan_curves_reconcile() {
-            self.notify_power_event();
         }
         false
     }
@@ -1249,6 +1247,7 @@ impl UccdBackend for LiveUccdBackend {
         if self.facade.active_temp_profile_lease_target().is_some() {
             return false;
         }
+        let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
         let initial_state = self.get_power_state();
         match self.apply_profile_internal(
             &profile,
@@ -1261,16 +1260,8 @@ impl UccdBackend for LiveUccdBackend {
         ) {
             // By contract (daemon_concurrency_and_faults stress_2/stress_5): clean superseded
             // reconciliation succeeds rather than erroring.
-            ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => {
-                if self.facade.needs_temp_fan_curves_reconcile() {
-                    self.notify_power_event();
-                }
-                true
-            }
+            ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => true,
             ApplyOutcome::StaleRevision | ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
-                if self.facade.needs_temp_fan_curves_reconcile() {
-                    self.notify_power_event();
-                }
                 false
             }
         }
@@ -1580,6 +1571,7 @@ impl UccdBackend for LiveUccdBackend {
                 }
                 return cleared && !self.facade.is_profile_journal_blocked();
             }
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             for _ in 0..3 {
                 let resolved = {
                     let s = self.read_rw(&self.settings);
@@ -1604,21 +1596,11 @@ impl UccdBackend for LiveUccdBackend {
                         Some(&prof),
                         TempProfileOp::Clear,
                     ) {
-                        ApplyOutcome::Committed => {
-                            if self.facade.needs_temp_fan_curves_reconcile() {
-                                self.notify_power_event();
-                            }
-                            return true;
-                        }
+                        ApplyOutcome::Committed => return true,
                         ApplyOutcome::StaleRevision => continue,
                         ApplyOutcome::SupersededReconciled
                         | ApplyOutcome::Failed
-                        | ApplyOutcome::OutcomeUnknown => {
-                            if self.facade.needs_temp_fan_curves_reconcile() {
-                                self.notify_power_event();
-                            }
-                            return false;
-                        }
+                        | ApplyOutcome::OutcomeUnknown => return false,
                     }
                 } else {
                     let updated = self
@@ -1691,6 +1673,7 @@ impl UccdBackend for LiveUccdBackend {
             if deserializer.end().is_err() {
                 return false;
             }
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             for _ in 0..3 {
                 let mut updates: Vec<(String, String)> = Vec::with_capacity(map.len());
                 let mut resolved_profiles: Vec<(String, UccProfile)> =
@@ -1741,21 +1724,11 @@ impl UccdBackend for LiveUccdBackend {
                         Some(&active_prof),
                         TempProfileOp::Clear,
                     ) {
-                        ApplyOutcome::Committed => {
-                            if self.facade.needs_temp_fan_curves_reconcile() {
-                                self.notify_power_event();
-                            }
-                            return true;
-                        }
+                        ApplyOutcome::Committed => return true,
                         ApplyOutcome::StaleRevision => continue,
                         ApplyOutcome::SupersededReconciled
                         | ApplyOutcome::Failed
-                        | ApplyOutcome::OutcomeUnknown => {
-                            if self.facade.needs_temp_fan_curves_reconcile() {
-                                self.notify_power_event();
-                            }
-                            return false;
-                        }
+                        | ApplyOutcome::OutcomeUnknown => return false,
                     }
                 } else {
                     let updated = self
@@ -3786,6 +3759,7 @@ impl LiveUccdBackend {
                 }
                 return applied;
             }
+            let _temp_fan_reconcile_guard = TempFanCurvesReconcileGuard(self);
             for _ in 0..3 {
                 if !from_lease && self.facade.active_temp_profile_lease_target().is_some() {
                     return false;
@@ -3811,25 +3785,12 @@ impl LiveUccdBackend {
                     },
                     allow_during_resume,
                 ) {
-                    ApplyOutcome::Committed => {
-                        if self.facade.needs_temp_fan_curves_reconcile() {
-                            self.notify_power_event();
-                        }
-                        return true;
-                    }
+                    ApplyOutcome::Committed => return true,
                     ApplyOutcome::SupersededReconciled
                     | ApplyOutcome::Failed
-                    | ApplyOutcome::OutcomeUnknown => {
-                        if self.facade.needs_temp_fan_curves_reconcile() {
-                            self.notify_power_event();
-                        }
-                        return false;
-                    }
+                    | ApplyOutcome::OutcomeUnknown => return false,
                     ApplyOutcome::StaleRevision => continue,
                 }
-            }
-            if self.facade.needs_temp_fan_curves_reconcile() {
-                self.notify_power_event();
             }
             false
         };

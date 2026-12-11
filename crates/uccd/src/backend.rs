@@ -606,6 +606,7 @@ pub struct LiveUccdBackend {
     /// compaction so compaction can never race with a concurrent `NotStarted` intent write (`#57`).
     /// Tuple state: `(in_flight_or_unresolved_txs, journal_dir_ready)`.
     pub(super) tx_journal_io_lock: Mutex<(usize, bool)>,
+    pub(super) startup_tx_journal_recovered: AtomicBool,
     pub(super) p0_shutdown_done: AtomicBool,
     pub(super) p0_shutdown_in_progress: AtomicBool,
     pub(super) p0_suspend_handed_off: Arc<AtomicBool>,
@@ -1061,6 +1062,9 @@ impl LiveUccdBackend {
             tx_journal,
             next_journal_tx_id: AtomicU64::new(seed_tx_id),
             tx_journal_io_lock: Mutex::new((0, false)),
+            startup_tx_journal_recovered: AtomicBool::new(
+                !defer_startup_journal_compact || ucc_config::is_read_only_preview(),
+            ),
             p0_shutdown_done: AtomicBool::new(false),
             p0_shutdown_in_progress: AtomicBool::new(false),
             p0_suspend_handed_off: Arc::new(AtomicBool::new(false)),
@@ -2916,74 +2920,7 @@ impl LiveUccdBackend {
         if should_abort() {
             return;
         }
-        if !ucc_config::is_read_only_preview() && !self.facade.is_profile_journal_blocked() {
-            let mut mark_journal_blocked = false;
-            {
-                let mut io_guard = self.lock_mutex(&self.tx_journal_io_lock);
-                if io_guard.0 == 0 {
-                    let parent_ok = if !io_guard.1 {
-                        match self.ensure_tx_journal_parent_dir() {
-                            Ok(()) => {
-                                io_guard.1 = true;
-                                true
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    %err,
-                                    "Skipping startup TxJournal recovery/compaction: parent directory verification failed"
-                                );
-                                false
-                            }
-                        }
-                    } else {
-                        true
-                    };
-                    if parent_ok {
-                        match self.tx_journal.replay_and_recover() {
-                            Ok(r) => {
-                                self.next_journal_tx_id.fetch_max(
-                                    r.max_tx_id.saturating_add(1).max(1),
-                                    Ordering::SeqCst,
-                                );
-                                if !r.unresolved_tx_ids.is_empty() {
-                                    tracing::warn!(
-                                        unresolved_tx_ids = ?r.unresolved_tx_ids,
-                                        current_boot_tx_ids = ?r.unresolved_current_boot_tx_ids,
-                                        prior_boot_tx_ids = ?r.unresolved_prior_boot_tx_ids,
-                                        "TxJournal replay on activation found unresolved transactions; latching fail-closed"
-                                    );
-                                    mark_journal_blocked = true;
-                                } else if std::fs::symlink_metadata(self.tx_journal.path())
-                                    .map(|m| {
-                                        m.is_file()
-                                            && m.len() as usize
-                                                >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2
-                                    })
-                                    .unwrap_or(false)
-                                {
-                                    if let Err(err) = self.tx_journal.compact(&[]) {
-                                        tracing::warn!(
-                                            %err,
-                                            "TxJournal compact failed at half-capacity threshold"
-                                        );
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    %err,
-                                    "TxJournal replay_and_recover failed on activation; latching fail-closed"
-                                );
-                                mark_journal_blocked = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if mark_journal_blocked {
-                self.facade.mark_journal_durability_unknown();
-            }
-        }
+        self.ensure_startup_tx_journal_recovered();
         self.hardware_activated.store(true, Ordering::SeqCst);
         self.capture_initial_cpu_defaults();
         self.capture_initial_tdp_defaults();
@@ -3312,6 +3249,98 @@ impl LiveUccdBackend {
     }
 
     /// Creates the parent directory of `tx_journal` atomically with mode `0o700` on Unix (`R3-P3-01`).
+    /// Runs deferred startup `TxJournal` parent verification, replay, `next_journal_tx_id`
+    /// seeding, fail-closed latching, and half-capacity compaction exactly once after exclusive
+    /// ownership is established (invoked from `activate_hardware()` and early-resume fallback).
+    pub(super) fn ensure_startup_tx_journal_recovered(&self) {
+        if ucc_config::is_read_only_preview()
+            || self.startup_tx_journal_recovered.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let mut mark_journal_blocked = false;
+        {
+            let mut io_guard = self.lock_mutex(&self.tx_journal_io_lock);
+            if self.startup_tx_journal_recovered.load(Ordering::Acquire) {
+                return;
+            }
+            if io_guard.0 == 0 {
+                let parent_ok = if !io_guard.1 {
+                    match self.ensure_tx_journal_parent_dir() {
+                        Ok(()) => {
+                            io_guard.1 = true;
+                            true
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                %err,
+                                "Startup TxJournal parent directory verification failed; latching fail-closed"
+                            );
+                            mark_journal_blocked = true;
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if parent_ok {
+                    match self.tx_journal.replay_and_recover() {
+                        Ok(r) => {
+                            match r.max_tx_id.checked_add(1) {
+                                Some(next) => {
+                                    self.next_journal_tx_id
+                                        .fetch_max(next.max(1), Ordering::SeqCst);
+                                }
+                                None => {
+                                    tracing::warn!(
+                                        "TxJournal tx_id space exhausted on activation; latching fail-closed"
+                                    );
+                                    mark_journal_blocked = true;
+                                }
+                            }
+                            if !r.unresolved_tx_ids.is_empty() {
+                                tracing::warn!(
+                                    unresolved_tx_ids = ?r.unresolved_tx_ids,
+                                    current_boot_tx_ids = ?r.unresolved_current_boot_tx_ids,
+                                    prior_boot_tx_ids = ?r.unresolved_prior_boot_tx_ids,
+                                    "TxJournal replay on activation found unresolved transactions; latching fail-closed"
+                                );
+                                mark_journal_blocked = true;
+                            } else if !mark_journal_blocked
+                                && std::fs::symlink_metadata(self.tx_journal.path())
+                                    .map(|m| {
+                                        m.is_file()
+                                            && m.len() as usize
+                                                >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2
+                                    })
+                                    .unwrap_or(false)
+                            {
+                                if let Err(err) = self.tx_journal.compact(&[]) {
+                                    tracing::warn!(
+                                        %err,
+                                        "TxJournal compact failed at half-capacity threshold"
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                %err,
+                                "TxJournal replay_and_recover failed on activation; latching fail-closed"
+                            );
+                            mark_journal_blocked = true;
+                        }
+                    }
+                }
+                self.startup_tx_journal_recovered
+                    .store(true, Ordering::Release);
+            }
+        }
+        if mark_journal_blocked {
+            self.facade.mark_journal_durability_unknown();
+        }
+    }
+
     pub(super) fn ensure_tx_journal_parent_dir(&self) -> std::io::Result<()> {
         let Some(parent) = self.tx_journal.path().parent() else {
             return Ok(());
@@ -3918,6 +3947,14 @@ impl LiveUccdBackend {
         }
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(false);
+        if !self.was_hardware_activated()
+            && !ucc_config::is_read_only_preview()
+            && !self.is_vendor_unsupported()
+            && !self.write_aborted_by_shutdown()
+            && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+        {
+            self.ensure_startup_tx_journal_recovered();
+        }
         let deferred_cooler_replay = self.water_cooler_enabled.load(Ordering::SeqCst)
             && !self.facade.is_profile_journal_blocked();
         self.clear_lightbar_recovery();

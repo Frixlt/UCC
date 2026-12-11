@@ -1573,7 +1573,9 @@ impl LiveUccdBackend {
     }
 
     fn current_wc_control_temp_c(&self) -> i32 {
-        if self.facade.is_manual_thermal_override_blocked() {
+        if self.facade.is_manual_thermal_override_blocked()
+            || self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+        {
             return 0;
         }
         let (has_tick, fallback_auto, primary_cpu_unreadable, tick_temp) = {

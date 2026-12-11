@@ -298,12 +298,35 @@ impl LiveUccdBackend {
         (gov_ok, gov_skipped, epp_ok, epp_skipped)
     }
 
+    fn record_in_flight_cpu_baseline(
+        &self,
+        tx_id: Option<u64>,
+        path: &Path,
+        observed_prev: &str,
+    ) -> String {
+        let Some(tx_id) = tx_id else {
+            return observed_prev.to_string();
+        };
+        let mut inflight = self.lock_mutex(&self.in_flight_cpu_baselines);
+        let baseline = inflight
+            .iter()
+            .filter(|(_, p, _)| p == path)
+            .min_by_key(|(id, _, _)| *id)
+            .map(|(_, _, prev)| prev.clone())
+            .unwrap_or_else(|| observed_prev.to_string());
+        if !inflight.iter().any(|(id, p, _)| *id == tx_id && p == path) {
+            inflight.push((tx_id, path.to_path_buf(), baseline.clone()));
+        }
+        baseline
+    }
+
     fn write_cpu_with_rollback_checked(
         &self,
         path: &Path,
         val: &str,
         rollback: &mut Vec<(PathBuf, String)>,
         allow_during_shutdown_rollback: bool,
+        tx_id: Option<u64>,
     ) -> Result<(), String> {
         let write_aborted = || {
             self.rollback_aborted()
@@ -322,10 +345,11 @@ impl LiveUccdBackend {
         if write_aborted() {
             return Err("Shutdown or suspend in progress".to_string());
         }
+        let baseline = self.record_in_flight_cpu_baseline(tx_id, path, prev.trim());
         self.sysfs
             .write(path, val)
             .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
-        rollback.push((path.to_path_buf(), prev.trim().to_string()));
+        rollback.push((path.to_path_buf(), baseline));
         Ok(())
     }
 
@@ -336,6 +360,7 @@ impl LiveUccdBackend {
         val: &str,
         rollback: &mut Vec<(PathBuf, String)>,
         allow_during_shutdown_rollback: bool,
+        tx_id: Option<u64>,
     ) -> Result<(), String> {
         if prev_trimmed == val.trim() {
             return Ok(());
@@ -345,17 +370,79 @@ impl LiveUccdBackend {
         {
             return Err("Shutdown or suspend in progress".to_string());
         }
+        let baseline = self.record_in_flight_cpu_baseline(tx_id, path, prev_trimmed);
         self.sysfs
             .write(path, val)
             .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
-        rollback.push((path.to_path_buf(), prev_trimmed.to_string()));
+        rollback.push((path.to_path_buf(), baseline));
         Ok(())
     }
 
     #[must_use]
     pub(super) fn rollback_cpu_writes(&self, writes: Vec<(PathBuf, String)>) -> bool {
         let mut ok = true;
-        let mut ordered: Vec<(PathBuf, String)> = writes.into_iter().rev().collect();
+        let apply_one = |path: PathBuf, prev: String, ok: &mut bool| -> bool {
+            if self.rollback_aborted() {
+                return false;
+            }
+            let is_epp =
+                path.file_name().and_then(|n| n.to_str()) == Some("energy_performance_preference");
+            if is_epp
+                && self
+                    .sysfs
+                    .read(&path)
+                    .is_ok_and(|cur| cur.trim() == prev.trim())
+            {
+                return true;
+            }
+            if self.rollback_aborted() {
+                return false;
+            }
+            self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
+            let write_res = self.sysfs.write(&path, &prev);
+            self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
+            if let Err(e) = write_res {
+                let is_ebusy = is_ebusy_error(&e);
+                let gov_is_performance = is_epp
+                    && path
+                        .parent()
+                        .and_then(|cpufreq| self.sysfs.read(&cpufreq.join("scaling_governor")).ok())
+                        .is_some_and(|g| g.trim() == "performance");
+                if is_epp && is_ebusy && gov_is_performance {
+                    debug!(
+                        "Ignoring EBUSY while rolling back CPU EPP node {} under performance governor",
+                        path.display()
+                    );
+                } else {
+                    warn!("Failed rolling back CPU sysfs node {}: {e}", path.display());
+                    *ok = false;
+                }
+            } else if let Ok(actual) = self.sysfs.read(&path) {
+                if actual.trim() != prev.trim() {
+                    warn!(
+                        "CPU sysfs readback mismatch on {}: expected '{}', got '{}'",
+                        path.display(),
+                        prev.trim(),
+                        actual.trim()
+                    );
+                    *ok = false;
+                }
+            }
+            true
+        };
+
+        // Restore offlined CPUs first so their `cpufreq/scaling_{min,max}_freq` sysfs nodes
+        // exist before we read live bounds to order min/max frequency rollbacks.
+        let (online_up, mut ordered): (Vec<_>, Vec<_>) =
+            writes.into_iter().rev().partition(|(path, prev)| {
+                path.file_name().and_then(|n| n.to_str()) == Some("online") && prev.trim() == "1"
+            });
+        for (path, prev) in online_up {
+            if !apply_one(path, prev, &mut ok) {
+                return false;
+            }
+        }
+
         // Determine safe per-CPU `(scaling_min_freq, scaling_max_freq)` rollback order using
         // live sysfs bounds so restoring a lower `max` or higher `min` never trips `EINVAL`/clamp.
         let mut freq_targets: std::collections::HashMap<PathBuf, (Option<u64>, Option<u64>)> =
@@ -398,13 +485,12 @@ impl LiveUccdBackend {
             };
             min_first_by_dir.insert(dir, min_first);
         }
-        ordered.sort_by_key(|(path, prev)| {
+        ordered.sort_by_key(|(path, _)| {
             let min_first = path
                 .parent()
                 .and_then(|p| min_first_by_dir.get(p).copied())
                 .unwrap_or(false);
             match path.file_name().and_then(|n| n.to_str()) {
-                Some("online") if prev.trim() == "1" => (0u8, 0u8),
                 Some("scaling_governor") => (1u8, 0u8),
                 Some("scaling_min_freq") => (1u8, if min_first { 1u8 } else { 2u8 }),
                 Some("scaling_max_freq") => (1u8, if min_first { 2u8 } else { 1u8 }),
@@ -414,51 +500,8 @@ impl LiveUccdBackend {
             }
         });
         for (path, prev) in ordered {
-            if self.rollback_aborted() {
+            if !apply_one(path, prev, &mut ok) {
                 return false;
-            }
-            let is_epp =
-                path.file_name().and_then(|n| n.to_str()) == Some("energy_performance_preference");
-            if is_epp
-                && self
-                    .sysfs
-                    .read(&path)
-                    .is_ok_and(|cur| cur.trim() == prev.trim())
-            {
-                continue;
-            }
-            if self.rollback_aborted() {
-                return false;
-            }
-            self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
-            let write_res = self.sysfs.write(&path, &prev);
-            self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
-            if let Err(e) = write_res {
-                let is_ebusy = is_ebusy_error(&e);
-                let gov_is_performance = is_epp
-                    && path
-                        .parent()
-                        .and_then(|cpufreq| self.sysfs.read(&cpufreq.join("scaling_governor")).ok())
-                        .is_some_and(|g| g.trim() == "performance");
-                if is_epp && is_ebusy && gov_is_performance {
-                    debug!(
-                        "Ignoring EBUSY while rolling back CPU EPP node {} under performance governor",
-                        path.display()
-                    );
-                } else {
-                    warn!("Failed rolling back CPU sysfs node {}: {e}", path.display());
-                    ok = false;
-                }
-            } else if let Ok(actual) = self.sysfs.read(&path) {
-                if actual.trim() != prev.trim() {
-                    warn!(
-                        "CPU sysfs readback mismatch on {}: expected '{}', got '{}'",
-                        path.display(),
-                        prev.trim(),
-                        actual.trim()
-                    );
-                    ok = false;
-                }
             }
         }
         ok
@@ -476,7 +519,7 @@ impl LiveUccdBackend {
         profile: &UccProfile,
         allow_during_shutdown_rollback: bool,
     ) -> Result<CpuApplyResult, String> {
-        self.apply_cpu_settings_inner(profile, true, true, allow_during_shutdown_rollback)
+        self.apply_cpu_settings_inner(profile, true, true, allow_during_shutdown_rollback, None)
             .map_err(|(err, _)| err)
     }
 
@@ -486,8 +529,9 @@ impl LiveUccdBackend {
     pub(super) fn apply_cpu_settings_deferred_rollback(
         &self,
         profile: &UccProfile,
+        tx_id: Option<u64>,
     ) -> Result<CpuApplyResult, (String, Vec<(PathBuf, String)>)> {
-        self.apply_cpu_settings_inner(profile, true, false, false)
+        self.apply_cpu_settings_inner(profile, true, false, false, tx_id)
     }
 
     fn apply_cpu_settings_inner(
@@ -496,6 +540,7 @@ impl LiveUccdBackend {
         reset_reapply_attempts: bool,
         rollback_internally_on_err: bool,
         allow_during_shutdown_rollback: bool,
+        tx_id: Option<u64>,
     ) -> Result<CpuApplyResult, (String, Vec<(PathBuf, String)>)> {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return Ok(CpuApplyResult {
@@ -582,6 +627,7 @@ impl LiveUccdBackend {
                             "1",
                             &mut rollback,
                             allow_during_shutdown_rollback,
+                            tx_id,
                         )?;
                     }
                 }
@@ -595,6 +641,7 @@ impl LiveUccdBackend {
                     if cpu.no_turbo { "1" } else { "0" },
                     &mut rollback,
                     allow_during_shutdown_rollback,
+                    tx_id,
                 )?;
             }
             let amd_boost_path = cpu_root.join("cpufreq/boost");
@@ -604,6 +651,7 @@ impl LiveUccdBackend {
                     if cpu.no_turbo { "0" } else { "1" },
                     &mut rollback,
                     allow_during_shutdown_rollback,
+                    tx_id,
                 )?;
             }
             let hwp_path = cpu_root.join("intel_pstate/hwp_dynamic_boost");
@@ -613,6 +661,7 @@ impl LiveUccdBackend {
                     if cpu.hwp_dynamic_boost { "1" } else { "0" },
                     &mut rollback,
                     allow_during_shutdown_rollback,
+                    tx_id,
                 )?;
             }
 
@@ -644,6 +693,7 @@ impl LiveUccdBackend {
                         &cpu.governor,
                         &mut rollback,
                         allow_during_shutdown_rollback,
+                        tx_id,
                     )?;
                     gov_changed = rollback.len() > prev_rb_len;
                 }
@@ -673,8 +723,13 @@ impl LiveUccdBackend {
                                 }
                                 return Err("Shutdown or suspend in progress".to_string());
                             }
-                            let baseline_epp =
+                            let baseline_epp_raw =
                                 pre_gov_epp.as_deref().unwrap_or_else(|| prev_epp.trim());
+                            let baseline_epp = self.record_in_flight_cpu_baseline(
+                                tx_id,
+                                &epp_path,
+                                baseline_epp_raw,
+                            );
                             // Intentionally still issue the sysfs write even when `prev_epp`
                             // matches the target so write faults (e.g. EIO) trigger full profile
                             // transaction rollback; no-op rollback entries are suppressed below.
@@ -819,6 +874,7 @@ impl LiveUccdBackend {
                                 &v.to_string(),
                                 &mut rollback,
                                 allow_during_shutdown_rollback,
+                                tx_id,
                             )?;
                         }
                     }
@@ -830,6 +886,7 @@ impl LiveUccdBackend {
                                 &v.to_string(),
                                 &mut rollback,
                                 allow_during_shutdown_rollback,
+                                tx_id,
                             )?;
                         }
                     }
@@ -842,6 +899,7 @@ impl LiveUccdBackend {
                                 &v.to_string(),
                                 &mut rollback,
                                 allow_during_shutdown_rollback,
+                                tx_id,
                             )?;
                         }
                     }
@@ -853,6 +911,7 @@ impl LiveUccdBackend {
                                 &v.to_string(),
                                 &mut rollback,
                                 allow_during_shutdown_rollback,
+                                tx_id,
                             )?;
                         }
                     }
@@ -869,6 +928,7 @@ impl LiveUccdBackend {
                             "0",
                             &mut rollback,
                             allow_during_shutdown_rollback,
+                            tx_id,
                         )?;
                     }
                 }
@@ -1373,7 +1433,7 @@ impl LiveUccdBackend {
             let attempt = self.cpu_reapply_attempts.fetch_add(1, Ordering::SeqCst) + 1;
             if attempt <= MAX_REAPPLY_ATTEMPTS {
                 let active = self.read_rw(&self.active_profile).clone();
-                let _ = self.apply_cpu_settings_inner(&active, false, true, false);
+                let _ = self.apply_cpu_settings_inner(&active, false, true, false, None);
             }
         }
     }
