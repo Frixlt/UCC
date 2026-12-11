@@ -601,6 +601,7 @@ pub struct LiveUccdBackend {
     /// Tuple state: `(in_flight_or_unresolved_txs, journal_dir_ready)`.
     pub(super) tx_journal_io_lock: Mutex<(usize, bool)>,
     pub(super) p0_shutdown_done: AtomicBool,
+    pub(super) p0_suspend_handed_off: AtomicBool,
     pub(super) sysfs: Arc<dyn Sysfs>,
     pub(super) sys_root: PathBuf,
     pub(super) capabilities: PlatformCapabilities,
@@ -1000,6 +1001,7 @@ impl LiveUccdBackend {
             next_journal_tx_id: AtomicU64::new(seed_tx_id),
             tx_journal_io_lock: Mutex::new((0, false)),
             p0_shutdown_done: AtomicBool::new(false),
+            p0_suspend_handed_off: AtomicBool::new(false),
             sysfs: deps.sysfs,
             sys_root: deps.sys_root,
             capabilities,
@@ -2363,12 +2365,15 @@ impl LiveUccdBackend {
                 && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
                 && lifecycle == ucc_contracts::LifecycleState::Starting
             {
-                if !self.facade.is_manual_thermal_override_blocked()
+                let marked = if !self.facade.is_manual_thermal_override_blocked()
                     && self.current_resume_safety_check()
                         != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
                 {
-                    let _ = self.facade.try_mark_running(true);
-                } else if !self.is_ec_poisoned() {
+                    self.facade.try_mark_running(true)
+                } else {
+                    false
+                };
+                if !marked && !self.is_ec_poisoned() && !self.is_vendor_unsupported() {
                     self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                 }
             }
@@ -2393,12 +2398,15 @@ impl LiveUccdBackend {
                 && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
                 && lifecycle == ucc_contracts::LifecycleState::Starting
             {
-                if !self.facade.is_manual_thermal_override_blocked()
+                let marked = if !self.facade.is_manual_thermal_override_blocked()
                     && self.current_resume_safety_check()
                         != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
                 {
-                    let _ = self.facade.try_mark_running(true);
-                } else if !self.is_ec_poisoned() {
+                    self.facade.try_mark_running(true)
+                } else {
+                    false
+                };
+                if !marked && !self.is_ec_poisoned() && !self.is_vendor_unsupported() {
                     self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                 }
             }
@@ -2765,10 +2773,13 @@ impl LiveUccdBackend {
                         && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
                         && lifecycle == ucc_contracts::LifecycleState::Starting
                     {
-                        let _ = self.facade.try_mark_running(
+                        let marked = self.facade.try_mark_running(
                             self.is_vendor_unsupported()
                                 || self.startup_degraded.load(Ordering::SeqCst),
                         );
+                        if !marked && !self.is_ec_poisoned() && !self.is_vendor_unsupported() {
+                            self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
                 self.hardware_activation_pending
@@ -2929,12 +2940,15 @@ impl LiveUccdBackend {
                     && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
                     && lifecycle == ucc_contracts::LifecycleState::Starting
                 {
-                    if !self.facade.is_manual_thermal_override_blocked()
+                    let marked = if !self.facade.is_manual_thermal_override_blocked()
                         && self.current_resume_safety_check()
                             != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
                     {
-                        let _ = self.facade.try_mark_running(false);
-                    } else if !self.is_ec_poisoned() {
+                        self.facade.try_mark_running(false)
+                    } else {
+                        false
+                    };
+                    if !marked && !self.is_ec_poisoned() && !self.is_vendor_unsupported() {
                         self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                     }
                 }
@@ -3457,6 +3471,9 @@ impl LiveUccdBackend {
         // `suspend_with_platform -> execute_lifecycle_handoff(Ec)`.
         self.clear_lightbar_recovery();
         let lc_before = self.facade.state_store().snapshot().observed.lifecycle;
+        if !skip_hw {
+            self.p0_suspend_handed_off.store(true, Ordering::SeqCst);
+        }
         let (suspend_res, ran_p0_triad) = self
             .facade
             .suspend_with_platform(Arc::clone(&self.platform), skip_hw);
@@ -3539,6 +3556,7 @@ impl LiveUccdBackend {
                 return;
             }
             self.cooler_suspending.store(false, Ordering::SeqCst);
+            self.p0_suspend_handed_off.store(false, Ordering::SeqCst);
             self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
         }
         if !reconcile_power {
@@ -3546,11 +3564,8 @@ impl LiveUccdBackend {
         }
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(false);
-        if self.water_cooler_enabled.load(Ordering::SeqCst)
-            && !self.facade.is_profile_journal_blocked()
-        {
-            self.replay_active_cooler_profile();
-        }
+        let deferred_cooler_replay = self.water_cooler_enabled.load(Ordering::SeqCst)
+            && !self.facade.is_profile_journal_blocked();
         self.clear_lightbar_recovery();
         let mut deferred_lightbar_resume = false;
         self.keyboard_resume_pending.store(false, Ordering::SeqCst);
@@ -3830,10 +3845,15 @@ impl LiveUccdBackend {
             {
                 self.mark_startup_degraded(false);
             }
-            let _ = self
-                .facade
-                .display_controller()
-                .set_lid_closed(self.is_lid_closed());
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+            {
+                let _ = self
+                    .facade
+                    .display_controller()
+                    .set_lid_closed(self.is_lid_closed());
+            }
             if !self.is_lid_closed() {
                 if deferred_lightbar_resume
                     && self.has_pending_lightbar_recovery()
@@ -3947,6 +3967,14 @@ impl LiveUccdBackend {
             {
                 self.sync_mode_button_ec_enable(false);
             }
+            if deferred_cooler_replay
+                && !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                && !self.facade.is_profile_journal_blocked()
+            {
+                self.replay_active_cooler_profile();
+            }
             // After mark_running() re-claims Fenced ownership under sleep_op_lock, complete
             // full power-state hardware reconciliation (or expired temp-profile rollback).
             if !self.write_aborted_by_shutdown()
@@ -3962,7 +3990,11 @@ impl LiveUccdBackend {
                         self.mark_startup_degraded(false);
                     }
                 }
-                if !applied_profile {
+                if !applied_profile
+                    && !self.write_aborted_by_shutdown()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                {
                     if self.allows_runtime_mutation() && !self.facade.is_profile_journal_blocked() {
                         let active = self.read_rw(&self.active_profile).clone();
                         self.apply_charging_settings_for_profile(&active);
@@ -4107,15 +4139,20 @@ impl LiveUccdBackend {
             .facade
             .shutdown_with_platform(Arc::clone(&self.platform), false);
         let mut p0_panicked = port_panicked;
+        let reused_suspend_p0 = !ran_p0_port
+            && self.p0_suspend_handed_off.load(Ordering::SeqCst)
+            && report.pwup_ok
+            && report.mode_enable_ok
+            && (report.fans_auto_ok || !self.capabilities.device.fan_control);
         let p0_triad_completed = ran_fans_auto
+            || reused_suspend_p0
             || (!self.capabilities.device.fan_control
                 && ran_p0_port
                 && report.pwup_ok
                 && report.mode_enable_ok);
-        if p0_triad_completed {
+        if p0_triad_completed || p0_panicked {
             self.p0_shutdown_done.store(true, Ordering::SeqCst);
-        } else if !p0_panicked
-            && !report.ec_poisoned
+        } else if !report.ec_poisoned
             && !self.is_ec_poisoned()
             && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
         {
@@ -4155,15 +4192,20 @@ impl LiveUccdBackend {
             .shutdown_with_platform(Arc::clone(&self.platform), skip_hw);
         let mut p0_panicked = !skip_hw && port_panicked;
         if !skip_hw {
+            let reused_suspend_p0 = !ran_p0_port
+                && self.p0_suspend_handed_off.load(Ordering::SeqCst)
+                && report.pwup_ok
+                && report.mode_enable_ok
+                && (report.fans_auto_ok || !self.capabilities.device.fan_control);
             let p0_triad_completed = ran_fans_auto
+                || reused_suspend_p0
                 || (!self.capabilities.device.fan_control
                     && ran_p0_port
                     && report.pwup_ok
                     && report.mode_enable_ok);
-            if p0_triad_completed {
+            if p0_triad_completed || p0_panicked {
                 self.p0_shutdown_done.store(true, Ordering::SeqCst);
-            } else if !p0_panicked
-                && !report.ec_poisoned
+            } else if !report.ec_poisoned
                 && !self.is_ec_poisoned()
                 && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
             {

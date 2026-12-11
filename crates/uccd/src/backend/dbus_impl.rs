@@ -2589,7 +2589,7 @@ impl UccdBackend for LiveUccdBackend {
                         prof.fan.enable_water_cooler = enable;
                     },
                 );
-                if !persisted || self.facade.is_profile_journal_blocked() {
+                if !persisted {
                     return false;
                 }
                 self.water_cooler_user_disabled
@@ -2602,6 +2602,9 @@ impl UccdBackend for LiveUccdBackend {
                     (prev, active.clone())
                 };
                 self.sync_latest_committed_profile(&updated);
+                if self.facade.is_profile_journal_blocked() {
+                    return false;
+                }
                 if prev_profile_enabled != enable {
                     self.emit_profile_changed(&updated);
                 }
@@ -2610,7 +2613,7 @@ impl UccdBackend for LiveUccdBackend {
                         status: if enable { "enabled" } else { "disabled" }.to_string(),
                     });
                 }
-                !self.facade.is_profile_journal_blocked()
+                true
             },
         )
         .unwrap_or(false)

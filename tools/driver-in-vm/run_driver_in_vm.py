@@ -1267,6 +1267,7 @@ def _decompress_cmd_bounded(
     mod_path: pathlib.Path,
     *,
     input_bytes: bytes | None = None,
+    max_bytes: int | None = None,
     timeout_s: float = 60.0,
 ) -> bytes:
     proc = subprocess.Popen(
@@ -1284,6 +1285,7 @@ def _decompress_cmd_bounded(
     max_stderr_keep = 64 * 1024
     in_view = memoryview(input_bytes) if input_bytes is not None else None
     in_off = 0
+    limit = MAX_KERNEL_MODULE_BYTES if max_bytes is None else max_bytes
     deadline = time.monotonic() + timeout_s
     try:
         os.set_blocking(proc.stdout.fileno(), False)
@@ -1329,9 +1331,9 @@ def _decompress_cmd_bounded(
                         sel.unregister(proc.stdout)
                         continue
                     stdout_len += len(chunk)
-                    if stdout_len > MAX_KERNEL_MODULE_BYTES:
+                    if stdout_len > limit:
                         raise RuntimeError(
-                            f"decompressed kernel module {mod_path} exceeds {MAX_KERNEL_MODULE_BYTES}-byte safety bound"
+                            f"decompressed kernel module {mod_path} exceeds {limit}-byte safety bound"
                         )
                     stdout_chunks.append(chunk)
                 elif tag == "stderr":

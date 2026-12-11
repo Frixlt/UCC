@@ -2420,6 +2420,7 @@ impl LiveUccdBackend {
                             );
                         let (_end_baseline_guard, prev_end) = self
                             .register_in_flight_charging_u8_baseline(false, my_end_seq, prev_end);
+                        let pre_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
                         let raise_end_first = end > live_end_u8.unwrap_or(prev_end);
                         let first_ok = if raise_end_first {
                             self.write_charging_u8_checked(&end_path, end, false)
@@ -2526,10 +2527,58 @@ impl LiveUccdBackend {
                                         "charge threshold settings durability uncertain",
                                     ))
                                 } else {
-                                    Ok(serde_json::json!({
-                                        "start_percent": start,
-                                        "end_percent": end,
-                                    }))
+                                    let expected_post_write_seq = pre_write_seq.wrapping_add(4);
+                                    if self.charging_write_seq.load(Ordering::SeqCst)
+                                        != expected_post_write_seq
+                                        && start_seq_ctl.seq.load(Ordering::SeqCst) == my_start_seq
+                                        && end_seq_ctl.seq.load(Ordering::SeqCst) == my_end_seq
+                                        && !self.write_aborted_by_shutdown()
+                                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                                        && !self.facade.is_profile_journal_blocked()
+                                    {
+                                        if !self.allows_runtime_mutation() {
+                                            tracing::warn!(
+                                                start,
+                                                end,
+                                                "set_charge_thresholds_pair drift re-apply skipped because runtime mutation is disallowed; marking mode_reapply_pending and PartialDegraded"
+                                            );
+                                            degraded_rollback = Some(
+                                                "charge threshold pair drift re-apply blocked by lifecycle",
+                                            );
+                                            Err(ActionError::retryable(
+                                                ActionErrorCode::HardwareUnavailable,
+                                                "charge threshold pair drift re-apply blocked by lifecycle",
+                                            ))
+                                        } else if !self.restore_charge_pair_hardware(
+                                            &start_path,
+                                            &end_path,
+                                            start,
+                                            end,
+                                            !raise_end_first,
+                                        ) {
+                                            tracing::warn!(
+                                                start,
+                                                end,
+                                                "set_charge_thresholds_pair drift re-apply failed; marking mode_reapply_pending and PartialDegraded"
+                                            );
+                                            degraded_rollback =
+                                                Some("charge threshold pair drift re-apply failed");
+                                            Err(ActionError::retryable(
+                                                ActionErrorCode::HardwareUnavailable,
+                                                "charge threshold pair drift re-apply failed",
+                                            ))
+                                        } else {
+                                            Ok(serde_json::json!({
+                                                "start_percent": start,
+                                                "end_percent": end,
+                                            }))
+                                        }
+                                    } else {
+                                        Ok(serde_json::json!({
+                                            "start_percent": start,
+                                            "end_percent": end,
+                                        }))
+                                    }
                                 }
                             }
                         }

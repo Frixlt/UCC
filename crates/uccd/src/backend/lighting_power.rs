@@ -299,6 +299,9 @@ impl LiveUccdBackend {
         mutate_profile: impl FnOnce(&mut UccProfile),
     ) -> bool {
         self.update_settings(|s| {
+            if self.cooler_suspending.load(Ordering::SeqCst) || !self.allows_runtime_mutation() {
+                return None;
+            }
             mutate_global(s);
             let is_temp = self.read_rw(&self.temp_profile_name).is_some();
             if !is_temp {
@@ -1601,11 +1604,15 @@ impl LiveUccdBackend {
                 return false;
             }
         }
-        let my_direct_seq = self.kb_direct_commit_seq.load(Ordering::SeqCst);
-        let my_profile_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+        let journal_blocked = self.facade.is_profile_journal_blocked();
+        if !journal_blocked && !is_superseded() {
+            if let Some(updated) = updated_profile {
+                self.emit_profile_changed(&updated);
+            }
+        }
         drop(_reconcile_guard);
 
-        if self.facade.is_profile_journal_blocked() {
+        if journal_blocked || self.facade.is_profile_journal_blocked() {
             return false;
         }
         if !passive_mode && !blanked_under_lid && !is_superseded() {
@@ -1621,14 +1628,6 @@ impl LiveUccdBackend {
         }
         if self.facade.is_profile_journal_blocked() {
             return false;
-        }
-        if !is_superseded()
-            && self.kb_direct_commit_seq.load(Ordering::SeqCst) == my_direct_seq
-            && self.profile_commit_epoch.load(Ordering::SeqCst) == my_profile_epoch
-        {
-            if let Some(updated) = updated_profile {
-                self.emit_profile_changed(&updated);
-            }
         }
         true
     }

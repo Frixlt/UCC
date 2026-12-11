@@ -745,6 +745,7 @@ class CausalVmRestoreTests(unittest.TestCase):
 
         for payload, expected_err in (
             (b"NOT_JSON\n", "greeting is malformed JSON"),
+            (b"{}\n", "JSON object containing 'QMP'"),
             (b'{"QMP": {}}\n{"event": "SUSPEND"\n', "malformed JSON payload"),
         ):
             with tempfile.TemporaryDirectory() as tmp:
@@ -957,16 +958,48 @@ class CausalVmRestoreTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             mod_root = pathlib.Path(tmp) / "6.12.0-test"
-            wmi_dir = mod_root / "kernel" / "drivers" / "platform" / "wmi"
-            wmi_dir.mkdir(parents=True)
-            valid_mod = wmi_dir / "wmi.ko"
+            custom_dir = mod_root / "kernel" / "drivers" / "custom"
+            custom_dir.mkdir(parents=True)
+            valid_mod = custom_dir / "wmi.ko"
             valid_mod.write_bytes(b"valid")
             (mod_root / "modules.dep").write_bytes(
-                b"kernel/drivers/platform/wmi/wmi.ko\x00evil:\n"
-                b"kernel/drivers/platform/wmi/wmi.ko:\n"
+                b"kernel/drivers/platform/\x00evil/wmi.ko:\n"
+                b"kernel/drivers/custom/wmi.ko:\n"
             )
             resolved = RUNNER.resolve_wmi_module_path("6.12.0-test", module_roots=(mod_root,))
             self.assertEqual(resolved, valid_mod)
+
+    def test_decompress_cmd_bounded_closes_pipes_enforces_cap_and_timeout(self) -> None:
+        import gc
+        import subprocess
+        import sys
+
+        out = RUNNER._decompress_cmd_bounded(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok')"],
+            pathlib.Path("/dev/null"),
+            max_bytes=16,
+            timeout_s=5.0,
+        )
+        self.assertEqual(out, b"ok")
+        gc.collect()
+
+        with self.assertRaisesRegex(RuntimeError, "safety bound"):
+            RUNNER._decompress_cmd_bounded(
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 64)"],
+                pathlib.Path("/dev/null"),
+                max_bytes=16,
+                timeout_s=5.0,
+            )
+        gc.collect()
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            RUNNER._decompress_cmd_bounded(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                pathlib.Path("/dev/null"),
+                max_bytes=16,
+                timeout_s=0.2,
+            )
+        gc.collect()
 
 
 if __name__ == "__main__":

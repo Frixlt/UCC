@@ -3380,30 +3380,35 @@ impl LiveUccdBackend {
             } else {
                 None
             };
+            let fan_device_state_clean = device_ok
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+                && txn_lifecycle_ok();
             if persist_state_updates.is_some()
                 || (target_state_key.is_some() && matches!(temp_profile_op, TempProfileOp::Clear))
             {
                 if self.expire_due_power_requests() {
                     self.notify_power_event();
                 }
-                let decision = self.current_decision_state_for(self.detect_physical_power_source());
-                if let Some(applied_state) = target_state_key {
-                    if decision.profile_state.as_str() == applied_state {
-                        *self.lock_mutex(&self.last_applied_profile_state) =
-                            Some(applied_state.to_string());
-                    } else {
-                        *self.lock_mutex(&self.last_applied_profile_state) = None;
-                    }
+                if !fan_device_state_clean {
+                    *self.lock_mutex(&self.last_applied_profile_state) = None;
                 } else {
-                    *self.lock_mutex(&self.last_applied_profile_state) =
-                        Some(decision.profile_state.as_str().to_string());
+                    let decision =
+                        self.current_decision_state_for(self.detect_physical_power_source());
+                    if let Some(applied_state) = target_state_key {
+                        if decision.profile_state.as_str() == applied_state {
+                            *self.lock_mutex(&self.last_applied_profile_state) =
+                                Some(applied_state.to_string());
+                        } else {
+                            *self.lock_mutex(&self.last_applied_profile_state) = None;
+                        }
+                    } else {
+                        *self.lock_mutex(&self.last_applied_profile_state) =
+                            Some(decision.profile_state.as_str().to_string());
+                    }
                 }
             }
-            if device_ok
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_ec_poisoned()
-                && txn_lifecycle_ok()
-            {
+            if fan_device_state_clean {
                 self.set_mode_reapply_pending(false);
             } else {
                 self.set_mode_reapply_pending(true);
@@ -3674,11 +3679,16 @@ impl LiveUccdBackend {
                             && self.read_rw(&self.active_profile).id == target_profile.id
                             && self.read_rw(&self.temp_profile_name).is_none()
                         {
-                            *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
-                            applied_profile_now = true;
                             let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
                                 || self.cooler_suspending.load(Ordering::SeqCst)
                                 || self.is_ec_poisoned();
+                            if !reapply_pending {
+                                *self.lock_mutex(&self.last_applied_profile_state) =
+                                    Some(apply_state);
+                                applied_profile_now = true;
+                            } else {
+                                *self.lock_mutex(&self.last_applied_profile_state) = None;
+                            }
                             let _ = self.facade.commit_reconciled_temp_profile_with_pending(
                                 &target_profile.id,
                                 &target_profile.id,
