@@ -997,6 +997,27 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     let mut clock_trait_names = resolve_named_aliases(&alias_pairs, "Clock");
     clock_trait_names.insert("Clock".to_string());
 
+    let mut global_const_real_clocks = std::collections::BTreeSet::new();
+    let mut global_const_ref_real_clocks = std::collections::BTreeSet::new();
+    for (_, content, preprocessed) in &loaded_files {
+        if real_clock_names
+            .iter()
+            .any(|rc| content.contains(rc.as_str()))
+            && (content.contains("const") || content.contains("static"))
+        {
+            let owned_pre;
+            let pre_code = if let Some(p) = preprocessed.as_deref() {
+                p
+            } else {
+                owned_pre = preprocess_rust_source(content, true, true);
+                &owned_pre
+            };
+            let (cv, crv) = collect_real_clock_bindings(pre_code, &real_clock_names, true);
+            global_const_real_clocks.extend(cv);
+            global_const_ref_real_clocks.extend(crv);
+        }
+    }
+
     let mut violations = Vec::new();
     for (rel_str, content, preprocessed) in &loaded_files {
         scan_rust_source_for_instant_now(
@@ -1012,6 +1033,8 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
             preprocessed.as_deref(),
             &real_clock_names,
             &clock_trait_names,
+            &global_const_real_clocks,
+            &global_const_ref_real_clocks,
             &mut violations,
         );
     }
@@ -1043,11 +1066,27 @@ fn collect_local_real_clock_vars(
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
 ) {
+    collect_real_clock_bindings(code, real_clock_names, false)
+}
+
+fn collect_real_clock_bindings(
+    code: &str,
+    real_clock_names: &std::collections::BTreeSet<String>,
+    const_static_only: bool,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
     let mut vars = std::collections::BTreeSet::new();
     let mut ref_vars = std::collections::BTreeSet::new();
     let bytes = code.as_bytes();
     let mut binding_sites: Vec<(usize, usize)> = Vec::new();
-    for kw in ["let", "const", "static"] {
+    let kws: &[&str] = if const_static_only {
+        &["const", "static"]
+    } else {
+        &["let", "const", "static"]
+    };
+    for &kw in kws {
         let mut scan = 0usize;
         while let Some(rel) = code[scan..].find(kw) {
             let pos = scan + rel;
@@ -1159,6 +1198,14 @@ fn collect_local_real_clock_vars(
             if rhs.starts_with('(') && rhs.ends_with(')') && rhs.len() >= 2 {
                 rhs = rhs[1..rhs.len() - 1].trim();
             }
+            if rhs.starts_with('{') && rhs.ends_with('}') && rhs.len() >= 2 {
+                let inner = rhs[1..rhs.len() - 1].trim();
+                if let Some(semi) = inner.rfind(';') {
+                    rhs = inner[semi + 1..].trim();
+                } else {
+                    rhs = inner;
+                }
+            }
             if let Some(rest) = rhs.strip_prefix('&') {
                 is_ref = true;
                 rhs = rest.trim();
@@ -1231,7 +1278,9 @@ fn collect_local_real_clock_vars(
             }
         }
     }
-    collect_typed_param_real_clock_vars(code, real_clock_names, &mut vars, &mut ref_vars);
+    if !const_static_only {
+        collect_typed_param_real_clock_vars(code, real_clock_names, &mut vars, &mut ref_vars);
+    }
     (vars, ref_vars)
 }
 
@@ -1510,12 +1559,15 @@ fn collect_typed_param_real_clock_vars(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_rust_source_for_direct_real_clock(
     rel_path: &str,
     content: &str,
     preprocessed_override: Option<&str>,
     real_clock_names: &std::collections::BTreeSet<String>,
     clock_trait_names: &std::collections::BTreeSet<String>,
+    global_const_real_clocks: &std::collections::BTreeSet<String>,
+    global_const_ref_real_clocks: &std::collections::BTreeSet<String>,
     violations: &mut Vec<ClockViolation>,
 ) {
     if rel_path == REAL_CLOCK_TRAITS_REL_PATH {
@@ -1524,10 +1576,14 @@ fn scan_rust_source_for_direct_real_clock(
     let is_deterministic_core = rel_path.starts_with("crates/ucc-core/src/")
         || rel_path.starts_with("crates/ucc-contracts/src/")
         || rel_path.starts_with("crates/ucc-daemon-core/src/");
-    if !real_clock_names
+    let mentions_real_clock = real_clock_names
         .iter()
-        .any(|name| content.contains(name.as_str()))
-    {
+        .any(|name| content.contains(name.as_str()));
+    let mentions_global_const = global_const_real_clocks
+        .iter()
+        .chain(global_const_ref_real_clocks.iter())
+        .any(|name| content.contains(name.as_str()));
+    if !mentions_real_clock && !mentions_global_const {
         return;
     }
     let owned_code;
@@ -1573,7 +1629,10 @@ fn scan_rust_source_for_direct_real_clock(
         }
     };
 
-    let (local_vars, local_ref_vars) = collect_local_real_clock_vars(code, real_clock_names);
+    let (mut local_vars, mut local_ref_vars) =
+        collect_local_real_clock_vars(code, real_clock_names);
+    local_vars.extend(global_const_real_clocks.iter().cloned());
+    local_ref_vars.extend(global_const_ref_real_clocks.iter().cloned());
     let mut effective_real_clocks = real_clock_names.clone();
     effective_real_clocks.extend(local_vars);
 
@@ -1794,40 +1853,39 @@ fn scan_rust_source_for_direct_real_clock(
             while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
                 cursor += 1;
             }
-            if cursor >= bytes.len() || bytes[cursor] != b'(' {
-                continue;
-            }
-            let open_paren = cursor;
-            let mut depth = 0usize;
-            let mut close_paren = None;
-            for (i, &b) in bytes.iter().enumerate().skip(open_paren) {
-                if b == b'(' {
-                    depth += 1;
-                } else if b == b')' {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        close_paren = Some(i);
-                        break;
+            if cursor < bytes.len() && bytes[cursor] == b'(' {
+                let open_paren = cursor;
+                let mut depth = 0usize;
+                let mut close_paren = None;
+                for (i, &b) in bytes.iter().enumerate().skip(open_paren) {
+                    if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            close_paren = Some(i);
+                            break;
+                        }
                     }
                 }
-            }
-            let Some(close_idx) = close_paren else {
-                continue;
-            };
-            let arg_slice = &code[open_paren + 1..close_idx];
-            let trimmed_arg =
-                arg_slice.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '(');
-            let is_ref_arg = trimmed_arg.starts_with('&')
-                && effective_real_clocks
+                let Some(close_idx) = close_paren else {
+                    continue;
+                };
+                let arg_slice = &code[open_paren + 1..close_idx];
+                let mentions_real_clock_arg = effective_real_clocks
                     .iter()
-                    .any(|rc| code_contains_ident(arg_slice, rc));
-            let is_local_ref_arg = !trimmed_arg.starts_with('&')
-                && local_ref_vars
-                    .iter()
-                    .any(|rv| code_contains_ident(arg_slice, rv));
-            if is_ref_arg || is_local_ref_arg {
+                    .any(|rc| code_contains_ident(arg_slice, rc))
+                    || local_ref_vars
+                        .iter()
+                        .any(|rv| code_contains_ident(arg_slice, rv));
+                if mentions_real_clock_arg {
+                    let start_line = byte_offset_to_line(pos);
+                    let end_line = byte_offset_to_line(close_idx);
+                    record_violation(start_line, end_line);
+                }
+            } else {
                 let start_line = byte_offset_to_line(pos);
-                let end_line = byte_offset_to_line(close_idx);
+                let end_line = byte_offset_to_line(after_now.saturating_sub(1));
                 record_violation(start_line, end_line);
             }
         }

@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import json
 import os
+import stat
 import pathlib
 import re
 import select
@@ -692,6 +693,16 @@ def qmp_suspend_wakeup_watcher(
                         greeted = True
                         with state_lock:
                             qmp_state["greeting"] = line
+                        try:
+                            greeting_msg = json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            with state_lock:
+                                qmp_state["error"] = f"QMP greeting is malformed JSON: {exc}"
+                            return
+                        if not isinstance(greeting_msg, dict) or "QMP" not in greeting_msg:
+                            with state_lock:
+                                qmp_state["error"] = "QMP greeting must be a JSON object containing 'QMP'"
+                            return
                         sock.sendall(b'{"execute":"qmp_capabilities"}\n')
                         continue
                     with state_lock:
@@ -700,8 +711,10 @@ def qmp_suspend_wakeup_watcher(
                             msgs.append(line)
                     try:
                         msg = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
+                    except json.JSONDecodeError as exc:
+                        with state_lock:
+                            qmp_state["error"] = f"QMP returned malformed JSON payload: {exc}"
+                        return
                     if not isinstance(msg, dict):
                         with state_lock:
                             qmp_state["error"] = (
@@ -1177,7 +1190,8 @@ def resolve_wmi_module_path(
         dep_file = root / "modules.dep"
         if _contained_file(dep_file, root_real):
             try:
-                for line in dep_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                dep_raw = _read_file_bytes_bounded(dep_file, MAX_MODULES_DEP_BYTES, label="modules.dep")
+                for line in dep_raw.decode("utf-8", errors="ignore").splitlines():
                     mod_rel = line.split(":", 1)[0].strip()
                     mod_posix = pathlib.PurePosixPath(mod_rel)
                     if not mod_rel or mod_posix.is_absolute() or ".." in mod_posix.parts:
@@ -1207,15 +1221,70 @@ def resolve_wmi_module_path(
     raise FileNotFoundError(f"contained wmi kernel module not found for kernel {kver}")
 
 
+MAX_MODULES_DEP_BYTES = 16 * 1024 * 1024
+MAX_KERNEL_MODULE_BYTES = 32 * 1024 * 1024
+
+
+def _read_file_bytes_bounded(path: pathlib.Path, max_bytes: int, *, label: str) -> bytes:
+    with path.open("rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"{label} {path} is not a regular file")
+        if st.st_size > max_bytes:
+            raise RuntimeError(f"{label} {path} exceeds {max_bytes}-byte safety bound")
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise RuntimeError(f"{label} {path} exceeds {max_bytes}-byte safety bound")
+    return data
+
+
+def _decompress_cmd_bounded(cmd: list[str], mod_path: pathlib.Path) -> bytes:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    try:
+        data = proc.stdout.read(MAX_KERNEL_MODULE_BYTES + 1)
+        if len(data) > MAX_KERNEL_MODULE_BYTES:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise RuntimeError(
+                f"decompressed kernel module {mod_path} exceeds {MAX_KERNEL_MODULE_BYTES}-byte safety bound"
+            )
+        stderr = proc.stderr.read(64 * 1024)
+        rc = proc.wait(timeout=60)
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, cmd, output=data, stderr=stderr)
+        return data
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+
+
 def decompress_kernel_module(mod_path: pathlib.Path) -> bytes:
-    """Read and decompress a kernel module (.zst, .xz, .gz, or raw .ko)."""
+    """Read and decompress a kernel module (.zst, .xz, .gz, or raw .ko) with size bounds."""
+    # Verify compressed input file size before spawning a decompressor or reading into memory.
+    _read_file_bytes_bounded(mod_path, MAX_KERNEL_MODULE_BYTES, label="kernel module")
     if mod_path.suffix == ".zst":
-        return subprocess.check_output(["zstd", "-dc", str(mod_path)], timeout=60)
+        return _decompress_cmd_bounded(["zstd", "-dc", "--", str(mod_path)], mod_path)
     if mod_path.suffix == ".xz":
-        return subprocess.check_output(["xz", "-dc", str(mod_path)], timeout=60)
+        return _decompress_cmd_bounded(["xz", "-dc", "--", str(mod_path)], mod_path)
     if mod_path.suffix == ".gz":
-        return gzip.decompress(mod_path.read_bytes())
-    return mod_path.read_bytes()
+        with gzip.open(mod_path, "rb") as gz_fh:
+            data = gz_fh.read(MAX_KERNEL_MODULE_BYTES + 1)
+        if len(data) > MAX_KERNEL_MODULE_BYTES:
+            raise RuntimeError(
+                f"decompressed kernel module {mod_path} exceeds {MAX_KERNEL_MODULE_BYTES}-byte safety bound"
+            )
+        return data
+    return _read_file_bytes_bounded(mod_path, MAX_KERNEL_MODULE_BYTES, label="kernel module")
 
 
 def main() -> int:

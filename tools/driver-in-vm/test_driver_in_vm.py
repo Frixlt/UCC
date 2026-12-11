@@ -708,6 +708,65 @@ class CausalVmRestoreTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "safety bound"):
                 RUNNER.parse_and_verify_observer_log(big)
 
+    def test_decompress_kernel_module_rejects_oversized_raw_and_gz_bomb(self) -> None:
+        import gzip
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            big_raw = pathlib.Path(tmp) / "wmi.ko"
+            with big_raw.open("wb") as fh:
+                fh.truncate(RUNNER.MAX_KERNEL_MODULE_BYTES + 1)
+            with self.assertRaisesRegex(RuntimeError, "safety bound"):
+                RUNNER.decompress_kernel_module(big_raw)
+
+            bomb_gz = pathlib.Path(tmp) / "wmi.ko.gz"
+            with gzip.open(bomb_gz, "wb") as gz_fh:
+                gz_fh.write(b"\x00" * (RUNNER.MAX_KERNEL_MODULE_BYTES + 1024))
+            with self.assertRaisesRegex(RuntimeError, "safety bound"):
+                RUNNER.decompress_kernel_module(bomb_gz)
+
+    def test_resolve_wmi_module_path_rejects_oversized_modules_dep(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_root = pathlib.Path(tmp) / "6.12.0-test"
+            mod_root.mkdir(parents=True)
+            dep = mod_root / "modules.dep"
+            with dep.open("wb") as fh:
+                fh.truncate(RUNNER.MAX_MODULES_DEP_BYTES + 1)
+            with self.assertRaisesRegex(RuntimeError, "safety bound"):
+                RUNNER.resolve_wmi_module_path("6.12.0-test", module_roots=(mod_root,))
+
+    def test_qmp_watcher_rejects_malformed_json_and_bad_greeting(self) -> None:
+        import socket
+        import tempfile
+        import threading
+
+        for payload, expected_err in (
+            (b"NOT_JSON\n", "greeting is malformed JSON"),
+            (b'{"QMP": {}}\n{"event": "SUSPEND"\n', "malformed JSON payload"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                sock_path = pathlib.Path(tmp) / "qmp.sock"
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.bind(str(sock_path))
+                srv.listen(1)
+                stop_ev = threading.Event()
+                qmp_state: dict[str, object] = {}
+                lock = threading.Lock()
+                t = threading.Thread(
+                    target=RUNNER.qmp_suspend_wakeup_watcher,
+                    args=(sock_path, stop_ev, qmp_state, lock),
+                    daemon=True,
+                )
+                t.start()
+                conn, _ = srv.accept()
+                conn.sendall(payload)
+                t.join(timeout=5)
+                conn.close()
+                srv.close()
+                self.assertIn(expected_err, str(qmp_state.get("error", "")))
+
 
 if __name__ == "__main__":
     unittest.main()

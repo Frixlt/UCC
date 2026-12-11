@@ -171,7 +171,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 ### Handoff for Agent 4 (CI / Release / E6 Evidence / Cross-Component Verification)
 1. **CI Gate Additions (`.github/workflows/**`)**:
    - **DONE in `phase3/v1.2.0`** (`.github/workflows/build.yml` & `.github/workflows/release.yml`): `ha3_09_verifier_mutation`, `ha3_high_assurance_tests`, and `-D warnings` on `kernel/uwcc-rs` host tests are already wired as CI gates.
-   - Upgrade existing `.github/workflows/formal-and-assurance.yml` `driver-in-vm-check` job to run on a KVM+KASAN+Lockdep runner with `--require-debug-kernel` (`STAND.DRIVER`).
+   - Upgrade existing `.github/workflows/formal-and-assurance.yml` `driver-in-vm-qemu` job to run on a KVM+KASAN+Lockdep runner with `--require-debug-kernel` (`STAND.DRIVER`).
    - Add regression-threshold comparison to existing nightly `.github/workflows/formal-and-assurance.yml` `perf-benchmarks` job (`ha3_perf_bench` and `periph_perf_bench`, `HA3-13`).
 2. **E6 Evidence Re-Signing & Closure**: Re-attest `STAND.TIER2` & `STAND.DRIVER` (evidence files `status = "passed"` @ `a468d515`, TOML rows `status = "open"`) on the final release HEAD, generate signed E6 attestations for the 23 automated + 2 `G-RELEASE` code-ready `1.2.0` requirements, and complete `repository + hardware evidence review` for the 6 `G-E6` items (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`) in `REQUIREMENTS_TRACEABILITY.toml`.
 
@@ -188,7 +188,7 @@ Synchronized `polish/v1.2.1-agent3` with `origin/polish/1.2.0` (`c104af1d`, base
 1. **`UCC-06` (`kernel/uwcc-rs/src/acpi_shim.c`) — Write-Dispatch Authority Frontier & `OutcomeUnknown` Accounting**:
    - Added `uwcc_ec_write_dispatch_frontier_locked()` under `uwcc_ec_lock`, executed **after** any blocking RMW read (`uwcc_ec_read_locked`) and **immediately before every `acpi_evaluate_object(uwcc_ecrw_handle, ...)` attempt** (including retries).
    - Tracks `dispatched_any` across retry attempts; any post-dispatch fence/failure increments `uwcc_deadman.unknown_outcome_writes` and invalidates the fan cache via `uwcc_invalidate_fan_cache_locked()` so callers treat the in-flight write conservatively as `OutcomeUnknown` until retired.
-   - Covered by `test_ucc06_acpi_shim_dispatch_frontier_and_outcome_unknown` in `tools/driver-in-vm/test_driver_in_vm.py` (33/33 pass). Live Kbuild/KASAN/KCSAN/QEMU verification remains **VERIFICATION BLOCKED** in container.
+   - Covered by `test_ucc06_acpi_shim_dispatch_frontier_and_outcome_unknown` in `tools/driver-in-vm/test_driver_in_vm.py` (36/36 pass). Live Kbuild/KASAN/KCSAN/QEMU verification remains **VERIFICATION BLOCKED** in container.
 2. **`UCC-07` (`tools/ucc-safety-contract`, `tools/ucc-sim-runtime`) — Scoped Verdict Authority, Provenance & Contradiction Enforcement**:
    - `SimEventPayload::OracleAudit` is now strictly diagnostic and never promotes `self.oracle.verdict` to `Verdict::Pass`; added `SimRuntime::evaluate_run_verdict()` and wired `FourWayOracle::evaluate_scoped()` into `tools/ucc-sim-runtime/src/m16_integration.rs`.
    - Strengthened `OracleOriginProof` with zero-dependency pure-Rust SHA-256 `trace_observation_digest_sha256` / `bind_origin_proof`, per-channel non-SUT observer provenance (`channel_sources`), and same-timestamp cross/within-channel contradiction checks in `evaluate_scoped` while preserving `B6`/`C12` source hygiene (zero new dependencies, zero `macro_rules!`/`std::fs`/`include_str!`).
@@ -199,7 +199,7 @@ Synchronized `polish/v1.2.1-agent3` with `origin/polish/1.2.0` (`c104af1d`, base
 
 4. **`UCC-02` (`kernel/uwcc-rs/src/acpi_shim.c`, `tools/driver-in-vm/test_driver_in_vm.py`) — Kernel IOCTL Origin Verification (`owner_tgid`) & HIL Thermal Ceiling**:
    - Bound `struct pid *owner_tgid` (`get_pid(task_tgid(current))`) on `UWCC_IOC_HEARTBEAT` (`UWCC_HEARTBEAT_CLAIM`) and enforced `uwcc_deadman.owner_tgid == task_tgid(current)` in `uwcc_deadman_ioctl_heartbeat()`, `uwcc_deadman_check_manual_fan_write()`, and `uwcc_deadman_recheck_in_ec_lock()`, rejecting inherited/passed fds or foreign TGIDs with `-ESTALE`/`-EBUSY`. All owner clears route through `uwcc_deadman_clear_owner_locked()` with `put_pid(old_pid)` outside `uwcc_deadman_lock`.
-   - Covered statically by `test_ucc02_acpi_shim_ioctl_origin_tgid_binding` (33/33 pass) and wired for live VM execution via `deadman_foreign_tgid_rejected` in `guest_probe.c`. Live Kbuild/KASAN/KCSAN/QEMU and physical HIL thermal-ceiling validation remain **`VERIFICATION BLOCKED`** in container.
+   - Covered statically by `test_ucc02_acpi_shim_ioctl_origin_tgid_binding` (36/36 pass) and wired for live VM execution via `deadman_foreign_tgid_rejected` in `guest_probe.c`. Live Kbuild/KASAN/KCSAN/QEMU and physical HIL thermal-ceiling validation remain **`VERIFICATION BLOCKED`** in container.
 5. **`UCC-14` (dGPU D3cold / Power Rail Hardware Validation)**:
    - Userspace Linux PCI `power/runtime_status == "active"` pre-`dlopen` guard is closed in Agent 1 (`41b088f7`), and `kernel/uwcc-rs` strictly reads EC registers via ACPI `ECRR` without touching PCI GPU config space. Physical dGPU power-rail attribution and positive-control hardware validation on target Uniwill hardware remain **`VERIFICATION BLOCKED`** until HIL execution.
 

@@ -694,7 +694,7 @@ fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     let man8_dir = dest.join("share/man/man8");
     fs::create_dir_all(&man8_dir)?;
-    copy_file_atomic(&repo_root().join("uccd/uccd.8"), &man8_dir.join("uccd.8"))?;
+    copy_repo_file_atomic(&repo_root().join("uccd/uccd.8"), &man8_dir.join("uccd.8"))?;
 
     for (shell, rel) in [
         (Shell::Bash, "share/bash-completion/completions/ucc-cli"),
@@ -738,7 +738,7 @@ fn stage_dist_assets(
         ),
     ] {
         let dst = dest.join(dst_rel);
-        copy_file_atomic(&root.join(src_rel), &dst)?;
+        copy_repo_file_atomic(&root.join(src_rel), &dst)?;
     }
     let sleep_alias = dest.join("lib/systemd/system/uccd-pre-sleep.service");
     #[cfg(unix)]
@@ -1983,8 +1983,37 @@ fn check_runtime_binaries_present(bins: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
-    let (mut src_file, src_meta) = xtask::open_regular_file_nonblock(src)?;
+fn ensure_opened_executable(src: &Path, src_meta: &fs::Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        if src_meta.permissions().mode() & 0o111 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("runtime binary is no longer executable: {}", src.display()),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, src_meta);
+    }
+    Ok(())
+}
+
+fn copy_file_atomic_with_open(
+    src: &Path,
+    dst: &Path,
+    nofollow: bool,
+    require_executable: bool,
+) -> io::Result<()> {
+    let (mut src_file, src_meta) = if nofollow {
+        xtask::open_regular_file_nofollow(src)?
+    } else {
+        xtask::open_regular_file_nonblock(src)?
+    };
+    if require_executable {
+        ensure_opened_executable(src, &src_meta)?;
+    }
     #[cfg(unix)]
     let mode = Some(src_meta.permissions().mode() & 0o777);
     #[cfg(not(unix))]
@@ -1999,8 +2028,22 @@ fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
     })
 }
 
+fn copy_repo_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_file_atomic_with_open(src, dst, true, false)
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_file_atomic_with_open(src, dst, false, false)
+}
+
+fn copy_executable_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_file_atomic_with_open(src, dst, false, true)
+}
+
 fn copy_and_hash_file(src: &Path, dst: &Path) -> io::Result<(u64, String)> {
     let (src_file, src_meta) = xtask::open_regular_file_nonblock(src)?;
+    ensure_opened_executable(src, &src_meta)?;
     #[cfg(unix)]
     let mode = Some(src_meta.permissions().mode() & 0o777);
     #[cfg(not(unix))]
@@ -2032,7 +2075,7 @@ fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
                     let filename = bin_filename(name);
                     let src = bins.join(&filename);
                     let dst = dest.join(subdir).join(&filename);
-                    copy_file_atomic(&src, &dst)
+                    copy_executable_atomic(&src, &dst)
                 })
             })
             .collect();
@@ -2124,7 +2167,7 @@ fn generate_all_manpages(out_dir: &Path) -> Result<(), Box<dyn std::error::Error
     println!("Generated man page: {}", path.display());
 
     let daemon_man = out_dir.join("uccd.8");
-    copy_file_atomic(&repo_root().join("uccd/uccd.8"), &daemon_man)?;
+    copy_repo_file_atomic(&repo_root().join("uccd/uccd.8"), &daemon_man)?;
     println!("Staged man page: {}", daemon_man.display());
 
     Ok(())

@@ -147,7 +147,7 @@ Workload: **100,000 `LeaseManager` acquire+revoke cycles** (repeatedly overflowi
    - **CCF-1 (Shared Temperature Sensor Path):** Both `FanControlLogic` and `FanController` depend on the same CPU/GPU sensor read path; a stuck-at-valid sensor reading (e.g., frozen at `45°C` while die heats to `100°C`) defeats all software layers and relies exclusively on firmware/silicon PROCHOT/TJMax.
    - **CCF-2 (Shared EC / ACPI Bus & Firmware):** `set_fans_auto()` and `uwcc-rs` deadman recovery both rely on the EC (`IT5571`) responding over ACPI/I2C; an EC firmware lockup is a common-cause failure outside userspace control.
    - **CCF-3 (Legacy Bypass Surface in Agent 2):** Until `HA09-2`, `HA09-4`, and `HA09-5` are closed in `uccd`/`ucc-config`/`ucc-dbus`, legacy D-Bus/config paths bypass `TelemetryStore` 3s watchdog and charging/GPU bounds.
-2. **Provenance of `80°C` Critical Fan Threshold:** Derived from `tools/ucc-safety-contract/src/catalog.rs:371` (`SafetyLimits::default().critical_fan_temp_c = 80.0`, `SAFE-HW-003`). Physical adequacy across all supported Uniwill chassis (`0x1A` / `0x16` / `0x15` TJMax envelopes) is **HARDWARE VERIFICATION REQUIRED (Agent 3 HIL)**, not proven by software unit tests.
+2. **Provenance of `80°C` Critical Fan Threshold:** Derived from `tools/ucc-safety-contract/src/catalog.rs:498,574` (`SafetyLimits::default().critical_fan_temp_c = 80.0`, `SAFE-HW-003`). Physical adequacy across all supported Uniwill chassis (`0x1A` / `0x16` / `0x15` TJMax envelopes) is **HARDWARE VERIFICATION REQUIRED (Agent 3 HIL)**, not proven by software unit tests.
 
 ---
 

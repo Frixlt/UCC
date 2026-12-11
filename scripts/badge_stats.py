@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,8 +25,11 @@ RUST_SUMMARY_RE = re.compile(
 DBUS_ATTR_RE = re.compile(r"#\[zbus\(([^\[\]]*?)\)\]", re.DOTALL)
 DBUS_SIGNAL_WORD_RE = re.compile(r"\bsignal\b")
 DBUS_PROPERTY_WORD_RE = re.compile(r"\bproperty\b")
-DBUS_NAME_ARG_RE = re.compile(r'\bname\s*=\s*"([^"]+)"')
-QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+DBUS_NAME_ARG_RE = re.compile(r'\bname\s*=\s*(?:r(#*)"([^"]+)"\1|"([^"]+)")')
+QUOTED_STR_RE = re.compile(r'r(#*)"[^"]*"\1|"(?:\\.|[^"\\])*"')
+GENERIC_ATTR_RE = re.compile(r"#\[[^\[\]]*\]", re.DOTALL)
+MAX_TEXT_READ_BYTES = 32 * 1024 * 1024
+SPDX_HEADER_MAX_BYTES = 64 * 1024
 COMMIT_SHA_RE = re.compile(r"[0-9a-fA-F]{7,40}")
 
 SPDX_SOURCE_EXTS = {
@@ -257,22 +261,71 @@ def _clean_rust_for_zbus(text: str) -> str:
     return "".join(out)
 
 
+def _read_regular_text_bounded(
+    path: Path,
+    *,
+    max_bytes: int = MAX_TEXT_READ_BYTES,
+    errors: str = "strict",
+    label: str = "file",
+    allow_symlink: bool = False,
+) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if not allow_symlink:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise ValueError(f"Invalid {label} ({path}): {exc}") from exc
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Invalid {label} ({path}): expected regular file")
+            if st.st_size > max_bytes:
+                raise ValueError(
+                    f"Invalid {label} ({path}): exceeds {max_bytes}-byte safety bound"
+                )
+            raw = fh.read(max_bytes + 1)
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"Invalid {label} ({path}): {exc}") from exc
+    if len(raw) > max_bytes:
+        raise ValueError(f"Invalid {label} ({path}): exceeds {max_bytes}-byte safety bound")
+    return raw.decode("utf-8", errors=errors)
+
+
 def parse_dbus_interface(text: str) -> DbusApiStats:
     """Count production D-Bus methods and signals from `crates/ucc-dbus/src/interface.rs`."""
     cleaned = _clean_rust_for_zbus(text)
 
+    matches = list(DBUS_ATTR_RE.finditer(cleaned))
+    groups: list[list[str]] = []
+    prev_end: int | None = None
+    for m in matches:
+        if prev_end is not None:
+            gap = cleaned[prev_end : m.start()]
+            gap_no_attrs = GENERIC_ATTR_RE.sub("", gap)
+            if not gap_no_attrs.strip():
+                groups[-1].append(m.group(1))
+                prev_end = m.end()
+                continue
+        groups.append([m.group(1)])
+        prev_end = m.end()
+
     signals = 0
     method_names: list[str] = []
-    for attr_body in DBUS_ATTR_RE.findall(cleaned):
-        body_no_strings = QUOTED_STR_RE.sub('""', attr_body)
-        if DBUS_PROPERTY_WORD_RE.search(body_no_strings):
+    for attr_group in groups:
+        combined_no_strings = " ".join(QUOTED_STR_RE.sub('""', body) for body in attr_group)
+        if DBUS_PROPERTY_WORD_RE.search(combined_no_strings):
             continue
-        if DBUS_SIGNAL_WORD_RE.search(body_no_strings):
+        if DBUS_SIGNAL_WORD_RE.search(combined_no_strings):
             signals += 1
             continue
-        name_match = DBUS_NAME_ARG_RE.search(attr_body)
-        if name_match:
-            method_names.append(name_match.group(1))
+        for attr_body in attr_group:
+            name_match = DBUS_NAME_ARG_RE.search(attr_body)
+            if name_match:
+                method_names.append(name_match.group(2) or name_match.group(3))
 
     unique_methods = set(method_names)
 
@@ -335,12 +388,25 @@ def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxSta
         path = repo_root / rel
         if path.suffix.lower() not in SPDX_SOURCE_EXTS and path.name != "CMakeLists.txt":
             continue
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink():
+            continue
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(str(path), flags)
+        except OSError:
+            continue
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                head_bytes = fh.read(SPDX_HEADER_MAX_BYTES)
+        except OSError:
             continue
         checked += 1
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            if not any(SPDX_HEADER_RE.search(line) for line in islice(fh, 10)):
-                missing.append(rel)
+        head_lines = head_bytes.decode("utf-8", errors="replace").splitlines()[:10]
+        if not any(SPDX_HEADER_RE.search(line) for line in head_lines):
+            missing.append(rel)
 
     if checked == 0:
         raise ValueError("No eligible source files found for SPDX scan.")
@@ -454,9 +520,10 @@ def _reject_json_constant(token: str) -> object:
 
 
 def _load_json_dict(path: Path, label: str) -> dict[str, object]:
+    text = _read_regular_text_bounded(path, label=label)
     try:
         raw = json.loads(
-            path.read_text(encoding="utf-8"),
+            text,
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_json_constant,
         )
@@ -544,7 +611,7 @@ def _write_json(path: Path, payload: dict[str, object]) -> None:
 
 def cmd_parse_rust(args: argparse.Namespace) -> int:
     stats = parse_rust_test_log(
-        Path(args.log).read_text(encoding="utf-8", errors="replace"),
+        _read_regular_text_bounded(Path(args.log), errors="replace", label="rust_log"),
         require_passing=not args.allow_failures,
     )
     payload = asdict(stats)
@@ -556,7 +623,7 @@ def cmd_parse_rust(args: argparse.Namespace) -> int:
 
 def cmd_parse_ctest(args: argparse.Namespace) -> int:
     stats = parse_ctest_junit(
-        Path(args.junit).read_text(encoding="utf-8", errors="replace"),
+        _read_regular_text_bounded(Path(args.junit), errors="replace", label="ctest_junit"),
         require_passing=not args.allow_failures,
     )
     payload = asdict(stats)
@@ -569,7 +636,7 @@ def cmd_parse_ctest(args: argparse.Namespace) -> int:
 def cmd_scan_repo(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     interface_path = repo_root / "crates/ucc-dbus/src/interface.rs"
-    dbus = parse_dbus_interface(interface_path.read_text(encoding="utf-8"))
+    dbus = parse_dbus_interface(_read_regular_text_bounded(interface_path, label="dbus_interface"))
     spdx = scan_spdx_coverage(repo_root, require_full=not args.allow_missing_spdx)
     payload = {
         "dbus": asdict(dbus),
@@ -649,9 +716,9 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
     meta_path = Path(args.existing_meta)
     existing_meta: dict[str, object] | None = None
     prev_sha: str | None = None
-    if (meta_path.is_symlink() or meta_path.exists()) and not meta_path.is_file():
+    if meta_path.is_symlink() or (meta_path.exists() and not meta_path.is_file()):
         raise ValueError(f"Invalid existing_meta ({meta_path}): expected regular file")
-    if meta_path.is_file():
+    if meta_path.exists():
         existing_meta = _load_json_dict(meta_path, "existing_meta")
         prev_sha, _prev_ts, _prev_run = _validate_existing_meta(existing_meta)
 
