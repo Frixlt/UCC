@@ -1046,17 +1046,23 @@ fn collect_local_real_clock_vars(
     let mut vars = std::collections::BTreeSet::new();
     let mut ref_vars = std::collections::BTreeSet::new();
     let bytes = code.as_bytes();
-    let mut i = 0usize;
-    while let Some(rel) = code[i..].find("let") {
-        let pos = i + rel;
-        let after_let = pos + 3;
-        i = after_let;
-        let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
-        let right_ok = after_let < bytes.len() && bytes[after_let].is_ascii_whitespace();
-        if !left_ok || !right_ok {
-            continue;
+    let mut binding_sites: Vec<(usize, usize)> = Vec::new();
+    for kw in ["let", "const", "static"] {
+        let mut scan = 0usize;
+        while let Some(rel) = code[scan..].find(kw) {
+            let pos = scan + rel;
+            let after_kw = pos + kw.len();
+            scan = after_kw;
+            let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+            let right_ok = after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace();
+            if left_ok && right_ok {
+                binding_sites.push((pos, after_kw));
+            }
         }
-        let mut cursor = after_let;
+    }
+    binding_sites.sort_unstable_by_key(|&(pos, _)| pos);
+    for (_, after_kw) in binding_sites {
+        let mut cursor = after_kw;
         while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
@@ -1090,7 +1096,7 @@ fn collect_local_real_clock_vars(
             continue;
         }
         cursor = after_var;
-        // Scan until `=` (allowing optional `: Type`), stopping on `;` or `{`.
+        // Scan until `=` (capturing optional `: Type`), stopping on `;` or `{`.
         let mut found_eq = None;
         while cursor < bytes.len() {
             let b = bytes[cursor];
@@ -1109,6 +1115,41 @@ fn collect_local_real_clock_vars(
         let Some(eq_pos) = found_eq else {
             continue;
         };
+        let type_ann = code[after_var..eq_pos].trim();
+        let mut type_ann_is_real_clock = false;
+        let mut type_ann_is_ref = false;
+        if let Some(after_colon) = type_ann.strip_prefix(':') {
+            let mut ty = after_colon.trim();
+            while let Some(rest) = ty.strip_prefix('&') {
+                type_ann_is_ref = true;
+                ty = rest.trim();
+                // Skip optional lifetime `'a` / `'static` and optional `mut`.
+                if ty.starts_with('\'') {
+                    if let Some(ws_idx) = ty.find(|c: char| c.is_ascii_whitespace()) {
+                        ty = ty[ws_idx..].trim();
+                    }
+                }
+                if let Some(mrest) = ty.strip_prefix("mut") {
+                    if mrest.is_empty()
+                        || mrest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+                    {
+                        ty = mrest.trim();
+                    }
+                }
+            }
+            let ty_clean: String = ty
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect::<String>()
+                .replace("r#", "");
+            if !ty_clean.is_empty() && ty_clean.bytes().all(|b| is_ident_continue(b) || b == b':') {
+                if let Some(last_seg) = ty_clean.rsplit("::").next() {
+                    if real_clock_names.contains(last_seg) {
+                        type_ann_is_real_clock = true;
+                    }
+                }
+            }
+        }
         // Read RHS up to `;` at paren/brace depth 0 (allowing `RealClock {}` and `RealClock::default()`).
         let mut rhs_end = eq_pos + 1;
         let mut pdepth = 0usize;
@@ -1154,27 +1195,66 @@ fn collect_local_real_clock_vars(
                 break;
             }
         }
-        // Check if RHS is a path (e.g. `RealClock`, `r#RealClock`, `RealClock {}`, `RealClock::default()`)
-        // whose final segment is in `real_clock_names` or a previously bound local RealClock var
-        // (excludes `Arc::new(RealClock)` and `RealClock::monotonic_now()`).
-        let mut compact: String = rhs.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        if let Some(stripped) = compact.strip_suffix("{}") {
-            compact = stripped.to_string();
-        } else if let Some(stripped) = compact
+        // Check if RHS is a path (e.g. `RealClock`, `r#RealClock`, `RealClock {}`,
+        // `RealClock::default()`, `<RealClock>::default()`, `<RealClock as Default>::default()`,
+        // or type-annotated `let c: RealClock = Default::default()`).
+        let rhs_target;
+        let mut rhs_is_default_call = false;
+        let compact_raw: String = rhs.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if let Some(stripped) = compact_raw.strip_suffix("{}") {
+            rhs_target = stripped.to_string();
+        } else if let Some(stripped) = compact_raw
             .strip_suffix("::default()")
-            .or_else(|| compact.strip_suffix("::r#default()"))
+            .or_else(|| compact_raw.strip_suffix("::r#default()"))
         {
-            compact = stripped.to_string();
+            rhs_is_default_call = true;
+            // Handle `<RealClock>` or `<RealClock as ...Default>` by extracting the Self type
+            // from the original whitespace-preserving `rhs` before `::default()`.
+            if let Some(inner) = stripped.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+                // Find the `as` separator in whitespace-preserving `rhs` if present.
+                let orig_before_def = rhs
+                    .rfind("::")
+                    .map(|idx| rhs[..idx].trim())
+                    .unwrap_or(rhs)
+                    .trim_start_matches('<')
+                    .trim_end_matches('>')
+                    .trim();
+                let self_ty = orig_before_def
+                    .split_once(" as ")
+                    .or_else(|| orig_before_def.split_once("	as "))
+                    .or_else(|| {
+                        orig_before_def.split_once(
+                            "
+as ",
+                        )
+                    })
+                    .map(|(lhs, _)| lhs)
+                    .unwrap_or(inner);
+                rhs_target = self_ty
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+            } else {
+                rhs_target = stripped.to_string();
+            }
+        } else {
+            rhs_target = compact_raw;
         }
-        let compact_clean = compact.replace("r#", "");
+        let compact_clean = rhs_target.replace("r#", "");
         if !compact_clean.is_empty()
             && compact_clean
                 .bytes()
                 .all(|b| is_ident_continue(b) || b == b':')
         {
             if let Some(last_seg) = compact_clean.rsplit("::").next() {
-                if real_clock_names.contains(last_seg) || vars.contains(last_seg) {
-                    let propagates_ref = pat_is_ref || is_ref || ref_vars.contains(last_seg);
+                let matched_via_type_ann =
+                    rhs_is_default_call && last_seg == "Default" && type_ann_is_real_clock;
+                if real_clock_names.contains(last_seg)
+                    || vars.contains(last_seg)
+                    || matched_via_type_ann
+                {
+                    let propagates_ref =
+                        pat_is_ref || is_ref || type_ann_is_ref || ref_vars.contains(last_seg);
                     vars.insert(var_name.to_string());
                     if propagates_ref {
                         ref_vars.insert(var_name.to_string());
@@ -1292,6 +1372,29 @@ fn scan_rust_source_for_direct_real_clock(
             }
             if is_type_or_alias {
                 let mut assoc_cur = cursor;
+                // Handle `<RealClock>::...` and `<RealClock as TraitPath>::...`.
+                if code[assoc_cur..].starts_with("as") {
+                    let after_as = assoc_cur + 2;
+                    if after_as < bytes.len() && bytes[after_as].is_ascii_whitespace() {
+                        let mut gt_cur = after_as;
+                        let mut angle_depth = 1usize;
+                        while gt_cur < bytes.len() {
+                            match bytes[gt_cur] {
+                                b'<' => angle_depth += 1,
+                                b'>' => {
+                                    angle_depth = angle_depth.saturating_sub(1);
+                                    if angle_depth == 0 {
+                                        assoc_cur = gt_cur;
+                                        break;
+                                    }
+                                }
+                                b';' | b'{' | b'}' => break,
+                                _ => {}
+                            }
+                            gt_cur += 1;
+                        }
+                    }
+                }
                 if assoc_cur < bytes.len() && bytes[assoc_cur] == b'>' {
                     assoc_cur += 1;
                     while assoc_cur < bytes.len() && bytes[assoc_cur].is_ascii_whitespace() {
@@ -1315,14 +1418,8 @@ fn scan_rust_source_for_direct_real_clock(
                         if code[assoc_cur..].starts_with(forbidden_fn) {
                             let after_fn = assoc_cur + forbidden_fn.len();
                             if after_fn == bytes.len() || !is_ident_continue(bytes[after_fn]) {
-                                let mut p = after_fn;
-                                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                                    p += 1;
-                                }
-                                if p < bytes.len() && bytes[p] == b'(' {
-                                    let end_line = byte_offset_to_line(p);
-                                    record_violation(start_line, end_line);
-                                }
+                                let end_line = byte_offset_to_line(after_fn.saturating_sub(1));
+                                record_violation(start_line, end_line);
                             }
                         }
                     }

@@ -1476,7 +1476,9 @@ fn t_pkg_nixos_module_matches_uccd_service_hardening() {
         !uccd_section.contains("CAP_SYS_RAWIO"),
         "nix/nixos-module.nix services.uccd must not grant CAP_SYS_RAWIO"
     );
-    let sleep_svc = std::fs::read_to_string(repo_root().join("uccd/uccd-sleep.service")).unwrap();
+    let sleep_svc = filter_systemd_comment_lines(
+        &std::fs::read_to_string(root.join("uccd/uccd-sleep.service")).unwrap(),
+    );
     assert!(
         !sleep_svc.contains("CAP_SYS_RAWIO") && !sleep_section.contains("CAP_SYS_RAWIO"),
         "uccd-sleep.service and nix/nixos-module.nix services.uccd-sleep must not grant CAP_SYS_RAWIO"

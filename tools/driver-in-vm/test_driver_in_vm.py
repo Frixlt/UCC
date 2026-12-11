@@ -645,5 +645,32 @@ class CausalVmRestoreTests(unittest.TestCase):
             self.assertTrue(resolved.is_relative_to(mod_root))
 
 
+
+    def test_resolve_wmi_module_path_rejects_symlink_escape_outside_root(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+            outside_wmi = outside / "wmi.ko"
+            outside_wmi.write_bytes(b"outside")
+
+            mod_root = base / "modules" / "6.12.0-test"
+            wmi_dir = mod_root / "kernel" / "drivers" / "platform" / "x86"
+            wmi_dir.mkdir(parents=True)
+            (wmi_dir / "wmi.ko").symlink_to(outside_wmi)
+            (mod_root / "modules.dep").write_text(
+                "kernel/drivers/platform/x86/wmi.ko:\n", encoding="utf-8"
+            )
+
+            valid_wmi = mod_root / "kernel" / "drivers" / "platform" / "wmi" / "wmi.ko.zst"
+            valid_wmi.parent.mkdir(parents=True)
+            valid_wmi.write_bytes(b"valid")
+
+            resolved = RUNNER.resolve_wmi_module_path("6.12.0-test", module_roots=(mod_root,))
+            self.assertEqual(resolved, valid_wmi)
+
+
 if __name__ == "__main__":
     unittest.main()

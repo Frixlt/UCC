@@ -582,10 +582,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let report = xtask::phase3_check::run_wiring_check(&root);
             println!("{}", serde_json::to_string_pretty(&report)?);
             if parsed.enforce && !report.passed {
+                let mut details: Vec<&str> = report.blockers.iter().map(String::as_str).collect();
+                if let Some(err) = report.error.as_deref() {
+                    details.push(err);
+                }
                 return Err(format!(
                     "wiring-check --enforce failed (status={}): {}",
                     report.status,
-                    report.blockers.join("; ")
+                    details.join("; ")
                 )
                 .into());
             }

@@ -932,7 +932,41 @@ pub fn verify_workspace_msrv_and_members(
     }
 
     for unquoted in &members {
-        let manifest = workspace_root.join(unquoted).join("Cargo.toml");
+        let rel = std::path::Path::new(unquoted);
+        if unquoted.is_empty()
+            || rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(format!(
+                "{label} workspace member path must be relative inside workspace: {unquoted}"
+            ));
+        }
+        let mut walk = workspace_root.to_path_buf();
+        for comp in rel.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                walk.push(seg);
+                let meta = std::fs::symlink_metadata(&walk).map_err(|e| {
+                    format!(
+                        "{label} failed to inspect workspace member path {}: {e}",
+                        walk.display()
+                    )
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "{label} refuses symlinked workspace member directory component: {}",
+                        walk.display()
+                    ));
+                }
+            }
+        }
+        let manifest = walk.join("Cargo.toml");
         let content = read_regular_to_string_nofollow(&manifest)
             .map_err(|e| format!("Failed to read {}: {e}", manifest.display()))?;
         let mut in_package = false;
