@@ -58,6 +58,44 @@ fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
     }
 }
 
+/// Walks existing ancestor components of `dir` on Windows and rejects any
+/// symlink, NTFS junction / reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`), or
+/// non-directory component before creating or opening files beneath it (`R20-R2`).
+#[cfg(windows)]
+pub(crate) fn verify_windows_ancestors_no_reparse(dir: &Path) -> std::io::Result<()> {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::Normal(_) => {
+                cur.push(comp);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "Refusing to traverse reparse-point or non-directory ancestor {}",
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(unix))]
 fn verify_non_unix_parent_dir(path: &Path, create_dir: bool) -> Result<Option<PathBuf>, String> {
     let dir = path
@@ -66,9 +104,45 @@ fn verify_non_unix_parent_dir(path: &Path, create_dir: bool) -> Result<Option<Pa
     if dir.as_os_str().is_empty() {
         return Ok(Some(dir.to_path_buf()));
     }
+    #[cfg(windows)]
+    verify_windows_ancestors_no_reparse(dir)
+        .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
     if create_dir {
-        fs::create_dir_all(dir)
-            .map_err(|_| "Cannot create sleep snapshot directory".to_string())?;
+        use std::path::Component;
+        let mut cur = PathBuf::new();
+        for comp in dir.components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => cur.push(comp),
+                Component::CurDir => {}
+                Component::ParentDir | Component::Normal(_) => {
+                    cur.push(comp);
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                                return Err("Unsafe sleep snapshot directory".to_string());
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            match fs::create_dir(&cur) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                                Err(_) => {
+                                    return Err(
+                                        "Cannot create sleep snapshot directory".to_string()
+                                    );
+                                }
+                            }
+                            let meta = fs::symlink_metadata(&cur)
+                                .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
+                            if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                                return Err("Unsafe sleep snapshot directory".to_string());
+                            }
+                        }
+                        Err(_) => return Err("Unsafe sleep snapshot directory".to_string()),
+                    }
+                }
+            }
+        }
     }
     let meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,

@@ -106,7 +106,7 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 #[cfg(windows)]
-mod windows_io {
+pub(crate) mod windows_io {
     use super::{is_reparse_point_or_symlink, ConfigError, FILE_FLAG_OPEN_REPARSE_POINT};
     use std::fs;
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -786,6 +786,58 @@ mod unix_io {
 
     /// Atomically renames a guarded temporary file over `dest_name` inside `dir_fd`
     /// and disarms the cleanup guard on success.
+    pub(crate) fn chmod_temp_in_dir(
+        dir_fd: BorrowedFd<'_>,
+        temp_name: &OsStr,
+        mode: u32,
+        context_dir: &Path,
+    ) -> Result<(), ConfigError> {
+        let fd = openat(
+            dir_fd,
+            temp_name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| {
+            map_errno(
+                err,
+                &format!(
+                    "opening temporary file for mode update in {}",
+                    context_dir.display()
+                ),
+            )
+        })?;
+        fchmod(
+            &fd,
+            Mode::from_bits_truncate(mode as nix::sys::stat::mode_t),
+        )
+        .map_err(|err| {
+            map_errno(
+                err,
+                &format!(
+                    "updating temporary file permissions in {}",
+                    context_dir.display()
+                ),
+            )
+        })?;
+        loop {
+            match fsync(&fd) {
+                Ok(()) => break,
+                Err(Errno::EINTR) => continue,
+                Err(err) => {
+                    return Err(map_errno(
+                        err,
+                        &format!(
+                            "syncing temporary file after mode update in {}",
+                            context_dir.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn rename_temp_in_dir(
         dir_fd: BorrowedFd<'_>,
         guard: &mut TempFileGuard<'_>,
@@ -1155,6 +1207,27 @@ fn write_atomic_with_gate_inner(
         if !commit_gate() {
             return Ok(false);
         }
+
+        // R20-R1-02: Re-stat target after commit_gate() so concurrent creation, replacement
+        // (e.g. symlink), or chmod(0444) before the gate is caught before backup rotation/rename.
+        let existing_mode = unix_io::stat_regular_in_dir(dir_fd, file_name, target_path)?;
+        if !is_root {
+            if let Some(m) = existing_mode {
+                if (m & 0o222) == 0 {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Target file {} is read-only",
+                        target_path.display()
+                    )));
+                }
+            }
+        }
+        let post_gate_mode = unix_io::target_mode_from_stat(existing_mode, is_root);
+        let target_mode = if post_gate_mode != target_mode {
+            unix_io::chmod_temp_in_dir(dir_fd, target_temp_guard.name(), post_gate_mode, parent)?;
+            post_gate_mode
+        } else {
+            target_mode
+        };
 
         // 5. Rotate backup of existing target file (both canonical .bak and legacy .backup)
         if existing_mode.is_some() {

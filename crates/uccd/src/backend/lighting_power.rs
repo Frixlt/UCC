@@ -875,6 +875,16 @@ impl LiveUccdBackend {
         self.lid_closed.load(Ordering::SeqCst)
     }
 
+    /// Atomically reads `lid_closed` and publishes it to `display_controller` under
+    /// `lid_publish_lock` so concurrent `on_lid_state_changed` and resume cannot publish
+    /// a stale lid state out of order (`R20-R5-02`).
+    pub(super) fn publish_current_lid_state_to_display(&self) -> bool {
+        let _lid_guard = self.lock_mutex(&self.lid_publish_lock);
+        let closed = self.lid_closed.load(Ordering::SeqCst);
+        let _ = self.facade.display_controller().set_lid_closed(closed);
+        closed
+    }
+
     /// Blanks keyboard backlight, lid logo, and optional water cooler LED in RAM on lid close (`M8.10`),
     /// restoring previous live states when reopened without mutating `settings.json`.
     /// Returns `true` when the lid state actually transitioned.
@@ -884,18 +894,17 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
         {
+            let _lid_guard = self.lock_mutex(&self.lid_publish_lock);
             self.lid_closed.store(closed, Ordering::SeqCst);
-            let _ = self
-                .facade
-                .display_controller()
-                .set_lid_closed(self.is_lid_closed());
+            let _ = self.facade.display_controller().set_lid_closed(closed);
             return false;
         }
-        let prev = self.lid_closed.swap(closed, Ordering::SeqCst);
-        let _ = self
-            .facade
-            .display_controller()
-            .set_lid_closed(self.is_lid_closed());
+        let prev = {
+            let _lid_guard = self.lock_mutex(&self.lid_publish_lock);
+            let prev = self.lid_closed.swap(closed, Ordering::SeqCst);
+            let _ = self.facade.display_controller().set_lid_closed(closed);
+            prev
+        };
         if prev == closed {
             return false;
         }

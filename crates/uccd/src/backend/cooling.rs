@@ -558,6 +558,14 @@ pub(super) fn apply_saved_wc_led_preference(
 pub fn load_saved_cooler_config(path: &Path) -> Option<SavedCoolerConfig> {
     use std::io::Read;
     const MAX_AQUARIS_CONFIG_BYTES: u64 = 64 * 1024;
+    #[cfg(windows)]
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty()
+            && crate::sleep_state::verify_windows_ancestors_no_reparse(parent).is_err()
+        {
+            return None;
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -901,6 +909,62 @@ impl LiveUccdBackend {
     }
 
     /// Runs one synchronous fan control tick and records fan snapshots + auto WC target updates.
+    /// Completes `Starting`/`Resuming`/`Running` lifecycle & arbiter ownership recovery when
+    /// `thermal_watchdog_fenced` is armed, without touching EC fan hardware (`R7-P1 #1`, `R20-R4-02`).
+    fn try_recover_watchdog_fence_no_hw(&self, fresh_auto_confirmed_epoch: Option<u64>) -> bool {
+        // Lock `activation_wait` before `fence_transition_lock` (matching `backend.rs` acyclic
+        // order `activation_wait -> fence_transition_lock -> starting_transition_lock ->
+        // lifecycle.inner`) so `hardware_activation_pending` cannot clear between
+        // `activate_hardware` releasing `fence_transition_lock` and this recovery check.
+        let _activation_guard = self.lock_mutex(&self.activation_wait.0);
+        let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+        if !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+            || self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || self.facade.is_manual_thermal_override_blocked()
+        {
+            return false;
+        }
+        if let Some(ep) = fresh_auto_confirmed_epoch {
+            if self.sleep_epoch.load(Ordering::SeqCst) == ep {
+                self.suspend_fans_auto_verified
+                    .store(true, Ordering::SeqCst);
+                self.watchdog_auto_verified.store(true, Ordering::SeqCst);
+            }
+        }
+        let safety_check = self.current_resume_safety_check();
+        let lifecycle = self.facade.state_store().load().observed.lifecycle;
+        let recovered = match lifecycle {
+            ucc_contracts::LifecycleState::Starting => {
+                if safety_check == ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending {
+                    false
+                } else if !self.hardware_activation_pending.load(Ordering::SeqCst) {
+                    self.facade.try_mark_running(
+                        self.is_vendor_unsupported()
+                            || self.startup_degraded.load(Ordering::SeqCst),
+                    )
+                } else {
+                    self.facade.arbiter().claim_ownership().is_ok()
+                }
+            }
+            ucc_contracts::LifecycleState::Resuming => self.facade.try_mark_running_from_resume(
+                self.is_vendor_unsupported() || self.startup_degraded.load(Ordering::SeqCst),
+                safety_check,
+                true,
+            ),
+            ucc_contracts::LifecycleState::Running => {
+                safety_check != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
+                    && self.facade.arbiter().claim_ownership().is_ok()
+            }
+            _ => false,
+        };
+        if recovered {
+            self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+        }
+        recovered
+    }
+
     pub fn tick_fans_once(&self) -> FanTickSnapshot {
         let lifecycle = self.facade.state_store().load().observed.lifecycle;
         let watchdog_fenced_recovery = self.thermal_watchdog_fenced.load(Ordering::SeqCst)
@@ -950,6 +1014,12 @@ impl LiveUccdBackend {
                 fallback_auto: !self.fan_control_enabled.load(Ordering::SeqCst),
             };
             *self.write_rw(&self.latest_fans) = Some(tick.clone());
+            if self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                && self.try_recover_watchdog_fence_no_hw(None)
+            {
+                self.notify_power_event();
+                self.wake_lightbar_worker();
+            }
             return tick;
         }
         let mut ctrl = self.lock_mutex(&self.fan_controller);
@@ -1157,66 +1227,7 @@ impl LiveUccdBackend {
                     fresh_auto_confirmed_epoch = Some(recovery_epoch);
                 }
             }
-            // R7-P1 #1: Lock `activation_wait` before `fence_transition_lock` (matching
-            // `backend.rs` acyclic order `activation_wait -> fence_transition_lock ->
-            // starting_transition_lock -> lifecycle.inner`) so `hardware_activation_pending`
-            // cannot clear between `activate_hardware` releasing `fence_transition_lock` and
-            // this recovery check.
-            let _activation_guard = self.lock_mutex(&self.activation_wait.0);
-            let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
-            if self.thermal_watchdog_fenced.load(Ordering::SeqCst)
-                && !self.shutting_down.load(Ordering::SeqCst)
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_ec_poisoned()
-                && !self.facade.is_manual_thermal_override_blocked()
-            {
-                if let Some(ep) = fresh_auto_confirmed_epoch {
-                    if self.sleep_epoch.load(Ordering::SeqCst) == ep {
-                        self.suspend_fans_auto_verified
-                            .store(true, Ordering::SeqCst);
-                        self.watchdog_auto_verified.store(true, Ordering::SeqCst);
-                    }
-                }
-                let safety_check = self.current_resume_safety_check();
-                let lifecycle = self.facade.state_store().load().observed.lifecycle;
-                recovered = match lifecycle {
-                    ucc_contracts::LifecycleState::Starting => {
-                        if safety_check
-                            == ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
-                        {
-                            false
-                        } else if !self.hardware_activation_pending.load(Ordering::SeqCst) {
-                            // Activation already completed while fenced and skipped
-                            // `try_mark_running`; `try_mark_running` atomically claims
-                            // arbiter ownership and transitions `Starting -> Running`.
-                            self.facade.try_mark_running(
-                                self.is_vendor_unsupported()
-                                    || self.startup_degraded.load(Ordering::SeqCst),
-                            )
-                        } else {
-                            // Activation is still in flight; reclaim arbiter ownership so
-                            // `activate_hardware()` can finish and call `try_mark_running`.
-                            self.facade.arbiter().claim_ownership().is_ok()
-                        }
-                    }
-                    ucc_contracts::LifecycleState::Resuming => {
-                        self.facade.try_mark_running_from_resume(
-                            self.is_vendor_unsupported()
-                                || self.startup_degraded.load(Ordering::SeqCst),
-                            safety_check,
-                            true,
-                        )
-                    }
-                    ucc_contracts::LifecycleState::Running => {
-                        safety_check != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
-                            && self.facade.arbiter().claim_ownership().is_ok()
-                    }
-                    _ => false,
-                };
-                if recovered {
-                    self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
-                }
-            }
+            recovered = self.try_recover_watchdog_fence_no_hw(fresh_auto_confirmed_epoch);
         }
         if recovered {
             self.notify_power_event();
@@ -2791,14 +2802,6 @@ pub async fn run_water_cooler_ble_loop(
             }
             continue;
         }
-        if backend.facade.is_profile_journal_blocked() {
-            tokio::select! {
-                biased;
-                _ = stop_rx.changed() => break,
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-            }
-            continue;
-        }
         let wc_enabled = backend.water_cooler_enabled.load(Ordering::SeqCst);
         if wc_enabled != last_wc_enabled {
             last_wc_enabled = wc_enabled;
@@ -2831,7 +2834,10 @@ pub async fn run_water_cooler_ble_loop(
                 sync_wc_power_and_targets(&backend, false).await;
                 had_activity = true;
             }
-        } else if active_session.is_none() && backend.allows_runtime_mutation() {
+        } else if active_session.is_none()
+            && backend.allows_runtime_mutation()
+            && !backend.facade.is_profile_journal_blocked()
+        {
             let saved = crate::orchestrator::run_detached_blocking_value("uccd-wc-cfg", || {
                 load_saved_cooler_identity(&default_aquaris_config_path())
             })
@@ -2861,6 +2867,7 @@ pub async fn run_water_cooler_ble_loop(
                     if backend.cooler_suspending.load(Ordering::SeqCst)
                         || !backend.water_cooler_enabled.load(Ordering::SeqCst)
                         || !backend.allows_runtime_mutation()
+                        || backend.facade.is_profile_journal_blocked()
                         || *stop_rx.borrow()
                         || backend.shutting_down.load(Ordering::SeqCst)
                     {
@@ -2944,6 +2951,7 @@ pub async fn run_water_cooler_ble_loop(
                 if let Some(since) = connect_since {
                     if backend.clock.elapsed_since(since) >= WC_CONNECT_DEBOUNCE
                         && backend.allows_runtime_mutation()
+                        && !backend.facade.is_profile_journal_blocked()
                         && !backend.water_cooler_connected.swap(true, Ordering::SeqCst)
                     {
                         sync_wc_pwup_blocking(&backend, true).await;
@@ -2968,7 +2976,8 @@ pub async fn run_water_cooler_ble_loop(
                     }
                 }
 
-                let allow_runtime = backend.allows_runtime_mutation();
+                let allow_runtime = backend.allows_runtime_mutation()
+                    && !backend.facade.is_profile_journal_blocked();
                 let watchdog_fenced = backend.thermal_watchdog_fenced.load(Ordering::SeqCst);
                 let packets = if allow_runtime {
                     backend.drain_cooler_commands()
@@ -3006,7 +3015,8 @@ pub async fn run_water_cooler_ble_loop(
                                 }
                             }
                         }
-                        let runtime_allowed = backend.allows_runtime_mutation();
+                        let runtime_allowed = backend.allows_runtime_mutation()
+                            && !backend.facade.is_profile_journal_blocked();
                         let emergency_only_allowed = !runtime_allowed
                             && backend.thermal_watchdog_fenced.load(Ordering::SeqCst)
                             && is_emergency_wc_packet(&pkt);

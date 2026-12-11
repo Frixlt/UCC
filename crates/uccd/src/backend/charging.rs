@@ -2486,6 +2486,30 @@ impl LiveUccdBackend {
                             } else if start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq
                                 || end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq
                             {
+                                let start_sup =
+                                    start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
+                                let end_sup = end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
+                                if start_sup != end_sup {
+                                    let (rb_path, rb_val) = if !start_sup {
+                                        (&start_path, prev_start)
+                                    } else {
+                                        (&end_path, prev_end)
+                                    };
+                                    let restored = !self.cooler_suspending.load(Ordering::SeqCst)
+                                        && !self.rollback_aborted()
+                                        && self.write_charging_u8_checked(rb_path, rb_val, true)
+                                        && self
+                                            .sysfs
+                                            .read(rb_path)
+                                            .ok()
+                                            .and_then(|v| v.trim().parse::<u8>().ok())
+                                            == Some(rb_val);
+                                    if !restored {
+                                        degraded_rollback = Some(
+                                            "charge threshold pair partially superseded; failed rolling back non-superseded field",
+                                        );
+                                    }
+                                }
                                 Err(ActionError::retryable(
                                     ActionErrorCode::HardwareUnavailable,
                                     "charge threshold pair superseded by newer update",
@@ -2519,6 +2543,34 @@ impl LiveUccdBackend {
                                     )
                                     .is_some();
                                 if superseded_during_commit {
+                                    let start_sup =
+                                        start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
+                                    let end_sup =
+                                        end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
+                                    if start_sup != end_sup {
+                                        let (rb_path, rb_val) = if !start_sup {
+                                            (&start_path, prev_start)
+                                        } else {
+                                            (&end_path, prev_end)
+                                        };
+                                        let restored = !self
+                                            .cooler_suspending
+                                            .load(Ordering::SeqCst)
+                                            && !self.rollback_aborted()
+                                            && self
+                                                .write_charging_u8_checked(rb_path, rb_val, true)
+                                            && self
+                                                .sysfs
+                                                .read(rb_path)
+                                                .ok()
+                                                .and_then(|v| v.trim().parse::<u8>().ok())
+                                                == Some(rb_val);
+                                        if !restored {
+                                            degraded_rollback = Some(
+                                                "charge threshold pair partially superseded; failed rolling back non-superseded field",
+                                            );
+                                        }
+                                    }
                                     Err(ActionError::retryable(
                                         ActionErrorCode::HardwareUnavailable,
                                         "charge threshold pair superseded by newer update",
@@ -2552,13 +2604,15 @@ impl LiveUccdBackend {
                                     if self.charging_write_seq.load(Ordering::SeqCst)
                                         != expected_post_write_seq
                                     {
-                                        if start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq
-                                            || end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq
-                                        {
-                                            Err(ActionError::retryable(
-                                                ActionErrorCode::HardwareUnavailable,
-                                                "charge threshold pair superseded by newer update",
-                                            ))
+                                        let start_sup = start_seq_ctl.seq.load(Ordering::SeqCst)
+                                            != my_start_seq;
+                                        let end_sup =
+                                            end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
+                                        if start_sup && end_sup {
+                                            Ok(serde_json::json!({
+                                                "start_percent": start,
+                                                "end_percent": end,
+                                            }))
                                         } else if !self.write_aborted_by_shutdown()
                                             && !self.cooler_suspending.load(Ordering::SeqCst)
                                             && !self.facade.is_profile_journal_blocked()
@@ -2576,30 +2630,55 @@ impl LiveUccdBackend {
                                                     ActionErrorCode::HardwareUnavailable,
                                                     "charge threshold pair drift re-apply blocked by lifecycle",
                                                 ))
-                                            } else if !self.restore_charge_pair_hardware(
-                                                &start_path,
-                                                &end_path,
-                                                start,
-                                                end,
-                                                !raise_end_first,
-                                            ) {
-                                                tracing::warn!(
-                                                    start,
-                                                    end,
-                                                    "set_charge_thresholds_pair drift re-apply failed; marking mode_reapply_pending and PartialDegraded"
-                                                );
-                                                degraded_rollback = Some(
-                                                    "charge threshold pair drift re-apply failed",
-                                                );
-                                                Err(ActionError::retryable(
-                                                    ActionErrorCode::HardwareUnavailable,
-                                                    "charge threshold pair drift re-apply failed",
-                                                ))
                                             } else {
-                                                Ok(serde_json::json!({
-                                                    "start_percent": start,
-                                                    "end_percent": end,
-                                                }))
+                                                let reapplied = if !start_sup && !end_sup {
+                                                    self.restore_charge_pair_hardware(
+                                                        &start_path,
+                                                        &end_path,
+                                                        start,
+                                                        end,
+                                                        !raise_end_first,
+                                                    )
+                                                } else if !start_sup {
+                                                    self.write_charging_u8_checked(
+                                                        &start_path,
+                                                        start,
+                                                        true,
+                                                    ) && self
+                                                        .sysfs
+                                                        .read(&start_path)
+                                                        .ok()
+                                                        .and_then(|v| v.trim().parse::<u8>().ok())
+                                                        == Some(start)
+                                                } else {
+                                                    self.write_charging_u8_checked(
+                                                        &end_path, end, true,
+                                                    ) && self
+                                                        .sysfs
+                                                        .read(&end_path)
+                                                        .ok()
+                                                        .and_then(|v| v.trim().parse::<u8>().ok())
+                                                        == Some(end)
+                                                };
+                                                if !reapplied {
+                                                    tracing::warn!(
+                                                        start,
+                                                        end,
+                                                        "set_charge_thresholds_pair drift re-apply failed; marking mode_reapply_pending and PartialDegraded"
+                                                    );
+                                                    degraded_rollback = Some(
+                                                        "charge threshold pair drift re-apply failed",
+                                                    );
+                                                    Err(ActionError::retryable(
+                                                        ActionErrorCode::HardwareUnavailable,
+                                                        "charge threshold pair drift re-apply failed",
+                                                    ))
+                                                } else {
+                                                    Ok(serde_json::json!({
+                                                        "start_percent": start,
+                                                        "end_percent": end,
+                                                    }))
+                                                }
                                             }
                                         } else {
                                             Ok(serde_json::json!({
@@ -2696,6 +2775,30 @@ impl LiveUccdBackend {
                         } else if start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq
                             || end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq
                         {
+                            let start_sup =
+                                start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
+                            let end_sup = end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
+                            if start_sup != end_sup {
+                                let restored = if let Some((prev_start, prev_end)) = eff_prev_ec {
+                                    let (cur_s, cur_e) = self
+                                        .platform
+                                        .read_charge_thresholds()
+                                        .unwrap_or((start, end));
+                                    let (rb_s, rb_e) = if !start_sup {
+                                        (prev_start, cur_e)
+                                    } else {
+                                        (cur_s, prev_end)
+                                    };
+                                    rb_s < rb_e && self.restore_ec_charge_pair_hardware(rb_s, rb_e)
+                                } else {
+                                    false
+                                };
+                                if !restored {
+                                    degraded_rollback = Some(
+                                        "EC charge threshold pair partially superseded; failed rolling back non-superseded field",
+                                    );
+                                }
+                            }
                             Err(ActionError::retryable(
                                 ActionErrorCode::HardwareUnavailable,
                                 "charge threshold pair superseded by newer update",
@@ -2726,6 +2829,32 @@ impl LiveUccdBackend {
                                 )
                                 .is_some();
                             if superseded_during_commit {
+                                let start_sup =
+                                    start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
+                                let end_sup = end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
+                                if start_sup != end_sup {
+                                    let restored = if let Some((prev_start, prev_end)) = eff_prev_ec
+                                    {
+                                        let (cur_s, cur_e) = self
+                                            .platform
+                                            .read_charge_thresholds()
+                                            .unwrap_or((start, end));
+                                        let (rb_s, rb_e) = if !start_sup {
+                                            (prev_start, cur_e)
+                                        } else {
+                                            (cur_s, prev_end)
+                                        };
+                                        rb_s < rb_e
+                                            && self.restore_ec_charge_pair_hardware(rb_s, rb_e)
+                                    } else {
+                                        false
+                                    };
+                                    if !restored {
+                                        degraded_rollback = Some(
+                                            "EC charge threshold pair partially superseded; failed rolling back non-superseded field",
+                                        );
+                                    }
+                                }
                                 Err(ActionError::retryable(
                                     ActionErrorCode::HardwareUnavailable,
                                     "charge threshold pair superseded by newer update",

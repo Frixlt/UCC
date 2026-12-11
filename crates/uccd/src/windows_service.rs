@@ -213,11 +213,14 @@ struct PendingPowerState {
     sleep: Option<PendingSleepTask>,
     power_status_changed: bool,
     closed: bool,
+    completed_suspend_epoch: u64,
 }
+
+type PowerEventQueue = Arc<(std::sync::Mutex<PendingPowerState>, std::sync::Condvar)>;
 
 struct PowerEventDispatcher {
     backend: Arc<LiveUccdBackend>,
-    queue: Arc<(std::sync::Mutex<PendingPowerState>, std::sync::Condvar)>,
+    queue: PowerEventQueue,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -277,6 +280,10 @@ impl PowerEventDispatcher {
                         }
                         (sleep_task, power_changed, periodic_tick)
                     };
+                    let suspend_epoch = match &sleep_task {
+                        Some(PendingSleepTask::Suspend { epoch }) => Some(*epoch),
+                        _ => None,
+                    };
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if let Some(task) = sleep_task {
                             match task {
@@ -327,6 +334,13 @@ impl PowerEventDispatcher {
                             }
                         }
                     }));
+                    if let Some(epoch) = suspend_epoch {
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if epoch > state.completed_suspend_epoch {
+                            state.completed_suspend_epoch = epoch;
+                        }
+                        cvar.notify_all();
+                    }
                     if res.is_err() {
                         tracing::error!("Windows SCM power event worker caught panic");
                     }
@@ -340,10 +354,10 @@ impl PowerEventDispatcher {
         }
     }
 
-    fn dispatch(&self, kind: PowerEventKind) {
+    fn dispatch(&self, kind: PowerEventKind) -> Option<u64> {
         if self.worker.is_none() {
             tracing::warn!("Windows SCM power event worker unavailable; dropping event");
-            return;
+            return None;
         }
         let (lock, cvar) = &*self.queue;
         match kind {
@@ -353,25 +367,70 @@ impl PowerEventDispatcher {
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if !state.closed {
                     state.sleep = Some(PendingSleepTask::Suspend { epoch });
-                    cvar.notify_one();
+                    cvar.notify_all();
+                    return Some(epoch);
                 }
+                None
             }
             PowerEventKind::ResumeAutomatic | PowerEventKind::ResumeSuspend => {
                 let epoch = self.backend.begin_sleep_epoch();
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if !state.closed {
                     state.sleep = Some(PendingSleepTask::Resume { epoch });
-                    cvar.notify_one();
+                    cvar.notify_all();
                 }
+                None
             }
             PowerEventKind::PowerStatusChange => {
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if !state.closed {
                     state.power_status_changed = true;
-                    cvar.notify_one();
+                    cvar.notify_all();
                 }
+                None
             }
-            PowerEventKind::Other(_) => {}
+            PowerEventKind::Other(_) => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn suspend_wait_handles(&self) -> (PowerEventQueue, Arc<LiveUccdBackend>) {
+        (Arc::clone(&self.queue), Arc::clone(&self.backend))
+    }
+
+    #[cfg(windows)]
+    fn wait_for_suspend_epoch(
+        queue: &(std::sync::Mutex<PendingPowerState>, std::sync::Condvar),
+        backend: &LiveUccdBackend,
+        epoch: u64,
+        timeout: std::time::Duration,
+    ) {
+        let (lock, cvar) = queue;
+        let deadline = backend.clock.now() + timeout;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.closed && state.completed_suspend_epoch < epoch {
+            let now = backend.clock.now();
+            if now >= deadline {
+                tracing::warn!(
+                    epoch,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "Timed out waiting for Windows suspend P0 EC handoff before returning to SCM"
+                );
+                break;
+            }
+            let wait_dur = deadline.saturating_duration_since(now);
+            let (guard, wait_res) = cvar
+                .wait_timeout(state, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if wait_res.timed_out() && !state.closed && state.completed_suspend_epoch < epoch {
+                tracing::warn!(
+                    epoch,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "Timed out waiting for Windows suspend P0 EC handoff before returning to SCM"
+                );
+                break;
+            }
         }
     }
 }
@@ -411,6 +470,8 @@ pub struct ServiceLifecycle<R: ServiceStatusReporter> {
     stop_requested: Arc<AtomicBool>,
     power_events: Vec<PowerEventKind>,
     power_dispatcher: Option<PowerEventDispatcher>,
+    #[cfg(windows)]
+    pending_suspend_epoch: Option<u64>,
     reporter: R,
 }
 
@@ -425,6 +486,8 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
             stop_requested: Arc::new(AtomicBool::new(false)),
             power_events: Vec::new(),
             power_dispatcher: None,
+            #[cfg(windows)]
+            pending_suspend_epoch: None,
             reporter,
         }
     }
@@ -674,7 +737,13 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
                     }
                     self.power_events.push(kind);
                     if let Some(ref dispatcher) = self.power_dispatcher {
-                        dispatcher.dispatch(kind);
+                        let dispatched_epoch = dispatcher.dispatch(kind);
+                        #[cfg(windows)]
+                        if let Some(ep) = dispatched_epoch {
+                            self.pending_suspend_epoch = Some(ep);
+                        }
+                        #[cfg(not(windows))]
+                        let _ = dispatched_epoch;
                     }
                 }
                 Ok(self.state)
@@ -684,6 +753,16 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
                 control,
             }),
         }
+    }
+
+    #[cfg(windows)]
+    fn take_pending_suspend_wait(
+        &mut self,
+    ) -> Option<(PowerEventQueue, Arc<LiveUccdBackend>, u64)> {
+        let epoch = self.pending_suspend_epoch.take()?;
+        let dispatcher = self.power_dispatcher.as_ref()?;
+        let (queue, backend) = dispatcher.suspend_wait_handles();
+        Some((queue, backend, epoch))
     }
 }
 
@@ -1165,20 +1244,37 @@ mod win32_scm {
             let Some(lifecycle) = lifecycle else {
                 return ERROR_CALL_NOT_IMPLEMENTED;
             };
-            let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.handle_control(parsed) {
-                Ok(_) => NO_ERROR,
-                Err(ServiceError::ControlRejected { .. }) => ERROR_CALL_NOT_IMPLEMENTED,
-                Err(_) => match parsed {
-                    ServiceControl::Interrogate => NO_ERROR,
-                    ServiceControl::Stop | ServiceControl::Shutdown
-                        if guard.is_stop_requested() =>
-                    {
-                        NO_ERROR
-                    }
-                    _ => ERROR_CALL_NOT_IMPLEMENTED,
-                },
+            let (res, suspend_wait) = {
+                let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                let res = match guard.handle_control(parsed) {
+                    Ok(_) => NO_ERROR,
+                    Err(ServiceError::ControlRejected { .. }) => ERROR_CALL_NOT_IMPLEMENTED,
+                    Err(_) => match parsed {
+                        ServiceControl::Interrogate => NO_ERROR,
+                        ServiceControl::Stop | ServiceControl::Shutdown
+                            if guard.is_stop_requested() =>
+                        {
+                            NO_ERROR
+                        }
+                        _ => ERROR_CALL_NOT_IMPLEMENTED,
+                    },
+                };
+                let wait = if res == NO_ERROR {
+                    guard.take_pending_suspend_wait()
+                } else {
+                    None
+                };
+                (res, wait)
+            };
+            if let Some((queue, backend, epoch)) = suspend_wait {
+                PowerEventDispatcher::wait_for_suspend_epoch(
+                    &queue,
+                    &backend,
+                    epoch,
+                    std::time::Duration::from_millis(1500),
+                );
             }
+            res
         }))
         .unwrap_or(ERROR_CALL_NOT_IMPLEMENTED)
     }

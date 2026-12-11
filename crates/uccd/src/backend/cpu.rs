@@ -600,6 +600,11 @@ impl LiveUccdBackend {
                     if self.rollback_aborted()
                         || (!allow_during_shutdown_rollback && self.write_aborted_by_shutdown())
                     {
+                        if gov_changed {
+                            if let Some(orig_epp) = pre_gov_epp {
+                                rollback.push((epp_path, orig_epp));
+                            }
+                        }
                         return Err("Shutdown or suspend in progress".to_string());
                     }
                     match self.sysfs.read(&epp_path) {
@@ -608,6 +613,13 @@ impl LiveUccdBackend {
                                 || (!allow_during_shutdown_rollback
                                     && self.write_aborted_by_shutdown())
                             {
+                                if gov_changed {
+                                    if let Some(orig_epp) = pre_gov_epp {
+                                        if orig_epp != prev_epp.trim() {
+                                            rollback.push((epp_path, orig_epp));
+                                        }
+                                    }
+                                }
                                 return Err("Shutdown or suspend in progress".to_string());
                             }
                             let baseline_epp =
@@ -640,9 +652,15 @@ impl LiveUccdBackend {
                                             cpu.energy_performance_preference,
                                             dir.display()
                                         );
+                                        if gov_changed && baseline_epp != prev_epp.trim() {
+                                            rollback.push((epp_path, baseline_epp.to_string()));
+                                        }
                                         fully_applied = false;
                                     }
                                 } else {
+                                    if gov_changed && baseline_epp != prev_epp.trim() {
+                                        rollback.push((epp_path.clone(), baseline_epp.to_string()));
+                                    }
                                     return Err(format!(
                                         "Failed writing {}: {err}",
                                         epp_path.display()
@@ -653,6 +671,11 @@ impl LiveUccdBackend {
                             }
                         }
                         Err(e) => {
+                            if gov_changed {
+                                if let Some(orig_epp) = pre_gov_epp {
+                                    rollback.push((epp_path.clone(), orig_epp));
+                                }
+                            }
                             return Err(format!(
                                 "Failed reading baseline {}: {e}",
                                 epp_path.display()

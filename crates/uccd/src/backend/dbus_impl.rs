@@ -267,19 +267,33 @@ impl LiveUccdBackend {
             })
             .is_some();
         if !persisted {
-            if !self.is_vendor_unsupported()
-                && self.platform.is_available()
-                && !self.rollback_aborted()
-            {
-                if let Err(err) = self.platform.set_mode_enable(prev_enable) {
+            let mut rollback_failed = false;
+            if !self.is_vendor_unsupported() && self.platform.is_available() {
+                if self.rollback_aborted() {
+                    rollback_failed = true;
+                } else if let Err(err) = self.platform.set_mode_enable(prev_enable) {
                     if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
                         tracing::warn!(
                             prev_enable,
                             error = %err,
                             "set_mode_button_action: failed rolling back set_mode_enable"
                         );
+                        rollback_failed = true;
                     }
                 }
+            }
+            drop(_reconcile_guard);
+            if rollback_failed
+                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                self.set_mode_reapply_pending(true);
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
             }
             return false;
         }
@@ -378,19 +392,34 @@ impl LiveUccdBackend {
                 })
                 .is_some();
             if !persisted {
-                if !self.is_vendor_unsupported()
-                    && self.platform.is_available()
-                    && !self.rollback_aborted()
-                {
-                    if let Err(err) = self.platform.set_mode_enable(prev_enable) {
+                let mut rollback_failed = false;
+                if !self.is_vendor_unsupported() && self.platform.is_available() {
+                    if self.rollback_aborted() {
+                        rollback_failed = true;
+                    } else if let Err(err) = self.platform.set_mode_enable(prev_enable) {
                         if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
                             tracing::warn!(
                                 prev_enable,
                                 error = %err,
                                 "set_hotkey_action(mode_button): failed rolling back set_mode_enable"
                             );
+                            rollback_failed = true;
                         }
                     }
+                }
+                drop(_reconcile_guard);
+                if rollback_failed
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    self.set_mode_reapply_pending(true);
+                    self.facade.state_store().commit_transition(|st| {
+                        st.applied.mode_reapply_pending = true;
+                        if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                            *st.transition_status =
+                                ucc_daemon_core::TransitionStatus::PartialDegraded;
+                        }
+                    });
                 }
                 return false;
             }
@@ -669,7 +698,10 @@ impl UccdBackend for LiveUccdBackend {
                     true
                 };
                 drop(_reconcile_guard);
-                if rollback_failed {
+                if rollback_failed
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
                     self.set_mode_reapply_pending(true);
                     self.facade.state_store().commit_transition(|st| {
                         st.applied.mode_reapply_pending = true;
@@ -1860,6 +1892,7 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
+        let mut updated_active_after_delete: Option<UccProfile> = None;
         let deleted = self
             .update_settings_with_commit(
                 |s| {
@@ -1897,10 +1930,18 @@ impl UccdBackend for LiveUccdBackend {
                     if let Some(ref prof) = updated {
                         self.sync_latest_committed_profile(prof);
                     }
+                    updated_active_after_delete = updated;
                 },
             )
             .is_some();
-        deleted && !self.facade.is_profile_journal_blocked()
+        if deleted && !self.facade.is_profile_journal_blocked() {
+            if let Some(ref prof) = updated_active_after_delete {
+                self.emit_profile_changed(prof);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn get_custom_fan_profiles_json(&self) -> String {
@@ -2348,17 +2389,36 @@ impl UccdBackend for LiveUccdBackend {
                     })
                     .is_some();
                 if !persisted {
-                    if !self.rollback_aborted() {
-                        if let Some(prev) = prev_val {
-                            if let Err(err) = self.sysfs.write(&path, &prev) {
-                                tracing::warn!(
-                                    path = %path.display(),
-                                    prev,
-                                    error = %err,
-                                    "set_fn_lock_status: failed rolling back sysfs value"
-                                );
-                            }
+                    let rollback_failed = if self.rollback_aborted() {
+                        true
+                    } else if let Some(prev) = prev_val {
+                        if let Err(err) = self.sysfs.write(&path, &prev) {
+                            tracing::warn!(
+                                path = %path.display(),
+                                prev,
+                                error = %err,
+                                "set_fn_lock_status: failed rolling back sysfs value"
+                            );
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        true
+                    };
+                    drop(_reconcile_guard);
+                    if rollback_failed
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        self.set_mode_reapply_pending(true);
+                        self.facade.state_store().commit_transition(|st| {
+                            st.applied.mode_reapply_pending = true;
+                            if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                                *st.transition_status =
+                                    ucc_daemon_core::TransitionStatus::PartialDegraded;
+                            }
+                        });
                     }
                     return Err("Failed to persist Fn-Lock status".to_string());
                 }
@@ -2380,16 +2440,35 @@ impl UccdBackend for LiveUccdBackend {
                     })
                     .is_some();
                 if !persisted {
-                    if !self.rollback_aborted() {
-                        if let Some(prev) = prev_val {
-                            if let Err(err) = self.platform.set_fn_lock(prev) {
-                                tracing::warn!(
-                                    prev,
-                                    error = %err,
-                                    "set_fn_lock_status: failed rolling back platform fn_lock value"
-                                );
-                            }
+                    let rollback_failed = if self.rollback_aborted() {
+                        true
+                    } else if let Some(prev) = prev_val {
+                        if let Err(err) = self.platform.set_fn_lock(prev) {
+                            tracing::warn!(
+                                prev,
+                                error = %err,
+                                "set_fn_lock_status: failed rolling back platform fn_lock value"
+                            );
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        true
+                    };
+                    drop(_reconcile_guard);
+                    if rollback_failed
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        self.set_mode_reapply_pending(true);
+                        self.facade.state_store().commit_transition(|st| {
+                            st.applied.mode_reapply_pending = true;
+                            if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                                *st.transition_status =
+                                    ucc_daemon_core::TransitionStatus::PartialDegraded;
+                            }
+                        });
                     }
                     return Err("Failed to persist Fn-Lock status".to_string());
                 }
@@ -3535,6 +3614,7 @@ impl LiveUccdBackend {
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || !still_allowed
                             || self.facade.is_profile_journal_blocked()
+                            || self.facade.active_temp_profile_lease_target().is_some()
                         {
                             return false;
                         }

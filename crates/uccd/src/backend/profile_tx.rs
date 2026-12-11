@@ -782,6 +782,16 @@ impl LiveUccdBackend {
                 if self.facade.is_profile_journal_blocked() {
                     return ApplyOutcome::OutcomeUnknown;
                 }
+                if !matches!(
+                    temp_profile_op,
+                    TempProfileOp::Set {
+                        from_lease: true,
+                        ..
+                    }
+                ) && self.facade.active_temp_profile_lease_target().is_some()
+                {
+                    return ApplyOutcome::StaleRevision;
+                }
                 if persist_state_updates.is_some()
                     || persist_profile_update.is_some()
                     || delete_profile_id.is_some()
@@ -3526,12 +3536,25 @@ impl LiveUccdBackend {
         // hardware with TempProfileOp::Clear; when all leases were revoked, let the single
         // transaction below restore the base profile cleanly without re-entrant double apply.
         let surviving_lease_target = self.facade.active_temp_profile_lease_target();
-        let has_temp_profile = self.read_rw(&self.temp_profile_name).is_some();
+        let temp_profile_snapshot = self.read_rw(&self.temp_profile_name).clone();
+        let has_temp_profile = temp_profile_snapshot.is_some();
         let mode_reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst);
+        let retry_legacy_temp_profile = surviving_lease_target.is_none()
+            && has_temp_profile
+            && !state_changed
+            && !effective_profile_changed
+            && !force_apply
+            && mode_reapply_pending;
         // Skip periodic 200ms state_map overwrite while a temporary profile override is active
-        // and neither the power state changed nor a forced re-apply was requested.
+        // and neither the power state changed nor a forced re-apply was requested, UNLESS
+        // `mode_reapply_pending` is latched (e.g. after PartialDegraded or OutcomeUnknown),
+        // in which case we retry re-applying the active legacy temporary profile (`R20-R3-01`).
         let profile_pending = if surviving_lease_target.is_some()
-            || (has_temp_profile && !state_changed && !effective_profile_changed && !force_apply)
+            || (has_temp_profile
+                && !state_changed
+                && !effective_profile_changed
+                && !force_apply
+                && !retry_legacy_temp_profile)
         {
             false
         } else {
@@ -3631,7 +3654,20 @@ impl LiveUccdBackend {
                 let dec = self.current_decision_state_for(src);
                 let apply_state = dec.profile_state.as_str().to_string();
                 let phys_fallback = dec.effective.as_str().to_string();
-                let (target_profile, has_expected_stored) = {
+                let (target_profile, has_expected_stored) = if retry_legacy_temp_profile {
+                    let temp_id = temp_profile_snapshot
+                        .as_ref()
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_default();
+                    let matched = {
+                        let s = self.read_rw(&self.settings);
+                        s.profiles.get(&temp_id).cloned()
+                    };
+                    match matched {
+                        Some(p) => (p, true),
+                        None => (self.read_rw(&self.active_profile).clone(), false),
+                    }
+                } else {
                     let matched = {
                         let s = self.read_rw(&self.settings);
                         s.get_active_profile_for_mode_with_fallback(
@@ -3690,7 +3726,16 @@ impl LiveUccdBackend {
                         let dec_now =
                             self.current_decision_state_for(self.detect_physical_power_source());
                         let decision_matches = dec_now.profile_state.as_str() == apply_state;
-                        let stored_matches = {
+                        let stored_matches = if retry_legacy_temp_profile {
+                            if has_expected_stored {
+                                self.read_rw(&self.settings)
+                                    .profiles
+                                    .get(&target_profile.id)
+                                    .is_some_and(|cur| cur == &target_profile)
+                            } else {
+                                true
+                            }
+                        } else {
                             let phys_now = dec_now.effective.as_str();
                             let s = self.read_rw(&self.settings);
                             let cur_mapped = s.get_active_profile_for_mode_with_fallback(
@@ -3703,10 +3748,17 @@ impl LiveUccdBackend {
                                 cur_mapped.is_none()
                             }
                         };
+                        let temp_state_matches = if retry_legacy_temp_profile {
+                            self.read_rw(&self.temp_profile_name)
+                                .as_ref()
+                                .is_some_and(|(id, _)| id == &target_profile.id)
+                        } else {
+                            self.read_rw(&self.temp_profile_name).is_none()
+                        };
                         if decision_matches
                             && stored_matches
                             && self.read_rw(&self.active_profile).id == target_profile.id
-                            && self.read_rw(&self.temp_profile_name).is_none()
+                            && temp_state_matches
                         {
                             let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
                                 || self.cooler_suspending.load(Ordering::SeqCst)
@@ -3742,9 +3794,14 @@ impl LiveUccdBackend {
                                     failed_profile: target_profile.clone(),
                                 });
                             }
+                            let base_id = if retry_legacy_temp_profile {
+                                self.base_profile_id_for_decision(&dec_now)
+                            } else {
+                                target_profile.id.clone()
+                            };
                             let _ = self.facade.commit_reconciled_temp_profile_with_pending(
                                 &target_profile.id,
-                                &target_profile.id,
+                                &base_id,
                                 reapply_pending,
                             );
                             break;
