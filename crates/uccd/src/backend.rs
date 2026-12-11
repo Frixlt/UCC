@@ -1288,9 +1288,15 @@ impl LiveUccdBackend {
         if !needs_resume && !needs_lid_open {
             return;
         }
-        let commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+        if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
         {
             let mut st = self.lock_mutex(&self.lightbar_recovery);
+            if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
+                return;
+            }
+            let commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
             if st.sleep_epoch == epoch
                 && st.commit_seq == commit_seq
                 && st.attempts < LIGHTBAR_RECOVERY_MAX_ATTEMPTS
@@ -3683,6 +3689,8 @@ impl LiveUccdBackend {
                 },
             );
             let entered_running = {
+                let (act_lock, act_cvar) = &*self.activation_wait;
+                let mut act_pending = self.lock_mutex(act_lock);
                 let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
                 if self.write_aborted_by_shutdown()
                     || self.sleep_epoch.load(Ordering::SeqCst) != epoch
@@ -3757,6 +3765,10 @@ impl LiveUccdBackend {
                     {
                         self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
                     }
+                    self.hardware_activation_pending
+                        .store(false, Ordering::SeqCst);
+                    *act_pending = false;
+                    act_cvar.notify_all();
                     true
                 }
             };
@@ -3775,7 +3787,6 @@ impl LiveUccdBackend {
             {
                 self.mark_startup_degraded(false);
             }
-            self.set_activation_pending(false);
             let _ = self
                 .facade
                 .display_controller()
