@@ -81,12 +81,14 @@ impl LiveUccdBackend {
         allow_during_shutdown_rollback: bool,
     ) -> bool {
         let shutdown_aborted = || {
-            if allow_during_shutdown_rollback {
-                self.rollback_aborted()
-            } else {
-                self.write_aborted_by_shutdown()
-            }
+            self.rollback_aborted()
+                || (!allow_during_shutdown_rollback
+                    && (self.write_aborted_by_shutdown()
+                        || !self.allows_runtime_resume_reconcile()))
         };
+        if shutdown_aborted() {
+            return false;
+        }
         let mut device_ok = true;
         if apply_display_webcam {
             if profile.display.use_brightness
@@ -137,9 +139,7 @@ impl LiveUccdBackend {
             fc.set_same_speed(profile.fan.same_speed);
             fc.set_profile(self.fan_profile_from_ucc_profile(profile));
             if !fan_enabled {
-                if self.rollback_aborted()
-                    || (!allow_during_shutdown_rollback && !self.allows_runtime_resume_reconcile())
-                {
+                if shutdown_aborted() {
                     device_ok = false;
                     self.set_mode_reapply_pending(true);
                 } else if let Err(e) = fc.restore_auto(self.platform.as_ref()) {
@@ -177,9 +177,7 @@ impl LiveUccdBackend {
             } else {
                 ucc_hardware::CoolerMode::Manual
             });
-            if self.rollback_aborted()
-                || (!allow_during_shutdown_rollback && !self.allows_runtime_resume_reconcile())
-            {
+            if shutdown_aborted() {
                 device_ok = false;
                 self.set_mode_reapply_pending(true);
             } else {
@@ -1956,6 +1954,15 @@ impl LiveUccdBackend {
                     {
                         true
                     } else {
+                        if let Some(outcome) = self.check_phase3_abort_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        ) {
+                            return outcome;
+                        }
                         rewrote_odm_in_phase3 = true;
                         expected_post_odm_tdp_seq = self.tdp_write_seq.load(Ordering::SeqCst);
                         odm_write_verified(code, hw_odm_prev_present)
@@ -1983,6 +1990,15 @@ impl LiveUccdBackend {
                     {
                         true
                     } else {
+                        if let Some(outcome) = self.check_phase3_abort_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        ) {
+                            return outcome;
+                        }
                         rewrote_odm_in_phase3 = true;
                         odm_write_verified(base_odm, true)
                     };
@@ -2113,6 +2129,15 @@ impl LiveUccdBackend {
                 // (e.g., unmanaged start needs managed end raised first), retry after apply.
                 let restored_unmanaged_first =
                     self.restore_unmanaged_charging_baselines(committed_profile, tx_id);
+                if let Some(outcome) = self.check_phase3_abort_locked(
+                    allow_during_resume,
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                ) {
+                    return outcome;
+                }
                 match self.apply_charging_settings_checked(
                     committed_profile,
                     None,
@@ -2124,6 +2149,17 @@ impl LiveUccdBackend {
                             existing.merge_from(rb);
                         } else {
                             undo.charging_rb = Some(rb);
+                        }
+                        if !restored_unmanaged_first {
+                            if let Some(outcome) = self.check_phase3_abort_locked(
+                                allow_during_resume,
+                                &mut undo,
+                                start_epoch,
+                                rollback_failed,
+                                &guard,
+                            ) {
+                                return outcome;
+                            }
                         }
                         if !restored_unmanaged_first
                             && !self.restore_unmanaged_charging_baselines(committed_profile, tx_id)
@@ -3139,6 +3175,10 @@ impl LiveUccdBackend {
                                 .or_else(|| {
                                     self.platform.read_tdp_limits(idx).ok().map(|(_, max)| max)
                                 });
+                            if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                                tdp_restore_ok = false;
+                                break;
+                            }
                             if let Some(default_w) = fallback_w {
                                 if self.write_tdp_verified(idx, default_w) {
                                     tdp_restored_any = true;
@@ -3446,7 +3486,12 @@ impl LiveUccdBackend {
             // #55: Revoke power-state-bound TempProfile leases when the physical or effective
             // power state changes (including WC fallback transitions), deferring StateStore
             // commit and ProfileApplied until hardware rollback succeeds.
-            let _ = self.facade.lease_manager().revoke_power_state_bound();
+            let now_ns = self.facade.clock().awake_now().as_nanos();
+            let now_boot = self.facade.clock().boot_now();
+            let _ = self
+                .facade
+                .lease_manager()
+                .revoke_power_state_bound_dual(now_ns, now_boot);
         }
         // If a non-power-state-bound TempProfile lease survives (e.g. Safety or
         // revoke_on_power_state_change == false), preserve and apply it instead of clobbering
@@ -3535,6 +3580,8 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
+                    || !lifecycle_allows()
+                    || self.facade.is_profile_journal_blocked()
                 {
                     break;
                 }

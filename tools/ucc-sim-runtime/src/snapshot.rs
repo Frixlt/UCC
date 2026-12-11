@@ -204,10 +204,10 @@ impl WorldSnapshot {
         }
         if let crate::solver::Verdict::Violation { reasons } = &self.oracle_state.verdict {
             if reasons.len() > crate::runtime::SimRuntime::MAX_VIOLATION_REASONS {
-                return Err(
-                    "invalid oracle_state in WorldSnapshot: Violation.reasons exceeds 128 cap"
-                        .to_owned(),
-                );
+                return Err(format!(
+                    "invalid oracle_state in WorldSnapshot: Violation.reasons exceeds {} cap",
+                    crate::runtime::SimRuntime::MAX_VIOLATION_REASONS
+                ));
             }
         }
         plant

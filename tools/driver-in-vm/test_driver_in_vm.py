@@ -770,7 +770,6 @@ class CausalVmRestoreTests(unittest.TestCase):
 
 
 
-
     def test_decompress_cmd_bounded_valid_oversized_heavy_stderr_and_timeout(self) -> None:
         import subprocess
         import sys
@@ -911,6 +910,22 @@ class CausalVmRestoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(RuntimeError, "not a regular file"):
                 RUNNER.sha256_file(pathlib.Path(tmp))
+
+    def test_resolve_wmi_module_path_skips_nul_byte_in_modules_dep(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_root = pathlib.Path(tmp) / "6.12.0-test"
+            wmi_dir = mod_root / "kernel" / "drivers" / "platform" / "wmi"
+            wmi_dir.mkdir(parents=True)
+            valid_mod = wmi_dir / "wmi.ko"
+            valid_mod.write_bytes(b"valid")
+            (mod_root / "modules.dep").write_bytes(
+                b"kernel/drivers/platform/wmi/wmi.ko\x00evil:\n"
+                b"kernel/drivers/platform/wmi/wmi.ko:\n"
+            )
+            resolved = RUNNER.resolve_wmi_module_path("6.12.0-test", module_roots=(mod_root,))
+            self.assertEqual(resolved, valid_mod)
 
 
 if __name__ == "__main__":

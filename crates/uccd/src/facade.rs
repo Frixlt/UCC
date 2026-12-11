@@ -467,7 +467,27 @@ impl UccdFacade {
             Arc::clone(&state_store),
             ucc_daemon_core::lifecycle::MAX_P0_TIMEOUT,
         ));
-        let tx_engine = Arc::new(ProfileTxEngine::new(Arc::clone(&state_store), journal));
+        let cancel_arbiter = Arc::clone(&arbiter);
+        let cancel_state = Arc::clone(&state_store);
+        let tx_engine = Arc::new(
+            ProfileTxEngine::new(Arc::clone(&state_store), journal).with_cancel_check(Arc::new(
+                move || {
+                    cancel_arbiter.p0_latch_active()
+                        || matches!(
+                            cancel_arbiter.ownership(),
+                            ucc_contracts::OwnershipState::Fenced(_)
+                                | ucc_contracts::OwnershipState::Revoking(_)
+                        )
+                        || matches!(
+                            cancel_state.load().observed.lifecycle,
+                            ucc_contracts::LifecycleState::Suspending
+                                | ucc_contracts::LifecycleState::Suspended
+                                | ucc_contracts::LifecycleState::ShuttingDown
+                                | ucc_contracts::LifecycleState::Stopped
+                        )
+                },
+            )),
+        );
         let telemetry_store = Arc::new(TelemetryStore::new(Arc::clone(&state_store)));
         let display_controller = ucc_daemon_core::controllers::DisplayDeviceController::new(
             Arc::clone(&arbiter),
@@ -1682,8 +1702,6 @@ impl UccdFacade {
             }
         }
 
-        self.telemetry_store
-            .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
         let _pending_guard = if degraded {
             self.atomics
                 .pending_degraded_starts
@@ -1694,6 +1712,8 @@ impl UccdFacade {
         };
         match transition() {
             Ok(epoch) => {
+                self.telemetry_store
+                    .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
                 let marker = epoch.max(1);
                 if degraded {
                     self.atomics
@@ -1794,15 +1814,19 @@ impl UccdFacade {
 
     /// Transitions the core lifecycle to `Resuming` on wake (`PrepareForSleep(false)`).
     pub fn mark_resuming(&self) {
-        self.telemetry_store
-            .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
         let _starting_guard = self
             .atomics
             .starting_transition_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Err(err) = self.lifecycle.begin_resume() {
-            tracing::debug!("UccdFacade::mark_resuming transition skipped: {err}");
+        match self.lifecycle.begin_resume() {
+            Ok(()) => {
+                self.telemetry_store
+                    .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
+            }
+            Err(err) => {
+                tracing::debug!("UccdFacade::mark_resuming transition skipped: {err}");
+            }
         }
     }
 

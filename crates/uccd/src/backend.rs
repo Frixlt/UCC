@@ -325,12 +325,20 @@ pub(super) struct ChargingFieldSeq {
 
 pub(super) struct ChargingFieldInFlightGuard<'a> {
     field: &'a ChargingFieldSeq,
+    had_prior: bool,
 }
 
 impl<'a> ChargingFieldInFlightGuard<'a> {
     pub(super) fn enter(field: &'a ChargingFieldSeq) -> Self {
-        field.in_flight.fetch_add(1, Ordering::SeqCst);
-        Self { field }
+        let prev = field.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self {
+            field,
+            had_prior: prev > 0,
+        }
+    }
+
+    pub(super) fn had_prior_in_flight(&self) -> bool {
+        self.had_prior
     }
 }
 
@@ -2355,7 +2363,14 @@ impl LiveUccdBackend {
                 && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
                 && lifecycle == ucc_contracts::LifecycleState::Starting
             {
-                let _ = self.facade.try_mark_running(true);
+                if !self.facade.is_manual_thermal_override_blocked()
+                    && self.current_resume_safety_check()
+                        != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
+                {
+                    let _ = self.facade.try_mark_running(true);
+                } else if !self.is_ec_poisoned() {
+                    self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -2378,7 +2393,14 @@ impl LiveUccdBackend {
                 && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
                 && lifecycle == ucc_contracts::LifecycleState::Starting
             {
-                let _ = self.facade.try_mark_running(true);
+                if !self.facade.is_manual_thermal_override_blocked()
+                    && self.current_resume_safety_check()
+                        != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
+                {
+                    let _ = self.facade.try_mark_running(true);
+                } else if !self.is_ec_poisoned() {
+                    self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+                }
             }
         }
         if !self.shutting_down.load(Ordering::SeqCst) {
@@ -2907,7 +2929,14 @@ impl LiveUccdBackend {
                     && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
                     && lifecycle == ucc_contracts::LifecycleState::Starting
                 {
-                    let _ = self.facade.try_mark_running(false);
+                    if !self.facade.is_manual_thermal_override_blocked()
+                        && self.current_resume_safety_check()
+                            != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
+                    {
+                        let _ = self.facade.try_mark_running(false);
+                    } else if !self.is_ec_poisoned() {
+                        self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+                    }
                 }
             }
             if applied_profile
@@ -3388,6 +3417,10 @@ impl LiveUccdBackend {
             .pending_power_change_temp_profile_target(&base_id);
         {
             let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+            if self.sleep_epoch.load(Ordering::SeqCst) != epoch || self.write_aborted_by_shutdown()
+            {
+                return;
+            }
             self.cooler_suspending.store(true, Ordering::SeqCst);
             self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
             let _ = self
@@ -3772,6 +3805,7 @@ impl LiveUccdBackend {
                     if self.facade.state_store().load().observed.lifecycle
                         != ucc_contracts::LifecycleState::Starting
                         || self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                        || self.is_ec_poisoned()
                     {
                         self.hardware_activation_pending
                             .store(false, Ordering::SeqCst);
@@ -3915,21 +3949,26 @@ impl LiveUccdBackend {
             }
             // After mark_running() re-claims Fenced ownership under sleep_op_lock, complete
             // full power-state hardware reconciliation (or expired temp-profile rollback).
-            if reconcile_power && !applied_profile {
-                applied_profile = self.reconcile_power_state_checked(true, true);
-                if applied_profile
-                    && !self.is_vendor_unsupported()
-                    && self.facade.mark_reconciled().is_ok()
-                {
-                    self.mark_startup_degraded(false);
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+            {
+                if reconcile_power && !applied_profile {
+                    applied_profile = self.reconcile_power_state_checked(true, true);
+                    if applied_profile
+                        && !self.is_vendor_unsupported()
+                        && self.facade.mark_reconciled().is_ok()
+                    {
+                        self.mark_startup_degraded(false);
+                    }
                 }
-            }
-            if !applied_profile {
-                if self.allows_runtime_mutation() && !self.facade.is_profile_journal_blocked() {
-                    let active = self.read_rw(&self.active_profile).clone();
-                    self.apply_charging_settings_for_profile(&active);
+                if !applied_profile {
+                    if self.allows_runtime_mutation() && !self.facade.is_profile_journal_blocked() {
+                        let active = self.read_rw(&self.active_profile).clone();
+                        self.apply_charging_settings_for_profile(&active);
+                    }
+                    self.reconcile_expired_temp_profile_leases();
                 }
-                self.reconcile_expired_temp_profile_leases();
             }
         }
     }

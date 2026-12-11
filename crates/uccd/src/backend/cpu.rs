@@ -585,11 +585,8 @@ impl LiveUccdBackend {
                     )?;
                 }
                 if apply_epp {
-                    if (if allow_during_shutdown_rollback {
-                        self.shutdown_wait_expired.load(Ordering::SeqCst)
-                    } else {
-                        self.write_aborted_by_shutdown()
-                    }) || self.cooler_suspending.load(Ordering::SeqCst)
+                    if self.rollback_aborted()
+                        || (!allow_during_shutdown_rollback && self.write_aborted_by_shutdown())
                     {
                         return Err("Shutdown or suspend in progress".to_string());
                     }
@@ -602,12 +599,20 @@ impl LiveUccdBackend {
                             {
                                 return Err("Shutdown or suspend in progress".to_string());
                             }
+                            // Intentionally still issue the sysfs write even when `prev_epp`
+                            // matches the target so write faults (e.g. EIO) trigger full profile
+                            // transaction rollback; no-op rollback entries are suppressed below.
                             if let Err(err) = self
                                 .sysfs
                                 .write(&epp_path, &cpu.energy_performance_preference)
                             {
                                 if is_ebusy_error(&err) {
-                                    if cpu.governor == "performance" {
+                                    let is_perf_gov = self
+                                        .sysfs
+                                        .read(&cpufreq.join("scaling_governor"))
+                                        .ok()
+                                        .is_some_and(|g| g.trim() == "performance");
+                                    if is_perf_gov {
                                         debug!(
                                             "EPP '{}' locked by performance governor on {}; skipping",
                                             cpu.energy_performance_preference,
@@ -627,7 +632,7 @@ impl LiveUccdBackend {
                                         epp_path.display()
                                     ));
                                 }
-                            } else {
+                            } else if prev_epp.trim() != cpu.energy_performance_preference.trim() {
                                 rollback.push((epp_path, prev_epp.trim().to_string()));
                             }
                         }
@@ -854,9 +859,14 @@ impl LiveUccdBackend {
             return false;
         }
         if let Err(err) = self.sysfs.write(path, target) {
-            if is_ebusy_error(&err) {
+            if is_ebusy_error(&err)
+                && path
+                    .parent()
+                    .and_then(|dir| self.sysfs.read(&dir.join("scaling_governor")).ok())
+                    .is_some_and(|gov| gov.trim() == "performance")
+            {
                 warn!(
-                    "Ignoring EBUSY while restoring CPU EPP node {}; continuing",
+                    "Ignoring EBUSY while restoring CPU EPP node {} under performance governor; continuing",
                     path.display()
                 );
                 return true;
