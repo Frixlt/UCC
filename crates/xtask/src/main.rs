@@ -686,18 +686,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn stage_cli_manpage_and_completions(dest: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let mode = Some(0o644);
+    #[cfg(not(unix))]
+    let mode = None;
+
     let man_dir = dest.join("share/man/man1");
     fs::create_dir_all(&man_dir)?;
-    xtask::atomic_write_with(&man_dir.join("ucc-cli.1"), None, |f| {
+    xtask::atomic_write_with(&man_dir.join("ucc-cli.1"), mode, |f| {
         let mut man_writer = io::BufWriter::new(f);
         ucc_cli::cli::generate_manpage(&mut man_writer)?;
         man_writer.flush()
     })?;
-
-    let man8_dir = dest.join("share/man/man8");
-    fs::create_dir_all(&man8_dir)?;
-    copy_repo_file_atomic(&repo_root().join("uccd/uccd.8"), &man8_dir.join("uccd.8"))?;
 
     for (shell, rel) in [
         (Shell::Bash, "share/bash-completion/completions/ucc-cli"),
@@ -707,8 +708,18 @@ fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let out_path = dest.join(rel);
         let mut buf = Vec::new();
         ucc_cli::cli::generate_completions(shell, &mut buf);
-        xtask::atomic_write_with(&out_path, None, |f| f.write_all(&buf))?;
+        xtask::atomic_write_with(&out_path, mode, |f| f.write_all(&buf))?;
     }
+
+    Ok(())
+}
+
+fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    stage_cli_manpage_and_completions(dest)?;
+
+    let man8_dir = dest.join("share/man/man8");
+    fs::create_dir_all(&man8_dir)?;
+    copy_repo_file_atomic(&repo_root().join("uccd/uccd.8"), &man8_dir.join("uccd.8"))?;
 
     Ok(())
 }
@@ -2124,6 +2135,7 @@ fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
             .collect()
     });
     results.into_iter().collect::<io::Result<()>>()?;
+    stage_cli_manpage_and_completions(dest)?;
     write_installed_version_marker(dest)
 }
 

@@ -749,31 +749,19 @@ pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
     })
 }
 
-/// Strips an inline `# ...` TOML comment while respecting double- and single-quoted strings.
+/// Strips an inline `# ...` TOML comment while respecting single- and triple-quoted strings.
 pub fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else if ch == '"' {
-            in_double = true;
-        } else if ch == '\'' {
-            in_single = true;
-        } else if ch == '#' {
-            return &line[..idx];
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_toml_string(line, i) {
+            i = next_i;
+            continue;
         }
+        if bytes[i] == b'#' {
+            return &line[..i];
+        }
+        i += 1;
     }
     line
 }
@@ -1887,5 +1875,17 @@ mod tests {
                 .expect_err("dangling symlink Cargo.toml must fail closed");
             assert!(err.contains("symlink"), "unexpected err: {err}");
         }
+    }
+
+    #[test]
+    fn round32_strip_toml_comment_respects_triple_quoted_strings() {
+        assert_eq!(
+            strip_toml_comment(r#"v = """a " # b""" # trailing"#),
+            r#"v = """a " # b""" "#
+        );
+        assert_eq!(
+            strip_toml_comment("v = '''a ' # b''' # trailing"),
+            "v = '''a ' # b''' "
+        );
     }
 }

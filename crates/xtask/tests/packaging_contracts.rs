@@ -1736,9 +1736,9 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                 i += 1;
             } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
                 i = skip_shell_cmd_sub(bytes, i + 2);
-            } else if c == b'{' {
+            } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
                 depth += 1;
-                i += 1;
+                i += 2;
             } else if c == b'}' {
                 depth -= 1;
                 i += 1;
@@ -1751,6 +1751,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
     fn skip_shell_cmd_sub(bytes: &[u8], mut i: usize) -> usize {
         // Assumes bytes[i - 2..i] == b"$("
         let mut depth = 1usize;
+        let mut case_depth = 0usize;
         let mut sq = false;
         let mut dq = false;
         while i < bytes.len() && depth > 0 {
@@ -1794,12 +1795,42 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                 i += 1;
             } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
                 i = skip_shell_param_exp(bytes, i + 2);
+            } else if c.is_ascii_alphabetic()
+                && (i == 0
+                    || bytes[i - 1].is_ascii_whitespace()
+                    || matches!(
+                        bytes[i - 1],
+                        b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'\n'
+                    ))
+            {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let boundary_after = i == bytes.len()
+                    || bytes[i].is_ascii_whitespace()
+                    || matches!(
+                        bytes[i],
+                        b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'#' | b'\n'
+                    );
+                if boundary_after {
+                    if &bytes[start..i] == b"case" {
+                        case_depth += 1;
+                    } else if &bytes[start..i] == b"esac" {
+                        case_depth = case_depth.saturating_sub(1);
+                    }
+                }
             } else if c == b'(' {
                 depth += 1;
                 i += 1;
             } else if c == b')' {
-                depth -= 1;
-                i += 1;
+                if depth == 1 && case_depth > 0 {
+                    // `case ... in pat)` terminator inside `$(...)`, not closing `$(...)`.
+                    i += 1;
+                } else {
+                    depth -= 1;
+                    i += 1;
+                }
             } else {
                 i += 1;
             }
@@ -1807,6 +1838,7 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
         i
     }
     let mut at_cmd_start = true;
+    let mut case_depth = 0usize;
     while ti < tbytes.len() {
         let b = tbytes[ti];
         if in_sq {
@@ -1903,8 +1935,22 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
                     tbytes[ti],
                     b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'#'
                 );
-            if boundary_after {
+            let mut look = ti;
+            while look < tbytes.len() && tbytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            let is_case_pattern =
+                case_depth > 0 && look < tbytes.len() && matches!(tbytes[look], b')' | b'|');
+            if boundary_after && !is_case_pattern {
                 match kw {
+                    "case" => {
+                        case_depth += 1;
+                        at_cmd_start = false;
+                    }
+                    "esac" => {
+                        case_depth = case_depth.saturating_sub(1);
+                        at_cmd_start = false;
+                    }
                     "if" => {
                         if_depth += 1;
                         at_cmd_start = false;

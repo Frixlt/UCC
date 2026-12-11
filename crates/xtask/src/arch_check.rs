@@ -1156,7 +1156,11 @@ fn is_pub_before(code: &str, kw_pos: usize) -> bool {
     if prefix.ends_with(')') {
         if let Some(open) = prefix.rfind('(') {
             let scope = prefix[open + 1..prefix.len() - 1].trim();
-            if scope == "self" || scope == "in self" {
+            let mut toks = scope.split_whitespace();
+            if matches!(
+                (toks.next(), toks.next(), toks.next()),
+                (Some("self"), None, None) | (Some("in"), Some("self"), None)
+            ) {
                 return false;
             }
             let before_paren = prefix[..open].trim_end();
@@ -1167,6 +1171,56 @@ fn is_pub_before(code: &str, kw_pos: usize) -> bool {
         }
     }
     false
+}
+
+fn strip_let_else_tail(rhs: &str) -> &str {
+    let rb = rhs.as_bytes();
+    let mut ri = 0usize;
+    let mut r_pd = 0usize;
+    let mut r_bd = 0usize;
+    let mut r_kd = 0usize;
+    let mut top_if_depth = 0usize;
+    while ri < rb.len() {
+        match rb[ri] {
+            b'(' => r_pd += 1,
+            b')' => r_pd = r_pd.saturating_sub(1),
+            b'{' => r_bd += 1,
+            b'}' => r_bd = r_bd.saturating_sub(1),
+            b'[' => r_kd += 1,
+            b']' => r_kd = r_kd.saturating_sub(1),
+            _ if r_pd == 0 && r_bd == 0 && r_kd == 0 => {
+                let is_raw_ident = ri >= 2 && rb[ri - 2] == b'r' && rb[ri - 1] == b'#';
+                let left_ok = !is_raw_ident && (ri == 0 || !is_ident_continue(rb[ri - 1]));
+                if left_ok
+                    && rb[ri..].starts_with(b"if")
+                    && (ri + 2 == rb.len() || !is_ident_continue(rb[ri + 2]))
+                {
+                    top_if_depth += 1;
+                    ri += 2;
+                    continue;
+                }
+                if left_ok
+                    && rb[ri..].starts_with(b"else")
+                    && (ri + 4 == rb.len() || !is_ident_continue(rb[ri + 4]))
+                {
+                    if top_if_depth > 0 {
+                        top_if_depth -= 1;
+                        ri += 4;
+                        continue;
+                    }
+                    let after_else = rhs[ri + 4..].trim();
+                    if after_else.starts_with('{') && after_else.ends_with('}') {
+                        return rhs[..ri].trim();
+                    }
+                    ri += 4;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        ri += 1;
+    }
+    rhs
 }
 
 fn split_top_level_commas(input: &str) -> Vec<&str> {
@@ -1718,7 +1772,10 @@ fn collect_real_clock_bindings(
                     }
                     rhs_end += 1;
                 }
-                let rhs_trim = code[rhs_start..rhs_end].trim();
+                let mut rhs_trim = code[rhs_start..rhs_end].trim();
+                if !const_static_only && !cond_let {
+                    rhs_trim = strip_let_else_tail(rhs_trim);
+                }
                 if rhs_trim.starts_with('(') && rhs_trim.ends_with(')') && rhs_trim.len() >= 2 {
                     let rhs_inner = &rhs_trim[1..rhs_trim.len() - 1];
                     let pat_parts = split_top_level_commas(pat_inner);
@@ -1802,7 +1859,10 @@ fn collect_real_clock_bindings(
                             }
                             rhs_end += 1;
                         }
-                        let rhs_trim = code[rhs_start..rhs_end].trim();
+                        let mut rhs_trim = code[rhs_start..rhs_end].trim();
+                        if !const_static_only && !cond_let {
+                            rhs_trim = strip_let_else_tail(rhs_trim);
+                        }
                         if rhs_trim.starts_with('[')
                             && rhs_trim.ends_with(']')
                             && rhs_trim.len() >= 2
@@ -1977,54 +2037,7 @@ fn collect_real_clock_bindings(
             // Strip `else { ... }` tail for `let Pat = expr else { ... };` without
             // stripping the `else` branch of an `if ... else ...` initializer or nested `if/else`.
             if !const_static_only && !cond_let {
-                let rb = rhs_slice.as_bytes();
-                let mut ri = 0usize;
-                let mut r_pd = 0usize;
-                let mut r_bd = 0usize;
-                let mut r_kd = 0usize;
-                let mut top_if_depth = 0usize;
-                while ri < rb.len() {
-                    match rb[ri] {
-                        b'(' => r_pd += 1,
-                        b')' => r_pd = r_pd.saturating_sub(1),
-                        b'{' => r_bd += 1,
-                        b'}' => r_bd = r_bd.saturating_sub(1),
-                        b'[' => r_kd += 1,
-                        b']' => r_kd = r_kd.saturating_sub(1),
-                        _ if r_pd == 0 && r_bd == 0 && r_kd == 0 => {
-                            let is_raw_ident = ri >= 2 && rb[ri - 2] == b'r' && rb[ri - 1] == b'#';
-                            let left_ok =
-                                !is_raw_ident && (ri == 0 || !is_ident_continue(rb[ri - 1]));
-                            if left_ok
-                                && rb[ri..].starts_with(b"if")
-                                && (ri + 2 == rb.len() || !is_ident_continue(rb[ri + 2]))
-                            {
-                                top_if_depth += 1;
-                                ri += 2;
-                                continue;
-                            }
-                            if left_ok
-                                && rb[ri..].starts_with(b"else")
-                                && (ri + 4 == rb.len() || !is_ident_continue(rb[ri + 4]))
-                            {
-                                if top_if_depth > 0 {
-                                    top_if_depth -= 1;
-                                    ri += 4;
-                                    continue;
-                                }
-                                let after_else = rhs_slice[ri + 4..].trim();
-                                if after_else.starts_with('{') && after_else.ends_with('}') {
-                                    rhs_slice = rhs_slice[..ri].trim();
-                                    break;
-                                }
-                                ri += 4;
-                                continue;
-                            }
-                        }
-                        _ => {}
-                    }
-                    ri += 1;
-                }
+                rhs_slice = strip_let_else_tail(rhs_slice);
             }
             if type_ann_is_real_clock {
                 let rhs_is_ref = rhs_slice.trim_start().starts_with('&');
@@ -17518,6 +17531,7 @@ struct Fields {
     fn round31_pub_self_const_private_and_raw_if_ident_in_let_else() {
         assert!(!is_pub_before("pub(self) const X: u32 = 1;", 10));
         assert!(!is_pub_before("pub(in self) const X: u32 = 1;", 13));
+        assert!(!is_pub_before("pub(in   self) const X: u32 = 1;", 15));
         assert!(is_pub_before("pub(crate) const X: u32 = 1;", 11));
         assert!(is_pub_before("pub const X: u32 = 1;", 4));
 
@@ -17525,7 +17539,7 @@ struct Fields {
             ["RealClock".to_string()].into_iter().collect();
         let empty = std::collections::BTreeSet::new();
         let raw_if_src =
-            "fn f(r#if: Option<u32>) { let Some(c) = r#if else { let _ = RealClock; return; }; }
+            "fn f() { let r#if = Some(RealClock); let Some(c) = r#if else { return; }; }
 ";
         let (vars, _) = collect_real_clock_bindings(
             raw_if_src,
@@ -17535,8 +17549,37 @@ struct Fields {
             RealClockBindingScope::AllLocal,
         );
         assert!(
-            !vars.contains("c"),
+            vars.contains("c"),
             "raw ident r#if must not prevent stripping let-else diverging block: {vars:?}"
+        );
+
+        let tuple_let_else =
+            "fn f() { let (Some(c), _) = (Some(RealClock), 0u8) else { return; }; }
+";
+        let (tvars, _) = collect_real_clock_bindings(
+            tuple_let_else,
+            &rc_names,
+            &empty,
+            &empty,
+            RealClockBindingScope::AllLocal,
+        );
+        assert!(
+            tvars.contains("c"),
+            "tuple destructuring let-else must bind RealClock: {tvars:?}"
+        );
+
+        let array_let_else = "fn f() { let [Some(c)] = [Some(RealClock)] else { return; }; }
+";
+        let (avars, _) = collect_real_clock_bindings(
+            array_let_else,
+            &rc_names,
+            &empty,
+            &empty,
+            RealClockBindingScope::AllLocal,
+        );
+        assert!(
+            avars.contains("c"),
+            "array destructuring let-else must bind RealClock: {avars:?}"
         );
     }
 }

@@ -1625,11 +1625,12 @@ acceptance_tests = ["test_x"]
     def test_resolve_pqc_verifier_cmd_env_and_sim_mode_a(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ucc-pqc-resolve-") as td:
             fake_repo = Path(td)
-            sim_bin = fake_repo / "tools/target/sim-mode-a/ucc-e6-verify"
+            exe_suffix = ".exe" if os.name == "nt" else ""
+            sim_bin = fake_repo / f"tools/target/sim-mode-a/ucc-e6-verify{exe_suffix}"
             sim_bin.parent.mkdir(parents=True, exist_ok=True)
             sim_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
             sim_bin.chmod(0o755)
-            custom_bin = fake_repo / "bin/custom-verify"
+            custom_bin = fake_repo / f"bin/custom-verify{exe_suffix}"
             custom_bin.parent.mkdir(parents=True, exist_ok=True)
             custom_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
             custom_bin.chmod(0o755)
@@ -1658,32 +1659,58 @@ acceptance_tests = ["test_x"]
                         check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, custom_bin),
                         [str(custom_bin)],
                     )
-                    self.assertIsNone(
-                        check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, non_exec_bin)
-                    )
-                    os.environ["UCC_E6_VERIFY_BIN"] = "bin/custom-verify"
+                    if os.name != "nt":
+                        self.assertIsNone(
+                            check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, non_exec_bin)
+                        )
+                    os.environ["UCC_E6_VERIFY_BIN"] = f"bin/custom-verify{exe_suffix}"
                     self.assertEqual(
                         check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None),
                         [str(custom_bin)],
                     )
-                    os.environ["UCC_E6_VERIFY_BIN"] = "bin/non-exec-verify"
-                    self.assertIsNone(
-                        check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None)
-                    )
+                    if os.name != "nt":
+                        os.environ["UCC_E6_VERIFY_BIN"] = "bin/non-exec-verify"
+                        self.assertIsNone(
+                            check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None)
+                        )
                     os.environ["UCC_E6_VERIFY_BIN"] = "bin/does-not-exist"
                     self.assertIsNone(
                         check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None)
                     )
                     os.environ.pop("UCC_E6_VERIFY_BIN", None)
-                    sim_bin.chmod(0o644)
-                    self.assertIsNone(
-                        check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None)
-                    )
+                    if os.name != "nt":
+                        sim_bin.chmod(0o644)
+                        self.assertIsNone(
+                            check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None)
+                        )
             finally:
                 if prev is None:
                     os.environ.pop("UCC_E6_VERIFY_BIN", None)
                 else:
                     os.environ["UCC_E6_VERIFY_BIN"] = prev
+
+    def test_open_file_nofollow_rejects_dotdot_and_windows_fallback_symlink(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ucc-nofollow-") as td:
+            root = Path(td).resolve() / "root"
+            root.mkdir()
+            outside = Path(td).resolve() / "outside.txt"
+            outside.write_text("secret", encoding="utf-8")
+            traversal = root / ".." / "outside.txt"
+            self.assertIsNone(check_arch_docs._containing_root(traversal, root))
+            with self.assertRaises(OSError):
+                check_arch_docs._open_file_nofollow(traversal, root=root, disallow_symlink=True)
+            # Simulate Windows fallback (O_NOFOLLOW == 0) with intermediate symlink.
+            if hasattr(os, "symlink"):
+                sub = Path(td).resolve() / "extdir"
+                sub.mkdir()
+                (sub / "f.txt").write_text("x", encoding="utf-8")
+                link_dir = root / "linkdir"
+                os.symlink(sub, link_dir)
+                with mock.patch.object(check_arch_docs.os, "O_NOFOLLOW", 0, create=True):
+                    with self.assertRaises(OSError):
+                        check_arch_docs._open_file_nofollow(
+                            link_dir / "f.txt", root=root, disallow_symlink=True
+                        )
 
     def test_jp2_strict_structure_and_direct_ico_icns_acpi_checks(self) -> None:
         jp2_sig = b"\x00\x00\x00\x0cjP  \r\n\x87\n"

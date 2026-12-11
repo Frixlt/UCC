@@ -279,13 +279,8 @@ def _open_file_nofollow(
         if o_nofollow == 0 and path.is_symlink():
             raise OSError(errno.ELOOP, "refusing symlink", str(path))
 
-    can_dir_fd = (
-        not allow_symlink
-        and o_dir != 0
-        and o_nofollow != 0
-        and (os.open in getattr(os, "supports_dir_fd", set()))
-    )
-    if can_dir_fd and root is not None:
+    rel: Path | None = None
+    if root is not None:
         try:
             rel = path.relative_to(root)
         except ValueError:
@@ -294,7 +289,21 @@ def _open_file_nofollow(
                 f"path {path} is not relative to root {root}",
                 str(path),
             )
-        if rel.parts:
+        if ".." in rel.parts:
+            raise OSError(
+                errno.EXDEV,
+                f"path {path} contains parent traversal relative to root {root}",
+                str(path),
+            )
+
+    can_dir_fd = (
+        not allow_symlink
+        and o_dir != 0
+        and o_nofollow != 0
+        and (os.open in getattr(os, "supports_dir_fd", set()))
+    )
+    if root is not None and rel is not None and rel.parts:
+        if can_dir_fd:
             cur_fd = os.open(str(root), os.O_RDONLY | o_dir)
             try:
                 for part in rel.parts[:-1]:
@@ -304,6 +313,12 @@ def _open_file_nofollow(
                 return os.open(rel.parts[-1], flags, dir_fd=cur_fd)
             finally:
                 os.close(cur_fd)
+        if not allow_symlink:
+            cur = root
+            for part in rel.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise OSError(errno.ELOOP, "refusing symlink", str(cur))
     return os.open(str(path), flags)
 
 

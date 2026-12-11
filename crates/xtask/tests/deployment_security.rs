@@ -994,8 +994,13 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
                 .unwrap_or(trimmed_start);
             let key_col = line.len() - without_dash_start.len();
             let without_dash = strip_yaml_comment(without_dash_start).trim_end();
-            let flow_interiors = extract_yaml_flow_map_interiors(without_dash);
-            let is_flow_map = !flow_interiors.is_empty() || flow_depth > 0;
+            let starts_flow_container = without_dash.starts_with('{')
+                || without_dash.starts_with('[')
+                || without_dash.split_once(':').is_some_and(|(_, v)| {
+                    let vt = v.trim_start();
+                    vt.starts_with('{') || vt.starts_with('[')
+                });
+            let is_flow_map = starts_flow_container || flow_depth > 0;
             let mut pairs: Vec<&str> = Vec::new();
             if is_flow_map {
                 collect_yaml_flow_pairs_recursive(without_dash, &mut pairs, 0);
@@ -1228,6 +1233,8 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         let mut run_buf = String::new();
         let mut run_start_line = 0usize;
         let mut flow_depth: isize = 0;
+        let mut flow_in_run = false;
+        let mut flow_run_quote: Option<u8> = None;
         for (idx, line) in wf_raw.lines().enumerate() {
             let trimmed = line.trim_start();
             let indent = line.len() - trimmed.len();
@@ -1286,21 +1293,120 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
             } else if starts_non_run_block_scalar {
                 scalar_indent = Some(run_col);
             } else if starts_flow_container || flow_depth > 0 {
-                let mut flow_pairs: Vec<&str> = Vec::new();
-                collect_yaml_flow_pairs_recursive(without_dash_clean, &mut flow_pairs, 0);
-                for pair in flow_pairs {
-                    let pair_clean = pair
-                        .trim()
-                        .trim_start_matches(['{', '[', ','])
-                        .trim_end_matches(['}', ']', ','])
-                        .trim();
-                    if let Some((k, v)) = pair_clean.split_once(':') {
-                        if k.trim().trim_matches(|c| c == '"' || c == '\'') == "run" {
-                            assert_no_secrets_in_run_expressions(wf_name, v, idx + 1);
+                let line_for_pairs = if flow_in_run {
+                    // Continuation of a multi-line `run:` value inside a YAML flow container.
+                    let bytes = without_dash_clean.as_bytes();
+                    let mut i = 0usize;
+                    let mut cont_end = bytes.len();
+                    let mut ended_run = false;
+                    while i < bytes.len() {
+                        if let Some(q) = flow_run_quote {
+                            if q == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                i += 2;
+                                continue;
+                            }
+                            if q == b'\''
+                                && bytes[i] == b'\''
+                                && i + 1 < bytes.len()
+                                && bytes[i + 1] == b'\''
+                            {
+                                i += 2;
+                                continue;
+                            }
+                            if bytes[i] == q {
+                                flow_run_quote = None;
+                                cont_end = i + 1;
+                                ended_run = true;
+                                break;
+                            }
+                        } else if matches!(bytes[i], b',' | b'}' | b']') {
+                            cont_end = i;
+                            ended_run = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    assert_no_secrets_in_run_expressions(
+                        wf_name,
+                        &without_dash_clean[..cont_end],
+                        idx + 1,
+                    );
+                    if ended_run {
+                        flow_in_run = false;
+                        &without_dash_clean[cont_end..]
+                    } else {
+                        ""
+                    }
+                } else {
+                    without_dash_clean
+                };
+                if !line_for_pairs.is_empty() {
+                    let mut flow_pairs: Vec<&str> = Vec::new();
+                    collect_yaml_flow_pairs_recursive(line_for_pairs, &mut flow_pairs, 0);
+                    let total_pairs = flow_pairs.len();
+                    for (pi, pair) in flow_pairs.into_iter().enumerate() {
+                        let pair_clean = pair
+                            .trim()
+                            .trim_start_matches(['{', '[', ','])
+                            .trim_end_matches(['}', ']', ','])
+                            .trim();
+                        if let Some((k, v)) = pair_clean.split_once(':') {
+                            if k.trim().trim_matches(|c| c == '"' || c == '\'') == "run" {
+                                assert_no_secrets_in_run_expressions(wf_name, v, idx + 1);
+                                // Track whether this `run:` value continues onto the next line.
+                                if pi + 1 == total_pairs {
+                                    let v_trim = v.trim_start();
+                                    let trimmed_pair_end = pair.trim_end();
+                                    let closes_here = trimmed_pair_end.ends_with(',')
+                                        || trimmed_pair_end.ends_with('}')
+                                        || trimmed_pair_end.ends_with(']');
+                                    let mut unclosed_q: Option<u8> = None;
+                                    if let Some(&first_b) = v_trim.as_bytes().first() {
+                                        if first_b == b'"' || first_b == b'\'' {
+                                            let vb = v_trim.as_bytes();
+                                            let mut vi = 1usize;
+                                            let mut closed = false;
+                                            while vi < vb.len() {
+                                                if first_b == b'"'
+                                                    && vb[vi] == b'\\'
+                                                    && vi + 1 < vb.len()
+                                                {
+                                                    vi += 2;
+                                                    continue;
+                                                }
+                                                if first_b == b'\''
+                                                    && vb[vi] == b'\''
+                                                    && vi + 1 < vb.len()
+                                                    && vb[vi + 1] == b'\''
+                                                {
+                                                    vi += 2;
+                                                    continue;
+                                                }
+                                                if vb[vi] == first_b {
+                                                    closed = true;
+                                                    break;
+                                                }
+                                                vi += 1;
+                                            }
+                                            if !closed {
+                                                unclosed_q = Some(first_b);
+                                            }
+                                        }
+                                    }
+                                    if unclosed_q.is_some() || !closes_here {
+                                        flow_in_run = true;
+                                        flow_run_quote = unclosed_q;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 flow_depth = (flow_depth + yaml_flow_brace_delta(without_dash_clean)).max(0);
+                if flow_depth == 0 {
+                    flow_in_run = false;
+                    flow_run_quote = None;
+                }
             }
         }
         if run_indent.is_some() {

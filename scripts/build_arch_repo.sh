@@ -475,7 +475,6 @@ verify_expected_packages() {
 
   (
     cd "$ARCH_OUT_DIR"
-    sha256sum -c SHA256SUMS
 
     shopt -s nullglob
     local pkgs=(./*.pkg.tar.zst)
@@ -484,6 +483,13 @@ verify_expected_packages() {
       echo "ERROR: expected exactly 2 Arch packages (ucc-rusted and uwcc-dkms), found ${#pkgs[@]}" >&2
       exit 1
     fi
+    local pkg
+    for pkg in "${pkgs[@]}"; do
+      if [[ -L "$pkg" || ! -f "$pkg" ]]; then
+        echo "ERROR: package entry is not a regular file: ${pkg}" >&2
+        exit 1
+      fi
+    done
     local expected_sums actual_sums
     expected_sums="$(printf '%s\n' "${pkgs[@]#./}" | LC_ALL=C sort)"
     actual_sums="$(awk '{sub(/^\.\//, "", $2); print $2}' SHA256SUMS | LC_ALL=C sort)"
@@ -491,15 +497,12 @@ verify_expected_packages() {
       echo "ERROR: SHA256SUMS entries do not exactly match the 2 expected Arch packages" >&2
       exit 1
     fi
+    sha256sum -c SHA256SUMS
 
     local seen_main=0
     local seen_dkms=0
-    local pkg pkginfo pkgname pkgver base_name
+    local pkginfo pkgname pkgver base_name
     for pkg in "${pkgs[@]}"; do
-      if [[ -L "$pkg" || ! -f "$pkg" ]]; then
-        echo "ERROR: package entry is not a regular file: ${pkg}" >&2
-        exit 1
-      fi
       if command -v bsdtar >/dev/null 2>&1; then
         pkginfo="$(bsdtar -q -xOf "$pkg" .PKGINFO)"
       else
@@ -887,8 +890,8 @@ verify_pacman_db_contents() {
       exit 1
     fi
     if [[ -n "$db_pgpsig" ]]; then
-      if [[ ! -s "${db_file}.sig" ]]; then
-        echo "ERROR: db entry '${entry}' (${db_file}) contains %PGPSIG% but '${db_file}.sig' is missing" >&2
+      if [[ -L "${db_file}.sig" || ! -f "${db_file}.sig" || ! -s "${db_file}.sig" ]]; then
+        echo "ERROR: db entry '${entry}' (${db_file}) contains %PGPSIG% but '${db_file}.sig' is missing or not a non-empty regular file" >&2
         exit 1
       fi
       expected_pgpsig="$(base64 -w0 "${db_file}.sig")"

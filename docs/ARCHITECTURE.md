@@ -42,7 +42,7 @@
 +--------------------------------------------------------------------------------------+
 | PRIVILEGED SYSTEM LAYER (UID=0, systemd hardening: ProtectSystem=strict,             |
 | NoNewPrivileges=true, MemoryDenyWriteExecute=yes, CapabilityBoundingSet=             |
-| CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN CAP_LINUX_IMMUTABLE)                       |
+| CAP_NET_ADMIN CAP_SYS_ADMIN CAP_LINUX_IMMUTABLE)                                     |
 |                                                                                      |
 |  +--------------------------------------------------------------------------------+  |
 |  | uccd (uccd.service, Type=dbus, BusName=com.uniwill.uccd, /run/ucc/uccd.pid)    |  |
@@ -85,7 +85,7 @@
 
 ## 2. Граф зависимостей workspace, `kernel/uwcc-rs` и `ucc-gui`
 
-Корневой `Cargo.toml` (`version = "1.2.0"`, Rust edition `2021`, MSRV `rust-version = "1.89"`, `resolver = "2"`, CI toolchain `1.99.1` в `rust-toolchain.toml`, `GPL-3.0-or-later`) объединяет 12 Rust-крейтов (`1 440+` автотестов в workspace на `v1.2.0`; исторический 10-крейтовый срез `d21f5fa`: `274` `.rs` файла, `164 514` LOC). Рядом с workspace в репозитории находятся ядерный модуль `kernel/uwcc-rs` (`7` файлов `.rs`/`.c`/`.h`, `21` `no_std`-тест) и автономный C++20/Qt6 клиент `ucc-gui` + `libucc-dbus` (`56` C/C++ файлов).
+Корневой `Cargo.toml` (`version = "1.2.0"`, Rust edition `2021`, MSRV `rust-version = "1.89"`, `resolver = "2"`, CI toolchain `1.99.1` в `rust-toolchain.toml`, `GPL-3.0-or-later`) объединяет 12 Rust-крейтов (`1 440+` автотестов в workspace на `v1.2.0`; исторический 10-крейтовый срез `d21f5fa`: `274` `.rs` файла, `164 514` LOC). Рядом с workspace в репозитории находятся ядерный модуль `kernel/uwcc-rs` (`7` файлов `.rs`/`.c`/`.h`, `22` `no_std`-теста) и автономный C++20/Qt6 клиент `ucc-gui` + `libucc-dbus` (`56` C/C++ файлов).
 
 ```text
                              +------------+

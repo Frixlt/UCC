@@ -395,8 +395,10 @@ fn shell_expr_references_var(expr: &str, var_name: &str) -> bool {
                                 p_sq = true;
                             } else if cb == b'"' {
                                 p_dq = true;
-                            } else if cb == b'{' {
+                            } else if cb == b'$' && k + 1 < bytes.len() && bytes[k + 1] == b'{' {
                                 brace_depth += 1;
+                                k += 2;
+                                continue;
                             } else if cb == b'}' {
                                 brace_depth -= 1;
                             }
@@ -422,6 +424,7 @@ fn shell_expr_references_var(expr: &str, var_name: &str) -> bool {
 fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) -> (String, bool) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
+    let mut prev_escaped = false;
     let mut out = String::with_capacity(line.len());
     while i < bytes.len() {
         let b = bytes[i];
@@ -432,6 +435,7 @@ fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) 
             let ch = line[i..].chars().next().unwrap_or('\0');
             out.push(ch);
             i += ch.len_utf8();
+            prev_escaped = false;
             continue;
         }
         if *in_double {
@@ -440,6 +444,7 @@ fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) 
                 out.push('\\');
                 out.push(next_ch);
                 i += 1 + next_ch.len_utf8();
+                prev_escaped = false;
                 continue;
             }
             if b == b'"' {
@@ -448,6 +453,7 @@ fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) 
             let ch = line[i..].chars().next().unwrap_or('\0');
             out.push(ch);
             i += ch.len_utf8();
+            prev_escaped = false;
             continue;
         }
         if b == b'\\' && i + 1 < bytes.len() {
@@ -455,15 +461,18 @@ fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) 
             out.push('\\');
             out.push(next_ch);
             i += 1 + next_ch.len_utf8();
+            prev_escaped = true;
             continue;
         }
         if b == b'#'
+            && !prev_escaped
             && (i == 0
                 || bytes[i - 1].is_ascii_whitespace()
                 || matches!(bytes[i - 1], b'(' | b')' | b';' | b'&' | b'|'))
         {
             break;
         }
+        prev_escaped = false;
         if b == b'\'' {
             *in_single = true;
             out.push('\'');
@@ -1137,5 +1146,17 @@ prepare() {
             !sha256sums_references_release_var(&multiline_quoted),
             "single-quoted $_release_sha256 across lines must not be treated as a live reference"
         );
+
+        // R5-P3-2: bare `{` inside `${...}` must not increment brace_depth.
+        assert!(shell_expr_references_var(
+            "${_release_sha256:-{x}",
+            "_release_sha256"
+        ));
+        // R5-P3-3: `#` after escaped space in scan_bash_array_line is not a comment.
+        let mut sq = false;
+        let mut dq = false;
+        let (out, closed) = scan_bash_array_line(r"foo\ #bar $_release_sha256)", &mut sq, &mut dq);
+        assert!(closed);
+        assert!(out.contains("$_release_sha256"), "unexpected out: {out}");
     }
 }

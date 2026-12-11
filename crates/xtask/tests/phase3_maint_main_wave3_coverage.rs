@@ -1374,6 +1374,19 @@ fn xtask_cli_install_runtime_and_dist_metadata_with_gui_and_sbom_rollback() {
     assert!(runtime_dest
         .join(format!("lib/ucc/ucc-sleep{exe_suffix}"))
         .is_file());
+    for rel in [
+        "share/man/man1/ucc-cli.1",
+        "share/bash-completion/completions/ucc-cli",
+        "share/zsh/site-functions/_ucc-cli",
+        "share/fish/vendor_completions.d/ucc-cli.fish",
+    ] {
+        let p = runtime_dest.join(rel);
+        assert!(p.is_file(), "install-runtime must stage {rel}");
+        assert!(
+            fs::metadata(&p).unwrap().len() > 0,
+            "install-runtime staged empty {rel}"
+        );
+    }
 
     // 2. `dist <dest> <bins>` with `UCC_BUILD_COMMIT` env var and pre-staged `bin/ucc-gui`
     //    exercises `current_git_short_sha_with_env` env branch and `includes_gui = true`.
