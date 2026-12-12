@@ -565,6 +565,7 @@ pub(super) struct DisconnectedSendersState {
     pub(super) seq: u64,
     pub(super) next_in_flight_id: u64,
     pub(super) in_flight_session_calls: Vec<(u64, String, Arc<AtomicBool>)>,
+    pub(super) revoked_session_idempotency_keys: VecDeque<(String, String)>,
 }
 
 /// Maximum bounded retry attempts for transient lightbar resume / lid-open recovery (`UCC-13`).

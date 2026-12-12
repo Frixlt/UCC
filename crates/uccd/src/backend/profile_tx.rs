@@ -3563,7 +3563,10 @@ impl LiveUccdBackend {
                                 break;
                             }
                             if let Some(default_w) = fallback_w {
-                                if self.write_tdp_verified(idx, default_w) {
+                                let wrote = self.write_tdp_verified(idx, default_w);
+                                expected_post_odm_tdp_seq =
+                                    expected_post_odm_tdp_seq.wrapping_add(2);
+                                if wrote {
                                     if let Some(slot) = restored_tdp_channels.get_mut(idx) {
                                         *slot = true;
                                     }

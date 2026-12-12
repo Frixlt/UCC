@@ -3349,6 +3349,28 @@ impl UccdBackend for LiveUccdBackend {
             };
             return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
         }
+        let req_idempotency_key = env.request.idempotency_key.clone();
+        if !is_named_pipe && acquires_session_bound {
+            if let Some(ref key) = req_idempotency_key {
+                let was_revoked = self
+                    .lock_mutex(&self.disconnected_senders)
+                    .revoked_session_idempotency_keys
+                    .iter()
+                    .any(|(c, k)| c == caller && k == key);
+                if was_revoked {
+                    drop(pre_registered_tracker);
+                    let dto = ExecuteActionResponseDto {
+                        contract_version: CONTRACT_VERSION,
+                        correlation_id: env.correlation_id,
+                        outcome: ActionOutcome::Rejected(ActionError::non_retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            "prior SessionBound lease for this idempotency_key was revoked after D-Bus disconnect watcher state changed; retry with a new idempotency_key",
+                        )),
+                    };
+                    return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                }
+            }
+        }
         let in_flight_disconnect_tracker = if acquires_session_bound {
             pre_registered_tracker
         } else {
@@ -3574,10 +3596,34 @@ impl UccdBackend for LiveUccdBackend {
             if !self.write_aborted_by_shutdown() {
                 self.reconcile_expired_temp_profile_leases();
             }
-            dto.outcome = ActionOutcome::Rejected(ActionError::retryable(
-                ActionErrorCode::HardwareUnavailable,
-                "D-Bus disconnect watcher state changed during SessionBound lease execution; lease revoked",
-            ));
+            let had_idem_key = if let Some(ref key) = req_idempotency_key {
+                let mut ds = self.lock_mutex(&self.disconnected_senders);
+                if !ds
+                    .revoked_session_idempotency_keys
+                    .iter()
+                    .any(|(c, k)| c == caller && k == key)
+                {
+                    if ds.revoked_session_idempotency_keys.len() >= 256 {
+                        ds.revoked_session_idempotency_keys.pop_front();
+                    }
+                    ds.revoked_session_idempotency_keys
+                        .push_back((caller.to_string(), key.clone()));
+                }
+                true
+            } else {
+                false
+            };
+            dto.outcome = ActionOutcome::Rejected(if had_idem_key {
+                ActionError::non_retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "D-Bus disconnect watcher state changed during SessionBound lease execution; lease revoked — retry with a new idempotency_key",
+                )
+            } else {
+                ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "D-Bus disconnect watcher state changed during SessionBound lease execution; lease revoked",
+                )
+            });
             revoked_disconnected_caller = true;
         }
 
