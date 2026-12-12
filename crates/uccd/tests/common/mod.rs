@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![allow(dead_code)]
 
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
 /// Returns `true` when an environment variable is set to a non-empty value
@@ -25,11 +26,13 @@ pub fn require_non_root_tests() -> bool {
 }
 
 /// Unified strict predicate for tests requiring `unshare -r -m` user/mount namespaces.
-/// Fails loudly in CI (unless explicitly opted out via `UCC_ALLOW_SKIP_USERNS_TESTS`)
-/// or whenever `UCC_REQUIRE_USERNS_TESTS` is truthy.
+///
+/// Only enforces hard failure when explicitly requested via `UCC_REQUIRE_USERNS_TESTS=1`
+/// (unless opted out via `UCC_ALLOW_SKIP_USERNS_TESTS=1`), because standard Ubuntu 24.04
+/// CI runners restrict unprivileged user namespaces via AppArmor
+/// (`kernel.apparmor_restrict_unprivileged_userns=1`).
 pub fn require_userns_tests() -> bool {
-    env_is_truthy("UCC_REQUIRE_USERNS_TESTS")
-        || (is_ci() && !env_is_truthy("UCC_ALLOW_SKIP_USERNS_TESTS"))
+    env_is_truthy("UCC_REQUIRE_USERNS_TESTS") && !env_is_truthy("UCC_ALLOW_SKIP_USERNS_TESTS")
 }
 
 /// Unified strict predicate for tests requiring a private D-Bus daemon.

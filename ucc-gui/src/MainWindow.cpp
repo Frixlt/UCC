@@ -3988,6 +3988,16 @@ QString MainWindow::buildProfileJSON() const
   const QJsonObject existingCpu = existingObj.value( "cpu" ).toObject();
 
   QJsonObject profileObj = existingObj;
+  // Charging lives outside per-profile JSON (global battery settings); strip legacy keys on save.
+  for ( const char *legacyKey : {
+            "chargingProfile",
+            "chargeType",
+            "chargingPriority",
+            "chargeStartThreshold",
+            "chargeEndThreshold" } )
+  {
+    profileObj.remove( QString::fromLatin1( legacyKey ) );
+  }
   profileObj["id"]          = profileId;
   profileObj["name"]        = profileName;
   profileObj["description"] = m_descriptionEdit->toPlainText();

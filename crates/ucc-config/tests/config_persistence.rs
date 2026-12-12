@@ -3,7 +3,9 @@
 
 mod common;
 
-use common::{EnvVarGuard, PermissionsGuard};
+use common::EnvVarGuard;
+#[cfg(unix)]
+use common::PermissionsGuard;
 use std::fs;
 use std::path::{Path, PathBuf};
 use ucc_config::{

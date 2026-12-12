@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 

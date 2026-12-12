@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 use std::fs;
+#[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use ucc_config::write_atomic;

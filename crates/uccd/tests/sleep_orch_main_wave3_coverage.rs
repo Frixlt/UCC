@@ -428,7 +428,7 @@ fn ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot() {
     if !unshare_ok {
         assert!(
             !common::require_userns_tests(),
-            "unshare -r -m failed (required under CI/GITHUB_ACTIONS unless UCC_ALLOW_SKIP_USERNS_TESTS=1, or under UCC_REQUIRE_USERNS_TESTS=1)"
+            "unshare -r -m failed (required when UCC_REQUIRE_USERNS_TESTS=1 unless UCC_ALLOW_SKIP_USERNS_TESTS=1)"
         );
         eprintln!("skipping ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot: unshare -r -m unavailable");
         return;
