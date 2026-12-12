@@ -564,7 +564,8 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
             let had_hw_mutation = prev_mutated
                 || matches!(
                     rec.entry.state,
-                    ucc_contracts::WriteState::ConfirmedApplied
+                    ucc_contracts::WriteState::Dispatched
+                        | ucc_contracts::WriteState::ConfirmedApplied
                         | ucc_contracts::WriteState::OutcomeUnknown
                 );
             ops.insert(rec.entry.op_id.0, (rec.entry, had_hw_mutation));
@@ -1449,6 +1450,30 @@ mod tests {
             JournalCheckOutcome::Torn(_)
         ));
         let _ = std::fs::remove_file(&p_dag);
+
+        // R8-R7-01: Dispatched -> Superseded without compensation must be treated as Torn.
+        let p_disp = tmp_dir.join("tx_journal_dispatched_superseded.jsonl");
+        let content_disp = format!(
+            "{}\n{}\n",
+            make_line(
+                9,
+                b1,
+                "11111111111111111111111111111111",
+                ucc_contracts::WriteState::Dispatched
+            ),
+            make_line(
+                9,
+                b1,
+                "11111111111111111111111111111111",
+                ucc_contracts::WriteState::Superseded
+            ),
+        );
+        std::fs::write(&p_disp, content_disp).unwrap();
+        assert!(matches!(
+            inspect_journal_paths(std::slice::from_ref(&p_disp)),
+            JournalCheckOutcome::Torn(_)
+        ));
+        let _ = std::fs::remove_file(&p_disp);
         let _ = std::fs::remove_dir(&tmp_dir);
 
         let mut tampered = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();

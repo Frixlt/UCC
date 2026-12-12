@@ -1758,6 +1758,9 @@ void MainWindow::connectSignals()
              markChanged();
              // Keep the keyboard tab combo in sync by profile ID (not raw index),
              // without applying to hardware until the profile is saved/applied.
+             // Do not clobber the active keyboard selection while edits are dirty or in flight.
+             if ( m_keyboardProfileDirty || m_keyboardMutationOp.busy )
+               return;
              const QString selectedId = m_profileKeyboardProfileCombo->itemData(index).toString();
              if (!selectedId.isEmpty())
                selectComboByData(m_keyboardProfileCombo, selectedId);
@@ -3259,7 +3262,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     if ( idx >= 0 )
     {
       m_profileKeyboardProfileCombo->setCurrentIndex( idx );
-      if ( m_keyboardProfileCombo )
+      if ( m_keyboardProfileCombo && !m_keyboardProfileDirty && !m_keyboardMutationOp.busy )
       {
         const int kbIdx = m_keyboardProfileCombo->findData( keyboardProfileId );
         if ( kbIdx >= 0 )

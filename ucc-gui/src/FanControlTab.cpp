@@ -1066,12 +1066,13 @@ void FanControlTab::onLEDModeChanged( int index )
 void FanControlTab::onColorPickerClicked()
 {
   if ( readOnlyPreview || m_wcLedOp.busy ) return;
-  const int prevR = m_currentRed, prevG = m_currentGreen, prevB = m_currentBlue;
-  QColor currentColor( prevR, prevG, prevB );
+  QColor currentColor( m_currentRed, m_currentGreen, m_currentBlue );
   QPointer< FanControlTab > self( this );
   QColor color = QColorDialog::getColor( currentColor, this, "Choose LED Color", QColorDialog::DontUseNativeDialog );
   if ( !self || !color.isValid() || m_wcLedOp.busy ) return;
   if ( m_uccdClient && !m_uccdClient->isConnected() ) return;
+  // R8-R10-01: capture rollback baseline after modal dialog returns so fresh poll state is preserved.
+  const int prevR = m_currentRed, prevG = m_currentGreen, prevB = m_currentBlue;
   const int r = color.red(), g = color.green(), b = color.blue();
   const auto applyButtonColor = [this]( int cr, int cg, int cb ) {
     if ( m_colorPickerButton )
@@ -1083,45 +1084,31 @@ void FanControlTab::onColorPickerClicked()
     : RGBState::Static;
   if ( m_ledOnOffCheckBox && m_ledOnOffCheckBox->isChecked() && m_uccdClient )
   {
+    // R8-R10-02: call SetWaterCoolerLEDColor directly (matching onLEDOnOffChanged / onLEDModeChanged)
+    // to avoid TOCTOU or silent local mutation on a transient GetWaterCoolerConnected failure.
     const int modeInt = dbusLedModeForState( mode );
     const quint64 gen = m_wcLedOp.begin();
     updateColorButtonState();
-    readUccdAsync( this, QStringLiteral( "GetWaterCoolerConnected" ), {},
-      [this, r, g, b, prevR, prevG, prevB, modeInt, gen, applyButtonColor]( std::optional< QVariant > connected ) {
+    m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
+      { r, g, b, modeInt }, this,
+      [this, r, g, b, prevR, prevG, prevB, gen, applyButtonColor]( bool ok, const QString & ) {
         if ( !m_wcLedOp.isCurrent( gen ) ) return;
-        if ( connected && connected->toBool() && m_uccdClient )
+        m_wcLedOp.finish( gen );
+        if ( ok )
         {
-          m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
-            { r, g, b, modeInt }, this,
-            [this, r, g, b, prevR, prevG, prevB, gen, applyButtonColor]( bool ok, const QString & ) {
-              if ( !m_wcLedOp.isCurrent( gen ) ) return;
-              m_wcLedOp.finish( gen );
-              if ( ok )
-              {
-                m_currentRed = r;
-                m_currentGreen = g;
-                m_currentBlue = b;
-                applyButtonColor( r, g, b );
-              }
-              else
-              {
-                m_currentRed = prevR;
-                m_currentGreen = prevG;
-                m_currentBlue = prevB;
-                applyButtonColor( prevR, prevG, prevB );
-              }
-              updateColorButtonState();
-            } );
-        }
-        else
-        {
-          m_wcLedOp.finish( gen );
           m_currentRed = r;
           m_currentGreen = g;
           m_currentBlue = b;
           applyButtonColor( r, g, b );
-          updateColorButtonState();
         }
+        else
+        {
+          m_currentRed = prevR;
+          m_currentGreen = prevG;
+          m_currentBlue = prevB;
+          applyButtonColor( prevR, prevG, prevB );
+        }
+        updateColorButtonState();
       } );
     return;
   }
