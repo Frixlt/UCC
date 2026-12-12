@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub use baseline::{run_baseline_check, validate_perf_baseline_schema};
 #[cfg(test)]
-pub(crate) use manifests::decode_toml_statements;
+pub(crate) use manifests::combine_multiline_toml_statements as decode_toml_statements;
 pub use manifests::{
     check_no_sim_deps_in_lock_content, check_no_sim_deps_in_prod_lock, load_workspace_inventory,
     run_semantic_clippy_check,

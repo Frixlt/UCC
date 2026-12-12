@@ -43,14 +43,11 @@ fn meta_is_cfg_test(meta: &syn::Meta) -> bool {
         syn::Meta::Path(p) => p.is_ident("test"),
         syn::Meta::List(list) if list.path.is_ident("all") => {
             let mut found = false;
-            let _ = list.parse_nested_meta(|nested| {
-                if nested.path.is_ident("test") {
-                    found = true;
-                } else if nested.path.is_ident("all") {
-                    let _ = nested.parse_nested_meta(|m| {
-                        if m.path.is_ident("test") {
-                            found = true;
-                        }
+            let _ = list.parse_nested_meta(|n| {
+                found |= n.path.is_ident("test");
+                if n.path.is_ident("all") {
+                    let _ = n.parse_nested_meta(|m| {
+                        found |= m.path.is_ident("test");
                         Ok(())
                     });
                 }
@@ -102,26 +99,26 @@ struct CfgTestLineCollector {
 }
 
 fn token_stream_line_range(ts: proc_macro2::TokenStream) -> Option<(usize, usize)> {
-    let (mut min_l, mut max_l) = (usize::MAX, 0usize);
-    fn bump(sp: proc_macro2::Span, min_l: &mut usize, max_l: &mut usize) {
-        let (s, e) = (sp.start().line, sp.end().line);
-        if s > 0 {
-            *min_l = (*min_l).min(s);
+    fn walk(ts: proc_macro2::TokenStream, lo: &mut usize, hi: &mut usize) {
+        fn bump(sp: proc_macro2::Span, lo: &mut usize, hi: &mut usize) {
+            let (s, e) = (sp.start().line, sp.end().line);
+            if s > 0 {
+                *lo = (*lo).min(s);
+            }
+            *hi = (*hi).max(e);
         }
-        *max_l = (*max_l).max(e);
-    }
-    fn walk(ts: proc_macro2::TokenStream, min_l: &mut usize, max_l: &mut usize) {
         for tt in ts {
-            bump(tt.span(), min_l, max_l);
+            bump(tt.span(), lo, hi);
             if let proc_macro2::TokenTree::Group(g) = tt {
-                bump(g.span_open(), min_l, max_l);
-                bump(g.span_close(), min_l, max_l);
-                walk(g.stream(), min_l, max_l);
+                bump(g.span_open(), lo, hi);
+                bump(g.span_close(), lo, hi);
+                walk(g.stream(), lo, hi);
             }
         }
     }
-    walk(ts, &mut min_l, &mut max_l);
-    (min_l <= max_l && max_l > 0).then_some((min_l, max_l))
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    walk(ts, &mut lo, &mut hi);
+    (lo <= hi && hi > 0).then_some((lo, hi))
 }
 
 impl<'ast> Visit<'ast> for CfgTestLineCollector {
@@ -197,12 +194,13 @@ fn strip_rust_comments_and_strings(src: &str, strip_strings: bool) -> String {
     let Ok(ts) = src.parse::<proc_macro2::TokenStream>() else {
         return src.to_string();
     };
-    let mut line_starts = vec![0usize];
-    for (idx, b) in src.bytes().enumerate() {
-        if b == b'\n' {
-            line_starts.push(idx + 1);
-        }
-    }
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(
+            src.bytes()
+                .enumerate()
+                .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
+        )
+        .collect();
     let mut out: Vec<u8> = src
         .bytes()
         .map(|b| if b == b'\n' { b'\n' } else { b' ' })
@@ -533,37 +531,24 @@ impl<'a> ClockHygieneVisitor<'a> {
         Self::type_in_set(ty, &self.real_clock_names)
     }
 
+    fn path_segs(path: &SynPath) -> Vec<String> {
+        path.segments.iter().map(|s| s.ident.to_string()).collect()
+    }
+
     fn path_is_instant_now(&self, path: &SynPath) -> bool {
-        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-        segs.len() >= 2
-            && segs.last().map(String::as_str) == Some("now")
-            && self.instant_names.contains(&segs[segs.len() - 2])
+        let s = Self::path_segs(path);
+        s.len() >= 2 && s[s.len() - 1] == "now" && self.instant_names.contains(&s[s.len() - 2])
     }
 
     fn expr_is_real_clock(&self, expr: &Expr) -> bool {
         match unwrap_parens(expr) {
             Expr::Path(ep) => {
-                let segs: Vec<String> = ep
-                    .path
-                    .segments
-                    .iter()
-                    .map(|s| s.ident.to_string())
-                    .collect();
-                if let Some(last) = segs.last() {
-                    if self.real_clock_names.contains(last) {
-                        return true;
-                    }
-                    if segs.len() == 1
-                        && self
-                            .local_clock_scopes
-                            .iter()
-                            .rev()
-                            .any(|s| s.contains(last))
-                    {
-                        return true;
-                    }
-                }
-                false
+                let s = Self::path_segs(&ep.path);
+                s.last().is_some_and(|last| {
+                    self.real_clock_names.contains(last)
+                        || (s.len() == 1
+                            && self.local_clock_scopes.iter().any(|sc| sc.contains(last)))
+                })
             }
             Expr::Struct(es) => es
                 .path
@@ -571,21 +556,12 @@ impl<'a> ClockHygieneVisitor<'a> {
                 .last()
                 .is_some_and(|s| self.real_clock_names.contains(&s.ident.to_string())),
             Expr::Reference(er) => self.expr_is_real_clock(&er.expr),
-            Expr::Call(ec) => {
-                if let Expr::Path(fp) = unwrap_parens(&ec.func) {
-                    let segs: Vec<String> = fp
-                        .path
-                        .segments
-                        .iter()
-                        .map(|s| s.ident.to_string())
-                        .collect();
-                    segs.len() >= 2
-                        && self.real_clock_names.contains(&segs[segs.len() - 2])
-                        && matches!(segs.last().map(String::as_str), Some("default" | "new"))
-                } else {
-                    false
-                }
-            }
+            Expr::Call(ec) => matches!(unwrap_parens(&ec.func), Expr::Path(fp) if {
+                let s = Self::path_segs(&fp.path);
+                s.len() >= 2
+                    && self.real_clock_names.contains(&s[s.len() - 2])
+                    && matches!(s[s.len() - 1].as_str(), "default" | "new")
+            }),
             _ => false,
         }
     }
@@ -602,23 +578,13 @@ impl<'a> ClockHygieneVisitor<'a> {
     }
 
     fn is_allowed_adapter_line(&self, line: usize) -> bool {
-        if self.is_adapter {
-            return true;
-        }
-        if line == 0 {
-            return false;
-        }
-        let idx = line - 1;
-        let on_line = self
-            .lines
-            .get(idx)
-            .is_some_and(|l| l.contains(CLOCK_HYGIENE_ALLOW_MARKER));
-        let on_prev = idx > 0
-            && self
-                .lines
-                .get(idx - 1)
-                .is_some_and(|l| l.contains(CLOCK_HYGIENE_ALLOW_MARKER));
-        on_line || on_prev
+        self.is_adapter
+            || (line > 0
+                && [line - 1, line.saturating_sub(2)].into_iter().any(|i| {
+                    self.lines
+                        .get(i)
+                        .is_some_and(|l| l.contains(CLOCK_HYGIENE_ALLOW_MARKER))
+                }))
     }
 
     fn record_violation(&mut self, line: usize) {

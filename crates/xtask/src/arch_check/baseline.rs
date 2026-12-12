@@ -64,19 +64,32 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
             Ok(json) => {
                 let mut errs = validate_perf_baseline_schema(&json);
                 if let Some(c) = json.get("workspace_counts").and_then(Value::as_object) {
-                    if let Some(sc) = c.get("workspace_crates").and_then(Value::as_u64) {
-                        if workspace_crates > 0 && sc != workspace_crates as u64 {
-                            errs.push(format!("Baseline mismatch: workspace_crates ({sc}) != actual ({workspace_crates})"));
-                        }
-                    }
-                    if let Some(sm) = c.get("versioned_manifests").and_then(Value::as_u64) {
-                        if sm != versioned_manifests as u64 {
-                            errs.push(format!("Baseline mismatch: versioned_manifests ({sm}) != actual ({versioned_manifests})"));
-                        }
-                    }
-                    if let Some(ct) = c.get("crates").and_then(Value::as_object) {
-                        if workspace_crates > 0 && ct.len() != workspace_crates {
-                            errs.push(format!("Baseline mismatch: crates table len ({}) != actual ({workspace_crates})", ct.len()));
+                    for (label, got, exp) in [
+                        (
+                            "workspace_crates",
+                            c.get("workspace_crates")
+                                .and_then(Value::as_u64)
+                                .filter(|_| workspace_crates > 0),
+                            workspace_crates,
+                        ),
+                        (
+                            "crates table len",
+                            c.get("crates")
+                                .and_then(Value::as_object)
+                                .map(|m| m.len() as u64)
+                                .filter(|_| workspace_crates > 0),
+                            workspace_crates,
+                        ),
+                        (
+                            "versioned_manifests",
+                            c.get("versioned_manifests").and_then(Value::as_u64),
+                            versioned_manifests,
+                        ),
+                    ] {
+                        if let Some(v) = got.filter(|&v| v != exp as u64) {
+                            errs.push(format!(
+                                "Baseline mismatch: {label} ({v}) != actual ({exp})"
+                            ));
                         }
                     }
                 }

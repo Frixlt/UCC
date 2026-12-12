@@ -39,17 +39,17 @@ pub struct KernelSafetyBounds {
 impl Default for KernelSafetyBounds {
     fn default() -> Self {
         Self {
-            max_smrw_len: 128,
-            max_smrw_table_limit: 512,
-            max_pwup_level: 100,
-            max_pwbt_eighth_watts: 1600,
-            max_pwdb_eighth_watts: 1600,
-            max_fan_duty_raw: 200,
-            min_deadman_ms: 500,
+            max_smrw_len: 64,
+            max_smrw_table_limit: 0x0100,
+            max_pwup_level: 7,
+            max_pwbt_eighth_watts: 2400, // 300 W * 8
+            max_pwdb_eighth_watts: 800,  // 100 W * 8
+            max_fan_duty_raw: 200,       // IT5571 CTR = 200
+            min_deadman_ms: 5_000,
             max_deadman_ms: 30_000,
-            max_deadman_gen_jump: 16,
+            max_deadman_gen_jump: 1_000_000,
             min_ec_read_addr: 0x0400,
-            max_ec_read_addr: 0x0FFF,
+            max_ec_read_addr: 0x18FF,
         }
     }
 }

@@ -47,6 +47,7 @@ pub fn load_workspace_inventory(manifest_path: &Path) -> Result<WorkspaceInvento
         ));
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let disp = manifest_path.display();
     let out = std::process::Command::new(&cargo)
         .args([
             "metadata",
@@ -58,26 +59,17 @@ pub fn load_workspace_inventory(manifest_path: &Path) -> Result<WorkspaceInvento
         ])
         .arg(manifest_path)
         .output()
-        .map_err(|e| {
-            format!(
-                "failed to execute `cargo metadata` for {}: {e}",
-                manifest_path.display()
-            )
-        })?;
+        .map_err(|e| format!("failed to execute `cargo metadata` for {disp}: {e}"))?;
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
-            "`cargo metadata` failed for {} ({}): {}",
-            manifest_path.display(),
+            "`cargo metadata` failed for {disp} ({}): {}",
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            stderr.trim()
         ));
     }
-    let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| {
-        format!(
-            "`cargo metadata` malformed JSON for {}: {e}",
-            manifest_path.display()
-        )
-    })?;
+    let json: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("`cargo metadata` malformed JSON for {disp}: {e}"))?;
     let inv = parse_workspace_inventory_json(&json)?;
     validate_workspace_inventory(&inv)?;
     Ok(inv)
@@ -233,22 +225,23 @@ fn validate_workspace_inventory(inv: &WorkspaceInventory) -> Result<(), String> 
             inv.workspace_root.display()
         ));
     }
-    for pkg in &inv.packages {
+    let r = &inv.workspace_root;
+    for p in &inv.packages {
         validate_member_path(
-            &inv.workspace_root,
-            &pkg.manifest_path,
-            &format!("package `{}` manifest", pkg.name),
+            r,
+            &p.manifest_path,
+            &format!("package `{}` manifest", p.name),
             false,
         )?;
         validate_member_path(
-            &inv.workspace_root,
-            &pkg.crate_root,
-            &format!("package `{}` crate_root", pkg.name),
+            r,
+            &p.crate_root,
+            &format!("package `{}` crate_root", p.name),
             true,
         )?;
-        for t in &pkg.targets {
+        for t in &p.targets {
             validate_member_path(
-                &inv.workspace_root,
+                r,
                 &t.src_path,
                 &format!("target `{}` src_path", t.name),
                 false,
@@ -304,7 +297,7 @@ fn run_semantic_clippy_check_impl(
             || check_file_not_symlink(&clippy_conf_dir.join(".clippy.toml"))?)
     {
         return Err(format!(
-            "invalid clippy config dir: {}",
+            "invalid clippy config dir (missing clippy.toml): {}",
             clippy_conf_dir.display()
         ));
     }
@@ -313,7 +306,10 @@ fn run_semantic_clippy_check_impl(
     check_existing_ancestors_no_symlinks(target_dir, "target_dir")?;
     if let Ok(m) = fs::symlink_metadata(target_dir) {
         if m.file_type().is_symlink() || !m.is_dir() {
-            return Err(format!("invalid target_dir: {}", target_dir.display()));
+            return Err(format!(
+                "invalid target_dir (symlink or not a directory): {}",
+                target_dir.display()
+            ));
         }
     }
     if let Some(inv) = preloaded {
@@ -714,11 +710,6 @@ pub(crate) fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, St
     out
 }
 
-#[cfg(test)]
-pub(crate) fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
-    combine_multiline_toml_statements(content)
-}
-
 pub(crate) fn expand_workspace_member_pattern(
     base: &Path,
     segs: &[&str],
@@ -753,34 +744,27 @@ fn expand_workspace_pattern_inner(
         }
         return Ok(());
     };
-    if head == "**" {
-        expand_workspace_pattern_inner(cur, rest, require_cargo_toml, depth + 1, out)?;
-        if check_dir_not_symlink(cur)? {
-            for e in fs::read_dir(cur).map_err(|e| format!("read_dir {}: {e}", cur.display()))? {
-                let p = e.map_err(|e| format!("dir entry: {e}"))?.path();
-                if check_dir_not_symlink(&p)? {
-                    expand_workspace_pattern_inner(&p, segs, require_cargo_toml, depth + 1, out)?;
-                }
-            }
+    if head == "**" || head.contains(['*', '?', '[']) {
+        if head == "**" {
+            expand_workspace_pattern_inner(cur, rest, require_cargo_toml, depth + 1, out)?;
         }
-    } else if head.contains(['*', '?', '[']) {
         if check_dir_not_symlink(cur)? {
+            let next_segs = if head == "**" { segs } else { rest };
             for e in fs::read_dir(cur).map_err(|e| format!("read_dir {}: {e}", cur.display()))? {
                 let e = e.map_err(|e| format!("dir entry: {e}"))?;
-                if e.file_name()
-                    .to_str()
-                    .is_some_and(|s| glob_segment_matches(head, s))
-                {
-                    let p = e.path();
-                    if check_dir_not_symlink(&p)? {
-                        expand_workspace_pattern_inner(
-                            &p,
-                            rest,
-                            require_cargo_toml,
-                            depth + 1,
-                            out,
-                        )?;
-                    }
+                let matched = head == "**"
+                    || e.file_name()
+                        .to_str()
+                        .is_some_and(|s| glob_segment_matches(head, s));
+                let p = e.path();
+                if matched && check_dir_not_symlink(&p)? {
+                    expand_workspace_pattern_inner(
+                        &p,
+                        next_segs,
+                        require_cargo_toml,
+                        depth + 1,
+                        out,
+                    )?;
                 }
             }
         }
