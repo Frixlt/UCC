@@ -675,10 +675,10 @@ fn rev10_p3_ite7000_write_lightbar_color_black_powers_off_ec_rail() {
         }
         fn get_feature_report(&self, _path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
             let mut resp = vec![0u8; len];
-            // Valid topology probe response: Hinge + Base + Logo present.
-            if resp.len() >= 4 {
-                resp[0] = 0x80;
-                resp[1] = 0x07;
+            // Valid 0xA2 topology probe response: 0x04 = Hinge + Base + Logo present.
+            if resp.len() >= 2 {
+                resp[0] = 0xA2;
+                resp[1] = 0x04;
             }
             Ok(resp)
         }

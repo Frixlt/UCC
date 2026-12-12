@@ -401,10 +401,10 @@ impl PlatformBackend for DropThreadSpyBackend {
         self.inner.set_fan_speed_percent(fan_index, percent)
     }
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
+        self.auto_calls.fetch_add(1, Ordering::SeqCst);
         if std::thread::current().name() == Some("ucc-fan-drop-auto") {
             self.drop_thread_called.store(true, Ordering::SeqCst);
         }
-        self.auto_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.set_fans_auto()
     }
     fn read_tdp(&self, idx: usize) -> Result<i32, PlatformError> {

@@ -376,31 +376,35 @@ impl TxJournal {
             }
         }
 
-        #[cfg(unix)]
-        let read_identity = {
-            use std::os::unix::fs::MetadataExt;
-            let meta = reader.get_ref().get_ref().metadata()?;
-            (meta.dev(), meta.ino())
-        };
-
-        drop(reader);
-
         if truncated_torn_tail {
-            // Safe in-place tail truncation: never calls O_TRUNC on the valid prefix, and
-            // verify the reopened descriptor still refers to the exact same inode as read.
-            let file = journal_io::open_journal_write_existing(&self.path)?;
+            // Safe in-place tail truncation: never calls O_TRUNC on the valid prefix.
+            // On Unix, keep `reader` open across `open_journal_write_existing` and the
+            // `(st_dev, st_ino)` check so the kernel pins the original inode and cannot
+            // recycle `st_ino` across an unlink+create race before identity is verified.
             #[cfg(unix)]
-            {
+            let file = {
                 use std::os::unix::fs::MetadataExt;
+                let read_meta = reader.get_ref().get_ref().metadata()?;
+                let read_identity = (read_meta.dev(), read_meta.ino());
+                let file = journal_io::open_journal_write_existing(&self.path)?;
                 let write_meta = file.metadata()?;
                 if (write_meta.dev(), write_meta.ino()) != read_identity {
                     return Err(io::Error::other(
                         "TxJournal replaced concurrently before torn-tail truncation",
                     ));
                 }
-            }
+                drop(reader);
+                file
+            };
+            #[cfg(not(unix))]
+            let file = {
+                drop(reader);
+                journal_io::open_journal_write_existing(&self.path)?
+            };
             file.set_len(valid_end_offset)?;
             file.sync_all()?;
+        } else {
+            drop(reader);
         }
 
         let (unresolved_resources, covering_txs) = Self::classify_unresolved(&valid_entries)?;

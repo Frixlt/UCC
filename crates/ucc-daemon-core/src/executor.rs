@@ -905,3 +905,201 @@ impl ActionExecutor {
         outcome
     }
 }
+
+#[cfg(test)]
+mod rev9_p1_tests {
+    use super::*;
+    use crate::arbiter::ArbiterLimits;
+    use crate::state::StateSnapshot;
+    use serde_json::{json, Value};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use ucc_contracts::{
+        ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload,
+        ActionRequest, AuthContext, CallerPrincipal, CoreCommand, LeaseResource, LeaseScope,
+        LeaseSpec, LifecycleState, OwnershipState, PrivilegeLevel, SessionIdentity, TrustZone,
+        CONTRACT_VERSION,
+    };
+    use ucc_core::clock::{DeterministicClock, MockDeterministicClock};
+
+    struct DegradablePort {
+        fail_clear_temp: AtomicBool,
+    }
+
+    impl ActionHardwarePort for DegradablePort {
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
+        fn clear_temp_profile(&self) -> Result<(), ActionError> {
+            if self.fail_clear_temp.load(Ordering::SeqCst) {
+                return Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "injected clear_temp_profile failure",
+                ));
+            }
+            Ok(())
+        }
+        fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
+        fn execute_domain_command(
+            &self,
+            _cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<Value, ActionError> {
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    fn make_env(correlation_id: u64, payload: ActionPayload) -> ActionEnvelope {
+        ActionEnvelope {
+            correlation_id,
+            request: ActionRequest {
+                id: payload.action_id(),
+                schema_version: CONTRACT_VERSION,
+                idempotency_key: None,
+                expected_revision: None,
+                deadline_ms: None,
+                payload,
+                lease: None,
+            },
+            origin: ActionOrigin::Dbus {
+                sender: ":1.42".to_string(),
+                uid: 0,
+            },
+            auth: AuthContext {
+                principal: CallerPrincipal::unix_uid(0, Some(":1.42".to_string())),
+                granted: PrivilegeLevel::ManageHardware,
+                trust_zone: TrustZone::Zone3UserSession,
+            },
+            session: Some(SessionIdentity {
+                connection_id: ":1.42".to_string(),
+                generation: 1,
+                principal: "uid:0".to_string(),
+            }),
+        }
+    }
+
+    fn trigger_degraded_temp_profile(
+        exec: &ActionExecutor,
+        clock: &MockDeterministicClock,
+        port: &DegradablePort,
+        corr_id: u64,
+    ) {
+        port.fail_clear_temp.store(false, Ordering::SeqCst);
+        let acq = exec.execute(make_env(
+            corr_id,
+            ActionPayload::Core(CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                ttl_ms: Some(100),
+                payload: json!({ "profile_id": "gaming" }),
+            }),
+        ));
+        assert!(matches!(acq.outcome, ActionOutcome::Applied { .. }));
+        port.fail_clear_temp.store(true, Ordering::SeqCst);
+        clock.advance_awake(Duration::from_millis(200));
+        clock.advance_boot(Duration::from_millis(200));
+        assert!(exec.reconcile_expired_leases().is_err());
+        assert_ne!(
+            exec.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_PROFILE,
+            0,
+            "DEGRADED_TEMP_PROFILE bit must be set after failed temp-profile expiry"
+        );
+    }
+
+    #[test]
+    fn rev9_p1_commands_clear_degraded_temp_profile_bit_directly_before_reconcile() {
+        let clock = Arc::new(MockDeterministicClock::new(
+            [0x44; 16],
+            1_000_000_000,
+            1_000_000_000,
+            0,
+        ));
+        let store = Arc::new(StateStore::new(StateSnapshot::default()));
+        store.commit_transition(|st| {
+            st.observed.lifecycle = LifecycleState::Running;
+            st.observed.ownership = OwnershipState::Claimed(1);
+            st.observed.thermal_safety = crate::state::ThermalSafetyState::Normal;
+            *st.transition_status = TransitionStatus::Converged;
+            st.desired.base_profile_id = "default".to_string();
+            st.desired.active_profile_id = "default".to_string();
+            for d in HardwareDomain::ALL {
+                st.observed
+                    .domain_health
+                    .insert(d.as_str().into(), HardwareHealth::Healthy);
+            }
+        });
+        let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        arbiter.claim_ownership().expect("claim");
+        let port = Arc::new(DegradablePort {
+            fail_clear_temp: AtomicBool::new(false),
+        });
+        let exec = ActionExecutor::with_hardware_port(
+            Arc::clone(&store),
+            Arc::new(LeaseManager::default()),
+            Arc::clone(&arbiter),
+            Arc::new(CapabilityRegistry::default()),
+            Arc::new(EventBus::new()),
+            Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+            false,
+            Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+        );
+
+        // 1. SetActiveProfile clears DEGRADED_TEMP_PROFILE bit directly (no reconcile call).
+        trigger_degraded_temp_profile(&exec, &clock, &port, 1);
+        port.fail_clear_temp.store(false, Ordering::SeqCst);
+        let sw = exec.execute(make_env(
+            2,
+            ActionPayload::Core(CoreCommand::SetActiveProfile {
+                profile_id: "performance".to_string(),
+            }),
+        ));
+        assert!(matches!(sw.outcome, ActionOutcome::Applied { .. }));
+        assert_eq!(
+            exec.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_PROFILE,
+            0,
+            "SetActiveProfile must clear DEGRADED_TEMP_PROFILE directly before reconcile"
+        );
+
+        // 2. ApplyProfile clears DEGRADED_TEMP_PROFILE bit directly (no reconcile call).
+        trigger_degraded_temp_profile(&exec, &clock, &port, 3);
+        port.fail_clear_temp.store(false, Ordering::SeqCst);
+        let apply = exec.execute(make_env(
+            4,
+            ActionPayload::Core(CoreCommand::ApplyProfile {
+                profile_json: r#"{"id":"performance","name":"Performance"}"#.to_string(),
+            }),
+        ));
+        assert!(matches!(apply.outcome, ActionOutcome::Applied { .. }));
+        assert_eq!(
+            exec.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_PROFILE,
+            0,
+            "ApplyProfile must clear DEGRADED_TEMP_PROFILE directly before reconcile"
+        );
+
+        // 3. AcquireLease(TempProfile) clears DEGRADED_TEMP_PROFILE bit directly (no reconcile call).
+        trigger_degraded_temp_profile(&exec, &clock, &port, 5);
+        port.fail_clear_temp.store(false, Ordering::SeqCst);
+        let acq = exec.execute(make_env(
+            6,
+            ActionPayload::Core(CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                ttl_ms: Some(500),
+                payload: json!({ "profile_id": "silent" }),
+            }),
+        ));
+        assert!(matches!(acq.outcome, ActionOutcome::Applied { .. }));
+        assert_eq!(
+            exec.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_PROFILE,
+            0,
+            "AcquireLease(TempProfile) must clear DEGRADED_TEMP_PROFILE directly before reconcile"
+        );
+
+        arbiter.shutdown_workers();
+    }
+}
