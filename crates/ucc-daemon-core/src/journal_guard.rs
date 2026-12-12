@@ -127,7 +127,6 @@ impl<'a> JournalTransactionGuard<'a> {
                 "JournalTransactionGuard::begin entries must start in WriteState::NotStarted",
             ));
         }
-        ensure_parent_dir_durable(journal.path())?;
         journal.append_durable_batch(tx_id, &intent_entries)?;
         Ok(Self {
             journal,

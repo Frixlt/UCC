@@ -544,11 +544,11 @@ impl ActionPayload {
                                 "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON string",
                             ));
                         };
-                        let parsed = parse_nested_json_str(
+                        validate_nested_json_str(
                             raw,
                             "AcquireLease(TempFanCurves) payload.fan_profiles_json",
                         )?;
-                        if !(parsed.is_object() || parsed.is_array()) {
+                        if !matches!(raw.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
                             return Err(ActionError::non_retryable(
                                 ActionErrorCode::ValidationError,
                                 "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON object or array",
@@ -694,6 +694,59 @@ impl ActionPayload {
         }
         Ok(())
     }
+}
+
+fn validate_temp_fan_curves_lease_and_parse(
+    ttl_ms: Option<u64>,
+    payload: &Value,
+) -> Result<Option<Value>, ActionError> {
+    if let Some(ttl) = ttl_ms {
+        if ttl == 0 || ttl > crate::lease::MAX_LEASE_TTL_MS {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                format!(
+                    "AcquireLease ttl_ms={ttl} out of range 1..={}",
+                    crate::lease::MAX_LEASE_TTL_MS
+                ),
+            ));
+        }
+    }
+    if !payload.is_object() {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!(
+                "AcquireLease({:?}) payload must be a JSON object",
+                LeaseResource::TempFanCurves
+            ),
+        ));
+    }
+    let parsed_fp = if let Some(fp_val) =
+        payload.as_object().and_then(|m| m.get("fan_profiles_json"))
+    {
+        let Some(raw) = fp_val.as_str() else {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON string",
+            ));
+        };
+        let parsed =
+            parse_nested_json_str(raw, "AcquireLease(TempFanCurves) payload.fan_profiles_json")?;
+        if !(parsed.is_object() || parsed.is_array()) {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON object or array",
+            ));
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+    check_value_depth(payload, MAX_ACTION_JSON_DEPTH, 0)?;
+    validate_fan_profile_pump_safety(payload, 0)?;
+    if let Some(ref parsed) = parsed_fp {
+        validate_fan_profile_pump_safety(parsed, 0)?;
+    }
+    Ok(parsed_fp)
 }
 
 fn validate_identifier(s: &str, field_name: &str) -> Result<(), ActionError> {
@@ -1027,6 +1080,23 @@ impl ActionRequest {
                     PrivilegeLevel::Control
                 })
             }
+            ActionPayload::Core(CoreCommand::AcquireLease {
+                resource: LeaseResource::TempFanCurves,
+                ttl_ms,
+                payload,
+                ..
+            }) => {
+                let parsed_fp = validate_temp_fan_curves_lease_and_parse(*ttl_ms, payload)?;
+                let privileged = fan_profile_value_requires_manage_hardware(payload, 0)
+                    || parsed_fp
+                        .as_ref()
+                        .is_some_and(|v| fan_profile_value_requires_manage_hardware(v, 0));
+                Ok(if privileged {
+                    PrivilegeLevel::ManageHardware
+                } else {
+                    PrivilegeLevel::Control
+                })
+            }
             _ => {
                 self.payload.validate_pre_auth()?;
                 self.payload.validate_safety()?;
@@ -1062,6 +1132,12 @@ impl ActionRequest {
                 }
                 validate_fan_profile_pump_safety(&val, 0)
             }
+            ActionPayload::Core(CoreCommand::AcquireLease {
+                resource: LeaseResource::TempFanCurves,
+                ttl_ms,
+                payload,
+                ..
+            }) => validate_temp_fan_curves_lease_and_parse(*ttl_ms, payload).map(|_| ()),
             _ => {
                 self.payload.validate_pre_auth()?;
                 self.payload.validate_safety()

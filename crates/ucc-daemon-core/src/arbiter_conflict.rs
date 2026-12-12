@@ -155,7 +155,7 @@ impl PhysicalConflictSet {
 /// Lock hierarchy invariant: `ConflictLocks` is ONLY acquired by worker threads after releasing
 /// `DomainQueue` lock and NEVER while holding `ownership_tx` or `shutdown_state`.
 #[derive(Debug)]
-pub(super) struct ConflictLocks {
+pub(crate) struct ConflictLocks {
     buses: [Mutex<()>; PhysicalBus::COUNT],
 }
 

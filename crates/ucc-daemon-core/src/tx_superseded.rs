@@ -275,49 +275,48 @@ impl ProfileTxEngine {
                 cancel_batch.push(candidate);
             }
         }
-        if !journal_write_degraded && !cancel_batch.is_empty() {
-            if self
-                .journal
-                .append_durable_batch(tx_id, &cancel_batch)
-                .is_err()
-            {
-                journal_write_degraded = true;
-            } else {
-                for &idx in &cancel_indices {
-                    entries[idx].state = WriteState::ConfirmedNotApplied;
-                }
-            }
-        }
-        let outcome = if journal_write_degraded || any_comp_unknown {
+        let pre_outcome = if journal_write_degraded || any_comp_unknown {
             TxOutcome::Unknown
         } else if any_mutated {
             TxOutcome::PartiallyApplied
         } else {
             TxOutcome::RolledBack
         };
-        if !entries.is_empty() && !journal_write_degraded {
-            let barrier_state = match outcome {
-                TxOutcome::RolledBack | TxOutcome::PartiallyApplied
-                    if has_superseded && !any_direct_mutated =>
+        if !journal_write_degraded {
+            if !entries.is_empty() {
+                let barrier_state = match pre_outcome {
+                    TxOutcome::RolledBack | TxOutcome::PartiallyApplied
+                        if has_superseded && !any_direct_mutated =>
+                    {
+                        WriteState::Superseded
+                    }
+                    TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
+                    TxOutcome::Unknown => WriteState::OutcomeUnknown,
+                    _ => WriteState::CompensationFailed,
+                };
+                cancel_batch.push(Self::phase4_barrier_entry(barrier_state));
+            }
+            if !cancel_batch.is_empty() {
+                if self
+                    .journal
+                    .append_durable_batch(tx_id, &cancel_batch)
+                    .is_err()
                 {
-                    WriteState::Superseded
+                    journal_write_degraded = true;
+                } else {
+                    for &idx in &cancel_indices {
+                        entries[idx].state = WriteState::ConfirmedNotApplied;
+                    }
                 }
-                TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
-                TxOutcome::Unknown => WriteState::OutcomeUnknown,
-                _ => WriteState::CompensationFailed,
-            };
-            if self
-                .journal
-                .append_durable(tx_id, &Self::phase4_barrier_entry(barrier_state))
-                .is_err()
-            {
-                journal_write_degraded = true;
             }
         }
-        let outcome = if journal_write_degraded && outcome == TxOutcome::RolledBack {
+        let outcome = if (journal_write_degraded
+            && (!cancel_indices.is_empty() || pre_outcome == TxOutcome::RolledBack))
+            || any_comp_unknown
+        {
             TxOutcome::Unknown
         } else {
-            outcome
+            pre_outcome
         };
         let mode_reapply_pending = any_mutated || any_comp_unknown || outcome == TxOutcome::Unknown;
         if mode_reapply_pending || journal_write_degraded {

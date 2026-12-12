@@ -4,7 +4,10 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+
+use crate::arbiter::arbiter_conflict::ConflictLocks;
 
 use thiserror::Error;
 use ucc_contracts::OwnershipState;
@@ -193,8 +196,11 @@ pub enum ArbiterError {
     WorkerStopped { domain: &'static str },
 }
 
-pub(crate) type BoxedTask =
-    Box<dyn FnOnce(&FenceState, Result<FencingToken, ArbiterError>) + Send + 'static>;
+pub(crate) type BoxedTask = Box<
+    dyn FnOnce(&FenceState, Result<(&ConflictLocks, &AtomicBool, FencingToken), ArbiterError>)
+        + Send
+        + 'static,
+>;
 
 pub(crate) trait AbortFlag: Send + Sync {
     fn is_aborted(&self) -> bool;
@@ -213,8 +219,14 @@ impl QueuedTask {
         self.slot_state.is_aborted()
     }
 
-    pub(crate) fn run(self, fence: &FenceState, token: FencingToken) {
-        (self.task)(fence, Ok(token));
+    pub(crate) fn run(
+        self,
+        fence: &FenceState,
+        conflict_locks: &ConflictLocks,
+        in_flight: &AtomicBool,
+        token: FencingToken,
+    ) {
+        (self.task)(fence, Ok((conflict_locks, in_flight, token)));
     }
 
     pub(crate) fn cancel(self, fence: &FenceState, err: ArbiterError) {

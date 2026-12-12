@@ -1431,6 +1431,8 @@ fn lightbar_and_keyboard_cache_and_retry_once_after_usb_reenumeration() {
         fn get_feature_report(&self, _path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
             Ok(vec![0u8; len])
         }
+
+        fn sleep_protocol_delay(&self, _duration: std::time::Duration) {}
     }
 
     // 5-zone lightbar + keyboard

@@ -220,7 +220,9 @@ fn windows_hid_126_key_calibration_lid_logo_zone5_and_ec_hook() {
     });
 
     let transport = Arc::new(
-        UniwillHidTransport::new(Arc::clone(&win_hid) as _).with_ec_lightbar_power_hook(hook),
+        UniwillHidTransport::new(Arc::clone(&win_hid) as _)
+            .with_ec_lightbar_power_hook(hook)
+            .with_delay_hook(Arc::new(|_| {})),
     );
 
     // 1. 126-key calibrated KeyboardBacklightController over WindowsHidTransport.

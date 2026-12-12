@@ -296,49 +296,61 @@ impl IdempotencyCache {
         let Some(ref target) = self.sidecar_path else {
             return Ok(());
         };
-        let mut records = Vec::with_capacity(self.pinned_global + self.in_flight_global);
-        for (principal, map) in &self.entries {
-            for (key, entry) in map {
-                if exclude == Some((principal.as_ref(), key.as_ref())) {
-                    continue;
-                }
-                match entry {
-                    IdempotencyEntry::InFlight { request_digest } => {
-                        records.push(PersistedIdempotencyRecord {
-                            principal: principal.to_string(),
-                            key: key.to_string(),
-                            request_digest: *request_digest,
-                            in_flight: true,
-                            outcome: None,
-                        });
+        #[derive(Serialize)]
+        struct PersistedIdempotencyRecordRef<'a> {
+            principal: &'a str,
+            key: &'a str,
+            request_digest: [u8; 32],
+            in_flight: bool,
+            outcome: Option<&'a ActionOutcome>,
+        }
+        #[derive(Serialize)]
+        struct PersistedIdempotencySidecarRef<'a> {
+            schema_version: u32,
+            entries: Vec<PersistedIdempotencyRecordRef<'a>>,
+            #[serde(skip_serializing_if = "VecDeque::is_empty")]
+            evicted_tombstones: &'a VecDeque<[u8; 16]>,
+        }
+        let persist_count = self.pinned_global + self.in_flight_global;
+        let mut records = Vec::with_capacity(persist_count);
+        if persist_count > 0 {
+            for (principal, map) in &self.entries {
+                for (key, entry) in map {
+                    if exclude == Some((principal.as_ref(), key.as_ref())) {
+                        continue;
                     }
-                    IdempotencyEntry::Completed {
-                        request_digest,
-                        outcome,
-                    } if is_unresolved_outcome(outcome) => {
-                        records.push(PersistedIdempotencyRecord {
-                            principal: principal.to_string(),
-                            key: key.to_string(),
-                            request_digest: *request_digest,
-                            in_flight: false,
-                            outcome: Some(outcome.clone()),
-                        });
+                    match entry {
+                        IdempotencyEntry::InFlight { request_digest } => {
+                            records.push(PersistedIdempotencyRecordRef {
+                                principal: principal.as_ref(),
+                                key: key.as_ref(),
+                                request_digest: *request_digest,
+                                in_flight: true,
+                                outcome: None,
+                            });
+                        }
+                        IdempotencyEntry::Completed {
+                            request_digest,
+                            outcome,
+                        } if is_unresolved_outcome(outcome) => {
+                            records.push(PersistedIdempotencyRecordRef {
+                                principal: principal.as_ref(),
+                                key: key.as_ref(),
+                                request_digest: *request_digest,
+                                in_flight: false,
+                                outcome: Some(outcome),
+                            });
+                        }
+                        IdempotencyEntry::Completed { .. } => {}
                     }
-                    IdempotencyEntry::Completed { .. } => {}
                 }
             }
+            records.sort_by(|a, b| a.principal.cmp(b.principal).then_with(|| a.key.cmp(b.key)));
         }
-        records.sort_by(|a, b| {
-            a.principal
-                .cmp(&b.principal)
-                .then_with(|| a.key.cmp(&b.key))
-        });
-        let evicted_tombstones: Vec<[u8; 16]> =
-            self.evicted_tombstones_order.iter().copied().collect();
-        let payload = serde_json::to_vec(&PersistedIdempotencySidecar {
+        let payload = serde_json::to_vec(&PersistedIdempotencySidecarRef {
             schema_version: SIDECAR_SCHEMA_VERSION,
             entries: records,
-            evicted_tombstones,
+            evicted_tombstones: &self.evicted_tombstones_order,
         })
         .map_err(|e| (io::Error::new(io::ErrorKind::InvalidData, e), false))?;
         if (payload.len() as u64) > MAX_SIDECAR_BYTES {
@@ -354,8 +366,13 @@ impl IdempotencyCache {
             ));
         }
 
-        ensure_parent_dir_durable(target).map_err(|e| (e, false))?;
-        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                std::fs::create_dir_all(p).map_err(|e| (e, false))?;
+                p
+            }
+            _ => Path::new("."),
+        };
         let file_name = target
             .file_name()
             .and_then(|n| n.to_str())

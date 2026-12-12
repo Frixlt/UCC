@@ -603,36 +603,10 @@ impl ActionExecutor {
         lease_id: u64,
         deadline_awake_ns: Option<u64>,
     ) -> ActionOutcome {
-        // Peek target resource under dispatch_lock so we can acquire the matching per-domain
-        // I/O lock BEFORE re-entering dispatch_lock (strict lock order: domain_io -> dispatch).
-        let target_resource = {
-            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let now_ns = self.clock.awake_now().as_nanos();
-            let now_boot = self.clock.boot_now();
-            let (_, active) = self.lease_manager.active_leases_dual(now_ns, now_boot);
-            active
-                .into_iter()
-                .find(|h| h.lease_id == lease_id)
-                .map(|h| h.resource)
-        };
-        let mut _profile_io = if target_resource == Some(LeaseResource::TempProfile) {
-            Some(
-                self.profile_io_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            )
-        } else {
-            None
-        };
-        let mut _fan_io = if target_resource == Some(LeaseResource::TempFanCurves) {
-            Some(
-                self.fan_curves_io_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            )
-        } else {
-            None
-        };
+        // Acquire matching per-domain I/O lock only when the target lease requires it,
+        // dropping dispatch_lock first to preserve strict lock order (`domain_io -> dispatch`).
+        let mut _profile_io = None;
+        let mut _fan_io = None;
 
         let (now_ns, now_boot, lease_snap) = loop {
             let missing_lock = {

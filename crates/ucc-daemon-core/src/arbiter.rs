@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ pub use crate::arbiter_queue::{
 use crate::state::HardwareHealth;
 
 #[path = "arbiter_conflict.rs"]
-mod arbiter_conflict;
+pub(crate) mod arbiter_conflict;
 use arbiter_conflict::{
     check_admission, checked_next_epoch, enqueue_into_queue, u8_to_health, ConflictLocks,
     EnqueueOutcome, InFlightGuard, TaskSlot, HEALTH_DEGRADED, HEALTH_HEALTHY, HEALTH_POISONED,
@@ -139,9 +139,8 @@ enum ShutdownState {
 /// Synchronous Single-Writer `HardwareArbiter` (`M16.ARBITER`).
 pub struct HardwareArbiter {
     fence: Arc<FenceState>,
-    ownership_tx: Mutex<()>,
+    ownership_tx: RwLock<()>,
     limits: ArbiterLimits,
-    conflict_locks: Arc<ConflictLocks>,
     executors: [DomainExecutor; 6],
     exited_workers: Arc<(Mutex<usize>, Condvar)>,
     shutdown_state: (Mutex<ShutdownState>, Condvar),
@@ -174,9 +173,8 @@ impl HardwareArbiter {
         });
         Self {
             fence: Arc::new(FenceState::new_fenced_fallback()),
-            ownership_tx: Mutex::new(()),
+            ownership_tx: RwLock::new(()),
             limits,
-            conflict_locks: Arc::new(ConflictLocks::new()),
             executors,
             exited_workers: Arc::new((Mutex::new(HardwareDomain::ALL.len()), Condvar::new())),
             shutdown_state: (Mutex::new(ShutdownState::Completed), Condvar::new()),
@@ -195,6 +193,7 @@ impl HardwareArbiter {
             let in_flight = Arc::new(AtomicBool::new(false));
             let q_clone = Arc::clone(&queue);
             let f_clone = Arc::clone(&fence);
+            let cl_clone = Arc::clone(&conflict_locks);
             let ex_clone = Arc::clone(&exited);
             let if_clone = Arc::clone(&in_flight);
             let all_exited = Arc::clone(&exited_workers);
@@ -219,7 +218,7 @@ impl HardwareArbiter {
                     all_exited,
                 };
                 CURRENT_WORKER_DOMAIN.with(|cell| cell.set(Some(domain)));
-                Self::worker_loop(domain, &q_clone, &f_clone, &if_clone);
+                Self::worker_loop(domain, &q_clone, &f_clone, &cl_clone, &if_clone);
             });
             match spawn_res {
                 Ok(handle) => built.push(DomainExecutor {
@@ -254,9 +253,8 @@ impl HardwareArbiter {
 
         Ok(Self {
             fence,
-            ownership_tx: Mutex::new(()),
+            ownership_tx: RwLock::new(()),
             limits,
-            conflict_locks,
             executors,
             exited_workers,
             shutdown_state: (Mutex::new(ShutdownState::NotStarted), Condvar::new()),
@@ -267,6 +265,7 @@ impl HardwareArbiter {
         domain: HardwareDomain,
         queue: &(Mutex<DomainQueue>, Condvar),
         fence: &Arc<FenceState>,
+        conflict_locks: &ConflictLocks,
         in_flight: &Arc<AtomicBool>,
     ) {
         let dom_idx = domain as usize;
@@ -330,7 +329,7 @@ impl HardwareArbiter {
                 fence: Arc::clone(fence),
             };
             let _ = catch_unwind(AssertUnwindSafe(move || {
-                item.run(fence, token);
+                item.run(fence, conflict_locks, in_flight, token);
             }));
         }
     }
@@ -442,7 +441,7 @@ impl HardwareArbiter {
     pub fn claim_ownership(&self) -> Result<u64, ArbiterError> {
         let mut aborted_to_drop = Vec::new();
         let res = {
-            let _tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
+            let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
             if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
                 Err(ArbiterError::DomainPoisoned { domain: "ec" })
             } else if self.fence.shutting_down.load(Ordering::SeqCst) {
@@ -516,7 +515,7 @@ impl HardwareArbiter {
     /// Transitions ownership after P0 handoff (`Free` on clean shutdown, `Fenced` on failure or
     /// when `HardwareDomain::Ec` is `Poisoned`).
     pub fn release_ownership(&self, target: OwnershipState) -> (OwnershipState, u64) {
-        let _tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
         let (_, cur_latch, cur_epoch) =
             unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
         let any_poisoned = HardwareDomain::ALL
@@ -543,7 +542,7 @@ impl HardwareArbiter {
     /// `Revoking` or `Fenced` in a single `AtomicU64` store (`F-02`).
     /// All queued P1–P4 tasks observe `FencingToken::is_cancelled() == true`.
     pub fn engage_p0_fence(&self, target_ownership: OwnershipState) -> u64 {
-        let _tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
         let (_, _, cur_epoch) =
             unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
         let Some(next) = checked_next_epoch(cur_epoch) else {
@@ -572,7 +571,7 @@ impl HardwareArbiter {
     /// `self.ownership_tx` before mutating `exec.queue` (matching `claim_ownership` lock order).
     pub fn mark_domain_poisoned(&self, domain: HardwareDomain) {
         let _own_guard = if domain == HardwareDomain::Ec {
-            let tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
             let (_, _, cur_epoch) =
                 unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
             let next = checked_next_epoch(cur_epoch).unwrap_or(EPOCH_MASK);
@@ -665,17 +664,16 @@ impl HardwareArbiter {
         let exec = &self.executors[dom_idx];
         let slot = Arc::new(TaskSlot::<T>::new());
         let slot_for_worker = Arc::clone(&slot);
-        let in_flight_for_worker = Arc::clone(&exec.in_flight);
-        let conflict_locks_for_worker = Arc::clone(&self.conflict_locks);
         let slot_state_for_queue: Arc<dyn AbortFlag> = Arc::clone(&slot) as _;
 
         let boxed: BoxedTask = Box::new(
-            move |fence: &FenceState, arg: Result<FencingToken, ArbiterError>| {
+            move |fence: &FenceState,
+                  arg: Result<(&ConflictLocks, &AtomicBool, FencingToken), ArbiterError>| {
                 let out = match arg {
                     Err(err) => Err(err),
-                    Ok(token) => {
+                    Ok((conflict_locks, in_flight, token)) => {
                         let res = {
-                            let _bus_guard = conflict_locks_for_worker.lock_for(domain);
+                            let _bus_guard = conflict_locks.lock_for(domain);
                             let (_, _, current_epoch) = unpack_ownership_epoch(
                                 fence.ownership_epoch.load(Ordering::SeqCst),
                             );
@@ -725,7 +723,7 @@ impl HardwareArbiter {
                         // R3-1 / F-02: Only clear `in_flight` on the worker execution path
                         // (`Ok(token)`) so external `QueuedTask::cancel()` calls never clobber
                         // an active task's quiescence flag.
-                        in_flight_for_worker.store(false, Ordering::SeqCst);
+                        in_flight.store(false, Ordering::SeqCst);
                         res
                     }
                 };
@@ -734,7 +732,7 @@ impl HardwareArbiter {
         );
 
         let (outcome, issued_epoch) = {
-            let _tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
+            let _tx = self.ownership_tx.read().unwrap_or_else(|e| e.into_inner());
             let (ownership, p0_latch, issued_epoch) =
                 unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
             let outcome = if let Some(err) = check_admission(dom, priority, ownership, p0_latch) {
@@ -973,7 +971,7 @@ mod tests {
             let mut q_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let arb_clone = std::sync::Arc::clone(&arbiter);
             let claim_handle = std::thread::spawn(move || arb_clone.claim_ownership());
-            while arbiter.ownership_tx.try_lock().is_ok() {
+            while arbiter.ownership_tx.try_write().is_ok() {
                 std::thread::yield_now();
             }
             q_guard.stopped = true;
@@ -996,7 +994,7 @@ mod tests {
             let q_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let arb_clone = std::sync::Arc::clone(&arbiter);
             let claim_handle = std::thread::spawn(move || arb_clone.claim_ownership());
-            while arbiter.ownership_tx.try_lock().is_ok() {
+            while arbiter.ownership_tx.try_write().is_ok() {
                 std::thread::yield_now();
             }
             arbiter.fence.shutting_down.store(true, Ordering::SeqCst);
