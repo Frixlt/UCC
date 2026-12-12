@@ -151,7 +151,13 @@ fn lib_unique_temp_path_and_atomic_write_error_paths() {
     fs::write(&blocker_file, b"file").unwrap();
     let nested_under_file = blocker_file.join("child.txt");
     let err = atomic_write_bytes(&nested_under_file, b"data", Some(0o644)).unwrap_err();
-    assert_ne!(err.kind(), io::ErrorKind::Other);
+    assert!(
+        err.kind() == io::ErrorKind::AlreadyExists
+            || err.kind() == io::ErrorKind::NotADirectory
+            || err.raw_os_error() == Some(libc::EEXIST)
+            || err.raw_os_error() == Some(libc::ENOTDIR),
+        "unexpected atomic_write_bytes parent-is-file error: {err}"
+    );
 
     // atomic_write_with cleans up sibling temp file when write_fn returns Err.
     let target = tmp.path().join("aborted.txt");
@@ -490,9 +496,13 @@ fn maintenance_deployment_manager_from_backup_install_and_rollback_safety() {
     fs::create_dir_all(&bundle).unwrap();
     let runner = ScriptedRunner::new(|_, _| Ok(CmdOutput::ok("")));
 
-    // Verify current_euid_is_root() returns false in unprivileged sandbox.
-    if require_non_root_or_skip("current_euid_is_root non-root check") {
-        assert!(!current_euid_is_root());
+    // Cross-check current_euid_is_root() against `id -u` (non-tautological on both root and non-root).
+    #[cfg(unix)]
+    {
+        let id_out = Command::new("id").arg("-u").output().unwrap();
+        assert!(id_out.status.success());
+        let uid = String::from_utf8_lossy(&id_out.stdout).trim().to_string();
+        assert_eq!(current_euid_is_root(), uid == "0");
     }
 
     // from_backup fails when /var/lib/ucc/deployments does not exist.
@@ -1389,7 +1399,30 @@ fn xtask_cli_help_unknown_and_asset_generation_in_tempdir() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(comp_dir.is_dir());
-    assert!(fs::read_dir(&comp_dir).unwrap().next().is_some());
+    let comp_files: Vec<String> = fs::read_dir(&comp_dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            assert!(
+                e.metadata().unwrap().len() > 0,
+                "completion file {:?} must be non-empty",
+                e.file_name()
+            );
+            e.file_name().to_string_lossy().into_owned()
+        })
+        .collect();
+    assert!(
+        comp_files
+            .iter()
+            .any(|n| n.ends_with(".bash") || n == "ucc.bash"),
+        "expected bash completion in {comp_files:?}"
+    );
+    assert!(
+        comp_files
+            .iter()
+            .any(|n| n.ends_with(".fish") || n.starts_with('_')),
+        "expected fish/zsh completion in {comp_files:?}"
+    );
 
     // manpages <tempdir> -> generates man pages inside TempDir only.
     let man_dir = tmp.path().join("man");
@@ -1403,7 +1436,22 @@ fn xtask_cli_help_unknown_and_asset_generation_in_tempdir() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(man_dir.is_dir());
-    assert!(fs::read_dir(&man_dir).unwrap().next().is_some());
+    let man_files: Vec<String> = fs::read_dir(&man_dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            assert!(
+                e.metadata().unwrap().len() > 0,
+                "manpage file {:?} must be non-empty",
+                e.file_name()
+            );
+            e.file_name().to_string_lossy().into_owned()
+        })
+        .collect();
+    assert!(
+        man_files.iter().any(|n| n.ends_with(".1")),
+        "expected .1 manpage in {man_files:?}"
+    );
 
     // Positional arg validation errors for install-runtime, dist-cli, and fixtures.
     for (args, expected_err) in [
@@ -1800,7 +1848,22 @@ fn xtask_cli_phase3_wiring_and_semantic_inventory_checks() {
         String::from_utf8_lossy(&out.stderr)
     );
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(json["status"].is_string());
+    let status = json["status"]
+        .as_str()
+        .expect("wiring-check JSON must include string `status`");
+    assert!(
+        matches!(status, "INTEGRATION_READY" | "INTEGRATION_BLOCKED"),
+        "unexpected wiring-check status `{status}` in {json}"
+    );
+    assert!(
+        json["passed"].is_boolean(),
+        "wiring-check JSON must include boolean `passed`: {json}"
+    );
+    assert_eq!(
+        json["targets"].as_array().map(Vec::len),
+        Some(4),
+        "wiring-check JSON must report all 4 integration targets: {json}"
+    );
 
     // wiring-check unknown flag -> exit non-zero with diagnostic.
     let out = Command::new(xtask_bin())
@@ -2037,6 +2100,11 @@ fn round50_phase3_target_component_cfg_test_block_and_renamed_dep_alias() {
     let root = tmp.path();
     fs::create_dir_all(root.join("tools/ucc-sim-runtime/sub/target")).unwrap();
     fs::write(
+        root.join("tools/ucc-sim-runtime/sub/Cargo.toml"),
+        "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
         root.join("tools/Cargo.toml"),
         "[workspace]\nmembers = [\"ucc-sim-runtime\"]\n",
     )
@@ -2060,7 +2128,7 @@ fn round50_phase3_target_component_cfg_test_block_and_renamed_dep_alias() {
             .violations
             .iter()
             .any(|v| v.contains("sub/target/sneak.rs")
-                && (v.contains("target") || v.contains("build/VCS"))),
+                && v.contains("must not reside under Cargo")),
         "expected nested target component rejection, got {:?}",
         rep_target.tools_workspace_hygiene.violations
     );
@@ -2129,5 +2197,115 @@ core_alias = { package = "ucc-daemon-core", path = "../ucc-daemon-core" }
                 .any(|v| v.contains("HiddenLock") || v.contains("business mutex")),
         "renamed dep alias `core_alias::HiddenLock` must be caught by uccd_facade_complexity: {:?}",
         rep2.uccd_facade_complexity
+    );
+}
+
+#[test]
+fn round51_phase3_cfg_test_extern_array_toml_aliases_and_src_target_dir() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // R4-51-P2-2: legitimate `src/target/main.rs` (no `src/Cargo.toml`) must NOT be rejected as Cargo target/
+    fs::create_dir_all(root.join("tools/ucc-sim-runtime/src/target")).unwrap();
+    fs::write(
+        root.join("tools/Cargo.toml"),
+        "[workspace]\nmembers = [\"ucc-sim-runtime\"]\n[workspace.lints.clippy]\ndisallowed_types = \"deny\"\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/clippy.toml"),
+        "disallowed-types = [\n  { path = \"std::collections::HashMap\", reason = \"det\" },\n  { path = \"std::collections::HashSet\", reason = \"det\" },\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/ucc-sim-runtime/Cargo.toml"),
+        "[package]\nname = \"ucc-sim-runtime\"\nversion = \"0.1.0\"\n[lints]\nworkspace = true\n[[bin]]\nname = \"ucc-sim-runtime\"\npath = \"src/target/main.rs\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/ucc-sim-runtime/src/target/main.rs"),
+        "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\nfn main() {}\n",
+    )
+    .unwrap();
+
+    // R4-51-P1-1: #[cfg(test)] extern "C" fn with [u8; 4] and [u8; { 1 }] must keep pending_cfg_test
+    fs::create_dir_all(root.join("crates/ucc-daemon-core/src")).unwrap();
+    fs::create_dir_all(root.join("crates/uccd/src")).unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/src/lib.rs"),
+        r#"
+#[cfg(test)]
+extern "C" fn test_abi(_a: [u8; 4], _b: [u8; { 1 }]) {
+    #[path = "huge_extern_test.rs"]
+    mod huge_extern_test;
+}
+pub type HiddenTargetLock = std::sync::Mutex<u32>;
+pub fn ok() {}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/src/huge_extern_test.rs"),
+        "pub fn line() {}\n".repeat(800),
+    )
+    .unwrap();
+
+    // R4-51-P1-2: [target.'cfg(unix)'.dependencies.hidden], dotted keys, inline table with `path = "../my_package"`,
+    // and [workspace.dependencies] inheritance
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/ucc-daemon-core\", \"crates/uccd\"]\n[workspace.dependencies]\nws_core = { package = \"ucc-daemon-core\", path = \"crates/ucc-daemon-core\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/Cargo.toml"),
+        "[package]\nname = \"ucc-daemon-core\"\nversion = \"1.2.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/uccd/Cargo.toml"),
+        r#"[package]
+name = "uccd"
+version = "1.2.0"
+
+[dependencies]
+ws_core = { workspace = true }
+inline_core = {
+    path = "../my_package",
+    package = "ucc-daemon-core",
+}
+
+[target.'cfg(unix)'.dependencies.unix_core]
+package = "ucc-daemon-core"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/uccd/src/lib.rs"),
+        "pub struct UccdFacade {\n    a: unix_core::HiddenTargetLock,\n    b: ws_core::HiddenTargetLock,\n    c: inline_core::HiddenTargetLock,\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+
+    let rep = run_phase3_check(root);
+    assert!(
+        rep.tools_workspace_hygiene.passed,
+        "legitimate src/target/main.rs must pass tools_workspace_hygiene: {:?}",
+        rep.tools_workspace_hygiene
+    );
+    assert!(
+        rep.daemon_core_file_loc_limit.passed,
+        "#[cfg(test)] extern \"C\" fn with array lengths must exclude huge_extern_test.rs: {:?}",
+        rep.daemon_core_file_loc_limit
+    );
+    assert!(
+        !rep.uccd_facade_complexity.passed
+            && rep
+                .uccd_facade_complexity
+                .violations
+                .iter()
+                .any(|v| v.contains("HiddenTargetLock") || v.contains("business mutex")),
+        "renamed target/workspace/multiline dep aliases must be caught: {:?}",
+        rep.uccd_facade_complexity
     );
 }

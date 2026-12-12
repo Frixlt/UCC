@@ -642,10 +642,7 @@ unsafe_code = "forbid"
     .unwrap();
 
     let is_fs_perm_err = |v: &str| {
-        v.contains("Permission denied")
-            || v.contains("read_dir")
-            || v.contains("symlink_metadata")
-            || v.contains("Failed")
+        v.contains("Permission denied") || v.contains("read_dir") || v.contains("symlink_metadata")
     };
     let report = run_phase3_check(root);
     assert!(!report.passed);
@@ -863,7 +860,17 @@ fn maintenance_prepare_deployment_release_import_check_install_script_and_cmd_fa
     let manifest = prepare_deployment(&make_args(out_ok.clone()), &repo, &ok_runner, true)
         .expect("prepare_deployment happy path should succeed");
     assert!(out_ok.join("stage/.INSTALL").is_file());
-    assert!(manifest["package"].as_str().is_some());
+    let pkg_name = manifest["package"]
+        .as_str()
+        .expect("manifest must include string `package`");
+    assert!(
+        pkg_name.ends_with(".pkg.tar.zst"),
+        "expected .pkg.tar.zst package name, got: {pkg_name}"
+    );
+    assert!(
+        out_ok.join(pkg_name).is_file(),
+        "expected package artifact `{pkg_name}` in bundle dir"
+    );
     assert!(ok_runner
         .recorded_calls()
         .iter()

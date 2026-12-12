@@ -308,7 +308,7 @@ run_build_only() {
 
   local pkgbuild_distver
   pkgbuild_distver="$(
-    sed -nE "s/^[[:space:]]*_distver=['\"]?([^'\"[:space:]#]+)['\"]?[[:space:]]*(#.*)?$/\1/p"       "${WORK_DIR}/ucc-rusted/PKGBUILD" | head -n 1
+    sed -nE "/^[[:space:]]*_distver=['\"]?([^'\"[:space:]#]+)['\"]?[[:space:]]*(#.*)?$/{s//\1/p;q;}" -- "${WORK_DIR}/ucc-rusted/PKGBUILD"
   )"
   if [[ -z "$pkgbuild_distver" || "$pkgbuild_distver" != "$VERSION" ]]; then
     echo "ERROR: PKGBUILD _distver ('${pkgbuild_distver:-<missing>}') does not match expected VERSION ('${VERSION}')" >&2

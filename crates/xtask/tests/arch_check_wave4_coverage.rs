@@ -1424,3 +1424,160 @@ pub fn r50_clean_cfg_test_cond_block(flag: bool) {
         iso.violations
     );
 }
+
+#[test]
+fn round51_cfg_test_cond_bleed_header_expr_closure_raw_str_raw_as_and_citation_mutations() {
+    let tmp = TempDir::new().expect("tempdir");
+    for rel in CLOCK_HYGIENE_TARGETS {
+        fs::create_dir_all(tmp.path().join(rel)).expect("create clock hygiene target dir");
+    }
+    write_file(
+        tmp.path(),
+        "crates/ucc-core/src/lib.rs",
+        r##"
+use std::time::Instant;
+use ucc_contracts::RealClock;
+
+// R2-51-P0-1: cfg(test) must NOT bleed into following prod code via `||` or adjacent block
+#[cfg(test)]
+fn helper() {}
+pub fn after_cfg_fn() {
+    let _ = false || { let _ = Instant::now(); true };
+}
+
+pub fn cfg_if_adjacent_block() {
+    #[cfg(test)]
+    if true {}
+    {
+        let _ = Instant::now();
+    }
+}
+
+// R2-51-P0-1 paired FP: cfg(test) if with block condition + method call must stay fully masked
+pub fn cfg_if_block_cond_method_fp() {
+    #[cfg(test)]
+    if { Some(1) }.is_some() {
+        let _ = Instant::now();
+    }
+}
+
+// R2-51-P1-1: match/for/if-let header with nested `if flag && true` and `if { true }`
+pub fn header_expr_nested_if(flag: bool) {
+    match if flag && true { RealClock } else { RealClock } {
+        c_match => { let _ = c_match.now(); }
+    }
+    for c_for in if flag && true { [RealClock] } else { [RealClock] } {
+        let _ = c_for.now();
+    }
+    if let Some(c_blk) = if { true } { Some(RealClock) } else { None } {
+        let _ = c_blk.now();
+    }
+}
+
+// R2-51-P1-2: raw string inside closure param attr must not let cfg(test) bleed into body
+pub fn closure_raw_str_param() {
+    let _f = |#[cfg(test)] #[doc = r#"\"#] _x: i32| {
+        let _ = Instant::now();
+    };
+}
+
+// R2-51-P2-1: raw identifier `r#as` in qualified self type
+pub fn qualified_raw_as_self() {
+    let _ = <r#as::RealClock as Default>::default().now();
+}
+"##,
+    );
+
+    let report = check_clock_hygiene(tmp.path());
+    assert!(
+        report.error.is_none(),
+        "unexpected error: {:?}",
+        report.error
+    );
+    assert!(!report.passed, "expected Round 51 clock hygiene violations");
+
+    for expected in [
+        "let _ = false || { let _ = Instant::now(); true };",
+        "let _ = Instant::now();",
+        "c_match.now()",
+        "c_for.now()",
+        "c_blk.now()",
+        "<r#as::RealClock as Default>::default().now()",
+    ] {
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.snippet.contains(expected)),
+            "missing Round 51 violation `{expected}` in: {:?}",
+            report.violations
+        );
+    }
+    // Verify cfg_if_block_cond_method_fp produced NO false positive (line 20-27)
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.line >= 20 && v.line <= 27),
+        "unexpected FP in cfg_if_block_cond_method_fp: {:?}",
+        report.violations
+    );
+    // Verify closure_raw_str_param caught Instant::now() (not masked by trailing param cfg(test))
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.line >= 40 && v.line <= 46 && v.snippet.contains("Instant::now()")),
+        "missing violation for closure_raw_str_param: {:?}",
+        report.violations
+    );
+
+    // R3-51-P1-1, P1-2, P1-3: safety contract citation checks
+    let sc_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        sc_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"
+pub enum SafetySource { Manual }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: String }
+
+pub fn r51_citation_bypasses(mut inv: SafetyInvariant, citation: String) {
+    // R3-51-P1-1: struct literal shorthand inside match arm tuple
+    let _ = match true {
+        true => (0, SafetyInvariant { source: SafetySource::Manual, citation }).1,
+        false => inv,
+    };
+    // R3-51-P1-2: borrow_mut / deref_mut / as_mut on .citation
+    let _ = inv.citation.borrow_mut();
+    let _ = inv.citation.deref_mut();
+    let _ = inv.citation.as_mut();
+    // R3-51-P1-3: parenthesized place mutating method
+    (inv.citation).clear();
+    ((inv.citation)).borrow_mut();
+}
+"#,
+    );
+    let sc_rep = check_safety_contract_citations(sc_tmp.path());
+    assert!(
+        sc_rep.error.is_none(),
+        "unexpected error: {:?}",
+        sc_rep.error
+    );
+    assert!(
+        !sc_rep.passed,
+        "expected Round 51 safety contract citation violations"
+    );
+    for needle in [
+        "shorthand",
+        ".borrow_mut()",
+        ".deref_mut()",
+        ".as_mut()",
+        ".clear()",
+    ] {
+        assert!(
+            sc_rep.violations.iter().any(|v| v.contains(needle)),
+            "missing Round 51 citation violation `{needle}` in: {:?}",
+            sc_rep.violations
+        );
+    }
+}

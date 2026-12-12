@@ -96,7 +96,7 @@ else
     exit 2
   fi
   ldd_cmd="${UCC_LDD_BIN:-ldd}"
-  if ! command -v "$ldd_cmd" >/dev/null 2>&1; then
+  if ! command -v -- "$ldd_cmd" >/dev/null 2>&1; then
     echo "ERROR: ldd command not found: $ldd_cmd" >&2
     exit 2
   fi

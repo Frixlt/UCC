@@ -1294,20 +1294,25 @@ fn maintenance_desktop_transition_symlink_escape_and_rollback_warnings() {
                 g_err.contains("Failed removing stale gallery file"),
                 "{g_err}"
             );
+
+            // 5. Verify recorded_calls helper is exercised when the non-root quiesce/capture paths ran.
+            assert!(!ok_runner.recorded_calls().is_empty());
         }
     }
 
-    // 5. Verify recorded_calls helper is exercised.
-    assert!(!ok_runner.recorded_calls().is_empty());
-
-    // Keep DesktopTransitionState imported & validated for serialization roundtrip.
+    // Validate DesktopTransitionState JSON serialization roundtrip.
     let sample = DesktopTransitionState {
         phase: "quiesced".to_string(),
         source: source.display().to_string(),
         old_units: Vec::new(),
         files: BTreeMap::new(),
     };
-    assert_eq!(sample.phase, "quiesced");
+    let encoded = serde_json::to_string(&sample).unwrap();
+    let decoded: DesktopTransitionState = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded.phase, "quiesced");
+    assert_eq!(decoded.source, source.display().to_string());
+    assert!(decoded.old_units.is_empty());
+    assert!(decoded.files.is_empty());
 }
 
 // ============================================================================
@@ -1356,7 +1361,18 @@ fn xtask_cli_wiring_enforce_unexpected_arg_parser_check_and_capture_gallery_defa
         String::from_utf8_lossy(&out.stderr)
     );
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(json.is_object(), "{json}");
+    assert!(
+        json["versions_matched"].as_u64().is_some_and(|n| n > 0),
+        "expected positive versions_matched in parser-check JSON: {json}"
+    );
+    assert!(
+        json["json_files_checked"].as_u64().is_some_and(|n| n > 0),
+        "expected positive json_files_checked in parser-check JSON: {json}"
+    );
+    assert!(
+        json["sbom_components"].as_u64().is_some_and(|n| n > 0),
+        "expected positive sbom_components in parser-check JSON: {json}"
+    );
 
     // 4. `capture-gallery --build <missing>` without `--output` exercises default output_dir
     //    computation and exits cleanly before creating or writing anything.

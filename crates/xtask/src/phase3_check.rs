@@ -1253,20 +1253,37 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
 
     // Build all valid Rust crate identifiers per sibling crate directory:
     // directory name, `[package] name`, `[lib] name`, and renamed dependency aliases
-    // (`alias = { package = "...", ... }` or `[dependencies.alias] package = "..."`)
-    // declared in `crates/uccd/Cargo.toml` or sibling manifests.
+    // (`alias = { package = "...", ... }`, `[dependencies.alias]`, `[target.<cfg>.dependencies.alias]`,
+    // dotted keys `alias.package = "..."`, multiline tables, and `[workspace.dependencies]` inheritance)
+    // declared in root `Cargo.toml`, `crates/uccd/Cargo.toml`, or sibling manifests.
     let mut crate_ident_aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut pkg_to_dir_ident: BTreeMap<String, String> = BTreeMap::new();
     let mut manifest_contents: Vec<String> = Vec::new();
-    if let Ok(Some(m)) = check_path_no_symlinks(repo_root, "crates/uccd/Cargo.toml") {
-        if m.is_file() {
-            if let Ok(c) =
-                crate::read_regular_to_string_nofollow(&repo_root.join("crates/uccd/Cargo.toml"))
-            {
-                manifest_contents.push(c);
+    let mut root_manifest_content: Option<String> = None;
+
+    match check_path_no_symlinks(repo_root, "Cargo.toml") {
+        Ok(Some(m)) if m.is_file() => {
+            match crate::read_regular_to_string_nofollow(&repo_root.join("Cargo.toml")) {
+                Ok(c) => root_manifest_content = Some(c),
+                Err(err) => violations.push(format!("Cargo.toml: {err}")),
             }
         }
+        Ok(_) => {}
+        Err(err) => violations.push(format!("Cargo.toml: {err}")),
     }
+
+    match check_path_no_symlinks(repo_root, "crates/uccd/Cargo.toml") {
+        Ok(Some(m)) if m.is_file() => {
+            match crate::read_regular_to_string_nofollow(&repo_root.join("crates/uccd/Cargo.toml"))
+            {
+                Ok(c) => manifest_contents.push(c),
+                Err(err) => violations.push(format!("crates/uccd/Cargo.toml: {err}")),
+            }
+        }
+        Ok(_) => {}
+        Err(err) => violations.push(format!("crates/uccd/Cargo.toml: {err}")),
+    }
+
     for crate_ident in dep_aliases_by_crate.keys() {
         let set = crate_ident_aliases.entry(crate_ident.clone()).or_default();
         set.insert(crate_ident.clone());
@@ -1283,116 +1300,106 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                 continue;
             }
             let manifest_rel = format!("crates/{name}/Cargo.toml");
-            if let Ok(Some(m)) = check_path_no_symlinks(repo_root, &manifest_rel) {
-                if m.is_file() {
-                    if let Ok(content) =
-                        crate::read_regular_to_string_nofollow(&repo_root.join(&manifest_rel))
-                    {
-                        let mut section = String::new();
-                        for raw_line in content.lines() {
-                            let line = crate::strip_toml_comment(raw_line).trim();
-                            if line.starts_with('[') && line.ends_with(']') {
-                                section = line[1..line.len() - 1].trim().to_string();
-                                continue;
-                            }
-                            if matches!(section.as_str(), "package" | "lib") {
-                                if let Some((k, v)) = line.split_once('=') {
-                                    if k.trim().trim_matches('"').trim_matches('\'') == "name" {
-                                        let raw_val = v.trim();
-                                        if let Some(val) = parse_toml_string_literal(raw_val) {
-                                            let norm = val.replace('-', "_");
-                                            if !norm.is_empty() {
-                                                crate_ident_aliases
-                                                    .entry(dir_ident.clone())
-                                                    .or_default()
-                                                    .insert(norm.clone());
-                                                if section == "package" {
-                                                    pkg_to_dir_ident
-                                                        .insert(norm, dir_ident.clone());
-                                                }
+            match check_path_no_symlinks(repo_root, &manifest_rel) {
+                Ok(Some(m)) if m.is_file() => {
+                    match crate::read_regular_to_string_nofollow(&repo_root.join(&manifest_rel)) {
+                        Ok(content) => {
+                            for (path, val) in parse_toml_leaf_entries(&content) {
+                                if path.len() == 2
+                                    && matches!(path[0].as_str(), "package" | "lib")
+                                    && path[1] == "name"
+                                {
+                                    if let Some(s) = parse_toml_string_literal(val.trim()) {
+                                        let norm = s.replace('-', "_");
+                                        if !norm.is_empty() {
+                                            crate_ident_aliases
+                                                .entry(dir_ident.clone())
+                                                .or_default()
+                                                .insert(norm.clone());
+                                            if path[0] == "package" {
+                                                pkg_to_dir_ident.insert(norm, dir_ident.clone());
                                             }
                                         }
                                     }
                                 }
                             }
+                            manifest_contents.push(content);
                         }
-                        manifest_contents.push(content);
+                        Err(err) => violations.push(format!("{manifest_rel}: {err}")),
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => violations.push(format!("{manifest_rel}: {err}")),
+            }
+        }
+    }
+
+    // Collect `[workspace.dependencies]` package renames from root `Cargo.toml`.
+    let mut ws_dep_pkg_map: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(root_toml) = &root_manifest_content {
+        for (path, val) in parse_toml_leaf_entries(root_toml) {
+            if path.len() == 4
+                && path[0] == "workspace"
+                && path[1] == "dependencies"
+                && path[3] == "package"
+            {
+                if let Some(pkg) = parse_toml_string_literal(val.trim()) {
+                    let ws_alias = path[2].replace('-', "_");
+                    let pkg_ident = pkg.replace('-', "_");
+                    if !ws_alias.is_empty() && !pkg_ident.is_empty() {
+                        ws_dep_pkg_map.insert(ws_alias.clone(), pkg_ident.clone());
+                        if let Some(dir_ident) = pkg_to_dir_ident.get(&pkg_ident) {
+                            crate_ident_aliases
+                                .entry(dir_ident.clone())
+                                .or_default()
+                                .insert(ws_alias);
+                        }
                     }
                 }
             }
         }
     }
+
+    let is_dep_section = |s: &str| {
+        matches!(
+            s,
+            "dependencies" | "dev-dependencies" | "build-dependencies"
+        )
+    };
     for content in &manifest_contents {
-        let mut section = String::new();
-        for raw_line in content.lines() {
-            let line = crate::strip_toml_comment(raw_line).trim();
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].trim().to_string();
+        for (path, val) in parse_toml_leaf_entries(content) {
+            // Match `[<dep-section>, <alias>, <field>]` or `["target", <cfg>, <dep-section>, <alias>, <field>]`.
+            let dep_triplet: Option<(&str, &str)> = if path.len() == 3 && is_dep_section(&path[0]) {
+                Some((path[1].as_str(), path[2].as_str()))
+            } else if path.len() == 5 && path[0] == "target" && is_dep_section(&path[2]) {
+                Some((path[3].as_str(), path[4].as_str()))
+            } else {
+                None
+            };
+            let Some((raw_alias, field)) = dep_triplet else {
+                continue;
+            };
+            let alias = raw_alias.replace('-', "_");
+            if alias.is_empty() {
                 continue;
             }
-            if section.ends_with("dependencies") {
-                if let Some((k, v)) = line.split_once('=') {
-                    let alias = k
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\'')
-                        .replace('-', "_");
-                    if let Some(pkg_idx) = v.find("package") {
-                        let after = v[pkg_idx + "package".len()..].trim_start();
-                        if let Some(after_eq) = after.strip_prefix('=') {
-                            let val_part = after_eq.trim_start();
-                            let first_lit = if let Some(rest) = val_part.strip_prefix('"') {
-                                let mut escaped = false;
-                                let mut end = None;
-                                for (idx, ch) in rest.char_indices() {
-                                    if escaped {
-                                        escaped = false;
-                                    } else if ch == '\\' {
-                                        escaped = true;
-                                    } else if ch == '"' {
-                                        end = Some(idx + 2);
-                                        break;
-                                    }
-                                }
-                                end.map(|e| &val_part[..e])
-                            } else if let Some(rest) = val_part.strip_prefix('\'') {
-                                rest.find('\'').map(|idx| &val_part[..idx + 2])
-                            } else {
-                                None
-                            };
-                            if let Some(pkg) = first_lit.and_then(parse_toml_string_literal) {
-                                let pkg_ident = pkg.replace('-', "_");
-                                if let Some(dir_ident) = pkg_to_dir_ident.get(&pkg_ident) {
-                                    crate_ident_aliases
-                                        .entry(dir_ident.clone())
-                                        .or_default()
-                                        .insert(alias);
-                                }
-                            }
-                        }
+            if field == "package" {
+                if let Some(pkg) = parse_toml_string_literal(val.trim()) {
+                    let pkg_ident = pkg.replace('-', "_");
+                    if let Some(dir_ident) = pkg_to_dir_ident.get(&pkg_ident) {
+                        crate_ident_aliases
+                            .entry(dir_ident.clone())
+                            .or_default()
+                            .insert(alias);
                     }
                 }
-            } else if let Some(dep_alias) = section
-                .strip_prefix("dependencies.")
-                .or_else(|| section.strip_prefix("dev-dependencies."))
-                .or_else(|| section.strip_prefix("build-dependencies."))
-            {
-                if let Some((k, v)) = line.split_once('=') {
-                    if k.trim().trim_matches('"').trim_matches('\'') == "package" {
-                        if let Some(pkg) = parse_toml_string_literal(v.trim()) {
-                            let pkg_ident = pkg.replace('-', "_");
-                            let alias = dep_alias
-                                .trim()
-                                .trim_matches('"')
-                                .trim_matches('\'')
-                                .replace('-', "_");
-                            if let Some(dir_ident) = pkg_to_dir_ident.get(&pkg_ident) {
-                                crate_ident_aliases
-                                    .entry(dir_ident.clone())
-                                    .or_default()
-                                    .insert(alias);
-                            }
-                        }
+            } else if field == "workspace" && val.trim() == "true" {
+                if let Some(pkg_ident) = ws_dep_pkg_map.get(&alias) {
+                    if let Some(dir_ident) = pkg_to_dir_ident.get(pkg_ident) {
+                        crate_ident_aliases
+                            .entry(dir_ident.clone())
+                            .or_default()
+                            .insert(alias);
                     }
                 }
             }
@@ -2136,6 +2143,8 @@ fn collect_cfg_test_out_of_line_mod_targets(
     let len = bytes.len();
     let mut i = 0usize;
     let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     let mut inline_mod_stack: Vec<(usize, String, bool, bool)> = Vec::new();
     let mut cfg_test_block_depths: Vec<usize> = Vec::new();
     let mut file_is_cfg_test = force_all_mods_test;
@@ -2186,43 +2195,67 @@ fn collect_cfg_test_out_of_line_mod_targets(
             continue;
         }
         if let Some(next) = skip_rust_string_or_char(bytes, i) {
-            pending_cfg_test = false;
-            pending_path = None;
             i = next;
             continue;
         }
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
         if b == b'{' {
-            if pending_cfg_test {
-                cfg_test_block_depths.push(brace_depth);
+            if paren_depth == 0 && bracket_depth == 0 {
+                if pending_cfg_test {
+                    cfg_test_block_depths.push(brace_depth);
+                }
+                pending_cfg_test = false;
+                pending_path = None;
             }
             brace_depth += 1;
-            pending_cfg_test = false;
-            pending_path = None;
             i += 1;
             continue;
         }
         if b == b'}' {
             brace_depth = brace_depth.saturating_sub(1);
-            while inline_mod_stack
-                .last()
-                .is_some_and(|(d, _, _, _)| *d >= brace_depth)
-            {
-                inline_mod_stack.pop();
+            if paren_depth == 0 && bracket_depth == 0 {
+                while inline_mod_stack
+                    .last()
+                    .is_some_and(|(d, _, _, _)| *d >= brace_depth)
+                {
+                    inline_mod_stack.pop();
+                }
+                while cfg_test_block_depths
+                    .last()
+                    .is_some_and(|d| *d >= brace_depth)
+                {
+                    cfg_test_block_depths.pop();
+                }
+                pending_cfg_test = false;
+                pending_path = None;
             }
-            while cfg_test_block_depths
-                .last()
-                .is_some_and(|d| *d >= brace_depth)
-            {
-                cfg_test_block_depths.pop();
-            }
-            pending_cfg_test = false;
-            pending_path = None;
             i += 1;
             continue;
         }
         if b == b';' {
-            pending_cfg_test = false;
-            pending_path = None;
+            if paren_depth == 0 && bracket_depth == 0 {
+                pending_cfg_test = false;
+                pending_path = None;
+            }
             i += 1;
             continue;
         }
@@ -3078,6 +3111,306 @@ fn split_toml_top_level_commas(s: &str) -> Vec<&str> {
     parts
 }
 
+fn split_toml_key_path(raw: &str) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let mut parts = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if q == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let seg = parse_toml_string_literal(&raw[start..i])
+                .unwrap_or_else(|| raw[start + 1..i.saturating_sub(1)].to_string());
+            parts.push(seg);
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'.' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            parts.push(raw[start..i].to_string());
+        }
+    }
+    parts
+}
+
+fn split_toml_top_level_eq(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+        } else if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+        } else if b == b'\'' {
+            in_sq = true;
+        } else if b == b'"' {
+            in_dq = true;
+        } else if b == b'=' {
+            return Some((&s[..i], &s[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn expand_toml_value(
+    prefix: &[String],
+    raw_val: &str,
+    out: &mut Vec<(Vec<String>, String)>,
+    depth: usize,
+) {
+    let val = raw_val.trim();
+    if depth < 8 && val.starts_with('{') && val.ends_with('}') {
+        let inner = &val[1..val.len() - 1];
+        let bytes = inner.as_bytes();
+        let mut start = 0usize;
+        let mut brace_d = 0usize;
+        let mut bracket_d = 0usize;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut i = 0usize;
+        while i <= bytes.len() {
+            let at_end = i == bytes.len();
+            let b = if at_end { b',' } else { bytes[i] };
+            if !at_end && in_sq {
+                if b == b'\'' {
+                    in_sq = false;
+                }
+                i += 1;
+                continue;
+            }
+            if !at_end && in_dq {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_dq = false;
+                }
+                i += 1;
+                continue;
+            }
+            if !at_end {
+                match b {
+                    b'\'' => {
+                        in_sq = true;
+                        i += 1;
+                        continue;
+                    }
+                    b'"' => {
+                        in_dq = true;
+                        i += 1;
+                        continue;
+                    }
+                    b'{' => {
+                        brace_d += 1;
+                        i += 1;
+                        continue;
+                    }
+                    b'}' => {
+                        brace_d = brace_d.saturating_sub(1);
+                        i += 1;
+                        continue;
+                    }
+                    b'[' => {
+                        bracket_d += 1;
+                        i += 1;
+                        continue;
+                    }
+                    b']' => {
+                        bracket_d = bracket_d.saturating_sub(1);
+                        i += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if (at_end || b == b',') && brace_d == 0 && bracket_d == 0 && !in_sq && !in_dq {
+                let entry = inner[start..i].trim();
+                if !entry.is_empty() {
+                    if let Some((k, v)) = split_toml_top_level_eq(entry) {
+                        let mut full = prefix.to_vec();
+                        full.extend(split_toml_key_path(k.trim()));
+                        expand_toml_value(&full, v, out, depth + 1);
+                    }
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+    } else {
+        out.push((prefix.to_vec(), val.to_string()));
+    }
+}
+
+/// Parses a TOML manifest into flattened `(key_path, raw_value)` leaf entries,
+/// handling dotted/quoted table headers, dotted keys, inline tables, and multiline statements.
+fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
+    let mut out = Vec::new();
+    let mut section: Vec<String> = Vec::new();
+    let mut stmt = String::new();
+    let mut brace_d = 0usize;
+    let mut bracket_d = 0usize;
+    let mut in_ml_dq = false;
+    let mut in_ml_sq = false;
+
+    let flush_stmt =
+        |stmt_text: &str, section: &mut Vec<String>, out: &mut Vec<(Vec<String>, String)>| {
+            let trimmed = stmt_text.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if trimmed.starts_with("[[") && trimmed.ends_with("]]") {
+                *section = split_toml_key_path(trimmed[2..trimmed.len() - 2].trim());
+                return;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                *section = split_toml_key_path(trimmed[1..trimmed.len() - 1].trim());
+                return;
+            }
+            if let Some((k, v)) = split_toml_top_level_eq(trimmed) {
+                let mut full = section.clone();
+                full.extend(split_toml_key_path(k.trim()));
+                expand_toml_value(&full, v, out, 0);
+            }
+        };
+
+    for raw_line in content.lines() {
+        let mut line_clean = String::new();
+        let bytes = raw_line.as_bytes();
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if in_ml_dq {
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                    line_clean.push_str("\"\"\"");
+                    in_ml_dq = false;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let ch = raw_line[i + 1..].chars().next().unwrap_or(' ');
+                    line_clean.push('\\');
+                    line_clean.push(ch);
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+                let ch = raw_line[i..].chars().next().unwrap_or(' ');
+                line_clean.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if in_ml_sq {
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
+                    line_clean.push_str("'''");
+                    in_ml_sq = false;
+                    i += 3;
+                    continue;
+                }
+                let ch = raw_line[i..].chars().next().unwrap_or(' ');
+                line_clean.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            let b = bytes[i];
+            if in_sq {
+                if b == b'\'' {
+                    in_sq = false;
+                }
+                let ch = raw_line[i..].chars().next().unwrap_or(' ');
+                line_clean.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if in_dq {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    let ch = raw_line[i + 1..].chars().next().unwrap_or(' ');
+                    line_clean.push('\\');
+                    line_clean.push(ch);
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+                if b == b'"' {
+                    in_dq = false;
+                }
+                let ch = raw_line[i..].chars().next().unwrap_or(' ');
+                line_clean.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if b == b'#' {
+                break;
+            }
+            if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                in_ml_dq = true;
+                line_clean.push_str("\"\"\"");
+                i += 3;
+                continue;
+            }
+            if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
+                in_ml_sq = true;
+                line_clean.push_str("'''");
+                i += 3;
+                continue;
+            }
+            match b {
+                b'\'' => in_sq = true,
+                b'"' => in_dq = true,
+                b'{' => brace_d += 1,
+                b'}' => brace_d = brace_d.saturating_sub(1),
+                b'[' => bracket_d += 1,
+                b']' => bracket_d = bracket_d.saturating_sub(1),
+                _ => {}
+            }
+            let ch = raw_line[i..].chars().next().unwrap_or(' ');
+            line_clean.push(ch);
+            i += ch.len_utf8();
+        }
+        if !stmt.is_empty() {
+            stmt.push(' ');
+        }
+        stmt.push_str(line_clean.trim());
+        if brace_d == 0 && bracket_d == 0 && !in_ml_dq && !in_ml_sq {
+            flush_stmt(&stmt, &mut section, &mut out);
+            stmt.clear();
+        }
+    }
+    if !stmt.is_empty() {
+        flush_stmt(&stmt, &mut section, &mut out);
+    }
+    out
+}
+
 fn parse_toml_string_literal(raw: &str) -> Option<String> {
     let val = raw.trim();
     if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
@@ -3440,10 +3773,23 @@ fn validate_explicit_crate_target(cdir: &Path, rel: &str) -> Result<Option<PathB
     if normal_components.is_empty() {
         return Ok(None);
     }
-    if normal_components
-        .iter()
-        .any(|c| *c == std::ffi::OsStr::new("target") || *c == std::ffi::OsStr::new(".git"))
-    {
+    let has_forbidden_dir = normal_components.iter().enumerate().any(|(idx, c)| {
+        if *c == std::ffi::OsStr::new(".git") {
+            return true;
+        }
+        if *c == std::ffi::OsStr::new("target") {
+            if idx == 0 {
+                return true;
+            }
+            let mut prefix_dir = cdir.to_path_buf();
+            for comp in &normal_components[..idx] {
+                prefix_dir.push(comp);
+            }
+            return prefix_dir.join("Cargo.toml").exists();
+        }
+        false
+    });
+    if has_forbidden_dir {
         return Err(format!(
             "{}: target path `{rel}` must not reside under Cargo `target/` or `.git/` directory",
             cdir.display()

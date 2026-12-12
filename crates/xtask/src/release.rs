@@ -189,6 +189,10 @@ fn find_unquoted_close_paren(s: &str) -> Option<usize> {
             i += 2;
             continue;
         }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            i = BashBraceTracker::scan_param_expansion(bytes, i + 2, false);
+            continue;
+        }
         if b == b'"' {
             in_double = true;
         } else if b == b'\'' {
@@ -247,6 +251,10 @@ fn first_shell_token_span(s: &str) -> Result<Option<(usize, usize)>, String> {
             if !closed {
                 return Err("Unterminated double-quoted token in sha256sums=(...)".to_string());
             }
+            continue;
+        }
+        if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+            i = BashBraceTracker::scan_param_expansion(bytes, i + 2, false);
             continue;
         }
         if b.is_ascii_whitespace() || matches!(b, b')' | b';' | b'&' | b'|' | b'<' | b'>' | b'(') {
@@ -315,6 +323,10 @@ pub fn strip_bash_comment(line: &str) -> &str {
                 in_double = true;
                 prev_escaped = false;
                 i += 1;
+            }
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
+                i = BashBraceTracker::scan_param_expansion(bytes, i + 2, false);
+                prev_escaped = false;
             }
             b'#' => {
                 let starts_comment = !prev_escaped
@@ -486,6 +498,13 @@ fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) 
             prev_escaped = true;
             continue;
         }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let next = BashBraceTracker::scan_param_expansion(bytes, i + 2, false);
+            out.push_str(&line[i..next]);
+            i = next;
+            prev_escaped = false;
+            continue;
+        }
         if b == b'#'
             && !prev_escaped
             && (i == 0
@@ -534,11 +553,22 @@ impl BashBraceTracker {
         start_after_open: usize,
         in_double: bool,
     ) -> (usize, bool) {
+        Self::scan_param_expansion_closed_depth(b, start_after_open, in_double, 0)
+    }
+
+    fn scan_param_expansion_closed_depth(
+        b: &[u8],
+        start_after_open: usize,
+        in_double: bool,
+        depth: usize,
+    ) -> (usize, bool) {
+        if depth >= 64 {
+            return (b.len(), false);
+        }
         let mut bi = start_after_open;
-        let mut pdepth = 1usize;
         let mut p_sq = false;
         let mut p_dq = false;
-        while bi < b.len() && pdepth > 0 {
+        while bi < b.len() {
             let cb = b[bi];
             if p_sq {
                 if cb == b'\'' {
@@ -547,6 +577,15 @@ impl BashBraceTracker {
             } else if p_dq {
                 if cb == b'\\' && bi + 1 < b.len() {
                     bi += 2;
+                    continue;
+                }
+                if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'{' {
+                    let (next_bi, closed) =
+                        Self::scan_param_expansion_closed_depth(b, bi + 2, true, depth + 1);
+                    if !closed {
+                        return (next_bi, false);
+                    }
+                    bi = next_bi;
                     continue;
                 }
                 if cb == b'"' {
@@ -560,15 +599,19 @@ impl BashBraceTracker {
             } else if cb == b'"' {
                 p_dq = true;
             } else if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'{' {
-                pdepth += 1;
-                bi += 2;
+                let (next_bi, closed) =
+                    Self::scan_param_expansion_closed_depth(b, bi + 2, in_double, depth + 1);
+                if !closed {
+                    return (next_bi, false);
+                }
+                bi = next_bi;
                 continue;
             } else if cb == b'}' {
-                pdepth -= 1;
+                return (bi + 1, true);
             }
             bi += 1;
         }
-        (bi, pdepth == 0)
+        (bi, false)
     }
 
     fn scan_param_expansion(b: &[u8], start_after_open: usize, in_double: bool) -> usize {
@@ -1469,6 +1512,35 @@ prepare() {
         let out_fb = rewrite_pkgbuild_sha256(fallback, &digest)
             .expect("find_unquoted_close_paren must ignore `)` inside nested double-quoted ${...}");
         assert_eq!(out_fb, format!("sha256sums=('{digest}')\n"));
+    }
+
+    #[test]
+    fn round51_unquoted_and_nested_dq_param_expansions() {
+        let digest = "c".repeat(64);
+        // R1-51-P2-1: unquoted ${...} containing `)` or `;` or `#` must not prematurely close array/token/comment
+        let unquoted_paren = "sha256sums=(${_prefix:-)})\n";
+        let out_up = rewrite_pkgbuild_sha256(unquoted_paren, &digest)
+            .expect("unquoted ${_prefix:-)} must not close sha256sums=(...) prematurely");
+        assert_eq!(out_up, format!("sha256sums=('{digest}')\n"));
+
+        let unquoted_semi = concat!(
+            "_release_sha256=${_prefix:-a;b}\n",
+            "sha256sums=(\"$_release_sha256\")\n",
+        );
+        let out_us = rewrite_pkgbuild_sha256(unquoted_semi, &digest)
+            .expect("unquoted ${_prefix:-a;b} must be treated as a single token");
+        assert!(out_us.contains(&format!("_release_sha256='{digest}'")));
+
+        assert_eq!(
+            strip_bash_comment("sha256sums=(${_prefix:- # keep}) # strip"),
+            "sha256sums=(${_prefix:- # keep}) "
+        );
+
+        // R1-51-P3-1: nested ${...} inside double-quoted ${...} (p_dq == true)
+        let nested_dq = "sha256sums=(\"${A:-\"${B:-\"}\"})\"}\")\n";
+        let out_ndq = rewrite_pkgbuild_sha256(nested_dq, &digest)
+            .expect("nested ${B:-\"}\"} inside double-quoted ${A:-...} must parse cleanly");
+        assert_eq!(out_ndq, format!("sha256sums=('{digest}')\n"));
 
         // 3. strip_bash_comment preserves `#` inside `"${_prefix:-" # default"}"`.
         let comment_line = "_release_sha256=\"${_prefix:-\" # default\"}\" # real comment";

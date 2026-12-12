@@ -364,29 +364,6 @@ fn extract_yaml_flow_map_interiors(s: &str) -> Vec<&str> {
     out
 }
 
-/// Recursively collects all YAML flow key-value pair fragments from a line,
-/// including sibling pairs outside `{...}` on continuation lines and nested flow maps.
-#[allow(dead_code)]
-fn collect_yaml_flow_pairs_recursive<'a>(s: &'a str, out: &mut Vec<&'a str>, depth: usize) {
-    if depth >= 16 {
-        return;
-    }
-    for seg in split_yaml_flow_pairs(s) {
-        let trimmed = seg.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
-            out.push(trimmed);
-        }
-        for inner in extract_yaml_flow_map_interiors(trimmed) {
-            if inner != trimmed {
-                collect_yaml_flow_pairs_recursive(inner, out, depth + 1);
-            }
-        }
-    }
-}
-
 fn yaml_flow_brace_delta(s: &str) -> isize {
     let bytes = s.as_bytes();
     let mut in_sq = false;
@@ -704,7 +681,16 @@ impl FlowRunScanner {
                 i += 1;
                 continue;
             }
-            if b == b'{' || b == b'[' {
+            if self.depth == 0
+                && self.at_scalar_start
+                && b == b'-'
+                && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace())
+            {
+                self.just_closed_quote = false;
+                i += 1;
+                continue;
+            }
+            if (b == b'{' || b == b'[') && (self.depth > 0 || self.at_scalar_start) {
                 self.depth += 1;
                 self.at_scalar_start = true;
                 self.just_closed_quote = false;
@@ -1165,7 +1151,16 @@ impl FlowUsesScanner {
                 i += 1;
                 continue;
             }
-            if b == b'{' || b == b'[' {
+            if self.depth == 0
+                && self.at_scalar_start
+                && b == b'-'
+                && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace())
+            {
+                self.just_closed_quote = false;
+                i += 1;
+                continue;
+            }
+            if (b == b'{' || b == b'[') && (self.depth > 0 || self.at_scalar_start) {
                 self.depth += 1;
                 self.at_scalar_start = true;
                 self.just_closed_quote = false;
@@ -1380,6 +1375,7 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
     let mut pending_parent_col: Option<usize> = None;
     let mut non_uses_quote: Option<u8> = None;
     let mut pending_explicit_key: Option<(ExplicitKeyState, usize)> = None;
+    let mut uses_awaiting_val: Option<(usize, usize)> = None;
     let mut flow = FlowUsesScanner::new();
     for (idx, line) in content.lines().enumerate() {
         let mut trimmed_start = line.trim_start();
@@ -1394,6 +1390,9 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                 .as_ref()
                 .is_some_and(|(s, _)| s.is_quoted_open());
         if uses_doc_marker || uses_directive {
+            if let Some((_, sl)) = uses_awaiting_val.take() {
+                assert_pinned_uses_value(wf_label, sl, "", "");
+            }
             if flow.is_active() {
                 flow.flush_uses(wf_label);
                 flow = FlowUsesScanner::new();
@@ -1440,6 +1439,25 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if let Some((ucol, start_line)) = uses_awaiting_val {
+            if indent <= ucol {
+                uses_awaiting_val = None;
+                assert_pinned_uses_value(wf_label, start_line, "", "");
+            } else {
+                uses_awaiting_val = None;
+                let val_clean =
+                    strip_yaml_anchor(strip_yaml_comment(trimmed_start).trim_end()).trim();
+                if val_clean.starts_with('{') || val_clean.starts_with('[') {
+                    flow.feed_line(wf_label, trimmed_start, idx + 1);
+                } else {
+                    assert_pinned_uses_value(wf_label, idx + 1, val_clean, trimmed);
+                    if !val_clean.starts_with('"') && !val_clean.starts_with('\'') {
+                        scalar_indent = Some(ucol);
+                    }
+                }
+                continue;
+            }
+        }
         if let Some(pc) = pending_parent_col {
             if indent <= pc {
                 pending_parent_col = None;
@@ -1459,7 +1477,9 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                 let v_clean = strip_yaml_anchor(raw_v).trim();
                 if exp_key == "uses" {
                     pending_parent_col = None;
-                    if v_clean.starts_with('{') || v_clean.starts_with('[') {
+                    if v_clean.is_empty() {
+                        uses_awaiting_val = Some((exp_col, idx + 1));
+                    } else if v_clean.starts_with('{') || v_clean.starts_with('[') {
                         flow.feed_line(wf_label, after_colon, idx + 1);
                     } else {
                         assert_pinned_uses_value(wf_label, idx + 1, v_clean, trimmed);
@@ -1521,13 +1541,7 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
             pending_explicit_key = Some((ExplicitKeyState::from_rest(exp_rest), key_col));
             continue;
         }
-        let starts_flow_container = anchored.starts_with('{')
-            || anchored.starts_with('[')
-            || yaml_key_value_split(anchored).is_some_and(|(_, v)| {
-                let vt = strip_yaml_anchor(v);
-                vt.starts_with('{') || vt.starts_with('[')
-            });
-        if starts_flow_container {
+        if anchored.starts_with('{') || anchored.starts_with('[') {
             pending_parent_col = None;
             flow.feed_line(wf_label, without_dash_start, idx + 1);
             continue;
@@ -1560,7 +1574,17 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
         let v_clean = strip_yaml_anchor(raw_v).trim();
         if k_unquoted == "uses" {
             pending_parent_col = None;
-            assert_pinned_uses_value(wf_label, idx + 1, v_clean, trimmed);
+            if v_clean.is_empty() {
+                uses_awaiting_val = Some((key_col, idx + 1));
+            } else {
+                assert_pinned_uses_value(wf_label, idx + 1, v_clean, trimmed);
+            }
+        } else if v_clean.starts_with('{') || v_clean.starts_with('[') {
+            pending_parent_col = None;
+            let raw_val_slice = yaml_key_value_split(without_dash_start)
+                .map(|(_, v)| v)
+                .unwrap_or(raw_v);
+            flow.feed_line(wf_label, raw_val_slice, idx + 1);
         } else if v_clean.starts_with('|') || v_clean.starts_with('>') {
             pending_parent_col = None;
             scalar_indent = Some(key_col);
@@ -1576,12 +1600,16 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
             pending_parent_col = None;
         }
     }
+    if let Some((_, sl)) = uses_awaiting_val.take() {
+        assert_pinned_uses_value(wf_label, sl, "", "");
+    }
     flow.flush_uses(wf_label);
 }
 
 fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
     let mut run_indent: Option<usize> = None;
     let mut run_awaiting_val = false;
+    let mut run_is_block_scalar = false;
     let mut run_quote: Option<u8> = None;
     let mut scalar_indent: Option<usize> = None;
     let mut pending_parent_col: Option<usize> = None;
@@ -1637,13 +1665,16 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             }
         }
         if let Some(rq) = run_quote {
-            run_buf.push_str(line);
-            run_buf.push('\n');
             run_quote = advance_yaml_quote_state(line, Some(rq));
             if run_quote.is_none() {
+                let up_to_close = truncate_after_closing_quote(line, rq).unwrap_or(line);
+                run_buf.push_str(up_to_close);
                 let decoded = decode_yaml_quoted_scalar(&run_buf);
                 assert_no_secrets_in_run_expressions(wf_name, &decoded, run_start_line);
                 run_buf.clear();
+            } else {
+                run_buf.push_str(line);
+                run_buf.push('\n');
             }
             continue;
         }
@@ -1656,6 +1687,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 run_buf.clear();
                 run_indent = None;
                 run_awaiting_val = false;
+                run_is_block_scalar = false;
             } else {
                 if run_awaiting_val && !trimmed.is_empty() {
                     let body_clean =
@@ -1664,9 +1696,13 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                         continue;
                     }
                     run_awaiting_val = false;
-                    if let Some(q) = unclosed_yaml_scalar_quote(body_clean) {
+                    if body_clean.starts_with('|') || body_clean.starts_with('>') {
+                        run_is_block_scalar = true;
+                        continue;
+                    } else if let Some(q) = unclosed_yaml_scalar_quote(body_clean) {
                         run_quote = Some(q);
                         run_indent = None;
+                        run_is_block_scalar = false;
                         run_buf.clear();
                         run_buf.push_str(body_clean);
                         run_buf.push('\n');
@@ -1676,10 +1712,17 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                         assert_no_secrets_in_run_expressions(wf_name, &decoded, run_start_line);
                         run_buf.clear();
                         run_indent = None;
+                        run_is_block_scalar = false;
                         continue;
+                    } else {
+                        run_is_block_scalar = false;
                     }
                 }
-                run_buf.push_str(line);
+                if run_is_block_scalar {
+                    run_buf.push_str(line);
+                } else {
+                    run_buf.push_str(strip_yaml_comment(line));
+                }
                 run_buf.push('\n');
                 continue;
             }
@@ -1741,14 +1784,22 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                     } else if v_clean.is_empty() {
                         run_indent = Some(exp_col);
                         run_awaiting_val = true;
+                        run_is_block_scalar = false;
+                        run_start_line = idx + 1;
+                        run_buf.clear();
+                    } else if v_clean.starts_with('|') || v_clean.starts_with('>') {
+                        run_indent = Some(exp_col);
+                        run_awaiting_val = false;
+                        run_is_block_scalar = true;
                         run_start_line = idx + 1;
                         run_buf.clear();
                     } else {
                         run_indent = Some(exp_col);
                         run_awaiting_val = false;
+                        run_is_block_scalar = false;
                         run_start_line = idx + 1;
                         run_buf.clear();
-                        run_buf.push_str(line);
+                        run_buf.push_str(v_clean);
                         run_buf.push('\n');
                     }
                     continue;
@@ -1840,14 +1891,22 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             } else if v_clean.is_empty() {
                 run_indent = Some(run_col);
                 run_awaiting_val = true;
+                run_is_block_scalar = false;
+                run_start_line = idx + 1;
+                run_buf.clear();
+            } else if v_clean.starts_with('|') || v_clean.starts_with('>') {
+                run_indent = Some(run_col);
+                run_awaiting_val = false;
+                run_is_block_scalar = true;
                 run_start_line = idx + 1;
                 run_buf.clear();
             } else {
                 run_indent = Some(run_col);
                 run_awaiting_val = false;
+                run_is_block_scalar = false;
                 run_start_line = idx + 1;
                 run_buf.clear();
-                run_buf.push_str(line);
+                run_buf.push_str(v_clean);
                 run_buf.push('\n');
             }
         } else if starts_non_run_block_scalar {
@@ -1855,7 +1914,14 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             scalar_indent = Some(run_col);
         } else if starts_flow_container {
             pending_parent_col = None;
-            flow.feed_line(wf_name, without_dash_start, idx + 1);
+            let flow_slice = if anchored.starts_with('{') || anchored.starts_with('[') {
+                without_dash_start
+            } else {
+                yaml_key_value_split(without_dash_start)
+                    .map(|(_, v)| v)
+                    .unwrap_or(without_dash_start)
+            };
+            flow.feed_line(wf_name, flow_slice, idx + 1);
         } else if let Some((_, v)) = kv {
             let vt = strip_yaml_anchor(v).trim();
             if let Some(q) = unclosed_yaml_scalar_quote(vt) {
@@ -3856,5 +3922,43 @@ fn round50_multiline_gh_expr_in_flow_mapping_cannot_bypass_scanners() {
     assert_run_secret_panics(
         || assert_workflow_run_no_secrets("r50-multiline-gh-run", run_wf),
         "multiline ${{ ... }} with '}' in flow mapping must not bypass run secret check",
+    );
+}
+
+#[test]
+fn round51_yaml_plain_key_brace_trailing_run_comment_and_next_line_uses() {
+    // R7-51-P1-1: block-context plain key containing `{` with flow value must not leave flow.depth == 1
+    let brace_key_uses = "a{b: [1]\nsteps:\n  - uses: actions/checkout@v4\n";
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r51-brace-key-uses", brace_key_uses),
+        "block plain key `a{b: [1]` must not disable uses pinning for rest of file",
+    );
+    let brace_key_run = "a{b: [1]\nsteps:\n  - run: echo ${{ secrets.API_TOKEN }}\n";
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r51-brace-key-run", brace_key_run),
+        "block plain key `a{b: [1]` must not disable run secret check for rest of file",
+    );
+
+    // R7-51-P3-1: trailing YAML comment `# ${{ secrets.* }}` on plain run and closing quoted run must not FP
+    let trailing_comments_ok = concat!(
+        "steps:\n",
+        "  - run: echo ok # ${{ secrets.NOT_EXECUTED }}\n",
+        "  - run: \"echo line1\n",
+        "      echo line2\" # ${{ secrets.ALSO_COMMENT }}\n",
+    );
+    assert_workflow_run_no_secrets("r51-trailing-comments-ok", trailing_comments_ok);
+
+    // R7-51-P3-2: valid SHA-pinned next-line `uses:` scalar must be accepted, unpinned rejected
+    let next_line_uses_ok = concat!(
+        "steps:\n",
+        "  - uses:\n",
+        "      actions/checkout@0123456789abcdef0123456789abcdef01234567\n",
+    );
+    assert_workflow_uses_pinned("r51-next-line-uses-ok", next_line_uses_ok);
+
+    let next_line_uses_bad = concat!("steps:\n", "  - uses:\n", "      actions/checkout@v4\n",);
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r51-next-line-uses-bad", next_line_uses_bad),
+        "unpinned next-line uses scalar must still be rejected",
     );
 }
