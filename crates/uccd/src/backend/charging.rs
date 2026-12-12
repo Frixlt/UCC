@@ -494,61 +494,15 @@ impl LiveUccdBackend {
             }
         }
 
-        let _start_in_flight = start.is_some().then(|| {
-            let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.start_threshold);
-            rb.start_op_seq = Some(
-                self.charging_op_seq
-                    .start_threshold
-                    .seq
-                    .fetch_add(1, Ordering::SeqCst)
-                    + 1,
-            );
-            guard
-        });
-        let _end_in_flight = end.is_some().then(|| {
-            let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.end_threshold);
-            rb.end_op_seq = Some(
-                self.charging_op_seq
-                    .end_threshold
-                    .seq
-                    .fetch_add(1, Ordering::SeqCst)
-                    + 1,
-            );
-            guard
-        });
-        let _type_in_flight = target_ct.is_some().then(|| {
-            let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charge_type);
-            rb.type_op_seq = Some(
-                self.charging_op_seq
-                    .charge_type
-                    .seq
-                    .fetch_add(1, Ordering::SeqCst)
-                    + 1,
-            );
-            guard
-        });
-        let _prof_in_flight = target_prof.is_some().then(|| {
-            let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_profile);
-            rb.profile_op_seq = Some(
-                self.charging_op_seq
-                    .charging_profile
-                    .seq
-                    .fetch_add(1, Ordering::SeqCst)
-                    + 1,
-            );
-            guard
-        });
-        let _prio_in_flight = target_prio.is_some().then(|| {
-            let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_priority);
-            rb.priority_op_seq = Some(
-                self.charging_op_seq
-                    .charging_priority
-                    .seq
-                    .fetch_add(1, Ordering::SeqCst)
-                    + 1,
-            );
-            guard
-        });
+        // R3-R4-01: Acquire per-field in-flight guards and bump `charging_op_seq.*.seq` ONLY
+        // after confirming the target sysfs/platform node exists, passes validation, and has a
+        // readable rollback baseline so no-op/EC-fallback profile reconciles never falsely
+        // supersede concurrent direct charging writers.
+        let mut _start_in_flight = None;
+        let mut _end_in_flight = None;
+        let mut _type_in_flight = None;
+        let mut _prof_in_flight = None;
+        let mut _prio_in_flight = None;
 
         if start.is_some() || end.is_some() || target_ct.is_some() {
             if let Some(bat) = self.discover_battery_dir() {
@@ -613,6 +567,43 @@ impl LiveUccdBackend {
                     || (target_ct.is_some() && has_ct && rb.prev_type.is_none())
                 {
                     return Err(Box::new(rb));
+                }
+
+                if start.is_some_and(|s| has_start && end.is_none_or(|e| s < e)) {
+                    _start_in_flight = Some(ChargingFieldInFlightGuard::enter(
+                        &self.charging_op_seq.start_threshold,
+                    ));
+                    rb.start_op_seq = Some(
+                        self.charging_op_seq
+                            .start_threshold
+                            .seq
+                            .fetch_add(1, Ordering::SeqCst)
+                            + 1,
+                    );
+                }
+                if end.is_some() && has_end {
+                    _end_in_flight = Some(ChargingFieldInFlightGuard::enter(
+                        &self.charging_op_seq.end_threshold,
+                    ));
+                    rb.end_op_seq = Some(
+                        self.charging_op_seq
+                            .end_threshold
+                            .seq
+                            .fetch_add(1, Ordering::SeqCst)
+                            + 1,
+                    );
+                }
+                if target_ct.is_some() && has_ct {
+                    _type_in_flight = Some(ChargingFieldInFlightGuard::enter(
+                        &self.charging_op_seq.charge_type,
+                    ));
+                    rb.type_op_seq = Some(
+                        self.charging_op_seq
+                            .charge_type
+                            .seq
+                            .fetch_add(1, Ordering::SeqCst)
+                            + 1,
+                    );
                 }
 
                 let write_end_first =
@@ -747,6 +738,16 @@ impl LiveUccdBackend {
                     if live_prof.is_none() || rb.prev_profile.is_none() {
                         return Err(Box::new(rb));
                     }
+                    _prof_in_flight = Some(ChargingFieldInFlightGuard::enter(
+                        &self.charging_op_seq.charging_profile,
+                    ));
+                    rb.profile_op_seq = Some(
+                        self.charging_op_seq
+                            .charging_profile
+                            .seq
+                            .fetch_add(1, Ordering::SeqCst)
+                            + 1,
+                    );
                     if has_inflight_prof || live_prof.as_deref() != Some(desc) {
                         if let (Some(key), Some(base)) =
                             (tx_baseline_key, rb.prev_profile.as_deref())
@@ -796,6 +797,16 @@ impl LiveUccdBackend {
                         if live_prof.is_none() || rb.prev_profile.is_none() {
                             return Err(Box::new(rb));
                         }
+                        _prof_in_flight = Some(ChargingFieldInFlightGuard::enter(
+                            &self.charging_op_seq.charging_profile,
+                        ));
+                        rb.profile_op_seq = Some(
+                            self.charging_op_seq
+                                .charging_profile
+                                .seq
+                                .fetch_add(1, Ordering::SeqCst)
+                                + 1,
+                        );
                         if has_inflight_prof || live_prof.as_deref() != Some(desc) {
                             if (if allow_during_shutdown_rollback {
                                 self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -860,6 +871,16 @@ impl LiveUccdBackend {
                     if live_prio.is_none() || rb.prev_priority.is_none() {
                         return Err(Box::new(rb));
                     }
+                    _prio_in_flight = Some(ChargingFieldInFlightGuard::enter(
+                        &self.charging_op_seq.charging_priority,
+                    ));
+                    rb.priority_op_seq = Some(
+                        self.charging_op_seq
+                            .charging_priority
+                            .seq
+                            .fetch_add(1, Ordering::SeqCst)
+                            + 1,
+                    );
                     if has_inflight_prio || live_prio.as_deref() != Some(desc) {
                         if let (Some(key), Some(base)) =
                             (tx_baseline_key, rb.prev_priority.as_deref())
@@ -3356,5 +3377,103 @@ impl LiveUccdBackend {
                 format!("{reason}; prior charge thresholds restored"),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod r3_r4_01_charging_seq_tests {
+    use super::*;
+    use crate::backend::{LidPolicyConfig, UccdDependencies};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use ucc_config::ConfigManager;
+    use ucc_hardware::{
+        default_process_runner, MockPlatformBackend, MockSysfs, PlatformCapabilities,
+        PowerDeviceController, Sysfs, TelemetryConfig,
+    };
+    use ucc_lighting::MockLightingTransport;
+
+    #[test]
+    fn r3_r4_01_apply_charging_reconcile_without_sysfs_nodes_does_not_bump_op_seq() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        let mut caps = PlatformCapabilities::default();
+        caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+        caps.device.charging_thresholds = true;
+        let platform = Arc::new(MockPlatformBackend::new(caps));
+        let lighting = Arc::new(MockLightingTransport::new());
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "Test Laptop".into(),
+            platform,
+            sysfs: sysfs as Arc<dyn Sysfs>,
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: LidPolicyConfig {
+                ignore_lid_on_ac: true,
+                ac_unplug_debounce: Duration::from_secs(3),
+            },
+        });
+        backend.activate_hardware();
+
+        // Persist fallback charge thresholds in settings.json (simulating EC-fallback hardware
+        // with no /sys/class/power_supply/BAT*/charge_control_*_threshold sysfs nodes).
+        {
+            let mut s = backend.write_rw(&backend.settings);
+            s.charge_start_threshold = Some(40);
+            s.charge_end_threshold = Some(100);
+        }
+
+        let start_seq_before = backend
+            .charging_op_seq
+            .start_threshold
+            .seq
+            .load(Ordering::SeqCst);
+        let end_seq_before = backend
+            .charging_op_seq
+            .end_threshold
+            .seq
+            .load(Ordering::SeqCst);
+
+        let prof = backend.read_rw(&backend.active_profile).clone();
+        let res = backend.apply_charging_settings_for_reconcile(
+            &prof,
+            None,
+            None,
+            ChargingSkipMask::default(),
+            false,
+        );
+        assert!(res.is_ok(), "no-op EC-fallback reconcile should succeed");
+
+        assert_eq!(
+            backend
+                .charging_op_seq
+                .start_threshold
+                .seq
+                .load(Ordering::SeqCst),
+            start_seq_before,
+            "start_threshold.seq must not be bumped when sysfs node is absent"
+        );
+        assert_eq!(
+            backend
+                .charging_op_seq
+                .end_threshold
+                .seq
+                .load(Ordering::SeqCst),
+            end_seq_before,
+            "end_threshold.seq must not be bumped when sysfs node is absent"
+        );
+
+        backend.shutdown();
     }
 }

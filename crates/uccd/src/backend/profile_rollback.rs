@@ -1243,8 +1243,21 @@ impl LiveUccdBackend {
             return self.abort_reconcile();
         }
 
+        let mut effective_latest = latest.profile.clone();
+        if effective_latest.display.use_brightness {
+            let direct_brightness_committed =
+                self.brightness_direct_commit_seq.load(Ordering::SeqCst)
+                    != undo.pre_brightness_direct_commit_seq;
+            if let Some(hw_brightness) = latest.hw_brightness.or_else(|| {
+                direct_brightness_committed
+                    .then(|| *self.lock_mutex(&self.last_direct_brightness))
+                    .flatten()
+            }) {
+                effective_latest.display.brightness = hw_brightness;
+            }
+        }
         if !self.apply_fan_and_device_state_locked_checked(
-            &latest.profile,
+            &effective_latest,
             true,
             allow_during_shutdown_rollback,
         ) {
@@ -1358,6 +1371,89 @@ mod r2_r3_01_direct_commit_rollback_tests {
             backend.get_display_brightness(),
             25,
             "rollback must not clobber concurrent direct set_display_brightness(25)"
+        );
+
+        backend.shutdown();
+    }
+
+    #[test]
+    fn r3_r3_01_reconcile_to_latest_preserves_direct_brightness_when_latest_profile_manages_brightness(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/class/backlight/intel_backlight/max_brightness"),
+            "100",
+        );
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/class/backlight/intel_backlight/brightness"),
+            "80",
+        );
+        let mut caps = PlatformCapabilities::default();
+        caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+        let platform = Arc::new(MockPlatformBackend::new(caps));
+        let lighting = Arc::new(MockLightingTransport::new());
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "Test Laptop".into(),
+            platform,
+            sysfs: sysfs as Arc<dyn Sysfs>,
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: LidPolicyConfig {
+                ignore_lid_on_ac: true,
+                ac_unplug_debounce: Duration::from_secs(3),
+            },
+        });
+        backend.activate_hardware();
+
+        // Commit a profile that manages display.brightness = 80.
+        let mut p1 = backend.read_rw(&backend.active_profile).clone();
+        p1.display.use_brightness = true;
+        p1.display.brightness = 80;
+        backend.sync_latest_committed_profile(&p1);
+        {
+            let mut latest = backend.lock_mutex(&backend.latest_committed_profile);
+            if let Some(ref mut rec) = *latest {
+                rec.hw_brightness = Some(80);
+            }
+        }
+
+        // Direct user brightness commit changes hardware to 30 without mutating profile.display.brightness.
+        let mut undo = TxUndo {
+            pre_brightness_direct_commit_seq: backend
+                .brightness_direct_commit_seq
+                .load(Ordering::SeqCst),
+            ..TxUndo::default()
+        };
+        assert!(backend.set_display_brightness(30));
+        assert_eq!(backend.get_display_brightness(), 30);
+
+        // Superseded profile transaction reconciles to latest committed profile:
+        // must preserve direct brightness 30 instead of overwriting with stale 80.
+        let guard = backend.lock_mutex(&backend.hw_reconcile_lock);
+        let outcome = backend.reconcile_to_latest_committed_locked(&mut undo, &guard);
+        drop(guard);
+        assert!(
+            matches!(outcome, ApplyOutcome::SupersededReconciled),
+            "expected SupersededReconciled, got {outcome:?}"
+        );
+        assert_eq!(
+            backend.get_display_brightness(),
+            30,
+            "reconcile_to_latest_committed must not clobber direct set_display_brightness(30)"
         );
 
         backend.shutdown();

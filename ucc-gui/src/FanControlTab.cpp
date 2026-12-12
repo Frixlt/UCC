@@ -122,11 +122,18 @@ void FanControlTab::pollWaterCoolerStatus()
               }
             }
             if (hasMode && m_ledModeCombo && !m_ledModeCombo->hasFocus()) {
-              const int modeIdx = m_ledModeCombo->findData(QVariant::fromValue(static_cast<RGBState>(modeInt)));
-              if (modeIdx >= 0) {
-                const QSignalBlocker blocked(m_ledModeCombo);
-                m_ledModeCombo->setCurrentIndex(modeIdx);
-                m_lastAppliedLedModeIndex = modeIdx;
+              // F-18: RGBState::Temperature maps to D-Bus mode 0 (Static); preserve the
+              // user's Temperature selection when daemon reports mode 0 on poll.
+              const bool keepTemperatureUiMode =
+                modeInt == static_cast<int>(RGBState::Static)
+                && m_ledModeCombo->currentData().toInt() == static_cast<int>(RGBState::Temperature);
+              if (!keepTemperatureUiMode) {
+                const int modeIdx = m_ledModeCombo->findData(QVariant::fromValue(static_cast<RGBState>(modeInt)));
+                if (modeIdx >= 0) {
+                  const QSignalBlocker blocked(m_ledModeCombo);
+                  m_ledModeCombo->setCurrentIndex(modeIdx);
+                  m_lastAppliedLedModeIndex = modeIdx;
+                }
               }
             }
             if (m_ledOnOffCheckBox && !m_ledOnOffCheckBox->hasFocus()) {
