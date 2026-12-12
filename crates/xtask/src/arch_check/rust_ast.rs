@@ -3,8 +3,9 @@
 //! `syn`-based Rust AST helpers for `#[cfg(test)]` filtering, source
 //! preprocessing, and `NO_HARDCODED_O_NOFOLLOW_OCTAL`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, Item, LitInt};
@@ -33,6 +34,12 @@ fn meta_is_cfg_test(meta: &syn::Meta) -> bool {
             )
             .map(|items| items.iter().any(meta_is_cfg_test))
             .unwrap_or(false),
+        syn::Meta::List(list) if list.path.is_ident("any") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .map(|items| !items.is_empty() && items.iter().all(meta_is_cfg_test))
+            .unwrap_or(false),
         _ => false,
     }
 }
@@ -58,19 +65,19 @@ pub(crate) fn preprocess_rust_source(
     source: &str,
     strip_cfg_test: bool,
     strip_strings: bool,
-) -> String {
+) -> Result<String, String> {
     let line_starts = compute_line_starts(source);
     let mut skip_ranges = Vec::new();
     if strip_cfg_test {
-        if let Ok(file) = syn::parse_file(source) {
-            let mut collector = CfgTestSpanCollector {
-                src: source,
-                ls: &line_starts,
-                ranges: Vec::new(),
-            };
-            collector.visit_file(&file);
-            skip_ranges = collector.ranges;
-        }
+        let file = syn::parse_file(source)
+            .map_err(|e| format!("failed parsing Rust AST with syn: {e}"))?;
+        let mut collector = CfgTestSpanCollector {
+            src: source,
+            ls: &line_starts,
+            ranges: Vec::new(),
+        };
+        collector.visit_file(&file);
+        skip_ranges = collector.ranges;
     }
     strip_rust_comments_and_strings(source, &line_starts, &skip_ranges, strip_strings)
 }
@@ -198,7 +205,7 @@ impl<'ast> Visit<'ast> for CfgTestSpanCollector<'_> {
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
-        if has_cfg_test_attr(expr_attrs(expr)) {
+        if expr_is_cfg_test(expr) {
             self.record_node(quote::ToTokens::to_token_stream(expr));
             return;
         }
@@ -292,11 +299,23 @@ pub(super) fn expr_attrs(expr: &Expr) -> &[Attribute] {
     }
 }
 
+/// Returns `true` if `expr` has a `#[cfg(test)]` attribute, accounting for `syn` 2.x
+/// attaching statement-level attributes on `#[cfg(test)] v = ...;` to `Expr::Assign.left`
+/// (and compound assignment `Expr::Binary.left`).
+pub(super) fn expr_is_cfg_test(expr: &Expr) -> bool {
+    has_cfg_test_attr(expr_attrs(expr))
+        || match expr {
+            Expr::Assign(a) => expr_is_cfg_test(&a.left),
+            Expr::Binary(b) => expr_is_cfg_test(&b.left),
+            _ => false,
+        }
+}
+
 pub(super) fn stmt_is_cfg_test(stmt: &syn::Stmt) -> bool {
     match stmt {
         syn::Stmt::Local(l) => has_cfg_test_attr(&l.attrs),
         syn::Stmt::Item(i) => has_cfg_test_attr(item_attrs(i)),
-        syn::Stmt::Expr(e, _) => has_cfg_test_attr(expr_attrs(e)),
+        syn::Stmt::Expr(e, _) => expr_is_cfg_test(e),
         syn::Stmt::Macro(m) => has_cfg_test_attr(&m.attrs),
     }
 }
@@ -306,16 +325,16 @@ fn strip_rust_comments_and_strings(
     line_starts: &[usize],
     skip_ranges: &[(usize, usize)],
     strip_strings: bool,
-) -> String {
-    let Ok(ts) = src.parse::<proc_macro2::TokenStream>() else {
-        return src.to_string();
-    };
+) -> Result<String, String> {
+    let ts = src
+        .parse::<proc_macro2::TokenStream>()
+        .map_err(|e| format!("failed lexing Rust token stream: {e}"))?;
     let mut out: Vec<u8> = src
         .bytes()
         .map(|b| if b == b'\n' { b'\n' } else { b' ' })
         .collect();
     copy_token_spans(src, line_starts, skip_ranges, ts, strip_strings, &mut out);
-    String::from_utf8(out).unwrap_or_else(|_| src.to_string())
+    String::from_utf8(out).map_err(|e| format!("preprocessed Rust source is not valid UTF-8: {e}"))
 }
 
 fn span_bytes(src: &str, ls: &[usize], sp: proc_macro2::Span) -> Option<(usize, usize)> {
@@ -401,7 +420,172 @@ fn copy_token_spans(
     }
 }
 
-/// Scans production Rust sources under `crates/*/src` for hardcoded x86_64 octal
+fn collect_workspace_member_src_rs_files(
+    dir: &Path,
+    skip_member_dir: Option<&str>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
+        let p = entry.path();
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!("symlink is forbidden: {}", p.display()));
+            }
+            Ok(m) if m.is_dir() => {
+                if skip_member_dir.is_some_and(|skip| entry.file_name() == skip) {
+                    continue;
+                }
+                collect_all_rs_files(&p.join("src"), None, out)?;
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("symlink_metadata {}: {e}", p.display())),
+        }
+    }
+    Ok(())
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn extract_path_attr(attrs: &[Attribute]) -> Option<String> {
+    for attr in attrs {
+        if attr.path().is_ident("path") {
+            if let syn::Meta::NameValue(nv) = &attr.meta {
+                if let Expr::Lit(el) = &nv.value {
+                    if let syn::Lit::Str(ls) = &el.lit {
+                        return Some(ls.value());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_external_mod_candidates(
+    parent_path: &Path,
+    mod_stack: &[String],
+    mod_name: &str,
+    path_attr: Option<&str>,
+) -> Vec<PathBuf> {
+    let parent_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
+    let file_name = parent_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let is_dir_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs");
+
+    if let Some(rel) = path_attr {
+        let mut base = if mod_stack.is_empty() || is_dir_root {
+            parent_dir.to_path_buf()
+        } else {
+            parent_path
+                .file_stem()
+                .map(|s| parent_dir.join(s))
+                .unwrap_or_else(|| parent_dir.to_path_buf())
+        };
+        for seg in mod_stack {
+            base.push(seg);
+        }
+        return vec![normalize_lexical_path(&base.join(rel))];
+    }
+
+    let mut base = if is_dir_root {
+        parent_dir.to_path_buf()
+    } else {
+        parent_path
+            .file_stem()
+            .map(|s| parent_dir.join(s))
+            .unwrap_or_else(|| parent_dir.to_path_buf())
+    };
+    for seg in mod_stack {
+        base.push(seg);
+    }
+    vec![
+        normalize_lexical_path(&base.join(format!("{mod_name}.rs"))),
+        normalize_lexical_path(&base.join(mod_name).join("mod.rs")),
+    ]
+}
+
+struct ExternalModCollector<'a> {
+    parent_path: &'a Path,
+    in_cfg_test: bool,
+    mod_stack: Vec<String>,
+    test_targets: Vec<PathBuf>,
+    prod_targets: Vec<PathBuf>,
+}
+
+impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        let prev = self.in_cfg_test;
+        if has_cfg_test_attr(&file.attrs) {
+            self.in_cfg_test = true;
+        }
+        visit::visit_file(self, file);
+        self.in_cfg_test = prev;
+    }
+
+    fn visit_item(&mut self, item: &'ast Item) {
+        let prev = self.in_cfg_test;
+        if has_cfg_test_attr(item_attrs(item)) {
+            self.in_cfg_test = true;
+        }
+        visit::visit_item(self, item);
+        self.in_cfg_test = prev;
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        let prev = self.in_cfg_test;
+        if has_cfg_test_attr(&item.attrs) {
+            self.in_cfg_test = true;
+        }
+        let mod_name = item.ident.to_string();
+        if item.content.is_none() {
+            let path_attr = extract_path_attr(&item.attrs);
+            let candidates = resolve_external_mod_candidates(
+                self.parent_path,
+                &self.mod_stack,
+                &mod_name,
+                path_attr.as_deref(),
+            );
+            if self.in_cfg_test {
+                self.test_targets.extend(candidates);
+            } else {
+                self.prod_targets.extend(candidates);
+            }
+        } else {
+            self.mod_stack.push(mod_name);
+            visit::visit_item_mod(self, item);
+            self.mod_stack.pop();
+        }
+        self.in_cfg_test = prev;
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        let prev = self.in_cfg_test;
+        if stmt_is_cfg_test(stmt) {
+            self.in_cfg_test = true;
+        }
+        visit::visit_stmt(self, stmt);
+        self.in_cfg_test = prev;
+    }
+}
+
+/// Scans production Rust sources under `crates/*/src` and `tools/*/src` (ignoring
+/// `tools/target` and external `#[cfg(test)]` modules) for hardcoded x86_64 octal
 /// `O_NOFOLLOW` literals (`0o400000`, `0o400_000`, etc.) using `syn`.
 pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofollowReport {
     const RULE: &str = "NO_HARDCODED_O_NOFOLLOW_OCTAL";
@@ -416,35 +600,34 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofo
         }
         Err(e) => return octal_err(0, e),
     }
-    let entries = match fs::read_dir(&crates_dir) {
-        Ok(e) => e,
-        Err(e) => return octal_err(0, format!("read_dir {}: {e}", crates_dir.display())),
-    };
     let mut rs_files = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => return octal_err(0, format!("dir entry: {e}")),
-        };
-        let p = entry.path();
-        match fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return octal_err(0, format!("symlink is forbidden: {}", p.display()));
+    if let Err(e) = collect_workspace_member_src_rs_files(&crates_dir, None, &mut rs_files) {
+        return octal_err(0, e);
+    }
+    match check_path_no_symlinks(repo_root, "tools") {
+        Ok(Some(m)) if m.is_dir() => {
+            if let Err(e) = collect_workspace_member_src_rs_files(
+                &repo_root.join("tools"),
+                Some("target"),
+                &mut rs_files,
+            ) {
+                return octal_err(0, e);
             }
-            Ok(m) if m.is_dir() => {
-                if let Err(e) = collect_all_rs_files(&p.join("src"), None, &mut rs_files) {
-                    return octal_err(0, e);
-                }
-            }
-            Ok(_) => {}
-            Err(e) => return octal_err(0, format!("symlink_metadata {}: {e}", p.display())),
         }
+        Ok(_) => {}
+        Err(e) => return octal_err(0, e),
     }
     rs_files.sort();
+    rs_files.dedup();
     if rs_files.is_empty() {
         return octal_err(0, "No production .rs files found under crates/*/src");
     }
+
     let (mut files_scanned, mut violations) = (0usize, Vec::new());
+    let mut parsed_files: Vec<(PathBuf, String, syn::File)> = Vec::with_capacity(rs_files.len());
+    let mut cfg_test_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut prod_edges: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+
     for path in &rs_files {
         let rel = path
             .strip_prefix(repo_root)
@@ -460,11 +643,55 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofo
             violations.push(format!("{rel}: failed parsing Rust AST with syn"));
             continue;
         };
+        let norm = normalize_lexical_path(path);
+        if has_cfg_test_attr(&file.attrs) {
+            cfg_test_files.insert(norm.clone());
+        }
+        let mut collector = ExternalModCollector {
+            parent_path: &norm,
+            in_cfg_test: false,
+            mod_stack: Vec::new(),
+            test_targets: Vec::new(),
+            prod_targets: Vec::new(),
+        };
+        collector.visit_file(&file);
+        cfg_test_files.extend(collector.test_targets);
+        prod_edges.insert(norm.clone(), collector.prod_targets);
+        parsed_files.push((norm, rel, file));
+    }
+
+    // Transitively mark external submodules declared inside `#[cfg(test)]` files.
+    loop {
+        let before = cfg_test_files.len();
+        let current: Vec<PathBuf> = cfg_test_files.iter().cloned().collect();
+        for f in current {
+            if let Some(targets) = prod_edges.get(&f) {
+                for t in targets {
+                    cfg_test_files.insert(t.clone());
+                }
+            }
+        }
+        if cfg_test_files.len() == before {
+            break;
+        }
+    }
+
+    let mut prod_referenced: BTreeSet<PathBuf> = BTreeSet::new();
+    for (parent, targets) in &prod_edges {
+        if !cfg_test_files.contains(parent) {
+            prod_referenced.extend(targets.iter().cloned());
+        }
+    }
+
+    for (norm, rel, file) in &parsed_files {
+        if cfg_test_files.contains(norm) && !prod_referenced.contains(norm) {
+            continue;
+        }
         OctalNofollowVisitor {
-            rel: &rel,
+            rel,
             violations: &mut violations,
         }
-        .visit_file(&file);
+        .visit_file(file);
     }
     NoHardcodedONofollowReport {
         rule: RULE,
@@ -556,7 +783,7 @@ impl<'ast> Visit<'ast> for OctalNofollowVisitor<'_> {
         }
     }
     fn visit_expr(&mut self, expr: &'ast Expr) {
-        if !has_cfg_test_attr(expr_attrs(expr)) {
+        if !expr_is_cfg_test(expr) {
             visit::visit_expr(self, expr);
         }
     }
@@ -575,5 +802,88 @@ fn octal_err(files_scanned: usize, err: impl Into<String>) -> NoHardcodedONofoll
         files_scanned,
         violations: Vec::new(),
         error: Some(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn meta_is_cfg_test_handles_nested_any_and_all() {
+        assert!(is_cfg_test_attribute("cfg(test)"));
+        assert!(is_cfg_test_attribute("cfg(all(unix, test))"));
+        assert!(is_cfg_test_attribute(
+            "cfg(any(all(unix, test), all(windows, test)))"
+        ));
+        assert!(!is_cfg_test_attribute("cfg(any())"));
+        assert!(!is_cfg_test_attribute("cfg(any(unix, test))"));
+        assert!(!is_cfg_test_attribute("cfg(not(test))"));
+    }
+
+    #[test]
+    fn preprocess_rust_source_fails_closed_on_parse_or_lex_error() {
+        let ok = preprocess_rust_source("fn ok() { let _ = \"hi\"; }", true, true);
+        assert!(ok.is_ok(), "{ok:?}");
+
+        let bad_syn = preprocess_rust_source("fn broken( {", true, false);
+        assert!(bad_syn.is_err(), "expected syn parse error");
+
+        let bad_lex = preprocess_rust_source("let s = \"unterminated", false, true);
+        assert!(bad_lex.is_err(), "expected token stream lex error");
+    }
+
+    #[test]
+    fn octal_check_skips_external_cfg_test_modules_and_scans_tools_src() {
+        let tmp = TempDir::new().unwrap();
+        let crate_src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(&crate_src).unwrap();
+        fs::write(
+            crate_src.join("lib.rs"),
+            "#[cfg(test)]\nmod tests;\n#[cfg(test)]\n#[path = \"custom_tests.rs\"]\nmod custom;\npub fn ok() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_src.join("tests.rs"),
+            "pub fn t() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_src.join("custom_tests.rs"),
+            "pub fn t2() -> i32 { 0o400_000 }\n",
+        )
+        .unwrap();
+
+        // tools/target must be ignored
+        let tools_target = tmp.path().join("tools/target/src");
+        fs::create_dir_all(&tools_target).unwrap();
+        fs::write(
+            tools_target.join("ignored.rs"),
+            "pub fn ignored() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+
+        let rep_ok = check_no_hardcoded_o_nofollow_octal(tmp.path());
+        assert!(rep_ok.passed, "{rep_ok:?}");
+
+        // tools/*/src must be scanned
+        let tool_src = tmp.path().join("tools/my-tool/src");
+        fs::create_dir_all(&tool_src).unwrap();
+        fs::write(
+            tool_src.join("lib.rs"),
+            "pub fn bad_tool() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+
+        let rep_bad = check_no_hardcoded_o_nofollow_octal(tmp.path());
+        assert!(!rep_bad.passed);
+        assert!(
+            rep_bad
+                .violations
+                .iter()
+                .any(|v| v.contains("tools/my-tool/src/lib.rs")),
+            "{rep_bad:?}"
+        );
     }
 }

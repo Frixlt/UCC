@@ -344,6 +344,28 @@ pub fn create_unique_temp_file(path: &Path, mode: u32) -> io::Result<(PathBuf, f
     unreachable!("loop returns on final attempt")
 }
 
+#[cfg(unix)]
+fn parse_umask_from_proc_status(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Umask:") {
+            if let Ok(mask) = u32::from_str_radix(rest.trim(), 8) {
+                return Some(mask & 0o777);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn default_new_file_mode_from_umask() -> u32 {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        if let Some(mask) = parse_umask_from_proc_status(&status) {
+            return 0o666 & !mask;
+        }
+    }
+    0o644
+}
+
 /// Atomically writes a file via a sibling temporary file (`create_new(true)` + `O_NOFOLLOW`),
 /// preserving existing permissions (unless `mode` is explicitly provided), calling `sync_all()`
 /// and setting permissions before `fs::rename`, and removing the temporary file on error.
@@ -364,7 +386,7 @@ where
                 .ok()
                 .filter(|m| !m.file_type().is_symlink())
                 .map(|m| m.permissions().mode() & 0o777)
-                .unwrap_or(0o644),
+                .unwrap_or_else(default_new_file_mode_from_umask),
         }
     };
     #[cfg(not(unix))]
@@ -555,7 +577,12 @@ pub fn try_scan_cmake_bracket_arg(
 /// Advances `i` past a CMake line (`# ...`) or bracket (`#[[...]]`, `#[=[...]=]`) comment.
 pub fn skip_cmake_comment(bytes: &[u8], mut i: usize) -> usize {
     let len = bytes.len();
-    debug_assert!(i < len && bytes[i] == b'#');
+    if i >= len {
+        return len;
+    }
+    if bytes[i] != b'#' {
+        return i;
+    }
     i += 1;
     if let Some(bracket) = scan_cmake_bracket(bytes, i) {
         return bracket.next_pos;
@@ -1150,6 +1177,7 @@ fn expand_workspace_member_glob(
 /// when omitted).
 pub type MsrvVersion = (u32, u32, u32);
 
+#[cfg(test)]
 fn find_closing_bracket_outside_quotes(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -1166,6 +1194,7 @@ fn find_closing_bracket_outside_quotes(s: &str) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
 fn split_commas_outside_quotes(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut out = Vec::new();
@@ -1186,136 +1215,267 @@ fn split_commas_outside_quotes(s: &str) -> Vec<&str> {
     out
 }
 
+fn normalize_workspace_rel_entry(entry: &str, label: &str, kind: &str) -> Result<String, String> {
+    let norm = entry.replace('\\', "/");
+    let rel = Path::new(&norm);
+    let has_drive_prefix =
+        norm.len() >= 2 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':';
+    if norm.is_empty()
+        || norm.starts_with('/')
+        || has_drive_prefix
+        || rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "{label} workspace {kind} path must be relative inside workspace: {entry}"
+        ));
+    }
+    Ok(norm)
+}
+
+fn rel_string_from_norm(norm: &str) -> String {
+    let parts: Vec<String> = Path::new(norm)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn join_normalized_workspace_rel(workspace_root: &Path, norm: &str) -> PathBuf {
+    let mut out = workspace_root.to_path_buf();
+    for comp in Path::new(norm).components() {
+        if let std::path::Component::Normal(seg) = comp {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn verify_explicit_member_dir_and_manifest(
+    workspace_root: &Path,
+    rel_str: &str,
+    member_path: &Path,
+    label: &str,
+) -> Result<(), String> {
+    let mut walk = workspace_root.to_path_buf();
+    if rel_str != "." {
+        for comp in Path::new(rel_str).components() {
+            if let std::path::Component::Normal(seg) = comp {
+                walk.push(seg);
+                let meta = fs::symlink_metadata(&walk).map_err(|e| {
+                    format!(
+                        "{label} failed to inspect workspace member path {}: {e}",
+                        walk.display()
+                    )
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "{label} refuses symlinked workspace member directory component: {}",
+                        walk.display()
+                    ));
+                }
+            }
+        }
+    }
+    let dir_meta = fs::symlink_metadata(member_path).map_err(|e| {
+        format!(
+            "{label} workspace member directory missing at {}: {e}",
+            member_path.display()
+        )
+    })?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(format!(
+            "{label} refuses symlinked workspace member directory: {}",
+            member_path.display()
+        ));
+    }
+    if !dir_meta.is_dir() {
+        return Err(format!(
+            "{label} workspace member path is not a directory: {}",
+            member_path.display()
+        ));
+    }
+    let manifest = member_path.join("Cargo.toml");
+    let manifest_meta = fs::symlink_metadata(&manifest).map_err(|e| {
+        format!(
+            "{label} workspace member missing Cargo.toml at {}: {e}",
+            manifest.display()
+        )
+    })?;
+    if manifest_meta.file_type().is_symlink() {
+        return Err(format!(
+            "{label} refuses symlinked workspace member manifest: {}",
+            manifest.display()
+        ));
+    }
+    if !manifest_meta.is_file() {
+        return Err(format!(
+            "{label} workspace member manifest is not a regular file: {}",
+            manifest.display()
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_workspace_members_from_doc(
+    workspace_root: &Path,
+    doc: &toml_edit::Document<&str>,
+    label: &str,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let ws = doc
+        .get("workspace")
+        .and_then(|item| item.as_table_like())
+        .ok_or_else(|| format!("{label} Cargo.toml must define [workspace] members = [...]"))?;
+
+    let members_arr = ws
+        .get("members")
+        .and_then(|item| item.as_array())
+        .ok_or_else(|| format!("{label} Cargo.toml must define [workspace] members = [...]"))?;
+
+    let mut raw_members = Vec::with_capacity(members_arr.len());
+    for val in members_arr.iter() {
+        let Some(member) = val.as_str().filter(|s| !s.is_empty()) else {
+            return Err(format!(
+                "{label} unrecognized workspace member entry in members = [...]: {val:?}"
+            ));
+        };
+        raw_members.push(member.to_string());
+    }
+    if raw_members.is_empty() {
+        return Err(format!(
+            "{label} workspace members = [...] must list workspace crates"
+        ));
+    }
+
+    let mut excluded_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(ex_item) = ws.get("exclude") {
+        let ex_arr = ex_item.as_array().ok_or_else(|| {
+            format!("{label} Cargo.toml [workspace] exclude must be an array ([...])")
+        })?;
+        for val in ex_arr.iter() {
+            let Some(ex_entry) = val.as_str().filter(|s| !s.is_empty()) else {
+                return Err(format!(
+                    "{label} unrecognized workspace exclude entry in exclude = [...]: {val:?}"
+                ));
+            };
+            let norm = normalize_workspace_rel_entry(ex_entry, label, "exclude")?;
+            if norm.contains(['*', '?', '[']) {
+                let segments: Vec<&str> = norm
+                    .split('/')
+                    .filter(|seg| !seg.is_empty() && *seg != ".")
+                    .collect();
+                crate::arch_check::expand_workspace_exclude_pattern(
+                    workspace_root,
+                    &segments,
+                    &mut excluded_dirs,
+                )?;
+            } else {
+                excluded_dirs.push(join_normalized_workspace_rel(workspace_root, &norm));
+            }
+        }
+    }
+
+    let mut resolved: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_paths = std::collections::BTreeSet::new();
+    for entry in &raw_members {
+        let norm = normalize_workspace_rel_entry(entry, label, "member")?;
+        if norm.contains(['*', '?', '[']) {
+            for expanded in expand_workspace_member_glob(workspace_root, &norm, label)? {
+                let member_path = join_normalized_workspace_rel(workspace_root, &expanded);
+                let is_excluded = excluded_dirs
+                    .iter()
+                    .any(|ex| member_path == *ex || member_path.starts_with(ex));
+                if !is_excluded && seen_paths.insert(member_path.clone()) {
+                    resolved.push((expanded, member_path));
+                }
+            }
+        } else {
+            let rel_str = rel_string_from_norm(&norm);
+            let member_path = join_normalized_workspace_rel(workspace_root, &rel_str);
+            let is_excluded = excluded_dirs
+                .iter()
+                .any(|ex| member_path == *ex || member_path.starts_with(ex));
+            if is_excluded {
+                continue;
+            }
+            verify_explicit_member_dir_and_manifest(workspace_root, &rel_str, &member_path, label)?;
+            if seen_paths.insert(member_path.clone()) {
+                resolved.push((rel_str, member_path));
+            }
+        }
+    }
+
+    if resolved.is_empty() {
+        return Err(format!(
+            "{label} workspace members = [...] resolved to zero crates after applying exclude"
+        ));
+    }
+
+    Ok(resolved)
+}
+
+/// Resolves all Cargo workspace member directories declared in `<workspace_root>/Cargo.toml`.
+///
+/// Parses `[workspace] members` and `[workspace] exclude` with `toml_edit`, normalizes `\` to
+/// `/`, rejects path traversal (`..`), absolute paths, and symlink escapes, applies `exclude`
+/// uniformly to both explicit members and glob patterns, fails closed if any non-excluded
+/// explicit member or its `Cargo.toml` is missing, and returns a sorted, deduplicated list of
+/// full paths (`workspace_root.join(rel)`).
+pub fn resolve_workspace_member_dirs(workspace_root: &Path) -> Result<Vec<PathBuf>, String> {
+    let manifest_path = workspace_root.join("Cargo.toml");
+    let raw = read_regular_to_string_nofollow(&manifest_path)
+        .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
+    let doc = toml_edit::Document::parse(raw.as_str()).map_err(|e| {
+        format!(
+            "Failed to parse {} as valid TOML (check syntax / closing bracket): {e}",
+            manifest_path.display()
+        )
+    })?;
+    let resolved = resolve_workspace_members_from_doc(workspace_root, &doc, "workspace")?;
+    let mut dirs: Vec<PathBuf> = resolved.into_iter().map(|(_, dir)| dir).collect();
+    dirs.sort();
+    dirs.dedup();
+    Ok(dirs)
+}
+
 pub fn verify_workspace_msrv_and_members(
     workspace_root: &std::path::Path,
     label: &str,
 ) -> Result<(MsrvVersion, Vec<String>), String> {
     let root_cargo = read_regular_to_string_nofollow(&workspace_root.join("Cargo.toml"))
         .map_err(|e| format!("{label} Cargo.toml must exist: {e}"))?;
-
-    let mut scanner = TomlLineScanner::new();
-    let mut section: Vec<String> = Vec::new();
-    let mut ver_str: Option<String> = None;
-    let mut found_members = false;
-    let mut in_members = false;
-    let mut members_closed = false;
-    let mut members_buf = String::new();
-    let mut found_exclude = false;
-    let mut in_exclude = false;
-    let mut exclude_closed = false;
-    let mut exclude_buf = String::new();
-    let mut open_brackets = 0isize;
-    let mut open_braces = 0isize;
-
-    for raw_line in root_cargo.lines() {
-        let stripped = scanner.strip_line(raw_line);
-        let code = stripped.trim();
-        if code.is_empty() {
-            continue;
-        }
-        if in_members {
-            if let Some(close_idx) = find_closing_bracket_outside_quotes(code) {
-                members_buf.push_str(&code[..close_idx]);
-                in_members = false;
-                members_closed = true;
-            } else {
-                members_buf.push_str(code);
-                members_buf.push('\n');
-            }
-            continue;
-        }
-        if in_exclude {
-            if let Some(close_idx) = find_closing_bracket_outside_quotes(code) {
-                exclude_buf.push_str(&code[..close_idx]);
-                in_exclude = false;
-                exclude_closed = true;
-            } else {
-                exclude_buf.push_str(code);
-                exclude_buf.push('\n');
-            }
-            continue;
-        }
-        if open_brackets > 0 || open_braces > 0 {
-            let (bd, brd) = toml_bracket_brace_deltas(code);
-            open_brackets = (open_brackets + bd).max(0);
-            open_braces = (open_braces + brd).max(0);
-            continue;
-        }
-        if code.starts_with('[') && code.ends_with(']') {
-            section = parse_toml_table_header(code)
-                .and_then(|(hdr_segs, is_arr)| (!is_arr).then_some(hdr_segs))
-                .unwrap_or_else(|| vec!["[invalid]".to_string()]);
-            continue;
-        }
-        let (bd, brd) = toml_bracket_brace_deltas(code);
-        if let Some((raw_k, raw_v)) = split_once_eq_outside_quotes(code) {
-            let k_segs = split_toml_key_path(raw_k);
-            if k_segs.is_empty() {
-                open_brackets = (open_brackets + bd).max(0);
-                open_braces = (open_braces + brd).max(0);
-                continue;
-            }
-            let mut full_segs = section.clone();
-            full_segs.extend(k_segs);
-            let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
-            let val = raw_v.trim();
-            if seg_refs.as_slice() == ["workspace", "package", "rust-version"] && ver_str.is_none()
-            {
-                let unquoted =
-                    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                        (!inner.is_empty() && !inner.contains('"')).then_some(inner)
-                    } else if let Some(inner) =
-                        val.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
-                    {
-                        (!inner.is_empty() && !inner.contains('\'')).then_some(inner)
-                    } else {
-                        None
-                    }
-                    .ok_or_else(|| format!("{label} rust-version must be a quoted string"))?;
-                ver_str = Some(unquoted.to_string());
-                continue;
-            }
-            if seg_refs.as_slice() == ["workspace", "members"] && !found_members {
-                if let Some(after_bracket) = val.strip_prefix('[') {
-                    found_members = true;
-                    in_members = true;
-                    if let Some(close_idx) = find_closing_bracket_outside_quotes(after_bracket) {
-                        members_buf.push_str(&after_bracket[..close_idx]);
-                        in_members = false;
-                        members_closed = true;
-                    } else {
-                        members_buf.push_str(after_bracket);
-                        members_buf.push('\n');
-                    }
-                    continue;
-                }
-            }
-            if seg_refs.as_slice() == ["workspace", "exclude"] && !found_exclude {
-                if let Some(after_bracket) = val.strip_prefix('[') {
-                    found_exclude = true;
-                    in_exclude = true;
-                    if let Some(close_idx) = find_closing_bracket_outside_quotes(after_bracket) {
-                        exclude_buf.push_str(&after_bracket[..close_idx]);
-                        in_exclude = false;
-                        exclude_closed = true;
-                    } else {
-                        exclude_buf.push_str(after_bracket);
-                        exclude_buf.push('\n');
-                    }
-                    continue;
-                }
-                return Err(format!(
-                    "{label} Cargo.toml [workspace] exclude must be an array ([...])"
-                ));
-            }
-        }
-        open_brackets = bd.max(0);
-        open_braces = brd.max(0);
-    }
-
-    let ver_str = ver_str.ok_or_else(|| {
-        format!("{label} Cargo.toml [workspace.package] must declare rust-version")
+    let doc = toml_edit::Document::parse(root_cargo.as_str()).map_err(|e| {
+        format!("{label} Cargo.toml TOML parse error (check syntax / closing bracket): {e}")
     })?;
+
+    let rust_version_item = doc
+        .get("workspace")
+        .and_then(|w| w.as_table_like())
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.as_table_like())
+        .and_then(|p| p.get("rust-version"))
+        .ok_or_else(|| {
+            format!("{label} Cargo.toml [workspace.package] must declare rust-version")
+        })?;
+    let ver_str = rust_version_item
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{label} rust-version must be a quoted string"))?;
+
     let parts: Vec<&str> = ver_str.split('.').collect();
     if !(2..=3).contains(&parts.len()) {
         return Err(format!(
@@ -1344,271 +1504,29 @@ pub fn verify_workspace_msrv_and_members(
         ));
     }
 
-    if !found_members {
-        return Err(format!(
-            "{label} Cargo.toml must define [workspace] members = [...]"
-        ));
-    }
-    if !members_closed {
-        return Err(format!(
-            "{label} closing bracket for workspace members missing"
-        ));
-    }
-    let mut raw_members = Vec::new();
-    for item in split_commas_outside_quotes(&members_buf) {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed =
-            if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                (!inner.is_empty() && !inner.contains('"')).then(|| inner.to_string())
-            } else if let Some(inner) = trimmed
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-            {
-                (!inner.is_empty() && !inner.contains('\'')).then(|| inner.to_string())
-            } else {
-                None
-            };
-        match parsed {
-            Some(member) => raw_members.push(member),
-            None => {
-                return Err(format!(
-                    "{label} unrecognized workspace member entry in members = [...]: {trimmed}"
-                ));
-            }
-        }
-    }
-    if raw_members.is_empty() {
-        return Err(format!(
-            "{label} workspace members = [...] must list workspace crates"
-        ));
-    }
-
-    let mut excluded_dirs: Vec<std::path::PathBuf> = Vec::new();
-    if found_exclude {
-        if !exclude_closed {
-            return Err(format!(
-                "{label} closing bracket for workspace exclude missing"
-            ));
-        }
-        for item in split_commas_outside_quotes(&exclude_buf) {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let parsed =
-                if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                    (!inner.is_empty() && !inner.contains('"')).then(|| inner.to_string())
-                } else if let Some(inner) = trimmed
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''))
-                {
-                    (!inner.is_empty() && !inner.contains('\'')).then(|| inner.to_string())
-                } else {
-                    None
-                };
-            let Some(ex_entry) = parsed else {
-                return Err(format!(
-                    "{label} unrecognized workspace exclude entry in exclude = [...]: {trimmed}"
-                ));
-            };
-            let rel = std::path::Path::new(&ex_entry);
-            if ex_entry.is_empty()
-                || rel.is_absolute()
-                || rel.components().any(|c| {
-                    matches!(
-                        c,
-                        std::path::Component::ParentDir
-                            | std::path::Component::RootDir
-                            | std::path::Component::Prefix(_)
-                    )
-                })
-            {
-                return Err(format!(
-                    "{label} workspace exclude path must be relative inside workspace: {ex_entry}"
-                ));
-            }
-            if ex_entry.contains('*') || ex_entry.contains('?') || ex_entry.contains('[') {
-                let segments: Vec<&str> = ex_entry
-                    .split('/')
-                    .filter(|seg| !seg.is_empty() && *seg != ".")
-                    .collect();
-                crate::arch_check::expand_workspace_exclude_pattern(
-                    workspace_root,
-                    &segments,
-                    &mut excluded_dirs,
-                )?;
-            } else {
-                let mut ex_path = workspace_root.to_path_buf();
-                for comp in rel.components() {
-                    if let std::path::Component::Normal(seg) = comp {
-                        ex_path.push(seg);
-                    }
-                }
-                excluded_dirs.push(ex_path);
-            }
-        }
-    }
-
-    let mut members = Vec::new();
-    let mut seen_members = std::collections::BTreeSet::new();
-    for entry in &raw_members {
-        let rel = std::path::Path::new(entry);
-        if entry.is_empty()
-            || rel.is_absolute()
-            || rel.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            return Err(format!(
-                "{label} workspace member path must be relative inside workspace: {entry}"
-            ));
-        }
-        if entry.contains('*') || entry.contains('?') || entry.contains('[') {
-            for expanded in expand_workspace_member_glob(workspace_root, entry, label)? {
-                let member_path = workspace_root.join(&expanded);
-                let is_excluded = excluded_dirs
-                    .iter()
-                    .any(|ex| member_path == *ex || member_path.starts_with(ex));
-                if !is_excluded && seen_members.insert(expanded.clone()) {
-                    members.push(expanded);
-                }
-            }
-        } else {
-            let norm_parts: Vec<String> = rel
-                .components()
-                .filter_map(|c| match c {
-                    std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
-                    _ => None,
-                })
-                .collect();
-            let normalized = if norm_parts.is_empty() {
-                ".".to_string()
-            } else {
-                norm_parts.join("/")
-            };
-            if seen_members.insert(normalized.clone()) {
-                members.push(normalized);
-            }
-        }
-    }
-    if members.is_empty() {
-        return Err(format!(
-            "{label} workspace members = [...] resolved to zero crates after applying exclude"
-        ));
-    }
-
-    for unquoted in &members {
-        let rel = std::path::Path::new(unquoted);
-        let mut walk = workspace_root.to_path_buf();
-        for comp in rel.components() {
-            if let std::path::Component::Normal(seg) = comp {
-                walk.push(seg);
-                let meta = std::fs::symlink_metadata(&walk).map_err(|e| {
-                    format!(
-                        "{label} failed to inspect workspace member path {}: {e}",
-                        walk.display()
-                    )
-                })?;
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "{label} refuses symlinked workspace member directory component: {}",
-                        walk.display()
-                    ));
-                }
-            }
-        }
-        let manifest = walk.join("Cargo.toml");
+    let resolved = resolve_workspace_members_from_doc(workspace_root, &doc, label)?;
+    let mut members = Vec::with_capacity(resolved.len());
+    for (rel_str, member_dir) in resolved {
+        let manifest = member_dir.join("Cargo.toml");
         let content = read_regular_to_string_nofollow(&manifest)
             .map_err(|e| format!("Failed to read {}: {e}", manifest.display()))?;
-        let mut m_scanner = TomlLineScanner::new();
-        let mut m_section: Vec<String> = Vec::new();
-        let mut inherits_msrv = false;
-        let mut pending_stmt = String::new();
-        let mut m_brackets = 0isize;
-        let mut m_braces = 0isize;
-
-        let check_member_stmt = |stmt: &str, m_section: &[String]| -> bool {
-            if let Some((raw_k, raw_v)) = split_once_eq_outside_quotes(stmt) {
-                let k_segs = split_toml_key_path(raw_k);
-                if k_segs.is_empty() {
-                    return false;
-                }
-                let mut full_segs = m_section.to_vec();
-                full_segs.extend(k_segs);
-                let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
-                let v = raw_v.trim();
-                if seg_refs.as_slice() == ["package", "rust-version", "workspace"] && v == "true" {
-                    return true;
-                }
-                if seg_refs.as_slice() == ["package", "rust-version"] {
-                    if let Some(inner) = v.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                        return split_commas_outside_quotes(inner).into_iter().any(|kv| {
-                            split_once_eq_outside_quotes(kv).is_some_and(|(ek, ev)| {
-                                let k_segs = split_toml_key_path(ek);
-                                k_segs.len() == 1 && k_segs[0] == "workspace" && ev.trim() == "true"
-                            })
-                        });
-                    }
-                }
-            }
-            false
-        };
-
-        for raw_line in content.lines() {
-            let stripped = m_scanner.strip_line(raw_line);
-            let code = stripped.trim();
-            if code.is_empty() {
-                continue;
-            }
-            if m_brackets > 0 || m_braces > 0 {
-                pending_stmt.push(' ');
-                pending_stmt.push_str(code);
-                let (bd, brd) = toml_bracket_brace_deltas(code);
-                m_brackets += bd;
-                m_braces += brd;
-                if m_brackets <= 0 && m_braces <= 0 {
-                    if check_member_stmt(&pending_stmt, &m_section) {
-                        inherits_msrv = true;
-                        break;
-                    }
-                    pending_stmt.clear();
-                    m_brackets = 0;
-                    m_braces = 0;
-                }
-                continue;
-            }
-            if code.starts_with('[') && code.ends_with(']') {
-                m_section = parse_toml_table_header(code)
-                    .and_then(|(hdr_segs, is_arr)| (!is_arr).then_some(hdr_segs))
-                    .unwrap_or_else(|| vec!["[invalid]".to_string()]);
-                continue;
-            }
-            let (bd, brd) = toml_bracket_brace_deltas(code);
-            if bd > 0 || brd > 0 {
-                pending_stmt = code.to_string();
-                m_brackets = bd;
-                m_braces = brd;
-                continue;
-            }
-            if check_member_stmt(code, &m_section) {
-                inherits_msrv = true;
-                break;
-            }
-        }
+        let member_doc = toml_edit::Document::parse(content.as_str())
+            .map_err(|e| format!("Failed to parse {}: {e}", manifest.display()))?;
+        let inherits_msrv = member_doc
+            .get("package")
+            .and_then(|p| p.as_table_like())
+            .and_then(|p| p.get("rust-version"))
+            .and_then(|rv| rv.as_table_like())
+            .and_then(|rv| rv.get("workspace"))
+            .and_then(|w| w.as_bool())
+            == Some(true);
         if !inherits_msrv {
             return Err(format!(
                 "{} must inherit rust-version.workspace = true in [package]",
                 manifest.display()
             ));
         }
+        members.push(rel_str);
     }
 
     Ok(((major, minor, patch), members))
@@ -1697,8 +1615,24 @@ mod tests {
         .unwrap();
         let err = verify_workspace_msrv_and_members(root, "malformed").unwrap_err();
         assert!(
-            err.contains("unrecognized workspace member entry") && err.contains("crates/b"),
-            "unexpected error: {err}"
+            err.contains("TOML parse error"),
+            "unexpected error for malformed TOML: {err}"
+        );
+
+        std::fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "members = [\"crates/a\", 123]\n",
+                "[workspace.package]\n",
+                "rust-version = \"1.91\"\n",
+            ),
+        )
+        .unwrap();
+        let err = verify_workspace_msrv_and_members(root, "non-string").unwrap_err();
+        assert!(
+            err.contains("unrecognized workspace member entry") && err.contains("123"),
+            "unexpected error for non-string member: {err}"
         );
     }
 
@@ -1893,7 +1827,8 @@ mod tests {
         let mut scanner = TomlLineScanner::new();
         let escaped_utf8 = r#"key = "a\é" # comment"#;
         assert_eq!(scanner.strip_line(escaped_utf8), r#"key = "a\é" "#);
-        assert_eq!(split_toml_key_path(r#""a\é".b"#), vec!["aé", "b"]);
+        assert_eq!(split_toml_key_path(r#""a\u00e9".b"#), vec!["aé", "b"]);
+        assert!(split_toml_key_path(r#""a\é".b"#).is_empty());
 
         let mut scanner2 = TomlLineScanner::new();
         assert_eq!(
@@ -1964,5 +1899,139 @@ mod tests {
             strip_toml_comment("v = '''a ' # b''' # trailing"),
             "v = '''a ' # b''' "
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r5_01_atomic_write_respects_umask_for_new_files_and_preserves_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            parse_umask_from_proc_status("Name:\txtask\nUmask:\t0077\nPid:\t1\n"),
+            Some(0o077)
+        );
+        assert_eq!(parse_umask_from_proc_status("Umask:\t0027\n"), Some(0o027));
+        assert_eq!(parse_umask_from_proc_status("Name:\txtask\n"), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let new_file = tmp.path().join("new.txt");
+        atomic_write_bytes(&new_file, b"hello", None).unwrap();
+        let actual_mode = fs::metadata(&new_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(actual_mode, default_new_file_mode_from_umask());
+
+        // Overwriting an existing file with mode = None preserves its existing mode.
+        fs::set_permissions(&new_file, fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write_bytes(&new_file, b"updated", None).unwrap();
+        assert_eq!(
+            fs::metadata(&new_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Explicit Some(mode) overrides both umask and existing mode.
+        atomic_write_bytes(&new_file, b"explicit", Some(0o640)).unwrap();
+        assert_eq!(
+            fs::metadata(&new_file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[test]
+    fn r5_02_skip_cmake_comment_bounds_checks_without_panicking() {
+        assert_eq!(skip_cmake_comment(b"abc", 3), 3);
+        assert_eq!(skip_cmake_comment(b"abc", 100), 3);
+        assert_eq!(skip_cmake_comment(b"abc", 0), 0);
+        assert_eq!(skip_cmake_comment(b"# hi\nnext", 0), 4);
+        assert_eq!(skip_cmake_comment(b"#[[block]]next", 0), 10);
+    }
+
+    #[test]
+    fn r5_03_and_r10_02_resolve_workspace_member_dirs_and_msrv_full_toml_ssot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("crates/a")).unwrap();
+        fs::create_dir_all(root.join("crates/b")).unwrap();
+        fs::write(
+            root.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\n\"\\u0072ust-version\".\"\\u0077orkspace\" = true\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/b/Cargo.toml"),
+            "[package]\nname = \"b\"\nrust-version = { workspace = true }\n",
+        )
+        .unwrap();
+
+        // Single-line triple-quoted MSRV, unicode-escaped keys, backslash normalization,
+        // and `exclude` applied to explicit members.
+        fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "\"\\u006dembers\" = [\"crates\\\\b\", \"crates/a\", \"crates/b\"]\n",
+                "\"\\u0065xclude\" = [\"crates\\\\b\"]\n",
+                "[workspace.package]\n",
+                "rust-version = \"\"\"1.91\"\"\"\n",
+            ),
+        )
+        .unwrap();
+
+        let (msrv, members) = verify_workspace_msrv_and_members(root, "ssot").unwrap();
+        assert_eq!(msrv, (1, 91, 0));
+        assert_eq!(members, vec!["crates/a"]);
+
+        let resolved_dirs = resolve_workspace_member_dirs(root).unwrap();
+        assert_eq!(resolved_dirs, vec![root.join("crates/a")]);
+
+        // Single-line triple literal string MSRV + collapsed consecutive `**` glob.
+        fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "members = [\"**/**/**/**/**/a\", \"crates/b\"]\n",
+                "[workspace.package]\n",
+                "rust-version = '''1.91.3'''\n",
+            ),
+        )
+        .unwrap();
+        let (msrv2, _) = verify_workspace_msrv_and_members(root, "glob-collapse").unwrap();
+        assert_eq!(msrv2, (1, 91, 3));
+        let dirs2 = resolve_workspace_member_dirs(root).unwrap();
+        assert_eq!(dirs2, vec![root.join("crates/a"), root.join("crates/b")]);
+
+        // Missing explicit member must fail closed.
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\", \"crates/missing\"]\n",
+        )
+        .unwrap();
+        assert!(resolve_workspace_member_dirs(root).is_err());
+
+        // Path traversal in members or exclude must fail closed.
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"../outside\"]\n",
+        )
+        .unwrap();
+        assert!(resolve_workspace_member_dirs(root).is_err());
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"/etc\"]\n",
+        )
+        .unwrap();
+        assert!(resolve_workspace_member_dirs(root).is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("crates/a"), root.join("crates/sym_a")).unwrap();
+            fs::write(
+                root.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"crates/sym_a\"]\n",
+            )
+            .unwrap();
+            let err = resolve_workspace_member_dirs(root)
+                .expect_err("symlinked workspace member must fail closed");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+        }
     }
 }

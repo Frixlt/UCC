@@ -16,6 +16,7 @@ clap_complete = "4.5"
 syn = { version = "2", default-features = false, features = ["parsing", "printing", "full", "visit"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 quote = { version = "1", default-features = false }
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

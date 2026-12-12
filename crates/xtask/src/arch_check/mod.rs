@@ -482,16 +482,32 @@ pub(crate) fn glob_segment_matches(pattern: &str, text: &str) -> bool {
                 idx += 1;
             }
             '[' => {
-                let Some(close) = p[idx + 1..].iter().position(|&c| c == ']') else {
+                let mut cur = idx + 1;
+                if cur >= p.len() {
+                    return false;
+                }
+                let neg = matches!(p[cur], '!' | '^');
+                if neg {
+                    cur += 1;
+                }
+                let class_start = cur;
+                // POSIX bracket expressions: a leading `]` immediately after `[`,
+                // `[!`, or `[^` is a literal member of the class, not the closing `]`.
+                let search_start = if p.get(cur) == Some(&']') {
+                    cur + 1
+                } else {
+                    cur
+                };
+                if search_start >= p.len() {
+                    return false;
+                }
+                let Some(rel_close) = p[search_start..].iter().position(|&c| c == ']') else {
                     return false;
                 };
-                let class = &p[idx + 1..idx + 1 + close];
-                let (neg, chars) = match class.first() {
-                    Some('!' | '^') => (true, &class[1..]),
-                    _ => (false, class),
-                };
+                let close_idx = search_start + rel_close;
+                let chars = &p[class_start..close_idx];
                 tokens.push(GlobToken::Class { neg, chars });
-                idx += 2 + close;
+                idx = close_idx + 1;
             }
             ch => {
                 tokens.push(GlobToken::Literal(ch));
@@ -531,4 +547,36 @@ pub(crate) fn glob_segment_matches(pattern: &str, text: &str) -> bool {
         }
     }
     dp[n]
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::glob_segment_matches;
+
+    #[test]
+    fn posix_bracket_expressions_handle_leading_right_bracket() {
+        // Unclosed bracket expressions must not match.
+        assert!(!glob_segment_matches("[]", "a"));
+        assert!(!glob_segment_matches("[!]", "a"));
+        assert!(!glob_segment_matches("[^]", "a"));
+        assert!(!glob_segment_matches("[!]", "]"));
+
+        // Literal `]` immediately after `[` or `[!`/`[^`.
+        assert!(glob_segment_matches("[]]", "]"));
+        assert!(!glob_segment_matches("[]]", "a"));
+        assert!(glob_segment_matches("[!]]", "a"));
+        assert!(!glob_segment_matches("[!]]", "]"));
+
+        assert!(glob_segment_matches("[]a]", "]"));
+        assert!(glob_segment_matches("[]a]", "a"));
+        assert!(!glob_segment_matches("[]a]", "b"));
+
+        assert!(glob_segment_matches("[!]a]", "b"));
+        assert!(!glob_segment_matches("[!]a]", "]"));
+        assert!(!glob_segment_matches("[!]a]", "a"));
+
+        assert!(glob_segment_matches("[^]a]", "b"));
+        assert!(!glob_segment_matches("[^]a]", "]"));
+        assert!(!glob_segment_matches("[^]a]", "a"));
+    }
 }

@@ -128,18 +128,11 @@ fn phase3_check_uccd_facade_struct_parser_edge_cases() {
     //    nested `[` in field attribute, `where` clause, and `struct` without ident.
     let src_complex = r#"
 use std::sync::{r#as, Mutex as RawAlias};
-use <T as Trait>::Item;
-use foo::bar }
-use baz::qux(a);
-type ;
 type Callback<F: Fn(u8) -> [u8; 2]> = RawAlias<F>;
-struct ;
 pub struct UccdFacade<
-    ,
     T: Trait<Vec<u8>, { 1 + 2 }> = std::sync::RwLock<u8>,
 > where T: Send {
     #[cfg_attr(all(), doc = "a[b]")]
-    #[outer([nested])]
     valid: Callback<fn(u8) -> [u8; 2]>,
     lock_default: T,
 }
@@ -158,6 +151,20 @@ pub struct UccdFacade<
     assert!(
         violations.iter().any(|v| v.contains("lock_default")),
         "expected `lock_default` (T default RwLock) violation in: {violations:?}"
+    );
+
+    // Invalid Rust syntax must fail closed with a syn parse diagnostic.
+    let src_malformed = "use foo::bar }
+type ;
+struct UccdFacade {}
+";
+    let bad_violations = check_uccd_facade_struct("crates/uccd/src/bad.rs", src_malformed)
+        .expect("malformed Rust must return fail-closed violation");
+    assert!(
+        bad_violations
+            .iter()
+            .any(|v| v.contains("failed parsing Rust source")),
+        "expected fail-closed parse violation, got: {bad_violations:?}"
     );
 
     // 2. Named struct exercising `find_field_colon` with `->`, `()`, `[]`, `<>`, `{}`, `::`,
@@ -191,11 +198,16 @@ pub struct UccdFacade(
         "expected Mutex violation inside pub((in super))"
     );
 
-    // Unclosed generic `<` on UccdFacade returns None (no struct body found).
+    // Unclosed generic `<` on UccdFacade must fail closed with a syn parse violation.
     let src_unclosed_gen = "pub struct UccdFacade<T = u8 { x: T }\n";
+    let unclosed_violations =
+        check_uccd_facade_struct("crates/uccd/src/unclosed.rs", src_unclosed_gen)
+            .expect("unclosed generic header must return fail-closed parse violation");
     assert!(
-        check_uccd_facade_struct("crates/uccd/src/unclosed.rs", src_unclosed_gen).is_none(),
-        "unclosed generic header must not panic"
+        unclosed_violations
+            .iter()
+            .any(|v| v.contains("failed parsing Rust source")),
+        "expected fail-closed parse violation, got: {unclosed_violations:?}"
     );
 }
 
@@ -626,8 +638,7 @@ fn phase3_check_wiring_inline_mods_escapes_and_semantic_clippy_dispatch() {
     fs::write(
         uccd_src.join("lib.rs"),
         r####"
-#[attr([nested])]
-pub(in (super)) mod prod;
+pub mod prod;
 
 mod outer {
     #[cfg(test)]
@@ -636,38 +647,23 @@ mod outer {
 }
 
 #[cfg(test)]
-#[path = "outer/a\\b\"c\n\r\t\x.rs"]
-mod escaped_path;
-
-#[cfg(test)]
-#[path = r#"unclosed_raw]
-mod bad_raw_path;
-
-#[cfg(test)]
 #[path = "./outer/../outer/inner.rs"]
 mod curdir_path;
 
-pub("str_in_vis") fn vis_fn() {}
 const ESC_CHAR: char = '\x41';
 "####,
     )
     .unwrap();
     fs::write(
         uccd_src.join("prod.rs"),
-        concat!(
-            "pub fn run() { ProfileTxEngine::execute(); controllers::fan(); HardwareArbiter::execute_sync(); }\n",
-            "#[unclosed_attr\n",
-        ),
+        "pub fn run() { ProfileTxEngine::execute(); controllers::fan(); HardwareArbiter::execute_sync(); }\n",
     )
     .unwrap();
     fs::write(
         uccd_src.join("main.rs"),
-        "pub(unclosed_vis\nfn main() { let _ = NamedPipeServer; }\n",
+        "fn main() { let _ = NamedPipeServer; }\n",
     )
     .unwrap();
-    // Unclosed raw string & unclosed normal string in separate files to hit EOF returns in `skip_rust_string_or_char`.
-    fs::write(uccd_src.join("unclosed_raw.rs"), "const A: &str = r#\"eof").unwrap();
-    fs::write(uccd_src.join("unclosed_str.rs"), "const B: &str = \"eof").unwrap();
     fs::write(
         uccd_src.join("outer/inner.rs"),
         "fn decoy() { ProfileTxEngine::execute(); }\n",
@@ -681,6 +677,22 @@ const ESC_CHAR: char = '\x41';
 
     let wire = run_wiring_check(root);
     assert!(wire.passed, "expected WIRED, got: {wire:?}");
+
+    // Unclosed raw string & unclosed normal string must fail closed with a parse error.
+    let bad_tmp = TempDir::new().unwrap();
+    let bad_src = bad_tmp.path().join("crates/uccd/src");
+    fs::create_dir_all(&bad_src).unwrap();
+    fs::write(bad_src.join("unclosed_raw.rs"), "const A: &str = r#\"eof").unwrap();
+    fs::write(bad_src.join("unclosed_str.rs"), "const B: &str = \"eof").unwrap();
+    let wire_bad = run_wiring_check(bad_tmp.path());
+    assert!(!wire_bad.passed);
+    assert!(
+        wire_bad.error.as_deref().is_some_and(
+            |e| e.contains("unclosed_raw.rs") && e.contains("failed parsing Rust source")
+        ),
+        "expected fail-closed parse error for unclosed string literals, got: {:?}",
+        wire_bad.error
+    );
 
     // Exercise `run_tools_semantic_clippy_check` dispatching into `run_semantic_clippy_check`
     // using an invalid synthetic `tools/Cargo.toml` so cargo exits immediately offline.
@@ -1209,8 +1221,8 @@ fn maintenance_desktop_transition_symlink_escape_and_rollback_warnings() {
             drop(_st_a_guard);
             let err_a_low = err_a.to_ascii_lowercase();
             assert!(
-                err_a_low.contains("state.json") || err_a_low.contains("permission denied"),
-                "expected state.json/permission error in Case A, got: {err_a}"
+                err_a_low.contains("state.json") && err_a_low.contains("permission denied"),
+                "expected state.json permission error in Case A, got: {err_a}"
             );
             let calls_a = lock_a.recorded_calls();
             assert!(
@@ -1253,8 +1265,9 @@ fn maintenance_desktop_transition_symlink_escape_and_rollback_warnings() {
             drop(_st_b_guard);
             let err_b_low = err_b.to_ascii_lowercase();
             assert!(
-                err_b_low.contains("state.json") || err_b_low.contains("permission denied"),
-                "expected state.json/permission error in Case B, got: {err_b}"
+                err_b_low.contains("control-center.desktop")
+                    && err_b_low.contains("permission denied"),
+                "expected control-center.desktop permission error in Case B, got: {err_b}"
             );
             let calls_b = lock_b.recorded_calls();
             assert!(
@@ -1336,34 +1349,41 @@ fn xtask_cli_wiring_enforce_unexpected_arg_parser_check_and_capture_gallery_defa
         "{stderr}"
     );
 
-    // 2. `wiring-check --enforce` exercises the enforce branch on the live repo (read-only).
+    // 2. `wiring-check --enforce` exercises the enforce branch on the live repo (read-only)
+    //    without a tautological `if passed` oracle: all 4 targets must be wired, and because
+    //    REQUIREMENTS_TRACEABILITY.toml still has open v1.2.0 requirements, `--enforce` must fail.
     let out = Command::new(xtask_bin())
         .args(["wiring-check", "--enforce"])
         .output()
         .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let passed = json["passed"]
-        .as_bool()
-        .expect("wiring-check JSON must include boolean `passed`");
-    let status = json["status"]
-        .as_str()
-        .expect("wiring-check --enforce JSON must include string `status`");
-    let expected_status = if passed {
-        "WIRED"
-    } else {
-        "INTEGRATION_BLOCKED"
-    };
-    assert_eq!(
-        status, expected_status,
-        "wiring-check --enforce status `{status}` does not match passed={passed} in {json}"
+    assert!(
+        !out.status.success(),
+        "wiring-check --enforce must exit non-zero while v1.2.0 requirements remain open"
     );
-    if passed {
-        assert!(out.status.success());
-    } else {
-        assert!(!out.status.success());
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("wiring-check --enforce failed"), "{stderr}");
-    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let targets = json["targets"]
+        .as_array()
+        .expect("wiring-check --enforce JSON must include `targets` array");
+    assert_eq!(targets.len(), 4, "expected 4 targets in {json}");
+    assert!(
+        targets.iter().all(|t| t["wired"].as_bool() == Some(true)),
+        "all 4 live-repo integration targets must be wired: {json}"
+    );
+    assert_eq!(
+        json["passed"],
+        serde_json::Value::Bool(false),
+        "wiring-check --enforce JSON must have passed=false on open v1.2.0 traceability: {json}"
+    );
+    assert_eq!(
+        json["status"],
+        serde_json::Value::String("INTEGRATION_BLOCKED".to_string()),
+        "wiring-check --enforce status must be INTEGRATION_BLOCKED: {json}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("wiring-check --enforce failed (status=INTEGRATION_BLOCKED)"),
+        "{stderr}"
+    );
 
     // 3. `parser-check` read-only subcommand succeeds and prints JSON.
     let out = Command::new(xtask_bin())
@@ -1404,10 +1424,8 @@ fn xtask_cli_wiring_enforce_unexpected_arg_parser_check_and_capture_gallery_defa
     assert!(!out.status.success());
     let stderr_gal = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr_gal.contains("no_such_build")
-            || stderr_gal.contains("version.h")
-            || stderr_gal.contains("No such file"),
-        "expected missing-build error in stderr, got: {stderr_gal}"
+        stderr_gal.contains("no_such_build"),
+        "expected missing-build path error in stderr, got: {stderr_gal}"
     );
 }
 
@@ -1507,10 +1525,8 @@ fn xtask_cli_install_runtime_and_dist_metadata_with_gui_and_sbom_rollback() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("SBOM.json")
-            || stderr.contains("Is a directory")
-            || stderr.contains("Directory not empty"),
-        "expected SBOM directory error in stderr, got: {stderr}"
+        stderr.contains("Is a directory") || stderr.contains("Directory not empty"),
+        "expected directory error in stderr, got: {stderr}"
     );
     assert!(
         !dist_rb_new
@@ -1540,10 +1556,8 @@ fn xtask_cli_install_runtime_and_dist_metadata_with_gui_and_sbom_rollback() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("SBOM.json")
-            || stderr.contains("Is a directory")
-            || stderr.contains("Directory not empty"),
-        "expected SBOM directory error in stderr, got: {stderr}"
+        stderr.contains("Is a directory") || stderr.contains("Directory not empty"),
+        "expected directory error in stderr, got: {stderr}"
     );
     assert_eq!(
         fs::read_to_string(&prev_manifest_path).unwrap(),

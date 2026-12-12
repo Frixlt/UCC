@@ -118,66 +118,68 @@ fn execute_release_transaction_with<F>(
     dry_run: bool,
     resolved_sha: Option<&str>,
     pkgbuild_paths: &[PathBuf],
-    mut update_pkgbuild_fn: F,
+    rewrite_pkgbuild_fn: F,
 ) -> Result<ReleaseTransactionOutcome, Box<dyn std::error::Error>>
 where
-    F: FnMut(&Path, &str, bool) -> Result<bool, String>,
+    F: FnMut(&Path, &str, &str) -> Result<String, String>,
 {
-    let pre_release_snapshots: Vec<(PathBuf, String)> = if !dry_run {
-        VERSIONED_MANIFESTS
-            .iter()
-            .map(|(rel, _)| {
-                let p = root.join(rel);
-                let orig = xtask::read_regular_to_string_nofollow(&p)?;
-                Ok((p, orig))
-            })
-            .collect::<io::Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    let changed = bump_versions_in_root(root, version, dry_run)?;
-    let sha_updated = match resolved_sha {
-        Some(digest) => {
-            let mut any = false;
-            let mut sha_mutated_paths: Vec<PathBuf> = Vec::new();
-            let mut sha_res: Result<(), String> = Ok(());
-            for pkgbuild_path in pkgbuild_paths {
-                match update_pkgbuild_fn(pkgbuild_path, digest, dry_run) {
-                    Ok(true) => {
-                        any = true;
-                        sha_mutated_paths.push(pkgbuild_path.to_path_buf());
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        sha_res = Err(err);
-                        break;
-                    }
+    execute_release_transaction_with_writer(
+        root,
+        version,
+        dry_run,
+        resolved_sha,
+        pkgbuild_paths,
+        rewrite_pkgbuild_fn,
+        |p, bytes| xtask::atomic_write_bytes(p, bytes, None),
+    )
+}
+
+fn execute_release_transaction_with_writer<F, W>(
+    root: &Path,
+    version: &str,
+    dry_run: bool,
+    resolved_sha: Option<&str>,
+    pkgbuild_paths: &[PathBuf],
+    mut rewrite_pkgbuild_fn: F,
+    write_fn: W,
+) -> Result<ReleaseTransactionOutcome, Box<dyn std::error::Error>>
+where
+    F: FnMut(&Path, &str, &str) -> Result<String, String>,
+    W: FnMut(&Path, &[u8]) -> io::Result<()>,
+{
+    let mut planned = plan_version_bumps(root, version)?;
+    let mut sha_updated = false;
+    if let Some(digest) = resolved_sha {
+        for pkgbuild_path in pkgbuild_paths {
+            if let Some(entry) = planned.iter_mut().find(|e| e.path == *pkgbuild_path) {
+                let updated = rewrite_pkgbuild_fn(pkgbuild_path, &entry.rewritten, digest)?;
+                if updated != entry.rewritten {
+                    sha_updated = true;
+                    entry.rewritten = updated;
                 }
-            }
-            if let Err(err) = sha_res {
-                if !dry_run {
-                    for (snap_path, snap_content) in pre_release_snapshots.iter().rev() {
-                        if !changed.iter().any(|p| p == snap_path)
-                            && !sha_mutated_paths.iter().any(|p| p == snap_path)
-                        {
-                            continue;
-                        }
-                        if let Err(rb_err) =
-                            xtask::atomic_write_bytes(snap_path, snap_content.as_bytes(), None)
-                        {
-                            eprintln!(
-                                "warning: rollback of {} failed: {rb_err}",
-                                snap_path.display()
-                            );
-                        }
-                    }
+            } else {
+                let original = xtask::read_regular_to_string_nofollow(pkgbuild_path)?;
+                let updated = rewrite_pkgbuild_fn(pkgbuild_path, &original, digest)?;
+                if updated != original {
+                    sha_updated = true;
                 }
-                return Err(err.into());
+                planned.push(PlannedManifestWrite {
+                    path: pkgbuild_path.to_path_buf(),
+                    original,
+                    rewritten: updated,
+                    version_changed: false,
+                });
             }
-            any
         }
-        None => false,
-    };
+    }
+    if !dry_run {
+        commit_planned_writes_with(&planned, write_fn)?;
+    }
+    let changed = planned
+        .into_iter()
+        .filter(|e| e.version_changed)
+        .map(|e| e.path)
+        .collect();
     Ok(ReleaseTransactionOutcome {
         changed,
         sha_updated,
@@ -344,19 +346,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 root.join("PKGBUILD"),
                 root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"),
             ];
-            // Pre-flight: resolve tarball/hash and verify PKGBUILD syntax BEFORE mutating any manifest.
+            // Resolve tarball/hash upfront; execute_release_transaction_with plans and validates
+            // all manifest + PKGBUILD rewrites in memory before writing each changed file once.
             let resolved_sha = match &parsed.checksum {
-                Some(src) => {
-                    let digest = release::resolve_release_sha256(src)?;
-                    for pkgbuild_path in &pkgbuild_paths {
-                        let current_pkgbuild =
-                            xtask::read_regular_to_string_nofollow(pkgbuild_path).map_err(|e| {
-                                format!("Failed reading {}: {e}", pkgbuild_path.display())
-                            })?;
-                        let _ = release::rewrite_pkgbuild_sha256(&current_pkgbuild, &digest)?;
-                    }
-                    Some(digest)
-                }
+                Some(src) => Some(release::resolve_release_sha256(src)?),
                 None => None,
             };
             let ReleaseTransactionOutcome {
@@ -368,7 +361,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 parsed.dry_run,
                 resolved_sha.as_deref(),
                 &pkgbuild_paths,
-                release::update_pkgbuild_sha256,
+                |_path, content, digest| release::rewrite_pkgbuild_sha256(content, digest),
             )?;
             if parsed.dry_run {
                 println!(
@@ -2646,6 +2639,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
         }
         ManifestKind::DkmsConf => {
             xtask::release::validate_bash_syntax(content, "dkms.conf")?;
+            let mut version = None;
             let mut in_func = false;
             for line in content.lines() {
                 if in_func {
@@ -2659,12 +2653,13 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
                     continue;
                 }
                 let code = xtask::release::strip_bash_comment(line)
-                    .trim_matches(|c: char| c.is_ascii_whitespace());
+                    .trim_end_matches(|c: char| c.is_ascii_whitespace());
                 if let Some(rest) = code.strip_prefix("PACKAGE_VERSION=") {
-                    return parse_shell_quoted_string_strict(rest);
+                    version = Some(parse_shell_quoted_string_strict(rest)?);
                 }
             }
-            Err("Missing PACKAGE_VERSION= in kernel/uwcc-rs/dkms.conf".to_string())
+            version
+                .ok_or_else(|| "Missing PACKAGE_VERSION= in kernel/uwcc-rs/dkms.conf".to_string())
         }
         ManifestKind::KernelPkgbuild => {
             xtask::release::validate_bash_syntax(content, "kernel PKGBUILD")?;
@@ -3195,20 +3190,15 @@ fn rewrite_manifest_version(
                     continue;
                 }
                 let code = xtask::release::strip_bash_comment(&orig);
-                let trimmed = code.trim_matches(|c: char| c.is_ascii_whitespace());
+                let trimmed = code.trim_end_matches(|c: char| c.is_ascii_whitespace());
                 if let Some(rest) = trimmed.strip_prefix("PACKAGE_VERSION=") {
                     let _ = parse_shell_quoted_string_strict(rest)?;
-                    let leading_ws = &code[..code.len()
-                        - code
-                            .trim_start_matches(|c: char| c.is_ascii_whitespace())
-                            .len()];
                     *line = format_with_preserved_comment(
                         &orig,
                         code,
-                        format!("{leading_ws}PACKAGE_VERSION=\"{new_version}\""),
+                        format!("PACKAGE_VERSION=\"{new_version}\""),
                     );
                     found = true;
-                    break;
                 }
             }
             if !found {
@@ -3356,45 +3346,78 @@ pub fn check_versions_in_root(
     Ok(versions)
 }
 
-pub fn bump_versions_in_root(
+struct PlannedManifestWrite {
+    path: PathBuf,
+    original: String,
+    rewritten: String,
+    version_changed: bool,
+}
+
+fn plan_version_bumps(
     root: &Path,
     new_version: &str,
-    dry_run: bool,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+) -> Result<Vec<PlannedManifestWrite>, Box<dyn std::error::Error>> {
     validate_semver(new_version)?;
     let mut planned = Vec::with_capacity(VERSIONED_MANIFESTS.len());
     for (rel, kind) in VERSIONED_MANIFESTS {
         let path = root.join(rel);
         let original = xtask::read_regular_to_string_nofollow(&path)?;
         let rewritten = rewrite_manifest_version(kind, &original, new_version)?;
-        let changed = rewritten != original;
-        planned.push((path, original, rewritten, changed));
+        let version_changed = rewritten != original;
+        planned.push(PlannedManifestWrite {
+            path,
+            original,
+            rewritten,
+            version_changed,
+        });
     }
-    if !dry_run {
-        let mut written: Vec<(&Path, &str)> = Vec::new();
-        for (path, original, rewritten, changed) in &planned {
-            if *changed {
-                if let Err(err) = xtask::atomic_write_bytes(path, rewritten.as_bytes(), None) {
-                    for (prev_path, prev_content) in written.into_iter().rev() {
-                        if let Err(rb_err) =
-                            xtask::atomic_write_bytes(prev_path, prev_content.as_bytes(), None)
-                        {
-                            eprintln!(
-                                "warning: rollback of {} failed: {rb_err}",
-                                prev_path.display()
-                            );
-                        }
+    Ok(planned)
+}
+
+fn commit_planned_writes_with<W>(
+    planned: &[PlannedManifestWrite],
+    mut write_fn: W,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    W: FnMut(&Path, &[u8]) -> io::Result<()>,
+{
+    let mut written: Vec<(&Path, &str)> = Vec::new();
+    for entry in planned {
+        if entry.rewritten != entry.original {
+            if let Err(err) = write_fn(&entry.path, entry.rewritten.as_bytes()) {
+                for (prev_path, prev_content) in written.into_iter().rev() {
+                    if let Err(rb_err) =
+                        xtask::atomic_write_bytes(prev_path, prev_content.as_bytes(), None)
+                    {
+                        eprintln!(
+                            "warning: rollback of {} failed: {rb_err}",
+                            prev_path.display()
+                        );
                     }
-                    return Err(err.into());
                 }
-                written.push((path.as_path(), original.as_str()));
+                return Err(err.into());
             }
+            written.push((entry.path.as_path(), entry.original.as_str()));
         }
+    }
+    Ok(())
+}
+
+pub fn bump_versions_in_root(
+    root: &Path,
+    new_version: &str,
+    dry_run: bool,
+) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let planned = plan_version_bumps(root, new_version)?;
+    if !dry_run {
+        commit_planned_writes_with(&planned, |p, bytes| {
+            xtask::atomic_write_bytes(p, bytes, None)
+        })?;
     }
     Ok(planned
         .into_iter()
-        .filter(|(_, _, _, changed)| *changed)
-        .map(|(path, _, _, _)| path)
+        .filter(|e| e.version_changed)
+        .map(|e| e.path)
         .collect())
 }
 
@@ -4526,10 +4549,10 @@ mod tests {
             false,
             Some(&digest),
             &pkgbuild_paths,
-            |path, sha, dry_run| {
+            |_path, content, sha| {
                 calls += 1;
                 if calls == 1 {
-                    release::update_pkgbuild_sha256(path, sha, dry_run)
+                    release::rewrite_pkgbuild_sha256(content, sha)
                 } else {
                     Err("simulated second PKGBUILD update failure".to_string())
                 }
@@ -4828,7 +4851,7 @@ mod tests {
             false,
             Some(&digest),
             std::slice::from_ref(&pkgbuild_path),
-            release::update_pkgbuild_sha256,
+            |_p, content, sha| release::rewrite_pkgbuild_sha256(content, sha),
         )
         .is_err());
         assert!(
@@ -4864,7 +4887,7 @@ mod tests {
             false,
             Some(&digest),
             std::slice::from_ref(&pkgbuild_path),
-            |_p, _d, _dry| Err("injected sha failure".to_string()),
+            |_p, _content, _sha| Err("injected sha failure".to_string()),
         );
         assert!(res.is_err());
         let cargo_inode_after = fs::metadata(root.join("Cargo.toml")).unwrap().ino();
@@ -5055,5 +5078,133 @@ mod tests {
             Some("registry+https://example.invalid/index")
         );
         assert_eq!(pkgs[0].checksum.as_deref(), Some("0123456789abcdef"));
+    }
+
+    #[test]
+    fn r6_01_release_transaction_writes_each_pkgbuild_once_and_rolls_back_on_write_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for (rel, _) in VERSIONED_MANIFESTS {
+            let dst = root.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(repo_root().join(rel), dst).unwrap();
+        }
+
+        let pkgbuild_paths = [
+            root.join("PKGBUILD"),
+            root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"),
+        ];
+        let digest = "b".repeat(64);
+        let mut write_counts: std::collections::BTreeMap<PathBuf, usize> =
+            std::collections::BTreeMap::new();
+
+        let outcome = execute_release_transaction_with_writer(
+            root,
+            "9.8.7",
+            false,
+            Some(&digest),
+            &pkgbuild_paths,
+            |_path, content, sha| release::rewrite_pkgbuild_sha256(content, sha),
+            |path, bytes| {
+                *write_counts.entry(path.to_path_buf()).or_insert(0) += 1;
+                xtask::atomic_write_bytes(path, bytes, None)
+            },
+        )
+        .expect("single-pass release transaction must succeed");
+
+        assert_eq!(outcome.changed.len(), VERSIONED_MANIFESTS.len());
+        assert!(outcome.sha_updated);
+        for pkg in &pkgbuild_paths {
+            assert_eq!(
+                write_counts.get(pkg).copied(),
+                Some(1),
+                "PKGBUILD {} must be written exactly once",
+                pkg.display()
+            );
+            let final_content = fs::read_to_string(pkg).unwrap();
+            assert!(final_content.contains("pkgver=9.8.7"));
+            assert!(final_content.contains(&digest));
+        }
+
+        // Verify rollback when a disk write fails mid-commit.
+        let before_snapshots: Vec<(PathBuf, String)> = VERSIONED_MANIFESTS
+            .iter()
+            .map(|(rel, _)| {
+                let p = root.join(rel);
+                (p.clone(), fs::read_to_string(&p).unwrap())
+            })
+            .collect();
+        let digest2 = "c".repeat(64);
+        let mut writes_attempted = 0usize;
+        let err = execute_release_transaction_with_writer(
+            root,
+            "9.8.8",
+            false,
+            Some(&digest2),
+            &pkgbuild_paths,
+            |_path, content, sha| release::rewrite_pkgbuild_sha256(content, sha),
+            |path, bytes| {
+                writes_attempted += 1;
+                if writes_attempted == 3 {
+                    return Err(io::Error::other("simulated write failure"));
+                }
+                xtask::atomic_write_bytes(path, bytes, None)
+            },
+        )
+        .err()
+        .expect("simulated write error must fail transaction");
+        assert!(err.to_string().contains("simulated write failure"));
+        for (p, expected) in &before_snapshots {
+            assert_eq!(
+                fs::read_to_string(p).unwrap(),
+                *expected,
+                "manifest {} must be rolled back after mid-commit write error",
+                p.display()
+            );
+        }
+    }
+
+    #[test]
+    fn r6_02_dkms_conf_preserves_indented_lines_and_handles_duplicate_package_version() {
+        let dkms = concat!(
+            "PACKAGE_NAME=\"uwcc-rs\"\n",
+            "PACKAGE_VERSION=\"1.0.0\" # initial\n",
+            "if false; then\n",
+            "  PACKAGE_VERSION=\"0.0.1\"\n",
+            "fi\n",
+            "function helper {\n",
+            "PACKAGE_VERSION=\"0.0.2\"\n",
+            "}\n",
+            "PACKAGE_VERSION=\"1.2.0\" # effective\n",
+        );
+        // Shell/DKMS semantics: indented conditional and function body ignored; last top-level wins.
+        assert_eq!(
+            parse_manifest_version(ManifestKind::DkmsConf, dkms).unwrap(),
+            "1.2.0"
+        );
+
+        let rewritten = rewrite_manifest_version(ManifestKind::DkmsConf, dkms, "1.3.0").unwrap();
+        assert_eq!(
+            parse_manifest_version(ManifestKind::DkmsConf, &rewritten).unwrap(),
+            "1.3.0"
+        );
+        assert!(
+            rewritten.contains("PACKAGE_VERSION=\"1.3.0\" # initial\n"),
+            "first top-level PACKAGE_VERSION must be updated:\n{rewritten}"
+        );
+        assert!(
+            rewritten.contains("PACKAGE_VERSION=\"1.3.0\" # effective\n"),
+            "last top-level PACKAGE_VERSION must be updated:\n{rewritten}"
+        );
+        assert!(
+            rewritten.contains("  PACKAGE_VERSION=\"0.0.1\"\n"),
+            "indented line must be preserved with its leading whitespace:\n{rewritten}"
+        );
+        assert!(
+            rewritten.contains("function helper {\nPACKAGE_VERSION=\"0.0.2\"\n}\n"),
+            "function body must remain untouched:\n{rewritten}"
+        );
     }
 }

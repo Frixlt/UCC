@@ -827,7 +827,7 @@ fn semantic_clippy_rejects_symlink_dot_clippy_toml_even_when_regular_clippy_toml
     )
     .expect_err("symlink `.clippy.toml` alongside regular `clippy.toml` must be rejected");
     assert!(
-        err.to_ascii_lowercase().contains("symlink") || err.contains(".clippy.toml"),
+        err.to_ascii_lowercase().contains("symlink") && err.contains(".clippy.toml"),
         "expected symlink diagnostic for `.clippy.toml`, got:\n{err}"
     );
 }

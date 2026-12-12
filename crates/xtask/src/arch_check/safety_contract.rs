@@ -10,10 +10,12 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, ExprStruct, Item, ItemType, ItemUse, Lit, UseTree};
 
-use super::manifests::{
-    combine_multiline_toml_statements, split_once_outside_quotes, split_toml_key_segments,
+use toml_edit::{Document, Item as TomlItem, TableLike, Value as TomlValue};
+
+use super::rust_ast::{
+    expr_is_cfg_test, has_cfg_test_attr, impl_item_attrs, item_attrs, stmt_is_cfg_test,
+    trait_item_attrs,
 };
-use super::rust_ast::has_cfg_test_attr;
 use super::{
     check_path_no_symlinks, collect_all_rs_files, Phase2GateReport, FORBIDDEN_SAFETY_CONTRACT_DEPS,
     SAFETY_CONTRACT_MANIFEST_REL_PATH, SAFETY_CONTRACT_SRC_REL_PATH,
@@ -52,199 +54,215 @@ fn is_allowed_safety_contract_dep(name: &str) -> bool {
     ALLOWED_SAFETY_CONTRACT_DEPS.contains(&name.trim())
 }
 
-fn is_dep_section(s: &str) -> bool {
-    matches!(
-        s,
-        "dependencies" | "dev-dependencies" | "build-dependencies"
-    )
+const DEP_SECTIONS: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+const TARGET_SECTIONS: &[&str] = &["lib", "bin", "test", "example", "bench"];
+
+fn find_forbidden_ref_in_toml_value(val: &TomlValue) -> Option<&'static str> {
+    match val {
+        TomlValue::String(s) => {
+            let low = s.value().to_ascii_lowercase();
+            FORBIDDEN_SAFETY_CONTRACT_DEPS
+                .iter()
+                .copied()
+                .find(|f| low.contains(&f.to_ascii_lowercase()))
+        }
+        TomlValue::Array(arr) => arr.iter().find_map(find_forbidden_ref_in_toml_value),
+        TomlValue::InlineTable(it) => it.iter().find_map(|(k, v)| {
+            let k_low = k.to_ascii_lowercase();
+            FORBIDDEN_SAFETY_CONTRACT_DEPS
+                .iter()
+                .copied()
+                .find(|f| k_low.contains(&f.to_ascii_lowercase()))
+                .or_else(|| find_forbidden_ref_in_toml_value(v))
+        }),
+        _ => None,
+    }
 }
 
-fn extract_dep_from_segs(segs: &[String]) -> Option<(&str, &[String])> {
-    let idx = segs.iter().position(|s| is_dep_section(s))?;
-    let dep = segs.get(idx + 1)?.as_str();
-    Some((dep, &segs[idx + 2..]))
+fn find_forbidden_ref_in_toml_item(item: &TomlItem) -> Option<&'static str> {
+    match item {
+        TomlItem::Value(v) => find_forbidden_ref_in_toml_value(v),
+        TomlItem::Table(t) => t.iter().find_map(|(k, v)| {
+            let k_low = k.to_ascii_lowercase();
+            FORBIDDEN_SAFETY_CONTRACT_DEPS
+                .iter()
+                .copied()
+                .find(|f| k_low.contains(&f.to_ascii_lowercase()))
+                .or_else(|| find_forbidden_ref_in_toml_item(v))
+        }),
+        TomlItem::ArrayOfTables(aot) => aot.iter().find_map(|t| {
+            t.iter().find_map(|(k, v)| {
+                let k_low = k.to_ascii_lowercase();
+                FORBIDDEN_SAFETY_CONTRACT_DEPS
+                    .iter()
+                    .copied()
+                    .find(|f| k_low.contains(&f.to_ascii_lowercase()))
+                    .or_else(|| find_forbidden_ref_in_toml_item(v))
+            })
+        }),
+        TomlItem::None => None,
+    }
 }
 
-fn rhs_has_redirect_key(rhs: &str) -> bool {
-    let trimmed = rhs.trim();
-    if !trimmed.starts_with('{') {
-        return false;
-    }
-    let inner = trimmed.trim_start_matches('{').trim_end_matches('}');
-    let mut start = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut depth = 0usize;
-    let mut entries = Vec::new();
-    for (i, ch) in inner.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                entries.push(&inner[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    entries.push(&inner[start..]);
-    entries.into_iter().any(|entry| {
-        split_once_outside_quotes(entry, '=').is_some_and(|(k, _)| {
-            split_toml_key_segments(k)
-                .first()
-                .is_some_and(|seg| matches!(seg.as_str(), "path" | "git" | "package"))
-        })
+fn dep_item_has_redirect(item: &TomlItem) -> bool {
+    item.as_table_like().is_some_and(|t| {
+        t.contains_key("path") || t.contains_key("git") || t.contains_key("package")
     })
 }
 
-/// Scans `tools/ucc-safety-contract/Cargo.toml` content for non-allowlisted or
-/// redirected dependencies, custom build scripts, and custom target paths.
-pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
-    let (mut violations, mut section_segs) = (Vec::new(), Vec::new());
-    for (line_no, stmt) in combine_multiline_toml_statements(content) {
-        if stmt.starts_with('[') && stmt.ends_with(']') {
-            section_segs = split_toml_key_segments(stmt.trim_matches(|c| c == '[' || c == ']'));
-            if section_segs
-                .first()
-                .is_some_and(|s| matches!(s.as_str(), "patch" | "replace"))
-            {
-                violations.push(format!(
-                    "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: forbidden `{stmt}` section"
-                ));
-            }
-            if let Some((dep, _)) = extract_dep_from_segs(&section_segs) {
-                if !is_allowed_safety_contract_dep(dep) {
-                    violations.push(format!(
-                        "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: non-allowlisted dependency `{dep}` in `{stmt}`"
-                    ));
-                }
-            }
-            continue;
+fn check_dep_table(table: &dyn TableLike, section_label: &str, violations: &mut Vec<String>) {
+    for (dep_name, dep_item) in table.iter() {
+        if !is_allowed_safety_contract_dep(dep_name) {
+            violations.push(format!(
+                "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: non-allowlisted dependency `{dep_name}` in `{section_label}`"
+            ));
         }
-        if let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') {
-            let mut full_segs = section_segs.clone();
-            full_segs.extend(split_toml_key_segments(lhs));
-            if full_segs
-                .first()
-                .is_some_and(|s| matches!(s.as_str(), "patch" | "replace"))
-            {
+        if dep_item_has_redirect(dep_item) {
+            violations.push(format!(
+                "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: dependency `{dep_name}` must not redirect via path/git/package"
+            ));
+        }
+        if let Some(f) = find_forbidden_ref_in_toml_item(dep_item) {
+            violations.push(format!(
+                "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: forbidden reference `{f}` in dependency `{dep_name}`"
+            ));
+        }
+    }
+}
+
+fn check_dep_section_item(item: &TomlItem, section_label: &str, violations: &mut Vec<String>) {
+    if let Some(table) = item.as_table_like() {
+        check_dep_table(table, section_label, violations);
+    } else {
+        violations.push(format!(
+            "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: malformed `{section_label}` section (expected table)"
+        ));
+    }
+}
+
+/// Scans `tools/ucc-safety-contract/Cargo.toml` content for non-allowlisted or
+/// redirected dependencies, custom build scripts, and custom target paths using `toml_edit`.
+pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
+    let doc = match Document::parse(content) {
+        Ok(d) => d,
+        Err(e) => {
+            return vec![format!(
+                "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: failed parsing TOML manifest: {e}"
+            )]
+        }
+    };
+    let root = doc.as_table();
+    let mut violations = Vec::new();
+
+    for forbidden in ["patch", "replace"] {
+        if root.contains_key(forbidden) {
+            violations.push(format!(
+                "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: forbidden `{forbidden}` section"
+            ));
+        }
+    }
+
+    if let Some(pkg) = root.get("package").and_then(|i| i.as_table_like()) {
+        if let Some(build) = pkg.get("build") {
+            if build.as_bool() != Some(false) {
                 violations.push(format!(
-                    "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: forbidden patch/replace entry `{stmt}`"
+                    "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: custom `package.build` script is forbidden"
                 ));
-                continue;
             }
-            if full_segs.len() == 2 && full_segs[0] == "package" && full_segs[1] == "build" {
-                if rhs.trim() != "false" {
+        }
+    }
+
+    for kind in TARGET_SECTIONS {
+        if let Some(target_item) = root.get(kind) {
+            if let Some(tl) = target_item.as_table_like() {
+                if tl.contains_key("path") {
                     violations.push(format!(
-                        "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: custom `package.build` script is forbidden (`{stmt}`)"
+                        "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: custom target `path` is forbidden in `{kind}`"
                     ));
                 }
-                continue;
-            }
-            if full_segs.len() == 2
-                && matches!(
-                    full_segs[0].as_str(),
-                    "lib" | "bin" | "test" | "example" | "bench"
-                )
-                && full_segs[1] == "path"
-            {
-                violations.push(format!(
-                    "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: custom target `path` is forbidden (`{stmt}`)"
-                ));
-                continue;
-            }
-            if let Some((dep, rest)) = extract_dep_from_segs(&full_segs) {
-                if !is_allowed_safety_contract_dep(dep) {
-                    violations.push(format!(
-                        "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: non-allowlisted dependency `{dep}`"
-                    ));
+            } else if let Some(aot) = target_item.as_array_of_tables() {
+                for t in aot.iter() {
+                    if t.contains_key("path") {
+                        violations.push(format!(
+                            "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: custom target `path` is forbidden in `[[{kind}]]`"
+                        ));
+                    }
                 }
-                let redirect_key = rest
-                    .first()
-                    .is_some_and(|k| matches!(k.as_str(), "path" | "git" | "package"));
-                if redirect_key || rhs_has_redirect_key(rhs) {
-                    violations.push(format!(
-                        "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: dependency `{dep}` must not redirect via path/git/package"
-                    ));
-                }
-                let rhs_low = rhs.to_ascii_lowercase();
-                if let Some(f) = FORBIDDEN_SAFETY_CONTRACT_DEPS
-                    .iter()
-                    .find(|f| rhs_low.contains(&f.to_ascii_lowercase()))
-                {
-                    violations.push(format!(
-                        "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: forbidden reference `{f}` in dependency `{stmt}`"
-                    ));
+            } else if let Some(arr) = target_item.as_array() {
+                for v in arr.iter() {
+                    if v.as_inline_table().is_some_and(|t| t.contains_key("path")) {
+                        violations.push(format!(
+                            "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: custom target `path` is forbidden in `{kind}`"
+                        ));
+                    }
                 }
             }
         }
     }
+
+    for section in DEP_SECTIONS {
+        if let Some(dep_item) = root.get(section) {
+            check_dep_section_item(dep_item, section, &mut violations);
+        }
+    }
+
+    if let Some(target_root) = root.get("target") {
+        if let Some(target_table) = target_root.as_table_like() {
+            for (cfg_key, cfg_item) in target_table.iter() {
+                if let Some(cfg_tbl) = cfg_item.as_table_like() {
+                    for section in DEP_SECTIONS {
+                        if let Some(dep_item) = cfg_tbl.get(section) {
+                            let label = format!("target.{cfg_key}.{section}");
+                            check_dep_section_item(dep_item, &label, &mut violations);
+                        }
+                    }
+                }
+            }
+        } else {
+            violations.push(format!(
+                "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: malformed `target` section (expected table)"
+            ));
+        }
+    }
+
     violations
 }
 
 fn check_tools_workspace_manifest_for_safety_contract(content: &str) -> Vec<String> {
-    let (mut violations, mut section_segs) = (Vec::new(), Vec::new());
-    for (line_no, stmt) in combine_multiline_toml_statements(content) {
-        if stmt.starts_with('[') && stmt.ends_with(']') {
-            section_segs = split_toml_key_segments(stmt.trim_matches(|c| c == '[' || c == ']'));
-            if section_segs
-                .first()
-                .is_some_and(|s| matches!(s.as_str(), "patch" | "replace"))
-            {
-                violations.push(format!(
-                    "tools/Cargo.toml:{line_no}: forbidden `{stmt}` override affects safety-contract"
-                ));
-            }
-            continue;
+    let doc = match Document::parse(content) {
+        Ok(d) => d,
+        Err(e) => {
+            return vec![format!(
+                "tools/Cargo.toml: failed parsing TOML manifest: {e}"
+            )]
         }
-        if let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') {
-            let mut full_segs = section_segs.clone();
-            full_segs.extend(split_toml_key_segments(lhs));
-            if full_segs
-                .first()
-                .is_some_and(|s| matches!(s.as_str(), "patch" | "replace"))
-            {
+    };
+    let root = doc.as_table();
+    let mut violations = Vec::new();
+
+    for forbidden in ["patch", "replace"] {
+        if root.contains_key(forbidden) {
+            violations.push(format!(
+                "tools/Cargo.toml: forbidden `{forbidden}` override affects safety-contract"
+            ));
+        }
+    }
+
+    if let Some(ws_deps) = root
+        .get("workspace")
+        .and_then(|i| i.as_table_like())
+        .and_then(|w| w.get("dependencies"))
+        .and_then(|i| i.as_table_like())
+    {
+        for (dep_name, dep_item) in ws_deps.iter() {
+            if is_allowed_safety_contract_dep(dep_name) && dep_item_has_redirect(dep_item) {
                 violations.push(format!(
-                    "tools/Cargo.toml:{line_no}: forbidden `{stmt}` override affects safety-contract"
+                    "tools/Cargo.toml: workspace dependency `{dep_name}` must not redirect via path/git/package"
                 ));
-                continue;
-            }
-            if full_segs.len() >= 3
-                && full_segs[0] == "workspace"
-                && full_segs[1] == "dependencies"
-                && is_allowed_safety_contract_dep(&full_segs[2])
-            {
-                let dep = &full_segs[2];
-                let redirect_key = full_segs
-                    .get(3)
-                    .is_some_and(|k| matches!(k.as_str(), "path" | "git" | "package"));
-                if redirect_key || rhs_has_redirect_key(rhs) {
-                    violations.push(format!(
-                        "tools/Cargo.toml:{line_no}: workspace dependency `{dep}` must not redirect via path/git/package"
-                    ));
-                }
             }
         }
     }
+
     violations
 }
 
@@ -436,9 +454,51 @@ impl IsolationVisitor<'_> {
 }
 
 impl<'ast> Visit<'ast> for IsolationVisitor<'_> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        if !has_cfg_test_attr(&file.attrs) {
+            visit::visit_file(self, file);
+        }
+    }
+
     fn visit_item(&mut self, item: &'ast Item) {
-        if !has_cfg_test_attr(super::rust_ast::item_attrs(item)) {
+        if !has_cfg_test_attr(item_attrs(item)) {
             visit::visit_item(self, item);
+        }
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if !has_cfg_test_attr(impl_item_attrs(item)) {
+            visit::visit_impl_item(self, item);
+        }
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if !has_cfg_test_attr(trait_item_attrs(item)) {
+            visit::visit_trait_item(self, item);
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        if !stmt_is_cfg_test(stmt) {
+            visit::visit_stmt(self, stmt);
+        }
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if !has_cfg_test_attr(&arm.attrs) {
+            visit::visit_arm(self, arm);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if !expr_is_cfg_test(expr) {
+            visit::visit_expr(self, expr);
+        }
+    }
+
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        if !has_cfg_test_attr(&fv.attrs) {
+            visit::visit_field_value(self, fv);
         }
     }
 
@@ -572,58 +632,143 @@ impl<'a> CitationVisitor<'a> {
         }
     }
 
-    fn collect_items_aliases(&mut self, items: &[Item]) {
-        for item in items {
-            if has_cfg_test_attr(super::rust_ast::item_attrs(item)) {
-                continue;
-            }
-            match item {
-                Item::Use(u) => self.collect_use(&u.tree),
-                Item::Type(t) => self.collect_type(t),
-                Item::Mod(m) => {
-                    if let Some((_, inner)) = &m.content {
-                        self.collect_items_aliases(inner);
-                    }
+    fn collect_scope_items_aliases(&mut self, items: &[Item]) {
+        loop {
+            let before = self.invariant_names.len();
+            for item in items {
+                if has_cfg_test_attr(item_attrs(item)) {
+                    continue;
                 }
-                _ => {}
+                match item {
+                    Item::Use(u) => self.collect_use(&u.tree),
+                    Item::Type(t) => self.collect_type(t),
+                    _ => {}
+                }
+            }
+            if self.invariant_names.len() == before {
+                break;
             }
         }
     }
 
     fn collect_aliases(&mut self, file: &syn::File) {
-        self.collect_items_aliases(&file.items);
+        self.collect_scope_items_aliases(&file.items);
     }
 
     fn collect_use(&mut self, tree: &UseTree) {
         match tree {
             UseTree::Path(p) => self.collect_use(&p.tree),
             UseTree::Group(g) => g.items.iter().for_each(|i| self.collect_use(i)),
-            UseTree::Rename(r) if r.ident == "SafetyInvariant" => {
+            UseTree::Rename(r) if self.invariant_names.contains(&r.ident.to_string()) => {
                 self.invariant_names.insert(r.rename.to_string());
             }
             _ => {}
         }
     }
 
-    fn collect_type(&mut self, t: &ItemType) {
-        if let syn::Type::Path(tp) = &*t.ty {
-            if tp
+    fn type_is_invariant(&self, ty: &syn::Type) -> bool {
+        match ty {
+            syn::Type::Path(tp) => tp
                 .path
                 .segments
                 .last()
-                .is_some_and(|s| self.invariant_names.contains(&s.ident.to_string()))
-            {
-                self.invariant_names.insert(t.ident.to_string());
-            }
+                .is_some_and(|s| self.invariant_names.contains(&s.ident.to_string())),
+            syn::Type::Paren(p) => self.type_is_invariant(&p.elem),
+            syn::Type::Group(g) => self.type_is_invariant(&g.elem),
+            _ => false,
+        }
+    }
+
+    fn collect_type(&mut self, t: &ItemType) {
+        if self.type_is_invariant(&t.ty) {
+            self.invariant_names.insert(t.ident.to_string());
         }
     }
 }
 
 impl<'ast> Visit<'ast> for CitationVisitor<'_> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        if !has_cfg_test_attr(&file.attrs) {
+            visit::visit_file(self, file);
+        }
+    }
+
     fn visit_item(&mut self, item: &'ast Item) {
-        if !has_cfg_test_attr(super::rust_ast::item_attrs(item)) {
+        if !has_cfg_test_attr(item_attrs(item)) {
             visit::visit_item(self, item);
         }
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if has_cfg_test_attr(&item.attrs) {
+            return;
+        }
+        let saved = self.invariant_names.clone();
+        if let Some((_, inner)) = &item.content {
+            self.collect_scope_items_aliases(inner);
+        }
+        visit::visit_item_mod(self, item);
+        self.invariant_names = saved;
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if !has_cfg_test_attr(impl_item_attrs(item)) {
+            visit::visit_impl_item(self, item);
+        }
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if !has_cfg_test_attr(trait_item_attrs(item)) {
+            visit::visit_trait_item(self, item);
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        if !stmt_is_cfg_test(stmt) {
+            visit::visit_stmt(self, stmt);
+        }
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if !has_cfg_test_attr(&arm.attrs) {
+            visit::visit_arm(self, arm);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if !expr_is_cfg_test(expr) {
+            visit::visit_expr(self, expr);
+        }
+    }
+
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        if !has_cfg_test_attr(&fv.attrs) {
+            visit::visit_field_value(self, fv);
+        }
+    }
+
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let saved = self.invariant_names.clone();
+        loop {
+            let before = self.invariant_names.len();
+            for stmt in &block.stmts {
+                if stmt_is_cfg_test(stmt) {
+                    continue;
+                }
+                if let syn::Stmt::Item(item) = stmt {
+                    match item {
+                        Item::Use(u) => self.collect_use(&u.tree),
+                        Item::Type(t) => self.collect_type(t),
+                        _ => {}
+                    }
+                }
+            }
+            if self.invariant_names.len() == before {
+                break;
+            }
+        }
+        visit::visit_block(self, block);
+        self.invariant_names = saved;
     }
 
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
@@ -668,9 +813,9 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
         if is_inv {
             self.citation_count += 1;
             let line = es.span().start().line;
-            let cit_field = es.fields.iter().find(|f| match &f.member {
-                syn::Member::Named(id) => id == "citation",
-                _ => false,
+            let cit_field = es.fields.iter().find(|f| {
+                !has_cfg_test_attr(&f.attrs)
+                    && matches!(&f.member, syn::Member::Named(id) if id == "citation")
             });
             match cit_field {
                 Some(f) => {
@@ -692,5 +837,118 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
             }
         }
         visit::visit_expr_struct(self, es);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_check_catches_inline_tables_dotted_keys_and_target_deps() {
+        let inline_dep = r#"
+dependencies = { ucc-hardware = "0.1" }
+[package]
+name = "ucc-safety-contract"
+version = "0.1.0"
+"#;
+        let errs = check_safety_contract_manifest_content(inline_dep);
+        assert!(
+            errs.iter().any(|e| e.contains("ucc-hardware")),
+            "expected inline-table dep violation, got: {errs:?}"
+        );
+
+        let dotted = r#"
+dependencies.serde.path = "../evil"
+[package]
+name = "ucc-safety-contract"
+version = "0.1.0"
+"#;
+        let errs = check_safety_contract_manifest_content(dotted);
+        assert!(
+            errs.iter().any(|e| e.contains("redirect")),
+            "expected dotted redirect violation, got: {errs:?}"
+        );
+
+        let target_dep = r#"
+[package]
+name = "ucc-safety-contract"
+version = "0.1.0"
+[target.'cfg(unix)'.dependencies]
+serde = { package = "ucc-hardware", version = "0.1" }
+"#;
+        let errs = check_safety_contract_manifest_content(target_dep);
+        assert!(
+            errs.iter().any(|e| e.contains("redirect")),
+            "expected target dep redirect violation, got: {errs:?}"
+        );
+
+        let ws_inline = r#"
+[workspace]
+dependencies = { serde = { path = "../evil" } }
+"#;
+        let ws_errs = check_tools_workspace_manifest_for_safety_contract(ws_inline);
+        assert!(
+            ws_errs.iter().any(|e| e.contains("serde")),
+            "expected workspace inline-table redirect violation, got: {ws_errs:?}"
+        );
+    }
+
+    #[test]
+    fn isolation_and_citation_visitors_filter_cfg_test_including_assign_left() {
+        let code = r#"
+            struct S { x: i32 }
+            fn f() {
+                let mut v = 0;
+                #[cfg(test)]
+                v = ucc_hardware::x();
+                let _ = S {
+                    #[cfg(test)]
+                    x: std::fs::read_to_string("a").len() as i32,
+                };
+                match v {
+                    #[cfg(test)]
+                    1 => { let _ = FirmwareDisassembly; }
+                    _ => {}
+                }
+            }
+        "#;
+        let file = syn::parse_file(code).unwrap();
+        let mut violations = Vec::new();
+        IsolationVisitor {
+            rel: "tools/ucc-safety-contract/src/lib.rs",
+            violations: &mut violations,
+        }
+        .visit_file(&file);
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    fn citation_visitor_resolves_chained_and_block_scoped_aliases() {
+        let code = r#"
+            type InvB = InvA;
+            type InvA = SafetyInvariant;
+            use self::InvB as InvC;
+
+            fn ok_fn() {
+                let _ = InvC { citation: "Spec 1.0" };
+                {
+                    let _ = LocalB { citation: "" };
+                    type LocalB = LocalA;
+                    type LocalA = InvC;
+                }
+                {
+                    struct LocalB { x: i32 }
+                    let _ = LocalB { x: 1 };
+                }
+            }
+        "#;
+        let file = syn::parse_file(code).unwrap();
+        let mut violations = Vec::new();
+        let mut v = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        v.collect_aliases(&file);
+        v.visit_file(&file);
+        assert_eq!(v.citation_count, 2, "expected 2 invariant literals");
+        assert_eq!(violations.len(), 1, "{violations:?}");
     }
 }

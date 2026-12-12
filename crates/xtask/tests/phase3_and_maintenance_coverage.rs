@@ -460,7 +460,7 @@ fn maintenance_parse_junit_xml_cdata_attrs_and_malformed_cases() {
     .unwrap();
     let err_cdata = parse_junit_xml(&bad_body_cdata).unwrap_err();
     assert!(
-        err_cdata.contains("CDATA") || err_cdata.contains("Unterminated"),
+        err_cdata.contains("Unterminated CDATA section"),
         "expected unterminated CDATA diagnostic, got: {err_cdata}"
     );
 
@@ -472,7 +472,7 @@ fn maintenance_parse_junit_xml_cdata_attrs_and_malformed_cases() {
     .unwrap();
     let err_comment = parse_junit_xml(&bad_body_comment).unwrap_err();
     assert!(
-        err_comment.contains("comment") || err_comment.contains("Unterminated"),
+        err_comment.contains("Unterminated XML comment"),
         "expected unterminated comment diagnostic, got: {err_comment}"
     );
 
@@ -485,7 +485,7 @@ fn maintenance_parse_junit_xml_cdata_attrs_and_malformed_cases() {
     .unwrap();
     let err_attr = parse_junit_xml(&unclosed_attr).unwrap_err();
     assert!(
-        err_attr.contains("Unterminated") || err_attr.contains("quote"),
+        err_attr.contains("Unterminated <testcase> tag"),
         "expected unterminated attribute diagnostic, got: {err_attr}"
     );
 }
@@ -629,8 +629,7 @@ fn maintenance_deployment_manager_from_backup_install_and_rollback_safety() {
                 .to_string();
             assert!(
                 err.contains("secret.json")
-                    || err.contains("Permission denied")
-                    || err.contains("failed to copy"),
+                    && err.to_ascii_lowercase().contains("permission denied"),
                 "unexpected rollback error: {err}"
             );
             let leftover: Vec<String> = fs::read_dir(root.join("etc"))
@@ -794,9 +793,7 @@ fn maintenance_desktop_transition_error_and_rollback_paths() {
     .unwrap();
     let err = dt_ov.activate(&prefs).unwrap_err();
     assert!(
-        err.contains("control-center.desktop")
-            || err.to_ascii_lowercase().contains("is a directory")
-            || err.to_ascii_lowercase().contains("override"),
+        err.contains("control-center.desktop"),
         "unexpected activate override error: {err}"
     );
 
@@ -835,9 +832,8 @@ fn maintenance_desktop_transition_error_and_rollback_paths() {
                 "expected save failure for prev_existed={prev_existed}"
             ));
             assert!(
-                save_err.contains("Permission denied")
-                    || save_err.contains("state")
-                    || save_err.contains("write"),
+                save_err.contains("state.json")
+                    && save_err.to_ascii_lowercase().contains("permission denied"),
                 "expected state save failure diagnostic for prev_existed={prev_existed}, got: {save_err}"
             );
             if prev_existed {
@@ -1210,14 +1206,16 @@ fn phase3_check_tools_workspace_hygiene_and_cargo_toml_variants() {
         init_base(tmp.path());
         let tools = tmp.path().join("tools");
         fs::create_dir_all(tools.join("sub")).unwrap();
+        fs::create_dir_all(tools.join("crates")).unwrap();
+        fs::create_dir_all(tools.join("missing_crate")).unwrap();
         fs::write(
             tools.join("Cargo.toml"),
             concat!(
-                "bare_line_without_equals\n",
-                "workspace = { members = [\"\", \"missing_crate\", \"crates/*\", \"../escape\"] }\n",
+                "[workspace]\n",
+                "members = [\"missing_crate\", \"crates/*\", \"../escape\"]\n",
                 "[[ignored_array_table]]\n",
                 "[workspace.lints]\n",
-                "clippy = { disallowed_types = { level = \"deny\", priority = -1 }, disallowed_types.priority = \"bad\", all = { level = \"warn\", priority = 1 }, style = { level = \"warn\", priority = \"bad\" }, all.priority = 2, style.priority = \"nope\", other = \"warn\" }\n",
+                "clippy = { disallowed_types = { level = \"deny\", priority = -1 }, all = { level = \"warn\", priority = 1 }, style = { level = \"warn\", priority = \"bad\" }, other = \"warn\" }\n",
                 "rust = { warnings = \"warn\", other = \"deny\" }\n",
             ),
         )
@@ -1225,7 +1223,6 @@ fn phase3_check_tools_workspace_hygiene_and_cargo_toml_variants() {
         fs::write(
             tools.join("clippy.toml"),
             concat!(
-                "bare_line\n",
                 "other-key = 1\n",
                 "[other_section]\n",
                 "[[disallowed-types]]\n",
@@ -1244,10 +1241,44 @@ fn phase3_check_tools_workspace_hygiene_and_cargo_toml_variants() {
         assert!(joined.contains("invalid integer `priority`"), "{joined}");
         assert!(joined.contains("[workspace.lints.rust]"), "{joined}");
         assert!(joined.contains("shadowing clippy config"), "{joined}");
-        assert!(joined.contains("matched no crates"), "{joined}");
+        assert!(joined.contains("escapes `tools/`"), "{joined}");
         assert!(
-            joined.contains("missing directory or `Cargo.toml`"),
+            joined.contains("workspace member missing Cargo.toml"),
             "{joined}"
+        );
+        assert!(joined.contains("no workspace crates found"), "{joined}");
+    }
+
+    // Variant D2: malformed TOML (`bare_line_without_equals`) must fail closed with a TOML parse error.
+    {
+        let tmp = TempDir::new().unwrap();
+        init_base(tmp.path());
+        let tools = tmp.path().join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(
+            tools.join("Cargo.toml"),
+            concat!(
+                "bare_line_without_equals\n",
+                "[workspace]\n",
+                "members = [\"missing_crate\"]\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tools.join("clippy.toml"),
+            "disallowed-types = [\"std::collections::HashMap\", \"std::collections::HashSet\"]\n",
+        )
+        .unwrap();
+
+        let rep = run_phase3_check(tmp.path());
+        assert!(!rep.tools_workspace_hygiene.passed);
+        assert!(
+            rep.tools_workspace_hygiene
+                .violations
+                .iter()
+                .any(|v| v.contains("Failed to parse") && v.contains("TOML parse error")),
+            "expected toml_edit parse error for bare_line_without_equals, got: {:?}",
+            rep.tools_workspace_hygiene.violations
         );
     }
 
@@ -1369,10 +1400,7 @@ fn xtask_cli_help_unknown_and_asset_generation_in_tempdir() {
     let out = Command::new(xtask_bin()).output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("Usage:") || stdout.contains("xtask"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("Usage: cargo xtask"), "{stdout}");
 
     // --help -> prints usage, exit 0.
     let out = Command::new(xtask_bin()).arg("--help").output().unwrap();
@@ -1386,8 +1414,8 @@ fn xtask_cli_help_unknown_and_asset_generation_in_tempdir() {
     assert!(!out.status.success());
     let stderr_unk = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr_unk.contains("Unknown") || stderr_unk.contains("Usage"),
-        "expected unknown-command/usage stderr, got: {stderr_unk}"
+        stderr_unk.contains("Usage: cargo xtask"),
+        "expected usage diagnostic for unknown subcommand, got: {stderr_unk}"
     );
 
     // completions <tempdir> -> generates shell completions inside TempDir only.
@@ -1840,7 +1868,8 @@ fn xtask_cli_phase3_wiring_and_semantic_inventory_checks() {
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["passed"], serde_json::Value::Bool(true));
 
-    // wiring-check on live repo -> exit 0 and JSON with status field.
+    // wiring-check on live repo -> exit 0, all 4 targets strictly wired, and deterministic
+    // traceability status (no tautological `if passed` oracle).
     let out = Command::new(xtask_bin())
         .arg("wiring-check")
         .output()
@@ -1851,25 +1880,35 @@ fn xtask_cli_phase3_wiring_and_semantic_inventory_checks() {
         String::from_utf8_lossy(&out.stderr)
     );
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let status = json["status"]
-        .as_str()
-        .expect("wiring-check JSON must include string `status`");
-    let passed = json["passed"]
-        .as_bool()
-        .expect("wiring-check JSON must include boolean `passed`");
-    let expected_status = if passed {
-        "WIRED"
-    } else {
-        "INTEGRATION_BLOCKED"
-    };
+    let targets = json["targets"]
+        .as_array()
+        .expect("wiring-check JSON must include `targets` array");
     assert_eq!(
-        status, expected_status,
-        "wiring-check status `{status}` does not match passed={passed} in {json}"
+        targets.len(),
+        4,
+        "wiring-check JSON must report all 4 integration targets: {json}"
+    );
+    assert!(
+        targets.iter().all(|t| t["wired"].as_bool() == Some(true)),
+        "all 4 live-repo integration targets must be wired: {json}"
     );
     assert_eq!(
-        json["targets"].as_array().map(Vec::len),
-        Some(4),
-        "wiring-check JSON must report all 4 integration targets: {json}"
+        json["passed"],
+        serde_json::Value::Bool(false),
+        "live repo has open v1.2.0 requirements in REQUIREMENTS_TRACEABILITY.toml, so passed must be false: {json}"
+    );
+    assert_eq!(
+        json["status"],
+        serde_json::Value::String("INTEGRATION_BLOCKED".to_string()),
+        "live repo wiring-check status must be INTEGRATION_BLOCKED while v1.2.0 requirements remain open: {json}"
+    );
+    assert!(
+        json["blockers"]
+            .as_array()
+            .is_some_and(|b| b.iter().any(|v| v
+                .as_str()
+                .is_some_and(|s| s.contains("REQUIREMENTS_TRACEABILITY.toml")))),
+        "expected REQUIREMENTS_TRACEABILITY.toml blocker in wiring-check JSON: {json}"
     );
 
     // wiring-check unknown flag -> exit non-zero with diagnostic.
@@ -1964,7 +2003,7 @@ fn phase3_check_traceability_loc_facade_and_toml_literals() {
         root.join("tools/Cargo.toml"),
         concat!(
             "[workspace]\n",
-            "members = ['c1', \"escaped\\path\"]\n",
+            "members = ['c1', \"escaped\\\\path\"]\n",
             "[workspace.lints.clippy]\n",
             "disallowed_types = \"deny\"\n",
         ),
@@ -2020,14 +2059,39 @@ fn phase3_check_traceability_loc_facade_and_toml_literals() {
         rep.requirements_traceability_present.violations
     );
     assert!(!rep.tools_workspace_hygiene.passed);
-    // R8-52-P3-2: assert the exact `escapedpath` missing-member diagnostic (not a disjunctive OR)
+    // Valid TOML escaped backslash (`"escaped\\path"` -> `escaped\path`) is parsed by toml_edit
+    // and normalized to a nested path component `tools/escaped` during workspace member inspection.
     assert!(
         rep.tools_workspace_hygiene
             .violations
             .iter()
-            .any(|v| v.contains("escapedpath")),
-        "expected tools_workspace_hygiene diagnostic for escapedpath member, got: {:?}",
+            .any(|v| v.contains("tools/escaped")
+                && v.contains("failed to inspect workspace member path")),
+        "expected tools_workspace_hygiene member-path diagnostic for escaped\\path, got: {:?}",
         rep.tools_workspace_hygiene.violations
+    );
+
+    // Invalid TOML escape (`\p` in `"escaped\path"`) must fail closed with a TOML parse error.
+    fs::write(
+        root.join("tools/Cargo.toml"),
+        concat!(
+            "[workspace]\n",
+            "members = ['c1', \"escaped\\path\"]\n",
+            "[workspace.lints.clippy]\n",
+            "disallowed_types = \"deny\"\n",
+        ),
+    )
+    .unwrap();
+    let rep_invalid_esc = run_phase3_check(root);
+    assert!(!rep_invalid_esc.tools_workspace_hygiene.passed);
+    assert!(
+        rep_invalid_esc
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("Failed to parse") && v.contains("TOML parse error")),
+        "expected fail-closed TOML parse error for invalid \\p escape, got: {:?}",
+        rep_invalid_esc.tools_workspace_hygiene.violations
     );
 }
 
@@ -2086,19 +2150,121 @@ fn maintenance_verify_bundle_invalid_caps_sha_and_prepare_deployment_errors() {
 
 #[test]
 fn xtask_cli_readonly_repo_checks() {
-    for sub in [
-        "check-versions",
-        "arch-check",
-        "baseline-check",
-        "phase2-check",
-    ] {
+    let out = Command::new(xtask_bin())
+        .arg("check-versions")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "xtask check-versions failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("versioned manifests match"),
+        "expected version match summary from check-versions, got: {stdout}"
+    );
+
+    for sub in ["arch-check", "baseline-check", "phase2-check"] {
         let out = Command::new(xtask_bin()).arg(sub).output().unwrap();
         assert!(
             out.status.success(),
             "xtask {sub} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "xtask {sub} did not emit valid JSON: {e}\nstdout: {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(
+            json["passed"],
+            serde_json::Value::Bool(true),
+            "xtask {sub} JSON must report passed=true: {json}"
+        );
     }
+}
+
+#[test]
+fn r9_01_wiring_check_synthetic_positive_and_negative_fixtures() {
+    // 1. Positive synthetic fixture: all 4 targets wired + all v1.2.0 requirements verified -> passed == true.
+    let ok_tmp = TempDir::new().unwrap();
+    fs::create_dir_all(ok_tmp.path().join("crates/uccd/src")).unwrap();
+    fs::create_dir_all(ok_tmp.path().join("docs/architecture")).unwrap();
+    fs::write(
+        ok_tmp.path().join("crates/uccd/src/facade.rs"),
+        r#"
+pub fn apply(tx_engine: &ProfileTxEngine, arbiter: &HardwareArbiter) {
+    let _ = controllers::CoolingController::new();
+    let _ = tx_engine.execute();
+    let _ = arbiter.execute_sync();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ok_tmp.path().join("crates/uccd/src/main.rs"),
+        r#"
+#[cfg(windows)]
+fn start() {
+    let _ = NamedPipeServer::bind();
+    run_windows_service();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ok_tmp
+            .path()
+            .join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml"),
+        r#"
+[[requirement]]
+id = "M16.SYNTH"
+release = "1.2.0"
+status = "verified"
+"#,
+    )
+    .unwrap();
+    let ok_rep = xtask::phase3_check::run_wiring_check(ok_tmp.path());
+    assert!(
+        ok_rep.passed,
+        "expected WIRED synthetic fixture to pass: {ok_rep:#?}"
+    );
+    assert_eq!(ok_rep.status, "WIRED");
+    assert!(ok_rep.targets.iter().all(|t| t.wired));
+    assert!(ok_rep.blockers.is_empty());
+
+    // 2. Negative synthetic fixture: unwired targets (even with verified requirements) -> passed == false.
+    let bad_tmp = TempDir::new().unwrap();
+    fs::create_dir_all(bad_tmp.path().join("crates/uccd/src")).unwrap();
+    fs::create_dir_all(bad_tmp.path().join("docs/architecture")).unwrap();
+    fs::write(
+        bad_tmp.path().join("crates/uccd/src/main.rs"),
+        "fn main() {}
+",
+    )
+    .unwrap();
+    fs::write(
+        bad_tmp
+            .path()
+            .join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml"),
+        r#"
+[[requirement]]
+id = "M16.SYNTH"
+release = "1.2.0"
+status = "verified"
+"#,
+    )
+    .unwrap();
+    let bad_rep = xtask::phase3_check::run_wiring_check(bad_tmp.path());
+    assert!(
+        !bad_rep.passed,
+        "unwired synthetic fixture must fail wiring-check: {bad_rep:#?}"
+    );
+    assert_eq!(bad_rep.status, "INTEGRATION_BLOCKED");
+    assert!(bad_rep.targets.iter().all(|t| !t.wired));
+    assert!(!bad_rep.blockers.is_empty());
 }
 
 #[test]
@@ -2202,7 +2368,8 @@ core_alias = { package = "ucc-daemon-core", path = "../ucc-daemon-core" }
                 .uccd_facade_complexity
                 .violations
                 .iter()
-                .any(|v| v.contains("HiddenLock") || v.contains("business mutex")),
+                .any(|v| v.contains("core_alias::HiddenLock")
+                    && v.contains("forbidden business lock")),
         "renamed dep alias `core_alias::HiddenLock` must be caught by uccd_facade_complexity: {:?}",
         rep2.uccd_facade_complexity
     );

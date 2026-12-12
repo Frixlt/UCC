@@ -2345,10 +2345,24 @@ impl<'a> DeploymentManager<'a> {
             stop_args.extend(other_old.iter().copied());
             run_checked(self.runner, "systemctl", &stop_args, &[])?;
         }
-        if !present_old_units.is_empty() {
-            let mut disable_args = Vec::with_capacity(present_old_units.len() + 1);
+        let (runtime_enabled_old, persistent_old): (Vec<&str>, Vec<&str>) =
+            present_old_units.iter().copied().partition(|unit| {
+                self.state
+                    .as_ref()
+                    .and_then(|st| st.units.get(*unit))
+                    .is_some_and(|snap| snap.enabled == "enabled-runtime")
+            });
+        if !persistent_old.is_empty() {
+            let mut disable_args = Vec::with_capacity(persistent_old.len() + 1);
             disable_args.push("disable");
-            disable_args.extend(present_old_units.iter().copied());
+            disable_args.extend(persistent_old.iter().copied());
+            run_checked(self.runner, "systemctl", &disable_args, &[])?;
+        }
+        if !runtime_enabled_old.is_empty() {
+            let mut disable_args = Vec::with_capacity(runtime_enabled_old.len() + 2);
+            disable_args.push("disable");
+            disable_args.push("--runtime");
+            disable_args.extend(runtime_enabled_old.iter().copied());
             run_checked(self.runner, "systemctl", &disable_args, &[])?;
         }
         run_checked(
@@ -4697,5 +4711,127 @@ mod tests {
         assert_eq!(s3.parse_string().ok().as_deref(), Some("A"));
         let mut s4 = JsonScanner::new("\"\\uD83D\\uDE00\"");
         assert_eq!(s4.parse_string().ok().as_deref(), Some("\u{1F600}"));
+    }
+
+    #[test]
+    fn r7_01_install_disables_runtime_enabled_legacy_units_with_runtime_flag() {
+        use std::sync::Mutex;
+
+        struct RuntimeDisableRunner {
+            calls: Mutex<Vec<(String, Vec<String>)>>,
+            enabled_map: BTreeMap<String, String>,
+        }
+        impl CommandRunner for RuntimeDisableRunner {
+            fn run_with_env(
+                &self,
+                program: &str,
+                args: &[String],
+                _envs: &[(&str, &str)],
+            ) -> Result<CmdOutput, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((program.to_string(), args.to_vec()));
+                if program == "pacman" && args.first().map(String::as_str) == Some("-Q") {
+                    return Ok(CmdOutput {
+                        status: 1,
+                        stdout: String::new(),
+                        stderr: "not installed".to_string(),
+                    });
+                }
+                if program == "systemctl" && args.first().map(String::as_str) == Some("is-active") {
+                    let unit = args.get(1).map(String::as_str).unwrap_or("");
+                    if NEW_UNITS.contains(&unit) {
+                        return Ok(CmdOutput::ok("active\n"));
+                    }
+                    let enabled = self
+                        .enabled_map
+                        .get(unit)
+                        .map(String::as_str)
+                        .unwrap_or("not-found");
+                    return Ok(CmdOutput::ok(if enabled == "not-found" {
+                        "inactive\n"
+                    } else {
+                        "active\n"
+                    }));
+                }
+                if program == "systemctl" && args.first().map(String::as_str) == Some("is-enabled")
+                {
+                    let unit = args.get(1).map(String::as_str).unwrap_or("");
+                    let state = self
+                        .enabled_map
+                        .get(unit)
+                        .map(String::as_str)
+                        .unwrap_or("not-found");
+                    return Ok(CmdOutput::ok(format!("{state}\n")));
+                }
+                if program == "busctl" {
+                    return Ok(CmdOutput::ok("b true\n"));
+                }
+                if program == "ucc-cli" {
+                    return Ok(CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#));
+                }
+                Ok(CmdOutput::ok(""))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(&sysroot).unwrap();
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        let pkg_name = "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst";
+        let pkg_bytes = b"dummy-pkg";
+        let caps_bytes = b"{}";
+        fs::write(bundle.join(pkg_name), pkg_bytes).unwrap();
+        fs::write(bundle.join("capabilities.json"), caps_bytes).unwrap();
+        fs::write(
+            bundle.join("deployment.json"),
+            serde_json::to_string_pretty(&json!({
+                "package": pkg_name,
+                "packageSha256": crate::sha256_hex(pkg_bytes),
+                "capabilitiesSha256": crate::sha256_hex(caps_bytes),
+                "inputs": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut enabled_map = BTreeMap::new();
+        enabled_map.insert("tccd-sleep.service".to_string(), "enabled".to_string());
+        enabled_map.insert("tccd.service".to_string(), "enabled-runtime".to_string());
+        enabled_map.insert("tuxedo-power.service".to_string(), "not-found".to_string());
+
+        let runner = RuntimeDisableRunner {
+            calls: Mutex::new(Vec::new()),
+            enabled_map,
+        };
+        let mut mgr = DeploymentManager::new(&bundle, &sysroot, &runner);
+        mgr.install()
+            .expect("install with enabled-runtime unit must succeed");
+
+        let calls = runner.calls.lock().unwrap();
+        let has_call = |prog: &str, expected: &[&str]| {
+            calls.iter().any(|(p, a)| {
+                p == prog
+                    && a.len() == expected.len()
+                    && a.iter().zip(expected).all(|(x, y)| x == y)
+            })
+        };
+        assert!(
+            has_call("systemctl", &["disable", "tccd-sleep.service"]),
+            "persistent enabled legacy unit must use `systemctl disable`: {calls:?}"
+        );
+        assert!(
+            has_call("systemctl", &["disable", "--runtime", "tccd.service"]),
+            "enabled-runtime legacy unit must use `systemctl disable --runtime`: {calls:?}"
+        );
+        assert!(
+            !has_call(
+                "systemctl",
+                &["disable", "tccd-sleep.service", "tccd.service"]
+            ),
+            "enabled-runtime unit must not be disabled without --runtime: {calls:?}"
+        );
     }
 }

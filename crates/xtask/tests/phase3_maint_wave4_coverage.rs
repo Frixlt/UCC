@@ -174,28 +174,36 @@ fn phase3_check_uccd_facade_alias_visibility_and_attr_edge_cases() {
     // - `type` alias missing trailing `;` at EOF
     // - `strip_leading_attributes` with unclosed `#[`
     // - `strip_leading_visibility` with unclosed `pub(` and bare `pub`
-    let src_malformed_aliases = r#"
+    let src_valid_aliases = r#"
 use std::sync::{self as my_sync, Mutex as _};
-use std::sync::Mutex as 123;
 
-type UnclosedGeneric<T = std::sync::Mutex<u32>;
-type WeirdParams<123, T = std::sync::Mutex<u32>> = T;
+type WeirdParams<T = std::sync::Mutex<u32>> = T;
 
 pub struct UccdFacade {
     b: WeirdParams,
-    pub(crate a: u8,
-    pub,
-    #[allow(dead_code)
+    pub(crate) a: u8,
+    #[allow(dead_code)]
     c: u8,
 }
-
-type MissingSemi = u32
 "#;
-    let violations = check_uccd_facade_struct("crates/uccd/src/facade.rs", src_malformed_aliases)
+    let violations = check_uccd_facade_struct("crates/uccd/src/facade.rs", src_valid_aliases)
         .expect("UccdFacade should be detected");
     assert!(
         violations.iter().any(|v| v.contains("WeirdParams")),
         "expected defaulted lock alias violation, got: {violations:?}"
+    );
+
+    // Malformed Rust syntax must fail closed with a parse diagnostic.
+    let src_malformed_aliases = "use std::sync::Mutex as 123;
+pub struct UccdFacade { pub(crate a: u8 }
+";
+    let bad_violations = check_uccd_facade_struct("crates/uccd/src/bad.rs", src_malformed_aliases)
+        .expect("malformed Rust must return fail-closed violation");
+    assert!(
+        bad_violations
+            .iter()
+            .any(|v| v.contains("failed parsing Rust source")),
+        "expected fail-closed parse violation, got: {bad_violations:?}"
     );
 
     // Exercise `struct UccdFacade` with `where` clause containing nested delimiters and
@@ -281,11 +289,10 @@ mod inline_tests {
     let report = run_wiring_check(root);
     assert!(!report.passed);
     assert!(
-        report
-            .error
-            .as_deref()
-            .is_none_or(|e| !e.contains("edge_unclosed.rs")),
-        "unclosed attrs/escapes in edge_unclosed.rs must not cause scanner I/O error: {:?}",
+        report.error.as_deref().is_some_and(
+            |e| e.contains("edge_unclosed.rs") && e.contains("failed parsing Rust source")
+        ),
+        "unclosed attrs/escapes in edge_unclosed.rs must fail closed with a Rust parse error: {:?}",
         report.error
     );
     assert!(
@@ -465,8 +472,8 @@ pub struct Demo;
             .tools_workspace_hygiene
             .violations
             .iter()
-            .any(|v| v.contains("custom_bin.rs") && v.contains("forbid(unsafe_code)")),
-        "expected unclosed #![forbid(unsafe_code violation on custom_bin.rs, got: {:?}",
+            .any(|v| v.contains("custom_bin.rs") && v.contains("failed parsing Rust source")),
+        "expected fail-closed Rust parse error on unclosed attr in custom_bin.rs, got: {:?}",
         report.tools_workspace_hygiene.violations
     );
 
@@ -644,9 +651,7 @@ unsafe_code = "forbid"
     )
     .unwrap();
 
-    let is_fs_perm_err = |v: &str| {
-        v.contains("Permission denied") || v.contains("read_dir") || v.contains("symlink_metadata")
-    };
+    let is_fs_perm_err = |v: &str| v.contains("Permission denied");
     let report = run_phase3_check(root);
     assert!(!report.passed);
     assert!(
@@ -1014,9 +1019,7 @@ fn maintenance_desktop_transition_activate_save_failure_removes_override_and_rol
     let dt_a = DesktopTransition::new(&state, &home, &ok_runner).without_user_unit_dir();
     let err = dt_a.activate(&prefs).unwrap_err();
     assert!(
-        err.contains("state.json")
-            || err.to_ascii_lowercase().contains("permission")
-            || err.contains("read-only"),
+        err.contains("state.json") && err.to_ascii_lowercase().contains("permission denied"),
         "expected state.json permission failure, got: {err}"
     );
     // Override created during activate must be cleaned up on rollback.
@@ -1163,10 +1166,8 @@ fn xtask_cli_desktop_transition_missing_required_flags_and_missing_restore_state
     assert!(!out_r.status.success());
     let stderr_r = String::from_utf8_lossy(&out_r.stderr);
     assert!(
-        stderr_r.contains("state")
-            || stderr_r.contains("No such file")
-            || stderr_r.contains("not found"),
-        "expected missing restore state error in stderr, got: {stderr_r}"
+        stderr_r.contains("state.json") && stderr_r.contains("No such file"),
+        "expected missing restore state.json error in stderr, got: {stderr_r}"
     );
 }
 

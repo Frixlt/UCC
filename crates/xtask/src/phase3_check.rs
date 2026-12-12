@@ -20,8 +20,8 @@ use serde::Serialize;
 
 use crate::arch_check::{
     self, check_dir_not_symlink, check_file_not_symlink, check_path_no_symlinks,
-    collect_all_rs_files, combine_multiline_toml_statements, expand_workspace_member_pattern,
-    load_workspace_inventory, preprocess_rust_source, run_semantic_clippy_check,
+    collect_all_rs_files, combine_multiline_toml_statements, load_workspace_inventory,
+    preprocess_rust_source, run_semantic_clippy_check,
     run_semantic_clippy_check_with_preloaded_inventory, split_once_outside_quotes,
     split_toml_key_segments, WorkspaceInventory,
 };
@@ -170,13 +170,14 @@ fn collect_tools_manifest_dirs_inner(
 }
 
 /// Counts non-test, non-empty, non-comment lines of Rust code by reusing
-/// `arch_check::preprocess_rust_source(source, true, false)`.
-pub fn count_non_test_loc(source: &str) -> usize {
-    let cleaned = preprocess_rust_source(source, true, false);
-    cleaned
+/// `arch_check::preprocess_rust_source(source, true, false)` (fail-closed on
+/// invalid Rust syntax).
+pub fn count_non_test_loc(source: &str) -> Result<usize, String> {
+    let cleaned = preprocess_rust_source(source, true, false)?;
+    Ok(cleaned
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .count()
+        .count())
 }
 
 fn is_ident_start_char(c: char) -> bool {
@@ -303,6 +304,10 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
     let mut brace = 0usize;
     let mut close = None;
     while i < bytes.len() {
+        if let Some(next) = skip_rust_string_or_char(bytes, i) {
+            i = next;
+            continue;
+        }
         if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
             i += 2;
             continue;
@@ -340,6 +345,10 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
     let mut p_bracket = 0usize;
     let mut p_brace = 0usize;
     while j < ibytes.len() {
+        if let Some(next) = skip_rust_string_or_char(ibytes, j) {
+            j = next;
+            continue;
+        }
         if ibytes[j] == b'-' && j + 1 < ibytes.len() && ibytes[j + 1] == b'>' {
             j += 2;
             continue;
@@ -390,6 +399,10 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
         let mut d_bracket = 0usize;
         let mut d_brace = 0usize;
         while k < pbytes.len() {
+            if let Some(next) = skip_rust_string_or_char(pbytes, k) {
+                k = next;
+                continue;
+            }
             if pbytes[k] == b'-' && k + 1 < pbytes.len() && pbytes[k + 1] == b'>' {
                 k += 2;
                 continue;
@@ -1116,7 +1129,14 @@ fn check_uccd_facade_struct_with_aliases(
 /// source and flags `> 12` fields or `Mutex`/`RwLock` anywhere in field types or local
 /// `type`/`use ... as` aliases.
 pub fn check_uccd_facade_struct(rel_path: &str, source: &str) -> Option<Vec<String>> {
-    let cleaned = preprocess_rust_source(source, true, true);
+    let cleaned = match preprocess_rust_source(source, true, true) {
+        Ok(cleaned) => cleaned,
+        Err(err) => {
+            return Some(vec![format!(
+                "{rel_path}: failed parsing Rust source: {err}"
+            )]);
+        }
+    };
     let mut aliases = BTreeMap::new();
     collect_type_and_use_aliases(&cleaned, &mut aliases);
     check_uccd_facade_struct_with_aliases(rel_path, &cleaned, &aliases).map(|(_, v)| v)
@@ -1169,14 +1189,16 @@ fn check_daemon_core_loc(repo_root: &Path) -> Phase3GateReport {
             .to_string_lossy()
             .replace('\\', "/");
         match crate::read_regular_to_string_nofollow(file) {
-            Ok(content) => {
-                let loc = count_non_test_loc(&content);
-                if loc > MAX_DAEMON_CORE_NON_TEST_LOC {
-                    violations.push(format!(
-                        "{rel}: {loc} non-test LOC exceeds M16 limit ({MAX_DAEMON_CORE_NON_TEST_LOC})"
-                    ));
+            Ok(content) => match count_non_test_loc(&content) {
+                Ok(loc) => {
+                    if loc > MAX_DAEMON_CORE_NON_TEST_LOC {
+                        violations.push(format!(
+                            "{rel}: {loc} non-test LOC exceeds M16 limit ({MAX_DAEMON_CORE_NON_TEST_LOC})"
+                        ));
+                    }
                 }
-            }
+                Err(err) => violations.push(format!("{rel}: failed parsing Rust source: {err}")),
+            },
             Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
         }
     }
@@ -1219,14 +1241,16 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
             .to_string_lossy()
             .replace('\\', "/");
         match crate::read_regular_to_string_nofollow(file) {
-            Ok(content) => {
-                let cleaned = preprocess_rust_source(&content, true, true);
-                collect_type_and_use_aliases(&cleaned, &mut uccd_aliases);
-                if cleaned.contains("UccdFacade") {
-                    cleaned_files.push((rel, cleaned.clone()));
+            Ok(content) => match preprocess_rust_source(&content, true, true) {
+                Ok(cleaned) => {
+                    collect_type_and_use_aliases(&cleaned, &mut uccd_aliases);
+                    if cleaned.contains("UccdFacade") {
+                        cleaned_files.push((rel, cleaned.clone()));
+                    }
+                    uccd_sources.push(cleaned);
                 }
-                uccd_sources.push(cleaned);
-            }
+                Err(err) => violations.push(format!("{rel}: failed parsing Rust source: {err}")),
+            },
             Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
         }
     }
@@ -1237,17 +1261,17 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
     // positives on common type names in unrelated crates.
     let mut dep_aliases_by_crate: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     let mut dep_sources_by_crate: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut sibling_crate_names: Vec<String> = Vec::new();
     let crates_dir = repo_root.join("crates");
     match check_path_no_symlinks(repo_root, "crates") {
         Ok(Some(meta)) if meta.is_dir() => match fs::read_dir(&crates_dir) {
             Ok(entries) => {
-                let mut crate_names: Vec<String> = Vec::new();
                 for entry in entries {
                     match entry {
                         Ok(entry) => match entry.file_name().into_string() {
                             Ok(name) => {
                                 if name != "uccd" && name != "xtask" {
-                                    crate_names.push(name);
+                                    sibling_crate_names.push(name);
                                 }
                             }
                             Err(raw) => violations.push(format!(
@@ -1258,8 +1282,8 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                         Err(err) => violations.push(format!("crates: dir entry error: {err}")),
                     }
                 }
-                crate_names.sort();
-                for name in crate_names {
+                sibling_crate_names.sort();
+                for name in &sibling_crate_names {
                     let dep_rel = format!("crates/{name}/src");
                     let dep_src = repo_root.join(&dep_rel);
                     match check_path_no_symlinks(repo_root, &dep_rel) {
@@ -1281,10 +1305,17 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                                             .replace('\\', "/");
                                         match crate::read_regular_to_string_nofollow(file) {
                                             Ok(content) => {
-                                                let cleaned =
-                                                    preprocess_rust_source(&content, true, true);
-                                                collect_type_and_use_aliases(&cleaned, entry);
-                                                src_entry.push(cleaned);
+                                                match preprocess_rust_source(&content, true, true) {
+                                                    Ok(cleaned) => {
+                                                        collect_type_and_use_aliases(
+                                                            &cleaned, entry,
+                                                        );
+                                                        src_entry.push(cleaned);
+                                                    }
+                                                    Err(err) => violations.push(format!(
+                                                        "{rel}: failed parsing Rust source: {err}"
+                                                    )),
+                                                }
                                             }
                                             Err(err) => violations
                                                 .push(format!("{rel}: failed reading file: {err}")),
@@ -1343,48 +1374,42 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
         set.insert(crate_ident.clone());
         pkg_to_dir_ident.insert(crate_ident.clone(), crate_ident.clone());
     }
-    if let Ok(entries) = fs::read_dir(repo_root.join("crates")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "uccd" {
-                continue;
-            }
-            let dir_ident = name.replace('-', "_");
-            if !dep_aliases_by_crate.contains_key(&dir_ident) {
-                continue;
-            }
-            let manifest_rel = format!("crates/{name}/Cargo.toml");
-            match check_path_no_symlinks(repo_root, &manifest_rel) {
-                Ok(Some(m)) if m.is_file() => {
-                    match crate::read_regular_to_string_nofollow(&repo_root.join(&manifest_rel)) {
-                        Ok(content) => {
-                            for (path, val) in parse_toml_leaf_entries(&content) {
-                                if path.len() == 2
-                                    && matches!(path[0].as_str(), "package" | "lib")
-                                    && path[1] == "name"
-                                {
-                                    if let Some(s) = parse_toml_string_literal(val.trim()) {
-                                        let norm = s.replace('-', "_");
-                                        if !norm.is_empty() {
-                                            crate_ident_aliases
-                                                .entry(dir_ident.clone())
-                                                .or_default()
-                                                .insert(norm.clone());
-                                            if path[0] == "package" {
-                                                pkg_to_dir_ident.insert(norm, dir_ident.clone());
-                                            }
+    for name in &sibling_crate_names {
+        let dir_ident = name.replace('-', "_");
+        if !dep_aliases_by_crate.contains_key(&dir_ident) {
+            continue;
+        }
+        let manifest_rel = format!("crates/{name}/Cargo.toml");
+        match check_path_no_symlinks(repo_root, &manifest_rel) {
+            Ok(Some(m)) if m.is_file() => {
+                match crate::read_regular_to_string_nofollow(&repo_root.join(&manifest_rel)) {
+                    Ok(content) => {
+                        for (path, val) in parse_toml_leaf_entries(&content) {
+                            if path.len() == 2
+                                && matches!(path[0].as_str(), "package" | "lib")
+                                && path[1] == "name"
+                            {
+                                if let Some(s) = parse_toml_string_literal(val.trim()) {
+                                    let norm = s.replace('-', "_");
+                                    if !norm.is_empty() {
+                                        crate_ident_aliases
+                                            .entry(dir_ident.clone())
+                                            .or_default()
+                                            .insert(norm.clone());
+                                        if path[0] == "package" {
+                                            pkg_to_dir_ident.insert(norm, dir_ident.clone());
                                         }
                                     }
                                 }
                             }
-                            manifest_contents.push(content);
                         }
-                        Err(err) => violations.push(format!("{manifest_rel}: {err}")),
+                        manifest_contents.push(content);
                     }
+                    Err(err) => violations.push(format!("{manifest_rel}: {err}")),
                 }
-                Ok(_) => {}
-                Err(err) => violations.push(format!("{manifest_rel}: {err}")),
             }
+            Ok(_) => {}
+            Err(err) => violations.push(format!("{manifest_rel}: {err}")),
         }
     }
 
@@ -2473,13 +2498,23 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
     let mut excluded_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut excluded_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut path_loaded_files: BTreeSet<PathBuf> = BTreeSet::new();
-    let comment_stripped_files: Vec<String> = raw_files
-        .iter()
-        .map(|(_, _, content)| preprocess_rust_source(content, false, false))
-        .collect();
+    let mut comment_stripped_files: Vec<Option<String>> = Vec::with_capacity(raw_files.len());
+    for (_, rel, content) in &raw_files {
+        match preprocess_rust_source(content, false, false) {
+            Ok(stripped) => comment_stripped_files.push(Some(stripped)),
+            Err(err) => {
+                errors.push(format!("{rel}: failed parsing Rust source: {err}"));
+                comment_stripped_files.push(None);
+            }
+        }
+    }
     loop {
         let mut changed = false;
-        for ((norm_path, _, _), stripped) in raw_files.iter().zip(comment_stripped_files.iter()) {
+        for ((norm_path, _, _), stripped_opt) in raw_files.iter().zip(comment_stripped_files.iter())
+        {
+            let Some(stripped) = stripped_opt.as_deref() else {
+                continue;
+            };
             let already_excluded =
                 is_excluded_test_mod_path(norm_path, &excluded_files, &excluded_dirs);
             let via_path_attr = path_loaded_files.contains(norm_path);
@@ -2500,13 +2535,20 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
     }
 
     let mut cleaned_files: Vec<(String, String)> = Vec::new();
-    for (norm_path, rel, content) in &raw_files {
+    for ((norm_path, rel, content), stripped_opt) in
+        raw_files.iter().zip(comment_stripped_files.iter())
+    {
         if is_excluded_test_mod_path(norm_path, &excluded_files, &excluded_dirs) {
             continue;
         }
+        if stripped_opt.is_none() {
+            continue;
+        }
         // Strip comments, strings, and `#[cfg(test)]` blocks so only production callers count.
-        let cleaned = preprocess_rust_source(content, true, true);
-        cleaned_files.push((rel.clone(), cleaned));
+        match preprocess_rust_source(content, true, true) {
+            Ok(cleaned) => cleaned_files.push((rel.clone(), cleaned)),
+            Err(err) => errors.push(format!("{rel}: failed parsing Rust source: {err}")),
+        }
     }
 
     const TX_PATTERNS: &[&[&str]] = &[
@@ -4254,7 +4296,6 @@ fn resolve_workspace_member_dirs(
     members: &[String],
     violations: &mut Vec<String>,
 ) -> Vec<PathBuf> {
-    let mut crate_dirs = Vec::new();
     for member in members {
         let rel_member = member.trim();
         if rel_member.is_empty() {
@@ -4300,30 +4341,22 @@ fn resolve_workspace_member_dirs(
             violations.push(format!(
                 "tools/Cargo.toml: workspace member `{rel_member}` must not reference `target/`"
             ));
-            continue;
-        }
-        let mut matched = Vec::new();
-        if let Err(err) = expand_workspace_member_pattern(tools_dir, &segments, &mut matched) {
-            violations.push(format!("tools/Cargo.toml: {err}"));
-            continue;
-        }
-        if matched.is_empty() {
-            if is_glob {
-                violations.push(format!(
-                    "tools/Cargo.toml: workspace member glob `{rel_member}` matched no crates"
-                ));
-            } else {
-                violations.push(format!(
-                    "tools/Cargo.toml: workspace member `{rel_member}` missing directory or `Cargo.toml`"
-                ));
-            }
-        } else {
-            crate_dirs.extend(matched);
         }
     }
-    crate_dirs.sort();
-    crate_dirs.dedup();
-    crate_dirs
+    if members.is_empty() {
+        return Vec::new();
+    }
+    match crate::resolve_workspace_member_dirs(tools_dir) {
+        Ok(mut crate_dirs) => {
+            crate_dirs.sort();
+            crate_dirs.dedup();
+            crate_dirs
+        }
+        Err(err) => {
+            violations.push(format!("tools/Cargo.toml: {err}"));
+            Vec::new()
+        }
+    }
 }
 
 fn pattern_matches_crate_under_target(
@@ -4465,7 +4498,13 @@ fn check_tools_rs_file(
             if !is_root_target && !needs_hygiene_scan {
                 return;
             }
-            let cleaned = preprocess_rust_source(&content, false, true);
+            let cleaned = match preprocess_rust_source(&content, false, true) {
+                Ok(cleaned) => cleaned,
+                Err(err) => {
+                    violations.push(format!("{rel}: failed parsing Rust source: {err}"));
+                    return;
+                }
+            };
             if is_root_target && !has_forbid_unsafe_code(&cleaned) {
                 violations.push(format!(
                     "{rel}: missing crate-level `#![forbid(unsafe_code)]`"
@@ -5033,10 +5072,10 @@ mod tests {
 }
 "##;
         // Lines counted: `fn a() {`, `let x = 1;`, `let s = r#"`, `#[cfg(test)]`, `not a real cfg`, `"#;`, `}`
-        assert_eq!(count_non_test_loc(src), 7);
+        assert_eq!(count_non_test_loc(src).unwrap(), 7);
 
         let simple = "fn a() {\n    let x = 1;\n}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
-        assert_eq!(count_non_test_loc(simple), 3);
+        assert_eq!(count_non_test_loc(simple).unwrap(), 3);
     }
 
     #[test]
@@ -5077,9 +5116,9 @@ mod tests {
 #![forbid(unsafe_code)]
 pub mod a;
 "#;
-        assert!(has_forbid_unsafe_code(&preprocess_rust_source(
-            ok, true, true
-        )));
+        assert!(has_forbid_unsafe_code(
+            &preprocess_rust_source(ok, true, true).unwrap()
+        ));
 
         let inner_mod = r#"
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -5087,9 +5126,9 @@ mod inner {
     #![forbid(unsafe_code)]
 }
 "#;
-        assert!(!has_forbid_unsafe_code(&preprocess_rust_source(
-            inner_mod, true, true
-        )));
+        assert!(!has_forbid_unsafe_code(
+            &preprocess_rust_source(inner_mod, true, true).unwrap()
+        ));
 
         let cfg_test = r#"
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -5098,17 +5137,17 @@ mod tests {
     #![forbid(unsafe_code)]
 }
 "#;
-        assert!(!has_forbid_unsafe_code(&preprocess_rust_source(
-            cfg_test, true, true
-        )));
+        assert!(!has_forbid_unsafe_code(
+            &preprocess_rust_source(cfg_test, true, true).unwrap()
+        ));
 
         let after_item = r#"
 use std::fmt;
 #![forbid(unsafe_code)]
 "#;
-        assert!(!has_forbid_unsafe_code(&preprocess_rust_source(
-            after_item, true, true
-        )));
+        assert!(!has_forbid_unsafe_code(after_item));
+        assert!(preprocess_rust_source(after_item, true, true)
+            .map_or(true, |cleaned| !has_forbid_unsafe_code(&cleaned)));
     }
 
     #[test]
@@ -5186,31 +5225,42 @@ pub struct UccdFacade {
 
     #[test]
     fn has_allow_disallowed_types_detects_allow_and_expect() {
-        assert!(has_allow_disallowed_types(&preprocess_rust_source(
-            "#[allow(clippy::disallowed_types)]\nfn f() {}",
-            false,
-            true
-        )));
-        assert!(has_allow_disallowed_types(&preprocess_rust_source(
-            "#[expect(clippy::disallowed_types)]\nfn f() {}",
-            false,
-            true
-        )));
-        assert!(has_allow_disallowed_types(&preprocess_rust_source(
-            "#![expect(clippy::disallowed_types, reason = \"bypass\")]\nfn f() {}",
-            false,
-            true
-        )));
-        assert!(has_allow_disallowed_types(&preprocess_rust_source(
-            "#[cfg_attr(all(), expect(clippy::disallowed_types))]\nfn f() {}",
-            false,
-            true
-        )));
-        assert!(!has_allow_disallowed_types(&preprocess_rust_source(
-            "#[expect(dead_code)]\n#[allow(unused)]\nfn f() {}",
-            false,
-            true
-        )));
+        assert!(has_allow_disallowed_types(
+            &preprocess_rust_source("#[allow(clippy::disallowed_types)]\nfn f() {}", false, true)
+                .unwrap()
+        ));
+        assert!(has_allow_disallowed_types(
+            &preprocess_rust_source(
+                "#[expect(clippy::disallowed_types)]\nfn f() {}",
+                false,
+                true
+            )
+            .unwrap()
+        ));
+        assert!(has_allow_disallowed_types(
+            &preprocess_rust_source(
+                "#![expect(clippy::disallowed_types, reason = \"bypass\")]\nfn f() {}",
+                false,
+                true
+            )
+            .unwrap()
+        ));
+        assert!(has_allow_disallowed_types(
+            &preprocess_rust_source(
+                "#[cfg_attr(all(), expect(clippy::disallowed_types))]\nfn f() {}",
+                false,
+                true
+            )
+            .unwrap()
+        ));
+        assert!(!has_allow_disallowed_types(
+            &preprocess_rust_source(
+                "#[expect(dead_code)]\n#[allow(unused)]\nfn f() {}",
+                false,
+                true
+            )
+            .unwrap()
+        ));
     }
 
     #[test]
@@ -5345,31 +5395,27 @@ where
 
     #[test]
     fn has_allow_disallowed_types_detects_warn_and_group_overrides() {
-        assert!(has_allow_disallowed_types(&preprocess_rust_source(
-            "#[warn(clippy::disallowed_types)]\nfn f() {}",
-            false,
-            true
-        )));
-        assert!(has_allow_disallowed_types(&preprocess_rust_source(
-            "#[allow(clippy::all)]\nfn f() {}",
-            false,
-            true
-        )));
-        assert!(has_allow_disallowed_types(&preprocess_rust_source(
-            "#[expect(clippy::style)]\nfn f() {}",
-            false,
-            true
-        )));
-        assert!(has_allow_disallowed_types(&preprocess_rust_source(
-            "#[allow(warnings)]\nfn f() {}",
-            false,
-            true
-        )));
-        assert!(!has_allow_disallowed_types(&preprocess_rust_source(
-            "#[warn(clippy::pedantic)]\n#[allow(clippy::too_many_arguments)]\nfn f() { let _ = Some(1).expect(\"warnings\"); }",
-            false,
-            true
-        )));
+        assert!(has_allow_disallowed_types(
+            &preprocess_rust_source("#[warn(clippy::disallowed_types)]\nfn f() {}", false, true)
+                .unwrap()
+        ));
+        assert!(has_allow_disallowed_types(
+            &preprocess_rust_source("#[allow(clippy::all)]\nfn f() {}", false, true).unwrap()
+        ));
+        assert!(has_allow_disallowed_types(
+            &preprocess_rust_source("#[expect(clippy::style)]\nfn f() {}", false, true).unwrap()
+        ));
+        assert!(has_allow_disallowed_types(
+            &preprocess_rust_source("#[allow(warnings)]\nfn f() {}", false, true).unwrap()
+        ));
+        assert!(!has_allow_disallowed_types(
+            &preprocess_rust_source(
+                "#[warn(clippy::pedantic)]\n#[allow(clippy::too_many_arguments)]\nfn f() { let _ = Some(1).expect(\"warnings\"); }",
+                false,
+                true
+            )
+            .unwrap()
+        ));
     }
 
     #[test]
@@ -5489,16 +5535,17 @@ pub struct UccdFacade {
 
     #[test]
     fn has_allow_disallowed_types_detects_raw_identifier_lint_args() {
-        assert!(has_allow_disallowed_types(&preprocess_rust_source(
-            "#[allow(clippy::r#disallowed_types)]\nfn f() {}",
-            false,
-            true
-        )));
-        assert!(has_allow_disallowed_types(&preprocess_rust_source(
-            "#[expect(r#warnings)]\nfn f() {}",
-            false,
-            true
-        )));
+        assert!(has_allow_disallowed_types(
+            &preprocess_rust_source(
+                "#[allow(clippy::r#disallowed_types)]\nfn f() {}",
+                false,
+                true
+            )
+            .unwrap()
+        ));
+        assert!(has_allow_disallowed_types(
+            &preprocess_rust_source("#[expect(r#warnings)]\nfn f() {}", false, true).unwrap()
+        ));
     }
 
     #[test]
@@ -6169,7 +6216,7 @@ path = "sub/escape.rs"
             "#[warn(warnings)]\nfn f() {}",
         ] {
             assert!(
-                has_allow_disallowed_types(&preprocess_rust_source(attr, false, true)),
+                has_allow_disallowed_types(&preprocess_rust_source(attr, false, true).unwrap()),
                 "expected `{attr}` to be flagged as a disallowed_types override"
             );
         }
@@ -6262,16 +6309,19 @@ path = "sub/escape.rs"
             "#[warn(clippy)]\nfn f() {}",
         ] {
             assert!(
-                has_allow_disallowed_types(&preprocess_rust_source(attr, false, true)),
+                has_allow_disallowed_types(&preprocess_rust_source(attr, false, true).unwrap()),
                 "expected bare `clippy` group `{attr}` to be flagged"
             );
         }
         assert!(
-            !has_allow_disallowed_types(&preprocess_rust_source(
-                "#[allow(clippy::too_many_arguments)]\nfn f() {}",
-                false,
-                true,
-            )),
+            !has_allow_disallowed_types(
+                &preprocess_rust_source(
+                    "#[allow(clippy::too_many_arguments)]\nfn f() {}",
+                    false,
+                    true,
+                )
+                .unwrap()
+            ),
             "specific unrelated `clippy::foo` lint must not false-positive"
         );
     }
@@ -6505,15 +6555,36 @@ where
         )
         .unwrap();
 
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"..\\\\outside\"]\n",
+        )
+        .unwrap();
         let mut violations = Vec::new();
-        let dirs = resolve_workspace_member_dirs(
+        let _ = resolve_workspace_member_dirs(
             tmp.path(),
-            &[r"..\outside".to_string(), r"sub\crate_a".to_string()],
+            &[r"..\outside".to_string()],
             &mut violations,
         );
         assert!(
             violations.iter().any(|v| v.contains("escapes `tools/`")),
             "backslash parent traversal must be rejected: {violations:?}"
+        );
+
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"sub\\\\crate_a\"]\n",
+        )
+        .unwrap();
+        let mut ok_violations = Vec::new();
+        let dirs = resolve_workspace_member_dirs(
+            tmp.path(),
+            &[r"sub\crate_a".to_string()],
+            &mut ok_violations,
+        );
+        assert!(
+            ok_violations.is_empty(),
+            "valid backslash-separated member must not fail: {ok_violations:?}"
         );
         assert_eq!(
             dirs,
@@ -6651,7 +6722,7 @@ pub fn f(warnings: &str) {
     expect(warnings);
 }
 "#;
-        let cleaned = preprocess_rust_source(src, false, true);
+        let cleaned = preprocess_rust_source(src, false, true).unwrap();
         let (has_hash, has_override) = scan_tools_hygiene_tokens(&cleaned);
         assert!(!has_hash);
         assert!(
@@ -6660,7 +6731,7 @@ pub fn f(warnings: &str) {
         );
 
         let attr_src = "#[allow(warnings)]\npub fn g() {}\n";
-        let attr_cleaned = preprocess_rust_source(attr_src, false, true);
+        let attr_cleaned = preprocess_rust_source(attr_src, false, true).unwrap();
         assert!(
             scan_tools_hygiene_tokens(&attr_cleaned).1,
             "#[allow(warnings)] attribute must still be flagged"
@@ -6671,7 +6742,7 @@ pub fn f(warnings: &str) {
     fn round13_type_alias_const_generic_default_and_rhs_braces() {
         let src_default =
             "type LockAlias<const N: usize = { if 2 > 1 { 1 } else { 0 } }> = std::sync::Mutex<u32>;\n";
-        let cleaned_default = preprocess_rust_source(src_default, true, true);
+        let cleaned_default = preprocess_rust_source(src_default, true, true).unwrap();
         let mut aliases_default = BTreeMap::new();
         collect_type_and_use_aliases(&cleaned_default, &mut aliases_default);
         assert_eq!(
@@ -6681,7 +6752,7 @@ pub fn f(warnings: &str) {
         );
 
         let src_rhs = "type LockAlias = Wrapper<{ 1 < 2 }, std::sync::Mutex<u32>>;\n";
-        let cleaned_rhs = preprocess_rust_source(src_rhs, true, true);
+        let cleaned_rhs = preprocess_rust_source(src_rhs, true, true).unwrap();
         let mut aliases_rhs = BTreeMap::new();
         collect_type_and_use_aliases(&cleaned_rhs, &mut aliases_rhs);
         assert_eq!(
@@ -7728,6 +7799,11 @@ workspace = true
             "[package]\nname = \"sneaky\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"real-crate\", \"t*/*\"]\n",
+        )
+        .unwrap();
         let mut violations = Vec::new();
         let _dirs = resolve_workspace_member_dirs(
             &tools_dir,
@@ -7769,6 +7845,11 @@ workspace = true
             )
             .unwrap();
             fs::create_dir_all(tools_dir.join("target")).unwrap();
+            fs::write(
+                tools_dir.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"t*/*\"]\n",
+            )
+            .unwrap();
             std::os::unix::fs::symlink(&ext_crate, tools_dir.join("target/sneaky")).unwrap();
             let mut v = Vec::new();
             let _ = resolve_workspace_member_dirs(&tools_dir, &["t*/*".to_string()], &mut v);
@@ -7829,7 +7910,7 @@ workspace = true
             "struct Wrap<F = fn() -> std::sync::Mutex<u8>, const N: usize = { 1 }>(F);\n",
             "pub struct UccdFacade { w: Wrap }\n",
         );
-        let cleaned = preprocess_rust_source(newtype_src, true, true);
+        let cleaned = preprocess_rust_source(newtype_src, true, true).unwrap();
         let mut aliases = BTreeMap::new();
         collect_type_and_use_aliases(&cleaned, &mut aliases);
         let (_, violations) =
@@ -7917,14 +7998,16 @@ workspace = true
 
         let hygiene_non_attr = "#[clap(value_delimiter = '[')]\nfn f() { warn(warnings); }\n";
         assert_eq!(
-            scan_tools_hygiene_tokens(&preprocess_rust_source(hygiene_non_attr, true, true)),
+            scan_tools_hygiene_tokens(
+                &preprocess_rust_source(hygiene_non_attr, true, true).unwrap()
+            ),
             (false, false),
             "'[' inside #[clap(...)] must not leak attr_bracket_depth into following code"
         );
 
         let hygiene_attr = "#[clap(value_delimiter = '[')]\n#[warn(warnings)]\nfn f() {}\n";
         assert_eq!(
-            scan_tools_hygiene_tokens(&preprocess_rust_source(hygiene_attr, true, true)),
+            scan_tools_hygiene_tokens(&preprocess_rust_source(hygiene_attr, true, true).unwrap()),
             (false, true),
             "#[warn(warnings)] after #[clap(value_delimiter = '[')] must still be flagged"
         );
@@ -7932,7 +8015,7 @@ workspace = true
         let hygiene_close =
             "#[cfg_attr(all(), clap(value_delimiter = ']'), warn(warnings))]\nfn f() {}\n";
         assert_eq!(
-            scan_tools_hygiene_tokens(&preprocess_rust_source(hygiene_close, true, true)),
+            scan_tools_hygiene_tokens(&preprocess_rust_source(hygiene_close, true, true).unwrap()),
             (false, true),
             "']' inside attribute must not prematurely close attr_bracket_depth"
         );
@@ -7996,6 +8079,123 @@ workspace = true
             report.violations.windows(2).all(|w| w[0] < w[1]),
             "violations must be in deterministic sorted order, got: {:?}",
             report.violations
+        );
+    }
+    #[test]
+    fn r8_01_extract_default_type_params_skips_char_and_string_literals() {
+        let params =
+            extract_default_type_params("<const SEP: char = '>', T = std::sync::Mutex<u8>>");
+        assert_eq!(
+            params,
+            vec![("T".to_string(), "std::sync::Mutex<u8>".to_string())],
+            "char literal `'>'` in const generic default must not terminate `<...>` scan"
+        );
+
+        let params_comma_eq = extract_default_type_params(
+            "<const C: char = ',', const E: char = '=', T = std::sync::RwLock<u8>>",
+        );
+        assert_eq!(
+            params_comma_eq,
+            vec![("T".to_string(), "std::sync::RwLock<u8>".to_string())],
+            "char literals `','` and `'='` must not corrupt parameter splitting"
+        );
+
+        let struct_src = r#"
+pub struct UccdFacade<const SEP: char = '>', T = std::sync::Mutex<u8>> {
+    lock: T,
+}
+"#;
+        let violations = check_uccd_facade_struct("crates/uccd/src/facade.rs", struct_src)
+            .expect("UccdFacade should be detected");
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("forbidden business lock")),
+            "default Mutex<u8> after `const SEP: char = '>'` must be flagged, got: {violations:?}"
+        );
+
+        let alias_src = r#"
+type Sneaky<const SEP: char = '>', T = std::sync::RwLock<u8>> = T;
+pub struct UccdFacade {
+    lock: Sneaky,
+}
+"#;
+        let alias_violations = check_uccd_facade_struct("crates/uccd/src/alias.rs", alias_src)
+            .expect("UccdFacade should be detected");
+        assert!(
+            alias_violations
+                .iter()
+                .any(|v| v.contains("forbidden business lock")),
+            "aliased default RwLock<u8> after `const SEP: char = '>'` must be flagged, got: {alias_violations:?}"
+        );
+    }
+
+    #[test]
+    fn r1_01_preprocess_rust_source_invalid_rust_is_fail_closed() {
+        let invalid_rust =
+            "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\nfn broken( {\n";
+
+        let loc_err = count_non_test_loc(invalid_rust)
+            .expect_err("count_non_test_loc must fail closed on invalid Rust syntax");
+        assert!(!loc_err.is_empty());
+
+        let struct_violations = check_uccd_facade_struct("crates/uccd/src/broken.rs", invalid_rust)
+            .expect("check_uccd_facade_struct must return Some(violations) on parse error");
+        assert!(
+            struct_violations
+                .iter()
+                .any(|v| v.contains("failed parsing Rust source")),
+            "expected fail-closed parse violation, got: {struct_violations:?}"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("crates/ucc-daemon-core/src")).unwrap();
+        fs::write(root.join("crates/ucc-daemon-core/src/lib.rs"), invalid_rust).unwrap();
+        let loc_report = check_daemon_core_loc(root);
+        assert!(
+            !loc_report.passed
+                && loc_report
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("failed parsing Rust source")),
+            "check_daemon_core_loc must fail closed on invalid Rust, got: {:?}",
+            loc_report.violations
+        );
+
+        fs::create_dir_all(root.join("crates/uccd/src")).unwrap();
+        fs::write(root.join("crates/uccd/src/lib.rs"), invalid_rust).unwrap();
+        let facade_report = check_uccd_facade_complexity(root);
+        assert!(
+            !facade_report.passed
+                && facade_report
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("failed parsing Rust source")),
+            "check_uccd_facade_complexity must fail closed on invalid Rust, got: {:?}",
+            facade_report.violations
+        );
+
+        let wiring_report = run_wiring_check(root);
+        assert!(
+            wiring_report
+                .error
+                .iter()
+                .any(|e| e.contains("failed parsing Rust source")),
+            "run_wiring_check must record parse error on invalid Rust, got: {:?}",
+            wiring_report.error
+        );
+
+        let tools_file = root.join("tools/demo/src/lib.rs");
+        fs::create_dir_all(tools_file.parent().unwrap()).unwrap();
+        fs::write(&tools_file, invalid_rust).unwrap();
+        let mut tool_violations = Vec::new();
+        check_tools_rs_file(root, &tools_file, true, &mut tool_violations);
+        assert!(
+            tool_violations
+                .iter()
+                .any(|v| v.contains("failed parsing Rust source")),
+            "check_tools_rs_file must fail closed on invalid Rust, got: {tool_violations:?}"
         );
     }
 }

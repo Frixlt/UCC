@@ -505,9 +505,7 @@ fn deployment_install_rollback_and_checksum_verification() {
         .err()
         .expect("expected from_backup error");
     assert!(
-        rb_err.contains("already rolled back")
-            || rb_err.contains("rolled_back")
-            || rb_err.contains("rollback"),
+        rb_err.contains("already rolled back"),
         "expected already-rolled-back diagnostic, got: {rb_err}"
     );
 
@@ -945,7 +943,7 @@ fn parser_check_rejects_duplicate_json_keys_and_passes_on_repo() {
     );
     let err_wrong_meta = verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"wrong"}},"components":[]}"#).unwrap_err();
     assert!(
-        err_wrong_meta.contains("ucc-rusted") || err_wrong_meta.contains("metadata"),
+        err_wrong_meta.contains("metadata.component.name must be ucc-rusted"),
         "got: {err_wrong_meta}"
     );
 
@@ -1397,7 +1395,7 @@ fn desktop_transition_activate_rolls_back_on_restart_failure_and_poll_timeout() 
     t1.quiesce(&source).unwrap();
     let act_err = t1.activate(&prefs).unwrap_err();
     assert!(
-        act_err.contains("restart boom") || act_err.contains("restart"),
+        act_err.contains("restart boom"),
         "expected restart failure diagnostic, got: {act_err}"
     );
 

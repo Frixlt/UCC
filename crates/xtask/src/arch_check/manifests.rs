@@ -414,49 +414,63 @@ fn check_no_sim_deps_in_lock_content_with_forbidden(
     lock_content: &str,
     forbidden: &BTreeSet<String>,
 ) -> SimDepsLockReport {
-    let (mut scanned, mut violations) = (0usize, Vec::new());
-    let (mut in_pkg, mut cur_name, mut cur_ver) = (false, None::<String>, None::<String>);
-
-    let flush = |name: &mut Option<String>,
-                 ver: &mut Option<String>,
-                 n: &mut usize,
-                 out: &mut Vec<SimDepViolation>| {
-        if let Some(pkg_name) = name.take() {
-            *n += 1;
-            let version = ver.take().unwrap_or_default();
-            if forbidden.contains(&pkg_name) {
-                out.push(SimDepViolation {
-                    crate_name: pkg_name,
-                    version,
-                });
-            }
-        } else {
-            *ver = None;
+    let doc = match toml_edit::Document::parse(lock_content) {
+        Ok(doc) => doc,
+        Err(err) => {
+            return lock_err(
+                0,
+                Vec::new(),
+                format!("Failed to parse Cargo.lock as valid TOML: {err}"),
+            );
         }
     };
 
-    for (_, stmt) in combine_multiline_toml_statements(lock_content) {
-        if let Some(inner) = stmt.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
-            flush(&mut cur_name, &mut cur_ver, &mut scanned, &mut violations);
-            let segs = split_toml_key_segments(inner);
-            in_pkg = segs.len() == 1 && segs[0] == "package";
-            continue;
+    let (mut scanned, mut violations) = (0usize, Vec::new());
+    let mut record_pkg = |name: &str, version: &str| {
+        scanned += 1;
+        if forbidden.contains(name) {
+            violations.push(SimDepViolation {
+                crate_name: name.to_string(),
+                version: version.to_string(),
+            });
         }
-        if stmt.starts_with('[') && stmt.ends_with(']') {
-            flush(&mut cur_name, &mut cur_ver, &mut scanned, &mut violations);
-            in_pkg = false;
-            continue;
+    };
+
+    match doc.get("package") {
+        Some(toml_edit::Item::ArrayOfTables(packages)) => {
+            for table in packages.iter() {
+                if let Some(name) = table.get("name").and_then(|item| item.as_str()) {
+                    let version = table
+                        .get("version")
+                        .and_then(|item| item.as_str())
+                        .unwrap_or_default();
+                    record_pkg(name, version);
+                }
+            }
         }
-        if !in_pkg {
-            continue;
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(packages))) => {
+            for val in packages.iter() {
+                if let Some(table) = val.as_inline_table() {
+                    if let Some(name) = table.get("name").and_then(|v| v.as_str()) {
+                        let version = table
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        record_pkg(name, version);
+                    }
+                }
+            }
         }
-        if let Some(v) = parse_toml_string_field(&stmt, "name") {
-            cur_name = Some(v);
-        } else if let Some(v) = parse_toml_string_field(&stmt, "version") {
-            cur_ver = Some(v);
+        Some(_) => {
+            return lock_err(
+                0,
+                Vec::new(),
+                "Invalid `package` entry in Cargo.lock (expected [[package]] array of tables)"
+                    .to_string(),
+            );
         }
+        None => {}
     }
-    flush(&mut cur_name, &mut cur_ver, &mut scanned, &mut violations);
 
     let error = (scanned == 0).then(|| "No [[package]] entries found in Cargo.lock".to_string());
     SimDepsLockReport {
@@ -485,7 +499,9 @@ fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<String>, String>
     for m in manifests {
         let content = crate::read_regular_to_string_nofollow(&m)
             .map_err(|e| format!("Failed to read {}: {e}", m.display()))?;
-        if let Some(name) = extract_package_name_from_toml(&content) {
+        if let Some(name) = extract_package_name_from_toml(&content)
+            .map_err(|e| format!("Failed to parse {}: {e}", m.display()))?
+        {
             names.insert(name);
         }
     }
@@ -517,138 +533,26 @@ fn collect_cargo_tomls(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Resu
     Ok(())
 }
 
-fn extract_package_name_from_toml(content: &str) -> Option<String> {
-    let (mut in_root, mut in_pkg) = (true, false);
-    for (_, stmt) in combine_multiline_toml_statements(content) {
-        if stmt.starts_with('[') && stmt.ends_with(']') {
-            let segs = split_toml_key_segments(stmt.trim_matches(|c| c == '[' || c == ']'));
-            in_root = false;
-            in_pkg = segs.len() == 1 && segs[0] == "package";
-            continue;
-        }
-        if let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') {
-            let segs = split_toml_key_segments(lhs);
-            if (in_pkg && segs.len() == 1 && segs[0] == "name")
-                || (in_root && segs.len() == 2 && segs[0] == "package" && segs[1] == "name")
-            {
-                return crate::phase3_check::parse_toml_string_literal(rhs);
-            }
-            if in_root && segs.len() == 1 && segs[0] == "package" {
-                if let Some(inner) = rhs
-                    .trim()
-                    .strip_prefix('{')
-                    .and_then(|s| s.strip_suffix('}'))
-                {
-                    for part in split_top_level_commas(inner) {
-                        if let Some(val) = parse_toml_string_field(part, "name") {
-                            return Some(val);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+fn extract_package_name_from_toml(content: &str) -> Result<Option<String>, String> {
+    let doc = toml_edit::Document::parse(content)
+        .map_err(|e| format!("invalid TOML in manifest: {e}"))?;
+    let name = doc
+        .get("package")
+        .and_then(|item| item.as_table_like())
+        .and_then(|table| table.get("name"))
+        .and_then(|item| item.as_str())
+        .map(ToString::to_string);
+    Ok(name)
 }
 
 // ----------------------------------------------------------------------------
 // Compact TOML and workspace glob helpers (shared with lib.rs / phase3_check)
 // ----------------------------------------------------------------------------
 
-pub(crate) fn parse_toml_string_field(stmt: &str, key: &str) -> Option<String> {
-    let (lhs, rhs) = split_once_outside_quotes(stmt, '=')?;
-    let segs = split_toml_key_segments(lhs);
-    (segs.len() == 1 && segs[0] == key)
-        .then(|| crate::phase3_check::parse_toml_string_literal(rhs))
-        .flatten()
-}
-
-pub(super) fn parse_workspace_array_from_toml(content: &str, key: &str) -> Vec<String> {
-    let (mut in_root, mut in_ws, mut out) = (true, false, Vec::new());
-    for (_, stmt) in combine_multiline_toml_statements(content) {
-        if stmt.starts_with('[') && stmt.ends_with(']') {
-            let segs = split_toml_key_segments(stmt.trim_matches(|c| c == '[' || c == ']'));
-            in_root = false;
-            in_ws = segs.len() == 1 && segs[0] == "workspace";
-            continue;
-        }
-        if let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') {
-            let segs = split_toml_key_segments(lhs);
-            let matched = (in_ws && segs.len() == 1 && segs[0] == key)
-                || (in_root && segs.len() == 2 && segs[0] == "workspace" && segs[1] == key);
-            if matched {
-                if let Some(arr) = rhs
-                    .trim()
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                {
-                    for item in split_top_level_commas(arr) {
-                        if let Some(s) = crate::phase3_check::parse_toml_string_literal(item) {
-                            out.push(s);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn step_quote(quote: &mut Option<char>, esc: &mut bool, ch: char) -> bool {
-    if let Some(q) = *quote {
-        if *esc {
-            *esc = false;
-        } else if q == '"' && ch == '\\' {
-            *esc = true;
-        } else if ch == q {
-            *quote = None;
-        }
-        return true;
-    }
-    if ch == '"' || ch == '\'' {
-        *quote = Some(ch);
-        return true;
-    }
-    false
-}
-
 pub(crate) fn split_toml_key_segments(key_path: &str) -> Vec<String> {
-    let (mut segs, mut cur, mut quote, mut esc, mut saw_q) =
-        (Vec::new(), String::new(), None, false, false);
-    for ch in key_path.chars() {
-        let (was_q, was_esc) = (quote.is_some(), esc);
-        if step_quote(&mut quote, &mut esc, ch) {
-            saw_q = true;
-            if was_q && (was_esc || (!esc && quote.is_some())) {
-                cur.push(ch);
-            }
-            continue;
-        }
-        if ch == '.' {
-            let seg = if saw_q {
-                cur.clone()
-            } else {
-                cur.trim().to_string()
-            };
-            if !saw_q && seg.is_empty() {
-                return Vec::new();
-            }
-            segs.push(seg);
-            cur.clear();
-            saw_q = false;
-        } else if !ch.is_whitespace() || (!saw_q && !cur.is_empty()) {
-            cur.push(ch);
-        }
-    }
-    if quote.is_some() {
-        return Vec::new();
-    }
-    let seg = if saw_q { cur } else { cur.trim().to_string() };
-    if !saw_q && seg.is_empty() {
-        return Vec::new();
-    }
-    segs.push(seg);
-    segs
+    toml_edit::Key::parse(key_path)
+        .map(|keys| keys.into_iter().map(|k| k.get().to_string()).collect())
+        .unwrap_or_default()
 }
 
 fn skip_toml_string(s: &str, i: usize) -> Option<usize> {
@@ -699,33 +603,6 @@ pub(crate) fn split_once_outside_quotes(s: &str, delim: char) -> Option<(&str, &
     None
 }
 
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let (mut parts, mut start, mut depth, mut i) = (Vec::new(), 0usize, 0usize, 0usize);
-    let bytes = s.as_bytes();
-    while i < bytes.len() {
-        if let Some(next_i) = skip_toml_string(s, i) {
-            i = next_i;
-            continue;
-        }
-        match bytes[i] {
-            b'[' | b'{' => depth += 1,
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                if !s[start..i].trim().is_empty() {
-                    parts.push(s[start..i].trim());
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += s[i..].chars().next().map_or(1, char::len_utf8);
-    }
-    if !s[start..].trim().is_empty() {
-        parts.push(s[start..].trim());
-    }
-    parts
-}
-
 pub(crate) fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
     let (mut out, mut acc, mut start_line, mut brk, mut brc) =
         (Vec::new(), String::new(), 0, 0isize, 0isize);
@@ -756,12 +633,34 @@ pub(crate) fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, St
     out
 }
 
+fn normalize_glob_segments<'a>(segs: &[&'a str]) -> Result<Vec<&'a str>, String> {
+    let mut normalized: Vec<&'a str> = Vec::with_capacity(segs.len());
+    for &seg in segs {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".."
+            || seg.contains('/')
+            || seg.contains('\\')
+            || has_forbidden_path_components(Path::new(seg))
+        {
+            return Err(format!("invalid workspace glob segment `{seg}`"));
+        }
+        if seg == "**" && normalized.last().copied() == Some("**") {
+            continue;
+        }
+        normalized.push(seg);
+    }
+    Ok(normalized)
+}
+
 pub(crate) fn expand_workspace_member_pattern(
     base: &Path,
     segs: &[&str],
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    expand_workspace_pattern_inner(base, segs, true, 0, out)
+    let normalized = normalize_glob_segments(segs)?;
+    expand_workspace_pattern_inner(base, &normalized, true, 0, out)
 }
 
 pub(crate) fn expand_workspace_exclude_pattern(
@@ -769,18 +668,22 @@ pub(crate) fn expand_workspace_exclude_pattern(
     segs: &[&str],
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    expand_workspace_pattern_inner(base, segs, false, 0, out)
+    let normalized = normalize_glob_segments(segs)?;
+    expand_workspace_pattern_inner(base, &normalized, false, 0, out)
 }
 
 fn expand_workspace_pattern_inner(
     cur: &Path,
-    segs: &[&str],
+    mut segs: &[&str],
     require_cargo_toml: bool,
     depth: usize,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     if depth > 24 {
         return Err(format!("workspace glob too deep under {}", cur.display()));
+    }
+    while segs.len() >= 2 && segs[0] == "**" && segs[1] == "**" {
+        segs = &segs[1..];
     }
     let Some((&head, rest)) = segs.split_first() else {
         if check_dir_not_symlink(cur)?
@@ -790,6 +693,16 @@ fn expand_workspace_pattern_inner(
         }
         return Ok(());
     };
+    if head.is_empty() || head == "." {
+        return expand_workspace_pattern_inner(cur, rest, require_cargo_toml, depth + 1, out);
+    }
+    if head == ".."
+        || head.contains('/')
+        || head.contains('\\')
+        || has_forbidden_path_components(Path::new(head))
+    {
+        return Err(format!("invalid workspace glob segment `{head}`"));
+    }
     if head == "**" || head.contains(['*', '?', '[']) {
         if head == "**" {
             expand_workspace_pattern_inner(cur, rest, require_cargo_toml, depth + 1, out)?;
@@ -825,4 +738,142 @@ fn expand_workspace_pattern_inner(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r4_01_lock_check_catches_multiline_triple_quoted_and_unicode_escaped_sim_deps() {
+        let ml_dq = concat!(
+            "[[package]]\n",
+            "name = \"\"\"\nproptest\"\"\"\n",
+            "version = \"1.5.0\"\n",
+        );
+        let rep = check_no_sim_deps_in_lock_content(ml_dq);
+        assert!(
+            !rep.passed,
+            "multiline basic string proptest must be caught: {rep:?}"
+        );
+        assert_eq!(rep.packages_scanned, 1);
+        assert_eq!(rep.violations.len(), 1);
+        assert_eq!(rep.violations[0].crate_name, "proptest");
+
+        let ml_sq = "[[package]]\nname = '''\nloom'''\nversion = '''0.7.0'''\n";
+        let rep_sq = check_no_sim_deps_in_lock_content(ml_sq);
+        assert!(
+            !rep_sq.passed,
+            "multiline literal string loom must be caught: {rep_sq:?}"
+        );
+        assert_eq!(rep_sq.violations.len(), 1);
+        assert_eq!(rep_sq.violations[0].crate_name, "loom");
+
+        let unicode_esc = concat!(
+            "[[\"\\u0070ackage\"]]\n",
+            "\"\\u006eame\" = \"\\u0070roptest\"\n",
+            "\"\\U00000076ersion\" = \"1.5.0\"\n",
+        );
+        let rep_u = check_no_sim_deps_in_lock_content(unicode_esc);
+        assert!(
+            !rep_u.passed,
+            "unicode-escaped key/value must be caught: {rep_u:?}"
+        );
+        assert_eq!(rep_u.violations.len(), 1);
+        assert_eq!(rep_u.violations[0].crate_name, "proptest");
+
+        let inline_arr = "package = [{ name = \"stateright\", version = \"0.30.0\" }]\n";
+        let rep_inline = check_no_sim_deps_in_lock_content(inline_arr);
+        assert!(
+            !rep_inline.passed,
+            "inline table array must be caught: {rep_inline:?}"
+        );
+        assert_eq!(rep_inline.violations.len(), 1);
+        assert_eq!(rep_inline.violations[0].crate_name, "stateright");
+
+        let malformed = "[[package]\nname = \"ucc-core\"\n";
+        let rep_bad = check_no_sim_deps_in_lock_content(malformed);
+        assert!(
+            !rep_bad.passed,
+            "malformed Cargo.lock TOML must fail closed"
+        );
+        assert!(rep_bad.error.is_some());
+    }
+
+    #[test]
+    fn r4_02_split_toml_key_segments_decodes_unicode_escapes_and_rejects_invalid() {
+        assert_eq!(split_toml_key_segments(r#""\u006eame""#), vec!["name"]);
+        assert_eq!(
+            split_toml_key_segments(r#""\U00000070ackage"."\u006eame""#),
+            vec!["package", "name"]
+        );
+        assert_eq!(
+            split_toml_key_segments(r#"workspace . "package""#),
+            vec!["workspace", "package"]
+        );
+        assert!(split_toml_key_segments(".invalid..key").is_empty());
+    }
+
+    #[test]
+    fn r4_02_discover_tools_package_names_handles_multiline_and_unicode_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool_dir = tmp.path().join("tools/sim-tool");
+        fs::create_dir_all(&tool_dir).unwrap();
+        fs::write(
+            tool_dir.join("Cargo.toml"),
+            concat!(
+                "[\"\\u0070ackage\"]\n",
+                "\"\\u006eame\" = \"\"\"\nsim-hidden\"\"\"\n",
+                "version = \"0.1.0\"\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("Cargo.lock"),
+            "[[package]]\nname = \"sim-hidden\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let rep = check_no_sim_deps_in_prod_lock(tmp.path());
+        assert!(
+            !rep.passed,
+            "dynamically discovered tool crate must be blocked: {rep:?}"
+        );
+        assert_eq!(rep.violations.len(), 1);
+        assert_eq!(rep.violations[0].crate_name, "sim-hidden");
+    }
+
+    #[test]
+    fn r4_03_expand_workspace_pattern_collapses_double_stars_and_validates_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("crates/nested/demo");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(
+            target.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let mut segs = vec!["**"; 30];
+        segs.push("demo");
+        let mut out = Vec::new();
+        expand_workspace_member_pattern(tmp.path(), &segs, &mut out)
+            .expect("collapsed ** must not hit depth limit");
+        assert_eq!(out, vec![target]);
+
+        for bad in [
+            vec!["crates", "..", "etc"],
+            vec!["/etc"],
+            vec!["crates/a"],
+            vec!["crates\\a"],
+        ] {
+            let mut bad_out = Vec::new();
+            let err = expand_workspace_member_pattern(tmp.path(), &bad, &mut bad_out)
+                .expect_err("forbidden glob segment must be rejected");
+            assert!(
+                err.contains("invalid workspace glob segment"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
 }

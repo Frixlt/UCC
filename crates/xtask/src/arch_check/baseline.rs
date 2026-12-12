@@ -3,24 +3,19 @@
 //! Performance baseline (`specs/perf-baseline-v1.0.json`) and workspace crate
 //! count invariant validation (`baseline-check`).
 
-use super::manifests::{
-    expand_workspace_exclude_pattern, expand_workspace_member_pattern,
-    has_forbidden_path_components, parse_workspace_array_from_toml,
-};
 use super::{
-    check_file_not_symlink, check_path_no_symlinks, BaselineCheckReport, MIN_WORKSPACE_CRATES,
-    PERF_BASELINE_SPEC_REL_PATH, VERSIONED_MANIFEST_REL_PATHS,
+    check_path_no_symlinks, BaselineCheckReport, MIN_WORKSPACE_CRATES, PERF_BASELINE_SPEC_REL_PATH,
+    VERSIONED_MANIFEST_REL_PATHS,
 };
 use serde_json::Value;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Validates `specs/perf-baseline-v1.0.json` schema and core repository invariants.
 pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
     let mut errors = Vec::new();
     let spec_path = repo_root.join(PERF_BASELINE_SPEC_REL_PATH);
 
-    let workspace_crates = match count_workspace_crates(&repo_root.join("Cargo.toml")) {
+    let workspace_crates = match count_workspace_crates(repo_root) {
         Ok(n) => {
             if n < MIN_WORKSPACE_CRATES {
                 errors.push(format!(
@@ -125,63 +120,8 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
     }
 }
 
-fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
-    if !check_file_not_symlink(cargo_toml_path)? {
-        return Err(format!("Missing {}", cargo_toml_path.display()));
-    }
-    let raw = crate::read_regular_to_string_nofollow(cargo_toml_path)
-        .map_err(|e| format!("Failed reading {}: {e}", cargo_toml_path.display()))?;
-    let ws_root = cargo_toml_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let canon = |p: PathBuf| fs::canonicalize(&p).unwrap_or(p);
-
-    let mut excluded = Vec::new();
-    for entry in parse_workspace_array_from_toml(&raw, "exclude") {
-        let norm = entry.replace('\\', "/");
-        if has_forbidden_path_components(Path::new(&norm)) {
-            return Err(format!("invalid workspace exclude path `{entry}`"));
-        }
-        let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-        if !segs.is_empty() {
-            expand_workspace_exclude_pattern(ws_root, &segs, &mut excluded)?;
-        }
-    }
-    let excluded: Vec<PathBuf> = excluded.into_iter().map(canon).collect();
-
-    let mut canonical = Vec::new();
-    for entry in parse_workspace_array_from_toml(&raw, "members") {
-        let norm = entry.replace('\\', "/");
-        if has_forbidden_path_components(Path::new(&norm)) {
-            return Err(format!("invalid workspace members path `{entry}`"));
-        }
-        let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-        if segs.is_empty() {
-            continue;
-        }
-        let is_glob = entry.contains(['*', '?', '[']);
-        let mut matched = Vec::new();
-        expand_workspace_member_pattern(ws_root, &segs, &mut matched)?;
-        for dir in matched {
-            let c = canon(dir);
-            let is_excluded = excluded.iter().any(|ex| c.starts_with(ex));
-            if is_glob {
-                if !is_excluded {
-                    canonical.push(c);
-                }
-            } else if is_excluded {
-                return Err(format!(
-                    "explicit workspace member `{entry}` is also excluded by `[workspace] exclude`"
-                ));
-            } else {
-                canonical.push(c);
-            }
-        }
-    }
-    canonical.sort();
-    canonical.dedup();
-    Ok(canonical.len())
+fn count_workspace_crates(workspace_root: &Path) -> Result<usize, String> {
+    crate::resolve_workspace_member_dirs(workspace_root).map(|members| members.len())
 }
 
 /// Validates all required fields of `specs/perf-baseline-v1.0.json`.
@@ -346,5 +286,54 @@ fn validate_workspace_counts(root: &serde_json::Map<String, Value>, errors: &mut
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn r10_02_count_workspace_crates_excludes_explicit_members_and_fails_on_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("crates/a")).unwrap();
+        fs::create_dir_all(root.join("crates/b")).unwrap();
+        fs::write(
+            root.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/b/Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        // Explicit member excluded by `[workspace] exclude` must be excluded cleanly.
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nexclude = [\"crates/b\"]\n",
+        )
+        .unwrap();
+        assert_eq!(count_workspace_crates(root).unwrap(), 1);
+
+        // Missing explicit member must fail closed.
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\", \"crates/missing\"]\n",
+        )
+        .unwrap();
+        assert!(count_workspace_crates(root).is_err());
+
+        // Explicit member directory without Cargo.toml must fail closed.
+        fs::create_dir_all(root.join("crates/no_manifest")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\", \"crates/no_manifest\"]\n",
+        )
+        .unwrap();
+        assert!(count_workspace_crates(root).is_err());
     }
 }

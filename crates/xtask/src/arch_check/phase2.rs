@@ -12,7 +12,10 @@ use syn::{
     Attribute, Expr, ExprStruct, FnArg, Item, ItemConst, ItemFn, ItemMod, Lit, Pat, Stmt, UseTree,
 };
 
-use super::rust_ast::{has_cfg_test_attr, item_attrs};
+use super::rust_ast::{
+    expr_is_cfg_test, has_cfg_test_attr, impl_item_attrs, item_attrs, stmt_is_cfg_test,
+    trait_item_attrs,
+};
 use super::{
     check_existing_ancestors_no_symlinks, check_path_no_symlinks, Phase2GateReport,
     KERNEL_VALIDATION_REL_PATH, SAFETY_CONTRACT_SRC_REL_PATH, SPEC_GEN_MANIFEST_REL_PATH,
@@ -159,7 +162,13 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
 
     let mut bounds = KernelSafetyBounds::default();
     let (mut saw_min, mut saw_max) = (false, false);
+    let mut violations = Vec::new();
     for path in &rs_files {
+        let rel = path
+            .strip_prefix(repo_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
         let csrc = match crate::read_regular_to_string_nofollow(path) {
             Ok(s) => s,
             Err(e) => {
@@ -176,8 +185,9 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
             );
         };
         {
-            let mut v = ContractBoundsVisitor::default();
+            let mut v = ContractBoundsVisitor::new(&rel);
             v.visit_file(&file);
+            violations.extend(v.unresolved);
             for (name, val) in v.consts {
                 match name.as_str() {
                     "MAX_PWUP_LEVEL" => bounds.max_pwup_level = bounds.max_pwup_level.min(val),
@@ -211,8 +221,6 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
             }
         }
     }
-
-    let mut violations = Vec::new();
     if !saw_min {
         violations.push(format!(
             "{SAFETY_CONTRACT_SRC_REL_PATH}: missing `deadman_min_ms`/`MIN_DEADMAN_MS`"
@@ -284,34 +292,123 @@ fn eval_u64_lit(expr: &Expr) -> Option<u64> {
     }
 }
 
-#[derive(Default)]
-struct ContractBoundsVisitor {
+fn is_contract_bound_const(name: &str) -> bool {
+    matches!(
+        name,
+        "MAX_PWUP_LEVEL"
+            | "MAX_PWBT_EIGHTH_WATTS"
+            | "MAX_PWDB_EIGHTH_WATTS"
+            | "MAX_FAN_DUTY_RAW"
+            | "MAX_DEADMAN_MS"
+            | "MIN_DEADMAN_MS"
+    )
+}
+
+struct ContractBoundsVisitor<'a> {
+    rel: &'a str,
     consts: Vec<(String, u64)>,
     deadman_min_fields: Vec<u64>,
     deadman_max_fields: Vec<u64>,
+    unresolved: Vec<String>,
 }
 
-impl<'ast> Visit<'ast> for ContractBoundsVisitor {
+impl<'a> ContractBoundsVisitor<'a> {
+    fn new(rel: &'a str) -> Self {
+        Self {
+            rel,
+            consts: Vec::new(),
+            deadman_min_fields: Vec::new(),
+            deadman_max_fields: Vec::new(),
+            unresolved: Vec::new(),
+        }
+    }
+
+    fn record_bound_const(&mut self, name: String, expr: &Expr) {
+        if !is_contract_bound_const(&name) {
+            return;
+        }
+        match eval_u64_lit(expr) {
+            Some(v) => self.consts.push((name, v)),
+            None => self.unresolved.push(format!(
+                "{}: non-literal or unresolvable safety-contract bound constant `{name}`",
+                self.rel
+            )),
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ContractBoundsVisitor<'_> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        if !has_cfg_test_attr(&file.attrs) {
+            visit::visit_file(self, file);
+        }
+    }
     fn visit_item(&mut self, item: &'ast Item) {
         if !has_cfg_test_attr(item_attrs(item)) {
             visit::visit_item(self, item);
         }
     }
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if !has_cfg_test_attr(impl_item_attrs(item)) {
+            visit::visit_impl_item(self, item);
+        }
+    }
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if !has_cfg_test_attr(trait_item_attrs(item)) {
+            visit::visit_trait_item(self, item);
+        }
+    }
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if !stmt_is_cfg_test(stmt) {
+            visit::visit_stmt(self, stmt);
+        }
+    }
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if !has_cfg_test_attr(&arm.attrs) {
+            visit::visit_arm(self, arm);
+        }
+    }
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if !expr_is_cfg_test(expr) {
+            visit::visit_expr(self, expr);
+        }
+    }
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        if !has_cfg_test_attr(&fv.attrs) {
+            visit::visit_field_value(self, fv);
+        }
+    }
     fn visit_item_const(&mut self, item: &'ast ItemConst) {
         if !has_cfg_test_attr(&item.attrs) {
-            if let Some(v) = eval_u64_lit(&item.expr) {
-                self.consts.push((item.ident.to_string(), v));
-            }
+            self.record_bound_const(item.ident.to_string(), &item.expr);
+        }
+    }
+    fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+        if !has_cfg_test_attr(&item.attrs) {
+            self.record_bound_const(item.ident.to_string(), &item.expr);
         }
     }
     fn visit_expr_struct(&mut self, es: &'ast ExprStruct) {
         for f in &es.fields {
+            if has_cfg_test_attr(&f.attrs) {
+                continue;
+            }
             if let syn::Member::Named(id) = &f.member {
-                if let Some(v) = eval_u64_lit(&f.expr) {
-                    if id == "deadman_min_ms" {
-                        self.deadman_min_fields.push(v);
-                    } else if id == "deadman_max_ms" {
-                        self.deadman_max_fields.push(v);
+                if id == "deadman_min_ms" {
+                    match eval_u64_lit(&f.expr) {
+                        Some(v) => self.deadman_min_fields.push(v),
+                        None => self.unresolved.push(format!(
+                            "{}: non-literal or unresolvable safety-contract field `deadman_min_ms`",
+                            self.rel
+                        )),
+                    }
+                } else if id == "deadman_max_ms" {
+                    match eval_u64_lit(&f.expr) {
+                        Some(v) => self.deadman_max_fields.push(v),
+                        None => self.unresolved.push(format!(
+                            "{}: non-literal or unresolvable safety-contract field `deadman_max_ms`",
+                            self.rel
+                        )),
                     }
                 }
             }
@@ -463,6 +560,13 @@ fn validate_kernel_validation_source(
                 if allow_ssot && gen_reexports.contains(name) {
                     violations.push(format!("{rel_path}: duplicate safety constant `{name}`"));
                 }
+                if let Some(&gen_val) = gen_vals.and_then(|v| v.get(name)) {
+                    if actual != gen_val {
+                        violations.push(format!(
+                            "{rel_path}: local safety constant `{name}` ({actual}) diverges from `{VALIDATION_GEN_REL_PATH}` ({gen_val})"
+                        ));
+                    }
+                }
                 if let Some(min_v) = min_allowed {
                     if actual < min_v {
                         violations.push(format!(
@@ -501,6 +605,13 @@ fn validate_kernel_validation_source(
                 violations.push(format!(
                     "{rel_path}: duplicate `UWCC_DEADMAN_DEFAULT_MS` (re-exported and locally defined)"
                 ));
+            }
+            if let Some(&gen_val) = gen_vals.and_then(|v| v.get("UWCC_DEADMAN_DEFAULT_MS")) {
+                if *d != gen_val {
+                    violations.push(format!(
+                        "{rel_path}: local safety constant `UWCC_DEADMAN_DEFAULT_MS` ({d}) diverges from `{VALIDATION_GEN_REL_PATH}` ({gen_val})"
+                    ));
+                }
             }
             extracted.insert("UWCC_DEADMAN_DEFAULT_MS".to_string(), *d);
             eff_default = Some(*d);
@@ -681,6 +792,12 @@ fn validate_ec_write_clear_mask_fn(
     let (mut found_07c5, mut found_07b9) = (false, false);
     let (mut seen_07c5, mut seen_07b9) = (false, false);
     for arm in &em.arms {
+        if arm.attrs.iter().any(attr_is_cfg_or_cfg_attr) {
+            violations.push(format!(
+                "{rel_path}: `{fn_name}` match arms must not use `#[cfg]` or `#[cfg_attr]` attributes"
+            ));
+            continue;
+        }
         if arm.guard.is_some() {
             violations.push(format!(
                 "{rel_path}: `{fn_name}` match arms must not use guards"
@@ -738,5 +855,169 @@ fn collect_pat_u64s(pat: &Pat, out: &mut Vec<u64>) -> bool {
         Pat::Or(po) => po.cases.iter().all(|c| collect_pat_u64s(c, out)),
         Pat::Paren(pp) => collect_pat_u64s(&pp.pat, out),
         _ => false,
+    }
+}
+
+fn attr_is_cfg_or_cfg_attr(attr: &Attribute) -> bool {
+    attr.path()
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "cfg" || s.ident == "cfg_attr")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn sample_consts() -> &'static str {
+        r#"
+pub(crate) const UWCC_SMRW_MAX_LEN: u16 = 64;
+pub(crate) const UWCC_SMRW_TABLE_LIMIT: u16 = 0x0100;
+pub(crate) const UWCC_PWUP_MAX_LEVEL: u32 = 7;
+pub(crate) const UWCC_PWBT_MAX_WATTS: u32 = 2400;
+pub(crate) const UWCC_PWDB_MAX_WATTS: u32 = 800;
+pub(crate) const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;
+pub(crate) const UWCC_DEADMAN_MIN_MS: u32 = 5000;
+pub(crate) const UWCC_DEADMAN_MAX_MS: u32 = 30000;
+pub(crate) const UWCC_DEADMAN_DEFAULT_MS: u32 = 15000;
+pub(crate) const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1000000;
+pub(crate) const EC_READ_ADDR_MIN: u16 = 0x0400;
+pub(crate) const EC_READ_ADDR_MAX: u16 = 0x18FF;
+pub(crate) const UWCC_MUX_MODE_MIN: u32 = 1;
+pub(crate) const UWCC_MUX_MODE_MAX: u32 = 4;
+"#
+    }
+
+    #[test]
+    fn clear_mask_rejects_cfg_and_cfg_attr_arms() {
+        let cfg_test_arm = format!(
+            "{}
+pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{ match addr {{ #[cfg(test)] 0x07C5 => 0x10, 0x07B9 => 0x80, _ => 0x00 }} }}
+",
+            sample_consts()
+        );
+        let errs = validate_kernel_validation_content(&cfg_test_arm, KernelSafetyBounds::default());
+        assert!(
+            errs.iter().any(|e| e.contains("#[cfg]")),
+            "expected cfg arm rejection, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("missing required `0x07C5 => 0x10`")),
+            "expected 0x07C5 arm not to be counted, got: {errs:?}"
+        );
+
+        let cfg_any_arm = format!(
+            "{}
+pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{ match addr {{ #[cfg(any())] 0x07C5 => 0x10, #[cfg_attr(all(), allow(dead_code))] 0x07B9 => 0x80, _ => 0x00 }} }}
+",
+            sample_consts()
+        );
+        let errs2 = validate_kernel_validation_content(&cfg_any_arm, KernelSafetyBounds::default());
+        assert!(errs2.iter().any(|e| e.contains("#[cfg]")), "{errs2:?}");
+        assert!(
+            errs2
+                .iter()
+                .any(|e| e.contains("missing required `0x07B9 => 0x80`")),
+            "{errs2:?}"
+        );
+    }
+
+    #[test]
+    fn local_validation_consts_diverging_from_validation_gen_are_rejected() {
+        let gen_src = format!(
+            "{}
+pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {{ match addr {{ 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 }} }}
+",
+            sample_consts()
+        );
+        let (_, gen_vals) = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &gen_src,
+            KernelSafetyBounds::default(),
+            None,
+        );
+        let diverged_val_src = sample_consts().replace(
+            "pub(crate) const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;",
+            "pub(crate) const UWCC_FAN_DUTY_MAX_RAW: u8 = 180;",
+        ) + "
+pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 { super::validation_gen::ec_write_clear_mask_gen(addr) }
+";
+
+        let (errs, _) = validate_kernel_validation_source(
+            KERNEL_VALIDATION_REL_PATH,
+            "ec_write_clear_mask",
+            &diverged_val_src,
+            KernelSafetyBounds::default(),
+            Some(&gen_vals),
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("UWCC_FAN_DUTY_MAX_RAW") && e.contains("diverges")),
+            "expected divergence violation, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn contract_bounds_visitor_fails_closed_on_non_literal_and_filters_cfg_test() {
+        let tmp = TempDir::new().unwrap();
+        let gen_src = format!(
+            "{}
+pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {{ match addr {{ 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 }} }}
+",
+            sample_consts()
+        );
+        let val_src = format!(
+            "{}
+pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{ super::validation_gen::ec_write_clear_mask_gen(addr) }}
+",
+            sample_consts()
+        );
+        fs::create_dir_all(tmp.path().join("kernel/uwcc-rs/src")).unwrap();
+        fs::write(tmp.path().join(VALIDATION_GEN_REL_PATH), &gen_src).unwrap();
+        fs::write(tmp.path().join(KERNEL_VALIDATION_REL_PATH), &val_src).unwrap();
+        fs::create_dir_all(tmp.path().join(SAFETY_CONTRACT_SRC_REL_PATH)).unwrap();
+
+        // Non-literal MAX_PWUP_LEVEL must fail closed, while #[cfg(test)] non-literal is ignored.
+        let contract_bad = r#"
+            pub const MAX_PWUP_LEVEL: u64 = compute_pwup();
+            pub struct Limits { pub deadman_min_ms: u32, pub deadman_max_ms: u32 }
+            pub fn limits() -> Limits { Limits { deadman_min_ms: 5_000, deadman_max_ms: 30_000 } }
+        "#;
+        fs::write(
+            tmp.path().join(SAFETY_CONTRACT_SRC_REL_PATH).join("lib.rs"),
+            contract_bad,
+        )
+        .unwrap();
+        let rep_bad = check_kernel_validation_bounds(tmp.path());
+        assert!(!rep_bad.passed, "{rep_bad:?}");
+        assert!(
+            rep_bad
+                .violations
+                .iter()
+                .any(|v| v.contains("MAX_PWUP_LEVEL")),
+            "{rep_bad:?}"
+        );
+
+        let contract_ok = r#"
+            pub struct Limits { pub deadman_min_ms: u32, pub deadman_max_ms: u32 }
+            pub fn limits() -> Limits {
+                #[cfg(test)]
+                {
+                    const MAX_PWUP_LEVEL: u64 = compute_pwup();
+                    let _ = Limits { deadman_min_ms: foo(), deadman_max_ms: bar() };
+                }
+                Limits { deadman_min_ms: 5_000, deadman_max_ms: 30_000 }
+            }
+        "#;
+        fs::write(
+            tmp.path().join(SAFETY_CONTRACT_SRC_REL_PATH).join("lib.rs"),
+            contract_ok,
+        )
+        .unwrap();
+        let rep_ok = check_kernel_validation_bounds(tmp.path());
+        assert!(rep_ok.passed, "{rep_ok:?}");
     }
 }

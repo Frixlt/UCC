@@ -19,11 +19,189 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn strip_inline_hash_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        // Preserve GitHub Actions expressions `${{ ... }}`.
+        if b == b'$' && i + 2 < bytes.len() && bytes[i + 1] == b'{' && bytes[i + 2] == b'{' {
+            if let Some(rel_close) = find_gh_expr_close(&line[i + 3..]) {
+                i = i + 3 + rel_close + 2;
+                continue;
+            }
+        }
+        // Preserve shell parameter expansions `${...}` (e.g. `${GITHUB_REF_NAME#v}`, `${#arr[@]}`).
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let mut pdepth = 1usize;
+            i += 2;
+            while i < bytes.len() && pdepth > 0 {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'{' {
+                    pdepth += 1;
+                } else if bytes[i] == b'}' {
+                    pdepth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
+                return &line[..i];
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn strip_shell_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let mut pdepth = 1usize;
+            i += 2;
+            while i < bytes.len() && pdepth > 0 {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'{' {
+                    pdepth += 1;
+                } else if bytes[i] == b'}' {
+                    pdepth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'#' if i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b')'
+                ) =>
+            {
+                return &line[..i];
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
 fn filter_hash_comment_lines(text: &str) -> String {
     text.lines()
         .filter(|line| !line.trim_start().starts_with('#'))
+        .map(|line| strip_inline_hash_comment(line).trim_end())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn extract_yaml_job_steps(job_block: &str) -> Vec<String> {
+    let mut steps = Vec::new();
+    let mut steps_indent: Option<usize> = None;
+    let mut item_indent: Option<usize> = None;
+    let mut current: Vec<&str> = Vec::new();
+
+    for line in job_block.lines() {
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start_matches(' ').len();
+
+        if let Some(s_indent) = steps_indent {
+            if trimmed.is_empty() {
+                if !current.is_empty() {
+                    current.push(line);
+                }
+                continue;
+            }
+            let is_seq_item = trimmed == "-" || trimmed.starts_with("- ");
+            if indent < s_indent || (indent == s_indent && !is_seq_item) {
+                break;
+            }
+            if let Some(i_indent) = item_indent {
+                if indent == i_indent && is_seq_item {
+                    if !current.is_empty() {
+                        steps.push(current.join("\n"));
+                        current.clear();
+                    }
+                    current.push(line);
+                } else if !current.is_empty() {
+                    current.push(line);
+                }
+            } else if is_seq_item {
+                item_indent = Some(indent);
+                current.push(line);
+            }
+        } else if trimmed == "steps:" || trimmed.starts_with("steps: ") {
+            steps_indent = Some(indent);
+        }
+    }
+
+    if !current.is_empty() {
+        steps.push(current.join("\n"));
+    }
+    steps
 }
 
 fn filter_slash_comment_lines(text: &str) -> String {
@@ -2455,13 +2633,11 @@ fn parse_semver_triple(raw: &str) -> (u64, u64, u64) {
         .unwrap_or_else(|e| panic!("invalid semver minor in `{raw}`: {e}"));
     let patch = match parts.get(2) {
         Some(p) => {
-            let digits_end = p.find(|c: char| !c.is_ascii_digit()).unwrap_or(p.len());
             assert!(
-                digits_end > 0,
-                "invalid semver patch in `{raw}`: missing leading digits"
+                !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()),
+                "invalid semver patch in `{raw}`: unexpected non-digit suffix in `{p}`"
             );
-            p[..digits_end]
-                .parse::<u64>()
+            p.parse::<u64>()
                 .unwrap_or_else(|e| panic!("invalid semver patch in `{raw}`: {e}"))
         }
         None => 0,
@@ -2508,7 +2684,7 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
     let mut pb_ver_raw: Option<String> = None;
     let mut pb_brace_depth = 0usize;
     for l in pkgbuild.lines() {
-        let clean = strip_yaml_comment(l);
+        let clean = strip_shell_comment(l);
         let trimmed = clean.trim();
         if pb_brace_depth == 0 {
             if let Some(v) = trimmed.strip_prefix("epoch=") {
@@ -2606,29 +2782,29 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
             ) && !first_word.starts_with("%trigger")
         })
         .collect();
-    let spec_epoch_raw = spec_header_lines.iter().find_map(|l| {
-        let clean = strip_yaml_comment(l);
-        let (k, v) = clean.trim().split_once(':')?;
-        k.trim()
-            .eq_ignore_ascii_case("epoch")
-            .then(|| v.trim().to_string())
-    });
+    let mut spec_epoch_raw: Option<String> = None;
+    let mut spec_ver_raw: Option<String> = None;
+    for l in &spec_header_lines {
+        let trimmed = l.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("epoch") {
+                spec_epoch_raw = Some(v.trim().to_string());
+            } else if key.eq_ignore_ascii_case("version") {
+                spec_ver_raw = Some(v.trim().to_string());
+            }
+        }
+    }
     let spec_epoch: u64 = match spec_epoch_raw.as_deref() {
         Some(v) if !v.is_empty() => v
             .parse()
             .unwrap_or_else(|e| panic!("ucc.spec invalid Epoch `{v}`: {e}")),
         _ => 0,
     };
-    let spec_ver = spec_header_lines
-        .iter()
-        .find_map(|l| {
-            let clean = strip_yaml_comment(l);
-            let (k, v) = clean.trim().split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("version")
-                .then(|| v.trim().to_string())
-        })
-        .expect("ucc.spec preamble missing Version:");
+    let spec_ver = spec_ver_raw.expect("ucc.spec preamble missing Version:");
     assert!(
         spec_epoch > 0 || parse_semver_triple(&spec_ver) > (0, 3, 0),
         "R14: ucc.spec Epoch={spec_epoch} Version={spec_ver} is not monotonic above 0.3.0"
@@ -2750,15 +2926,21 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
     let verify_block = extract_yaml_job(&workflow, "verify");
     let dist_only = extract_yaml_job(&workflow, "dist");
 
-    let tag_step_header = "\n      - name: Verify release tag matches manifest version\n";
-    let tag_step_start = verify_block.find(tag_step_header).expect(
-        "R17: release.yml verify job must define step 'Verify release tag matches manifest version'",
-    );
-    let after_header = &verify_block[tag_step_start + tag_step_header.len()..];
-    let tag_step_end = after_header
-        .find("\n      - ")
-        .unwrap_or(after_header.len());
-    let tag_step = &after_header[..tag_step_end];
+    let verify_steps = extract_yaml_job_steps(verify_block);
+    let tag_step = verify_steps
+        .iter()
+        .find(|step| {
+            step.lines().any(|line| {
+                let t = line.trim().trim_start_matches('-').trim();
+                t.strip_prefix("name:").is_some_and(|v| {
+                    v.trim().trim_matches(|c| c == '\'' || c == '"')
+                        == "Verify release tag matches manifest version"
+                })
+            })
+        })
+        .expect(
+            "R17: release.yml verify job must define step 'Verify release tag matches manifest version'",
+        );
 
     assert!(
         tag_step.contains("if: github.ref_type == 'tag'"),
@@ -2775,9 +2957,8 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
         "R17: 'Verify release tag matches manifest version' step must read [workspace.package] from Cargo.toml"
     );
     assert!(
-        (tag_step.contains("!=") || tag_step.contains("does not match"))
-            && tag_step.contains("exit 1"),
-        "R17: 'Verify release tag matches manifest version' step must compare tag vs manifest version and exit 1 on mismatch"
+        tag_step.contains("!=") && tag_step.contains("exit 1"),
+        "R17: 'Verify release tag matches manifest version' step must perform a real `!=` comparison and exit 1 on mismatch"
     );
     assert!(
         dist_only.contains("needs: [verify]") || dist_only.contains("needs: verify"),
@@ -3391,7 +3572,7 @@ fn r10_001_release_workflow_wires_out_of_band_evidence_dir_and_export_ignore() {
         ("publish", pub_block),
         ("publish-arch-repo", arch_block),
     ] {
-        for step in block.split("\n      - ") {
+        for step in extract_yaml_job_steps(block) {
             let defines_extra_ev = step.contains("EXTRA_GATE_FLAGS=(")
                 && step
                     .lines()
@@ -4752,4 +4933,78 @@ jobs:
         || assert_workflow_uses_pinned("r60-cross-line-uses.yml", cross_line_uses),
         "cross-line FlowUsesScanner state reset",
     );
+}
+
+#[test]
+fn r9_02_and_r9_03_helper_regressions() {
+    // R9-02: parse_semver_triple accepts valid semver/Debian forms and rejects trailing non-digits.
+    assert_eq!(parse_semver_triple("1.2.0"), (1, 2, 0));
+    assert_eq!(parse_semver_triple("1.2.0-rc1"), (1, 2, 0));
+    assert_eq!(parse_semver_triple("1.2.0~beta1"), (1, 2, 0));
+    assert_eq!(parse_semver_triple("1.2"), (1, 2, 0));
+    assert!(
+        std::panic::catch_unwind(|| parse_semver_triple("1.2.3garbage")).is_err(),
+        "parse_semver_triple must reject non-digit patch suffix"
+    );
+
+    // R9-02: strip_shell_comment handles quotes, `${var#pat}`, and inline `#` comments.
+    assert_eq!(
+        strip_shell_comment("pkgver=1.2.0 # inline comment").trim(),
+        "pkgver=1.2.0"
+    );
+    assert_eq!(
+        strip_shell_comment("val=\"${GITHUB_REF_NAME#v}\" # keep expansion").trim(),
+        "val=\"${GITHUB_REF_NAME#v}\""
+    );
+    assert_eq!(
+        strip_shell_comment("desc='foo # not comment' # real comment").trim(),
+        "desc='foo # not comment'"
+    );
+
+    // R9-03: filter_hash_comment_lines strips inline `#` comments outside quotes.
+    let yaml_with_inline = concat!(
+        "  # full comment\n",
+        "  uses: actions/checkout@abc # v4\n",
+        "  run: echo \"keep # inside quotes\" # drop trailing\n",
+        "  run: EXPECTED=\"${GITHUB_REF_NAME#v}\" # drop trailing\n",
+    );
+    let filtered = filter_hash_comment_lines(yaml_with_inline);
+    assert!(!filtered.contains("full comment"), "{filtered}");
+    assert!(!filtered.contains("# v4"), "{filtered}");
+    assert!(!filtered.contains("drop trailing"), "{filtered}");
+    assert!(filtered.contains("keep # inside quotes"), "{filtered}");
+    assert!(filtered.contains("${GITHUB_REF_NAME#v}"), "{filtered}");
+
+    // R9-03: extract_yaml_job_steps parses arbitrary YAML list indentation (4-space & 6-space).
+    let job_4_spaces = concat!(
+        "  verify:\n",
+        "    steps:\n",
+        "    - name: Step One\n",
+        "      run: echo 1\n",
+        "    - name: Step Two\n",
+        "      run: echo 2\n",
+    );
+    let steps4 = extract_yaml_job_steps(job_4_spaces);
+    assert_eq!(
+        steps4.len(),
+        2,
+        "expected 2 steps for 4-space list: {steps4:?}"
+    );
+    assert!(steps4[0].contains("Step One") && steps4[1].contains("Step Two"));
+
+    let job_8_spaces = concat!(
+        "  verify:\n",
+        "    steps:\n",
+        "        - name: Step A\n",
+        "          run: echo A\n",
+        "        - name: Step B\n",
+        "          run: echo B\n",
+    );
+    let steps8 = extract_yaml_job_steps(job_8_spaces);
+    assert_eq!(
+        steps8.len(),
+        2,
+        "expected 2 steps for 8-space list: {steps8:?}"
+    );
+    assert!(steps8[0].contains("Step A") && steps8[1].contains("Step B"));
 }
