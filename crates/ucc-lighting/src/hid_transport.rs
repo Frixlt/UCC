@@ -1986,6 +1986,12 @@ impl LightingTransport for UniwillHidTransport {
                     } else {
                         0
                     };
+                    if !state.lid_logo_active
+                        && state.lightbar_7000_active_zones == 0
+                        && state.cached_brightness.unwrap_or(0) == 0
+                    {
+                        self.set_lightbar_ec_power_locked(state, false)?;
+                    }
                 }
                 Ok(())
             })();

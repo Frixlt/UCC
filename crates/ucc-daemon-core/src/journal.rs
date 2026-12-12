@@ -376,11 +376,29 @@ impl TxJournal {
             }
         }
 
+        #[cfg(unix)]
+        let read_identity = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = reader.get_ref().get_ref().metadata()?;
+            (meta.dev(), meta.ino())
+        };
+
         drop(reader);
 
         if truncated_torn_tail {
-            // Safe in-place tail truncation: never calls O_TRUNC on the valid prefix.
+            // Safe in-place tail truncation: never calls O_TRUNC on the valid prefix, and
+            // verify the reopened descriptor still refers to the exact same inode as read.
             let file = journal_io::open_journal_write_existing(&self.path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let write_meta = file.metadata()?;
+                if (write_meta.dev(), write_meta.ino()) != read_identity {
+                    return Err(io::Error::other(
+                        "TxJournal replaced concurrently before torn-tail truncation",
+                    ));
+                }
+            }
             file.set_len(valid_end_offset)?;
             file.sync_all()?;
         }

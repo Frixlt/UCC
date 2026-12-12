@@ -203,14 +203,22 @@ impl CpuTopology {
 
 /// Parse CPU range list strings like "0-1,8-9" or "0,2,4-7" into a sorted list of IDs.
 pub fn parse_cpu_range_list(s: &str) -> Vec<u32> {
-    let mut ids = Vec::new();
+    let mut seen = [0u64; 65];
     for token in s.trim().split(',') {
         if let Ok((start, end)) = crate::sysfs::parse_cpu_range_token(token) {
-            ids.extend(start..=end);
+            for cpu in start..=end {
+                seen[(cpu / 64) as usize] |= 1u64 << (cpu % 64);
+            }
         }
     }
-    ids.sort_unstable();
-    ids.dedup();
+    let mut ids = Vec::new();
+    for (word_idx, mut bits) in seen.into_iter().enumerate() {
+        while bits != 0 {
+            let bit = bits.trailing_zeros();
+            ids.push((word_idx as u32) * 64 + bit);
+            bits &= bits - 1;
+        }
+    }
     ids
 }
 

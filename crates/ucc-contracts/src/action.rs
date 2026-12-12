@@ -1447,9 +1447,14 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
                 || obj
                     .get("autoControlWC")
                     .is_some_and(bool_safety_switch_disabled)
+                // ucc-core defaults enable_water_cooler to false and serializes
+                // "enableWaterCooler": false on standard profiles; uccd ignores false during
+                // profile apply/save so disabling an active water cooler only occurs via
+                // CoreCommand::EnableWaterCooler { enabled: false } (ManageHardware).
+                // Malformed non-boolean/non-null types still fail closed to ManageHardware.
                 || obj
                     .get("enableWaterCooler")
-                    .is_some_and(|v| !matches!(v, Value::Bool(true)))
+                    .is_some_and(|v| !matches!(v, Value::Bool(_) | Value::Null))
                 || obj
                     .get("manualFanSpeed")
                     .is_some_and(manual_fan_speed_requires_manage_hardware)

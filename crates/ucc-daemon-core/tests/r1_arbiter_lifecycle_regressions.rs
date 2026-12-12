@@ -271,3 +271,17 @@ fn r1_resume_safety_check_reset_on_suspend_begin_resume_and_downgrade() {
 
     arbiter.shutdown_workers();
 }
+
+#[test]
+fn rev7_p3_wait_quiescent_until_handles_duration_max_without_panic() {
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    assert!(
+        arbiter.wait_quiescent_until(Duration::MAX, || false),
+        "idle arbiter with Duration::MAX must return true without Instant overflow panic"
+    );
+    assert!(
+        !arbiter.wait_quiescent_until(Duration::MAX, || true),
+        "cancelled wait_quiescent_until with Duration::MAX must return false without panic"
+    );
+    arbiter.shutdown_workers();
+}

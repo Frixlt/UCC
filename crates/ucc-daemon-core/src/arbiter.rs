@@ -384,7 +384,7 @@ impl HardwareArbiter {
         timeout: Duration,
         mut cancelled: impl FnMut() -> bool,
     ) -> bool {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             if cancelled()
                 || self.fence.shutting_down.load(Ordering::SeqCst)
@@ -424,14 +424,18 @@ impl HardwareArbiter {
             if all_idle {
                 return true;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
+            if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let step = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(1));
+                std::thread::sleep(step);
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
             }
-            let step = deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(1));
-            std::thread::sleep(step);
         }
     }
 

@@ -526,11 +526,15 @@ fn f5_fan_worker_drop_during_tokio_teardown_runs_set_fans_auto_on_os_thread() {
     rt.shutdown_timeout(Duration::from_secs(2));
 
     for _ in 0..200 {
-        if teardown_backend.auto_calls.load(Ordering::SeqCst) >= 1 {
+        if teardown_backend.drop_thread_called.load(Ordering::SeqCst) {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        teardown_backend.drop_thread_called.load(Ordering::SeqCst),
+        "Drop for FanWorkerHandle during Tokio teardown must spawn ucc-fan-drop-auto OS thread"
+    );
     assert!(
         teardown_backend.auto_calls.load(Ordering::SeqCst) >= 1,
         "set_fans_auto() must execute during Tokio runtime teardown"
@@ -605,4 +609,23 @@ fn f5_mock_heartbeat_deadman_with_proof_atomic_cas_blocks_concurrent_replay_and_
         "last_proof_cycle_seq must converge to the highest sequence without regressing"
     );
     assert_eq!(mock.mock_heartbeat_count(), 1 + ok2 as u64);
+}
+
+// ============================================================================
+// REV1-P3-1: Repeated overlapping CPU ranges do not cause unbounded Vec growth
+// ============================================================================
+#[test]
+fn rev1_p3_cpu_range_parsers_use_bounded_bitset_for_repeated_ranges() {
+    let repeated = "0-4096,".repeat(1_000);
+    let trimmed = repeated.trim_end_matches(',');
+
+    let sysfs_cpus = ucc_hardware::sysfs::parse_cpu_range(trimmed).expect("valid repeated range");
+    assert_eq!(sysfs_cpus.len(), 4097);
+    assert_eq!(sysfs_cpus.first(), Some(&0));
+    assert_eq!(sysfs_cpus.last(), Some(&4096));
+
+    let topo_cpus = ucc_hardware::cpu::topology::parse_cpu_range_list(trimmed);
+    assert_eq!(topo_cpus.len(), 4097);
+    assert_eq!(topo_cpus.first(), Some(&0));
+    assert_eq!(topo_cpus.last(), Some(&4096));
 }

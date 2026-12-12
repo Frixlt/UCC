@@ -390,85 +390,91 @@ fn w5_01_temporary_fan_curves_water_cooler_fan_zero_speed_requires_manage_hardwa
 }
 
 #[test]
-fn r1_f1_enable_water_cooler_false_escalates_to_manage_hardware() {
-    // enableWaterCooler: false must escalate to ManageHardware (matching useControl, autoControlWC,
-    // and CoreCommand::EnableWaterCooler { enabled: false }).
-    let profile_disabled = json!({
-        "id": "wc-off",
-        "name": "WC Off",
-        "fan": {
-            "useControl": true,
-            "autoControlWC": true,
-            "enableWaterCooler": false
-        }
-    })
-    .to_string();
-    assert!(profile_requires_manage_hardware(&profile_disabled));
+fn rev8_p1_enable_water_cooler_default_false_remains_control_and_malformed_escalates() {
+    // ucc-core defaults enable_water_cooler to false and serializes "enableWaterCooler": false
+    // on standard profiles; uccd ignores false during profile apply/save so Control-tier profile
+    // operations remain usable while explicit EnableWaterCooler(false) requires ManageHardware.
+    for allowed in [json!(false), json!(true), json!(null)] {
+        let profile = json!({
+            "id": "wc-std",
+            "name": "WC Standard",
+            "fan": {
+                "useControl": true,
+                "autoControlWC": true,
+                "enableWaterCooler": allowed
+            }
+        })
+        .to_string();
+        assert!(
+            !profile_requires_manage_hardware(&profile),
+            "profile with enableWaterCooler={allowed} must remain Control"
+        );
 
-    for cmd in [
-        CoreCommand::ApplyProfile {
-            profile_json: profile_disabled.clone(),
-        },
-        CoreCommand::AddCustomProfile {
-            profile_json: profile_disabled.clone(),
-        },
-        CoreCommand::SaveCustomProfile {
-            profile_json: profile_disabled.clone(),
-        },
-        CoreCommand::UpdateCustomProfile {
-            profile_json: profile_disabled.clone(),
-        },
-    ] {
-        let payload = ActionPayload::Core(cmd);
-        assert_eq!(payload.required_privilege(), PrivilegeLevel::ManageHardware);
-        let req = ActionRequest {
-            id: payload.action_id(),
-            schema_version: CONTRACT_VERSION,
-            idempotency_key: None,
-            expected_revision: None,
-            deadline_ms: None,
-            payload,
-            lease: None,
-        };
-        let raw = serde_json::to_string(&req).expect("serialize ActionRequest");
-        let (_, priv_level) =
-            ActionRequest::parse_pre_auth_and_privilege(&raw).expect("valid request");
-        assert_eq!(priv_level, PrivilegeLevel::ManageHardware);
+        for cmd in [
+            CoreCommand::ApplyProfile {
+                profile_json: profile.clone(),
+            },
+            CoreCommand::AddCustomProfile {
+                profile_json: profile.clone(),
+            },
+            CoreCommand::SaveCustomProfile {
+                profile_json: profile.clone(),
+            },
+            CoreCommand::UpdateCustomProfile {
+                profile_json: profile.clone(),
+            },
+        ] {
+            let payload = ActionPayload::Core(cmd);
+            assert_eq!(payload.required_privilege(), PrivilegeLevel::Control);
+            let req = ActionRequest {
+                id: payload.action_id(),
+                schema_version: CONTRACT_VERSION,
+                idempotency_key: None,
+                expected_revision: None,
+                deadline_ms: None,
+                payload,
+                lease: None,
+            };
+            let raw = serde_json::to_string(&req).expect("serialize ActionRequest");
+            let (_, priv_level) =
+                ActionRequest::parse_pre_auth_and_privilege(&raw).expect("valid request");
+            assert_eq!(priv_level, PrivilegeLevel::Control);
+        }
+
+        let fan_json = json!({"enableWaterCooler": allowed}).to_string();
+        assert!(
+            !fan_profile_requires_manage_hardware(&fan_json),
+            "fan profile with enableWaterCooler={allowed} must remain Control"
+        );
+        assert_eq!(
+            ActionPayload::Core(CoreCommand::ApplyFanProfiles {
+                fan_profiles_json: fan_json.clone(),
+            })
+            .required_privilege(),
+            PrivilegeLevel::Control
+        );
+        assert_eq!(
+            temp_fan_curves_lease_request(json!({"enableWaterCooler": allowed}))
+                .payload
+                .required_privilege(),
+            PrivilegeLevel::Control
+        );
+        assert_eq!(
+            temp_fan_curves_lease_request(json!({"fan_profiles_json": fan_json}))
+                .payload
+                .required_privilege(),
+            PrivilegeLevel::Control
+        );
     }
 
-    // ApplyFanProfiles and AcquireLease(TempFanCurves) with enableWaterCooler: false also escalate.
-    let fan_disabled = json!({"enableWaterCooler": false}).to_string();
-    assert!(fan_profile_requires_manage_hardware(&fan_disabled));
+    // Explicit CoreCommand::EnableWaterCooler { enabled: false } still requires ManageHardware.
     assert_eq!(
-        ActionPayload::Core(CoreCommand::ApplyFanProfiles {
-            fan_profiles_json: fan_disabled.clone(),
-        })
-        .required_privilege(),
-        PrivilegeLevel::ManageHardware
-    );
-    assert_eq!(
-        temp_fan_curves_lease_request(json!({"enableWaterCooler": false}))
-            .payload
-            .required_privilege(),
-        PrivilegeLevel::ManageHardware
-    );
-    assert_eq!(
-        temp_fan_curves_lease_request(json!({"fan_profiles_json": fan_disabled}))
-            .payload
-            .required_privilege(),
+        ActionPayload::Core(CoreCommand::EnableWaterCooler { enabled: false }).required_privilege(),
         PrivilegeLevel::ManageHardware
     );
 
-    // Null (deserializes to false via deserialize_null_default in ucc-core) and malformed
-    // non-boolean values must fail closed to ManageHardware (R6-F1).
-    for bad in [
-        json!(null),
-        json!("true"),
-        json!("false"),
-        json!(0),
-        json!(1),
-        json!({}),
-    ] {
+    // Malformed non-boolean/non-null values must still fail closed to ManageHardware.
+    for bad in [json!("true"), json!("false"), json!(0), json!(1), json!({})] {
         assert!(
             fan_profile_requires_manage_hardware(&json!({"enableWaterCooler": bad}).to_string()),
             "enableWaterCooler={bad} must escalate to ManageHardware"
@@ -488,25 +494,4 @@ fn r1_f1_enable_water_cooler_false_escalates_to_manage_hardware() {
             "profile with enableWaterCooler={bad} must escalate to ManageHardware"
         );
     }
-
-    // Only explicit enableWaterCooler: true remains Control.
-    let safe_fan = json!({
-        "useControl": true,
-        "autoControlWC": true,
-        "enableWaterCooler": true
-    });
-    assert!(
-        !fan_profile_requires_manage_hardware(&safe_fan.to_string()),
-        "enableWaterCooler=true must remain Control"
-    );
-    let safe_profile = json!({
-        "id": "wc-ok",
-        "name": "WC OK",
-        "fan": safe_fan
-    })
-    .to_string();
-    assert!(
-        !profile_requires_manage_hardware(&safe_profile),
-        "profile with enableWaterCooler=true must remain Control"
-    );
 }

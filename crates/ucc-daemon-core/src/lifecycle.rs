@@ -876,3 +876,82 @@ impl LifecycleCoordinator {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arbiter::ArbiterLimits;
+    use crate::state::StateSnapshot;
+    use ucc_core::clock::{AwakeInstant, BootTimestamp};
+
+    struct TestNoopP0Port;
+    impl P0SafetyHardwarePort for TestNoopP0Port {
+        fn set_pwup(&self, _enable: bool, _level: u8) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_mode_enable(&self, _enable: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_fans_auto(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rev9_p3_suspend_from_resuming_clears_resume_safety_check_directly() {
+        let store = Arc::new(StateStore::new(StateSnapshot::default()));
+        let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        let coord = LifecycleCoordinator::new(
+            Arc::clone(&arbiter),
+            Arc::clone(&store),
+            Duration::from_secs(2),
+        );
+        let hw = Arc::new(TestNoopP0Port);
+
+        coord.mark_running(false).expect("Starting -> Running");
+        coord
+            .suspend(Arc::clone(&hw))
+            .expect("Running -> Suspended");
+        coord.begin_resume().expect("Suspended -> Resuming");
+
+        let pre = ResumePreconditions {
+            safety_check: ResumeSafetyCheck::AutoVerified,
+            boot_leases_expired: true,
+            boot_now: BootTimestamp {
+                boot_id: [0x11; 16],
+                boot_ns: 1_000_000,
+            },
+            awake_now: AwakeInstant::from_nanos(1_000_000),
+        };
+        coord
+            .verify_resume_preconditions(pre)
+            .expect("verify preconditions while Resuming");
+        {
+            let inner = coord.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                inner.resume_safety_check,
+                Some(ResumeSafetyCheck::AutoVerified)
+            );
+            assert!(inner.resume_preconditions_verified.is_some());
+        }
+
+        // Suspend directly from Resuming without calling begin_resume(): suspend() itself must
+        // clear resume_safety_check and resume_preconditions_verified.
+        coord
+            .suspend(Arc::clone(&hw))
+            .expect("Resuming -> Suspended");
+        {
+            let inner = coord.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(inner.phase, LifecycleState::Suspended);
+            assert_eq!(
+                inner.resume_safety_check, None,
+                "suspend() from Resuming must clear resume_safety_check directly"
+            );
+            assert_eq!(
+                inner.resume_preconditions_verified, None,
+                "suspend() from Resuming must clear resume_preconditions_verified directly"
+            );
+        }
+        arbiter.shutdown_workers();
+    }
+}

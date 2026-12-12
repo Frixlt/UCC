@@ -653,3 +653,65 @@ fn w9_07_and_w9_11_sparse_to_compact_partial_preserves_resume_and_clamps_rgb() {
         ]
     );
 }
+
+#[test]
+fn rev10_p3_ite7000_write_lightbar_color_black_powers_off_ec_rail() {
+    use std::sync::{Arc, Mutex};
+    use ucc_lighting::hid_transport::{
+        HidDeviceInfo, HidDeviceTransport, UniwillHidTransport, ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+        ITE_VENDOR_ID,
+    };
+    use ucc_lighting::{LightingError, LightingTransport, RgbColor};
+
+    struct Mock7000Hid {
+        dev: HidDeviceInfo,
+    }
+    impl HidDeviceTransport for Mock7000Hid {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            Ok(vec![self.dev.clone()])
+        }
+        fn send_feature_report(&self, _path: &str, _report: &[u8]) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn get_feature_report(&self, _path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+            let mut resp = vec![0u8; len];
+            // Valid topology probe response: Hinge + Base + Logo present.
+            if resp.len() >= 4 {
+                resp[0] = 0x80;
+                resp[1] = 0x07;
+            }
+            Ok(resp)
+        }
+    }
+
+    let hid = Arc::new(Mock7000Hid {
+        dev: HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+            path: "/dev/hidraw-7000-rev10-p3".to_string(),
+        },
+    });
+    let ec_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let ec_cb = Arc::clone(&ec_events);
+    let transport =
+        UniwillHidTransport::new(hid).with_ec_lightbar_power_hook(Arc::new(move |on| {
+            ec_cb.lock().unwrap().push(on);
+            Ok(())
+        }));
+
+    // Non-black write powers EC rail ON (cached_brightness is None -> unwrap_or(0) == 0,
+    // lid_logo_active == false).
+    transport
+        .write_lightbar_color(RgbColor::new(255, 0, 0))
+        .expect("non-black lightbar color");
+    // Black write clears lightbar_7000_active_zones to 0 and must power EC rail OFF.
+    transport
+        .write_lightbar_color(RgbColor::BLACK)
+        .expect("black lightbar color");
+
+    assert_eq!(
+        *ec_events.lock().unwrap(),
+        vec![true, false],
+        "048D:7000 write_lightbar_color(BLACK) must power off EC rail when logo and brightness are off"
+    );
+}

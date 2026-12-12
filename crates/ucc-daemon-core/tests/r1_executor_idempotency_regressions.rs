@@ -240,6 +240,8 @@ fn r1_f1_degraded_temp_profile_clears_via_set_active_profile_apply_profile_and_t
     let (store, clock, arbiter, port, exec) = setup_executor();
 
     // 1. Recovery via SetActiveProfile -> set_base_profile_id_locked(hw_applied = true)
+    // Re-arm fail_clear_temp immediately after execute() so reconcile_expired_leases() would fail
+    // if SetActiveProfile had NOT already cleared DEGRADED_TEMP_PROFILE itself.
     degrade_temp_profile(&exec, &store, &clock, &port, 1, "gaming");
     port.fail_clear_temp.store(false, Ordering::SeqCst);
     let sw = exec.execute(make_env(
@@ -250,8 +252,9 @@ fn r1_f1_degraded_temp_profile_clears_via_set_active_profile_apply_profile_and_t
         None,
     ));
     assert!(matches!(sw.outcome, ActionOutcome::Applied { .. }));
+    port.fail_clear_temp.store(true, Ordering::SeqCst);
     exec.reconcile_expired_leases()
-        .expect("reconcile after SetActiveProfile");
+        .expect("DEGRADED_TEMP_PROFILE must already be cleared before reconcile");
     assert_eq!(
         store.load().transition_status,
         TransitionStatus::Converged,
@@ -269,8 +272,9 @@ fn r1_f1_degraded_temp_profile_clears_via_set_active_profile_apply_profile_and_t
         None,
     ));
     assert!(matches!(apply.outcome, ActionOutcome::Applied { .. }));
+    port.fail_clear_temp.store(true, Ordering::SeqCst);
     exec.reconcile_expired_leases()
-        .expect("reconcile after ApplyProfile");
+        .expect("DEGRADED_TEMP_PROFILE must already be cleared before reconcile");
     assert_eq!(
         store.load().transition_status,
         TransitionStatus::Converged,
@@ -291,13 +295,15 @@ fn r1_f1_degraded_temp_profile_clears_via_set_active_profile_apply_profile_and_t
         None,
     ));
     assert!(matches!(acq.outcome, ActionOutcome::Applied { .. }));
+    port.fail_clear_temp.store(true, Ordering::SeqCst);
     exec.reconcile_expired_leases()
-        .expect("reconcile after TempProfile acquire");
+        .expect("DEGRADED_TEMP_PROFILE must already be cleared before reconcile");
     assert_eq!(
         store.load().transition_status,
         TransitionStatus::Converged,
         "DEGRADED_TEMP_PROFILE must not remain wedged after finish_temp_profile_acquire converges"
     );
+    port.fail_clear_temp.store(false, Ordering::SeqCst);
 
     // Expire "silent" cleanly before next subcase.
     clock.advance_awake(Duration::from_millis(600));

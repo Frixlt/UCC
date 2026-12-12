@@ -749,16 +749,24 @@ pub fn parse_cpu_range(s: &str) -> Result<Vec<i32>, String> {
         return Ok(Vec::new());
     }
 
-    let mut result = Vec::new();
+    // Bounded stack bitset covering valid CPU indices 0..=4096 (65 * 64 = 4160 bits) so
+    // repeated overlapping ranges cannot cause quadratic/unbounded memory amplification.
+    let mut seen = [0u64; 65];
     for token in trimmed.split(',') {
         let (start, end) = parse_cpu_range_token(token)?;
         for cpu in start..=end {
-            result.push(cpu as i32);
+            seen[(cpu / 64) as usize] |= 1u64 << (cpu % 64);
         }
     }
 
-    result.sort_unstable();
-    result.dedup();
+    let mut result = Vec::new();
+    for (word_idx, mut bits) in seen.into_iter().enumerate() {
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            result.push((word_idx * 64 + bit) as i32);
+            bits &= bits - 1;
+        }
+    }
     Ok(result)
 }
 
