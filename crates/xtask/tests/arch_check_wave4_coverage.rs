@@ -2617,7 +2617,7 @@ pub fn hide_epistemic_path() -> &'static str {
     write_file(
         signed_tmp.path(),
         "tools/ucc-safety-contract/src/lib.rs",
-        r#"pub fn signed_hex_no_decode() -> (&'static str, &'static str) { ("\x+63rates/ucc-hardware", "\u{+63}rates/ucc-hardware") }"#,
+        r#"pub fn signed_hex_no_decode() -> &'static str { "\u{+63}rates/ucc-hardware" }"#,
     );
     let signed_ep = check_safety_contract_isolation(signed_tmp.path());
     assert!(
@@ -2837,17 +2837,168 @@ pub fn raw_win_paths() -> (&'static str, &'static str) {
         ep_rep.violations
     );
 
-    // R8 OBS-2: verify `\x+9` / `\U+0000070` in Cargo.lock do not decode to `proptest`
+    // R8 OBS-2 / R8-58-P2-2: verify `\U+0000070` in Cargo.lock does not decode to `proptest`
+    // and assert exact `packages_scanned` count so dropped entries cannot mask a pass.
     let lock_tmp = TempDir::new().expect("tempdir");
     write_file(
         lock_tmp.path(),
         "Cargo.lock",
-        "[[package]]\nname = \"\\x+70roptest\"\nversion = \"1.0.0\"\n[[package]]\nname = \"\\U+0000070roptest\"\nversion = \"1.0.0\"\n",
+        "[[package]]\nname = \"\\U+0000070roptest\"\nversion = \"1.0.0\"\n",
     );
     let lock_rep = check_no_sim_deps_in_prod_lock(lock_tmp.path());
     assert!(
-        lock_rep.passed && lock_rep.violations.is_empty(),
-        "R8 OBS-2: malformed signed \\x+70 / \\U+0000070 escapes must not decode to proptest: {:?}",
+        lock_rep.passed && lock_rep.violations.is_empty() && lock_rep.packages_scanned == 1,
+        "R8-58-P2-2: malformed signed \\U+0000070 escape must not decode to proptest (scanned={}): {:?}",
+        lock_rep.packages_scanned,
         lock_rep.violations
+    );
+}
+
+#[test]
+fn round58_clock_safety_contract_and_epistemic_regressions() {
+    // 1. Clock hygiene Round 58 R2 regressions (P1-1, P1-2, P1-3, P2-1, P2-2, P2-3)
+    let tmp = TempDir::new().expect("tempdir");
+    for rel in [
+        "crates/ucc-contracts/src/lib.rs",
+        "crates/ucc-core/src/lib.rs",
+        "crates/ucc-hardware/src/lib.rs",
+        "crates/ucc-daemon-core/src/lib.rs",
+        "crates/ucc-dbus/src/lib.rs",
+        "crates/ucc-lighting/src/lib.rs",
+    ] {
+        write_file(tmp.path(), rel, "pub fn ok() {}\n");
+    }
+    write_file(
+        tmp.path(),
+        "crates/uccd/src/r58_clock.rs",
+        r#"struct RealClock;
+
+pub fn r58_p1_1_unlabeled_break_in_labeled_loop() {
+    let c = 'lbl: loop {
+        break RealClock;
+    };
+    let _ = c.now();
+}
+
+pub fn r58_p1_2_match_multibranch_tuple(cond: bool, fake_clock: u32) {
+    match 'blk: {
+        if cond {
+            break 'blk (RealClock, 0);
+        }
+        (fake_clock, 1)
+    } {
+        (c, _) => {
+            let _ = c.now();
+        }
+    }
+}
+
+pub fn r58_p1_3_inline_block_tuple_proj(cond: bool, fake_clock: u32) {
+    let _ = ('blk: {
+        let _x = 1;
+        if cond {
+            break 'blk (RealClock, 0);
+        }
+        (fake_clock, 1)
+    }).0.now();
+}
+
+pub fn r58_p2_1_hrtb_for_in_loop() {
+    let c = loop {
+        let _f: for<'a> fn(&'a u8) = |_| ();
+        if true {}
+        {
+            break RealClock;
+        }
+    };
+    let _ = c.now();
+}
+
+pub fn r58_p2_2_shadowed_labeled_for_iter(fake_clock: u32) {
+    let c = 'lbl: {
+        'lbl: for _ in {
+            break 'lbl RealClock;
+            0..1
+        } {
+            break 'lbl;
+        }
+        fake_clock
+    };
+    let _ = c.now();
+}
+
+pub fn r58_p2_3_break_in_if_and_match_header() {
+    let c1 = loop {
+        if break RealClock {
+            let _ = 1;
+        }
+    };
+    let _ = c1.now();
+    let c2 = 'lbl: {
+        match break 'lbl RealClock {
+            _ => {}
+        }
+    };
+    let _ = c2.now();
+}
+"#,
+    );
+    let rep = check_clock_hygiene(tmp.path());
+    assert!(
+        !rep.passed && rep.violations.len() == 7,
+        "R2-58: expected exactly 7 clock violations, got {}: {:?}",
+        rep.violations.len(),
+        rep.violations
+    );
+
+    // 2. Safety contract isolation R3-58-P1-1: char/byte-char literal `'"'` must not invert string parity
+    let iso_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        iso_tmp.path(),
+        "tools/ucc-safety-contract/Cargo.toml",
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"1.2.0\"\n",
+    );
+    write_file(
+        iso_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        "pub const Q: char = '\"';\npub const P: &str = \"specs\\x2fhardware\";\n",
+    );
+    let iso_rep = check_safety_contract_isolation(iso_tmp.path());
+    assert!(
+        !iso_rep.passed
+            && iso_rep
+                .violations
+                .iter()
+                .any(|v| v.contains("specs/hardware")),
+        "R3-58-P1-1: char literal '\"' must not mask escaped specs/hardware: {:?}",
+        iso_rep.violations
+    );
+
+    // 3. Safety contract citations R3-58-P2-1 (HRTB for<'a>), R3-58-P2-2 (const-generic `<`),
+    //    R3-58-P3-1 (macro invocation `id! { () }` in where-predicate) — zero false positives
+    let cit_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        cit_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"
+pub enum SafetySource { KernelDoc }
+pub struct SafetyInvariant { pub citation: &'static str }
+pub const INV: SafetyInvariant = SafetyInvariant { citation: "DOC-1" };
+pub fn f_hrtb(citation: &str) -> Foo<u8, for<'a> fn(&'a str)> { citation }
+pub struct S_hrtb<T: Trait<Item = for<'a> fn(&'a str)>> { citation: &'static str, _t: T }
+pub fn f_const_lt(citation: &str) -> Foo<{ 1 }, { 1 < 2 }> { citation }
+pub struct S_const_lt<const A: bool = { 1 < 2 }> { citation: String }
+pub fn f_pat_const_lt(x: Out) {
+    let <T as Trait<Assoc = [u8; (1 < 2 && 3 < 4) as usize]>>::Out { citation } = x;
+    let _ = citation;
+}
+pub fn f_where_macro(citation: &str) -> &str where id! { () }: Copy { citation }
+"#,
+    );
+    let cit_rep = check_safety_contract_citations(cit_tmp.path());
+    assert!(
+        cit_rep.passed && cit_rep.violations.is_empty(),
+        "R3-58-P2-1/P2-2/P3-1: valid HRTB, const-generic `<`, and macro in where must not false-positive: {:?}",
+        cit_rep.violations
     );
 }

@@ -2499,7 +2499,10 @@ fn format_with_preserved_comment(line: &str, code: &str, replacement: String) ->
     if comment_suffix.is_empty() {
         replacement
     } else {
-        let trailing_ws_len = code.len() - code.trim_end().len();
+        let trailing_ws_len = code.len()
+            - code
+                .trim_end_matches(|c: char| c.is_ascii_whitespace())
+                .len();
         let ws_before_comment = &code[code.len() - trailing_ws_len..];
         format!("{replacement}{ws_before_comment}{comment_suffix}")
     }
@@ -3113,10 +3116,13 @@ fn rewrite_manifest_version(
                         );
                         *line = updated;
                         found_distver = true;
-                    } else if trimmed.starts_with("pkgrel=") && version_changed {
-                        let updated =
-                            format_with_preserved_comment(&orig, code, "pkgrel=1".to_string());
-                        *line = updated;
+                    } else if let Some(rest) = trimmed.strip_prefix("pkgrel=") {
+                        let _ = parse_shell_value_strict(rest)?;
+                        if version_changed {
+                            let updated =
+                                format_with_preserved_comment(&orig, code, "pkgrel=1".to_string());
+                            *line = updated;
+                        }
                     }
                 }
                 tracker.feed_line(&orig);
@@ -3254,10 +3260,13 @@ fn rewrite_manifest_version(
                         );
                         *line = updated;
                         found_dkms_ver = true;
-                    } else if trimmed.starts_with("pkgrel=") && version_changed {
-                        let updated =
-                            format_with_preserved_comment(&orig, code, "pkgrel=1".to_string());
-                        *line = updated;
+                    } else if let Some(rest) = trimmed.strip_prefix("pkgrel=") {
+                        let _ = parse_shell_value_strict(rest)?;
+                        if version_changed {
+                            let updated =
+                                format_with_preserved_comment(&orig, code, "pkgrel=1".to_string());
+                            *line = updated;
+                        }
                     }
                 }
                 tracker.feed_line(&orig);
@@ -5061,5 +5070,63 @@ mod tests {
         assert!(rewritten.starts_with("pkgver=2.0.0\n"));
         assert!(rewritten.contains("pkgver=0.0.0\n"));
         assert!(rewritten.contains("  pkgver=9.9.9\n"));
+    }
+
+    #[test]
+    fn round58_bash_tracker_heredoc_multiline_param_and_pkgrel_validation() {
+        // R1-58-P2-1: heredoc body must not shadow pkgver= or desync quote/brace state
+        let heredoc_shadow = "pkgver=1.2.0\ncat <<'EOF' >/dev/null\npkgver=0.0.0\nEOF\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, heredoc_shadow).unwrap(),
+            "1.2.0"
+        );
+        let heredoc_in_fn = "build() {\n  cat <<'EOF'\nit's a note\n}\nEOF\n}\npkgver=1.2.0\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, heredoc_in_fn).unwrap(),
+            "1.2.0"
+        );
+
+        // R1-58-P2-2: multiline `${...}` must not allow shadowing or invert `in_dq`
+        let multiline_param = "pkgver=1.2.0\n_note=${_unused:-\npkgver=0.0.0\n}\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, multiline_param).unwrap(),
+            "1.2.0"
+        );
+        let multiline_param_dq = "_note=${_unused:-\"hello\nworld\"}\npkgver=1.2.0\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, multiline_param_dq).unwrap(),
+            "1.2.0"
+        );
+
+        // R1-58-P2-3: pkgrel= with trailing shell command or NBSP must be rejected / preserved safely
+        let pkgrel_cmd = "pkgver=1.2.0\npkgrel=2; export pkgrel\n";
+        assert!(
+            rewrite_manifest_version(ManifestKind::Pkgbuild, pkgrel_cmd, "2.0.0").is_err(),
+            "R1-58-P2-3: pkgrel= with shell metachar must be rejected"
+        );
+        let pkgrel_nbsp = "pkgver=1.2.0\npkgrel=2\u{00A0} # comment\n";
+        assert!(
+            rewrite_manifest_version(ManifestKind::Pkgbuild, pkgrel_nbsp, "2.0.0").is_err(),
+            "R1-58-P2-3: pkgrel= with NBSP must be rejected"
+        );
+        let kpkgrel_cmd = "pkgver=1.2.0\npkgrel=2; export pkgrel\n";
+        assert!(
+            rewrite_manifest_version(ManifestKind::KernelPkgbuild, kpkgrel_cmd, "2.0.0").is_err(),
+            "R1-58-P2-3: kernel pkgrel= with shell metachar must be rejected"
+        );
+
+        // R1-58-P3-1: trailing unescaped `\` line continuation must not expose next line as top-level
+        let line_cont = "pkgver=1.2.0\n_note=\\\npkgver=0.0.0\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, line_cont).unwrap(),
+            "1.2.0"
+        );
+
+        // R1-58-P3-2: mid-word literal `{` must not increment brace_depth
+        let midword_brace = "_tag=foo{bar\npkgver=1.2.0\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, midword_brace).unwrap(),
+            "1.2.0"
+        );
     }
 }

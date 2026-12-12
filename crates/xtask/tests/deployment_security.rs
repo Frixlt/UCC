@@ -162,16 +162,32 @@ fn split_yaml_flow_pairs(s: &str) -> Vec<&str> {
 }
 
 /// Strips a YAML `#` comment outside single/double quotes (only at start of line or after whitespace).
-fn strip_yaml_comment(line: &str) -> &str {
-    strip_yaml_comment_inner(line, true)
+fn strip_yaml_plain_scalar_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'$' && i + 2 < bytes.len() && bytes[i + 1] == b'{' && bytes[i + 2] == b'{' {
+            if let Some(rel_close) = find_gh_expr_close(&line[i + 3..]) {
+                i = i + 3 + rel_close + 2;
+                continue;
+            }
+        }
+        if b == b'#' && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
 }
 
-fn strip_yaml_comment_inner(line: &str, initial_at_scalar_start: bool) -> &str {
+fn strip_yaml_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_sq = false;
     let mut in_dq = false;
-    let mut at_scalar_start = initial_at_scalar_start;
+    let mut at_scalar_start = true;
     let mut just_closed_quote = false;
+    let mut flow_depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -226,11 +242,28 @@ fn strip_yaml_comment_inner(line: &str, initial_at_scalar_start: bool) -> &str {
             b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
                 return &line[..i];
             }
-            b'{' | b'}' | b'[' | b']' | b',' => {
+            b'{' | b'[' if at_scalar_start || flow_depth > 0 => {
+                flow_depth += 1;
+                at_scalar_start = true;
+                just_closed_quote = false;
+            }
+            b'}' | b']' if flow_depth > 0 => {
+                flow_depth -= 1;
+                at_scalar_start = true;
+                just_closed_quote = true;
+            }
+            b',' if flow_depth > 0 => {
                 at_scalar_start = true;
                 just_closed_quote = false;
             }
             b'?' if at_scalar_start
+                && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) =>
+            {
+                at_scalar_start = true;
+                just_closed_quote = false;
+            }
+            b'-' if at_scalar_start
+                && flow_depth == 0
                 && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) =>
             {
                 at_scalar_start = true;
@@ -721,7 +754,7 @@ impl FlowRunScanner {
                     self.token_buf.clear();
                 }
                 self.at_scalar_start = true;
-                self.just_closed_quote = false;
+                self.just_closed_quote = true;
                 i += 1;
                 continue;
             }
@@ -1203,7 +1236,7 @@ impl FlowUsesScanner {
                     self.token_buf.clear();
                 }
                 self.at_scalar_start = true;
-                self.just_closed_quote = false;
+                self.just_closed_quote = true;
                 i += 1;
                 continue;
             }
@@ -1726,7 +1759,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             } else if b == b']' || b == b'}' {
                 st.depth = st.depth.saturating_sub(1);
                 st.at_scalar_start = false;
-                st.just_closed_quote = false;
+                st.just_closed_quote = true;
             } else if b == b','
                 || (b == b':'
                     && (st.just_closed_quote
@@ -1887,7 +1920,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 if run_is_block_scalar {
                     run_buf.push_str(line);
                 } else {
-                    run_buf.push_str(strip_yaml_comment_inner(line, false));
+                    run_buf.push_str(strip_yaml_plain_scalar_comment(line));
                 }
                 run_buf.push('\n');
                 continue;
@@ -4472,15 +4505,13 @@ jobs:
               echo "${{ secrets.EXPLICIT_Q_LEAK }}"
           }
 "#;
-    assert!(
-        std::panic::catch_unwind(|| {
-            assert_workflow_run_no_secrets("r57_explicit_q.yml", explicit_q_flow)
-        })
-        .is_err(),
-        "R7-57-P3-1: explicit `?` key with `}}` inside quotes must not exit flow early"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r57_explicit_q.yml", explicit_q_flow),
+        "R7-57-P3-1: explicit `?` key with `}` inside quotes must not exit flow early",
     );
 
-    // R7-57-P3-2: multi-line `${{ ... }}` inside flow-style `run:` must not let `}}` decrement flow depth
+    // R7-57-P3-2 / R7-58-P2-1: discriminative multi-line `${{ ... }}` inside flow-style `run:`
+    // (no comma before `'`, and `}}}}` would drop depth 3->0 without in_gh_expr/gh_expr_in_sq).
     let multiline_gh_expr = r#"
 jobs:
   j:
@@ -4488,17 +4519,14 @@ jobs:
       - run:
           [
             ${{
-              format('{0}', 'x}}y')
+              format('x}}}}y')
             }},
             "echo ${{ secrets.MULTILINE_EXPR_LEAK }}"
           ]
 "#;
-    assert!(
-        std::panic::catch_unwind(|| {
-            assert_workflow_run_no_secrets("r57_multiline_gh.yml", multiline_gh_expr)
-        })
-        .is_err(),
-        "R7-57-P3-2: multi-line `${{ ... }}` in flow run must not prematurely close flow"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r57_multiline_gh.yml", multiline_gh_expr),
+        "R7-57-P3-2: multi-line `${{ ... }}` in flow run must not prematurely close flow",
     );
 
     // R7-57-P3-3: multi-line plain `run:` continuation line starting with `'` must NOT open a YAML quote
@@ -4524,12 +4552,9 @@ jobs:
             "leak": "${{ secrets.CROSS_LINE_COLON_LEAK }}"
           }
 "#;
-    assert!(
-        std::panic::catch_unwind(|| {
-            assert_workflow_run_no_secrets("r57_cross_line_colon.yml", cross_line_colon)
-        })
-        .is_err(),
-        "R7-57-OBS-1: quote closed on previous line before `:val` must keep at_scalar_start=true"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r57_cross_line_colon.yml", cross_line_colon),
+        "R7-57-OBS-1: quote closed on previous line before `:val` must keep at_scalar_start=true",
     );
 
     // R8 OBS-1: control pair — safe unclosed flow `run:` passes, secret unclosed flow `run:` panics
@@ -4537,11 +4562,56 @@ jobs:
     assert_workflow_run_no_secrets("r57_safe_unclosed.yml", safe_unclosed_flow);
     let leak_unclosed_flow =
         "jobs:\n  j:\n    steps:\n      - run: [\n          echo ${{ secrets.UNCLOSED_LEAK }}\n";
-    assert!(
-        std::panic::catch_unwind(|| {
-            assert_workflow_run_no_secrets("r57_leak_unclosed.yml", leak_unclosed_flow)
-        })
-        .is_err(),
-        "R8 OBS-1: unclosed flow run with secret must be caught at EOF"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r57_leak_unclosed.yml", leak_unclosed_flow),
+        "R8 OBS-1: unclosed flow run with secret must be caught at EOF",
+    );
+}
+
+#[test]
+fn round58_yaml_plain_scalar_and_flow_json_key_regressions() {
+    // R7-58-P3-1: comma/brace inside plain `run:` scalar or continuation must NOT trigger YAML quote mode
+    let plain_comma_quote_cont = r#"
+jobs:
+  j:
+    steps:
+      - run: echo hello
+          a, 'world # ${{ secrets.COMMENT_ONLY_SAFE }}
+"#;
+    assert_workflow_run_no_secrets("r58_plain_comma_cont.yml", plain_comma_quote_cont);
+
+    let plain_comma_quote_first = r#"
+jobs:
+  j:
+    steps:
+      - run: echo a, 'world # ${{ secrets.COMMENT_ONLY_SAFE }}
+"#;
+    assert_workflow_run_no_secrets("r58_plain_comma_first.yml", plain_comma_quote_first);
+
+    // R7-58-P3-2: YAML 1.2 JSON-like flow collection keys with adjacent `:` (`{a}:"b}c"`)
+    let run_flow_json_key = r#"
+jobs:
+  j:
+    steps:
+      - run:
+          {
+            {a}:"b}c",
+            "leak": "${{ secrets.FLOW_KEY_LEAK }}"
+          }
+"#;
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r58_run_flow_json_key.yml", run_flow_json_key),
+        "R7-58-P3-2: `{a}:\"b}c\"` in flow run must not exit flow early",
+    );
+
+    let step_flow_json_key = r#"
+jobs:
+  j:
+    steps:
+      - { {a}:"b}c", run: "echo ${{ secrets.FLOW_KEY_LEAK }}" }
+"#;
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r58_step_flow_json_key.yml", step_flow_json_key),
+        "R7-58-P3-2: `{a}:\"b}c\"` in step flow mapping must not exit flow early",
     );
 }

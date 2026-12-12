@@ -2742,7 +2742,12 @@ fn check_tools_workspace_cargo_toml(
             if stmt.starts_with("[[") && stmt.ends_with("]]") {
                 section_segs = vec!["[[".to_string()];
             } else {
-                section_segs = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+                let parsed = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+                section_segs = if parsed.is_empty() {
+                    vec!["[invalid]".to_string()]
+                } else {
+                    parsed
+                };
                 if section_segs.first().map(String::as_str) == Some("package") {
                     has_root_package = true;
                 }
@@ -2752,8 +2757,12 @@ fn check_tools_workspace_cargo_toml(
         let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') else {
             continue;
         };
+        let lhs_segs = split_toml_key_segments(lhs);
+        if lhs_segs.is_empty() {
+            continue;
+        }
         let mut full_segs = section_segs.clone();
-        full_segs.extend(split_toml_key_segments(lhs));
+        full_segs.extend(lhs_segs);
         if full_segs.first().map(String::as_str) == Some("package") {
             has_root_package = true;
         }
@@ -3923,15 +3932,24 @@ fn crate_inherits_workspace_lints(stmts: &[(usize, String)]) -> bool {
             if stmt.starts_with("[[") && stmt.ends_with("]]") {
                 section_segs = vec!["[[".to_string()];
             } else {
-                section_segs = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+                let parsed = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+                section_segs = if parsed.is_empty() {
+                    vec!["[invalid]".to_string()]
+                } else {
+                    parsed
+                };
             }
             continue;
         }
         let Some((lhs, rhs)) = split_once_outside_quotes(stmt, '=') else {
             continue;
         };
+        let lhs_segs = split_toml_key_segments(lhs);
+        if lhs_segs.is_empty() {
+            continue;
+        }
         let mut full_segs = section_segs.clone();
-        full_segs.extend(split_toml_key_segments(lhs));
+        full_segs.extend(lhs_segs);
         let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
         let rhs = rhs.trim();
         if seg_refs.as_slice() == ["lints", "workspace"] && rhs == "true" {
@@ -4107,18 +4125,29 @@ fn collect_crate_root_targets_with_statements(
         let mut explicit_targets = Vec::new();
         for (_, stmt) in stmts {
             if stmt.starts_with('[') && stmt.ends_with(']') {
-                if let Some(inner) = stmt.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
-                    section_segs = split_toml_key_segments(inner);
+                let parsed = if let Some(inner) =
+                    stmt.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
+                {
+                    split_toml_key_segments(inner)
                 } else {
-                    section_segs = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
-                }
+                    split_toml_key_segments(&stmt[1..stmt.len() - 1])
+                };
+                section_segs = if parsed.is_empty() {
+                    vec!["[invalid]".to_string()]
+                } else {
+                    parsed
+                };
                 continue;
             }
             let Some((lhs, rhs)) = split_once_outside_quotes(stmt, '=') else {
                 continue;
             };
+            let lhs_segs = split_toml_key_segments(lhs);
+            if lhs_segs.is_empty() {
+                continue;
+            }
             let mut full_segs = section_segs.clone();
-            full_segs.extend(split_toml_key_segments(lhs));
+            full_segs.extend(lhs_segs);
             let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
             let rhs = rhs.trim();
 

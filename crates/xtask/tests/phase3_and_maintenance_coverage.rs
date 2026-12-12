@@ -2965,12 +2965,21 @@ fn round57_toml_scanner_and_key_segments_regressions() {
         "[workspace]\nmembers = [\"sample-tool\"]\n[workspace.lints.clippy]\n\"disallowed_\" \"types\" = \"deny\"\n",
         "[workspace]\nmembers = [\"sample-tool\"]\n[workspace.lints.clippy]\ndisallowed _types = \"deny\"\n",
         "[workspace]\nmembers = [\"sample-tool\"]\n[\"\"workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+        // R4-58-P3-1: malformed lhs key must not alias section_segs
+        "[workspace]\nmembers = [\"sample-tool\"]\nbad key = { lints = { clippy = { disallowed_types = \"deny\" } } }\n",
+        // R4-58-P3-2: malformed [bad..section] header must not reset section_segs to root []
+        "[workspace]\nmembers = [\"sample-tool\"]\n[bad..section]\nworkspace.lints.clippy.disallowed_types = \"deny\"\n",
     ] {
         fs::write(root.join("tools/Cargo.toml"), bad_toml).unwrap();
         let rep = run_phase3_check(root);
         assert!(
-            !rep.tools_workspace_hygiene.passed,
-            "R4-57-P3-2: malformed TOML key must not satisfy hygiene:\n{bad_toml}\nviolations: {:?}",
+            !rep.tools_workspace_hygiene.passed
+                && rep
+                    .tools_workspace_hygiene
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("disallowed_types")),
+            "R4-57/58: malformed TOML key/header must not satisfy hygiene:\n{bad_toml}\nviolations: {:?}",
             rep.tools_workspace_hygiene.violations
         );
     }

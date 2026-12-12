@@ -1164,7 +1164,8 @@ class CausalVmRestoreTests(unittest.TestCase):
                 return fd
 
             def _track_close(fd):
-                closed_fds.append(fd)
+                if opened_fds:
+                    closed_fds.append(fd)
                 return real_close(fd)
 
             with unittest.mock.patch.object(RUNNER.os, "open", side_effect=_track_open),                  unittest.mock.patch.object(RUNNER.os, "close", side_effect=_track_close),                  unittest.mock.patch.object(RUNNER.os, "fdopen", side_effect=OSError("fdopen failed")):
@@ -1172,6 +1173,9 @@ class CausalVmRestoreTests(unittest.TestCase):
                     RUNNER._write_report_atomic(out_path, "{}")
             self.assertEqual(len(opened_fds), 1)
             self.assertIn(opened_fds[0], closed_fds)
+            with self.assertRaises(OSError) as cm:
+                os.fstat(opened_fds[0])
+            self.assertEqual(cm.exception.errno, errno.EBADF)
             self.assertEqual(list(pathlib.Path(td).iterdir()), [])
 
     def test_write_report_atomic_no_double_close_on_replace_failure(self) -> None:
