@@ -3115,6 +3115,12 @@ impl LiveUccdBackend {
             // replacement on a durable unresolved `Dispatched` journal fence, and only record
             // terminal `ConfirmedApplied` AFTER both `renameat` and parent-directory `fsync`
             // succeed.
+            let pre_tx_profile_name = self
+                .read_rw(&self.settings)
+                .profiles
+                .values()
+                .find(|p| p.id == committed_profile.id)
+                .map(|p| p.name.clone());
             let pre_tx_snap = self.facade.state_store().load();
             let updates_base_profile = self.txn_updates_base_profile(
                 temp_profile_op,
@@ -3246,19 +3252,45 @@ impl LiveUccdBackend {
             });
             let mut tx_committed_active_rev: Option<u64> = None;
             let mut deferred_by_active_lease = false;
+            let resolve_lease_target_post_tx = |lease_target: &str| -> String {
+                if delete_profile_id == Some(lease_target) || lease_target == committed_profile.id {
+                    return lease_target.to_string();
+                }
+                if self
+                    .read_rw(&self.settings)
+                    .profiles
+                    .values()
+                    .any(|p| p.id == lease_target)
+                {
+                    return lease_target.to_string();
+                }
+                if let (Some(del_id), Some(del_name)) =
+                    (delete_profile_id, pending_deleted_name.as_deref())
+                {
+                    if del_name.eq_ignore_ascii_case(lease_target) {
+                        return del_id.to_string();
+                    }
+                }
+                if let Some(old_name) = pre_tx_profile_name.as_deref() {
+                    if old_name.eq_ignore_ascii_case(lease_target) {
+                        return committed_profile.id.clone();
+                    }
+                }
+                self.resolve_temp_profile_alias(lease_target)
+            };
             match tx_report.outcome {
                 ucc_contracts::TxOutcome::Committed => {
                     if !updates_base_profile {
                         // R4-W5-2: Restore only fields written by this tx_generation and consult
                         // live TempProfile leases so concurrent M16 ActionExecutor transitions are
                         // never clobbered by a stale `pre_tx_snap`.
+                        let mut deleting_leased_profile = false;
                         if !is_lease_apply {
                             if let Some(lease_target) =
                                 self.facade.active_temp_profile_lease_target()
                             {
-                                let resolved_lease_id =
-                                    self.resolve_temp_profile_alias(&lease_target);
-                                let deleting_leased_profile =
+                                let resolved_lease_id = resolve_lease_target_post_tx(&lease_target);
+                                deleting_leased_profile =
                                     delete_profile_id == Some(resolved_lease_id.as_str());
                                 if committed_profile.id != resolved_lease_id
                                     && !deleting_leased_profile
@@ -3268,20 +3300,27 @@ impl LiveUccdBackend {
                             }
                         }
                         self.facade.state_store().commit_transition(|st| {
-                            let live_lease_target = self.facade.active_temp_profile_lease_target();
+                            let live_lease_target = if deleting_leased_profile {
+                                None
+                            } else {
+                                self.facade.active_temp_profile_lease_target()
+                            };
                             if st.desired.revisions.profile_gen == tx_generation {
                                 if st.desired.base_profile_id == committed_profile.id {
                                     st.desired.base_profile_id =
                                         pre_tx_snap.desired.base_profile_id.clone();
                                 }
-                                if st.desired.active_profile_id == committed_profile.id {
+                                if !deleting_leased_profile
+                                    && st.desired.active_profile_id == committed_profile.id
+                                {
                                     st.desired.active_profile_id =
                                         live_lease_target.clone().unwrap_or_else(|| {
                                             pre_tx_snap.desired.active_profile_id.clone()
                                         });
                                 }
                             }
-                            if st.applied.committed_profile_gen == tx_generation
+                            if !deleting_leased_profile
+                                && st.applied.committed_profile_gen == tx_generation
                                 && st.applied.committed_profile_id.as_deref()
                                     == Some(committed_profile.id.as_str())
                             {
@@ -3292,32 +3331,47 @@ impl LiveUccdBackend {
                     } else if let Some(lease_target) =
                         self.facade.active_temp_profile_lease_target()
                     {
+                        let mut deleting_leased_profile = false;
                         if !is_lease_apply {
-                            let resolved_lease_id = self.resolve_temp_profile_alias(&lease_target);
-                            let deleting_leased_profile =
+                            let resolved_lease_id = resolve_lease_target_post_tx(&lease_target);
+                            deleting_leased_profile =
                                 delete_profile_id == Some(resolved_lease_id.as_str());
                             if committed_profile.id != resolved_lease_id && !deleting_leased_profile
                             {
                                 deferred_by_active_lease = true;
                             }
                         }
-                        self.facade.state_store().commit_transition(|st| {
-                            let effective_lease = self
-                                .facade
-                                .active_temp_profile_lease_target()
-                                .unwrap_or(lease_target);
-                            if st.desired.revisions.profile_gen == tx_generation
-                                && st.desired.active_profile_id == committed_profile.id
+                        if deleting_leased_profile {
+                            let post_tx_snap = self.facade.state_store().load();
+                            if post_tx_snap.desired.active_profile_id == committed_profile.id
+                                && pre_tx_snap.desired.active_profile_id != committed_profile.id
                             {
-                                st.desired.active_profile_id = effective_lease.clone();
+                                tx_committed_active_rev = Some(post_tx_snap.published_revision);
                             }
-                            if st.applied.committed_profile_gen == tx_generation
-                                && st.applied.committed_profile_id.as_deref()
-                                    == Some(committed_profile.id.as_str())
-                            {
-                                st.applied.committed_profile_id = Some(effective_lease);
-                            }
-                        });
+                        } else {
+                            let synced_base_profile_id = deferred_by_active_lease
+                                .then(|| self.base_profile_id_for_current_power_state());
+                            self.facade.state_store().commit_transition(|st| {
+                                let effective_lease = self
+                                    .facade
+                                    .active_temp_profile_lease_target()
+                                    .unwrap_or(lease_target);
+                                if st.desired.revisions.profile_gen == tx_generation {
+                                    if let Some(ref base_id) = synced_base_profile_id {
+                                        st.desired.base_profile_id = base_id.clone();
+                                    }
+                                    if st.desired.active_profile_id == committed_profile.id {
+                                        st.desired.active_profile_id = effective_lease.clone();
+                                    }
+                                }
+                                if st.applied.committed_profile_gen == tx_generation
+                                    && st.applied.committed_profile_id.as_deref()
+                                        == Some(committed_profile.id.as_str())
+                                {
+                                    st.applied.committed_profile_id = Some(effective_lease);
+                                }
+                            });
+                        }
                     } else {
                         let post_tx_snap = self.facade.state_store().load();
                         if post_tx_snap.desired.active_profile_id == committed_profile.id
@@ -3462,7 +3516,7 @@ impl LiveUccdBackend {
             // journal commit and commit publication) when deleting an active profile with custom
             // TDP limits in favor of a fallback profile without explicit TDP limits.
             let mut tdp_restore_ok = true;
-            let mut tdp_restored_any = false;
+            let mut restored_tdp_channels = vec![false; self.capabilities.tdp_channels];
             if let Some(prev_active) = prev_active_for_delete {
                 if committed_profile.odm_power_limits.is_empty() && self.platform.is_available() {
                     if self.write_aborted_by_shutdown()
@@ -3510,7 +3564,9 @@ impl LiveUccdBackend {
                             }
                             if let Some(default_w) = fallback_w {
                                 if self.write_tdp_verified(idx, default_w) {
-                                    tdp_restored_any = true;
+                                    if let Some(slot) = restored_tdp_channels.get_mut(idx) {
+                                        *slot = true;
+                                    }
                                 } else {
                                     warn!(
                                         channel = idx,
@@ -3578,49 +3634,48 @@ impl LiveUccdBackend {
             let allow_baseline_hw_reads = !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
                 && !self.write_aborted_by_shutdown();
-            let hw_tdps = if tdp_restored_any {
-                if allow_baseline_hw_reads {
-                    (0..self.capabilities.tdp_channels)
-                        .map(|idx| self.platform.read_tdp(idx).ok())
-                        .collect()
-                } else {
-                    vec![None; self.capabilities.tdp_channels]
-                }
-            } else {
-                (0..self.capabilities.tdp_channels)
-                    .map(|idx| {
-                        if idx < target_tdps.len() {
-                            let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
-                            inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
-                            drop(inflight);
-                            Some(target_tdps[idx])
-                        } else if target_odm_code.is_some() {
-                            let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
-                            inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
-                            drop(inflight);
-                            if allow_baseline_hw_reads
-                                && self.tdp_write_seq.load(Ordering::SeqCst)
-                                    == expected_post_odm_tdp_seq
-                            {
-                                let val = self.platform.read_tdp(idx).ok();
-                                if self.tdp_write_seq.load(Ordering::SeqCst)
-                                    == expected_post_odm_tdp_seq
-                                {
-                                    val
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else if allow_baseline_hw_reads {
-                            self.snapshot_unmanaged_tdp_baseline(tx_id, idx)
+            let hw_tdps = (0..self.capabilities.tdp_channels)
+                .map(|idx| {
+                    if restored_tdp_channels.get(idx).copied().unwrap_or(false) {
+                        let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
+                        inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
+                        drop(inflight);
+                        if allow_baseline_hw_reads {
+                            self.platform.read_tdp(idx).ok()
                         } else {
                             None
                         }
-                    })
-                    .collect()
-            };
+                    } else if idx < target_tdps.len() {
+                        let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
+                        inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
+                        drop(inflight);
+                        Some(target_tdps[idx])
+                    } else if target_odm_code.is_some() {
+                        let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
+                        inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
+                        drop(inflight);
+                        if allow_baseline_hw_reads
+                            && self.tdp_write_seq.load(Ordering::SeqCst)
+                                == expected_post_odm_tdp_seq
+                        {
+                            let val = self.platform.read_tdp(idx).ok();
+                            if self.tdp_write_seq.load(Ordering::SeqCst)
+                                == expected_post_odm_tdp_seq
+                            {
+                                val
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else if allow_baseline_hw_reads {
+                        self.snapshot_unmanaged_tdp_baseline(tx_id, idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             let hw_odm = if let Some(code) = target_odm_code {
                 let mut inflight = self.lock_mutex(&self.in_flight_odm_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);

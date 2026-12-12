@@ -546,14 +546,16 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview()
             || aborted()
             || !self.capabilities.device.ctgp_supported
-            || !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset)
+            || (!allow_during_shutdown_rollback
+                && !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset))
         {
             return NvmlApplyOutcome::Failed;
         }
 
         // Priority aligned with `read_ctgp_baseline`: sysfs -> platform -> NVML.
         if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {
-            if !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset)
+            if (!allow_during_shutdown_rollback
+                && !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset))
                 || aborted()
             {
                 return NvmlApplyOutcome::Failed;
@@ -599,7 +601,11 @@ impl LiveUccdBackend {
                 tracing::warn!(min_w, max_w, "Invalid platform cTGP limits (min_w > max_w)");
                 return NvmlApplyOutcome::Failed;
             }
-            if !(0..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset) || aborted() {
+            if (!allow_during_shutdown_rollback
+                && !(0..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset))
+                || (allow_during_shutdown_rollback && offset < 0)
+                || aborted()
+            {
                 return NvmlApplyOutcome::Failed;
             }
             let target_w = min_w.saturating_add(offset).clamp(min_w, max_w);
