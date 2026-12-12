@@ -242,7 +242,7 @@ For quick local execution, `./run-preview.sh` configures `build-preview/` with `
 | `cargo run -p xtask -- phase2-check` | Runs Phase 2 contract and architectural verification checks |
 | `cargo run -p xtask -- phase3-check` | Runs Phase 3 verification checks (including `ucc-daemon-core` LOC limits and traceability checks) |
 | `cargo run -p xtask -- wiring-check [--enforce]` | Audits production wiring of M16/Windows subsystems in `crates/uccd/src/` and `REQUIREMENTS_TRACEABILITY.toml` `1.2.0` closure (`--enforce` fails non-zero when blocked) |
-| `cargo run -p xtask -- semantic-check [--inventory-only]` | Verifies semantic coverage of D-Bus methods/signals, CLI commands, and runtime contracts (`--inventory-only` emits the inventory without failing on gaps) |
+| `cargo run -p xtask -- semantic-check [--inventory-only]` | Loads Cargo workspace inventories (`Cargo.toml` and `tools/Cargo.toml`) and runs `tools/` Clippy `sim-mode-a` semantic lints (`disallowed_types`, `disallowed_methods`); `--inventory-only` emits the JSON inventories and skips Clippy |
 
 ---
 

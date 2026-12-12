@@ -742,9 +742,9 @@ fn maintenance_desktop_transition_error_and_rollback_paths() {
     .unwrap();
     let err = dt_ov.activate(&prefs).unwrap_err();
     assert!(
-        err.to_ascii_lowercase().contains("override")
-            || err.to_ascii_lowercase().contains("failed")
-            || err.to_ascii_lowercase().contains("write"),
+        err.contains("control-center.desktop")
+            || err.to_ascii_lowercase().contains("is a directory")
+            || err.to_ascii_lowercase().contains("override"),
         "unexpected activate override error: {err}"
     );
 
@@ -1859,10 +1859,12 @@ fn maintenance_verify_bundle_invalid_caps_sha_and_prepare_deployment_errors() {
     };
     let err = prepare_deployment(&args, tmp.path(), &runner, false).unwrap_err();
     assert!(
-        err.contains("Failed")
-            || err.contains("missing")
-            || err.contains("not found")
-            || err.contains("preview"),
+        err.contains("missing_build")
+            || err.contains("missing_data")
+            || err.contains("normal.xml")
+            || err.contains("preview")
+            || err.contains("version.h")
+            || err.contains("No such file"),
         "unexpected prepare_deployment error: {err}"
     );
 }

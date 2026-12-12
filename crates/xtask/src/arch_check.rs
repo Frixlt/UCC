@@ -1418,8 +1418,8 @@ fn split_top_level_type_commas(input: &str) -> Vec<&str> {
             b'}' => brace = brace.saturating_sub(1),
             b'[' => bracket += 1,
             b']' => bracket = bracket.saturating_sub(1),
-            b'<' => angle += 1,
-            b'>' => angle = angle.saturating_sub(1),
+            b'<' if paren == 0 && brace == 0 && bracket == 0 => angle += 1,
+            b'>' if paren == 0 && brace == 0 && bracket == 0 => angle = angle.saturating_sub(1),
             b',' if paren == 0 && brace == 0 && bracket == 0 && angle == 0 => {
                 parts.push(input[start..i].trim());
                 start = i + 1;
@@ -1454,8 +1454,8 @@ fn has_top_level_type_comma(input: &str) -> bool {
             b'}' => brace = brace.saturating_sub(1),
             b'[' => bracket += 1,
             b']' => bracket = bracket.saturating_sub(1),
-            b'<' => angle += 1,
-            b'>' => angle = angle.saturating_sub(1),
+            b'<' if paren == 0 && brace == 0 && bracket == 0 => angle += 1,
+            b'>' if paren == 0 && brace == 0 && bracket == 0 => angle = angle.saturating_sub(1),
             b',' if paren == 0 && brace == 0 && bracket == 0 && angle == 0 => return true,
             _ => {}
         }
@@ -1512,6 +1512,10 @@ fn split_top_level_single_colon(s: &str) -> Option<(&str, &str)> {
     let mut ad = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
         match bytes[i] {
             b'(' => pd += 1,
             b')' => pd = pd.saturating_sub(1),
@@ -1519,8 +1523,8 @@ fn split_top_level_single_colon(s: &str) -> Option<(&str, &str)> {
             b']' => kd = kd.saturating_sub(1),
             b'{' => bd += 1,
             b'}' => bd = bd.saturating_sub(1),
-            b'<' => ad += 1,
-            b'>' => ad = ad.saturating_sub(1),
+            b'<' if pd == 0 && kd == 0 && bd == 0 => ad += 1,
+            b'>' if pd == 0 && kd == 0 && bd == 0 => ad = ad.saturating_sub(1),
             b':' if pd == 0 && kd == 0 && bd == 0 && ad == 0 => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b':' {
                     i += 2;
@@ -1626,9 +1630,40 @@ fn slice_array_elems<'a>(base: ArrayElems<'a>, start_s: &str, rest: &str) -> Arr
                     let clamped_en = en.min(elems.len());
                     ArrayElems::List(elems[st..clamped_en].to_vec())
                 }
-                (Some(st), None) if st <= elems.len() => ArrayElems::List(elems[st..].to_vec()),
+                (Some(st), None) if st <= elems.len() => {
+                    let mut variants = Vec::new();
+                    for en in st..=elems.len() {
+                        variants.push(ArrayElems::List(elems[st..en].to_vec()));
+                    }
+                    ArrayElems::AnyOf(variants)
+                }
                 (Some(_), _) => ArrayElems::List(Vec::new()),
-                (None, _) => ArrayElems::List(elems),
+                (None, Some(en)) => {
+                    let clamped_en = en.min(elems.len());
+                    let mut variants = Vec::new();
+                    for st in 0..=clamped_en {
+                        variants.push(ArrayElems::List(elems[st..clamped_en].to_vec()));
+                    }
+                    ArrayElems::AnyOf(variants)
+                }
+                (None, None) => {
+                    let mut variants = Vec::new();
+                    if elems.len() <= 16 {
+                        for st in 0..=elems.len() {
+                            for en in st..=elems.len() {
+                                variants.push(ArrayElems::List(elems[st..en].to_vec()));
+                            }
+                        }
+                    } else {
+                        for st in 0..=elems.len() {
+                            variants.push(ArrayElems::List(elems[st..].to_vec()));
+                        }
+                        for en in 0..=elems.len() {
+                            variants.push(ArrayElems::List(elems[..en].to_vec()));
+                        }
+                    }
+                    ArrayElems::AnyOf(variants)
+                }
             }
         }
     }
@@ -1668,24 +1703,91 @@ fn index_array_elems<'a>(base: ArrayElems<'a>, idx_inner: &str) -> Option<ArrayE
     }
 }
 
+fn unwrap_smart_pointer_ctor_expr(s: &str) -> Option<&str> {
+    let open = s.find('(')?;
+    if !is_outer_delim_pair(&s[open..], b'(', b')') {
+        return None;
+    }
+    let callee = s[..open].trim();
+    let callee_no_turbo = match callee.find("::<") {
+        Some(pos) => {
+            let tail = &callee[pos + 2..];
+            let close = find_matching_angle(tail.as_bytes(), 0)?;
+            let after = tail[close + 1..].trim();
+            if after.is_empty() {
+                callee[..pos].trim()
+            } else {
+                after
+            }
+        }
+        None => callee,
+    };
+    let mut segs = callee_no_turbo.rsplit("::");
+    let method = segs.next()?.trim();
+    let ty = segs.next()?.trim();
+    let ty_base = ty.split('<').next().unwrap_or(ty).trim();
+    if matches!(ty_base, "Box" | "Arc" | "Rc") && matches!(method, "new" | "from") {
+        let inner = s[open + 1..s.len() - 1].trim();
+        if !inner.is_empty() && !has_top_level_comma(inner) {
+            return Some(inner);
+        }
+    }
+    None
+}
+
 fn unwrap_parens_blocks_and_refs(mut s: &str) -> (&str, usize) {
-    let mut total_ref_depth = 0usize;
+    let mut net_ref_depth: isize = 0;
     loop {
         let prev = s;
+        s = s.trim();
+        while let Some(rest) = s.strip_prefix('*') {
+            net_ref_depth -= 1;
+            s = rest.trim_start();
+        }
         let (after_amp, d) = strip_leading_amp_mut(s);
-        total_ref_depth += d;
+        net_ref_depth += d as isize;
         s = unwrap_grouping_parens_and_block(after_amp);
+        if let Some(inner) = unwrap_smart_pointer_ctor_expr(s) {
+            s = inner;
+        }
         if s == prev {
             break;
         }
     }
-    (s, total_ref_depth)
+    (s, net_ref_depth.max(0) as usize)
 }
 
 fn parse_rust_usize_literal(s: &str) -> Option<usize> {
     let t = s.trim();
     let without_suffix = t.strip_suffix("usize").unwrap_or(t);
     let cleaned: String = without_suffix.chars().filter(|&c| c != '_').collect();
+    if let Some(hex) = cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+    {
+        if hex.is_empty() {
+            return None;
+        }
+        return usize::from_str_radix(hex, 16).ok();
+    }
+    if let Some(bin) = cleaned
+        .strip_prefix("0b")
+        .or_else(|| cleaned.strip_prefix("0B"))
+    {
+        if bin.is_empty() {
+            return None;
+        }
+        return usize::from_str_radix(bin, 2).ok();
+    }
+    if let Some(oct) = cleaned
+        .strip_prefix("0o")
+        .or_else(|| cleaned.strip_prefix("0O"))
+    {
+        if oct.is_empty() {
+            return None;
+        }
+        return usize::from_str_radix(oct, 8).ok();
+    }
     if cleaned.is_empty() || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -2788,8 +2890,49 @@ fn collect_real_clock_bindings(
                 Some(ci) => (lhs_full[..ci].trim(), lhs_full[ci..].trim()),
                 None => (lhs_full, ""),
             };
+            if let Some(ty) = type_ann_slice.strip_prefix(':') {
+                bind_pattern_from_type(
+                    pat_only,
+                    ty,
+                    0,
+                    real_clock_names,
+                    &mut vars,
+                    &mut ref_depths,
+                    Some((&mut matched_vars, &mut matched_ref_depths)),
+                );
+            }
             let pat_idents = extract_pat_idents(pat_only);
-            if pat_idents.is_empty() {
+            let (unwrapped_pat, unwrapped_pat_deref) = {
+                let mut p = pat_only.trim();
+                let mut deref_d = 0usize;
+                loop {
+                    let prev = p;
+                    p = strip_leading_rust_attrs(p.trim());
+                    let (after_amp, d) = strip_leading_amp_mut(p);
+                    deref_d += d;
+                    p = after_amp;
+                    if is_outer_delim_pair(p, b'(', b')') {
+                        let inner = p[1..p.len() - 1].trim();
+                        if !has_top_level_comma(inner) {
+                            p = inner;
+                            continue;
+                        }
+                    }
+                    if let Some((_, rhs_pat)) = split_top_level_at_pattern(p) {
+                        p = rhs_pat;
+                        continue;
+                    }
+                    if p == prev {
+                        break;
+                    }
+                }
+                (p, deref_d)
+            };
+            let unwrapped_is_tuple = is_outer_delim_pair(unwrapped_pat, b'(', b')')
+                && has_top_level_comma(&unwrapped_pat[1..unwrapped_pat.len() - 1]);
+            let unwrapped_is_array =
+                !const_static_only && is_outer_delim_pair(unwrapped_pat, b'[', b']');
+            if pat_idents.is_empty() && !unwrapped_is_tuple && !unwrapped_is_array {
                 continue;
             }
             let (type_ann_is_real_clock, type_ann_ref_depth) =
@@ -2848,6 +2991,47 @@ fn collect_real_clock_bindings(
             // stripping the `else` branch of an `if ... else ...` initializer or nested `if/else`.
             if !const_static_only && !cond_let {
                 rhs_slice = strip_let_else_tail(rhs_slice);
+            }
+            if unwrapped_is_tuple {
+                let (rhs_val, rhs_ref_depth) = unwrap_parens_blocks_and_refs(rhs_slice);
+                let inherited_ref_depth = rhs_ref_depth.saturating_sub(unwrapped_pat_deref);
+                if is_outer_delim_pair(rhs_val, b'(', b')') {
+                    let pat_parts =
+                        split_top_level_commas(&unwrapped_pat[1..unwrapped_pat.len() - 1]);
+                    let rhs_parts = split_top_level_commas(&rhs_val[1..rhs_val.len() - 1]);
+                    for (pat_elem, rhs_elem) in pair_pat_and_rhs_with_rest(&pat_parts, &rhs_parts) {
+                        if let Some(rhs_elem_ref_depth) = rhs_resolves_to_real_clock(
+                            rhs_elem,
+                            real_clock_names,
+                            &vars,
+                            &ref_depths,
+                        ) {
+                            for (vname, pat_is_ref, pat_deref) in extract_pat_idents(pat_elem) {
+                                let eff = calc_eff_ref_depth(
+                                    rhs_elem_ref_depth + inherited_ref_depth,
+                                    pat_is_ref,
+                                    pat_deref,
+                                );
+                                record_real_clock_binding(vname, eff, &mut vars, &mut ref_depths);
+                            }
+                        }
+                    }
+                }
+            } else if unwrapped_is_array {
+                let (rhs_val, rhs_ref_depth) = unwrap_parens_blocks_and_refs(rhs_slice);
+                if let Some(elems) = resolve_array_literal_elements(rhs_val) {
+                    let inherited_ref_depth = rhs_ref_depth.saturating_sub(unwrapped_pat_deref);
+                    let pat_parts =
+                        split_top_level_commas(&unwrapped_pat[1..unwrapped_pat.len() - 1]);
+                    bind_array_elems_to_pat(
+                        &elems,
+                        &pat_parts,
+                        inherited_ref_depth,
+                        real_clock_names,
+                        &mut vars,
+                        &mut ref_depths,
+                    );
+                }
             }
             if type_ann_is_real_clock {
                 let (_, rhs_ref_depth) = strip_leading_amp_mut(rhs_slice);
@@ -3004,15 +3188,32 @@ fn unwrap_smart_pointer_type(ty: &str) -> Option<&str> {
     }
     let bytes = ty.as_bytes();
     let mut depth = 0usize;
-    for (idx, &b) in bytes.iter().enumerate().skip(open) {
-        if b == b'<' {
-            depth += 1;
-        } else if b == b'>' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 && idx + 1 < bytes.len() {
-                return None;
-            }
+    let mut pd = 0usize;
+    let mut kd = 0usize;
+    let mut bd = 0usize;
+    let mut idx = open;
+    while idx < bytes.len() {
+        if bytes[idx] == b'-' && idx + 1 < bytes.len() && bytes[idx + 1] == b'>' {
+            idx += 2;
+            continue;
         }
+        match bytes[idx] {
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b'[' => kd += 1,
+            b']' => kd = kd.saturating_sub(1),
+            b'{' => bd += 1,
+            b'}' => bd = bd.saturating_sub(1),
+            b'<' if pd == 0 && kd == 0 && bd == 0 => depth += 1,
+            b'>' if pd == 0 && kd == 0 && bd == 0 => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && idx + 1 < bytes.len() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
     }
     if depth != 0 {
         return None;
@@ -3024,22 +3225,12 @@ fn unwrap_smart_pointer_type(ty: &str) -> Option<&str> {
     }
     let inner = ty[open + 1..ty.len() - 1].trim();
     // Take first top-level generic argument (e.g. `Box<RealClock, Global>` -> `RealClock`).
-    let mut pd = 0usize;
-    let mut kd = 0usize;
-    let mut ad = 0usize;
-    for (idx, &b) in inner.as_bytes().iter().enumerate() {
-        match b {
-            b'(' => pd += 1,
-            b')' => pd = pd.saturating_sub(1),
-            b'[' => kd += 1,
-            b']' => kd = kd.saturating_sub(1),
-            b'<' => ad += 1,
-            b'>' => ad = ad.saturating_sub(1),
-            b',' if pd == 0 && kd == 0 && ad == 0 => return Some(inner[..idx].trim()),
-            _ => {}
-        }
-    }
-    Some(inner)
+    Some(
+        split_top_level_type_commas(inner)
+            .into_iter()
+            .next()
+            .unwrap_or(inner),
+    )
 }
 
 fn strip_type_refs_and_smart_ptrs(mut ty: &str) -> (&str, usize) {
@@ -3250,34 +3441,7 @@ fn collect_typed_params_from_slice(
     vars: &mut std::collections::BTreeSet<String>,
     ref_depths: &mut std::collections::BTreeMap<String, usize>,
 ) {
-    let bytes = params.as_bytes();
-    let mut start = 0usize;
-    let mut pdepth = 0usize;
-    let mut adepth = 0usize;
-    let mut kdepth = 0usize;
-    let mut bdepth = 0usize;
-    let mut splits = Vec::new();
-    for (idx, &b) in bytes.iter().enumerate() {
-        match b {
-            b'(' => pdepth += 1,
-            b')' => pdepth = pdepth.saturating_sub(1),
-            b'<' => adepth += 1,
-            b'>' => adepth = adepth.saturating_sub(1),
-            b'[' => kdepth += 1,
-            b']' => kdepth = kdepth.saturating_sub(1),
-            b'{' => bdepth += 1,
-            b'}' => bdepth = bdepth.saturating_sub(1),
-            b',' if pdepth == 0 && adepth == 0 && kdepth == 0 && bdepth == 0 => {
-                splits.push(&params[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    if start <= params.len() {
-        splits.push(&params[start..]);
-    }
-    for param in splits {
+    for param in split_top_level_type_commas(params) {
         let param = param.trim();
         let Some((pat, ty)) = split_top_level_single_colon(param) else {
             continue;
@@ -3384,13 +3548,29 @@ fn collect_typed_param_real_clock_vars(
             let mut bdepth = 0usize;
             let mut close = None;
             while cur < bytes.len() {
+                if bytes[cur] == b'-' && cur + 1 < bytes.len() && bytes[cur + 1] == b'>' {
+                    cur += 2;
+                    continue;
+                }
                 match bytes[cur] {
                     b'(' => pdepth += 1,
-                    b')' => pdepth = pdepth.saturating_sub(1),
-                    b'<' => adepth += 1,
-                    b'>' => adepth = adepth.saturating_sub(1),
+                    b')' => {
+                        if pdepth == 0 {
+                            break;
+                        }
+                        pdepth -= 1;
+                    }
+                    b'<' if pdepth == 0 && kdepth == 0 && bdepth == 0 => adepth += 1,
+                    b'>' if pdepth == 0 && kdepth == 0 && bdepth == 0 => {
+                        adepth = adepth.saturating_sub(1);
+                    }
                     b'[' => kdepth += 1,
-                    b']' => kdepth = kdepth.saturating_sub(1),
+                    b']' => {
+                        if kdepth == 0 {
+                            break;
+                        }
+                        kdepth -= 1;
+                    }
                     b'{' => bdepth += 1,
                     b'}' => {
                         if bdepth == 0 {
@@ -3418,7 +3598,12 @@ fn collect_typed_param_real_clock_vars(
             }
             if let Some(close_idx) = close {
                 let inner = &code[open + 1..close_idx];
-                if inner.contains(':') {
+                let has_typed_param = split_top_level_type_commas(inner).into_iter().any(|p| {
+                    split_top_level_single_colon(p).is_some_and(|(lhs, rhs)| {
+                        !lhs.is_empty() && !lhs.starts_with('\'') && !rhs.is_empty()
+                    })
+                });
+                if has_typed_param {
                     collect_typed_params_from_slice(inner, real_clock_names, vars, ref_depths);
                     i = close_idx + 1;
                 } else {
@@ -4251,29 +4436,10 @@ enum TypeRhsTarget<'a> {
 
 fn strip_grouping_parens(mut s: &str) -> &str {
     s = s.trim();
-    while let Some(inner) = s
-        .strip_prefix('(')
-        .and_then(|inner| inner.strip_suffix(')'))
-    {
-        let mut depth = 0usize;
-        let mut wraps_whole = true;
-        let mut has_comma = false;
-        for b in inner.bytes() {
-            match b {
-                b'(' => depth += 1,
-                b')' => {
-                    if depth == 0 {
-                        wraps_whole = false;
-                        break;
-                    }
-                    depth -= 1;
-                }
-                b',' if depth == 0 => has_comma = true,
-                _ => {}
-            }
-        }
-        if wraps_whole && depth == 0 && !has_comma {
-            s = inner.trim();
+    while is_outer_delim_pair(s, b'(', b')') {
+        let inner = s[1..s.len() - 1].trim();
+        if !has_top_level_type_comma(inner) {
+            s = inner;
         } else {
             break;
         }
@@ -18937,5 +19103,88 @@ struct Fields {
             !vars.contains("c_fp"),
             "c_fp has type Foo<u32, RealClock, i32> and must not be flagged: {vars:?}"
         );
+    }
+
+    #[test]
+    fn round39_closures_generic_parens_dynamic_slices_let_bindings_deref_and_radix() {
+        let rc_names: std::collections::BTreeSet<String> = ["RealClock".to_string()].into();
+        let empty = std::collections::BTreeSet::new();
+
+        // R2-P1-2: parenthesized multi-arg generic type aliases
+        let alias_src = r#"
+            type Id<A, B> = B;
+            type MyInstant = (Id<u32, std::time::Instant>);
+            type MyClock = (Id<u32, RealClock>);
+            fn use_aliases(c: MyClock) {
+                let _ = MyInstant::now();
+                c.now();
+            }
+        "#;
+        let mut alias_pairs = Vec::new();
+        collect_instant_alias_pairs(alias_src, &mut alias_pairs);
+        let inst_aliases = resolve_instant_aliases(&alias_pairs);
+        let rc_aliases = resolve_named_aliases(&alias_pairs, "RealClock");
+        assert!(
+            inst_aliases.contains("MyInstant"),
+            "MyInstant must be registered: {inst_aliases:?}"
+        );
+        assert!(
+            rc_aliases.contains("MyClock"),
+            "MyClock must be registered: {rc_aliases:?}"
+        );
+
+        // R2-P1-1, R2-P1-3, R2-P1-4, R2-P2-1, R2-P2-2, R2-P3-1
+        let src = r#"
+            fn t_r39(
+                a: u32,
+                i: usize,
+                j: usize,
+                t: (RealClock, u8),
+                arr: [RealClock; 1],
+                (_, c_const_cmp): ([u8; { 1 < 2 } as usize], RealClock),
+                (_, c_box_fn): Box<(fn() -> (), RealClock)>,
+            ) {
+                helper(a | u32::MAX, |c_path_or: RealClock| { let _ = c_path_or; });
+                helper(a | S { x: 1 }.x, |c_struct_or: RealClock| { let _ = c_struct_or; });
+                if let [Some(c_dyn_from)] = [None, Some(RealClock)][i..] { let _ = c_dyn_from; }
+                if let [.., Some(c_dyn_to)] = [Some(RealClock), None][..j] { let _ = c_dyn_to; }
+                let pair @ (c_let_at, _): (RealClock, u8) = t;
+                let ([c_let_paren_ty]): ([RealClock; 1]) = arr;
+                let ((c_let_paren_tup, _)) = (RealClock, 0);
+                let ([c_let_paren_arr]) = [RealClock];
+                let (c_deref_tup, _) = *&(RealClock, 0);
+                let [c_deref_box_arr] = *Box::new([RealClock]);
+                let c_hex_ok = [RealClock, OtherClock][0x1];
+                let c_bin_rc = [OtherClock, RealClock][0b1];
+                let c_oct_ok = [RealClock, OtherClock][0o1];
+            }
+        "#;
+        let (vars, _) = collect_real_clock_bindings(
+            src,
+            &rc_names,
+            &empty,
+            &empty,
+            RealClockBindingScope::AllLocal,
+        );
+        for v in [
+            "c_const_cmp",
+            "c_box_fn",
+            "c_path_or",
+            "c_struct_or",
+            "c_dyn_from",
+            "c_dyn_to",
+            "c_let_at",
+            "c_let_paren_ty",
+            "c_let_paren_tup",
+            "c_let_paren_arr",
+            "c_deref_tup",
+            "c_deref_box_arr",
+            "c_bin_rc",
+        ] {
+            assert!(vars.contains(v), "expected `{v}` in {vars:?}");
+        }
+        for fp in ["c_hex_ok", "c_oct_ok"] {
+            assert!(!vars.contains(fp), "`{fp}` must not be flagged: {vars:?}");
+        }
     }
 }

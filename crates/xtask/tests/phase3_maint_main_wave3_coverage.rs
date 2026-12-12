@@ -1190,9 +1190,28 @@ fn maintenance_desktop_transition_symlink_escape_and_rollback_warnings() {
             });
             let _st_a_guard = ChmodGuard::new(st_a.clone(), 0o700);
             let dt_a = DesktopTransition::new(&st_a, &h_a, &lock_a).without_user_unit_dir();
-            let res_a = dt_a.activate(&prefs);
+            let err_a = dt_a
+                .activate(&prefs)
+                .expect_err("activate must fail when state_dir is read-only");
             drop(_st_a_guard);
-            assert!(res_a.is_err());
+            let err_a_low = err_a.to_ascii_lowercase();
+            assert!(
+                err_a_low.contains("state.json") || err_a_low.contains("permission denied"),
+                "expected state.json/permission error in Case A, got: {err_a}"
+            );
+            let calls_a = lock_a.recorded_calls();
+            assert!(
+                calls_a
+                    .iter()
+                    .any(|(p, a)| p == "systemctl" && a.iter().any(|s| s == "is-active")),
+                "expected systemctl is-active in Case A: {calls_a:?}"
+            );
+            assert!(
+                calls_a
+                    .iter()
+                    .any(|(p, a)| p == "systemctl" && a.iter().any(|s| s == "stop")),
+                "expected rollback systemctl stop in Case A: {calls_a:?}"
+            );
 
             // Case B: prev_override_existed = false, autostart dir locked read-only before save fails.
             let h_b = tmp.path().join("h_warn_b");
@@ -1214,10 +1233,29 @@ fn maintenance_desktop_transition_symlink_escape_and_rollback_warnings() {
             let _st_b_guard = ChmodGuard::new(st_b.clone(), 0o700);
             let _autostart_b_guard = ChmodGuard::new(autostart_b.clone(), 0o700);
             let dt_b = DesktopTransition::new(&st_b, &h_b, &lock_b).without_user_unit_dir();
-            let res_b = dt_b.activate(&prefs);
+            let err_b = dt_b
+                .activate(&prefs)
+                .expect_err("activate must fail when state_dir/autostart are read-only");
             drop(_autostart_b_guard);
             drop(_st_b_guard);
-            assert!(res_b.is_err());
+            let err_b_low = err_b.to_ascii_lowercase();
+            assert!(
+                err_b_low.contains("state.json") || err_b_low.contains("permission denied"),
+                "expected state.json/permission error in Case B, got: {err_b}"
+            );
+            let calls_b = lock_b.recorded_calls();
+            assert!(
+                calls_b
+                    .iter()
+                    .any(|(p, a)| p == "systemctl" && a.iter().any(|s| s == "is-active")),
+                "expected systemctl is-active in Case B: {calls_b:?}"
+            );
+            assert!(
+                calls_b
+                    .iter()
+                    .any(|(p, a)| p == "systemctl" && a.iter().any(|s| s == "stop")),
+                "expected rollback systemctl stop in Case B: {calls_b:?}"
+            );
 
             // 4. `capture_gallery` fails cleanly when stale PNG cannot be removed (read-only theme dir).
             let g_repo = tmp.path().join("g_repo");
@@ -1325,9 +1363,8 @@ fn xtask_cli_wiring_enforce_unexpected_arg_parser_check_and_capture_gallery_defa
     assert!(!out.status.success());
     let stderr_gal = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr_gal.contains("missing")
-            || stderr_gal.contains("not found")
-            || stderr_gal.contains("Failed")
+        stderr_gal.contains("no_such_build")
+            || stderr_gal.contains("version.h")
             || stderr_gal.contains("No such file"),
         "expected missing-build error in stderr, got: {stderr_gal}"
     );

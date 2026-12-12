@@ -684,9 +684,7 @@ impl FlowRunScanner {
                     || bytes[i + 1].is_ascii_whitespace()
                     || self.just_closed_quote;
                 if is_sep {
-                    let key = strip_yaml_anchor(tok_end)
-                        .trim()
-                        .trim_matches(|c| c == '"' || c == '\'');
+                    let key = decode_yaml_quoted_scalar(strip_yaml_anchor(tok_end).trim());
                     if key == "run" && self.depth > 0 {
                         self.in_run = true;
                         self.run_depth = self.depth;
@@ -750,7 +748,7 @@ fn unclosed_yaml_scalar_quote(val_trimmed: &str) -> Option<u8> {
 }
 
 fn decode_yaml_quoted_scalar(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = strip_yaml_anchor(raw).trim();
     if let Some(after_sq) = trimmed.strip_prefix('\'') {
         let inner = after_sq.strip_suffix('\'').unwrap_or(after_sq);
         return inner.replace("''", "'");
@@ -1073,9 +1071,7 @@ impl FlowUsesScanner {
                     || bytes[i + 1].is_ascii_whitespace()
                     || self.just_closed_quote;
                 if is_sep {
-                    let key = strip_yaml_anchor(tok_end)
-                        .trim()
-                        .trim_matches(|c| c == '"' || c == '\'');
+                    let key = decode_yaml_quoted_scalar(strip_yaml_anchor(tok_end).trim());
                     if key == "uses" && self.depth > 0 {
                         self.in_uses = true;
                         self.uses_depth = self.depth;
@@ -1155,9 +1151,7 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
             }
             continue;
         };
-        let k_unquoted = strip_yaml_anchor(raw_k)
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'');
+        let k_unquoted = decode_yaml_quoted_scalar(strip_yaml_anchor(raw_k).trim());
         let v_clean = strip_yaml_anchor(raw_v).trim();
         if k_unquoted == "uses" {
             assert_pinned_uses_value(wf_label, idx + 1, v_clean, trimmed);
@@ -1194,6 +1188,9 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             continue;
         }
         if let Some(ri) = run_indent {
+            if run_awaiting_val && trimmed.starts_with('#') {
+                continue;
+            }
             if !trimmed.is_empty() && indent <= ri {
                 assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
                 run_buf.clear();
@@ -1208,7 +1205,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                         run_quote = Some(q);
                         run_indent = None;
                         run_buf.clear();
-                        run_buf.push_str(trimmed);
+                        run_buf.push_str(body_clean);
                         run_buf.push('\n');
                         continue;
                     } else if body_clean.starts_with('"') || body_clean.starts_with('\'') {
@@ -1254,8 +1251,8 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
         } else {
             None
         };
-        let is_direct_run_key =
-            kv.is_some_and(|(k, _)| k.trim().trim_matches(|c| c == '"' || c == '\'') == "run");
+        let is_direct_run_key = kv
+            .is_some_and(|(k, _)| decode_yaml_quoted_scalar(strip_yaml_anchor(k).trim()) == "run");
         let starts_non_run_block_scalar = !is_direct_run_key
             && kv.is_some_and(|(_, v)| {
                 let vt = strip_yaml_anchor(v);
@@ -2659,4 +2656,46 @@ fn round38_yaml_quoted_run_decoding_next_line_scalars_and_unclosed_uses() {
         std::panic::catch_unwind(|| assert_workflow_uses_pinned("t.yml", unclosed_uses)).is_err(),
         "unclosed quoted uses entry must fail closed"
     );
+}
+
+#[test]
+fn round39_yaml_anchored_run_comments_and_escaped_keys() {
+    // R7-P1-1: Anchored quoted run scalars (flow & next-line block)
+    for wf in [
+        "steps:\n  - { run: &r 'echo ${{ github[''token''] }}' }\n",
+        "steps:\n  - { run: &r2 \"echo ${{ \\u0073ecrets.API_TOKEN }}\" }\n",
+        "steps:\n  - run:\n      &r3 \"echo\n      ${{ \\u0073ecrets.API_TOKEN }}\"\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r39-anchor", wf));
+        assert!(res.is_err(), "anchored quoted run must be rejected: {wf}");
+    }
+
+    // R7-P1-2: Comment line between `run:` and next-line scalar (indented & column 0)
+    for wf in [
+        "steps:\n  - run:\n      # note\n      \"echo\n${{ secrets.API_TOKEN }}\"\n",
+        "steps:\n  - run:\n      # note\n      \"echo ${{ \\u0073ecrets.API_TOKEN }}\"\n",
+        "steps:\n  - run:\n# note\n      \"echo ${{ secrets.API_TOKEN }}\"\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r39-comment", wf));
+        assert!(
+            res.is_err(),
+            "comment before next-line run must be rejected: {wf}"
+        );
+    }
+
+    // R7-P2-1: Escaped double-quoted "uses" / "run" mapping keys (block & flow)
+    for wf in [
+        "steps:\n  - \"\\u0075ses\": actions/checkout@v4\n",
+        "steps:\n  - { \"\\u0075ses\": actions/checkout@v4 }\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r39-key-uses", wf));
+        assert!(res.is_err(), "escaped uses key must be rejected: {wf}");
+    }
+    for wf in [
+        "steps:\n  - \"\\u0072un\": echo ${{ secrets.API_TOKEN }}\n",
+        "steps:\n  - { \"\\u0072un\": \"echo ${{ secrets.API_TOKEN }}\" }\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r39-key-run", wf));
+        assert!(res.is_err(), "escaped run key must be rejected: {wf}");
+    }
 }

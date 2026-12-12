@@ -1117,8 +1117,7 @@ fn xtask_cli_desktop_transition_missing_required_flags_and_missing_restore_state
     assert!(
         stderr_r.contains("state")
             || stderr_r.contains("No such file")
-            || stderr_r.contains("not found")
-            || stderr_r.contains("Failed"),
+            || stderr_r.contains("not found"),
         "expected missing restore state error in stderr, got: {stderr_r}"
     );
 }
