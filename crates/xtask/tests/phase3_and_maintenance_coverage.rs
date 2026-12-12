@@ -2013,12 +2013,13 @@ fn phase3_check_traceability_loc_facade_and_toml_literals() {
         rep.requirements_traceability_present.violations
     );
     assert!(!rep.tools_workspace_hygiene.passed);
+    // R8-52-P3-2: assert the exact `escapedpath` missing-member diagnostic (not a disjunctive OR)
     assert!(
         rep.tools_workspace_hygiene
             .violations
             .iter()
-            .any(|v| v.contains("escaped") || v.contains("unsafe_code")),
-        "expected tools_workspace_hygiene diagnostic for escaped member or missing unsafe_code, got: {:?}",
+            .any(|v| v.contains("escapedpath")),
+        "expected tools_workspace_hygiene diagnostic for escapedpath member, got: {:?}",
         rep.tools_workspace_hygiene.violations
     );
 }
@@ -2298,14 +2299,106 @@ package = "ucc-daemon-core"
         "#[cfg(test)] extern \"C\" fn with array lengths must exclude huge_extern_test.rs: {:?}",
         rep.daemon_core_file_loc_limit
     );
+    // R8-52-P2-2: assert all 3 aliased fields (unix_core, ws_core, inline_core) are individually flagged
     assert!(
-        !rep.uccd_facade_complexity.passed
-            && rep
-                .uccd_facade_complexity
+        !rep.uccd_facade_complexity.passed,
+        "renamed target/workspace/multiline dep aliases must fail uccd_facade_complexity"
+    );
+    for alias in ["unix_core", "ws_core", "inline_core"] {
+        assert!(
+            rep.uccd_facade_complexity
                 .violations
                 .iter()
-                .any(|v| v.contains("HiddenTargetLock") || v.contains("business mutex")),
-        "renamed target/workspace/multiline dep aliases must be caught: {:?}",
-        rep.uccd_facade_complexity
+                .any(|v| v.contains(alias) && v.contains("HiddenTargetLock")),
+            "expected uccd_facade_complexity violation for alias `{alias}`, got: {:?}",
+            rep.uccd_facade_complexity.violations
+        );
+    }
+}
+
+#[test]
+fn round52_phase3_paren_mod_cfg_test_unclosed_toml_key_and_multiline_strings() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // R4-52-P1-1: #[cfg(test)] before paren-delimited macro containing `mod` must NOT exclude prod `mod`
+    fs::create_dir_all(root.join("crates/ucc-daemon-core/src")).unwrap();
+    fs::create_dir_all(root.join("crates/uccd/src")).unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/src/lib.rs"),
+        r#"
+#[cfg(test)]
+foo!(mod inner;);
+#[path = "huge_prod.rs"]
+mod huge_prod;
+pub type HiddenTargetLock = std::sync::Mutex<u32>;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/src/huge_prod.rs"),
+        "pub fn prod_line() {}\n".repeat(805),
+    )
+    .unwrap();
+
+    // R4-52-P2-1 & R4-52-P2-2: unclosed quoted table header must not panic; multiline TOML strings in inline table must parse
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/ucc-daemon-core\", \"crates/uccd\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/Cargo.toml"),
+        "[package]\nname = \"ucc-daemon-core\"\nversion = \"1.2.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/uccd/Cargo.toml"),
+        concat!(
+            "[package]\n",
+            "name = \"uccd\"\n",
+            "version = \"1.2.0\"\n",
+            "[dependencies]\n",
+            "ml_dq = { note = \"\"\"a, } b\"\"\", package = \"\"\"\nucc-daemon-core\"\"\" }\n",
+            "ml_sq = { note = '''x, } y''', package = '''\nucc-daemon-core''' }\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/uccd/src/lib.rs"),
+        "pub struct UccdFacade {\n    a: ml_dq::HiddenTargetLock,\n    b: ml_sq::HiddenTargetLock,\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+
+    let rep = run_phase3_check(root);
+    // R4-52-P1-1: huge_prod.rs is NOT cfg(test) and must trigger daemon_core_file_loc_limit
+    assert!(
+        !rep.daemon_core_file_loc_limit.passed
+            && rep
+                .daemon_core_file_loc_limit
+                .violations
+                .iter()
+                .any(|v| v.contains("huge_prod.rs")),
+        "prod mod after #[cfg(test)] foo!(mod inner;); must NOT be excluded: {:?}",
+        rep.daemon_core_file_loc_limit
     );
+    // R4-52-P2-1 & R4-52-P2-2: no panic on unclosed headers, and both ml_dq and ml_sq aliases caught
+    assert!(!rep.uccd_facade_complexity.passed);
+    for alias in ["ml_dq", "ml_sq"] {
+        assert!(
+            rep.uccd_facade_complexity
+                .violations
+                .iter()
+                .any(|v| v.contains(alias) && v.contains("HiddenTargetLock")),
+            "expected multiline TOML alias `{alias}` to be caught: {:?}",
+            rep.uccd_facade_complexity.violations
+        );
+    }
+
+    // R4-52-P2-1: unclosed quoted table headers (`["]` and `["é]`) must not panic
+    for malformed in ["[\"]\n", "[\"é]\n"] {
+        fs::write(root.join("crates/uccd/Cargo.toml"), malformed).unwrap();
+        let _ = run_phase3_check(root);
+    }
 }

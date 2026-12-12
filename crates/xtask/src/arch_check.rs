@@ -2573,10 +2573,12 @@ fn find_header_expr_end(
     let mut pd = 0usize;
     let mut kd = 0usize;
     let mut bd = 0usize;
+    let mut ad = 0usize;
+    let mut last_gt_was_generic = false;
     let mut expect_expr_blocks = 0usize;
     while cur < len {
         let b = bytes[cur];
-        if pd == 0 && kd == 0 && bd == 0 && is_ident_start(b) {
+        if pd == 0 && kd == 0 && bd == 0 && ad == 0 && is_ident_start(b) {
             let is_raw = is_raw_ident_prefix(code, cur);
             if let Some((ident, end)) = read_ident(bytes, cur) {
                 if !is_raw
@@ -2585,16 +2587,41 @@ fn find_header_expr_end(
                 {
                     expect_expr_blocks += 1;
                 }
+                last_gt_was_generic = false;
                 cur = end;
                 continue;
             }
+        }
+        if pd == 0
+            && kd == 0
+            && bd == 0
+            && ad == 0
+            && !b.is_ascii_whitespace()
+            && b != b'{'
+            && b != b'>'
+        {
+            last_gt_was_generic = false;
         }
         match b {
             b'(' => pd += 1,
             b')' => pd = pd.saturating_sub(1),
             b'[' => kd += 1,
             b']' => kd = kd.saturating_sub(1),
-            b'{' if pd == 0 && kd == 0 && bd == 0 => {
+            b'<' if pd == 0 && kd == 0 && bd == 0 => {
+                if ad > 0 || code[start..cur].trim_end().ends_with("::") {
+                    ad += 1;
+                }
+            }
+            b'>' if pd == 0 && kd == 0 && bd == 0 && ad > 0 => {
+                // Do not treat `->` inside turbofish function pointer types as closing `>`.
+                if cur == 0 || bytes[cur - 1] != b'-' {
+                    ad -= 1;
+                    if ad == 0 {
+                        last_gt_was_generic = true;
+                    }
+                }
+            }
+            b'{' if pd == 0 && kd == 0 && bd == 0 && ad == 0 => {
                 let prefix = code[start..cur].trim();
                 let prefix_starts_inner_block = if prefix.is_empty() {
                     true
@@ -2612,11 +2639,11 @@ fn find_header_expr_end(
                             | b'|'
                             | b'='
                             | b'<'
-                            | b'>'
                             | b','
                             | b';'
                             | b':'
-                    ) {
+                    ) || (last == b'>' && !last_gt_was_generic)
+                    {
                         true
                     } else if is_ident_continue(last) {
                         let mut wstart = prefix.len();
@@ -3113,9 +3140,9 @@ fn bind_for_iter_expr(
     bind_pattern_from_value(
         pat_str,
         iter_base,
-        0,
-        false,
         outer_ref_depth,
+        false,
+        depth,
         real_clock_names,
         vars,
         ref_depths,
@@ -9691,6 +9718,7 @@ fn preprocess_rust_source_impl(
     let mut in_where_clause = false;
     let mut pending_is_cond_header = false;
     let mut pending_cond_expect_expr = false;
+    let mut pending_cond_in_pat = false;
     let mut pending_cond_nested_blocks = 0usize;
     let mut in_cfg_test = false;
     let mut cfg_test_depth = 0usize;
@@ -10237,6 +10265,7 @@ fn preprocess_rust_source_impl(
                         pending_item_kw = PendingItemKw::Unknown;
                         pending_is_cond_header = false;
                         pending_cond_expect_expr = false;
+                        pending_cond_in_pat = false;
                         pending_cond_nested_blocks = 0;
                         in_where_clause = false;
                     }
@@ -10320,6 +10349,7 @@ fn preprocess_rust_source_impl(
                             if !is_raw && matches!(kw, "if" | "while" | "match" | "for") {
                                 pending_is_cond_header = true;
                                 pending_cond_expect_expr = kw != "for";
+                                pending_cond_in_pat = kw == "for";
                                 pending_cond_nested_blocks = 0;
                             }
                             pending_item_kw = PendingItemKw::Other;
@@ -10328,11 +10358,18 @@ fn preprocess_rust_source_impl(
                         if !is_raw && matches!(kw, "if" | "while" | "match" | "for") {
                             pending_cond_nested_blocks += 1;
                             pending_cond_expect_expr = kw != "for";
+                            pending_cond_in_pat = kw == "for";
+                        } else if !is_raw && kw == "let" {
+                            pending_cond_in_pat = true;
+                            pending_cond_expect_expr = false;
+                        } else if !is_raw && kw == "in" {
+                            pending_cond_in_pat = false;
+                            pending_cond_expect_expr = true;
                         } else {
                             pending_cond_expect_expr = !is_raw
                                 && matches!(
                                     kw,
-                                    "in" | "unsafe"
+                                    "unsafe"
                                         | "async"
                                         | "const"
                                         | "move"
@@ -10360,7 +10397,13 @@ fn preprocess_rust_source_impl(
                 && !b.is_ascii_whitespace()
                 && !matches!(b, b'{' | b'}' | b'(' | b')' | b'[' | b']')
             {
-                if matches!(
+                if b == b'='
+                    && !(i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>'))
+                    && !(i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>'))
+                {
+                    pending_cond_in_pat = false;
+                    pending_cond_expect_expr = true;
+                } else if matches!(
                     b,
                     b'=' | b'&'
                         | b'|'
@@ -10376,7 +10419,8 @@ fn preprocess_rust_source_impl(
                         | b','
                         | b';'
                         | b':'
-                ) {
+                ) || (b == b'.' && i + 1 < len && bytes[i + 1] == b'.')
+                {
                     pending_cond_expect_expr = true;
                 } else if b.is_ascii_digit() {
                     pending_cond_expect_expr = false;
@@ -10408,7 +10452,9 @@ fn preprocess_rust_source_impl(
                     && angle_depth == pending_angle
                 {
                     let is_cond_inner_block = if pending_is_cond_header {
-                        if pending_cond_expect_expr {
+                        if pending_cond_in_pat {
+                            true
+                        } else if pending_cond_expect_expr {
                             pending_cond_expect_expr = false;
                             true
                         } else if pending_cond_nested_blocks > 0 {
@@ -10425,6 +10471,7 @@ fn preprocess_rust_source_impl(
                         cfg_test_depth = brace_depth;
                         pending_is_cond_header = false;
                         pending_cond_expect_expr = false;
+                        pending_cond_in_pat = false;
                         pending_cond_nested_blocks = 0;
                         pending_cfg_test = false;
                         pending_item_kw = PendingItemKw::Unknown;
@@ -10540,6 +10587,7 @@ fn preprocess_rust_source_impl(
                             pending_item_kw = PendingItemKw::Unknown;
                             pending_is_cond_header = false;
                             pending_cond_expect_expr = false;
+                            pending_cond_in_pat = false;
                             pending_cond_nested_blocks = 0;
                             in_where_clause = false;
                         }
@@ -10805,14 +10853,22 @@ fn preprocess_rust_source_impl(
                     }
                 }
                 b'>' if !is_non_generic_gt => {
+                    let prev_angle = angle_depth;
                     angle_depth = angle_depth.saturating_sub(1);
                     if pending_cfg_test
                         && brace_depth == pending_depth
                         && paren_depth == pending_paren
                         && bracket_depth_code == pending_bracket
-                        && pending_angle > angle_depth
                     {
-                        pending_angle = angle_depth;
+                        if pending_angle > angle_depth {
+                            pending_angle = angle_depth;
+                        }
+                        if pending_is_cond_header
+                            && prev_angle > pending_angle
+                            && angle_depth == pending_angle
+                        {
+                            pending_cond_expect_expr = false;
+                        }
                     }
                 }
                 b'|' if is_single_pipe => {
@@ -12800,74 +12856,77 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
         return false;
     };
 
-    // Check if the struct `{ ... }` sits in a `let`, `if let`, `while let`, `for`, or `fn`
-    // parameter pattern context (walking out of enclosing `(`/`[` pattern wrappers, but
-    // stopping at `{`, `}`, `;`, `=`, `=>`, or `in`).
-    {
-        let mut scan = brace_pos;
-        let mut p_depth = 0usize;
-        let mut b_depth = 0usize;
-        let mut angle = 0usize;
-        while scan > 0 {
-            let b = bytes[scan - 1];
-            if b == b')' {
-                p_depth += 1;
-                scan -= 1;
-            } else if b == b'(' {
-                p_depth = p_depth.saturating_sub(1);
-                scan -= 1;
-            } else if b == b']' {
-                b_depth += 1;
-                scan -= 1;
-            } else if b == b'[' {
-                b_depth = b_depth.saturating_sub(1);
-                scan -= 1;
-            } else if b == b'>' {
-                if scan >= 2 && bytes[scan - 2] == b'=' {
-                    // `=>` separates match arm pattern from expression body
-                    if p_depth == 0 && b_depth == 0 && angle == 0 {
-                        break;
-                    }
-                    scan -= 2;
-                } else if scan >= 2 && bytes[scan - 2] == b'-' {
-                    scan -= 2;
-                } else {
-                    angle += 1;
+    // Walk outward through any enclosing struct-pattern braces (`Outer { inner: SafetyInvariant { .. } }`)
+    // to check whether this struct `{ ... }` sits in a `let`/`if let`/`while let`/`for`/`fn` pattern
+    // or a `match` arm pattern.
+    let mut cur_brace = brace_pos;
+    for _ in 0..16 {
+        // 1. Check `let`, `if let`, `while let`, `for`, or `fn` parameter pattern context.
+        {
+            let mut scan = cur_brace;
+            let mut p_depth = 0usize;
+            let mut b_depth = 0usize;
+            let mut angle = 0usize;
+            while scan > 0 {
+                let b = bytes[scan - 1];
+                if b == b')' {
+                    p_depth += 1;
                     scan -= 1;
-                }
-            } else if b == b'<' {
-                angle = angle.saturating_sub(1);
-                scan -= 1;
-            } else if p_depth == 0 && b_depth == 0 && angle == 0 {
-                if matches!(b, b';' | b'{' | b'}' | b'=') {
-                    break;
-                }
-                if is_ident_continue(b) {
-                    let end = scan;
-                    while scan > 0 && is_ident_continue(bytes[scan - 1]) {
-                        scan -= 1;
-                    }
-                    let word = &prod_masked[scan..end];
-                    if !is_raw_ident_prefix(prod_masked, scan) {
-                        if matches!(word, "let" | "for" | "fn") {
-                            return false;
-                        }
-                        if word == "in" {
+                } else if b == b'(' {
+                    p_depth = p_depth.saturating_sub(1);
+                    scan -= 1;
+                } else if b == b']' {
+                    b_depth += 1;
+                    scan -= 1;
+                } else if b == b'[' {
+                    b_depth = b_depth.saturating_sub(1);
+                    scan -= 1;
+                } else if b == b'>' {
+                    if scan >= 2 && bytes[scan - 2] == b'=' {
+                        if p_depth == 0 && b_depth == 0 && angle == 0 {
                             break;
                         }
+                        scan -= 2;
+                    } else if scan >= 2 && bytes[scan - 2] == b'-' {
+                        scan -= 2;
+                    } else {
+                        angle += 1;
+                        scan -= 1;
+                    }
+                } else if b == b'<' {
+                    angle = angle.saturating_sub(1);
+                    scan -= 1;
+                } else if p_depth == 0 && b_depth == 0 && angle == 0 {
+                    if matches!(b, b';' | b'{' | b'}' | b'=') {
+                        break;
+                    }
+                    if is_ident_continue(b) {
+                        let end = scan;
+                        while scan > 0 && is_ident_continue(bytes[scan - 1]) {
+                            scan -= 1;
+                        }
+                        let word = &prod_masked[scan..end];
+                        if !is_raw_ident_prefix(prod_masked, scan) {
+                            if matches!(word, "let" | "for" | "fn") {
+                                return false;
+                            }
+                            if word == "in" {
+                                break;
+                            }
+                        }
+                    } else {
+                        scan -= 1;
                     }
                 } else {
                     scan -= 1;
                 }
-            } else {
-                scan -= 1;
             }
         }
-    }
 
-    // Check if the struct `{ ... }` is a `match` arm pattern (inside a `match ... { ... }`
-    // block, before `=>`, and not inside a guard expression after `if`).
-    if let Some(outer_brace) = find_enclosing_brace(bytes, brace_pos) {
+        // 2. Check enclosing brace: either `match ... { ... }` arm pattern or outer struct pattern.
+        let Some(outer_brace) = find_enclosing_brace(bytes, cur_brace) else {
+            break;
+        };
         if header_has_keyword(prod_masked, outer_brace, "match") {
             #[derive(Clone, Copy, PartialEq, Eq)]
             enum MatchArmPart {
@@ -12879,11 +12938,12 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
             let mut p_depth = 0usize;
             let mut b_depth = 0usize;
             let mut c_depth = 0usize;
+            let mut top_brace_is_block = false;
             let mut part = MatchArmPart::Pattern;
-            while scan < brace_pos {
+            while scan < cur_brace {
                 let b = bytes[scan];
                 if p_depth == 0 && b_depth == 0 && c_depth == 0 {
-                    if b == b'=' && scan + 1 < brace_pos && bytes[scan + 1] == b'>' {
+                    if b == b'=' && scan + 1 < cur_brace && bytes[scan + 1] == b'>' {
                         part = MatchArmPart::Body;
                         scan += 2;
                         continue;
@@ -12910,7 +12970,50 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                     b')' => p_depth = p_depth.saturating_sub(1),
                     b'[' => b_depth += 1,
                     b']' => b_depth = b_depth.saturating_sub(1),
-                    b'{' => c_depth += 1,
+                    b'{' => {
+                        if p_depth == 0
+                            && b_depth == 0
+                            && c_depth == 0
+                            && part == MatchArmPart::Body
+                        {
+                            // Determine if this `{` starts a block expression (`{ ... }`, `if ... { ... }`,
+                            // `unsafe { ... }`, etc.) vs a struct literal (`Sink {}`).
+                            let mut prev = scan;
+                            while prev > outer_brace + 1 && bytes[prev - 1].is_ascii_whitespace() {
+                                prev -= 1;
+                            }
+                            top_brace_is_block = if prev <= outer_brace + 1 {
+                                true
+                            } else {
+                                let pb = bytes[prev - 1];
+                                if pb == b'>' {
+                                    prev >= 2 && bytes[prev - 2] == b'='
+                                } else if is_ident_continue(pb) {
+                                    let mut ws = prev;
+                                    while ws > outer_brace + 1 && is_ident_continue(bytes[ws - 1]) {
+                                        ws -= 1;
+                                    }
+                                    let w = &prod_masked[ws..prev];
+                                    !is_raw_ident_prefix(prod_masked, ws)
+                                        && matches!(
+                                            w,
+                                            "if" | "else"
+                                                | "match"
+                                                | "loop"
+                                                | "while"
+                                                | "for"
+                                                | "unsafe"
+                                                | "async"
+                                                | "const"
+                                                | "try"
+                                        )
+                                } else {
+                                    true
+                                }
+                            };
+                        }
+                        c_depth += 1;
+                    }
                     b'}' => {
                         c_depth = c_depth.saturating_sub(1);
                         if p_depth == 0
@@ -12919,27 +13022,32 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                             && part == MatchArmPart::Body
                         {
                             let next = skip_ws(bytes, scan + 1);
-                            let continues_expr = next < brace_pos
+                            let continues_expr = next < cur_brace
                                 && (matches!(
                                     bytes[next],
                                     b'.' | b'?'
+                                        | b'['
                                         | b'+'
                                         | b'-'
                                         | b'*'
                                         | b'/'
                                         | b'%'
-                                        | b'&'
-                                        | b'|'
                                         | b'^'
                                         | b'='
                                         | b'!'
                                         | b'<'
                                         | b'>'
-                                ) || read_ident(bytes, next).is_some_and(|(w, w_end)| {
-                                    !is_raw_ident_prefix(prod_masked, next)
-                                        && matches!(w, "else" | "as")
-                                        && is_ident_boundary_right(prod_masked, w_end)
-                                }));
+                                ) || (bytes[next] == b'&'
+                                    && (!top_brace_is_block
+                                        || bytes.get(next + 1) == Some(&b'&')))
+                                    || (bytes[next] == b'|'
+                                        && (!top_brace_is_block
+                                            || bytes.get(next + 1) == Some(&b'|')))
+                                    || read_ident(bytes, next).is_some_and(|(w, w_end)| {
+                                        !is_raw_ident_prefix(prod_masked, next)
+                                            && matches!(w, "else" | "as")
+                                            && is_ident_boundary_right(prod_masked, w_end)
+                                    }));
                             if !continues_expr {
                                 part = MatchArmPart::Pattern;
                             }
@@ -12952,6 +13060,100 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
             if part == MatchArmPart::Pattern {
                 return false;
             }
+            break;
+        }
+
+        // Check if `outer_brace` itself looks like an enclosing struct/enum pattern (`Outer { ... }`):
+        // preceded by a type path ident/`>` (not a control-flow/item block keyword).
+        let mut prev = outer_brace;
+        while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+            prev -= 1;
+        }
+        let is_outer_struct_brace = if prev == 0 {
+            false
+        } else {
+            let pb = bytes[prev - 1];
+            if pb == b'>' {
+                !(prev >= 2 && (bytes[prev - 2] == b'=' || bytes[prev - 2] == b'-'))
+            } else if is_ident_continue(pb) {
+                let mut ws = prev;
+                while ws > 0 && is_ident_continue(bytes[ws - 1]) {
+                    ws -= 1;
+                }
+                let w = &prod_masked[ws..prev];
+                is_raw_ident_prefix(prod_masked, ws)
+                    || !matches!(
+                        w,
+                        "if" | "else"
+                            | "match"
+                            | "loop"
+                            | "while"
+                            | "for"
+                            | "unsafe"
+                            | "async"
+                            | "const"
+                            | "try"
+                            | "fn"
+                            | "impl"
+                            | "trait"
+                            | "mod"
+                            | "struct"
+                            | "enum"
+                            | "union"
+                            | "where"
+                    )
+            } else {
+                false
+            }
+        };
+        let inside_struct_field = if is_outer_struct_brace {
+            let mut scan = outer_brace + 1;
+            let mut pd = 0usize;
+            let mut bd = 0usize;
+            let mut cd = 0usize;
+            let mut seen_colon = false;
+            let mut valid = true;
+            while scan < cur_brace {
+                let b = bytes[scan];
+                if pd == 0 && bd == 0 && cd == 0 {
+                    if b == b';' || b == b'=' {
+                        valid = false;
+                        break;
+                    }
+                    if b == b',' {
+                        seen_colon = false;
+                        scan += 1;
+                        continue;
+                    }
+                    if b == b':' {
+                        if scan + 1 < cur_brace && bytes[scan + 1] == b':' {
+                            scan += 2;
+                            continue;
+                        }
+                        seen_colon = true;
+                        scan += 1;
+                        continue;
+                    }
+                }
+                match b {
+                    b'(' => pd += 1,
+                    b')' => pd = pd.saturating_sub(1),
+                    b'[' => bd += 1,
+                    b']' => bd = bd.saturating_sub(1),
+                    b'{' => cd += 1,
+                    b'}' => cd = cd.saturating_sub(1),
+                    _ => {}
+                }
+                scan += 1;
+            }
+            valid && seen_colon
+        } else {
+            false
+        };
+        if inside_struct_field {
+            cur_brace = outer_brace;
+        } else {
+            break;
         }
     }
 
@@ -13295,7 +13497,7 @@ fn scan_safety_contract_source_preprocessed(
                 }
                 let is_call_paren = if pre > 0 {
                     let prev_b = mbytes[pre - 1];
-                    if matches!(prev_b, b')' | b']' | b'>') {
+                    if matches!(prev_b, b')' | b']' | b'>' | b'!') {
                         true
                     } else if is_ident_continue(prev_b) {
                         let mut ws = pre;
@@ -13326,6 +13528,34 @@ fn scan_safety_contract_source_preprocessed(
                     false
                 };
                 if is_call_paren {
+                    break;
+                }
+                // Verify the parenthesized expression is a place expression (not a binary/compound
+                // expression like `(prefix + inv.citation).truncate(4)`).
+                let inner_bytes = &mbytes[open_paren + 1..dot_probe];
+                let mut inner_pd = 0usize;
+                let mut inner_kd = 0usize;
+                let mut inner_bd = 0usize;
+                let mut is_place_expr = true;
+                for &ib in inner_bytes {
+                    match ib {
+                        b'(' => inner_pd += 1,
+                        b')' => inner_pd = inner_pd.saturating_sub(1),
+                        b'[' => inner_kd += 1,
+                        b']' => inner_kd = inner_kd.saturating_sub(1),
+                        b'{' => inner_bd += 1,
+                        b'}' => inner_bd = inner_bd.saturating_sub(1),
+                        b'+' | b'-' | b'/' | b'%' | b'^' | b'|' | b'=' | b'<' | b'>' | b';'
+                        | b'!' | b','
+                            if inner_pd == 0 && inner_kd == 0 && inner_bd == 0 =>
+                        {
+                            is_place_expr = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if !is_place_expr {
                     break;
                 }
                 dot_probe += 1;

@@ -2179,18 +2179,22 @@ fn collect_cfg_test_out_of_line_mod_targets(
                 }
             } else if after_hash < len && bytes[after_hash] == b'[' {
                 if let Some(close) = find_matching_bracket(bytes, after_hash) {
-                    let attr_body = &comment_stripped[after_hash + 1..close];
-                    if arch_check::is_cfg_test_attribute(attr_body.trim()) {
-                        pending_cfg_test = true;
-                    } else if let Some(p) = parse_path_attr_value(attr_body) {
-                        pending_path = Some(p);
+                    if paren_depth == 0 && bracket_depth == 0 {
+                        let attr_body = &comment_stripped[after_hash + 1..close];
+                        if arch_check::is_cfg_test_attribute(attr_body.trim()) {
+                            pending_cfg_test = true;
+                        } else if let Some(p) = parse_path_attr_value(attr_body) {
+                            pending_path = Some(p);
+                        }
                     }
                     i = close + 1;
                     continue;
                 }
             }
-            pending_cfg_test = false;
-            pending_path = None;
+            if paren_depth == 0 && bracket_depth == 0 {
+                pending_cfg_test = false;
+                pending_path = None;
+            }
             i += 1;
             continue;
         }
@@ -2274,7 +2278,7 @@ fn collect_cfg_test_out_of_line_mod_targets(
                     i = end;
                     continue;
                 }
-                if !is_raw && ident == "mod" {
+                if paren_depth == 0 && bracket_depth == 0 && !is_raw && ident == "mod" {
                     let p_name = skip_ws(bytes, end);
                     if let Some((mod_name, after_name)) = read_rust_ident(bytes, p_name) {
                         let p_after = skip_ws(bytes, after_name);
@@ -2337,12 +2341,16 @@ fn collect_cfg_test_out_of_line_mod_targets(
                         }
                     }
                 }
-                pending_path = None;
+                if paren_depth == 0 && bracket_depth == 0 {
+                    pending_path = None;
+                }
                 i = end;
                 continue;
             }
         }
-        pending_path = None;
+        if paren_depth == 0 && bracket_depth == 0 {
+            pending_path = None;
+        }
         i += 1;
     }
 
@@ -3137,8 +3145,14 @@ fn split_toml_key_path(raw: &str) -> Vec<String> {
                 }
                 i += 1;
             }
-            let seg = parse_toml_string_literal(&raw[start..i])
-                .unwrap_or_else(|| raw[start + 1..i.saturating_sub(1)].to_string());
+            let seg = parse_toml_string_literal(&raw[start..i]).unwrap_or_else(|| {
+                let inner_end = if i > start + 1 && bytes[i - 1] == q {
+                    i - 1
+                } else {
+                    i
+                };
+                raw[start + 1..inner_end].to_string()
+            });
             parts.push(seg);
         } else {
             let start = i;
@@ -3197,10 +3211,34 @@ fn expand_toml_value(
         let mut bracket_d = 0usize;
         let mut in_sq = false;
         let mut in_dq = false;
+        let mut in_ml_sq = false;
+        let mut in_ml_dq = false;
         let mut i = 0usize;
         while i <= bytes.len() {
             let at_end = i == bytes.len();
             let b = if at_end { b',' } else { bytes[i] };
+            if !at_end && in_ml_sq {
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
+                    in_ml_sq = false;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if !at_end && in_ml_dq {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                    in_ml_dq = false;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
             if !at_end && in_sq {
                 if b == b'\'' {
                     in_sq = false;
@@ -3220,6 +3258,16 @@ fn expand_toml_value(
                 continue;
             }
             if !at_end {
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
+                    in_ml_sq = true;
+                    i += 3;
+                    continue;
+                }
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                    in_ml_dq = true;
+                    i += 3;
+                    continue;
+                }
                 match b {
                     b'\'' => {
                         in_sq = true;
@@ -3254,7 +3302,14 @@ fn expand_toml_value(
                     _ => {}
                 }
             }
-            if (at_end || b == b',') && brace_d == 0 && bracket_d == 0 && !in_sq && !in_dq {
+            if (at_end || b == b',')
+                && brace_d == 0
+                && bracket_d == 0
+                && !in_sq
+                && !in_dq
+                && !in_ml_sq
+                && !in_ml_dq
+            {
                 let entry = inner[start..i].trim();
                 if !entry.is_empty() {
                     if let Some((k, v)) = split_toml_top_level_eq(entry) {
@@ -3305,6 +3360,7 @@ fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
         };
 
     for raw_line in content.lines() {
+        let started_in_ml = in_ml_dq || in_ml_sq;
         let mut line_clean = String::new();
         let bytes = raw_line.as_bytes();
         let mut in_sq = false;
@@ -3397,9 +3453,13 @@ fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
             i += ch.len_utf8();
         }
         if !stmt.is_empty() {
-            stmt.push(' ');
+            stmt.push('\n');
         }
-        stmt.push_str(line_clean.trim());
+        if started_in_ml {
+            stmt.push_str(&line_clean);
+        } else {
+            stmt.push_str(line_clean.trim());
+        }
         if brace_d == 0 && bracket_d == 0 && !in_ml_dq && !in_ml_sq {
             flush_stmt(&stmt, &mut section, &mut out);
             stmt.clear();
@@ -3413,6 +3473,75 @@ fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
 
 fn parse_toml_string_literal(raw: &str) -> Option<String> {
     let val = raw.trim();
+    if let Some(mut inner) = val
+        .strip_prefix("\"\"\"")
+        .and_then(|s| s.strip_suffix("\"\"\""))
+    {
+        if let Some(rest) = inner.strip_prefix("\r\n") {
+            inner = rest;
+        } else if let Some(rest) = inner.strip_prefix('\n') {
+            inner = rest;
+        }
+        let mut out = String::with_capacity(inner.len());
+        let bytes = inner.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                // Line-ending backslash trims whitespace and newlines in TOML multiline basic strings.
+                let mut ws = i + 1;
+                while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+                    ws += 1;
+                }
+                if ws < bytes.len() && matches!(bytes[ws], b'\n' | b'\r') {
+                    while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t' | b'\n' | b'\r') {
+                        ws += 1;
+                    }
+                    i = ws;
+                    continue;
+                }
+                match bytes[i + 1] {
+                    b'"' => {
+                        out.push('"');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 2;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        i += 2;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        i += 2;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        i += 2;
+                    }
+                    _ => {
+                        let ch = inner[i + 1..].chars().next().unwrap_or(' ');
+                        out.push(ch);
+                        i += 1 + ch.len_utf8();
+                    }
+                }
+            } else {
+                let ch = inner[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        return Some(out);
+    }
+    if let Some(mut inner) = val.strip_prefix("'''").and_then(|s| s.strip_suffix("'''")) {
+        if let Some(rest) = inner.strip_prefix("\r\n") {
+            inner = rest;
+        } else if let Some(rest) = inner.strip_prefix('\n') {
+            inner = rest;
+        }
+        return Some(inner.to_string());
+    }
     if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         let mut out = String::with_capacity(inner.len());
         let bytes = inner.as_bytes();

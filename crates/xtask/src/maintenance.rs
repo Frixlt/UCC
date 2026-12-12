@@ -1683,7 +1683,7 @@ fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
     for line in pkgbuild.lines() {
         let code = crate::release::strip_bash_comment(line).trim_end();
         if let Some(rest) = code.strip_prefix("epoch=") {
-            let trimmed = rest.trim();
+            let trimmed = rest;
             let unquoted = if trimmed.starts_with('"') {
                 trimmed
                     .strip_prefix('"')
@@ -4554,6 +4554,19 @@ mod tests {
         let err = parse_pkgbuild_epoch("epoch=1#notacomment\n")
             .expect_err("mid-word # is not a Bash comment and must be rejected");
         assert!(err.contains("Invalid epoch="), "unexpected error: {err}");
+        // R5-52-P3-1: leading whitespace after `epoch=` is a Bash command invocation, not an assignment
+        let err_ws = parse_pkgbuild_epoch("epoch= 2\n")
+            .expect_err("leading space after epoch= must be rejected");
+        assert!(
+            err_ws.contains("Invalid epoch="),
+            "unexpected error: {err_ws}"
+        );
+        let err_tab = parse_pkgbuild_epoch("epoch=\t\"3\"\n")
+            .expect_err("leading tab after epoch= must be rejected");
+        assert!(
+            err_tab.contains("Invalid epoch="),
+            "unexpected error: {err_tab}"
+        );
     }
 
     #[test]

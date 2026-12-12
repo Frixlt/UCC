@@ -1513,6 +1513,15 @@ pub fn qualified_raw_as_self() {
             report.violations
         );
     }
+    // R8-52-P2-1: Verify cfg_if_adjacent_block specifically caught Instant::now() on lines 12..=18
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.line >= 12 && v.line <= 18 && v.snippet.contains("Instant::now()")),
+        "missing violation for cfg_if_adjacent_block (lines 12..=18): {:?}",
+        report.violations
+    );
     // Verify cfg_if_block_cond_method_fp produced NO false positive (line 20-27)
     assert!(
         !report
@@ -1567,17 +1576,170 @@ pub fn r51_citation_bypasses(mut inv: SafetyInvariant, citation: String) {
         !sc_rep.passed,
         "expected Round 51 safety contract citation violations"
     );
-    for needle in [
-        "shorthand",
-        ".borrow_mut()",
-        ".deref_mut()",
-        ".as_mut()",
-        ".clear()",
+    // R8-52-P3-1: assert exact count (6) and distinct line numbers for all 6 bypasses
+    assert_eq!(
+        sc_rep.violations.len(),
+        6,
+        "expected exactly 6 Round 51 citation violations, got: {:?}",
+        sc_rep.violations
+    );
+    for (line_marker, needle) in [
+        (":8:", "shorthand"),
+        (":12:", ".borrow_mut()"),
+        (":13:", ".deref_mut()"),
+        (":14:", ".as_mut()"),
+        (":16:", ".clear()"),
+        (":17:", ".borrow_mut()"),
     ] {
         assert!(
-            sc_rep.violations.iter().any(|v| v.contains(needle)),
-            "missing Round 51 citation violation `{needle}` in: {:?}",
+            sc_rep
+                .violations
+                .iter()
+                .any(|v| v.contains(line_marker) && v.contains(needle)),
+            "missing Round 51 citation violation `{line_marker}` + `{needle}` in: {:?}",
             sc_rep.violations
         );
     }
+}
+
+#[test]
+fn round52_turbofish_cfg_test_header_for_ref_depth_and_citation_edge_cases() {
+    let tmp = TempDir::new().expect("tempdir");
+    for rel in CLOCK_HYGIENE_TARGETS {
+        fs::create_dir_all(tmp.path().join(rel)).expect("create clock hygiene target dir");
+    }
+    write_file(
+        tmp.path(),
+        "crates/ucc-core/src/lib.rs",
+        r#"
+use std::time::Instant;
+use ucc_contracts::RealClock;
+
+// R2-52-P1-1: #[cfg(test)] if cond::<T>() must NOT bleed into following block
+pub fn cfg_test_turbofish_if() {
+    #[cfg(test)]
+    if foo::<u32>() {}
+    {
+        let _ = Instant::now();
+    }
+}
+
+// R2-52-P1-2: match/if-let header with turbofish const generic block inside condition
+pub fn header_turbofish_const_generic() {
+    match if foo::<{ 1 }>() { RealClock } else { RealClock } {
+        c_tf => { let _ = c_tf.now(); }
+    }
+    if let Some(c_tf_if) = if foo::<{ 1 }>() { Some(RealClock) } else { None } {
+        let _ = c_tf_if.now();
+    }
+}
+
+// R2-52-P2-1: #[cfg(test)] if let Struct { x } = .. and range `..` in condition
+pub fn cfg_test_if_let_struct_pat_and_range() {
+    #[cfg(test)]
+    if let Foo { x: 1 } = get_foo() {
+        let _ = Instant::now();
+    }
+    #[cfg(test)]
+    if (0..10).contains(&x) {
+        let _ = Instant::now();
+    }
+}
+
+// R2-52-P2-2: for loop with &ref pattern binding on RealClock variable
+pub fn for_ref_depth_real_clock() {
+    let clk = RealClock;
+    for &c_ref in &[&clk] {
+        let _ = c_ref.now();
+    }
+}
+"#,
+    );
+    let report = check_clock_hygiene(tmp.path());
+    assert!(
+        report.error.is_none(),
+        "unexpected error: {:?}",
+        report.error
+    );
+    assert!(!report.passed, "expected Round 52 clock hygiene violations");
+
+    // R2-52-P1-1: Instant::now() in prod block after #[cfg(test)] if foo::<u32>() {}
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.line >= 8 && v.line <= 12 && v.snippet.contains("Instant::now()")),
+        "missing R2-52-P1-1 violation: {:?}",
+        report.violations
+    );
+    // R2-52-P1-2 & R2-52-P2-2: c_tf.now(), c_tf_if.now(), and c_ref.now()
+    for expected in ["c_tf.now()", "c_tf_if.now()", "c_ref.now()"] {
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.snippet.contains(expected)),
+            "missing Round 52 violation `{expected}` in: {:?}",
+            report.violations
+        );
+    }
+    // R2-52-P2-1: NO false positives inside cfg_test_if_let_struct_pat_and_range (lines 25..=34)
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.line >= 25 && v.line <= 34),
+        "unexpected FP in cfg_test_if_let_struct_pat_and_range: {:?}",
+        report.violations
+    );
+
+    // R3-52-P1-1, P2-1, P2-2, P2-3: safety contract citation checks
+    let sc_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        sc_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"
+pub enum SafetySource { Manual }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: String }
+pub struct Outer { pub inner: SafetyInvariant }
+
+pub fn r52_citation_checks(mut inv: SafetyInvariant, citation: String, opt: Option<Outer>, x: &i32) {
+    // R3-52-P1-1: struct literal shorthand inside match arm array
+    let _ = match true {
+        true => [SafetyInvariant { source: SafetySource::Manual, citation }],
+        false => [inv],
+    };
+    // R3-52-P2-1: comma-less block match arm followed by `&` ref pattern (NOT shorthand!)
+    let _ = match x {
+        &1 => { 0 }
+        &SafetyInvariant { citation, .. } => 1,
+    };
+    // R3-52-P2-2: nested struct pattern `Outer { inner: SafetyInvariant { citation, .. } }` (NOT shorthand!)
+    if let Some(Outer { inner: SafetyInvariant { citation, .. } }) = opt {
+        let _ = citation;
+    }
+    // R3-52-P2-3: non-place parenthesized expressions with .clear() must NOT FP
+    let _ = (foo!().citation).clear();
+    let _ = (a + b).clear();
+}
+"#,
+    );
+    let sc_rep = check_safety_contract_citations(sc_tmp.path());
+    assert!(
+        sc_rep.error.is_none(),
+        "unexpected error: {:?}",
+        sc_rep.error
+    );
+    assert!(!sc_rep.passed, "expected R3-52-P1-1 shorthand violation");
+    assert_eq!(
+        sc_rep.violations.len(),
+        1,
+        "expected ONLY the match-arm array shorthand violation (no FPs for R3-52-P2-1/P2-2/P2-3), got: {:?}",
+        sc_rep.violations
+    );
+    assert!(
+        sc_rep.violations[0].contains(":9:") && sc_rep.violations[0].contains("shorthand"),
+        "expected line 9 shorthand violation, got: {:?}",
+        sc_rep.violations
+    );
 }

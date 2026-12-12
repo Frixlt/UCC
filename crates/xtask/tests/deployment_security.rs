@@ -1444,16 +1444,15 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                 uses_awaiting_val = None;
                 assert_pinned_uses_value(wf_label, start_line, "", "");
             } else {
-                uses_awaiting_val = None;
                 let val_clean =
                     strip_yaml_anchor(strip_yaml_comment(trimmed_start).trim_end()).trim();
-                if val_clean.starts_with('{') || val_clean.starts_with('[') {
-                    flow.feed_line(wf_label, trimmed_start, idx + 1);
-                } else {
-                    assert_pinned_uses_value(wf_label, idx + 1, val_clean, trimmed);
-                    if !val_clean.starts_with('"') && !val_clean.starts_with('\'') {
-                        scalar_indent = Some(ucol);
-                    }
+                if val_clean.is_empty() {
+                    continue;
+                }
+                uses_awaiting_val = None;
+                assert_pinned_uses_value(wf_label, idx + 1, val_clean, trimmed);
+                if !val_clean.starts_with('"') && !val_clean.starts_with('\'') {
+                    scalar_indent = Some(ucol);
                 }
                 continue;
             }
@@ -1479,8 +1478,6 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                     pending_parent_col = None;
                     if v_clean.is_empty() {
                         uses_awaiting_val = Some((exp_col, idx + 1));
-                    } else if v_clean.starts_with('{') || v_clean.starts_with('[') {
-                        flow.feed_line(wf_label, after_colon, idx + 1);
                     } else {
                         assert_pinned_uses_value(wf_label, idx + 1, v_clean, trimmed);
                     }
@@ -3960,5 +3957,45 @@ fn round51_yaml_plain_key_brace_trailing_run_comment_and_next_line_uses() {
     assert_uses_pin_panics(
         || assert_workflow_uses_pinned("r51-next-line-uses-bad", next_line_uses_bad),
         "unpinned next-line uses scalar must still be rejected",
+    );
+}
+
+#[test]
+fn round52_yaml_uses_next_line_tag_and_flow_container_rejection() {
+    // R7-52-P3-1: next-line YAML tag/anchor before unpinned uses scalar must NOT clear uses_awaiting_val
+    let next_line_tag_bad = concat!(
+        "steps:\n",
+        "  - uses:\n",
+        "      !!str\n",
+        "      actions/checkout@v4\n",
+    );
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r52-next-line-tag-bad", next_line_tag_bad),
+        "next-line YAML tag before unpinned uses scalar must fail closed",
+    );
+
+    let next_line_anchor_ok = concat!(
+        "steps:\n",
+        "  - uses:\n",
+        "      &act_ref\n",
+        "      actions/checkout@0123456789abcdef0123456789abcdef01234567\n",
+    );
+    assert_workflow_uses_pinned("r52-next-line-anchor-ok", next_line_anchor_ok);
+
+    // R7-52-P3-2: flow container as next-line or explicit-key uses value must fail closed
+    let next_line_flow_seq = concat!("steps:\n", "  - uses:\n", "      [actions/checkout@v4]\n");
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r52-next-line-flow-seq", next_line_flow_seq),
+        "next-line flow sequence as uses value must fail closed",
+    );
+
+    let explicit_key_flow_map = concat!(
+        "steps:\n",
+        "  - ? uses\n",
+        "    : { a: actions/checkout@v4 }\n",
+    );
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r52-explicit-key-flow-map", explicit_key_flow_map),
+        "explicit-key flow mapping as uses value must fail closed",
     );
 }
