@@ -1128,8 +1128,13 @@ impl LiveUccdBackend {
 
         let cpu_temp_c = tick.temps_c.first().copied().flatten().map(f64::from);
         let gpu_temp_c = tick.temps_c.get(1).copied().flatten().map(f64::from);
-        if cpu_temp_c.is_some() || gpu_temp_c.is_some() {
-            self.facade.record_thermal_sample(cpu_temp_c, gpu_temp_c);
+        let reported_cpu = if self.capabilities.device.number_of_fans > 0 {
+            Some(cpu_temp_c.unwrap_or(f64::NAN))
+        } else {
+            cpu_temp_c
+        };
+        if reported_cpu.is_some() || gpu_temp_c.is_some() {
+            self.facade.record_thermal_sample(reported_cpu, gpu_temp_c);
         }
         let thermal_safety = self.facade.evaluate_sensor_watchdog_with(|| {
             let mut fc = self.lock_mutex(&self.fan_controller);
@@ -1576,11 +1581,10 @@ impl LiveUccdBackend {
         {
             return 0;
         }
-        let (has_tick, fallback_auto, primary_cpu_unreadable, tick_temp) = {
+        let (fallback_auto, primary_cpu_unreadable, tick_temp) = {
             let latest = self.read_rw(&self.latest_fans);
             match latest.as_ref() {
                 Some(tick) => (
-                    true,
                     tick.fallback_auto,
                     self.capabilities.device.number_of_fans > 0
                         && tick
@@ -1596,7 +1600,7 @@ impl LiveUccdBackend {
                         .filter(|t| *t >= 1)
                         .max(),
                 ),
-                None => (false, false, false, None),
+                None => (false, false, None),
             }
         };
         if (fallback_auto
@@ -1609,28 +1613,24 @@ impl LiveUccdBackend {
         if let Some(temp) = tick_temp {
             return temp;
         }
-        if self.capabilities.device.number_of_fans > 0
-            && !self.is_ec_poisoned()
-            && !self.cooler_suspending.load(Ordering::SeqCst)
-        {
-            let cpu_live = self.platform.read_fan_temp(0).ok().filter(|t| *t >= 1);
-            if cpu_live.is_none() {
-                return if has_tick { 0 } else { 50 };
+        if self.capabilities.device.number_of_fans > 0 {
+            if !self.is_ec_poisoned() && !self.cooler_suspending.load(Ordering::SeqCst) {
+                let cpu_live = self.platform.read_fan_temp(0).ok().filter(|t| *t >= 1);
+                if cpu_live.is_none() {
+                    return 0;
+                }
+                if let Some(live_temp) = (1..self.capabilities.device.number_of_fans)
+                    .filter_map(|i| self.platform.read_fan_temp(i).ok())
+                    .filter(|t| *t >= 1)
+                    .chain(cpu_live)
+                    .max()
+                {
+                    return live_temp;
+                }
             }
-            if let Some(live_temp) = (1..self.capabilities.device.number_of_fans)
-                .filter_map(|i| self.platform.read_fan_temp(i).ok())
-                .filter(|t| *t >= 1)
-                .chain(cpu_live)
-                .max()
-            {
-                return live_temp;
-            }
+            return 0;
         }
-        if has_tick && self.capabilities.device.number_of_fans > 0 {
-            0
-        } else {
-            50
-        }
+        50
     }
 
     fn effective_fan_profile_for_ucc_profile(&self, profile: &UccProfile) -> FanProfile {

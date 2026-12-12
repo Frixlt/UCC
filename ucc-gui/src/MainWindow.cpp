@@ -268,6 +268,8 @@ void MainWindow::updateMonitoringActivity()
   const int index = m_tabs->currentIndex();
   const int fanIndex = m_fanControlTab ? m_tabs->indexOf(m_fanControlTab) : -1;
   m_systemMonitor->setMonitoringActive(visible && (index == 0 || index == fanIndex));
+  if (m_dashboardTab)
+    m_dashboardTab->setActive(visible && index == 0);
   if (m_monitorTab)
     m_monitorTab->setMonitoringActive(visible && index == m_tabs->indexOf(m_monitorTab));
   if(auto *processes=findChild<SessionProcessesWidget*>()) {
@@ -1424,7 +1426,22 @@ void MainWindow::connectSignals()
     if ( m_initializing || m_profileChanged || m_saveOp.busy ) return;  // defer to init or preserve in-progress edits
     qDebug() << "activeProfileChanged signal received, updating UI";
     const QString activeId = m_profileManager->activeProfileId();
+    if ( m_profileCombo && !activeId.isEmpty() )
+    {
+      const int idx = m_profileCombo->findData( activeId );
+      if ( idx >= 0 )
+      {
+        if ( m_profileCombo->currentIndex() != idx )
+        {
+          m_profileCombo->blockSignals( true );
+          m_profileCombo->setCurrentIndex( idx );
+          m_profileCombo->blockSignals( false );
+        }
+        m_selectedProfileIndex = idx;
+      }
+    }
     loadProfileDetails( activeId );
+    updateButtonStates();
     if ( !activeId.isEmpty() )
     {
       const QString liveKbId = m_profileManager->activeKeyboardProfileId();
@@ -2761,6 +2778,9 @@ void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfile
 
 void MainWindow::updateFanEditorFromProfile( const QString &fanProfileId )
 {
+  if ( isFanMutationBusy() || m_fanApplyOp.busy )
+    return;
+
   const bool selectedInTab = m_fanControlTab
       && selectComboByData( m_fanControlTab->fanProfileCombo(), fanProfileId );
   if ( !m_profileChanged && !m_saveOp.busy
@@ -4099,14 +4119,25 @@ QString MainWindow::buildProfileJSON() const
   cpuObj["energyPerformancePreference"] = selectedEpp.isEmpty()
                                             ? existingCpu.value( "energyPerformancePreference" ).toString()
                                             : selectedEpp;
-  const int cpuMinFreqKHz = std::min( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
-  const int cpuMaxFreqKHz = std::max( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
-  const int scalingMinFreq = std::clamp( m_minFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz );
-  const int scalingMaxFreq = std::max(
-      scalingMinFreq,
-      std::clamp( m_maxFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz ) );
-  cpuObj["scalingMinFrequency"]         = scalingMinFreq;
-  cpuObj["scalingMaxFrequency"]         = scalingMaxFreq;
+  if ( !m_cpuFreqLimitsLoaded
+       && ( existingCpu.contains( "scalingMinFrequency" ) || existingCpu.contains( "scalingMaxFrequency" ) ) )
+  {
+    if ( existingCpu.contains( "scalingMinFrequency" ) )
+      cpuObj["scalingMinFrequency"] = existingCpu.value( "scalingMinFrequency" );
+    if ( existingCpu.contains( "scalingMaxFrequency" ) )
+      cpuObj["scalingMaxFrequency"] = existingCpu.value( "scalingMaxFrequency" );
+  }
+  else
+  {
+    const int cpuMinFreqKHz = std::min( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
+    const int cpuMaxFreqKHz = std::max( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
+    const int scalingMinFreq = std::clamp( m_minFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz );
+    const int scalingMaxFreq = std::max(
+        scalingMinFreq,
+        std::clamp( m_maxFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz ) );
+    cpuObj["scalingMinFrequency"]         = scalingMinFreq;
+    cpuObj["scalingMaxFrequency"]         = scalingMaxFreq;
+  }
   if ( m_hwpDynamicBoostCheckBox && m_hwpDynamicBoostSupported )
   {
     cpuObj["hwpDynamicBoost"]           = m_hwpDynamicBoostCheckBox->isChecked();
@@ -4140,6 +4171,12 @@ QString MainWindow::buildProfileJSON() const
   const std::size_t supportedTdpCount = std::min< std::size_t >( hardwareLimits.size(), 3 );
   if ( supportedTdpCount > 0 )
   {
+    std::vector< int > effMax( supportedTdpCount, 500 );
+    for ( std::size_t i = supportedTdpCount; i-- > 0; )
+    {
+      const int hwMax = std::clamp( hardwareLimits[i], 1, 500 );
+      effMax[i] = ( i + 1 < supportedTdpCount ) ? std::min( hwMax, effMax[i + 1] ) : hwMax;
+    }
     QJsonArray tdpArray;
     int prevTdp = 0;
     for ( std::size_t i = 0; i < supportedTdpCount; ++i )
@@ -4149,11 +4186,10 @@ QString MainWindow::buildProfileJSON() const
       const int rawVal = tdpSliders[i]->value();
       if ( rawVal <= 0 )
         break;
-      const int hwMax = std::clamp( hardwareLimits[i], 1, 500 );
-      int clamped = std::clamp( rawVal, 1, hwMax );
+      int clamped = std::clamp( rawVal, 1, effMax[i] );
       if ( prevTdp > 0 && clamped < prevTdp )
         clamped = prevTdp;
-      clamped = std::clamp( clamped, 1, 500 );
+      clamped = std::clamp( clamped, 1, effMax[i] );
       tdpArray.append( clamped );
       prevTdp = clamped;
     }

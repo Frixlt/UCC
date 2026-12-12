@@ -2133,6 +2133,10 @@ impl LiveUccdBackend {
                         {
                             return;
                         }
+                        // Hardware camera hotkey physically toggled the EC webcam state;
+                        // advance `webcam_write_seq` so any concurrent Phase 3 profile tx
+                        // observes the state change instead of skipping reconciliation.
+                        self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
                         if self.persist_active_profile_and_settings(
                             |_| {},
                             |prof| {

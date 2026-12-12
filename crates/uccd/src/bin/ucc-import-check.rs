@@ -392,10 +392,15 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
     }))
 }
 
+fn write_stderr_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 3 {
-        eprintln!("Usage: ucc-import-check SETTINGS CAPABILITIES");
+        write_stderr_line("Usage: ucc-import-check SETTINGS CAPABILITIES");
         std::process::exit(2);
     }
     match run_check(&args[1], &args[2]) {
@@ -404,13 +409,15 @@ fn main() {
             let mut stdout = std::io::stdout().lock();
             if let Err(err) = writeln!(stdout, "{summary}") {
                 if err.kind() != std::io::ErrorKind::BrokenPipe {
-                    eprintln!("ucc-import-check: failed writing to stdout: {err}");
+                    write_stderr_line(&format!(
+                        "ucc-import-check: failed writing to stdout: {err}"
+                    ));
                     std::process::exit(1);
                 }
             }
         }
         Err(err) => {
-            eprintln!("Import rejected: {err}");
+            write_stderr_line(&format!("Import rejected: {err}"));
             std::process::exit(1);
         }
     }

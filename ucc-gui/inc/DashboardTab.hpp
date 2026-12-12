@@ -63,6 +63,7 @@ namespace ucc
     /** Trigger an immediate water-cooler status query and emit waterCoolerStatusChanged. */
     void refreshWaterCoolerStatus();
     void refreshDriverHealth();
+    void setActive( bool active );
     void setWaterCoolerSupported( bool supported );
     void setDriverHealth(const QJsonObject &status);
     void setSystemInfo( const QString &cpuModel, const QString &dGpuModel, const QString &iGpuModel );

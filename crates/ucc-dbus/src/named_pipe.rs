@@ -3166,7 +3166,7 @@ mod win32 {
 
     /// Win32 Named Pipe client backed by `CreateFileW` / `ReadFile` / `WriteFile`.
     pub struct Win32NamedPipeClient {
-        handle: Win32Handle,
+        handle: Option<Win32Handle>,
         max_response_bytes: usize,
     }
 
@@ -3215,7 +3215,7 @@ mod win32 {
                         )));
                     }
                     return Ok(Self {
-                        handle,
+                        handle: Some(handle),
                         max_response_bytes: MAX_IPC_RESPONSE_BYTES,
                     });
                 }
@@ -3254,33 +3254,64 @@ mod win32 {
             req: &IpcRequest,
             timeout_ms: u32,
         ) -> Result<IpcResponse, NamedPipeError> {
+            let raw_handle = self
+                .handle
+                .as_ref()
+                .ok_or(NamedPipeError::Disconnected)?
+                .as_raw();
             let clock = crate::clock::RealDbusClock;
             let timeout_ms = timeout_ms.clamp(1, INFINITE_WAIT_MS - 1);
             let deadline = clock.now() + Duration::from_millis(u64::from(timeout_ms));
             let wire =
                 encode_frame(req).map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
-            write_all_and_flush(self.handle.as_raw(), &wire, true, None, timeout_ms, &clock)?;
+            if let Err(err) = write_all_and_flush(raw_handle, &wire, true, None, timeout_ms, &clock)
+            {
+                self.handle = None;
+                return Err(err);
+            }
             let rem_dur = deadline.saturating_duration_since(clock.now());
             if rem_dur.is_zero() {
+                self.handle = None;
                 return Err(NamedPipeError::Disconnected);
             }
             let read_timeout_ms = rem_dur
                 .as_millis()
                 .clamp(1, u128::from(INFINITE_WAIT_MS - 1))
                 as u32;
-            let Some(raw_resp) = read_message_frame(
-                self.handle.as_raw(),
+            let raw_resp = match read_message_frame(
+                raw_handle,
                 self.max_response_bytes,
                 true,
                 None,
                 read_timeout_ms,
                 &clock,
-            )?
-            else {
-                return Err(NamedPipeError::Disconnected);
+            ) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => {
+                    self.handle = None;
+                    return Err(NamedPipeError::Disconnected);
+                }
+                Err(err) => {
+                    self.handle = None;
+                    return Err(err);
+                }
             };
-            decode_frame_bounded::<IpcResponse>(&raw_resp, self.max_response_bytes)
-                .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))
+            let resp = match decode_frame_bounded::<IpcResponse>(&raw_resp, self.max_response_bytes)
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    self.handle = None;
+                    return Err(NamedPipeError::InvalidFrame(err.to_string()));
+                }
+            };
+            if resp.id != req.id {
+                self.handle = None;
+                return Err(NamedPipeError::InvalidFrame(format!(
+                    "mismatched IPC response id: expected {}, got {}",
+                    req.id, resp.id
+                )));
+            }
+            Ok(resp)
         }
     }
 }

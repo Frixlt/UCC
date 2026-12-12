@@ -216,15 +216,24 @@ pub async fn notifications_inhibited(
     matches!(res, Ok(Ok(true)))
 }
 
+const MAX_COMPOSITOR_CMD_TIMEOUT_MS: u64 = 300_000;
+
+fn parse_compositor_cmd_timeout(raw: Option<&str>) -> std::time::Duration {
+    let ms = raw
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(50, MAX_COMPOSITOR_CMD_TIMEOUT_MS))
+        .unwrap_or(1500);
+    std::time::Duration::from_millis(ms)
+}
+
 fn compositor_cmd_timeout() -> std::time::Duration {
     static CACHED: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
-        let ms = std::env::var("UCC_COMPOSITOR_CMD_TIMEOUT_MS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|ms| ms.max(50))
-            .unwrap_or(1500);
-        std::time::Duration::from_millis(ms)
+        parse_compositor_cmd_timeout(
+            std::env::var("UCC_COMPOSITOR_CMD_TIMEOUT_MS")
+                .ok()
+                .as_deref(),
+        )
     })
 }
 
@@ -489,5 +498,21 @@ mod tests {
             ]
         });
         assert_eq!(internal_monitors_from_config(Some(&cfg)), vec!["eDP-1"]);
+    }
+
+    #[test]
+    fn compositor_cmd_timeout_clamps_extreme_values() {
+        assert_eq!(
+            parse_compositor_cmd_timeout(Some(&u64::MAX.to_string())),
+            std::time::Duration::from_millis(MAX_COMPOSITOR_CMD_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse_compositor_cmd_timeout(Some("1")),
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(
+            parse_compositor_cmd_timeout(None),
+            std::time::Duration::from_millis(1500)
+        );
     }
 }

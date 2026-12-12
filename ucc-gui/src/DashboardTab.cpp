@@ -182,10 +182,24 @@ void DashboardTab::showEvent( QShowEvent *event )
 void DashboardTab::hideEvent( QHideEvent *event )
 {
   QWidget::hideEvent( event );
-  if ( m_driverHealthTimer )
-    m_driverHealthTimer->stop();
-  if ( m_waterCoolerPollTimer )
-    m_waterCoolerPollTimer->stop();
+  setActive( false );
+}
+
+void DashboardTab::setActive( bool active )
+{
+  const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
+  const bool minimized = ( window() && window()->isMinimized() );
+  if ( !active || minimized || !isVisible() || !daemonAvailable )
+  {
+    if ( m_driverHealthTimer )
+      m_driverHealthTimer->stop();
+    if ( m_waterCoolerPollTimer )
+      m_waterCoolerPollTimer->stop();
+    return;
+  }
+  if ( m_driverHealthTimer && !m_driverHealthTimer->isActive() )
+    m_driverHealthTimer->start( 5000 );
+  updateWaterCoolerPolling();
 }
 
 void DashboardTab::refreshDriverHealth()
@@ -528,9 +542,11 @@ void DashboardTab::updateWaterCoolerPolling()
   if ( !m_waterCoolerPollTimer )
     return;
   const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
+  const bool minimized = ( window() && window()->isMinimized() );
   const bool shouldPoll = daemonAvailable
     && m_waterCoolerSupported
     && isVisible()
+    && !minimized
     && m_waterCoolerEnableCheckBox
     && m_waterCoolerEnableCheckBox->isChecked();
   if ( shouldPoll )
@@ -1125,7 +1141,8 @@ void DashboardTab::onConnectionStatusChanged( bool connected )
       m_waterCoolerPumpSelector->setEnabled( true );
   }
   const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
-  if ( daemonAvailable && isVisible() && m_driverHealthTimer && !m_driverHealthTimer->isActive() )
+  const bool minimized = ( window() && window()->isMinimized() );
+  if ( daemonAvailable && isVisible() && !minimized && m_driverHealthTimer && !m_driverHealthTimer->isActive() )
     m_driverHealthTimer->start( 5000 );
   refreshDriverHealth();
   if ( daemonAvailable && m_waterCoolerSupported )
