@@ -17,7 +17,7 @@ use ucc_config::{
     write_offline_import_bundle, OfflineUserData,
 };
 
-use crate::{create_unique_temp_file, sha256_reader};
+use crate::sha256_reader;
 #[cfg(unix)]
 use crate::{o_nofollow_flag, o_nonblock_flag};
 
@@ -192,26 +192,12 @@ fn read_json_value(path: &Path) -> Result<Value, String> {
 }
 
 fn read_regular_json<T: serde::de::DeserializeOwned>(path: &Path, ctx: &str) -> Result<T, String> {
-    let (file, meta) = open_regular_file_nofollow(path, ctx, "read")?;
-    if meta.len() > crate::MAX_REGULAR_TEXT_BYTES {
-        return Err(format!(
-            "Refusing to read {} ({} bytes exceeds {}-byte limit)",
-            path.display(),
-            meta.len(),
-            crate::MAX_REGULAR_TEXT_BYTES
-        ));
-    }
-    let mut raw = String::new();
-    let mut limited = io::Read::take(file, crate::MAX_REGULAR_TEXT_BYTES + 1);
-    io::Read::read_to_string(&mut limited, &mut raw)
-        .map_err(|e| format!("Failed {ctx} {}: {e}", path.display()))?;
-    if raw.len() as u64 > crate::MAX_REGULAR_TEXT_BYTES {
-        return Err(format!(
-            "Refusing to read {} (exceeds {}-byte limit)",
-            path.display(),
-            crate::MAX_REGULAR_TEXT_BYTES
-        ));
-    }
+    let raw = crate::read_regular_to_string_nofollow(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidInput {
+            return format!("Refusing to read non-regular file {}", path.display());
+        }
+        format!("Failed {ctx} {}: {e}", path.display())
+    })?;
     serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
 }
 
@@ -220,37 +206,19 @@ fn open_regular_file_nofollow(
     open_ctx: &str,
     non_regular_verb: &str,
 ) -> Result<(fs::File, fs::Metadata), String> {
-    #[cfg(not(unix))]
-    {
-        let lmeta = fs::symlink_metadata(path)
-            .map_err(|e| format!("Failed {open_ctx} {}: {e}", path.display()))?;
-        if lmeta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to {non_regular_verb} symlink {}",
+    crate::open_regular_file_nofollow(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidInput {
+            let msg = e.to_string();
+            if msg.contains("symlink") {
+                return format!("Refusing to {non_regular_verb} symlink {}", path.display());
+            }
+            return format!(
+                "Refusing to {non_regular_verb} non-regular file {}",
                 path.display()
-            ));
+            );
         }
-    }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
-    }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("Failed {open_ctx} {}: {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Failed inspecting opened {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "Refusing to {non_regular_verb} non-regular file {}",
-            path.display()
-        ));
-    }
-    Ok((file, meta))
+        format!("Failed {open_ctx} {}: {e}", path.display())
+    })
 }
 
 fn copy_open_regular_file_atomic(
@@ -268,33 +236,10 @@ fn copy_open_regular_file_atomic(
         let _ = src_meta;
         0o644
     };
-
-    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir restore failed: {e}"))?;
-    }
-    let (tmp, mut dst_file) = create_unique_temp_file(dst, mode)
-        .map_err(|e| format!("Failed creating temp file for {}: {e}", dst.display()))?;
-    let copy_res = (|| -> io::Result<()> {
-        io::copy(src_file, &mut dst_file)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            dst_file.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        dst_file.sync_all()
-    })();
-    drop(dst_file);
-    if let Err(e) = copy_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Restore copy failed for {}: {e}", dst.display()));
-    }
-    if let Err(e) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Restore replace failed for {}: {e}", dst.display()));
-    }
-    crate::sync_parent_dir(dst)
-        .map_err(|e| format!("Failed syncing parent directory for {}: {e}", dst.display()))?;
-    Ok(())
+    crate::atomic_write_with(dst, Some(mode), |dst_file| {
+        io::copy(src_file, dst_file).map(|_| ())
+    })
+    .map_err(|e| format!("Restore copy failed for {}: {e}", dst.display()))
 }
 
 fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
@@ -304,41 +249,8 @@ fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
-    use std::io::Write as _;
-
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
-    }
-    let (tmp, mut file) = create_unique_temp_file(path, mode)
-        .map_err(|e| format!("Failed to create temp file for {}: {e}", path.display()))?;
-    let write_res = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        file.write_all(content.as_bytes())?;
-        file.sync_all()
-    })();
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed to write {}: {e}", tmp.display()));
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed to replace {}: {e}", path.display()));
-    }
-    crate::sync_parent_dir(path).map_err(|e| {
-        format!(
-            "Failed to sync parent directory for {}: {e}",
-            path.display()
-        )
-    })?;
-    #[cfg(not(unix))]
-    let _ = mode;
-    Ok(())
+    crate::atomic_write_bytes(path, content.as_bytes(), Some(mode))
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
 fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
@@ -500,75 +412,136 @@ fn create_private_dir(path: &Path, ctx: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn create_unique_temp_dir_with<F>(path: &Path, mut next_candidate: F) -> Result<PathBuf, String>
+where
+    F: FnMut(&Path) -> PathBuf,
+{
+    const MAX_ATTEMPTS: usize = 64;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    for attempt in 0..MAX_ATTEMPTS {
+        let tmp = next_candidate(path);
+        match builder.create(&tmp) {
+            Ok(()) => {
+                set_path_mode(&tmp, 0o700)?;
+                return Ok(tmp);
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Failed creating unique temporary directory for {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
+fn create_unique_temp_dir(path: &Path) -> Result<PathBuf, String> {
+    create_unique_temp_dir_with(path, crate::unique_temp_path)
+}
+
+struct DeploymentLockGuard(fs::File);
+
+impl Drop for DeploymentLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Acquires an exclusive non-blocking inter-process `flock(LOCK_EX | LOCK_NB)` guard
+/// scoped to `deployments_root` so concurrent `install()` / `rollback()` operations cannot
+/// race or roll back another process's live installation.
+fn acquire_deployment_lock(deployments_root: &Path) -> Result<DeploymentLockGuard, String> {
+    #[cfg(unix)]
+    let (lock_path, file) = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true)
+            .custom_flags(o_nofollow_flag() | o_nonblock_flag());
+        let dir = opts.open(deployments_root).map_err(|e| {
+            format!(
+                "Failed opening deployments directory {} for locking: {e}",
+                deployments_root.display()
+            )
+        })?;
+        let meta = dir.metadata().map_err(|e| {
+            format!(
+                "Failed inspecting deployments directory {} for locking: {e}",
+                deployments_root.display()
+            )
+        })?;
+        if !meta.is_dir() {
+            return Err(format!(
+                "Deployments lock target is not a directory: {}",
+                deployments_root.display()
+            ));
+        }
+        (deployments_root.to_path_buf(), dir)
+    };
+    #[cfg(not(unix))]
+    let (lock_path, file) = {
+        let lock_path = deployments_root
+            .parent()
+            .unwrap_or(deployments_root)
+            .join(".ucc-deploy.lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+            .map_err(|e| {
+                format!(
+                    "Failed opening deployment lock {}: {e}",
+                    lock_path.display()
+                )
+            })?;
+        (lock_path, file)
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(DeploymentLockGuard(file)),
+        Err(fs::TryLockError::WouldBlock) => Err(format!(
+            "Another UCC deployment operation is already in progress (lock held: {})",
+            lock_path.display()
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(format!(
+            "Failed acquiring exclusive lock on {}: {e}",
+            lock_path.display()
+        )),
+    }
+}
+
 fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
     let (mut src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
-    let (tmp, mut dst_file) = create_unique_temp_file(dst, 0o600)
-        .map_err(|e| format!("Failed creating private copy for {}: {e}", dst.display()))?;
-    let copy_res = (|| -> io::Result<()> {
-        io::copy(&mut src_file, &mut dst_file)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            dst_file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        dst_file.sync_all()
-    })();
-    if let Err(e) = copy_res {
-        drop(dst_file);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "Failed copying {} to {}: {e}",
-            src.display(),
-            dst.display()
-        ));
-    }
-    drop(dst_file);
-    if let Err(e) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed replacing {}: {e}", dst.display()));
-    }
-    crate::sync_parent_dir(dst)
-        .map_err(|e| format!("Failed syncing parent directory for {}: {e}", dst.display()))?;
-    Ok(())
+    crate::atomic_write_with(dst, Some(0o600), |dst_file| {
+        io::copy(&mut src_file, dst_file).map(|_| ())
+    })
+    .map_err(|e| format!("Failed copying {} to {}: {e}", src.display(), dst.display()))
 }
 
 fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<String, String> {
     let (src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
-
-    let (tmp, mut dst_file) = create_unique_temp_file(dst, 0o600)
-        .map_err(|e| format!("Failed creating private copy for {}: {e}", dst.display()))?;
-    let tee = TeeReader {
-        reader: src_file,
-        writer: &mut dst_file,
-    };
-    let digest = match sha256_reader(tee).and_then(|(_, d)| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            dst_file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        dst_file.sync_all()?;
-        Ok(d)
-    }) {
-        Ok(d) => d,
-        Err(e) => {
-            drop(dst_file);
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "Failed copying {} to {}: {e}",
-                src.display(),
-                dst.display()
-            ));
-        }
-    };
-    drop(dst_file);
-    if let Err(e) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed replacing {}: {e}", dst.display()));
-    }
-    crate::sync_parent_dir(dst)
-        .map_err(|e| format!("Failed syncing parent directory for {}: {e}", dst.display()))?;
-    Ok(digest)
+    crate::atomic_write_with(dst, Some(0o600), |dst_file| {
+        let tee = TeeReader {
+            reader: src_file,
+            writer: dst_file,
+        };
+        sha256_reader(tee).map(|(_, d)| d)
+    })
+    .map_err(|e| format!("Failed copying {} to {}: {e}", src.display(), dst.display()))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2041,7 +2014,6 @@ impl<'a> DeploymentManager<'a> {
     pub fn install(&mut self) -> Result<PathBuf, String> {
         let (manifest, package, expected_pkg_sha, expected_caps_sha) =
             self.verify_bundle_preflight()?;
-        self.verify_host_clean_for_first_install()?;
         let pkg_filename = package.file_name().ok_or("Invalid package filename")?;
         let stamp = format_utc_stamp(unix_secs_now());
         let short_hash: String = expected_pkg_sha.chars().take(8).collect();
@@ -2163,6 +2135,8 @@ impl<'a> DeploymentManager<'a> {
                 )?;
             }
         }
+        let _deploy_lock = acquire_deployment_lock(&deployments_root)?;
+        self.verify_host_clean_for_first_install()?;
         let backup = deployments_root.join(format!("{stamp}-{short_hash}"));
         create_private_dir(&backup, "Failed creating backup")?;
 
@@ -2276,7 +2250,7 @@ impl<'a> DeploymentManager<'a> {
 
         let install_res = self.perform_install_steps(&private_package, &private_caps);
         if let Err(err) = install_res {
-            if let Err(rb_err) = self.rollback() {
+            if let Err(rb_err) = self.rollback_locked() {
                 return Err(format!("{err}; ROLLBACK ERROR: {rb_err}"));
             }
             return Err(err);
@@ -2345,8 +2319,23 @@ impl<'a> DeploymentManager<'a> {
             stop_args.extend(other_old.iter().copied());
             run_checked(self.runner, "systemctl", &stop_args, &[])?;
         }
+        let disableable_old_units: Vec<&str> = present_old_units
+            .iter()
+            .copied()
+            .filter(|unit| {
+                self.state
+                    .as_ref()
+                    .and_then(|st| st.units.get(*unit))
+                    .is_none_or(|snap| {
+                        !matches!(
+                            snap.enabled.as_str(),
+                            "linked-runtime" | "transient" | "static" | "disabled"
+                        )
+                    })
+            })
+            .collect();
         let (runtime_enabled_old, persistent_old): (Vec<&str>, Vec<&str>) =
-            present_old_units.iter().copied().partition(|unit| {
+            disableable_old_units.into_iter().partition(|unit| {
                 self.state
                     .as_ref()
                     .and_then(|st| st.units.get(*unit))
@@ -2465,6 +2454,15 @@ impl<'a> DeploymentManager<'a> {
     }
 
     pub fn rollback(&mut self) -> Result<(), String> {
+        let deployments_root = self.path("/var/lib/ucc/deployments")?;
+        if !deployments_root.is_dir() {
+            create_private_dir(&deployments_root, "Failed creating deployments directory")?;
+        }
+        let _deploy_lock = acquire_deployment_lock(&deployments_root)?;
+        self.rollback_locked()
+    }
+
+    fn rollback_locked(&mut self) -> Result<(), String> {
         let mut state = self.state.clone().ok_or("Missing deployment state")?;
         if state.phase == "rolled-back" {
             return Ok(());
@@ -2505,7 +2503,7 @@ impl<'a> DeploymentManager<'a> {
                         if err.kind() == io::ErrorKind::CrossesDevices
                             || err.raw_os_error() == Some(18)
                         {
-                            let retired_tmp = crate::unique_temp_path(&retired);
+                            let retired_tmp = create_unique_temp_dir(&retired)?;
                             if let Err(copy_err) = copy_dir_recursive(&settings_dir, &retired_tmp) {
                                 let _ = fs::remove_dir_all(&retired_tmp);
                                 return Err(copy_err);
@@ -2581,7 +2579,7 @@ impl<'a> DeploymentManager<'a> {
                             previous.display()
                         ));
                     }
-                    let restore_tmp = crate::unique_temp_path(&settings_dir);
+                    let restore_tmp = create_unique_temp_dir(&settings_dir)?;
                     if let Err(copy_err) = copy_dir_recursive(&previous, &restore_tmp) {
                         let _ = fs::remove_dir_all(&restore_tmp);
                         return Err(copy_err);
@@ -2615,12 +2613,22 @@ impl<'a> DeploymentManager<'a> {
         }
 
         if state.services_touched {
-            run_checked(
-                self.runner,
-                "systemctl",
-                &["unmask", "--runtime", "tccd.service", "tccd-sleep.service"],
-                &[],
-            )?;
+            let to_unmask: Vec<&str> = ["tccd.service", "tccd-sleep.service"]
+                .into_iter()
+                .filter(|unit| {
+                    state
+                        .units
+                        .get(*unit)
+                        .is_none_or(|snap| snap.enabled != "masked-runtime")
+                })
+                .collect();
+            if !to_unmask.is_empty() {
+                let mut unmask_args = Vec::with_capacity(to_unmask.len() + 2);
+                unmask_args.push("unmask");
+                unmask_args.push("--runtime");
+                unmask_args.extend(to_unmask);
+                run_checked(self.runner, "systemctl", &unmask_args, &[])?;
+            }
             run_checked(self.runner, "systemctl", &["daemon-reload"], &[])?;
             let _ = run_unchecked(self.runner, "systemctl", &["reload", "dbus.service"]);
 
@@ -4833,5 +4841,384 @@ mod tests {
             ),
             "enabled-runtime unit must not be disabled without --runtime: {calls:?}"
         );
+    }
+
+    #[test]
+    fn r7_01_deployment_flock_blocks_concurrent_install_and_rollback() {
+        use std::sync::Mutex;
+
+        struct NoopRunner {
+            calls: Mutex<Vec<(String, Vec<String>)>>,
+        }
+        impl CommandRunner for NoopRunner {
+            fn run_with_env(
+                &self,
+                program: &str,
+                args: &[String],
+                _envs: &[(&str, &str)],
+            ) -> Result<CmdOutput, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((program.to_string(), args.to_vec()));
+                if program == "pacman" && args.first().map(String::as_str) == Some("-Q") {
+                    return Ok(CmdOutput::fail(1, "not installed"));
+                }
+                Ok(CmdOutput::ok(""))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sysroot = tmp.path().join("sysroot");
+        let deployments_root = sysroot.join("var/lib/ucc/deployments");
+        fs::create_dir_all(&deployments_root).unwrap();
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        let pkg_name = "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst";
+        let pkg_bytes = b"dummy-pkg";
+        let caps_bytes = b"{}";
+        fs::write(bundle.join(pkg_name), pkg_bytes).unwrap();
+        fs::write(bundle.join("capabilities.json"), caps_bytes).unwrap();
+        fs::write(
+            bundle.join("deployment.json"),
+            serde_json::to_string_pretty(&json!({
+                "package": pkg_name,
+                "packageSha256": crate::sha256_hex(pkg_bytes),
+                "capabilitiesSha256": crate::sha256_hex(caps_bytes),
+                "inputs": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Hold the deployment lock in a separate guard, simulating another active process.
+        let held_lock = acquire_deployment_lock(&deployments_root).unwrap();
+
+        let runner = NoopRunner {
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut mgr = DeploymentManager::new(&bundle, &sysroot, &runner);
+        let install_err = mgr
+            .install()
+            .expect_err("concurrent install must fail while deployment lock is held");
+        assert!(
+            install_err.contains("already in progress"),
+            "unexpected error: {install_err}"
+        );
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "blocked concurrent install must not run pacman or systemctl"
+        );
+
+        // Prepare a fake backup state and verify rollback() is also blocked while lock is held.
+        let backup = deployments_root.join("20260101T000000Z-deadbeef");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(
+            backup.join("state.json"),
+            serde_json::to_string_pretty(&DeploymentState {
+                phase: "installed".to_string(),
+                package: PACKAGE_NAME.to_string(),
+                manifest: json!({}),
+                package_installed: true,
+                package_install_started: true,
+                services_touched: true,
+                units: BTreeMap::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let mut rb_mgr = DeploymentManager::from_backup(&backup, &sysroot, &runner).unwrap();
+        let rb_err = rb_mgr
+            .rollback()
+            .expect_err("concurrent rollback must fail while deployment lock is held");
+        assert!(
+            rb_err.contains("already in progress"),
+            "unexpected rollback error: {rb_err}"
+        );
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "blocked concurrent rollback must not invoke pacman -R"
+        );
+
+        // Dropping the held lock allows rollback to proceed cleanly.
+        drop(held_lock);
+        rb_mgr
+            .rollback()
+            .expect("rollback must succeed after deployment lock is released");
+    }
+
+    #[test]
+    fn r7_02_rollback_preserves_preexisting_masked_runtime_units() {
+        use std::sync::Mutex;
+
+        struct RbRunner {
+            calls: Mutex<Vec<(String, Vec<String>)>>,
+        }
+        impl CommandRunner for RbRunner {
+            fn run_with_env(
+                &self,
+                program: &str,
+                args: &[String],
+                _envs: &[(&str, &str)],
+            ) -> Result<CmdOutput, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((program.to_string(), args.to_vec()));
+                if program == "pacman" && args.first().map(String::as_str) == Some("-Q") {
+                    return Ok(CmdOutput::fail(1, "not installed"));
+                }
+                Ok(CmdOutput::ok(""))
+            }
+        }
+
+        // Case 1: tccd.service was masked-runtime, tccd-sleep.service was enabled.
+        let tmp = tempfile::tempdir().unwrap();
+        let sysroot = tmp.path().join("sysroot");
+        let backup = sysroot.join("var/lib/ucc/deployments/20260101T000000Z-aaaaaaaa");
+        fs::create_dir_all(&backup).unwrap();
+        let mut units = BTreeMap::new();
+        units.insert(
+            "tccd.service".to_string(),
+            UnitSnapshot {
+                active: "inactive".to_string(),
+                enabled: "masked-runtime".to_string(),
+            },
+        );
+        units.insert(
+            "tccd-sleep.service".to_string(),
+            UnitSnapshot {
+                active: "active".to_string(),
+                enabled: "enabled".to_string(),
+            },
+        );
+        fs::write(
+            backup.join("state.json"),
+            serde_json::to_string_pretty(&DeploymentState {
+                phase: "installed".to_string(),
+                package: PACKAGE_NAME.to_string(),
+                manifest: json!({}),
+                package_installed: false,
+                package_install_started: false,
+                services_touched: true,
+                units,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let runner = RbRunner {
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut mgr = DeploymentManager::from_backup(&backup, &sysroot, &runner).unwrap();
+        mgr.rollback().unwrap();
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|(p, a)| p == "systemctl"
+                    && a == &["unmask", "--runtime", "tccd-sleep.service"]),
+            "non-masked unit must still be unmasked: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(p, a)| p == "systemctl"
+                && a.iter().any(|x| x == "unmask")
+                && a.iter().any(|x| x == "tccd.service")),
+            "pre-existing masked-runtime tccd.service must NOT be unmasked: {calls:?}"
+        );
+
+        // Case 2: Both tccd.service and tccd-sleep.service were masked-runtime -> no unmask call at all.
+        let backup2 = sysroot.join("var/lib/ucc/deployments/20260101T000001Z-bbbbbbbb");
+        fs::create_dir_all(&backup2).unwrap();
+        let mut units2 = BTreeMap::new();
+        for u in ["tccd.service", "tccd-sleep.service"] {
+            units2.insert(
+                u.to_string(),
+                UnitSnapshot {
+                    active: "inactive".to_string(),
+                    enabled: "masked-runtime".to_string(),
+                },
+            );
+        }
+        fs::write(
+            backup2.join("state.json"),
+            serde_json::to_string_pretty(&DeploymentState {
+                phase: "installed".to_string(),
+                package: PACKAGE_NAME.to_string(),
+                manifest: json!({}),
+                package_installed: false,
+                package_install_started: false,
+                services_touched: true,
+                units: units2,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let runner2 = RbRunner {
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut mgr2 = DeploymentManager::from_backup(&backup2, &sysroot, &runner2).unwrap();
+        mgr2.rollback().unwrap();
+        let calls2 = runner2.calls.lock().unwrap();
+        assert!(
+            !calls2
+                .iter()
+                .any(|(p, a)| p == "systemctl" && a.first().map(String::as_str) == Some("unmask")),
+            "must not run systemctl unmask when both units were already masked-runtime: {calls2:?}"
+        );
+    }
+
+    #[test]
+    fn r7_03_install_skips_disable_for_static_disabled_transient_and_linked_runtime_units() {
+        use std::sync::Mutex;
+
+        struct FilterRunner {
+            calls: Mutex<Vec<(String, Vec<String>)>>,
+            enabled_map: BTreeMap<String, String>,
+        }
+        impl CommandRunner for FilterRunner {
+            fn run_with_env(
+                &self,
+                program: &str,
+                args: &[String],
+                _envs: &[(&str, &str)],
+            ) -> Result<CmdOutput, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((program.to_string(), args.to_vec()));
+                if program == "pacman" && args.first().map(String::as_str) == Some("-Q") {
+                    return Ok(CmdOutput::fail(1, "not installed"));
+                }
+                if program == "systemctl" && args.first().map(String::as_str) == Some("is-active") {
+                    return Ok(CmdOutput::ok("active\n"));
+                }
+                if program == "systemctl" && args.first().map(String::as_str) == Some("is-enabled")
+                {
+                    let unit = args.get(1).map(String::as_str).unwrap_or("");
+                    let state = self
+                        .enabled_map
+                        .get(unit)
+                        .map(String::as_str)
+                        .unwrap_or("not-found");
+                    return Ok(CmdOutput::ok(format!("{state}\n")));
+                }
+                if program == "busctl" {
+                    return Ok(CmdOutput::ok("b true\n"));
+                }
+                if program == "ucc-cli" {
+                    return Ok(CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#));
+                }
+                Ok(CmdOutput::ok(""))
+            }
+        }
+
+        for skip_state in ["linked-runtime", "transient", "static", "disabled"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let sysroot = tmp.path().join("sysroot");
+            fs::create_dir_all(&sysroot).unwrap();
+            let bundle = tmp.path().join("bundle");
+            fs::create_dir_all(&bundle).unwrap();
+            let pkg_name = "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst";
+            let pkg_bytes = b"dummy-pkg";
+            let caps_bytes = b"{}";
+            fs::write(bundle.join(pkg_name), pkg_bytes).unwrap();
+            fs::write(bundle.join("capabilities.json"), caps_bytes).unwrap();
+            fs::write(
+                bundle.join("deployment.json"),
+                serde_json::to_string_pretty(&json!({
+                    "package": pkg_name,
+                    "packageSha256": crate::sha256_hex(pkg_bytes),
+                    "capabilitiesSha256": crate::sha256_hex(caps_bytes),
+                    "inputs": [],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let mut enabled_map = BTreeMap::new();
+            enabled_map.insert("tccd-sleep.service".to_string(), skip_state.to_string());
+            enabled_map.insert("tccd.service".to_string(), "enabled".to_string());
+            enabled_map.insert("tuxedo-power.service".to_string(), skip_state.to_string());
+
+            let runner = FilterRunner {
+                calls: Mutex::new(Vec::new()),
+                enabled_map,
+            };
+            let mut mgr = DeploymentManager::new(&bundle, &sysroot, &runner);
+            mgr.install().unwrap();
+
+            let calls = runner.calls.lock().unwrap();
+            let disable_calls: Vec<&Vec<String>> = calls
+                .iter()
+                .filter(|(p, a)| {
+                    p == "systemctl" && a.first().map(String::as_str) == Some("disable")
+                })
+                .map(|(_, a)| a)
+                .collect();
+            assert_eq!(
+                disable_calls,
+                vec![&vec!["disable".to_string(), "tccd.service".to_string()]],
+                "unit in state `{skip_state}` must not be passed to systemctl disable: {disable_calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r7_04_create_unique_temp_dir_retries_on_already_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("retired-ucc-settings");
+        let existing_collision = tmp.path().join(".collision-0");
+        fs::create_dir(&existing_collision).unwrap();
+        fs::write(existing_collision.join("preexisting"), b"untouched").unwrap();
+        let fresh_candidate = tmp.path().join(".collision-1");
+
+        let mut attempt = 0usize;
+        let created = create_unique_temp_dir_with(&target, |_| {
+            let p = if attempt == 0 {
+                existing_collision.clone()
+            } else {
+                fresh_candidate.clone()
+            };
+            attempt += 1;
+            p
+        })
+        .expect("should retry past AlreadyExists and create a fresh temp dir");
+
+        assert_eq!(created, fresh_candidate);
+        assert_eq!(attempt, 2);
+        assert!(created.is_dir());
+        assert!(
+            existing_collision.join("preexisting").exists(),
+            "pre-existing colliding directory must not be reused or modified"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&created).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+    }
+
+    #[test]
+    fn r10_04_delegated_atomic_helpers_preserve_mode_and_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.txt");
+        let dst_priv = tmp.path().join("priv.txt");
+        let dst_hash = tmp.path().join("hashed.txt");
+        write_private_file(&src, "hello world\n", 0o600).unwrap();
+        copy_private_regular_file(&src, &dst_priv).unwrap();
+        let digest = copy_private_regular_file_with_sha256(&src, &dst_hash).unwrap();
+        assert_eq!(fs::read_to_string(&dst_priv).unwrap(), "hello world\n");
+        assert_eq!(fs::read_to_string(&dst_hash).unwrap(), "hello world\n");
+        assert_eq!(digest, crate::sha256_hex(b"hello world\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&src, &dst_priv, &dst_hash] {
+                let mode = fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
     }
 }

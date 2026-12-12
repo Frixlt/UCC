@@ -344,31 +344,10 @@ pub fn create_unique_temp_file(path: &Path, mode: u32) -> io::Result<(PathBuf, f
     unreachable!("loop returns on final attempt")
 }
 
-#[cfg(unix)]
-fn parse_umask_from_proc_status(status: &str) -> Option<u32> {
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Umask:") {
-            if let Ok(mask) = u32::from_str_radix(rest.trim(), 8) {
-                return Some(mask & 0o777);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(unix)]
-fn default_new_file_mode_from_umask() -> u32 {
-    if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        if let Some(mask) = parse_umask_from_proc_status(&status) {
-            return 0o666 & !mask;
-        }
-    }
-    0o644
-}
-
 /// Atomically writes a file via a sibling temporary file (`create_new(true)` + `O_NOFOLLOW`),
-/// preserving existing permissions (unless `mode` is explicitly provided), calling `sync_all()`
-/// and setting permissions before `fs::rename`, and removing the temporary file on error.
+/// preserving existing regular-file permissions (or relying on `0o666 & !umask` at `O_CREAT` for
+/// new files when `mode` is `None`), calling `sync_all()` and setting explicit permissions before
+/// `fs::rename`, and removing the temporary file on error.
 pub fn atomic_write_with<F, T>(path: &Path, mode: Option<u32>, write_fn: F) -> io::Result<T>
 where
     F: FnOnce(&mut fs::File) -> io::Result<T>,
@@ -378,21 +357,22 @@ where
     }
 
     #[cfg(unix)]
-    let effective_mode: u32 = {
+    let explicit_chmod: Option<u32> = {
         use std::os::unix::fs::PermissionsExt;
         match mode {
-            Some(m) => m & 0o777,
+            Some(m) => Some(m & 0o777),
             None => fs::symlink_metadata(path)
                 .ok()
-                .filter(|m| !m.file_type().is_symlink())
-                .map(|m| m.permissions().mode() & 0o777)
-                .unwrap_or_else(default_new_file_mode_from_umask),
+                .filter(|m| m.is_file())
+                .map(|m| m.permissions().mode() & 0o777),
         }
     };
+    #[cfg(unix)]
+    let create_mode: u32 = explicit_chmod.unwrap_or(0o666);
     #[cfg(not(unix))]
-    let effective_mode: u32 = {
+    let create_mode: u32 = {
         let _ = mode;
-        0o644
+        0o666
     };
 
     struct TempFileGuard(Option<PathBuf>);
@@ -407,14 +387,14 @@ where
     // Declare `guard` before `file` so on unwind `file` drops/closes before `guard` removes `tmp`
     // (required on Windows to avoid ERROR_SHARING_VIOLATION).
     let mut guard = TempFileGuard(None);
-    let (tmp, mut file) = create_unique_temp_file(path, effective_mode)?;
+    let (tmp, mut file) = create_unique_temp_file(path, create_mode)?;
     guard.0 = Some(tmp.clone());
     let result = (|| -> io::Result<T> {
         let out = write_fn(&mut file)?;
         #[cfg(unix)]
-        {
+        if let Some(m) = explicit_chmod {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(effective_mode))?;
+            file.set_permissions(fs::Permissions::from_mode(m))?;
         }
         file.sync_all()?;
         Ok(out)
@@ -1126,15 +1106,58 @@ pub fn split_once_eq_outside_quotes(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn glob_segments_match_rel(pattern: &[String], path_segs: &[&str]) -> bool {
+    let m = pattern.len();
+    let n = path_segs.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if pattern[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            if pattern[i - 1] == "**" {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if crate::arch_check::glob_segment_matches(&pattern[i - 1], path_segs[j - 1]) {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[m][n]
+}
+
+fn is_rel_segs_excluded(rel_segs: &[&str], exclude_patterns: &[Vec<String>]) -> bool {
+    exclude_patterns
+        .iter()
+        .any(|pat| (0..=rel_segs.len()).any(|k| glob_segments_match_rel(pat, &rel_segs[..k])))
+}
+
+#[cfg(test)]
 fn expand_workspace_member_glob(
     workspace_root: &std::path::Path,
     pattern: &str,
     label: &str,
 ) -> Result<Vec<String>, String> {
+    expand_workspace_member_glob_with_excludes(workspace_root, pattern, &[], label)
+}
+
+fn expand_workspace_member_glob_with_excludes(
+    workspace_root: &std::path::Path,
+    pattern: &str,
+    exclude_patterns: &[Vec<String>],
+    label: &str,
+) -> Result<Vec<String>, String> {
     let parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    crate::arch_check::expand_workspace_member_pattern(workspace_root, &parts, &mut dirs)
-        .map_err(|e| format!("{label} failed to expand workspace member glob `{pattern}`: {e}"))?;
+    let pruned_any = crate::arch_check::expand_workspace_member_pattern(
+        workspace_root,
+        &parts,
+        exclude_patterns,
+        &mut dirs,
+    )
+    .map_err(|e| format!("{label} failed to expand workspace member glob `{pattern}`: {e}"))?;
     let mut matched: Vec<String> = Vec::new();
     for dir in dirs {
         let rel = dir.strip_prefix(workspace_root).map_err(|_| {
@@ -1161,7 +1184,7 @@ fn expand_workspace_member_glob(
         }
     }
     matched.sort();
-    if matched.is_empty() {
+    if matched.is_empty() && !pruned_any {
         return Err(format!(
             "{label} workspace member glob `{pattern}` matched no crates"
         ));
@@ -1361,7 +1384,7 @@ fn resolve_workspace_members_from_doc(
         ));
     }
 
-    let mut excluded_dirs: Vec<PathBuf> = Vec::new();
+    let mut exclude_patterns: Vec<Vec<String>> = Vec::new();
     if let Some(ex_item) = ws.get("exclude") {
         let ex_arr = ex_item.as_array().ok_or_else(|| {
             format!("{label} Cargo.toml [workspace] exclude must be an array ([...])")
@@ -1373,19 +1396,12 @@ fn resolve_workspace_members_from_doc(
                 ));
             };
             let norm = normalize_workspace_rel_entry(ex_entry, label, "exclude")?;
-            if norm.contains(['*', '?', '[']) {
-                let segments: Vec<&str> = norm
-                    .split('/')
-                    .filter(|seg| !seg.is_empty() && *seg != ".")
-                    .collect();
-                crate::arch_check::expand_workspace_exclude_pattern(
-                    workspace_root,
-                    &segments,
-                    &mut excluded_dirs,
-                )?;
-            } else {
-                excluded_dirs.push(join_normalized_workspace_rel(workspace_root, &norm));
-            }
+            let segs: Vec<String> = norm
+                .split('/')
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+                .map(ToString::to_string)
+                .collect();
+            exclude_patterns.push(segs);
         }
     }
 
@@ -1394,24 +1410,28 @@ fn resolve_workspace_members_from_doc(
     for entry in &raw_members {
         let norm = normalize_workspace_rel_entry(entry, label, "member")?;
         if norm.contains(['*', '?', '[']) {
-            for expanded in expand_workspace_member_glob(workspace_root, &norm, label)? {
+            for expanded in expand_workspace_member_glob_with_excludes(
+                workspace_root,
+                &norm,
+                &exclude_patterns,
+                label,
+            )? {
                 let member_path = join_normalized_workspace_rel(workspace_root, &expanded);
-                let is_excluded = excluded_dirs
-                    .iter()
-                    .any(|ex| member_path == *ex || member_path.starts_with(ex));
-                if !is_excluded && seen_paths.insert(member_path.clone()) {
+                if seen_paths.insert(member_path.clone()) {
                     resolved.push((expanded, member_path));
                 }
             }
         } else {
             let rel_str = rel_string_from_norm(&norm);
-            let member_path = join_normalized_workspace_rel(workspace_root, &rel_str);
-            let is_excluded = excluded_dirs
-                .iter()
-                .any(|ex| member_path == *ex || member_path.starts_with(ex));
-            if is_excluded {
+            let rel_segs: Vec<&str> = if rel_str == "." {
+                Vec::new()
+            } else {
+                rel_str.split('/').collect()
+            };
+            if is_rel_segs_excluded(&rel_segs, &exclude_patterns) {
                 continue;
             }
+            let member_path = join_normalized_workspace_rel(workspace_root, &rel_str);
             verify_explicit_member_dir_and_manifest(workspace_root, &rel_str, &member_path, label)?;
             if seen_paths.insert(member_path.clone()) {
                 resolved.push((rel_str, member_path));
@@ -1906,20 +1926,19 @@ mod tests {
     fn r5_01_atomic_write_respects_umask_for_new_files_and_preserves_existing_mode() {
         use std::os::unix::fs::PermissionsExt;
 
-        assert_eq!(
-            parse_umask_from_proc_status("Name:\txtask\nUmask:\t0077\nPid:\t1\n"),
-            Some(0o077)
-        );
-        assert_eq!(parse_umask_from_proc_status("Umask:\t0027\n"), Some(0o027));
-        assert_eq!(parse_umask_from_proc_status("Name:\txtask\n"), None);
-
         let tmp = tempfile::tempdir().unwrap();
-        let new_file = tmp.path().join("new.txt");
-        atomic_write_bytes(&new_file, b"hello", None).unwrap();
-        let actual_mode = fs::metadata(&new_file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(actual_mode, default_new_file_mode_from_umask());
+        // Compare against a sibling file created via std::fs::File::create so the OS kernel's
+        // live `0o666 & !umask` behavior is verified directly without reading /proc/self/status.
+        let baseline = tmp.path().join("baseline.txt");
+        fs::File::create(&baseline).unwrap();
+        let expected_umask_mode = fs::metadata(&baseline).unwrap().permissions().mode() & 0o777;
 
-        // Overwriting an existing file with mode = None preserves its existing mode.
+        let new_file = tmp.path().join("new.txt");
+        atomic_write_with(&new_file, None, |f| f.write_all(b"hello")).unwrap();
+        let actual_mode = fs::metadata(&new_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(actual_mode, expected_umask_mode);
+
+        // Overwriting an existing regular file with mode = None preserves its existing mode.
         fs::set_permissions(&new_file, fs::Permissions::from_mode(0o600)).unwrap();
         atomic_write_bytes(&new_file, b"updated", None).unwrap();
         assert_eq!(
@@ -1927,11 +1946,149 @@ mod tests {
             0o600
         );
 
+        // Replacing an existing symlink with mode = None must NOT copy the symlink's 0o777 mode.
+        let sym_dest = tmp.path().join("sym_dest.txt");
+        std::os::unix::fs::symlink(&baseline, &sym_dest).unwrap();
+        atomic_write_bytes(&sym_dest, b"replaced", None).unwrap();
+        assert!(!fs::symlink_metadata(&sym_dest)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::metadata(&sym_dest).unwrap().permissions().mode() & 0o777,
+            expected_umask_mode
+        );
+
         // Explicit Some(mode) overrides both umask and existing mode.
         atomic_write_bytes(&new_file, b"explicit", Some(0o640)).unwrap();
         assert_eq!(
             fs::metadata(&new_file).unwrap().permissions().mode() & 0o777,
             0o640
+        );
+    }
+
+    #[test]
+    fn r5_03_atomic_write_with_cleans_up_temp_file_on_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("never_created.txt");
+        let err = atomic_write_with(&target, None, |f| -> io::Result<()> {
+            f.write_all(b"partial payload")?;
+            Err(io::Error::other("simulated write failure"))
+        })
+        .expect_err("write_fn error must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(!target.exists(), "target must not exist after failed write");
+        let remaining: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "temporary file leaked after error: {remaining:?}"
+        );
+
+        // Existing target must remain intact when a subsequent write fails.
+        atomic_write_bytes(&target, b"original", None).unwrap();
+        assert!(atomic_write_with(&target, None, |f| -> io::Result<()> {
+            f.write_all(b"corrupted")?;
+            Err(io::Error::other("abort"))
+        })
+        .is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        let remaining2: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(remaining2.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r5_03_atomic_symlink_creates_and_replaces_without_leaking_temp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("nested/current");
+        atomic_symlink("release-1.0", &link).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("release-1.0"));
+
+        atomic_symlink("release-2.0", &link).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("release-2.0"));
+
+        let entries: Vec<_> = fs::read_dir(tmp.path().join("nested"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from("current")]);
+    }
+
+    #[test]
+    fn r5_03_sha256_matches_fips_180_4_vectors_and_streaming() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // Padding boundary lengths: 55, 56 (triggers extra block), and 64 (exact block).
+        assert_eq!(
+            sha256_hex(&[b'a'; 55]),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 56]),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 64]),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+        let multi = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let expected_multi = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+        assert_eq!(sha256_hex(multi), expected_multi);
+
+        // Incremental Sha256::update across uneven chunk sizes and sha256_reader.
+        let mut hasher = Sha256::new();
+        for chunk in multi.chunks(7) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.finalize_hex(), expected_multi);
+
+        let (bytes_read, digest) = sha256_reader(io::Cursor::new(multi.as_slice())).unwrap();
+        assert_eq!(bytes_read, multi.len() as u64);
+        assert_eq!(digest, expected_multi);
+    }
+
+    #[test]
+    fn r5_03_strip_cmake_line_comment_handles_quotes_escapes_and_brackets() {
+        assert_eq!(
+            strip_cmake_line_comment("set(FOO bar) # comment"),
+            "set(FOO bar) "
+        );
+        assert_eq!(strip_cmake_line_comment("# full line comment"), "");
+        assert_eq!(
+            strip_cmake_line_comment(r#"set(FOO "a # b") # tail"#),
+            r#"set(FOO "a # b") "#
+        );
+        assert_eq!(
+            strip_cmake_line_comment(r#"set(FOO "escaped \" # still quoted") # tail"#),
+            r#"set(FOO "escaped \" # still quoted") "#
+        );
+        assert_eq!(
+            strip_cmake_line_comment(r#"set(FOO "ends with \\") # tail"#),
+            r#"set(FOO "ends with \\") "#
+        );
+        assert_eq!(
+            strip_cmake_line_comment(r"set(FOO \#not_comment) # real"),
+            r"set(FOO \#not_comment) "
+        );
+        assert_eq!(
+            strip_cmake_line_comment("set(FOO [[# bracket #]]) # tail"),
+            "set(FOO [[# bracket #]]) "
+        );
+        assert_eq!(
+            strip_cmake_line_comment("set(FOO [=[# eq bracket ]=] # tail"),
+            "set(FOO [=[# eq bracket ]=] "
         );
     }
 
@@ -2033,5 +2190,52 @@ mod tests {
                 .expect_err("symlinked workspace member must fail closed");
             assert!(err.contains("symlink"), "unexpected error: {err}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r5_02_resolve_workspace_member_dirs_prunes_excluded_symlink_dirs_during_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("crates/a")).unwrap();
+        fs::write(
+            root.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        // Excluded symlinked directories (both explicit and glob-matched) must be pruned during
+        // traversal before symlink checks run.
+        std::os::unix::fs::symlink(root.join("crates/a"), root.join("crates/sym_excluded"))
+            .unwrap();
+        std::os::unix::fs::symlink(root.join("crates/a"), root.join("crates/ignored_sym")).unwrap();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "members = [\"crates/*\"]\n",
+                "exclude = [\"crates/sym_excluded\", \"crates/ignored_*\"]\n",
+            ),
+        )
+        .unwrap();
+
+        let dirs = resolve_workspace_member_dirs(root)
+            .expect("excluded symlink directories must be pruned without symlink error");
+        assert_eq!(dirs, vec![root.join("crates/a")]);
+
+        // Also works with recursive `**` member glob.
+        fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "members = [\"**\"]\n",
+                "exclude = [\"crates/sym_excluded\", \"**/ignored_*\"]\n",
+            ),
+        )
+        .unwrap();
+        let dirs_rec = resolve_workspace_member_dirs(root)
+            .expect("recursive ** glob must prune excluded symlink directories");
+        assert_eq!(dirs_rec, vec![root.join("crates/a")]);
     }
 }

@@ -3,7 +3,7 @@
 //! `syn`-based Rust AST helpers for `#[cfg(test)]` filtering, source
 //! preprocessing, and `NO_HARDCODED_O_NOFOLLOW_OCTAL`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -11,6 +11,35 @@ use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, Item, LitInt};
 
 use super::{check_path_no_symlinks, collect_all_rs_files, NoHardcodedONofollowReport};
+
+/// Returns the identifier string with any leading raw-identifier prefix (`r#`) stripped.
+pub(crate) fn unraw_ident(ident: &syn::Ident) -> String {
+    let s = ident.to_string();
+    s.strip_prefix("r#").map(str::to_owned).unwrap_or(s)
+}
+
+fn meta_has_path_override(meta: &syn::Meta) -> bool {
+    let last = meta.path().segments.last().map(|s| unraw_ident(&s.ident));
+    match last.as_deref() {
+        Some("path") => true,
+        Some("cfg_attr") => match meta {
+            syn::Meta::List(list) => list
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .map(|items| items.iter().skip(1).any(meta_has_path_override))
+                .unwrap_or(false),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Returns `true` if `attr` is `#[path = "..."]`, `#[r#path = "..."]`, or an
+/// arbitrarily nested `#[cfg_attr(..., path = "...")]` / `#[r#cfg_attr(..., r#path = "...")]`.
+pub(crate) fn attr_has_path_override(attr: &Attribute) -> bool {
+    meta_has_path_override(&attr.meta)
+}
 
 /// Returns `true` if the attribute body (inside `#[...]` / `#![...]`) is a
 /// `cfg(test)` or `cfg(all(..., test, ...))` attribute.
@@ -307,6 +336,8 @@ pub(super) fn expr_is_cfg_test(expr: &Expr) -> bool {
         || match expr {
             Expr::Assign(a) => expr_is_cfg_test(&a.left),
             Expr::Binary(b) => expr_is_cfg_test(&b.left),
+            Expr::Cast(c) => expr_is_cfg_test(&c.expr),
+            Expr::Range(r) => r.start.as_deref().is_some_and(expr_is_cfg_test),
             _ => false,
         }
 }
@@ -676,10 +707,21 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofo
         }
     }
 
+    // Transitively mark external submodules reachable via non-cfg(test) `mod` chains
+    // from production roots so shared prod+test intermediate modules cannot mask leaf files.
     let mut prod_referenced: BTreeSet<PathBuf> = BTreeSet::new();
-    for (parent, targets) in &prod_edges {
-        if !cfg_test_files.contains(parent) {
-            prod_referenced.extend(targets.iter().cloned());
+    let mut queue: VecDeque<PathBuf> = prod_edges
+        .keys()
+        .filter(|parent| !cfg_test_files.contains(*parent))
+        .cloned()
+        .collect();
+    while let Some(curr) = queue.pop_front() {
+        if let Some(targets) = prod_edges.get(&curr) {
+            for t in targets {
+                if prod_referenced.insert(t.clone()) {
+                    queue.push_back(t.clone());
+                }
+            }
         }
     }
 
@@ -885,5 +927,135 @@ mod tests {
                 .any(|v| v.contains("tools/my-tool/src/lib.rs")),
             "{rep_bad:?}"
         );
+    }
+
+    #[test]
+    fn r1_01_prod_referenced_is_transitive_across_shared_prod_and_test_modules() {
+        let tmp = TempDir::new().unwrap();
+        let crate_src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(crate_src.join("shared")).unwrap();
+        fs::create_dir_all(crate_src.join("only_tests")).unwrap();
+
+        // lib.rs references shared.rs in BOTH production and #[cfg(test)],
+        // and references only_tests.rs exclusively in #[cfg(test)].
+        fs::write(
+            crate_src.join("lib.rs"),
+            r#"mod shared;
+#[cfg(test)]
+#[path = "shared.rs"]
+mod shared_test;
+#[cfg(test)]
+mod only_tests;
+"#,
+        )
+        .unwrap();
+        fs::write(
+            crate_src.join("shared.rs"),
+            "mod leaf;
+",
+        )
+        .unwrap();
+        fs::write(
+            crate_src.join("shared/leaf.rs"),
+            "pub fn bad_leaf() -> i32 { 0o400000 }
+",
+        )
+        .unwrap();
+        fs::write(
+            crate_src.join("only_tests.rs"),
+            "mod leaf;
+",
+        )
+        .unwrap();
+        fs::write(
+            crate_src.join("only_tests/leaf.rs"),
+            "pub fn test_only_leaf() -> i32 { 0o400000 }
+",
+        )
+        .unwrap();
+
+        let rep = check_no_hardcoded_o_nofollow_octal(tmp.path());
+        assert_eq!(rep.rule, "NO_HARDCODED_O_NOFOLLOW_OCTAL");
+        assert!(!rep.passed, "{rep:?}");
+        assert!(
+            rep.violations
+                .iter()
+                .all(|v| !v.contains("failed parsing") && !v.contains("failed to parse")),
+            "{rep:?}"
+        );
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.contains("crates/demo/src/shared/leaf.rs") && v.contains("0o400000")),
+            "expected 2-hop prod leaf violation, got: {rep:?}"
+        );
+        assert!(
+            rep.violations
+                .iter()
+                .all(|v| !v.contains("only_tests/leaf.rs")),
+            "test-only 2-hop leaf must remain excluded: {rep:?}"
+        );
+    }
+
+    #[test]
+    fn r1_02_expr_is_cfg_test_handles_cast_and_range() {
+        let code = r#"
+            fn f() {
+                #[cfg(test)]
+                0o400000 as i32;
+                #[cfg(test)]
+                0o400000..0o400001;
+            }
+        "#;
+        let file = syn::parse_file(code).expect("valid rust");
+        let mut violations = Vec::new();
+        OctalNofollowVisitor {
+            rel: "crates/demo/src/lib.rs",
+            violations: &mut violations,
+        }
+        .visit_file(&file);
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    fn rc001_unraw_ident_and_attr_has_path_override() {
+        let file = syn::parse_file(
+            r#"
+            #[path = "a.rs"]
+            mod a;
+            #[r#path = "b.rs"]
+            mod b;
+            #[cfg_attr(all(), path = "c.rs")]
+            mod c;
+            #[r#cfg_attr(all(), r#cfg_attr(unix, allow(dead_code), r#path = "d.rs"))]
+            mod d;
+            #[cfg_attr(all(), allow(dead_code))]
+            mod e;
+            "#,
+        )
+        .expect("valid rust");
+        let results: Vec<(String, bool)> = file
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Mod(m) => Some((
+                    unraw_ident(&m.ident),
+                    m.attrs.iter().any(attr_has_path_override),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                ("a".into(), true),
+                ("b".into(), true),
+                ("c".into(), true),
+                ("d".into(), true),
+                ("e".into(), false),
+            ]
+        );
+        let raw: syn::Ident = syn::parse_str("r#FirmwareDisassembly").unwrap();
+        assert_eq!(unraw_ident(&raw), "FirmwareDisassembly");
     }
 }

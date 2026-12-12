@@ -487,7 +487,7 @@ pub struct Demo;
         root2.join("tools/Cargo.toml"),
         r#"
 [workspace]
-members = ["esc\x"]
+members = ["esc\\x"]
 
 [workspace.lints.clippy]
 disallowed_types = "deny"

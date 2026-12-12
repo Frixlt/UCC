@@ -14,7 +14,7 @@ use syn::{
 
 use super::rust_ast::{
     expr_is_cfg_test, has_cfg_test_attr, impl_item_attrs, item_attrs, stmt_is_cfg_test,
-    trait_item_attrs,
+    trait_item_attrs, unraw_ident,
 };
 use super::{
     check_path_no_symlinks, collect_all_rs_files, ClockHygieneReport, ClockViolation,
@@ -98,6 +98,7 @@ struct ClockHygieneVisitor<'a> {
     is_entrypoint: bool,
     instant_names: BTreeSet<String>,
     real_clock_names: BTreeSet<String>,
+    const_clock_names: BTreeSet<String>,
     local_clock_scopes: Vec<BTreeSet<String>>,
     violations: Vec<ClockViolation>,
     recorded_lines: BTreeSet<usize>,
@@ -118,6 +119,7 @@ impl<'a> ClockHygieneVisitor<'a> {
             is_entrypoint,
             instant_names,
             real_clock_names,
+            const_clock_names: BTreeSet::new(),
             local_clock_scopes: Vec::new(),
             violations: Vec::new(),
             recorded_lines: BTreeSet::new(),
@@ -126,7 +128,9 @@ impl<'a> ClockHygieneVisitor<'a> {
 
     fn collect_scope_items_aliases(&mut self, items: &[Item]) {
         loop {
-            let before = self.instant_names.len() + self.real_clock_names.len();
+            let before = self.instant_names.len()
+                + self.real_clock_names.len()
+                + self.const_clock_names.len();
             for item in items {
                 if has_cfg_test_attr(item_attrs(item)) {
                     continue;
@@ -134,12 +138,22 @@ impl<'a> ClockHygieneVisitor<'a> {
                 match item {
                     Item::Use(u) => self.collect_use_aliases(&u.tree),
                     Item::Type(t) => self.collect_type_alias(t),
+                    Item::Const(c) => self.collect_const_clock(&c.ident, &c.ty, &c.expr),
+                    Item::Static(s) => self.collect_const_clock(&s.ident, &s.ty, &s.expr),
                     _ => {}
                 }
             }
-            if self.instant_names.len() + self.real_clock_names.len() == before {
+            if self.instant_names.len() + self.real_clock_names.len() + self.const_clock_names.len()
+                == before
+            {
                 break;
             }
+        }
+    }
+
+    fn collect_const_clock(&mut self, ident: &syn::Ident, ty: &Type, expr: &Expr) {
+        if self.type_is_real_clock(ty) || self.expr_is_real_clock(expr) {
+            self.const_clock_names.insert(unraw_ident(ident));
         }
     }
 
@@ -156,8 +170,8 @@ impl<'a> ClockHygieneVisitor<'a> {
                 }
             }
             UseTree::Rename(r) => {
-                let target = r.ident.to_string();
-                let alias = r.rename.to_string();
+                let target = unraw_ident(&r.ident);
+                let alias = unraw_ident(&r.rename);
                 if self.instant_names.contains(&target) {
                     self.instant_names.insert(alias);
                 } else if self.real_clock_names.contains(&target) {
@@ -170,16 +184,16 @@ impl<'a> ClockHygieneVisitor<'a> {
 
     fn collect_type_alias(&mut self, ty_item: &ItemType) {
         if self.type_is_instant(&ty_item.ty) {
-            self.instant_names.insert(ty_item.ident.to_string());
+            self.instant_names.insert(unraw_ident(&ty_item.ident));
         } else if self.type_is_real_clock(&ty_item.ty) {
-            self.real_clock_names.insert(ty_item.ident.to_string());
+            self.real_clock_names.insert(unraw_ident(&ty_item.ident));
         }
     }
 
     fn type_in_set(ty: &Type, names: &BTreeSet<String>) -> bool {
         match ty {
             Type::Path(tp) => tp.path.segments.last().is_some_and(|seg| {
-                let ident = seg.ident.to_string();
+                let ident = unraw_ident(&seg.ident);
                 if names.contains(&ident) {
                     return true;
                 }
@@ -213,7 +227,10 @@ impl<'a> ClockHygieneVisitor<'a> {
     }
 
     fn path_segs(path: &SynPath) -> Vec<String> {
-        path.segments.iter().map(|s| s.ident.to_string()).collect()
+        path.segments
+            .iter()
+            .map(|s| unraw_ident(&s.ident))
+            .collect()
     }
 
     fn is_instant_fn(name: &str) -> bool {
@@ -249,6 +266,7 @@ impl<'a> ClockHygieneVisitor<'a> {
                 let s = Self::path_segs(&ep.path);
                 s.last().is_some_and(|last| {
                     self.real_clock_names.contains(last)
+                        || self.const_clock_names.contains(last)
                         || (s.len() == 1 && self.is_local_real_clock(last))
                 })
             }
@@ -256,16 +274,38 @@ impl<'a> ClockHygieneVisitor<'a> {
                 .path
                 .segments
                 .last()
-                .is_some_and(|s| self.real_clock_names.contains(&s.ident.to_string())),
+                .is_some_and(|s| self.real_clock_names.contains(&unraw_ident(&s.ident))),
             Expr::Reference(er) => self.expr_is_real_clock(&er.expr),
+            Expr::Cast(ec) => self.expr_is_real_clock(&ec.expr),
+            Expr::Unary(eu) if matches!(eu.op, syn::UnOp::Deref(_)) => {
+                self.expr_is_real_clock(&eu.expr)
+            }
+            Expr::MethodCall(mc) => {
+                let m = unraw_ident(&mc.method);
+                mc.args.is_empty()
+                    && matches!(
+                        m.as_str(),
+                        "clone" | "to_owned" | "as_ref" | "borrow" | "deref"
+                    )
+                    && self.expr_is_real_clock(&mc.receiver)
+            }
             Expr::Call(ec) => match unwrap_parens(&ec.func) {
                 Expr::Path(fp) => {
                     let s = Self::path_segs(&fp.path);
-                    if s.len() >= 2
-                        && self.real_clock_names.contains(&s[s.len() - 2])
-                        && matches!(s[s.len() - 1].as_str(), "default" | "new")
+                    let qself_is_rc_ctor = fp.qself.as_ref().is_some_and(|q| {
+                        self.type_is_real_clock(&q.ty)
+                            && s.last().is_some_and(|last| {
+                                matches!(last.as_str(), "default" | "new" | "clone")
+                            })
+                    });
+                    if qself_is_rc_ctor
+                        || (s.len() >= 2
+                            && self.real_clock_names.contains(&s[s.len() - 2])
+                            && matches!(s[s.len() - 1].as_str(), "default" | "new"))
                     {
                         true
+                    } else if s.last().is_some_and(|l| l == "clone") && ec.args.len() == 1 {
+                        ec.args.first().is_some_and(|a| self.expr_is_real_clock(a))
                     } else if s.len() >= 2
                         && matches!(s[s.len() - 2].as_str(), "Arc" | "Box" | "Rc")
                         && s[s.len() - 1] == "new"
@@ -285,7 +325,7 @@ impl<'a> ClockHygieneVisitor<'a> {
     fn bind_pat_names(pat: &Pat, scope: &mut BTreeSet<String>) {
         match pat {
             Pat::Ident(pi) => {
-                scope.insert(pi.ident.to_string());
+                scope.insert(unraw_ident(&pi.ident));
             }
             Pat::Type(pt) => Self::bind_pat_names(&pt.pat, scope),
             Pat::Reference(pr) => Self::bind_pat_names(&pr.pat, scope),
@@ -296,7 +336,7 @@ impl<'a> ClockHygieneVisitor<'a> {
     fn remove_pat_names(pat: &Pat, scope: &mut BTreeSet<String>) {
         match pat {
             Pat::Ident(pi) => {
-                scope.remove(&pi.ident.to_string());
+                scope.remove(&unraw_ident(&pi.ident));
             }
             Pat::Type(pt) => Self::remove_pat_names(&pt.pat, scope),
             Pat::Reference(pr) => Self::remove_pat_names(&pr.pat, scope),
@@ -340,7 +380,7 @@ impl<'a> ClockHygieneVisitor<'a> {
         for i in 0..tokens.len() {
             match &tokens[i] {
                 proc_macro2::TokenTree::Ident(id) => {
-                    let a = id.to_string();
+                    let a = unraw_ident(id);
                     let line = id.span().start().line;
                     let is_path_sep = matches!(
                         tokens.get(i + 1),
@@ -351,7 +391,7 @@ impl<'a> ClockHygieneVisitor<'a> {
                     );
                     if is_path_sep {
                         if let Some(proc_macro2::TokenTree::Ident(next)) = tokens.get(i + 3) {
-                            let b = next.to_string();
+                            let b = unraw_ident(next);
                             if (self.instant_names.contains(&a) && Self::is_instant_fn(&b))
                                 || (!self.is_entrypoint
                                     && self.real_clock_names.contains(&a)
@@ -365,9 +405,10 @@ impl<'a> ClockHygieneVisitor<'a> {
                         Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '.'
                     ) {
                         if let Some(proc_macro2::TokenTree::Ident(next)) = tokens.get(i + 2) {
-                            let b = next.to_string();
+                            let b = unraw_ident(next);
                             if !self.is_entrypoint
                                 && (self.real_clock_names.contains(&a)
+                                    || self.const_clock_names.contains(&a)
                                     || self.is_local_real_clock(&a))
                                 && matches!(
                                     b.as_str(),
@@ -386,7 +427,7 @@ impl<'a> ClockHygieneVisitor<'a> {
                 }
                 proc_macro2::TokenTree::Punct(p) if p.as_char() == '.' => {
                     if let Some(proc_macro2::TokenTree::Ident(method)) = tokens.get(i + 1) {
-                        if method == "elapsed"
+                        if unraw_ident(method) == "elapsed"
                             && matches!(
                                 tokens.get(i + 2),
                                 Some(proc_macro2::TokenTree::Group(g))
@@ -482,12 +523,14 @@ impl<'ast> Visit<'ast> for ClockHygieneVisitor<'_> {
         }
         let saved_instant = self.instant_names.clone();
         let saved_real_clock = self.real_clock_names.clone();
+        let saved_const_clock = self.const_clock_names.clone();
         if let Some((_, inner)) = &item.content {
             self.collect_scope_items_aliases(inner);
         }
         visit::visit_item_mod(self, item);
         self.instant_names = saved_instant;
         self.real_clock_names = saved_real_clock;
+        self.const_clock_names = saved_const_clock;
     }
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
         if has_cfg_test_attr(&item.attrs) {
@@ -505,7 +548,7 @@ impl<'ast> Visit<'ast> for ClockHygieneVisitor<'_> {
             return;
         }
         let prev = self.in_clock_trait;
-        if self.is_adapter_file && item.ident == "Clock" {
+        if self.is_adapter_file && unraw_ident(&item.ident) == "Clock" {
             self.in_clock_trait = true;
         }
         visit::visit_item_trait(self, item);
@@ -516,8 +559,11 @@ impl<'ast> Visit<'ast> for ClockHygieneVisitor<'_> {
         self.local_clock_scopes.push(inherited);
         let saved_instant = self.instant_names.clone();
         let saved_real_clock = self.real_clock_names.clone();
+        let saved_const_clock = self.const_clock_names.clone();
         loop {
-            let before = self.instant_names.len() + self.real_clock_names.len();
+            let before = self.instant_names.len()
+                + self.real_clock_names.len()
+                + self.const_clock_names.len();
             for stmt in &block.stmts {
                 if stmt_is_cfg_test(stmt) {
                     continue;
@@ -526,17 +572,22 @@ impl<'ast> Visit<'ast> for ClockHygieneVisitor<'_> {
                     match item {
                         Item::Use(u) => self.collect_use_aliases(&u.tree),
                         Item::Type(t) => self.collect_type_alias(t),
+                        Item::Const(c) => self.collect_const_clock(&c.ident, &c.ty, &c.expr),
+                        Item::Static(s) => self.collect_const_clock(&s.ident, &s.ty, &s.expr),
                         _ => {}
                     }
                 }
             }
-            if self.instant_names.len() + self.real_clock_names.len() == before {
+            if self.instant_names.len() + self.real_clock_names.len() + self.const_clock_names.len()
+                == before
+            {
                 break;
             }
         }
         visit::visit_block(self, block);
         self.instant_names = saved_instant;
         self.real_clock_names = saved_real_clock;
+        self.const_clock_names = saved_const_clock;
         self.local_clock_scopes.pop();
     }
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
@@ -616,19 +667,17 @@ impl<'ast> Visit<'ast> for ClockHygieneVisitor<'_> {
             .path
             .segments
             .last()
-            .map(|s| s.ident.to_string())
+            .map(|s| unraw_ident(&s.ident))
             .unwrap_or_default();
-        let is_rc_static = (!self.in_clock_trait
-            && matches!(last.as_str(), "awake_now_ns" | "boot_time_ns"))
-            || (last == "monotonic_now" && !self.rel.starts_with("crates/ucc-hardware/src/"));
+        let is_rc_fn = self.is_real_clock_fn(&last);
         let s = Self::path_segs(&ep.path);
         let bad_rc_static = !self.is_entrypoint
             && s.len() >= 2
             && self.real_clock_names.contains(&s[s.len() - 2])
-            && is_rc_static;
+            && is_rc_fn;
         let bad_qself = ep.qself.as_ref().is_some_and(|q| {
             (Self::is_instant_fn(&last) && self.type_is_instant(&q.ty))
-                || (!self.is_entrypoint && is_rc_static && self.type_is_real_clock(&q.ty))
+                || (!self.is_entrypoint && is_rc_fn && self.type_is_real_clock(&q.ty))
         });
         if self.path_is_instant_now(&ep.path) || bad_rc_static || bad_qself {
             self.record_violation(ep.span().start().line);
@@ -644,7 +693,7 @@ impl<'ast> Visit<'ast> for ClockHygieneVisitor<'_> {
                 .path
                 .segments
                 .last()
-                .map(|s| s.ident.to_string())
+                .map(|s| unraw_ident(&s.ident))
                 .unwrap_or_default();
             let is_inst = Self::is_instant_fn(&last);
             let is_rc_fn = self.is_real_clock_fn(&last);
@@ -669,7 +718,7 @@ impl<'ast> Visit<'ast> for ClockHygieneVisitor<'_> {
         if has_cfg_test_attr(&call.attrs) {
             return;
         }
-        let method = call.method.to_string();
+        let method = unraw_ident(&call.method);
         let is_elapsed = call.args.is_empty() && method == "elapsed";
         let is_rc_method = !self.is_entrypoint
             && self.expr_is_real_clock(&call.receiver)
@@ -709,7 +758,7 @@ fn impl_is_real_clock_adapter(item: &syn::ItemImpl) -> bool {
                     .path
                     .segments
                     .last()
-                    .is_some_and(|s| s.ident == "RealClock")
+                    .is_some_and(|s| unraw_ident(&s.ident) == "RealClock")
     );
     if !self_is_real_clock {
         return false;
@@ -719,7 +768,7 @@ fn impl_is_real_clock_adapter(item: &syn::ItemImpl) -> bool {
         Some((_, trait_path, _)) => trait_path
             .segments
             .last()
-            .is_some_and(|s| s.ident == "Clock"),
+            .is_some_and(|s| unraw_ident(&s.ident) == "Clock"),
     }
 }
 
@@ -824,5 +873,36 @@ mod tests {
         "#;
         let v = scan_snippet("crates/ucc-core/src/lib.rs", wrapped);
         assert_eq!(v.len(), 1, "{v:?}");
+    }
+
+    #[test]
+    fn r2_03_and_r2_06_raw_idents_fn_values_const_static_casts_default_and_clone() {
+        let code = r#"
+            const CLK: RealClock = RealClock;
+            static SCLK: r#RealClock = r#RealClock;
+
+            fn bypasses() {
+                let _ = r#Instant::r#now();
+                let _f = RealClock::now;
+                let _g = <RealClock as Clock>::now;
+                let _ = CLK.now();
+                let _ = SCLK.r#now();
+                let _ = (&RealClock as &dyn Clock).now();
+                let _ = <RealClock as Default>::default().now();
+                let _ = RealClock.clone().now();
+            }
+        "#;
+        let v = scan_snippet("crates/ucc-core/src/lib.rs", code);
+        assert!(
+            v.iter()
+                .all(|m| !m.snippet.contains("failed parsing")
+                    && !m.snippet.contains("failed to parse")),
+            "{v:?}"
+        );
+        assert_eq!(
+            v.len(),
+            8,
+            "expected all 8 bypass lines to be flagged, got: {v:?}"
+        );
     }
 }

@@ -207,6 +207,32 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
                 _ => errors.push(format!("Missing or invalid numeric `budgets.{bk}`")),
             }
         }
+        let budget_f64 = |k: &str| {
+            budgets
+                .get(k)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+        };
+        for (p50, p99) in [
+            ("max_dbus_read_p50_us", "max_dbus_read_p99_us"),
+            ("max_dbus_write_p50_us", "max_dbus_write_p99_us"),
+        ] {
+            if let (Some(a), Some(b)) = (budget_f64(p50), budget_f64(p99)) {
+                if b < a {
+                    errors.push(format!(
+                        "Invalid latency budget: `budgets.{p99}` < `budgets.{p50}`"
+                    ));
+                }
+            }
+        }
+        if let (Some(pss), Some(rss)) = (budget_f64("max_pss_kib"), budget_f64("max_rss_kib")) {
+            if pss > rss {
+                errors.push(
+                    "Invalid memory budget: `budgets.max_pss_kib` > `budgets.max_rss_kib`"
+                        .to_string(),
+                );
+            }
+        }
     } else {
         errors.push("Missing or empty required object field: budgets".to_string());
     }
@@ -335,5 +361,45 @@ mod tests {
         )
         .unwrap();
         assert!(count_workspace_crates(root).is_err());
+    }
+
+    #[test]
+    fn r3_03_budgets_enforce_p50_le_p99_and_pss_le_rss() {
+        let mut valid: Value =
+            serde_json::from_str(include_str!("../../../../specs/perf-baseline-v1.0.json"))
+                .expect("real baseline JSON");
+        assert!(
+            validate_perf_baseline_schema(&valid).is_empty(),
+            "real baseline should pass: {:?}",
+            validate_perf_baseline_schema(&valid)
+        );
+
+        let mut bad_read_lat = valid.clone();
+        bad_read_lat["budgets"]["max_dbus_read_p50_us"] = serde_json::json!(2000);
+        bad_read_lat["budgets"]["max_dbus_read_p99_us"] = serde_json::json!(1500);
+        let errs = validate_perf_baseline_schema(&bad_read_lat);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("budgets.max_dbus_read_p99_us")),
+            "expected read latency budget error, got: {errs:?}"
+        );
+
+        let mut bad_write_lat = valid.clone();
+        bad_write_lat["budgets"]["max_dbus_write_p50_us"] = serde_json::json!(5000);
+        bad_write_lat["budgets"]["max_dbus_write_p99_us"] = serde_json::json!(4000);
+        let errs = validate_perf_baseline_schema(&bad_write_lat);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("budgets.max_dbus_write_p99_us")),
+            "expected write latency budget error, got: {errs:?}"
+        );
+
+        valid["budgets"]["max_pss_kib"] = serde_json::json!(25000);
+        valid["budgets"]["max_rss_kib"] = serde_json::json!(20480);
+        let errs = validate_perf_baseline_schema(&valid);
+        assert!(
+            errs.iter().any(|e| e.contains("budgets.max_pss_kib")),
+            "expected memory budget error, got: {errs:?}"
+        );
     }
 }

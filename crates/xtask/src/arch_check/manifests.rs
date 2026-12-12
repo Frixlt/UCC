@@ -10,7 +10,7 @@ use super::{
     SimDepsLockReport, TargetInventory, WorkspaceInventory, FORBIDDEN_SIM_CRATES,
 };
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -438,27 +438,56 @@ fn check_no_sim_deps_in_lock_content_with_forbidden(
 
     match doc.get("package") {
         Some(toml_edit::Item::ArrayOfTables(packages)) => {
-            for table in packages.iter() {
-                if let Some(name) = table.get("name").and_then(|item| item.as_str()) {
-                    let version = table
-                        .get("version")
-                        .and_then(|item| item.as_str())
-                        .unwrap_or_default();
-                    record_pkg(name, version);
-                }
+            for (idx, table) in packages.iter().enumerate() {
+                let Some(name) = table
+                    .get("name")
+                    .and_then(|item| item.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return lock_err(
+                        scanned,
+                        violations,
+                        format!(
+                            "Malformed [[package]] entry #{idx} in Cargo.lock: missing non-empty string `name`"
+                        ),
+                    );
+                };
+                let version = table
+                    .get("version")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or_default();
+                record_pkg(name, version);
             }
         }
         Some(toml_edit::Item::Value(toml_edit::Value::Array(packages))) => {
-            for val in packages.iter() {
-                if let Some(table) = val.as_inline_table() {
-                    if let Some(name) = table.get("name").and_then(|v| v.as_str()) {
-                        let version = table
-                            .get("version")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-                        record_pkg(name, version);
-                    }
-                }
+            for (idx, val) in packages.iter().enumerate() {
+                let Some(table) = val.as_inline_table() else {
+                    return lock_err(
+                        scanned,
+                        violations,
+                        format!(
+                            "Malformed `package` array entry #{idx} in Cargo.lock: expected inline table"
+                        ),
+                    );
+                };
+                let Some(name) = table
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return lock_err(
+                        scanned,
+                        violations,
+                        format!(
+                            "Malformed `package` entry #{idx} in Cargo.lock: missing non-empty string `name`"
+                        ),
+                    );
+                };
+                let version = table
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                record_pkg(name, version);
             }
         }
         Some(_) => {
@@ -536,13 +565,14 @@ fn collect_cargo_tomls(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Resu
 fn extract_package_name_from_toml(content: &str) -> Result<Option<String>, String> {
     let doc = toml_edit::Document::parse(content)
         .map_err(|e| format!("invalid TOML in manifest: {e}"))?;
-    let name = doc
-        .get("package")
-        .and_then(|item| item.as_table_like())
-        .and_then(|table| table.get("name"))
-        .and_then(|item| item.as_str())
-        .map(ToString::to_string);
-    Ok(name)
+    let section_name = |section: &str| {
+        doc.get(section)
+            .and_then(|item| item.as_table_like())
+            .and_then(|table| table.get("name"))
+            .and_then(|item| item.as_str())
+            .map(ToString::to_string)
+    };
+    Ok(section_name("package").or_else(|| section_name("project")))
 }
 
 // ----------------------------------------------------------------------------
@@ -553,54 +583,6 @@ pub(crate) fn split_toml_key_segments(key_path: &str) -> Vec<String> {
     toml_edit::Key::parse(key_path)
         .map(|keys| keys.into_iter().map(|k| k.get().to_string()).collect())
         .unwrap_or_default()
-}
-
-fn skip_toml_string(s: &str, i: usize) -> Option<usize> {
-    let b = s.as_bytes();
-    let len = b.len();
-    let &q = b.get(i)?;
-    if q != b'"' && q != b'\'' {
-        return None;
-    }
-    let triple = i + 2 < len && b[i + 1] == q && b[i + 2] == q;
-    let mut j = i + if triple { 3 } else { 1 };
-    while j < len {
-        if q == b'"' && b[j] == b'\\' && j + 1 < len {
-            j += 1 + s[j + 1..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        if triple {
-            if j + 2 < len && b[j] == q && b[j + 1] == q && b[j + 2] == q {
-                j += 3;
-                let mut extra = 0usize;
-                while extra < 2 && j < len && b[j] == q {
-                    j += 1;
-                    extra += 1;
-                }
-                return Some(j);
-            }
-        } else if b[j] == q {
-            return Some(j + 1);
-        }
-        j += s[j..].chars().next().map_or(1, char::len_utf8);
-    }
-    Some(len)
-}
-
-pub(crate) fn split_once_outside_quotes(s: &str, delim: char) -> Option<(&str, &str)> {
-    let mut i = 0usize;
-    while i < s.len() {
-        if let Some(next_i) = skip_toml_string(s, i) {
-            i = next_i;
-            continue;
-        }
-        let ch = s[i..].chars().next()?;
-        if ch == delim {
-            return Some((&s[..i], &s[i + ch.len_utf8()..]));
-        }
-        i += ch.len_utf8();
-    }
-    None
 }
 
 pub(crate) fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
@@ -654,47 +636,124 @@ fn normalize_glob_segments<'a>(segs: &[&'a str]) -> Result<Vec<&'a str>, String>
     Ok(normalized)
 }
 
+fn glob_segments_match(pattern: &[&str], path_segs: &[&str]) -> bool {
+    let m = pattern.len();
+    let n = path_segs.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if pattern[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            if pattern[i - 1] == "**" {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if glob_segment_matches(pattern[i - 1], path_segs[j - 1]) {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[m][n]
+}
+
+fn is_path_pruned_by_excludes(base: &Path, candidate: &Path, exclude_globs: &[Vec<&str>]) -> bool {
+    if exclude_globs.is_empty() {
+        return false;
+    }
+    let Ok(rel) = candidate.strip_prefix(base) else {
+        return false;
+    };
+    let mut rel_segs = Vec::new();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            let Some(s) = seg.to_str() else {
+                return false;
+            };
+            rel_segs.push(s);
+        }
+    }
+    exclude_globs
+        .iter()
+        .any(|pat| (0..=rel_segs.len()).any(|k| glob_segments_match(pat, &rel_segs[..k])))
+}
+
 pub(crate) fn expand_workspace_member_pattern(
     base: &Path,
     segs: &[&str],
+    exclude_patterns: &[Vec<String>],
     out: &mut Vec<PathBuf>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let normalized = normalize_glob_segments(segs)?;
-    expand_workspace_pattern_inner(base, &normalized, true, 0, out)
+    let mut exclude_globs: Vec<Vec<&str>> = Vec::with_capacity(exclude_patterns.len());
+    for pat in exclude_patterns {
+        let pat_refs: Vec<&str> = pat.iter().map(String::as_str).collect();
+        exclude_globs.push(normalize_glob_segments(&pat_refs)?);
+    }
+    let mut visited: HashSet<(PathBuf, usize)> = HashSet::new();
+    let mut found: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut pruned_any = false;
+    let mut ctx = ExpandWorkspaceCtx {
+        base,
+        full_segs: &normalized,
+        require_cargo_toml: true,
+        exclude_globs: &exclude_globs,
+        visited: &mut visited,
+        found: &mut found,
+        pruned_any: &mut pruned_any,
+    };
+    expand_workspace_pattern_inner(base, 0, 0, &mut ctx)?;
+    for path in found {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    Ok(pruned_any)
 }
 
-pub(crate) fn expand_workspace_exclude_pattern(
-    base: &Path,
-    segs: &[&str],
-    out: &mut Vec<PathBuf>,
-) -> Result<(), String> {
-    let normalized = normalize_glob_segments(segs)?;
-    expand_workspace_pattern_inner(base, &normalized, false, 0, out)
+struct ExpandWorkspaceCtx<'a> {
+    base: &'a Path,
+    full_segs: &'a [&'a str],
+    require_cargo_toml: bool,
+    exclude_globs: &'a [Vec<&'a str>],
+    visited: &'a mut HashSet<(PathBuf, usize)>,
+    found: &'a mut BTreeSet<PathBuf>,
+    pruned_any: &'a mut bool,
 }
 
 fn expand_workspace_pattern_inner(
     cur: &Path,
-    mut segs: &[&str],
-    require_cargo_toml: bool,
-    depth: usize,
-    out: &mut Vec<PathBuf>,
+    mut seg_idx: usize,
+    dir_depth: usize,
+    ctx: &mut ExpandWorkspaceCtx<'_>,
 ) -> Result<(), String> {
-    if depth > 24 {
+    if dir_depth > 24 {
         return Err(format!("workspace glob too deep under {}", cur.display()));
     }
-    while segs.len() >= 2 && segs[0] == "**" && segs[1] == "**" {
-        segs = &segs[1..];
+    while seg_idx + 1 < ctx.full_segs.len()
+        && ctx.full_segs[seg_idx] == "**"
+        && ctx.full_segs[seg_idx + 1] == "**"
+    {
+        seg_idx += 1;
     }
-    let Some((&head, rest)) = segs.split_first() else {
+    if !ctx.visited.insert((cur.to_path_buf(), seg_idx)) {
+        return Ok(());
+    }
+    if is_path_pruned_by_excludes(ctx.base, cur, ctx.exclude_globs) {
+        *ctx.pruned_any = true;
+        return Ok(());
+    }
+    let Some(&head) = ctx.full_segs.get(seg_idx) else {
         if check_dir_not_symlink(cur)?
-            && (!require_cargo_toml || check_file_not_symlink(&cur.join("Cargo.toml"))?)
+            && (!ctx.require_cargo_toml || check_file_not_symlink(&cur.join("Cargo.toml"))?)
         {
-            out.push(cur.to_path_buf());
+            ctx.found.insert(cur.to_path_buf());
         }
         return Ok(());
     };
     if head.is_empty() || head == "." {
-        return expand_workspace_pattern_inner(cur, rest, require_cargo_toml, depth + 1, out);
+        return expand_workspace_pattern_inner(cur, seg_idx + 1, dir_depth, ctx);
     }
     if head == ".."
         || head.contains('/')
@@ -705,10 +764,10 @@ fn expand_workspace_pattern_inner(
     }
     if head == "**" || head.contains(['*', '?', '[']) {
         if head == "**" {
-            expand_workspace_pattern_inner(cur, rest, require_cargo_toml, depth + 1, out)?;
+            expand_workspace_pattern_inner(cur, seg_idx + 1, dir_depth, ctx)?;
         }
         if check_dir_not_symlink(cur)? {
-            let next_segs = if head == "**" { segs } else { rest };
+            let next_idx = if head == "**" { seg_idx } else { seg_idx + 1 };
             for e in fs::read_dir(cur).map_err(|e| format!("read_dir {}: {e}", cur.display()))? {
                 let e = e.map_err(|e| format!("dir entry: {e}"))?;
                 let fname = e.file_name();
@@ -719,22 +778,27 @@ fn expand_workspace_pattern_inner(
                     || fname
                         .to_str()
                         .is_some_and(|s| glob_segment_matches(head, s));
+                if !matched {
+                    continue;
+                }
                 let p = e.path();
-                if matched && check_dir_not_symlink(&p)? {
-                    expand_workspace_pattern_inner(
-                        &p,
-                        next_segs,
-                        require_cargo_toml,
-                        depth + 1,
-                        out,
-                    )?;
+                if is_path_pruned_by_excludes(ctx.base, &p, ctx.exclude_globs) {
+                    *ctx.pruned_any = true;
+                    continue;
+                }
+                if check_dir_not_symlink(&p)? {
+                    expand_workspace_pattern_inner(&p, next_idx, dir_depth + 1, ctx)?;
                 }
             }
         }
     } else {
         let next = cur.join(head);
+        if is_path_pruned_by_excludes(ctx.base, &next, ctx.exclude_globs) {
+            *ctx.pruned_any = true;
+            return Ok(());
+        }
         if check_dir_not_symlink(&next)? {
-            expand_workspace_pattern_inner(&next, rest, require_cargo_toml, depth + 1, out)?;
+            expand_workspace_pattern_inner(&next, seg_idx + 1, dir_depth + 1, ctx)?;
         }
     }
     Ok(())
@@ -857,7 +921,7 @@ mod tests {
         let mut segs = vec!["**"; 30];
         segs.push("demo");
         let mut out = Vec::new();
-        expand_workspace_member_pattern(tmp.path(), &segs, &mut out)
+        expand_workspace_member_pattern(tmp.path(), &segs, &[], &mut out)
             .expect("collapsed ** must not hit depth limit");
         assert_eq!(out, vec![target]);
 
@@ -868,12 +932,87 @@ mod tests {
             vec!["crates\\a"],
         ] {
             let mut bad_out = Vec::new();
-            let err = expand_workspace_member_pattern(tmp.path(), &bad, &mut bad_out)
+            let err = expand_workspace_member_pattern(tmp.path(), &bad, &[], &mut bad_out)
                 .expect_err("forbidden glob segment must be rejected");
             assert!(
                 err.contains("invalid workspace glob segment"),
                 "unexpected error for {bad:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn r4_03_expand_workspace_pattern_memoizes_and_deduplicates_deterministically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a/b/c/d/e/f/crate_z");
+        let b = tmp.path().join("a/b/c/d/e/crate_a");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("Cargo.toml"), "[package]\nname = \"crate_z\"\n").unwrap();
+        fs::write(b.join("Cargo.toml"), "[package]\nname = \"crate_a\"\n").unwrap();
+
+        // Alternating `**/*/**/...` would blow up exponentially without (PathBuf, usize) memoization
+        // and produce duplicate matches without deterministic deduplication.
+        let pattern = [
+            "**", "*", "**", "*", "**", "*", "**", "*", "**", "*", "**", "*", "**",
+        ];
+        let mut out = Vec::new();
+        expand_workspace_member_pattern(tmp.path(), &pattern, &[], &mut out)
+            .expect("memoized alternating **/* pattern must complete quickly");
+        assert_eq!(out, vec![b, a]);
+    }
+
+    #[test]
+    fn r4_04_lock_check_fails_closed_on_malformed_package_and_extract_supports_legacy_project() {
+        // [[package]] missing `name` must fail closed rather than being silently skipped.
+        let missing_name = concat!(
+            "[[package]]\n",
+            "name = \"ucc-core\"\n",
+            "version = \"1.0.0\"\n",
+            "[[package]]\n",
+            "version = \"0.1.0\"\n",
+        );
+        let rep = check_no_sim_deps_in_lock_content(missing_name);
+        assert!(
+            !rep.passed,
+            "[[package]] missing name must fail closed: {rep:?}"
+        );
+        assert!(
+            rep.error
+                .as_deref()
+                .is_some_and(|e| e.contains("missing non-empty string `name`")),
+            "unexpected error: {rep:?}"
+        );
+
+        // Inline table array missing `name` or containing a non-table must also fail closed.
+        let inline_missing = "package = [{ version = \"1.0.0\" }]\n";
+        let rep_im = check_no_sim_deps_in_lock_content(inline_missing);
+        assert!(
+            !rep_im.passed,
+            "inline package missing name must fail closed: {rep_im:?}"
+        );
+        assert!(rep_im.error.is_some());
+
+        let inline_non_table = "package = [\"not-a-table\"]\n";
+        let rep_nt = check_no_sim_deps_in_lock_content(inline_non_table);
+        assert!(
+            !rep_nt.passed,
+            "inline non-table entry must fail closed: {rep_nt:?}"
+        );
+        assert!(rep_nt.error.is_some());
+
+        // Legacy `[project]` manifest section is recognized by extract_package_name_from_toml.
+        let legacy = "[project]\nname = \"legacy-sim-tool\"\nversion = \"0.1.0\"\n";
+        assert_eq!(
+            extract_package_name_from_toml(legacy).unwrap().as_deref(),
+            Some("legacy-sim-tool")
+        );
+
+        // `[package]` takes precedence if present.
+        let modern = "[package]\nname = \"modern-tool\"\n";
+        assert_eq!(
+            extract_package_name_from_toml(modern).unwrap().as_deref(),
+            Some("modern-tool")
+        );
     }
 }

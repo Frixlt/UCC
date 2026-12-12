@@ -13,8 +13,8 @@ use syn::{
 };
 
 use super::rust_ast::{
-    expr_is_cfg_test, has_cfg_test_attr, impl_item_attrs, item_attrs, stmt_is_cfg_test,
-    trait_item_attrs,
+    attr_has_path_override, expr_is_cfg_test, has_cfg_test_attr, impl_item_attrs, item_attrs,
+    stmt_is_cfg_test, trait_item_attrs, unraw_ident,
 };
 use super::{
     check_existing_ancestors_no_symlinks, check_path_no_symlinks, Phase2GateReport,
@@ -60,7 +60,9 @@ impl Default for KernelSafetyBounds {
 /// Gate 3: Runs `ucc-spec-gen --check` to verify `validation_gen.rs` has zero drift.
 pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
     const RULE: &str = "VALIDATION_GEN_ZERO_DIFF";
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let cargo = std::env::var_os("CARGO")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "cargo".into());
     let root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
 
     let mut missing = Vec::new();
@@ -380,12 +382,22 @@ impl<'ast> Visit<'ast> for ContractBoundsVisitor<'_> {
     }
     fn visit_item_const(&mut self, item: &'ast ItemConst) {
         if !has_cfg_test_attr(&item.attrs) {
-            self.record_bound_const(item.ident.to_string(), &item.expr);
+            self.record_bound_const(unraw_ident(&item.ident), &item.expr);
+            visit::visit_item_const(self, item);
         }
     }
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
         if !has_cfg_test_attr(&item.attrs) {
-            self.record_bound_const(item.ident.to_string(), &item.expr);
+            self.record_bound_const(unraw_ident(&item.ident), &item.expr);
+            visit::visit_impl_item_const(self, item);
+        }
+    }
+    fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
+        if !has_cfg_test_attr(&item.attrs) {
+            if let Some((_, expr)) = &item.default {
+                self.record_bound_const(unraw_ident(&item.ident), expr);
+            }
+            visit::visit_trait_item_const(self, item);
         }
     }
     fn visit_expr_struct(&mut self, es: &'ast ExprStruct) {
@@ -429,12 +441,7 @@ impl<'ast> Visit<'ast> for ValidationHygieneVisitor<'_> {
         }
     }
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
-        if attr
-            .path()
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "path")
-        {
+        if attr_has_path_override(attr) {
             self.violations
                 .push(format!("{}: forbidden `#[path]` attribute", self.rel));
         }
@@ -445,7 +452,7 @@ impl<'ast> Visit<'ast> for ValidationHygieneVisitor<'_> {
             .path
             .segments
             .last()
-            .is_some_and(|s| s.ident == "include")
+            .is_some_and(|s| unraw_ident(&s.ident) == "include")
         {
             self.violations
                 .push(format!("{}: forbidden `include!` macro", self.rel));
@@ -492,19 +499,52 @@ fn validate_kernel_validation_source(
                 };
                 violations.push(format!("{rel_path}: {kind} `mod {}` is forbidden", m.ident));
             }
-            Item::Macro(m) if m.mac.path.is_ident("macro_rules") => {
-                violations.push(format!("{rel_path}: `macro_rules!` is forbidden"));
+            Item::Macro(m) => {
+                let name = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| unraw_ident(&s.ident))
+                    .unwrap_or_default();
+                if name == "macro_rules" {
+                    violations.push(format!("{rel_path}: `macro_rules!` is forbidden"));
+                } else {
+                    violations.push(format!(
+                        "{rel_path}: top-level macro invocation `{name}!` is forbidden"
+                    ));
+                }
             }
-            Item::Use(u) if allow_ssot => {
-                collect_validation_gen_reexports(
-                    u.leading_colon.is_some(),
-                    &u.tree,
-                    &mut Vec::new(),
-                    &mut gen_reexports,
-                );
+            Item::Use(u) => {
+                if u.attrs.iter().any(attr_is_cfg_or_cfg_attr) {
+                    violations.push(format!(
+                        "{rel_path}: top-level `use` must not use `#[cfg]` or `#[cfg_attr]` attributes"
+                    ));
+                    continue;
+                }
+                if allow_ssot {
+                    collect_validation_gen_reexports(
+                        rel_path,
+                        u.leading_colon.is_some(),
+                        &u.tree,
+                        &mut Vec::new(),
+                        &mut gen_reexports,
+                        &mut violations,
+                    );
+                } else {
+                    violations.push(format!(
+                        "{rel_path}: unexpected top-level `use` item is forbidden"
+                    ));
+                }
             }
             Item::Const(c) => {
-                let name = c.ident.to_string();
+                let name = unraw_ident(&c.ident);
+                if c.attrs.iter().any(attr_is_cfg_or_cfg_attr) {
+                    violations.push(format!(
+                        "{rel_path}: top-level `const {name}` must not use `#[cfg]` or `#[cfg_attr]` attributes"
+                    ));
+                    continue;
+                }
                 let entry = eval_u64_lit(&c.expr)
                     .ok_or_else(|| format!("non-literal safety constant `{name}`"));
                 if top_consts.contains_key(&name) {
@@ -516,7 +556,18 @@ fn validate_kernel_validation_source(
                     top_consts.insert(name, entry);
                 }
             }
-            Item::Fn(f) if f.sig.ident == clear_mask_fn => clear_mask_fns.push(f),
+            Item::Fn(f) => {
+                let fn_name = unraw_ident(&f.sig.ident);
+                if f.attrs.iter().any(attr_is_cfg_or_cfg_attr) {
+                    violations.push(format!(
+                        "{rel_path}: top-level `fn {fn_name}` must not use `#[cfg]` or `#[cfg_attr]` attributes"
+                    ));
+                    continue;
+                }
+                if fn_name == clear_mask_fn {
+                    clear_mask_fns.push(f);
+                }
+            }
             _ => {}
         }
     }
@@ -683,30 +734,62 @@ fn is_ssot_validation_gen_prefix(leading_colon: bool, segs: &[String]) -> bool {
 }
 
 fn collect_validation_gen_reexports(
+    rel_path: &str,
     leading_colon: bool,
     tree: &UseTree,
     prefix: &mut Vec<String>,
     out: &mut BTreeSet<String>,
+    violations: &mut Vec<String>,
 ) {
     match tree {
         UseTree::Path(p) => {
-            prefix.push(p.ident.to_string());
-            collect_validation_gen_reexports(leading_colon, &p.tree, prefix, out);
+            prefix.push(unraw_ident(&p.ident));
+            collect_validation_gen_reexports(
+                rel_path,
+                leading_colon,
+                &p.tree,
+                prefix,
+                out,
+                violations,
+            );
             prefix.pop();
         }
-        UseTree::Group(g) => g
-            .items
-            .iter()
-            .for_each(|i| collect_validation_gen_reexports(leading_colon, i, prefix, out)),
-        UseTree::Name(n) if is_ssot_validation_gen_prefix(leading_colon, prefix) => {
-            out.insert(n.ident.to_string());
+        UseTree::Group(g) => g.items.iter().for_each(|i| {
+            collect_validation_gen_reexports(rel_path, leading_colon, i, prefix, out, violations)
+        }),
+        UseTree::Name(n) => {
+            let name = unraw_ident(&n.ident);
+            if is_ssot_validation_gen_prefix(leading_colon, prefix) {
+                out.insert(name);
+            } else {
+                let mut full = prefix.clone();
+                full.push(name);
+                violations.push(format!(
+                    "{rel_path}: unexpected foreign `use {}` is forbidden",
+                    full.join("::")
+                ));
+            }
         }
-        UseTree::Rename(r)
-            if is_ssot_validation_gen_prefix(leading_colon, prefix) && r.ident == r.rename =>
-        {
-            out.insert(r.rename.to_string());
+        UseTree::Rename(r) => {
+            let orig = unraw_ident(&r.ident);
+            let rename = unraw_ident(&r.rename);
+            if is_ssot_validation_gen_prefix(leading_colon, prefix) && orig == rename {
+                out.insert(rename);
+            } else {
+                let mut full = prefix.clone();
+                full.push(orig);
+                violations.push(format!(
+                    "{rel_path}: unexpected `use {} as {rename}` is forbidden",
+                    full.join("::")
+                ));
+            }
         }
-        _ => {}
+        UseTree::Glob(_) => {
+            violations.push(format!(
+                "{rel_path}: glob `use {}::*` is forbidden",
+                prefix.join("::")
+            ));
+        }
     }
 }
 
@@ -862,7 +945,7 @@ fn attr_is_cfg_or_cfg_attr(attr: &Attribute) -> bool {
     attr.path()
         .segments
         .last()
-        .is_some_and(|s| s.ident == "cfg" || s.ident == "cfg_attr")
+        .is_some_and(|s| matches!(unraw_ident(&s.ident).as_str(), "cfg" | "cfg_attr"))
 }
 
 #[cfg(test)]
@@ -1019,5 +1102,98 @@ pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{ super::validation_ge
         .unwrap();
         let rep_ok = check_kernel_validation_bounds(tmp.path());
         assert!(rep_ok.passed, "{rep_ok:?}");
+    }
+
+    #[test]
+    fn r3_01_top_level_cfg_foreign_use_and_macros_are_rejected_and_real_files_pass() {
+        let bad_src = format!(
+            r#"
+use evil_crate::UWCC_SMRW_MAX_LEN;
+#[cfg(unix)]
+use super::validation_gen::EC_READ_ADDR_MIN;
+#[cfg_attr(all(), allow(dead_code))]
+pub(crate) const EXTRA_CONST: u32 = 1;
+#[cfg(unix)]
+pub(crate) const fn extra_fn() -> u8 {{ 0 }}
+define_hidden_consts!();
+{}
+pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{ match addr {{ 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 }} }}
+"#,
+            sample_consts()
+        );
+        let errs = validate_kernel_validation_content(&bad_src, KernelSafetyBounds::default());
+        assert!(
+            errs.iter()
+                .all(|e| !e.contains("failed parsing") && !e.contains("failed to parse")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("foreign `use evil_crate::UWCC_SMRW_MAX_LEN`")),
+            "expected foreign use violation: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("top-level `use` must not use `#[cfg]`")),
+            "expected cfg use violation: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("top-level `const EXTRA_CONST` must not use `#[cfg]`")),
+            "expected cfg_attr const violation: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("top-level `fn extra_fn` must not use `#[cfg]`")),
+            "expected cfg fn violation: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("top-level macro invocation `define_hidden_consts!`")),
+            "expected top-level macro violation: {errs:?}"
+        );
+
+        // Verify real repository kernel validation files pass cleanly.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let rep = check_kernel_validation_bounds(repo_root);
+        assert_eq!(rep.rule, "KERNEL_VALIDATION_SAFETY_BOUNDS");
+        assert!(
+            rep.passed,
+            "real repo failed KERNEL_VALIDATION_SAFETY_BOUNDS: {rep:?}"
+        );
+    }
+
+    #[test]
+    fn r3_02_contract_bounds_visitor_recurses_into_const_impl_const_and_trait_const() {
+        let code = r#"
+            pub struct SafetyLimits { pub deadman_min_ms: u32, pub deadman_max_ms: u32 }
+            pub const STRICT_LIMITS: SafetyLimits = SafetyLimits {
+                deadman_min_ms: 6_000,
+                deadman_max_ms: 25_000,
+            };
+            pub struct Holder;
+            impl Holder {
+                pub const IMPL_LIMITS: SafetyLimits = SafetyLimits {
+                    deadman_min_ms: 7_000,
+                    deadman_max_ms: 20_000,
+                };
+            }
+            pub trait LimitsTrait {
+                const TRAIT_LIMITS: SafetyLimits = SafetyLimits {
+                    deadman_min_ms: 8_000,
+                    deadman_max_ms: 18_000,
+                };
+            }
+        "#;
+        let file = syn::parse_file(code).expect("valid rust");
+        let mut v = ContractBoundsVisitor::new("tools/ucc-safety-contract/src/lib.rs");
+        v.visit_file(&file);
+        assert!(v.unresolved.is_empty(), "{:?}", v.unresolved);
+        assert_eq!(v.deadman_min_fields, vec![6_000, 7_000, 8_000]);
+        assert_eq!(v.deadman_max_fields, vec![25_000, 20_000, 18_000]);
     }
 }

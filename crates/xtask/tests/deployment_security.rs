@@ -28,6 +28,10 @@ fn strip_inline_hash_comment(line: &str) -> &str {
         let b = bytes[i];
         if in_sq {
             if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
                 in_sq = false;
             }
             i += 1;
@@ -74,7 +78,17 @@ fn strip_inline_hash_comment(line: &str) -> &str {
             continue;
         }
         match b {
-            b'\'' => in_sq = true,
+            // In YAML, a single-quoted scalar only starts after whitespace or a structural delimiter,
+            // never immediately after an alphanumeric/word character (e.g. `user's`).
+            b'\''
+                if i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t' | b':' | b'[' | b'{' | b',' | b'=' | b'(' | b';' | b'&' | b'|'
+                    ) =>
+            {
+                in_sq = true;
+            }
             b'"' => in_dq = true,
             b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
                 return &line[..i];
@@ -158,24 +172,164 @@ fn filter_hash_comment_lines(text: &str) -> String {
         .join("\n")
 }
 
+fn update_yaml_flow_depth(line: &str, flow_depth: &mut usize) {
+    let clean = strip_inline_hash_comment(line);
+    let bytes = clean.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 2 < bytes.len() && bytes[i + 1] == b'{' && bytes[i + 2] == b'{' {
+            if let Some(rel_close) = find_gh_expr_close(&clean[i + 3..]) {
+                i = i + 3 + rel_close + 2;
+                continue;
+            }
+        }
+        match b {
+            b'\''
+                if i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t' | b':' | b'[' | b'{' | b',' | b'=' | b'(' | b';' | b'&' | b'|'
+                    ) =>
+            {
+                in_sq = true;
+            }
+            b'"' => in_dq = true,
+            b'{' | b'[' => *flow_depth += 1,
+            b'}' | b']' => *flow_depth = flow_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn line_starts_yaml_block_scalar(no_comment: &str) -> bool {
+    let trimmed = no_comment.trim();
+    let body = trimmed
+        .strip_prefix("- ")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    if is_yaml_block_scalar_header(body) {
+        return true;
+    }
+    if let Some((_, val)) = body.split_once(':') {
+        return is_yaml_block_scalar_header(val);
+    }
+    false
+}
+
+fn push_flow_sequence_steps(flow_buf: &str, steps: &mut Vec<String>) {
+    let trimmed = flow_buf.trim();
+    if let Some(open) = trimmed.find('[') {
+        if let Some(close) = trimmed.rfind(']') {
+            if close > open {
+                let inner = &trimmed[open + 1..close];
+                for item in split_yaml_flow_pairs(inner) {
+                    let t = item.trim();
+                    if !t.is_empty() {
+                        steps.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn extract_yaml_job_steps(job_block: &str) -> Vec<String> {
     let mut steps = Vec::new();
     let mut steps_indent: Option<usize> = None;
     let mut item_indent: Option<usize> = None;
     let mut current: Vec<&str> = Vec::new();
+    let mut block_scalar_indent: Option<usize> = None;
+    let mut flow_depth: usize = 0;
+    let mut collecting_flow_steps = false;
+    let mut flow_steps_buf = String::new();
 
     for line in job_block.lines() {
         let trimmed = line.trim();
         let indent = line.len() - line.trim_start_matches(' ').len();
 
+        if collecting_flow_steps {
+            let no_comment = strip_inline_hash_comment(trimmed).trim_end();
+            if !no_comment.is_empty() {
+                if !flow_steps_buf.is_empty() {
+                    flow_steps_buf.push('\n');
+                }
+                flow_steps_buf.push_str(no_comment);
+                update_yaml_flow_depth(no_comment, &mut flow_depth);
+            }
+            if flow_depth == 0 {
+                push_flow_sequence_steps(&flow_steps_buf, &mut steps);
+                break;
+            }
+            continue;
+        }
+
+        if let Some(bi) = block_scalar_indent {
+            if !trimmed.is_empty() && indent <= bi {
+                block_scalar_indent = None;
+            } else {
+                if steps_indent.is_some() && !current.is_empty() {
+                    current.push(line);
+                }
+                continue;
+            }
+        }
+
+        let no_comment = strip_inline_hash_comment(trimmed).trim_end();
+
+        if flow_depth > 0 {
+            if steps_indent.is_some() && !current.is_empty() {
+                current.push(line);
+            }
+            if !no_comment.is_empty() {
+                update_yaml_flow_depth(no_comment, &mut flow_depth);
+            }
+            continue;
+        }
+
         if let Some(s_indent) = steps_indent {
-            if trimmed.is_empty() {
+            if no_comment.is_empty() {
                 if !current.is_empty() {
                     current.push(line);
                 }
                 continue;
             }
-            let is_seq_item = trimmed == "-" || trimmed.starts_with("- ");
+            if item_indent.is_none() && no_comment.starts_with('[') {
+                collecting_flow_steps = true;
+                flow_steps_buf.push_str(no_comment);
+                update_yaml_flow_depth(no_comment, &mut flow_depth);
+                if flow_depth == 0 {
+                    push_flow_sequence_steps(&flow_steps_buf, &mut steps);
+                    break;
+                }
+                continue;
+            }
+            let is_seq_item = no_comment == "-" || no_comment.starts_with("- ");
             if indent < s_indent || (indent == s_indent && !is_seq_item) {
                 break;
             }
@@ -193,8 +347,35 @@ fn extract_yaml_job_steps(job_block: &str) -> Vec<String> {
                 item_indent = Some(indent);
                 current.push(line);
             }
-        } else if trimmed == "steps:" || trimmed.starts_with("steps: ") {
-            steps_indent = Some(indent);
+            if line_starts_yaml_block_scalar(no_comment) {
+                block_scalar_indent = Some(indent);
+            } else {
+                update_yaml_flow_depth(no_comment, &mut flow_depth);
+            }
+        } else {
+            if no_comment.is_empty() {
+                continue;
+            }
+            if let Some(after_steps) = no_comment.strip_prefix("steps:") {
+                let after_trim = after_steps.trim();
+                if after_trim.is_empty() {
+                    steps_indent = Some(indent);
+                } else if after_trim.starts_with('[') {
+                    collecting_flow_steps = true;
+                    flow_steps_buf.push_str(after_trim);
+                    update_yaml_flow_depth(after_trim, &mut flow_depth);
+                    if flow_depth == 0 {
+                        push_flow_sequence_steps(&flow_steps_buf, &mut steps);
+                        break;
+                    }
+                } else if after_steps.starts_with(' ') {
+                    steps_indent = Some(indent);
+                }
+            } else if line_starts_yaml_block_scalar(no_comment) {
+                block_scalar_indent = Some(indent);
+            } else {
+                update_yaml_flow_depth(no_comment, &mut flow_depth);
+            }
         }
     }
 
@@ -2875,6 +3056,134 @@ fn r15_debian_control_does_not_require_removed_policykit_1_only() {
     }
 }
 
+fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let mut is_test = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("test") {
+                is_test = true;
+            }
+            Ok(())
+        });
+        is_test
+    })
+}
+
+fn find_prepare_deployment_block(items: &[syn::Item]) -> Option<&syn::Block> {
+    for item in items {
+        match item {
+            syn::Item::Fn(item_fn) => {
+                if has_cfg_test_attr(&item_fn.attrs) {
+                    continue;
+                }
+                if item_fn.sig.ident == "prepare_deployment" {
+                    return Some(&item_fn.block);
+                }
+            }
+            syn::Item::Impl(item_impl) => {
+                if has_cfg_test_attr(&item_impl.attrs) {
+                    continue;
+                }
+                for impl_item in &item_impl.items {
+                    if let syn::ImplItem::Fn(method) = impl_item {
+                        if has_cfg_test_attr(&method.attrs) {
+                            continue;
+                        }
+                        if method.sig.ident == "prepare_deployment" {
+                            return Some(&method.block);
+                        }
+                    }
+                }
+            }
+            syn::Item::Mod(item_mod) => {
+                if has_cfg_test_attr(&item_mod.attrs) {
+                    continue;
+                }
+                if let Some((_, mod_items)) = &item_mod.content {
+                    if let Some(block) = find_prepare_deployment_block(mod_items) {
+                        return Some(block);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn block_invokes_install_runtime(block: &syn::Block) -> bool {
+    struct InstallRuntimeVisitor {
+        found: bool,
+    }
+
+    fn scan_macro_tokens(tokens: proc_macro2::TokenStream) -> bool {
+        for tt in tokens {
+            match tt {
+                proc_macro2::TokenTree::Group(g) => {
+                    if scan_macro_tokens(g.stream()) {
+                        return true;
+                    }
+                }
+                proc_macro2::TokenTree::Ident(id) => {
+                    if id == "install_runtime" {
+                        return true;
+                    }
+                }
+                proc_macro2::TokenTree::Literal(lit) => {
+                    if let Ok(s) =
+                        syn::parse2::<syn::LitStr>(proc_macro2::TokenTree::Literal(lit).into())
+                    {
+                        if s.value().contains("install-runtime") {
+                            return true;
+                        }
+                    }
+                }
+                proc_macro2::TokenTree::Punct(_) => {}
+            }
+        }
+        false
+    }
+
+    impl<'ast> syn::visit::Visit<'ast> for InstallRuntimeVisitor {
+        fn visit_attribute(&mut self, _attr: &'ast syn::Attribute) {
+            // Skip attributes (including doc comments `/// ...` desugared as `#[doc = ...]`).
+        }
+
+        fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+            if lit.value().contains("install-runtime") {
+                self.found = true;
+            }
+        }
+
+        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+            if ident == "install_runtime" {
+                self.found = true;
+            }
+        }
+
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if scan_macro_tokens(mac.tokens.clone()) {
+                self.found = true;
+            }
+        }
+    }
+
+    let mut visitor = InstallRuntimeVisitor { found: false };
+    syn::visit::visit_block(&mut visitor, block);
+    visitor.found
+}
+
+fn prepare_deployment_ast_invokes_install_runtime(source: &str) -> bool {
+    let parsed = syn::parse_file(source)
+        .unwrap_or_else(|e| panic!("R16: failed to parse maintenance.rs with syn: {e}"));
+    let block = find_prepare_deployment_block(&parsed.items)
+        .expect("R16: maintenance.rs must define `prepare_deployment` outside #[cfg(test)]");
+    block_invokes_install_runtime(block)
+}
+
 /// R16: `crates/xtask/src/maintenance.rs` must use `ucc-rusted` (not legacy `frixit-control-center`)
 /// and invoke `install-runtime` when staging the deployment bundle.
 #[test]
@@ -2893,23 +3202,9 @@ fn r16_maintenance_prepare_deployment_uses_ucc_rusted_and_install_runtime() {
     let maint_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/maintenance.rs");
     let raw = fs::read_to_string(&maint_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", maint_path.display()));
-    // Exclude `#[cfg(test)]` items and inspect only the production `prepare_deployment` body
-    // so a substring inside unit tests or comments cannot produce a false PASS.
-    let prod_slice = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
-    let fn_start = prod_slice
-        .find("pub fn prepare_deployment(")
-        .expect("R16: maintenance.rs must define `pub fn prepare_deployment` outside #[cfg(test)]");
-    let after_sig = &prod_slice[fn_start..];
-    let fn_end = after_sig[1..]
-        .find("\npub fn ")
-        .or_else(|| after_sig[1..].find("\nfn "))
-        .map(|idx| idx + 1)
-        .unwrap_or(after_sig.len());
-    let prepare_fn_source = filter_slash_comment_lines(&after_sig[..fn_end]);
     assert!(
-        prepare_fn_source.contains("install-runtime")
-            || prepare_fn_source.contains("install_runtime"),
-        "R16: maintenance.rs prepare_deployment() must invoke install-runtime for Rust binaries"
+        prepare_deployment_ast_invokes_install_runtime(&raw),
+        "R16: maintenance.rs prepare_deployment() AST body must invoke install-runtime for Rust binaries"
     );
 }
 
@@ -3572,6 +3867,7 @@ fn r10_001_release_workflow_wires_out_of_band_evidence_dir_and_export_ignore() {
         ("publish", pub_block),
         ("publish-arch-repo", arch_block),
     ] {
+        let mut job_checked_invocations = 0usize;
         for step in extract_yaml_job_steps(block) {
             let defines_extra_ev = step.contains("EXTRA_GATE_FLAGS=(")
                 && step
@@ -3609,7 +3905,12 @@ fn r10_001_release_workflow_wires_out_of_band_evidence_dir_and_export_ignore() {
                     "job `{job_name}` step mentioned check_arch_docs.py but no invocation was checked"
                 );
             }
+            job_checked_invocations += checked_invocations;
         }
+        assert!(
+            job_checked_invocations > 0,
+            "job `{job_name}` must have at least one checked scripts/check_arch_docs.py invocation in its steps"
+        );
         assert!(
             block.contains("scripts/check_arch_docs.py"),
             "job `{job_name}` must invoke scripts/check_arch_docs.py"
@@ -5007,4 +5308,70 @@ fn r9_02_and_r9_03_helper_regressions() {
         "expected 2 steps for 8-space list: {steps8:?}"
     );
     assert!(steps8[0].contains("Step A") && steps8[1].contains("Step B"));
+
+    // R9-04: mid-word apostrophes like `user's` must not start a single-quoted scalar.
+    assert_eq!(
+        strip_inline_hash_comment("  name: Check user's config # trailing comment").trim_end(),
+        "  name: Check user's config"
+    );
+    assert_eq!(
+        strip_inline_hash_comment("  name: 'it''s # kept' # trailing comment").trim_end(),
+        "  name: 'it''s # kept'"
+    );
+
+    // R9-03: extract_yaml_job_steps tracks block scalars and flow collections.
+    let job_with_block_and_flow = concat!(
+        "  verify:\n",
+        "    env:\n",
+        "      NOTE: |\n",
+        "        steps:\n",
+        "        - name: Fake Step Inside Block Scalar\n",
+        "    steps:\n",
+        "      - name: Real Step 1\n",
+        "        run: |\n",
+        "          echo ok\n",
+        "          - not-a-step\n",
+        "      - name: Real Step 2\n",
+        "        with: {\n",
+        "          a: 1,\n",
+        "          b: 2\n",
+        "        }\n",
+    );
+    let steps_bf = extract_yaml_job_steps(job_with_block_and_flow);
+    assert_eq!(
+        steps_bf.len(),
+        2,
+        "block scalar and multi-line flow map must not split steps: {steps_bf:?}"
+    );
+    assert!(steps_bf[0].contains("Real Step 1") && steps_bf[0].contains("- not-a-step"));
+    assert!(steps_bf[1].contains("Real Step 2") && steps_bf[1].contains("b: 2"));
+
+    let job_flow_steps = concat!(
+        "  verify:\n",
+        "    steps: [{ name: Flow A, run: echo a }, { name: Flow B, run: echo b }]\n",
+    );
+    let steps_flow = extract_yaml_job_steps(job_flow_steps);
+    assert_eq!(
+        steps_flow.len(),
+        2,
+        "flow sequence steps must be extracted: {steps_flow:?}"
+    );
+    assert!(steps_flow[0].contains("Flow A") && steps_flow[1].contains("Flow B"));
+
+    // R9-02: AST inspection ignores comments, doc comments, and unrelated functions.
+    let fake_maint = r#"
+        pub fn prepare_deployment() {
+            // install-runtime in line comment
+            /* install_runtime in block comment */
+            /// install-runtime in doc comment
+            let _x = 1;
+        }
+        pub fn other_fn() {
+            let _ = "install-runtime";
+        }
+    "#;
+    assert!(
+        !prepare_deployment_ast_invokes_install_runtime(fake_maint),
+        "R9-02: comments and other functions must not satisfy prepare_deployment AST check"
+    );
 }

@@ -240,8 +240,7 @@ pub fn strip_bash_comment(line: &str) -> &str {
                 || matches!(
                     bytes[i - 1],
                     b' ' | b'\t' | b'\r' | b'(' | b')' | b';' | b'&' | b'|' | b'<' | b'>'
-                )
-                || (bytes[i - 1] == b'{' && (i < 2 || bytes[i - 2] != b'$')) =>
+                ) =>
             {
                 return &line[..i];
             }
@@ -259,17 +258,20 @@ pub fn is_top_level_func_start(line: &str) -> bool {
     if line.starts_with(char::is_whitespace) || !code.ends_with('{') {
         return false;
     }
-    let before = code[..code.len() - 1].trim_end();
+    let before_brace = &code[..code.len() - 1];
+    let before = before_brace.trim_end();
     if before.ends_with("()") && before.len() > 2 {
         return true;
     }
-    if let Some(rest) = before.strip_prefix("function") {
-        if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
-            let name = rest.trim();
-            return !name.is_empty()
-                && !name
-                    .chars()
-                    .any(|c| c.is_whitespace() || matches!(c, ';' | '=' | '{' | '}' | '(' | ')'));
+    if before_brace.len() > before.len() {
+        if let Some(rest) = before.strip_prefix("function") {
+            if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                let name = rest.trim();
+                return !name.is_empty()
+                    && !name.chars().any(|c| {
+                        c.is_whitespace() || matches!(c, ';' | '=' | '{' | '}' | '(' | ')')
+                    });
+            }
         }
     }
     false
@@ -418,11 +420,14 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
         }
         for (seg_start, seg_end) in split_bash_statements(code) {
             let seg = &code[seg_start..seg_end];
-            let trimmed = seg.trim();
-            if trimmed.starts_with("_release_sha256=") {
-                let leading_ws_len = seg.len() - seg.trim_start().len();
-                let trailing_ws_len = seg.len() - seg.trim_end().len();
-                var_matches.push((idx, seg_start + leading_ws_len, seg_end - trailing_ws_len));
+            let trimmed_start = seg.trim_start();
+            let trimmed = trimmed_start.trim_end();
+            if trimmed_start.starts_with("_release_sha256=") {
+                let leading_ws_len = seg.len() - trimmed_start.len();
+                let (first_tok, _) = split_first_bash_token(trimmed_start);
+                let replace_start = seg_start + leading_ws_len;
+                let replace_end = replace_start + first_tok.len();
+                var_matches.push((idx, replace_start, replace_end));
             } else if let Some(after_open) = trimmed.strip_prefix("sha256sums=(") {
                 let (slice, closed) = match find_close_paren(after_open) {
                     Some(close_pos) => (&after_open[..close_pos], true),
@@ -481,89 +486,150 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             i += 1;
             continue;
         }
-        let code = strip_bash_comment(&lines[i]);
-        let trimmed = code.trim_start();
-        if !trimmed.starts_with("sha256sums=(") {
-            i += 1;
-            continue;
-        }
-        let indent_len = code.len() - trimmed.len();
-        let indent = lines[i][..indent_len].to_string();
-        let after_open = &trimmed["sha256sums=(".len()..];
+        let line_orig = lines[i].clone();
+        let code = strip_bash_comment(&line_orig);
+        let segments = split_bash_statements(code);
+        let mut single_line_edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut multiline_open_end: Option<usize> = None;
 
-        if let Some(close_rel) = find_close_paren(after_open) {
-            let inside = after_open[..close_rel].trim();
-            if !inside.is_empty() {
-                let tail = &lines[i][indent_len + "sha256sums=(".len() + close_rel + 1..];
-                // Preserve any extra entries after the first token if present.
-                let extra = split_first_bash_token(inside).1.trim();
-                lines[i] = if extra.is_empty() {
-                    format!("{indent}sha256sums=('{normalized}'){tail}")
-                } else {
-                    format!("{indent}sha256sums=('{normalized}' {extra}){tail}")
-                };
-                replaced_count += 1;
+        for (seg_start, seg_end) in segments {
+            let seg = &code[seg_start..seg_end];
+            let trimmed = seg.trim_start();
+            if !trimmed.starts_with("sha256sums=(") {
+                continue;
             }
-            i += 1;
-            continue;
-        }
+            let stmt_start = seg_start + (seg.len() - trimmed.len());
+            let open_end = stmt_start + "sha256sums=(".len();
+            let after_open = &code[open_end..seg_end];
 
-        // Multi-line sha256sums=( ... )
-        let mut end_idx = None;
-        let mut first_entry_line = None;
-        if !after_open.trim().is_empty() {
-            first_entry_line = Some(i);
-        }
-        for (j, line_j) in lines.iter().enumerate().skip(i + 1) {
-            let cj = strip_bash_comment(line_j);
-            if first_entry_line.is_none() && !cj.trim().is_empty() && !cj.trim().starts_with(')') {
-                first_entry_line = Some(j);
-            }
-            if find_close_paren(cj).is_some() {
-                end_idx = Some(j);
+            if let Some(close_rel) = find_close_paren(after_open) {
+                let inside = after_open[..close_rel].trim();
+                if !inside.is_empty() {
+                    let extra = split_first_bash_token(inside).1.trim();
+                    let repl = if extra.is_empty() {
+                        format!("'{normalized}'")
+                    } else {
+                        format!("'{normalized}' {extra}")
+                    };
+                    single_line_edits.push((open_end, open_end + close_rel, repl));
+                    replaced_count += 1;
+                }
+            } else {
+                multiline_open_end = Some(open_end);
                 break;
             }
         }
-        let Some(end_j) = end_idx else {
-            return Err("Unterminated sha256sums=(...) array in PKGBUILD".to_string());
-        };
-        if let Some(entry_idx) = first_entry_line {
-            let orig = &lines[entry_idx];
-            let c = strip_bash_comment(orig);
-            let comment = &orig[c.len()..];
-            let entry_indent_len = orig.len() - orig.trim_start().len();
-            let entry_indent = &orig[..entry_indent_len];
-            let ws_before_comment = &c[c.trim_end().len()..];
-            if entry_idx == i {
-                let extra = split_first_bash_token(after_open.trim()).1.trim();
-                lines[i] = if extra.is_empty() {
-                    format!("{indent}sha256sums=('{normalized}'{ws_before_comment}{comment}")
-                } else {
-                    format!(
-                        "{indent}sha256sums=('{normalized}' {extra}{ws_before_comment}{comment}"
-                    )
-                };
-            } else if entry_idx == end_j {
-                let close_pos = find_close_paren(c).unwrap_or(c.len());
-                let before_close = c[..close_pos].trim();
-                let tail = &orig[close_pos..];
-                let extra = split_first_bash_token(before_close).1.trim();
-                lines[entry_idx] = if extra.is_empty() {
-                    format!("{entry_indent}'{normalized}'{tail}")
-                } else {
-                    format!("{entry_indent}'{normalized}' {extra}{tail}")
-                };
-            } else {
-                let extra = split_first_bash_token(c.trim()).1.trim();
-                lines[entry_idx] = if extra.is_empty() {
-                    format!("{entry_indent}'{normalized}'{ws_before_comment}{comment}")
-                } else {
-                    format!("{entry_indent}'{normalized}' {extra}{ws_before_comment}{comment}")
-                };
+
+        if let Some(open_end) = multiline_open_end {
+            let after_open = &code[open_end..];
+            // Multi-line sha256sums=( ... )
+            let mut end_idx = None;
+            let mut first_entry_line = None;
+            if !after_open.trim().is_empty() {
+                first_entry_line = Some(i);
             }
-            replaced_count += 1;
+            for (j, line_j) in lines.iter().enumerate().skip(i + 1) {
+                let cj = strip_bash_comment(line_j);
+                if first_entry_line.is_none()
+                    && !cj.trim().is_empty()
+                    && !cj.trim().starts_with(')')
+                {
+                    first_entry_line = Some(j);
+                }
+                if find_close_paren(cj).is_some() {
+                    end_idx = Some(j);
+                    break;
+                }
+            }
+            let Some(end_j) = end_idx else {
+                return Err("Unterminated sha256sums=(...) array in PKGBUILD".to_string());
+            };
+            if let Some(entry_idx) = first_entry_line {
+                if entry_idx == i {
+                    let prefix = &line_orig[..open_end];
+                    let comment = &line_orig[code.len()..];
+                    let ws_before_comment = &code[code.trim_end().len()..];
+                    let extra = split_first_bash_token(after_open.trim()).1.trim();
+                    lines[i] = if extra.is_empty() {
+                        format!("{prefix}'{normalized}'{ws_before_comment}{comment}")
+                    } else {
+                        format!("{prefix}'{normalized}' {extra}{ws_before_comment}{comment}")
+                    };
+                } else if entry_idx == end_j {
+                    let orig = &lines[entry_idx];
+                    let c = strip_bash_comment(orig);
+                    let entry_indent_len = orig.len() - orig.trim_start().len();
+                    let entry_indent = &orig[..entry_indent_len];
+                    let close_pos = find_close_paren(c).unwrap_or(c.len());
+                    let before_close = c[..close_pos].trim();
+                    let tail = &orig[close_pos..];
+                    let extra = split_first_bash_token(before_close).1.trim();
+                    lines[entry_idx] = if extra.is_empty() {
+                        format!("{entry_indent}'{normalized}'{tail}")
+                    } else {
+                        format!("{entry_indent}'{normalized}' {extra}{tail}")
+                    };
+                } else {
+                    let orig = &lines[entry_idx];
+                    let c = strip_bash_comment(orig);
+                    let comment = &orig[c.len()..];
+                    let entry_indent_len = orig.len() - orig.trim_start().len();
+                    let entry_indent = &orig[..entry_indent_len];
+                    let ws_before_comment = &c[c.trim_end().len()..];
+                    let extra = split_first_bash_token(c.trim()).1.trim();
+                    lines[entry_idx] = if extra.is_empty() {
+                        format!("{entry_indent}'{normalized}'{ws_before_comment}{comment}")
+                    } else {
+                        format!("{entry_indent}'{normalized}' {extra}{ws_before_comment}{comment}")
+                    };
+                }
+                replaced_count += 1;
+            }
+            for (start, end, repl) in single_line_edits.into_iter().rev() {
+                lines[i].replace_range(start..end, &repl);
+            }
+            // Also inspect any statements after the closing `)` on `end_j`.
+            let end_orig = lines[end_j].clone();
+            let end_code = strip_bash_comment(&end_orig);
+            if let Some(close_pos) = find_close_paren(end_code) {
+                let tail_offset = close_pos + 1;
+                let tail_code = &end_code[tail_offset..];
+                let mut tail_edits: Vec<(usize, usize, String)> = Vec::new();
+                for (seg_start, seg_end) in split_bash_statements(tail_code) {
+                    let seg = &tail_code[seg_start..seg_end];
+                    let trimmed = seg.trim_start();
+                    if !trimmed.starts_with("sha256sums=(") {
+                        continue;
+                    }
+                    let stmt_start = tail_offset + seg_start + (seg.len() - trimmed.len());
+                    let seg_open_end = stmt_start + "sha256sums=(".len();
+                    let seg_after_open = &end_code[seg_open_end..tail_offset + seg_end];
+                    if let Some(close_rel) = find_close_paren(seg_after_open) {
+                        let inside = seg_after_open[..close_rel].trim();
+                        if !inside.is_empty() {
+                            let extra = split_first_bash_token(inside).1.trim();
+                            let repl = if extra.is_empty() {
+                                format!("'{normalized}'")
+                            } else {
+                                format!("'{normalized}' {extra}")
+                            };
+                            tail_edits.push((seg_open_end, seg_open_end + close_rel, repl));
+                            replaced_count += 1;
+                        }
+                    }
+                }
+                for (start, end, repl) in tail_edits.into_iter().rev() {
+                    lines[end_j].replace_range(start..end, &repl);
+                }
+            }
+            i = end_j + 1;
+            continue;
         }
-        i = end_j + 1;
+
+        for (start, end, repl) in single_line_edits.into_iter().rev() {
+            lines[i].replace_range(start..end, &repl);
+        }
+        i += 1;
     }
 
     match replaced_count {
@@ -660,7 +726,7 @@ fn split_first_bash_token(s: &str) -> (&str, &str) {
         match b {
             b'\'' => in_sq = true,
             b'"' => in_dq = true,
-            b' ' | b'\t' => return (&s[..i], &s[i..]),
+            b' ' | b'\t' | b'&' | b'|' | b';' => return (&s[..i], &s[i..]),
             _ => {}
         }
         i += 1;
@@ -813,8 +879,19 @@ fi
     #[test]
     fn strip_bash_comment_handles_word_delimiters_and_preserves_param_len() {
         assert_eq!(strip_bash_comment("sha256sums=(# comment"), "sha256sums=(");
-        assert_eq!(strip_bash_comment("build() {# comment"), "build() {");
-        assert!(is_top_level_func_start("build() {# comment"));
+        assert_eq!(
+            strip_bash_comment("build() {# comment"),
+            "build() {# comment"
+        );
+        assert!(!is_top_level_func_start("build() {# comment"));
+        assert_eq!(strip_bash_comment("build() { # comment"), "build() { ");
+        assert!(is_top_level_func_start("build() { # comment"));
+        assert_eq!(strip_bash_comment("echo {#foo"), "echo {#foo");
+        assert_eq!(strip_bash_comment("echo ${#arr[@]}"), "echo ${#arr[@]}");
+        assert_eq!(
+            strip_bash_comment("echo ${#arr[@]} # len"),
+            "echo ${#arr[@]} "
+        );
         assert_eq!(strip_bash_comment("echo ${#var} # tail"), "echo ${#var} ");
         assert_eq!(strip_bash_comment("echo ${#var}"), "echo ${#var}");
 
@@ -847,7 +924,8 @@ fi
     #[test]
     fn r4_04_is_top_level_func_start_supports_function_keyword_without_parens() {
         assert!(is_top_level_func_start("function build {"));
-        assert!(is_top_level_func_start("function build{ # comment"));
+        assert!(!is_top_level_func_start("function build{ # comment"));
+        assert!(is_top_level_func_start("function build { # comment"));
         assert!(is_top_level_func_start("function\tpackage_ucc-rusted {"));
         assert!(is_top_level_func_start("function build() {"));
         assert!(!is_top_level_func_start("  function build {"));
@@ -907,6 +985,82 @@ fi
         assert!(
             err.contains("`bash -n` syntax check failed"),
             "expected bash syntax error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn r4_01_pass2_handles_multi_statement_sha256sums_lines() {
+        // Duplicate sha256sums on the same line must be detected and rejected.
+        let dup_same_line = "pkgver=1.2.0\nsha256sums=('SKIP'); sha256sums=('SKIP')\n";
+        let err = rewrite_pkgbuild_sha256(dup_same_line, SAMPLE_HASH_A)
+            .expect_err("duplicate sha256sums on same line must fail");
+        assert!(err.contains("Found 2"), "unexpected error: {err}");
+
+        // `source=(...); sha256sums=('SKIP')` on a single line must rewrite sha256sums while preserving source.
+        let source_and_sha =
+            "pkgver=1.2.0\nsource=('ucc-1.2.0.tar.gz'); sha256sums=('SKIP') # keep\n";
+        let out = rewrite_pkgbuild_sha256(source_and_sha, SAMPLE_HASH_A)
+            .expect("source + sha256sums on same line must succeed");
+        assert_eq!(
+            out,
+            format!("pkgver=1.2.0\nsource=('ucc-1.2.0.tar.gz'); sha256sums=('{SAMPLE_HASH_A}') # keep\n")
+        );
+
+        // Empty sha256sums=() followed by non-empty sha256sums=('SKIP') on the same line.
+        let empty_then_skip = "pkgver=1.2.0\nsha256sums=(); sha256sums=('SKIP')\n";
+        let out2 = rewrite_pkgbuild_sha256(empty_then_skip, SAMPLE_HASH_B)
+            .expect("empty then non-empty sha256sums must succeed");
+        assert_eq!(
+            out2,
+            format!("pkgver=1.2.0\nsha256sums=(); sha256sums=('{SAMPLE_HASH_B}')\n")
+        );
+
+        // Multi-line sha256sums=(...) starting after `source=(...);`.
+        let multi_after_source = "pkgver=1.2.0\nsource=('a.tar.gz'); sha256sums=(\n  'SKIP'\n)\n";
+        let out3 = rewrite_pkgbuild_sha256(multi_after_source, SAMPLE_HASH_A)
+            .expect("multiline sha256sums after source must succeed");
+        assert_eq!(
+            out3,
+            format!("pkgver=1.2.0\nsource=('a.tar.gz'); sha256sums=(\n  '{SAMPLE_HASH_A}'\n)\n")
+        );
+
+        // Multi-line sha256sums followed by another sha256sums on closing line must fail.
+        let multi_dup = "pkgver=1.2.0\nsha256sums=(\n  'SKIP'\n); sha256sums=('SKIP')\n";
+        let err2 = rewrite_pkgbuild_sha256(multi_dup, SAMPLE_HASH_A)
+            .expect_err("multiline + trailing sha256sums must fail");
+        assert!(err2.contains("Found 2"), "unexpected error: {err2}");
+    }
+
+    #[test]
+    fn r4_02_pass1_preserves_trailing_tokens_and_commands_after_release_sha256() {
+        let with_space_assign =
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000' pkgrel=1\nsha256sums=(\"$_release_sha256\")\n";
+        let out = rewrite_pkgbuild_sha256(with_space_assign, SAMPLE_HASH_A)
+            .expect("space-separated trailing assignment must be preserved");
+        assert_eq!(
+            out,
+            format!(
+                "_release_sha256='{SAMPLE_HASH_A}' pkgrel=1\nsha256sums=(\"$_release_sha256\")\n"
+            )
+        );
+
+        let with_and_cmd =
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000' && pkgrel=1\nsha256sums=(\"$_release_sha256\")\n";
+        let out2 = rewrite_pkgbuild_sha256(with_and_cmd, SAMPLE_HASH_B)
+            .expect("&& trailing command must be preserved");
+        assert_eq!(
+            out2,
+            format!("_release_sha256='{SAMPLE_HASH_B}' && pkgrel=1\nsha256sums=(\"$_release_sha256\")\n")
+        );
+
+        let with_tight_and = "_release_sha256='old'&&pkgrel=1\nsha256sums=(\"$_release_sha256\")\n";
+        let out3 = rewrite_pkgbuild_sha256(with_tight_and, SAMPLE_HASH_A)
+            .expect("unspaced && trailing command must be preserved");
+        assert_eq!(
+            out3,
+            format!(
+                "_release_sha256='{SAMPLE_HASH_A}'&&pkgrel=1\nsha256sums=(\"$_release_sha256\")\n"
+            )
         );
     }
 }

@@ -167,13 +167,12 @@ struct UccdFacade {}
         "expected fail-closed parse violation, got: {bad_violations:?}"
     );
 
-    // 2. Named struct exercising `find_field_colon` with `->`, `()`, `[]`, `<>`, `{}`, `::`,
-    //    a field with no `:` (skipped), and a field with empty type after `:` (skipped).
+    // 2. Named struct exercising `find_field_colon` with restricted visibility `pub(in ...::...)`
+    //    containing `()` and `::` before the field's `:`, plus a non-lock callback field with `->` and `[]`.
     let src_field_colon = r#"
 pub struct UccdFacade {
-    foo(a)[b]<c>{d} -> bar::baz : std::sync::Mutex<u8>,
-    missing_colon_field,
-    empty_type_field: ,
+    pub(in crate::foo::bar) lock_field: std::sync::Mutex<u8>,
+    pub(crate) callback: fn(u8) -> [u8; 2],
 }
 "#;
     let violations = check_uccd_facade_struct("crates/uccd/src/colon.rs", src_field_colon)
@@ -183,19 +182,46 @@ pub struct UccdFacade {
         1,
         "expected single Mutex violation, got: {violations:?}"
     );
+    assert!(
+        violations
+            .iter()
+            .all(|v| !v.contains("failed parsing Rust source")
+                && !v.contains("failed to parse")
+                && !v.contains("parse error")),
+        "valid Rust fixture must not trigger a parse error, got: {violations:?}"
+    );
+    assert!(
+        violations[0].contains("`UccdFacade` contains forbidden business lock field")
+            && violations[0].contains("lock_field")
+            && violations[0].contains("std::sync::Mutex<u8>"),
+        "expected forbidden business lock field violation for lock_field, got: {violations:?}"
+    );
 
-    // 3. Tuple struct exercising nested parens in `pub((in super))` in `strip_leading_visibility`,
-    //    plus unclosed generic parameter list.
+    // 3. Tuple struct exercising `pub(in super)` restricted visibility in `strip_leading_visibility`.
     let src_tuple_vis = r#"
 pub struct UccdFacade(
-    pub((in super)) std::sync::Mutex<u8>,
+    pub(in super) std::sync::Mutex<u8>,
 );
 "#;
     let violations = check_uccd_facade_struct("crates/uccd/src/vis.rs", src_tuple_vis)
         .expect("tuple UccdFacade should be detected");
+    assert_eq!(
+        violations.len(),
+        1,
+        "expected single Mutex violation inside pub(in super), got: {violations:?}"
+    );
     assert!(
-        !violations.is_empty(),
-        "expected Mutex violation inside pub((in super))"
+        violations
+            .iter()
+            .all(|v| !v.contains("failed parsing Rust source")
+                && !v.contains("failed to parse")
+                && !v.contains("parse error")),
+        "valid Rust fixture must not trigger a parse error, got: {violations:?}"
+    );
+    assert!(
+        violations[0].contains("`UccdFacade` contains forbidden business lock field")
+            && violations[0].contains("std::sync::Mutex<u8>"),
+        "expected forbidden business lock field violation inside pub(in super), got: {violations:?}"
     );
 
     // Unclosed generic `<` on UccdFacade must fail closed with a syn parse violation.
@@ -469,7 +495,7 @@ fn phase3_check_tools_attributes_toml_escapes_targets_and_traceability_subtables
             "component = \"uccd\"\n",
             "unknown_field = \"ignored\"\n",
             "acceptance_tests = [\"t\\\"1\", \"t\\\\2\", \"t\\n3\"]\n",
-            "evidence = [\"ev1\" \"missing_comma\"]\n",
+            "evidence = [\"ev1\", \"ev2\"]\n",
             "[[requirement.sub]]\n",
             "id = \"SUB-IGNORED\"\n",
             "[requirement.meta]\n",
@@ -481,8 +507,8 @@ fn phase3_check_tools_attributes_toml_escapes_targets_and_traceability_subtables
             "release = \"1.2.0\"\n",
             "status = \"open\"\n",
             "component = \"uccd\"\n",
-            "acceptance_tests = [\"unclosed]\n",
-            "evidence = ['unclosed_single]\n",
+            "acceptance_tests = [\"closed\"]\n",
+            "evidence = ['closed_single']\n",
         ),
     )
     .unwrap();
@@ -505,12 +531,9 @@ fn phase3_check_tools_attributes_toml_escapes_targets_and_traceability_subtables
             "[workspace]\n",
             "members = [\"c_attrs\", \"c_valid\"]\n",
             "[workspace.lints.clippy]\n",
-            "disallowed_types = { level = \"deny\", priority = \"bad_prio\", bare_entry }\n",
+            "disallowed_types = { level = \"deny\", priority = \"bad_prio\" }\n",
             "style = { level = \"warn\", priority = 2 }\n",
-            "style.priority = 3\n",
-            "all.priority = \n",
-            "unterminated = [\n",
-            "  \"a\"\n",
+            "all.priority = -1\n",
         ),
     )
     .unwrap();
@@ -521,7 +544,6 @@ fn phase3_check_tools_attributes_toml_escapes_targets_and_traceability_subtables
             "  { path = \"std::collections::HashMap\", reason = \"a\\\"b\\\\c\\nd\" },\n",
             "  { path = \"std::collections::HashSet\", nested = [\"x\"] },\n",
             "]\n",
-            "extra-unclosed = [\"x\"\n",
             "bad-non-array = \"nope\"\n",
         ),
     )
@@ -566,7 +588,6 @@ fn phase3_check_tools_attributes_toml_escapes_targets_and_traceability_subtables
     fs::write(
         tools.join("c_valid/Cargo.toml"),
         concat!(
-            "bare_line_without_equals\n",
             "[package]\n",
             "name = \"c_valid\"\n",
             "[lints]\n",

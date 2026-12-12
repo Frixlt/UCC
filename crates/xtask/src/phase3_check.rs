@@ -18,12 +18,15 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use toml_edit::{
+    Document as TomlDocument, Item as TomlItem, TableLike as TomlTableLike, Value as TomlValue,
+};
+
 use crate::arch_check::{
     self, check_dir_not_symlink, check_file_not_symlink, check_path_no_symlinks,
-    collect_all_rs_files, combine_multiline_toml_statements, load_workspace_inventory,
-    preprocess_rust_source, run_semantic_clippy_check,
-    run_semantic_clippy_check_with_preloaded_inventory, split_once_outside_quotes,
-    split_toml_key_segments, WorkspaceInventory,
+    collect_all_rs_files, load_workspace_inventory, preprocess_rust_source,
+    run_semantic_clippy_check, run_semantic_clippy_check_with_preloaded_inventory,
+    WorkspaceInventory,
 };
 
 const MAX_DAEMON_CORE_NON_TEST_LOC: usize = 800;
@@ -1343,7 +1346,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
     // declared in root `Cargo.toml`, `crates/uccd/Cargo.toml`, or sibling manifests.
     let mut crate_ident_aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut pkg_to_dir_ident: BTreeMap<String, String> = BTreeMap::new();
-    let mut manifest_contents: Vec<String> = Vec::new();
+    let mut manifest_contents: Vec<(String, String)> = Vec::new();
     let mut root_manifest_content: Option<String> = None;
 
     match check_path_no_symlinks(repo_root, "Cargo.toml") {
@@ -1361,7 +1364,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
         Ok(Some(m)) if m.is_file() => {
             match crate::read_regular_to_string_nofollow(&repo_root.join("crates/uccd/Cargo.toml"))
             {
-                Ok(c) => manifest_contents.push(c),
+                Ok(c) => manifest_contents.push(("crates/uccd/Cargo.toml".to_string(), c)),
                 Err(err) => violations.push(format!("crates/uccd/Cargo.toml: {err}")),
             }
         }
@@ -1383,28 +1386,33 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
         match check_path_no_symlinks(repo_root, &manifest_rel) {
             Ok(Some(m)) if m.is_file() => {
                 match crate::read_regular_to_string_nofollow(&repo_root.join(&manifest_rel)) {
-                    Ok(content) => {
-                        for (path, val) in parse_toml_leaf_entries(&content) {
-                            if path.len() == 2
-                                && matches!(path[0].as_str(), "package" | "lib")
-                                && path[1] == "name"
-                            {
-                                if let Some(s) = parse_toml_string_literal(val.trim()) {
+                    Ok(content) => match TomlDocument::parse(content.as_str()) {
+                        Ok(doc) => {
+                            for section in ["package", "lib"] {
+                                if let Some(s) = doc
+                                    .get(section)
+                                    .and_then(|i| i.as_table_like())
+                                    .and_then(|t| t.get("name"))
+                                    .and_then(|v| v.as_str())
+                                {
                                     let norm = s.replace('-', "_");
                                     if !norm.is_empty() {
                                         crate_ident_aliases
                                             .entry(dir_ident.clone())
                                             .or_default()
                                             .insert(norm.clone());
-                                        if path[0] == "package" {
+                                        if section == "package" {
                                             pkg_to_dir_ident.insert(norm, dir_ident.clone());
                                         }
                                     }
                                 }
                             }
+                            manifest_contents.push((manifest_rel, content));
                         }
-                        manifest_contents.push(content);
-                    }
+                        Err(err) => {
+                            violations.push(format!("{manifest_rel}: TOML parse error: {err}"));
+                        }
+                    },
                     Err(err) => violations.push(format!("{manifest_rel}: {err}")),
                 }
             }
@@ -1416,63 +1424,59 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
     // Collect `[workspace.dependencies]` package renames from root `Cargo.toml`.
     let mut ws_dep_pkg_map: BTreeMap<String, String> = BTreeMap::new();
     if let Some(root_toml) = &root_manifest_content {
-        for (path, val) in parse_toml_leaf_entries(root_toml) {
-            if path.len() == 4
-                && path[0] == "workspace"
-                && path[1] == "dependencies"
-                && path[3] == "package"
-            {
-                if let Some(pkg) = parse_toml_string_literal(val.trim()) {
-                    let ws_alias = path[2].replace('-', "_");
-                    let pkg_ident = pkg.replace('-', "_");
-                    if !ws_alias.is_empty() && !pkg_ident.is_empty() {
-                        ws_dep_pkg_map.insert(ws_alias.clone(), pkg_ident.clone());
-                        if let Some(dir_ident) = pkg_to_dir_ident.get(&pkg_ident) {
-                            crate_ident_aliases
-                                .entry(dir_ident.clone())
-                                .or_default()
-                                .insert(ws_alias);
+        match TomlDocument::parse(root_toml.as_str()) {
+            Ok(doc) => {
+                if let Some(deps) = doc
+                    .get("workspace")
+                    .and_then(|i| i.as_table_like())
+                    .and_then(|w| w.get("dependencies"))
+                    .and_then(|d| d.as_table_like())
+                {
+                    for (raw_alias, item) in deps.iter() {
+                        if let Some(pkg) = item
+                            .as_table_like()
+                            .and_then(|t| t.get("package"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let ws_alias = raw_alias.replace('-', "_");
+                            let pkg_ident = pkg.replace('-', "_");
+                            if !ws_alias.is_empty() && !pkg_ident.is_empty() {
+                                ws_dep_pkg_map.insert(ws_alias.clone(), pkg_ident.clone());
+                                if let Some(dir_ident) = pkg_to_dir_ident.get(&pkg_ident) {
+                                    crate_ident_aliases
+                                        .entry(dir_ident.clone())
+                                        .or_default()
+                                        .insert(ws_alias);
+                                }
+                            }
                         }
                     }
                 }
             }
+            Err(err) => violations.push(format!("Cargo.toml: TOML parse error: {err}")),
         }
     }
 
-    let is_dep_section = |s: &str| {
-        matches!(
-            s,
-            "dependencies" | "dev-dependencies" | "build-dependencies"
-        )
-    };
-    for content in &manifest_contents {
-        for (path, val) in parse_toml_leaf_entries(content) {
-            // Match `[<dep-section>, <alias>, <field>]` or `["target", <cfg>, <dep-section>, <alias>, <field>]`.
-            let dep_triplet: Option<(&str, &str)> = if path.len() == 3 && is_dep_section(&path[0]) {
-                Some((path[1].as_str(), path[2].as_str()))
-            } else if path.len() == 5 && path[0] == "target" && is_dep_section(&path[2]) {
-                Some((path[3].as_str(), path[4].as_str()))
-            } else {
-                None
-            };
-            let Some((raw_alias, field)) = dep_triplet else {
-                continue;
-            };
+    let dep_sections = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let mut process_dep_table = |deps: &dyn TomlTableLike| {
+        for (raw_alias, item) in deps.iter() {
             let alias = raw_alias.replace('-', "_");
             if alias.is_empty() {
                 continue;
             }
-            if field == "package" {
-                if let Some(pkg) = parse_toml_string_literal(val.trim()) {
-                    let pkg_ident = pkg.replace('-', "_");
-                    if let Some(dir_ident) = pkg_to_dir_ident.get(&pkg_ident) {
-                        crate_ident_aliases
-                            .entry(dir_ident.clone())
-                            .or_default()
-                            .insert(alias);
-                    }
+            let Some(tbl) = item.as_table_like() else {
+                continue;
+            };
+            if let Some(pkg) = tbl.get("package").and_then(|v| v.as_str()) {
+                let pkg_ident = pkg.replace('-', "_");
+                if let Some(dir_ident) = pkg_to_dir_ident.get(&pkg_ident) {
+                    crate_ident_aliases
+                        .entry(dir_ident.clone())
+                        .or_default()
+                        .insert(alias.clone());
                 }
-            } else if field == "workspace" && val.trim() == "true" {
+            }
+            if tbl.get("workspace").and_then(|v| v.as_bool()) == Some(true) {
                 if let Some(pkg_ident) = ws_dep_pkg_map.get(&alias) {
                     if let Some(dir_ident) = pkg_to_dir_ident.get(pkg_ident) {
                         crate_ident_aliases
@@ -1482,6 +1486,30 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                     }
                 }
             }
+        }
+    };
+    for (manifest_rel, content) in &manifest_contents {
+        match TomlDocument::parse(content.as_str()) {
+            Ok(doc) => {
+                for sec in dep_sections {
+                    if let Some(tbl) = doc.get(sec).and_then(|i| i.as_table_like()) {
+                        process_dep_table(tbl);
+                    }
+                }
+                if let Some(targets) = doc.get("target").and_then(|i| i.as_table_like()) {
+                    for (_, cfg_item) in targets.iter() {
+                        if let Some(cfg_tbl) = cfg_item.as_table_like() {
+                            for sec in dep_sections {
+                                if let Some(tbl) = cfg_tbl.get(sec).and_then(|i| i.as_table_like())
+                                {
+                                    process_dep_table(tbl);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => violations.push(format!("{manifest_rel}: TOML parse error: {err}")),
         }
     }
 
@@ -1921,7 +1949,8 @@ fn count_ident_occurrences(code: &str, ident: &str) -> usize {
     count
 }
 
-fn parse_traceability_v1_2_0(content: &str) -> TraceabilityReleaseSummary {
+fn parse_traceability_v1_2_0(content: &str) -> Result<TraceabilityReleaseSummary, String> {
+    let doc = TomlDocument::parse(content).map_err(|err| format!("TOML parse error: {err}"))?;
     let mut summary = TraceabilityReleaseSummary {
         release: "1.2.0",
         total: 0,
@@ -1930,71 +1959,39 @@ fn parse_traceability_v1_2_0(content: &str) -> TraceabilityReleaseSummary {
         other: 0,
     };
 
-    let stmts = combine_multiline_toml_statements(content);
-    let mut in_req = false;
-    let mut in_requirement_subtable = false;
-    let mut cur_release: Option<String> = None;
-    let mut cur_status: Option<String> = None;
-
-    let flush = |summary: &mut TraceabilityReleaseSummary,
-                 rel: &mut Option<String>,
-                 st: &mut Option<String>| {
-        if rel.as_deref() == Some("1.2.0") {
+    let mut record = |tbl: &dyn TomlTableLike| {
+        if tbl.get("release").and_then(|v| v.as_str()) == Some("1.2.0") {
             summary.total += 1;
-            match st.as_deref() {
+            match tbl.get("status").and_then(|v| v.as_str()) {
                 Some("verified") => summary.verified += 1,
                 Some("open") => summary.open += 1,
                 _ => summary.other += 1,
             }
         }
-        *rel = None;
-        *st = None;
     };
 
-    for (_, stmt) in stmts {
-        if let Some(inner) = stmt.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
-            let segs = split_toml_key_segments(inner);
-            if segs.len() > 1 && segs[0] == "requirement" && in_req {
-                in_requirement_subtable = true;
-                continue;
+    match doc.get("requirement") {
+        None => {}
+        Some(TomlItem::ArrayOfTables(aot)) => {
+            for tbl in aot.iter() {
+                record(tbl);
             }
-            if in_req {
-                flush(&mut summary, &mut cur_release, &mut cur_status);
-                in_req = false;
-            }
-            in_requirement_subtable = false;
-            if segs.len() == 1 && segs[0] == "requirement" {
-                in_req = true;
-            }
-            continue;
         }
-        if stmt.starts_with('[') && stmt.ends_with(']') {
-            let segs = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
-            if segs.len() > 1 && segs[0] == "requirement" && in_req {
-                in_requirement_subtable = true;
-                continue;
+        Some(TomlItem::Value(TomlValue::Array(arr))) => {
+            for elem in arr.iter() {
+                if let Some(tbl) = elem.as_inline_table() {
+                    record(tbl);
+                } else {
+                    return Err("`requirement` array elements must be tables".to_string());
+                }
             }
-            if in_req {
-                flush(&mut summary, &mut cur_release, &mut cur_status);
-                in_req = false;
-            }
-            in_requirement_subtable = false;
-            continue;
         }
-        if !in_req || in_requirement_subtable {
-            continue;
+        Some(_) => {
+            return Err("`requirement` must be an array of tables (`[[requirement]]`)".to_string());
         }
-        if let Some(v) = parse_toml_string_field_full(&stmt, "release") {
-            cur_release = Some(v);
-        } else if let Some(v) = parse_toml_string_field_full(&stmt, "status") {
-            cur_status = Some(v);
-        }
-    }
-    if in_req {
-        flush(&mut summary, &mut cur_release, &mut cur_status);
     }
 
-    summary
+    Ok(summary)
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -2644,7 +2641,19 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
         match check_path_no_symlinks(repo_root, REQUIREMENTS_TRACEABILITY_REL_PATH) {
             Ok(Some(meta)) if meta.is_file() => {
                 match crate::read_regular_to_string_nofollow(&traceability_path) {
-                    Ok(content) => parse_traceability_v1_2_0(&content),
+                    Ok(content) => match parse_traceability_v1_2_0(&content) {
+                        Ok(summary) => summary,
+                        Err(err) => {
+                            errors.push(format!("{REQUIREMENTS_TRACEABILITY_REL_PATH}: {err}"));
+                            TraceabilityReleaseSummary {
+                                release: "1.2.0",
+                                total: 0,
+                                verified: 0,
+                                open: 0,
+                                other: 0,
+                            }
+                        }
+                    },
                     Err(err) => {
                         errors.push(format!("{REQUIREMENTS_TRACEABILITY_REL_PATH}: {err}"));
                         TraceabilityReleaseSummary {
@@ -2729,93 +2738,33 @@ fn has_allow_disallowed_types(cleaned: &str) -> bool {
     scan_tools_hygiene_tokens(cleaned).1
 }
 
-fn strip_toml_int_underscores(digits: &str, radix: u32) -> Option<String> {
-    if digits.is_empty()
-        || digits.starts_with('_')
-        || digits.ends_with('_')
-        || digits.contains("__")
-    {
-        return None;
+fn toml_lint_level_is_deny(item: &TomlItem) -> bool {
+    if let Some(val) = item.as_str() {
+        return matches!(val, "deny" | "forbid");
     }
-    if !digits.chars().all(|c| c == '_' || c.is_digit(radix)) {
-        return None;
-    }
-    Some(digits.replace('_', ""))
-}
-
-fn parse_toml_i64(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        let clean = strip_toml_int_underscores(hex, 16)?;
-        return i64::from_str_radix(&clean, 16).ok();
-    }
-    if let Some(oct) = trimmed
-        .strip_prefix("0o")
-        .or_else(|| trimmed.strip_prefix("0O"))
-    {
-        let clean = strip_toml_int_underscores(oct, 8)?;
-        return i64::from_str_radix(&clean, 8).ok();
-    }
-    if let Some(bin) = trimmed
-        .strip_prefix("0b")
-        .or_else(|| trimmed.strip_prefix("0B"))
-    {
-        let clean = strip_toml_int_underscores(bin, 2)?;
-        return i64::from_str_radix(&clean, 2).ok();
-    }
-    let (neg, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = trimmed.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, trimmed)
-    };
-    let clean = strip_toml_int_underscores(digits, 10)?;
-    if neg {
-        format!("-{clean}").parse::<i64>().ok()
-    } else {
-        clean.parse::<i64>().ok()
-    }
-}
-
-fn toml_lint_value_is_deny(rhs: &str) -> bool {
-    let rhs = rhs.trim();
-    if parse_toml_string_literal(rhs).is_some_and(|val| matches!(val.as_str(), "deny" | "forbid")) {
-        return true;
-    }
-    if let Some(inline_body) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-        return split_toml_top_level_commas(inline_body)
-            .into_iter()
-            .any(|field| {
-                parse_toml_string_field_full(field.trim(), "level")
-                    .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid"))
-            });
+    if let Some(tbl) = item.as_table_like() {
+        return tbl
+            .get("level")
+            .and_then(|v| v.as_str())
+            .is_some_and(|val| matches!(val, "deny" | "forbid"));
     }
     false
 }
 
-fn toml_lint_priority(rhs: &str) -> Result<i64, String> {
-    let rhs = rhs.trim();
-    let Some(inline_body) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+fn toml_lint_item_priority(item: &TomlItem) -> Result<i64, String> {
+    let Some(tbl) = item.as_table_like() else {
         return Ok(0);
     };
-    for field in split_toml_top_level_commas(inline_body) {
-        let Some((k, v)) = split_once_outside_quotes(field.trim(), '=') else {
-            continue;
-        };
-        let segs = split_toml_key_segments(k);
-        if segs.len() == 1 && segs[0] == "priority" {
-            return parse_toml_i64(v)
-                .ok_or_else(|| format!("invalid integer `priority` value `{}`", v.trim()));
-        }
-    }
-    Ok(0)
+    let Some(prio_item) = tbl.get("priority") else {
+        return Ok(0);
+    };
+    prio_item.as_integer().ok_or_else(|| {
+        let desc = prio_item
+            .as_str()
+            .map(|s| format!("\"{s}\""))
+            .unwrap_or_else(|| prio_item.type_name().to_string());
+        format!("invalid integer `priority` value `{desc}`")
+    })
 }
 
 /// Checks `tools/Cargo.toml` for `[workspace.lints.clippy]` `disallowed_types = "deny"`
@@ -2836,366 +2785,126 @@ fn check_tools_workspace_cargo_toml(
             return (Vec::new(), false);
         }
     };
-    let mut section_segs: Vec<String> = Vec::new();
+    let doc = match TomlDocument::parse(content.as_str()) {
+        Ok(d) => d,
+        Err(err) => {
+            violations.push(format!(
+                "tools/Cargo.toml: Failed to parse as valid TOML (TOML parse error): {err}"
+            ));
+            return (Vec::new(), false);
+        }
+    };
+
+    let has_root_package = doc.get("package").is_some();
+    let mut members = Vec::new();
     let mut has_deny = false;
-    let mut disallowed_types_prio: i64 = 0;
+    let mut disallowed_types_prio: Option<i64> = None;
     let mut clippy_all_non_deny = false;
     let mut clippy_all_prio: i64 = 0;
     let mut clippy_style_non_deny = false;
     let mut clippy_style_prio: i64 = 0;
-    let mut members = Vec::new();
-    let mut has_root_package = false;
-    for (line_no, stmt) in combine_multiline_toml_statements(&content) {
-        if stmt.starts_with('[') && stmt.ends_with(']') {
-            if stmt.starts_with("[[") && stmt.ends_with("]]") {
-                section_segs = vec!["[[".to_string()];
-            } else {
-                let parsed = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
-                section_segs = if parsed.is_empty() {
-                    vec!["[invalid]".to_string()]
-                } else {
-                    parsed
-                };
-                if section_segs.first().map(String::as_str) == Some("package") {
-                    has_root_package = true;
-                }
-            }
-            continue;
-        }
-        let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') else {
-            continue;
-        };
-        let lhs_segs = split_toml_key_segments(lhs);
-        if lhs_segs.is_empty() {
-            continue;
-        }
-        let mut full_segs = section_segs.clone();
-        full_segs.extend(lhs_segs);
-        if full_segs.first().map(String::as_str) == Some("package") {
-            has_root_package = true;
-        }
-        // Expand inline tables under `[workspace]` and `[workspace.lints]` into flattened
-        // `(full_segs, rhs)` entries so `lints = { clippy = { ... } }` and `workspace = { ... }`
-        // go through the exact same validation arms as dotted/table forms (R4-56-P3-1).
-        let mut expanded_entries: Vec<(Vec<String>, String)> = Vec::new();
-        let mut queue: Vec<(Vec<String>, String)> = vec![(full_segs, rhs.trim().to_string())];
-        while let Some((segs, val)) = queue.pop() {
-            let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-            if matches!(refs.as_slice(), ["workspace"] | ["workspace", "lints"]) {
-                if let Some(body) = val.strip_prefix('{').and_then(|b| b.strip_suffix('}')) {
-                    for entry in split_toml_top_level_commas(body) {
-                        if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
-                            let ek_segs = split_toml_key_segments(ek);
-                            if ek_segs.is_empty() {
-                                continue;
-                            }
-                            let mut child = segs.clone();
-                            child.extend(ek_segs);
-                            queue.push((child, ev.trim().to_string()));
-                        }
-                    }
-                    continue;
-                }
-            }
-            expanded_entries.push((segs, val));
-        }
-        for (full_segs, rhs_owned) in expanded_entries {
-            let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
-            let rhs = rhs_owned.as_str();
-            match seg_refs.as_slice() {
-                ["workspace", "members"] => match parse_toml_string_array(rhs) {
-                    Some(parsed) => members = parsed,
-                    None => {
-                        members.clear();
+
+    if let Some(ws) = doc.get("workspace").and_then(|i| i.as_table_like()) {
+        if let Some(members_item) = ws.get("members") {
+            match toml_string_array(members_item) {
+                Some(parsed) => members = parsed,
+                None => {
+                    if let Some(span) = members_item.span() {
+                        let line_no = byte_offset_to_line(&content, span.start);
                         violations.push(format!(
                             "tools/Cargo.toml:{line_no}: [workspace] members must be a valid array of strings"
                         ));
-                    }
-                },
-                ["workspace", "lints", "clippy"] => {
-                    if let Some(inline_body) =
-                        rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
-                    {
-                        for entry in split_toml_top_level_commas(inline_body) {
-                            if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
-                                let ev = ev.trim();
-                                let e_segs = split_toml_key_segments(ek);
-                                let e_refs: Vec<&str> = e_segs.iter().map(String::as_str).collect();
-                                match e_refs.as_slice() {
-                                    ["disallowed_types" | "disallowed-types"] => {
-                                        match toml_lint_priority(ev) {
-                                            Ok(prio) => {
-                                                disallowed_types_prio = prio;
-                                                if prio < 0 {
-                                                    violations.push(
-                                                    "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
-                                                        .to_string(),
-                                                );
-                                                }
-                                            }
-                                            Err(err) => {
-                                                violations.push(format!(
-                                                "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` has {err}"
-                                            ));
-                                            }
-                                        }
-                                        if toml_lint_value_is_deny(ev) {
-                                            has_deny = true;
-                                        } else {
-                                            violations.push(
-                                            "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must be set to `deny` or `forbid` (non-deny level is forbidden)"
-                                                .to_string(),
-                                        );
-                                        }
-                                    }
-                                    ["disallowed_types" | "disallowed-types", "level"] => {
-                                        if parse_toml_string_literal(ev).is_some_and(|val| {
-                                            matches!(val.as_str(), "deny" | "forbid")
-                                        }) {
-                                            has_deny = true;
-                                        } else {
-                                            violations.push(
-                                            "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must be set to `deny` or `forbid` (non-deny level is forbidden)"
-                                                .to_string(),
-                                        );
-                                        }
-                                    }
-                                    ["disallowed_types" | "disallowed-types", "priority"] => {
-                                        if let Some(p) = parse_toml_i64(ev) {
-                                            disallowed_types_prio = p;
-                                            if p < 0 {
-                                                violations.push(
-                                                "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
-                                                    .to_string(),
-                                            );
-                                            }
-                                        } else {
-                                            violations.push(format!(
-                                            "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` has invalid integer `priority` value `{}`",
-                                            ev.trim()
-                                        ));
-                                        }
-                                    }
-                                    [group @ ("all" | "style")] => {
-                                        let is_non_deny = !toml_lint_value_is_deny(ev);
-                                        if is_non_deny {
-                                            if *group == "all" {
-                                                clippy_all_non_deny = true;
-                                            } else {
-                                                clippy_style_non_deny = true;
-                                            }
-                                        }
-                                        match toml_lint_priority(ev) {
-                                            Ok(prio) => {
-                                                if *group == "all" {
-                                                    clippy_all_prio = prio;
-                                                } else {
-                                                    clippy_style_prio = prio;
-                                                }
-                                            }
-                                            Err(err) => {
-                                                violations.push(format!(
-                                                "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` has {err}"
-                                            ));
-                                            }
-                                        }
-                                    }
-                                    [group @ ("all" | "style"), "level"] => {
-                                        let is_non_deny = !parse_toml_string_literal(ev)
-                                            .is_some_and(|val| {
-                                                matches!(val.as_str(), "deny" | "forbid")
-                                            });
-                                        if is_non_deny {
-                                            if *group == "all" {
-                                                clippy_all_non_deny = true;
-                                            } else {
-                                                clippy_style_non_deny = true;
-                                            }
-                                        }
-                                    }
-                                    [group @ ("all" | "style"), "priority"] => {
-                                        if let Some(p) = parse_toml_i64(ev) {
-                                            if *group == "all" {
-                                                clippy_all_prio = p;
-                                            } else {
-                                                clippy_style_prio = p;
-                                            }
-                                        } else {
-                                            violations.push(format!(
-                                            "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` has invalid integer `priority` value `{}`",
-                                            ev.trim()
-                                        ));
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-                ["workspace", "lints", "rust"] => {
-                    if let Some(inline_body) =
-                        rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
-                    {
-                        for entry in split_toml_top_level_commas(inline_body) {
-                            if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
-                                let ev = ev.trim();
-                                let e_segs = split_toml_key_segments(ek);
-                                let e_refs: Vec<&str> = e_segs.iter().map(String::as_str).collect();
-                                match e_refs.as_slice() {
-                                    ["warnings"] if !toml_lint_value_is_deny(ev) => {
-                                        violations.push(
-                                        "tools/Cargo.toml: `[workspace.lints.rust]` `warnings` must not override `disallowed_types` with a non-deny level"
-                                            .to_string(),
-                                    );
-                                    }
-                                    ["warnings", "level"]
-                                        if !parse_toml_string_literal(ev).is_some_and(|val| {
-                                            matches!(val.as_str(), "deny" | "forbid")
-                                        }) =>
-                                    {
-                                        violations.push(
-                                        "tools/Cargo.toml: `[workspace.lints.rust]` `warnings` must not override `disallowed_types` with a non-deny level"
-                                            .to_string(),
-                                    );
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-                ["workspace", "lints", "clippy", "disallowed_types" | "disallowed-types"] => {
-                    match toml_lint_priority(rhs) {
-                        Ok(prio) => {
-                            disallowed_types_prio = prio;
-                            if prio < 0 {
-                                violations.push(
-                                "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
-                                    .to_string(),
-                            );
-                            }
-                        }
-                        Err(err) => {
-                            violations.push(format!(
-                            "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` has {err}"
-                        ));
-                        }
-                    }
-                    if toml_lint_value_is_deny(rhs) {
-                        has_deny = true;
                     } else {
                         violations.push(
-                        "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must be set to `deny` or `forbid` (non-deny level is forbidden)"
-                            .to_string(),
-                    );
-                    }
-                }
-                ["workspace", "lints", "clippy", "disallowed_types" | "disallowed-types", "level"] => {
-                    if parse_toml_string_literal(rhs)
-                        .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid"))
-                    {
-                        has_deny = true;
-                    } else {
-                        violations.push(
-                        "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must be set to `deny` or `forbid` (non-deny level is forbidden)"
-                            .to_string(),
-                    );
-                    }
-                }
-                ["workspace", "lints", "clippy", "disallowed_types" | "disallowed-types", "priority"] => {
-                    if let Some(p) = parse_toml_i64(rhs) {
-                        disallowed_types_prio = p;
-                        if p < 0 {
-                            violations.push(
-                            "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
+                            "tools/Cargo.toml: [workspace] members must be a valid array of strings"
                                 .to_string(),
                         );
-                        }
-                    } else {
-                        violations.push(format!(
-                        "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` has invalid integer `priority` value `{}`",
-                        rhs.trim()
-                    ));
                     }
                 }
-                ["workspace", "lints", "clippy", group @ ("all" | "style")] => {
-                    let is_non_deny = !toml_lint_value_is_deny(rhs);
-                    if is_non_deny {
-                        if *group == "all" {
-                            clippy_all_non_deny = true;
-                        } else {
-                            clippy_style_non_deny = true;
-                        }
-                    }
-                    match toml_lint_priority(rhs) {
-                        Ok(prio) => {
-                            if *group == "all" {
-                                clippy_all_prio = prio;
-                            } else {
-                                clippy_style_prio = prio;
+            }
+        }
+
+        if let Some(lints) = ws.get("lints").and_then(|i| i.as_table_like()) {
+            if let Some(clippy) = lints.get("clippy").and_then(|i| i.as_table_like()) {
+                for key in ["disallowed_types", "disallowed-types"] {
+                    if let Some(item) = clippy.get(key) {
+                        match toml_lint_item_priority(item) {
+                            Ok(prio) => {
+                                disallowed_types_prio =
+                                    Some(disallowed_types_prio.map_or(prio, |cur| cur.min(prio)));
+                                if prio < 0 {
+                                    violations.push(
+                                        "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                violations.push(format!(
+                                    "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` has {err}"
+                                ));
                             }
                         }
-                        Err(err) => {
-                            violations.push(format!(
-                                "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` has {err}"
-                            ));
-                        }
-                    }
-                }
-                ["workspace", "lints", "clippy", group @ ("all" | "style"), "level"] => {
-                    let is_non_deny = !parse_toml_string_literal(rhs)
-                        .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid"));
-                    if is_non_deny {
-                        if *group == "all" {
-                            clippy_all_non_deny = true;
+                        if toml_lint_level_is_deny(item) {
+                            has_deny = true;
                         } else {
-                            clippy_style_non_deny = true;
+                            violations.push(
+                                "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must be set to `deny` or `forbid` (non-deny level is forbidden)"
+                                    .to_string(),
+                            );
                         }
                     }
                 }
-                ["workspace", "lints", "clippy", group @ ("all" | "style"), "priority"] => {
-                    if let Some(p) = parse_toml_i64(rhs) {
-                        if *group == "all" {
-                            clippy_all_prio = p;
-                        } else {
-                            clippy_style_prio = p;
+
+                for group in ["all", "style"] {
+                    if let Some(item) = clippy.get(group) {
+                        let is_non_deny = !toml_lint_level_is_deny(item);
+                        if is_non_deny {
+                            if group == "all" {
+                                clippy_all_non_deny = true;
+                            } else {
+                                clippy_style_non_deny = true;
+                            }
                         }
-                    } else {
-                        violations.push(format!(
-                        "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` has invalid integer `priority` value `{}`",
-                        rhs.trim()
-                    ));
+                        match toml_lint_item_priority(item) {
+                            Ok(prio) => {
+                                if group == "all" {
+                                    clippy_all_prio = prio;
+                                } else {
+                                    clippy_style_prio = prio;
+                                }
+                            }
+                            Err(err) => {
+                                violations.push(format!(
+                                    "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` has {err}"
+                                ));
+                            }
+                        }
                     }
                 }
-                ["workspace", "lints", "rust", "warnings"] => {
-                    if !toml_lint_value_is_deny(rhs) {
+            }
+
+            if let Some(rust_lints) = lints.get("rust").and_then(|i| i.as_table_like()) {
+                if let Some(warnings_item) = rust_lints.get("warnings") {
+                    if !toml_lint_level_is_deny(warnings_item) {
                         violations.push(
-                        "tools/Cargo.toml: `[workspace.lints.rust]` `warnings` must not override `disallowed_types` with a non-deny level"
-                            .to_string(),
-                    );
+                            "tools/Cargo.toml: `[workspace.lints.rust]` `warnings` must not override `disallowed_types` with a non-deny level"
+                                .to_string(),
+                        );
                     }
                 }
-                ["workspace", "lints", "rust", "warnings", "level"]
-                    if !parse_toml_string_literal(rhs)
-                        .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid")) =>
-                {
-                    violations.push(
-                    "tools/Cargo.toml: `[workspace.lints.rust]` `warnings` must not override `disallowed_types` with a non-deny level"
-                        .to_string(),
-                );
-                }
-                _ => {}
             }
         }
     }
-    if clippy_all_non_deny && clippy_all_prio >= disallowed_types_prio {
+
+    let effective_dt_prio = disallowed_types_prio.unwrap_or(0);
+    if clippy_all_non_deny && clippy_all_prio >= effective_dt_prio {
         violations.push(
             "tools/Cargo.toml: `[workspace.lints.clippy]` `all` must not override `disallowed_types` with a non-deny level"
                 .to_string(),
         );
     }
-    if clippy_style_non_deny && clippy_style_prio >= disallowed_types_prio {
+    if clippy_style_non_deny && clippy_style_prio >= effective_dt_prio {
         violations.push(
             "tools/Cargo.toml: `[workspace.lints.clippy]` `style` must not override `disallowed_types` with a non-deny level"
                 .to_string(),
@@ -3208,631 +2917,6 @@ fn check_tools_workspace_cargo_toml(
         );
     }
     (members, has_root_package)
-}
-
-/// Returns the byte length of a TOML 1.0 multiline closing quote run (`3..=5` consecutive
-/// quotes, where `run - 3` leading quotes are literal content and the last 3 close the string).
-fn toml_ml_closing_quote_run(bytes: &[u8], i: usize, q: u8) -> Option<usize> {
-    if i >= bytes.len() || bytes[i] != q {
-        return None;
-    }
-    let mut run = 0usize;
-    while i + run < bytes.len() && bytes[i + run] == q {
-        run += 1;
-    }
-    if run >= 3 {
-        Some(run.min(5))
-    } else {
-        None
-    }
-}
-
-/// Skips a TOML string literal (`"""..."""`, `'''...'''`, `"..."`, or `'...'`) starting at `start`,
-/// returning the byte index immediately after its closing delimiter (or `None` if unterminated).
-fn skip_toml_string(bytes: &[u8], start: usize) -> Option<usize> {
-    let len = bytes.len();
-    if start >= len {
-        return None;
-    }
-    let q = bytes[start];
-    if q != b'"' && q != b'\'' {
-        return None;
-    }
-    if start + 2 < len && bytes[start + 1] == q && bytes[start + 2] == q {
-        let mut i = start + 3;
-        while i < len {
-            if q == b'"' && bytes[i] == b'\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == q {
-                let mut run = 0usize;
-                while i + run < len && bytes[i + run] == q {
-                    run += 1;
-                }
-                if run >= 3 {
-                    return Some(i + run.min(5));
-                }
-                i += run;
-                continue;
-            }
-            i += 1;
-        }
-        return None;
-    }
-    let mut i = start + 1;
-    while i < len {
-        if q == b'"' && bytes[i] == b'\\' && i + 1 < len {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == q {
-            return Some(i + 1);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Decodes TOML 1.0 basic string escape sequences (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`,
-/// `\uXXXX`, `\UXXXXXXXX`, and multiline line-ending backslashes).
-fn decode_toml_basic_escapes(inner: &str, multiline: bool) -> String {
-    let mut out = String::with_capacity(inner.len());
-    let bytes = inner.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            if multiline {
-                let mut ws = i + 1;
-                while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
-                    ws += 1;
-                }
-                if ws < bytes.len() && matches!(bytes[ws], b'\n' | b'\r') {
-                    while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t' | b'\n' | b'\r') {
-                        ws += 1;
-                    }
-                    i = ws;
-                    continue;
-                }
-            }
-            match bytes[i + 1] {
-                b'"' => {
-                    out.push('"');
-                    i += 2;
-                }
-                b'\\' => {
-                    out.push('\\');
-                    i += 2;
-                }
-                b'b' => {
-                    out.push('\u{0008}');
-                    i += 2;
-                }
-                b'f' => {
-                    out.push('\u{000C}');
-                    i += 2;
-                }
-                b'n' => {
-                    out.push('\n');
-                    i += 2;
-                }
-                b'r' => {
-                    out.push('\r');
-                    i += 2;
-                }
-                b't' => {
-                    out.push('\t');
-                    i += 2;
-                }
-                b'u' if i + 6 <= bytes.len() => {
-                    if let Some(ch) = inner
-                        .get(i + 2..i + 6)
-                        .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                        .and_then(char::from_u32)
-                    {
-                        out.push(ch);
-                        i += 6;
-                    } else {
-                        out.push('u');
-                        i += 2;
-                    }
-                }
-                b'U' if i + 10 <= bytes.len() => {
-                    if let Some(ch) = inner
-                        .get(i + 2..i + 10)
-                        .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                        .and_then(char::from_u32)
-                    {
-                        out.push(ch);
-                        i += 10;
-                    } else {
-                        out.push('U');
-                        i += 2;
-                    }
-                }
-                _ => {
-                    let ch = inner[i + 1..].chars().next().unwrap_or(' ');
-                    out.push(ch);
-                    i += 1 + ch.len_utf8();
-                }
-            }
-        } else {
-            let ch = inner[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-/// Splits a TOML array or inline-table body on top-level commas outside strings,
-/// brackets, and braces.
-fn split_toml_top_level_commas(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut brace = 0usize;
-    let mut bracket = 0usize;
-
-    while i < len {
-        match bytes[i] {
-            b'"' | b'\'' => {
-                i = skip_toml_string(bytes, i).unwrap_or(len);
-            }
-            b'{' => {
-                brace += 1;
-                i += 1;
-            }
-            b'}' => {
-                brace = brace.saturating_sub(1);
-                i += 1;
-            }
-            b'[' => {
-                bracket += 1;
-                i += 1;
-            }
-            b']' => {
-                bracket = bracket.saturating_sub(1);
-                i += 1;
-            }
-            b',' if brace == 0 && bracket == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    if start < len {
-        parts.push(&s[start..]);
-    }
-    parts
-}
-
-fn split_toml_key_path(raw: &str) -> Vec<String> {
-    crate::arch_check::split_toml_key_segments(raw)
-}
-
-fn split_toml_top_level_eq(s: &str) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_sq {
-            if b == b'\'' {
-                in_sq = false;
-            }
-        } else if in_dq {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_dq = false;
-            }
-        } else if b == b'\'' {
-            in_sq = true;
-        } else if b == b'"' {
-            in_dq = true;
-        } else if b == b'=' {
-            return Some((&s[..i], &s[i + 1..]));
-        }
-        i += 1;
-    }
-    None
-}
-
-fn expand_toml_value(
-    prefix: &[String],
-    raw_val: &str,
-    out: &mut Vec<(Vec<String>, String)>,
-    depth: usize,
-) {
-    let val = raw_val.trim();
-    if depth < 8 && val.starts_with('{') && val.ends_with('}') {
-        let inner = &val[1..val.len() - 1];
-        let bytes = inner.as_bytes();
-        let mut start = 0usize;
-        let mut brace_d = 0usize;
-        let mut bracket_d = 0usize;
-        let mut in_sq = false;
-        let mut in_dq = false;
-        let mut in_ml_sq = false;
-        let mut in_ml_dq = false;
-        let mut i = 0usize;
-        while i <= bytes.len() {
-            let at_end = i == bytes.len();
-            let b = if at_end { b',' } else { bytes[i] };
-            if !at_end && in_ml_sq {
-                if let Some(take) = toml_ml_closing_quote_run(bytes, i, b'\'') {
-                    in_ml_sq = false;
-                    i += take;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if !at_end && in_ml_dq {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if let Some(take) = toml_ml_closing_quote_run(bytes, i, b'"') {
-                    in_ml_dq = false;
-                    i += take;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if !at_end && in_sq {
-                if b == b'\'' {
-                    in_sq = false;
-                }
-                i += 1;
-                continue;
-            }
-            if !at_end && in_dq {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if b == b'"' {
-                    in_dq = false;
-                }
-                i += 1;
-                continue;
-            }
-            if !at_end {
-                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
-                    in_ml_sq = true;
-                    i += 3;
-                    continue;
-                }
-                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
-                    in_ml_dq = true;
-                    i += 3;
-                    continue;
-                }
-                match b {
-                    b'\'' => {
-                        in_sq = true;
-                        i += 1;
-                        continue;
-                    }
-                    b'"' => {
-                        in_dq = true;
-                        i += 1;
-                        continue;
-                    }
-                    b'{' => {
-                        brace_d += 1;
-                        i += 1;
-                        continue;
-                    }
-                    b'}' => {
-                        brace_d = brace_d.saturating_sub(1);
-                        i += 1;
-                        continue;
-                    }
-                    b'[' => {
-                        bracket_d += 1;
-                        i += 1;
-                        continue;
-                    }
-                    b']' => {
-                        bracket_d = bracket_d.saturating_sub(1);
-                        i += 1;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            if (at_end || b == b',')
-                && brace_d == 0
-                && bracket_d == 0
-                && !in_sq
-                && !in_dq
-                && !in_ml_sq
-                && !in_ml_dq
-            {
-                let entry = inner[start..i].trim();
-                if !entry.is_empty() {
-                    if let Some((k, v)) = split_toml_top_level_eq(entry) {
-                        let k_segs = split_toml_key_path(k.trim());
-                        if !k_segs.is_empty() {
-                            let mut full = prefix.to_vec();
-                            full.extend(k_segs);
-                            expand_toml_value(&full, v, out, depth + 1);
-                        }
-                    }
-                }
-                start = i + 1;
-            }
-            i += 1;
-        }
-    } else {
-        out.push((prefix.to_vec(), val.to_string()));
-    }
-}
-
-/// Parses a TOML manifest into flattened `(key_path, raw_value)` leaf entries,
-/// handling dotted/quoted table headers, dotted keys, inline tables, and multiline statements.
-fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
-    let mut out = Vec::new();
-    let mut section: Option<Vec<String>> = Some(Vec::new());
-    let mut stmt = String::new();
-    let mut brace_d = 0usize;
-    let mut bracket_d = 0usize;
-    let mut in_ml_dq = false;
-    let mut in_ml_sq = false;
-
-    let flush_stmt = |stmt_text: &str,
-                      section: &mut Option<Vec<String>>,
-                      out: &mut Vec<(Vec<String>, String)>| {
-        let trimmed = stmt_text.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if trimmed.starts_with("[[") && trimmed.ends_with("]]") && trimmed.len() >= 4 {
-            let segs = split_toml_key_path(trimmed[2..trimmed.len() - 2].trim());
-            *section = (!segs.is_empty()).then_some(segs);
-            return;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-            let segs = split_toml_key_path(trimmed[1..trimmed.len() - 1].trim());
-            *section = (!segs.is_empty()).then_some(segs);
-            return;
-        }
-        let Some(active_section) = section.as_ref() else {
-            return;
-        };
-        if let Some((k, v)) = split_toml_top_level_eq(trimmed) {
-            let k_segs = split_toml_key_path(k.trim());
-            if !k_segs.is_empty() {
-                let mut full = active_section.clone();
-                full.extend(k_segs);
-                expand_toml_value(&full, v, out, 0);
-            }
-        }
-    };
-
-    for raw_line in content.lines() {
-        let started_in_ml = in_ml_dq || in_ml_sq;
-        let mut line_clean = String::new();
-        let bytes = raw_line.as_bytes();
-        let mut in_sq = false;
-        let mut in_dq = false;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if in_ml_dq {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    let ch = raw_line[i + 1..].chars().next().unwrap_or(' ');
-                    line_clean.push('\\');
-                    line_clean.push(ch);
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                if let Some(take) = toml_ml_closing_quote_run(bytes, i, b'"') {
-                    line_clean.push_str(&raw_line[i..i + take]);
-                    in_ml_dq = false;
-                    i += take;
-                    continue;
-                }
-                let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                line_clean.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-            if in_ml_sq {
-                if let Some(take) = toml_ml_closing_quote_run(bytes, i, b'\'') {
-                    line_clean.push_str(&raw_line[i..i + take]);
-                    in_ml_sq = false;
-                    i += take;
-                    continue;
-                }
-                let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                line_clean.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-            let b = bytes[i];
-            if in_sq {
-                if b == b'\'' {
-                    in_sq = false;
-                }
-                let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                line_clean.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-            if in_dq {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    let ch = raw_line[i + 1..].chars().next().unwrap_or(' ');
-                    line_clean.push('\\');
-                    line_clean.push(ch);
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                if b == b'"' {
-                    in_dq = false;
-                }
-                let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                line_clean.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-            if b == b'#' {
-                break;
-            }
-            if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
-                in_ml_dq = true;
-                line_clean.push_str("\"\"\"");
-                i += 3;
-                continue;
-            }
-            if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
-                in_ml_sq = true;
-                line_clean.push_str("'''");
-                i += 3;
-                continue;
-            }
-            match b {
-                b'\'' => in_sq = true,
-                b'"' => in_dq = true,
-                b'{' => brace_d += 1,
-                b'}' => brace_d = brace_d.saturating_sub(1),
-                b'[' => bracket_d += 1,
-                b']' => bracket_d = bracket_d.saturating_sub(1),
-                _ => {}
-            }
-            let ch = raw_line[i..].chars().next().unwrap_or(' ');
-            line_clean.push(ch);
-            i += ch.len_utf8();
-        }
-        if !stmt.is_empty() {
-            stmt.push('\n');
-        }
-        if started_in_ml {
-            stmt.push_str(&line_clean);
-        } else if in_ml_dq || in_ml_sq {
-            stmt.push_str(line_clean.trim_start());
-        } else {
-            stmt.push_str(line_clean.trim());
-        }
-        if brace_d == 0 && bracket_d == 0 && !in_ml_dq && !in_ml_sq {
-            flush_stmt(&stmt, &mut section, &mut out);
-            stmt.clear();
-        }
-    }
-    if !stmt.is_empty() {
-        flush_stmt(&stmt, &mut section, &mut out);
-    }
-    out
-}
-
-pub(crate) fn parse_toml_string_literal(raw: &str) -> Option<String> {
-    let val = raw.trim();
-    if val.is_empty() || skip_toml_string(val.as_bytes(), 0) != Some(val.len()) {
-        return None;
-    }
-    if val.starts_with("\"\"\"") {
-        let mut inner = val
-            .strip_prefix("\"\"\"")
-            .and_then(|s| s.strip_suffix("\"\"\""))?;
-        if let Some(rest) = inner.strip_prefix("\r\n") {
-            inner = rest;
-        } else if let Some(rest) = inner.strip_prefix('\n') {
-            inner = rest;
-        }
-        return Some(decode_toml_basic_escapes(inner, true));
-    }
-    if val.starts_with("'''") {
-        let mut inner = val
-            .strip_prefix("'''")
-            .and_then(|s| s.strip_suffix("'''"))?;
-        if let Some(rest) = inner.strip_prefix("\r\n") {
-            inner = rest;
-        } else if let Some(rest) = inner.strip_prefix('\n') {
-            inner = rest;
-        }
-        return Some(inner.to_string());
-    }
-    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        Some(decode_toml_basic_escapes(inner, false))
-    } else {
-        val.strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .map(ToString::to_string)
-    }
-}
-
-fn parse_toml_string_field_full(stmt: &str, key: &str) -> Option<String> {
-    let (lhs, val) = split_once_outside_quotes(stmt, '=')?;
-    let segs = split_toml_key_segments(lhs);
-    if segs.len() == 1 && segs[0] == key {
-        parse_toml_string_literal(val)
-    } else {
-        None
-    }
-}
-
-fn extract_toml_array_body(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let after_open = trimmed.strip_prefix('[')?;
-    let bytes = after_open.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut depth = 1usize;
-    while i < len {
-        match bytes[i] {
-            b'"' | b'\'' => {
-                i = skip_toml_string(bytes, i).unwrap_or(len);
-            }
-            b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&after_open[..i]);
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn parse_disallowed_type_paths(raw: &str) -> Vec<String> {
-    let Some(body) = extract_toml_array_body(raw) else {
-        return Vec::new();
-    };
-    let mut paths = Vec::new();
-    for raw_item in split_toml_top_level_commas(body) {
-        let item = raw_item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        if let Some(s) = parse_toml_string_literal(item) {
-            paths.push(s);
-        } else if let Some(table_body) = item.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            for kv in split_toml_top_level_commas(table_body) {
-                if let Some(path_val) = parse_toml_string_field_full(kv.trim(), "path") {
-                    paths.push(path_val);
-                }
-            }
-        }
-    }
-    paths
 }
 
 fn check_tools_clippy_toml(tools_dir: &Path, violations: &mut Vec<String>) {
@@ -3855,50 +2939,43 @@ fn check_tools_clippy_toml(tools_dir: &Path, violations: &mut Vec<String>) {
             return;
         }
     };
-    let mut in_root = true;
-    let mut in_disallowed_types_array = false;
+    let doc = match TomlDocument::parse(content.as_str()) {
+        Ok(d) => d,
+        Err(err) => {
+            violations.push(format!("tools/clippy.toml: TOML parse error: {err}"));
+            return;
+        }
+    };
     let mut has_hashmap = false;
     let mut has_hashset = false;
-    for (_, stmt) in combine_multiline_toml_statements(&content) {
-        if stmt.starts_with('[') && stmt.ends_with(']') {
-            in_root = false;
-            if stmt.starts_with("[[") && stmt.ends_with("]]") && stmt.len() >= 4 {
-                let segs = split_toml_key_segments(&stmt[2..stmt.len() - 2]);
-                in_disallowed_types_array = segs.len() == 1 && segs[0] == "disallowed-types";
-            } else {
-                in_disallowed_types_array = false;
-            }
-            continue;
+    let mut record_path = |item: &str| {
+        if item == "std::collections::HashMap" {
+            has_hashmap = true;
         }
-        if in_disallowed_types_array {
-            if let Some(item) = parse_toml_string_field_full(&stmt, "path") {
-                if item == "std::collections::HashMap" {
-                    has_hashmap = true;
-                }
-                if item == "std::collections::HashSet" {
-                    has_hashset = true;
+        if item == "std::collections::HashSet" {
+            has_hashset = true;
+        }
+    };
+    match doc.get("disallowed-types") {
+        Some(TomlItem::ArrayOfTables(aot)) => {
+            for tbl in aot.iter() {
+                if let Some(p) = tbl.get("path").and_then(|v| v.as_str()) {
+                    record_path(p);
                 }
             }
-            continue;
         }
-        if !in_root {
-            continue;
-        }
-        let Some((lhs, val)) = split_once_outside_quotes(&stmt, '=') else {
-            continue;
-        };
-        let lhs_segs = split_toml_key_segments(lhs);
-        if lhs_segs.len() != 1 || lhs_segs[0] != "disallowed-types" {
-            continue;
-        }
-        for item in parse_disallowed_type_paths(val) {
-            if item == "std::collections::HashMap" {
-                has_hashmap = true;
-            }
-            if item == "std::collections::HashSet" {
-                has_hashset = true;
+        Some(TomlItem::Value(TomlValue::Array(arr))) => {
+            for elem in arr.iter() {
+                if let Some(s) = elem.as_str() {
+                    record_path(s);
+                } else if let Some(tbl) = elem.as_inline_table() {
+                    if let Some(p) = tbl.get("path").and_then(|v| v.as_str()) {
+                        record_path(p);
+                    }
+                }
             }
         }
+        _ => {}
     }
     if !has_hashmap || !has_hashset {
         violations.push(
@@ -4009,63 +3086,12 @@ fn check_no_shadowing_clippy_configs_inner(
     }
 }
 
-fn crate_inherits_workspace_lints(stmts: &[(usize, String)]) -> bool {
-    let mut section_segs: Vec<String> = Vec::new();
-    for (_, stmt) in stmts {
-        if stmt.starts_with('[') && stmt.ends_with(']') {
-            if stmt.starts_with("[[") && stmt.ends_with("]]") {
-                section_segs = vec!["[[".to_string()];
-            } else {
-                let parsed = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
-                section_segs = if parsed.is_empty() {
-                    vec!["[invalid]".to_string()]
-                } else {
-                    parsed
-                };
-            }
-            continue;
-        }
-        let Some((lhs, rhs)) = split_once_outside_quotes(stmt, '=') else {
-            continue;
-        };
-        let lhs_segs = split_toml_key_segments(lhs);
-        if lhs_segs.is_empty() {
-            continue;
-        }
-        let mut full_segs = section_segs.clone();
-        full_segs.extend(lhs_segs);
-        let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
-        let rhs = rhs.trim();
-        if seg_refs.as_slice() == ["lints", "workspace"] && rhs == "true" {
-            return true;
-        }
-        if seg_refs.as_slice() == ["lints"] {
-            if let Some(body) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                for entry in split_toml_top_level_commas(body) {
-                    if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
-                        let e_segs = split_toml_key_segments(ek);
-                        if e_segs.len() == 1 && e_segs[0] == "workspace" && ev.trim() == "true" {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-fn extract_inline_table_string_field(inline_table: &str, key: &str) -> Option<String> {
-    let body = inline_table.trim().strip_prefix('{')?.strip_suffix('}')?;
-    for entry in split_toml_top_level_commas(body) {
-        if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
-            let segs = split_toml_key_segments(ek);
-            if segs.len() == 1 && segs[0] == key {
-                return parse_toml_string_literal(ev.trim());
-            }
-        }
-    }
-    None
+fn crate_inherits_workspace_lints(doc: &TomlDocument<&str>) -> bool {
+    doc.get("lints")
+        .and_then(|i| i.as_table_like())
+        .and_then(|t| t.get("workspace"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
 }
 
 fn validate_explicit_crate_target(cdir: &Path, rel: &str) -> Result<Option<PathBuf>, String> {
@@ -4146,9 +3172,9 @@ fn validate_explicit_crate_target(cdir: &Path, rel: &str) -> Result<Option<PathB
     Ok(Some(candidate))
 }
 
-fn collect_crate_root_targets_with_statements(
+fn collect_crate_root_targets_with_doc(
     cdir: &Path,
-    manifest_stmts: Option<&[(usize, String)]>,
+    manifest_doc: Option<&TomlDocument<&str>>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let _ = check_dir_not_symlink(&cdir.join("src"))?;
@@ -4190,90 +3216,60 @@ fn collect_crate_root_targets_with_statements(
             out.extend(targets);
         }
     }
-    let decoded_owned;
-    let stmts_opt = if let Some(stmts) = manifest_stmts {
-        Some(stmts)
-    } else {
-        let manifest_path = cdir.join("Cargo.toml");
-        if check_file_not_symlink(&manifest_path)? {
-            let manifest = crate::read_regular_to_string_nofollow(&manifest_path)
-                .map_err(|e| format!("read {} failed: {e}", manifest_path.display()))?;
-            decoded_owned = combine_multiline_toml_statements(&manifest);
-            Some(decoded_owned.as_slice())
-        } else {
-            None
+    if let Some(doc) = manifest_doc {
+        let mut rel_targets: Vec<&str> = Vec::new();
+        if let Some(rel) = doc
+            .get("lib")
+            .and_then(|i| i.as_table_like())
+            .and_then(|t| t.get("path"))
+            .and_then(|v| v.as_str())
+        {
+            rel_targets.push(rel);
         }
-    };
-    if let Some(stmts) = stmts_opt {
-        let mut section_segs: Vec<String> = Vec::new();
-        let mut explicit_targets = Vec::new();
-        for (_, stmt) in stmts {
-            if stmt.starts_with('[') && stmt.ends_with(']') {
-                let parsed = if let Some(inner) =
-                    stmt.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
-                {
-                    split_toml_key_segments(inner)
-                } else {
-                    split_toml_key_segments(&stmt[1..stmt.len() - 1])
-                };
-                section_segs = if parsed.is_empty() {
-                    vec!["[invalid]".to_string()]
-                } else {
-                    parsed
-                };
-                continue;
-            }
-            let Some((lhs, rhs)) = split_once_outside_quotes(stmt, '=') else {
-                continue;
-            };
-            let lhs_segs = split_toml_key_segments(lhs);
-            if lhs_segs.is_empty() {
-                continue;
-            }
-            let mut full_segs = section_segs.clone();
-            full_segs.extend(lhs_segs);
-            let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
-            let rhs = rhs.trim();
-
-            let mut rel_targets: Vec<String> = Vec::new();
-            match seg_refs.as_slice() {
-                ["lib", "path"]
-                | ["bin", "path"]
-                | ["test", "path"]
-                | ["example", "path"]
-                | ["bench", "path"]
-                | ["package", "build"] => {
-                    if let Some(rel) = parse_toml_string_literal(rhs) {
-                        rel_targets.push(rel);
-                    }
-                }
-                ["lib"] => {
-                    if let Some(rel) = extract_inline_table_string_field(rhs, "path") {
-                        rel_targets.push(rel);
-                    }
-                }
-                ["package"] => {
-                    if let Some(rel) = extract_inline_table_string_field(rhs, "build") {
-                        rel_targets.push(rel);
-                    }
-                }
-                ["bin"] | ["test"] | ["example"] | ["bench"] => {
-                    if let Some(arr_body) = extract_toml_array_body(rhs) {
-                        for elem in split_toml_top_level_commas(arr_body) {
-                            if let Some(rel) = extract_inline_table_string_field(elem, "path") {
-                                rel_targets.push(rel);
-                            }
+        if let Some(rel) = doc
+            .get("package")
+            .and_then(|i| i.as_table_like())
+            .and_then(|t| t.get("build"))
+            .and_then(|v| v.as_str())
+        {
+            rel_targets.push(rel);
+        }
+        for section in ["bin", "test", "example", "bench"] {
+            match doc.get(section) {
+                Some(TomlItem::ArrayOfTables(aot)) => {
+                    for tbl in aot.iter() {
+                        if let Some(rel) = tbl.get("path").and_then(|v| v.as_str()) {
+                            rel_targets.push(rel);
                         }
-                    } else if let Some(rel) = extract_inline_table_string_field(rhs, "path") {
+                    }
+                }
+                Some(TomlItem::Value(TomlValue::Array(arr))) => {
+                    for elem in arr.iter() {
+                        if let Some(rel) = elem
+                            .as_inline_table()
+                            .and_then(|t| t.get("path"))
+                            .and_then(|v| v.as_str())
+                        {
+                            rel_targets.push(rel);
+                        }
+                    }
+                }
+                Some(item) => {
+                    if let Some(rel) = item
+                        .as_table_like()
+                        .and_then(|t| t.get("path"))
+                        .and_then(|v| v.as_str())
+                    {
                         rel_targets.push(rel);
                     }
                 }
-                _ => {}
+                None => {}
             }
-            for rel in rel_targets {
-                if let Some(candidate) = validate_explicit_crate_target(cdir, &rel)? {
-                    explicit_targets.push(candidate);
-                }
+        }
+        let mut explicit_targets = Vec::new();
+        for rel in rel_targets {
+            if let Some(candidate) = validate_explicit_crate_target(cdir, rel)? {
+                explicit_targets.push(candidate);
             }
         }
         explicit_targets.sort();
@@ -4288,7 +3284,23 @@ fn collect_crate_root_targets_with_statements(
 
 #[cfg(test)]
 fn collect_crate_root_targets(cdir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    collect_crate_root_targets_with_statements(cdir, None, out)
+    let manifest_path = cdir.join("Cargo.toml");
+    let manifest_raw = if check_file_not_symlink(&manifest_path)? {
+        Some(
+            crate::read_regular_to_string_nofollow(&manifest_path)
+                .map_err(|e| format!("read {} failed: {e}", manifest_path.display()))?,
+        )
+    } else {
+        None
+    };
+    let parsed_doc = match manifest_raw.as_deref() {
+        Some(raw) => Some(
+            TomlDocument::parse(raw)
+                .map_err(|e| format!("TOML parse error in {}: {e}", manifest_path.display()))?,
+        ),
+        None => None,
+    };
+    collect_crate_root_targets_with_doc(cdir, parsed_doc.as_ref(), out)
 }
 
 fn resolve_workspace_member_dirs(
@@ -4342,9 +3354,6 @@ fn resolve_workspace_member_dirs(
                 "tools/Cargo.toml: workspace member `{rel_member}` must not reference `target/`"
             ));
         }
-    }
-    if members.is_empty() {
-        return Vec::new();
     }
     match crate::resolve_workspace_member_dirs(tools_dir) {
         Ok(mut crate_dirs) => {
@@ -4492,12 +3501,6 @@ fn check_tools_rs_file(
                     "{rel}: line 1 must be `// SPDX-License-Identifier: GPL-3.0-or-later`"
                 ));
             }
-            let needs_hygiene_scan = ["HashMap", "HashSet", "clippy", "warnings"]
-                .iter()
-                .any(|kw| content.contains(kw));
-            if !is_root_target && !needs_hygiene_scan {
-                return;
-            }
             let cleaned = match preprocess_rust_source(&content, false, true) {
                 Ok(cleaned) => cleaned,
                 Err(err) => {
@@ -4509,9 +3512,6 @@ fn check_tools_rs_file(
                 violations.push(format!(
                     "{rel}: missing crate-level `#![forbid(unsafe_code)]`"
                 ));
-            }
-            if !needs_hygiene_scan {
-                return;
             }
             let (has_hash_collection, has_allow_override) = scan_tools_hygiene_tokens(&cleaned);
             if has_hash_collection {
@@ -4584,26 +3584,35 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
             .unwrap_or(&manifest_path)
             .to_string_lossy()
             .replace('\\', "/");
-        let manifest_stmts = match crate::read_regular_to_string_nofollow(&manifest_path) {
-            Ok(cargo_toml) => {
-                let stmts = combine_multiline_toml_statements(&cargo_toml);
-                if !crate_inherits_workspace_lints(&stmts) {
-                    violations.push(format!(
-                        "{manifest_rel}: missing `[lints]` `workspace = true`"
-                    ));
-                }
-                Some(stmts)
-            }
+        let manifest_raw = match crate::read_regular_to_string_nofollow(&manifest_path) {
+            Ok(cargo_toml) => Some(cargo_toml),
             Err(err) => {
                 violations.push(format!("{manifest_rel}: failed reading file: {err}"));
                 None
             }
         };
+        let manifest_doc = match manifest_raw.as_deref() {
+            Some(raw) => match TomlDocument::parse(raw) {
+                Ok(doc) => {
+                    if !crate_inherits_workspace_lints(&doc) {
+                        violations.push(format!(
+                            "{manifest_rel}: missing `[lints]` `workspace = true`"
+                        ));
+                    }
+                    Some(doc)
+                }
+                Err(err) => {
+                    violations.push(format!("{manifest_rel}: TOML parse error: {err}"));
+                    None
+                }
+            },
+            None => None,
+        };
 
         let mut crate_root_targets = Vec::new();
-        if let Err(err) = collect_crate_root_targets_with_statements(
+        if let Err(err) = collect_crate_root_targets_with_doc(
             cdir,
-            Some(manifest_stmts.as_deref().unwrap_or(&[])),
+            manifest_doc.as_ref(),
             &mut crate_root_targets,
         ) {
             violations.push(err);
@@ -4659,55 +3668,22 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
     }
 }
 
-/// Extracts quoted strings from a TOML string array literal `[ "a", 'b', ... ]`.
-/// Returns `None` if the input is not a valid string-only TOML array.
-fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
-    let trimmed = raw.trim();
-    let inner = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))?;
-    let bytes = inner.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut items = Vec::new();
-    let mut expect_elem = true;
-    while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        if !expect_elem {
-            if bytes[i] == b',' {
-                i += 1;
-                expect_elem = true;
-                continue;
-            }
-            return None;
-        }
-        match bytes[i] {
-            b'"' | b'\'' => {
-                let end = skip_toml_string(bytes, i)?;
-                let val = parse_toml_string_literal(&inner[i..end])?;
-                items.push(val);
-                i = end;
-                expect_elem = false;
-            }
-            _ => return None,
-        }
+fn toml_string_array(item: &TomlItem) -> Option<Vec<String>> {
+    let arr = item.as_array()?;
+    let mut items = Vec::with_capacity(arr.len());
+    for elem in arr.iter() {
+        items.push(elem.as_str()?.to_string());
     }
     Some(items)
 }
 
-#[derive(Default)]
-struct TraceabilityEntry {
-    line: usize,
-    id: Option<String>,
-    component: Option<String>,
-    release: Option<String>,
-    acceptance_tests: Option<Vec<String>>,
-    evidence: Option<Vec<String>>,
+fn byte_offset_to_line(content: &str, offset: usize) -> usize {
+    let clamped = offset.min(content.len());
+    content.as_bytes()[..clamped]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
 }
 
 fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
@@ -4715,40 +3691,46 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
     let mut count_v12 = 0usize;
     let mut seen_ids = BTreeSet::new();
 
-    // Combine multi-line array statements from `decode_toml_statements`.
-    let stmts = combine_multiline_toml_statements(content);
+    let doc = match TomlDocument::parse(content) {
+        Ok(doc) => doc,
+        Err(err) => {
+            return Phase3GateReport {
+                rule: "REQUIREMENTS_TRACEABILITY_PRESENT",
+                passed: false,
+                items_checked: 0,
+                violations: vec![format!(
+                    "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: TOML parse error: {err}"
+                )],
+            };
+        }
+    };
 
-    let mut current: Option<TraceabilityEntry> = None;
-    let mut in_requirement_subtable = false;
-
-    let mut flush_entry = |entry_opt: &mut Option<TraceabilityEntry>| {
-        let Some(entry) = entry_opt.take() else {
-            return;
-        };
-        if entry.release.as_deref() != Some("1.2.0") {
+    let check_entry = |line: usize,
+                       tbl: &dyn TomlTableLike,
+                       count_v12: &mut usize,
+                       seen_ids: &mut BTreeSet<String>,
+                       violations: &mut Vec<String>| {
+        if tbl.get("release").and_then(|v| v.as_str()) != Some("1.2.0") {
             return;
         }
-        count_v12 += 1;
-        let label = entry
-            .id
-            .as_deref()
+        *count_v12 += 1;
+        let id = tbl.get("id").and_then(|v| v.as_str());
+        let label = id
             .filter(|s| !s.trim().is_empty())
-            .map(|s| format!("requirement `{s}` (line {})", entry.line))
-            .unwrap_or_else(|| format!("requirement at line {}", entry.line));
+            .map(|s| format!("requirement `{s}` (line {line})"))
+            .unwrap_or_else(|| format!("requirement at line {line}"));
 
-        match &entry.id {
-            Some(id) if !id.trim().is_empty() => {
-                let norm_id = id.trim();
-                if norm_id != id.as_str() {
+        match id {
+            Some(id_str) if !id_str.trim().is_empty() => {
+                let norm_id = id_str.trim();
+                if norm_id != id_str {
                     violations.push(format!(
-                        "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: v1.2.0 requirement id `{id}` at line {} has leading or trailing whitespace",
-                        entry.line
+                        "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: v1.2.0 requirement id `{id_str}` at line {line} has leading or trailing whitespace"
                     ));
                 }
                 if !seen_ids.insert(norm_id.to_string()) {
                     violations.push(format!(
-                        "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: duplicate v1.2.0 requirement id `{norm_id}` at line {}",
-                        entry.line
+                        "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: duplicate v1.2.0 requirement id `{norm_id}` at line {line}"
                     ));
                 }
             }
@@ -4757,14 +3739,14 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
             )),
         }
 
-        match &entry.component {
+        match tbl.get("component").and_then(|v| v.as_str()) {
             Some(c) if !c.trim().is_empty() => {}
             _ => violations.push(format!(
                 "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: {label} missing non-empty `component`"
             )),
         }
 
-        match &entry.acceptance_tests {
+        match tbl.get("acceptance_tests").and_then(toml_string_array) {
             Some(tests)
                 if !tests.is_empty() && tests.iter().all(|t| !t.trim().is_empty()) => {}
             _ => violations.push(format!(
@@ -4772,7 +3754,7 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
             )),
         }
 
-        match &entry.evidence {
+        match tbl.get("evidence").and_then(toml_string_array) {
             Some(ev) if !ev.is_empty() && ev.iter().all(|e| !e.trim().is_empty()) => {}
             _ => violations.push(format!(
                 "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: {label} missing non-empty `evidence`"
@@ -4780,61 +3762,39 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
         }
     };
 
-    for (line_no, stmt) in stmts {
-        if let Some(inner) = stmt.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
-            let segs = split_toml_key_segments(inner);
-            if segs.len() > 1 && segs[0] == "requirement" && current.is_some() {
-                in_requirement_subtable = true;
-                continue;
+    match doc.get("requirement") {
+        None => {}
+        Some(TomlItem::ArrayOfTables(aot)) => {
+            for (idx, tbl) in aot.iter().enumerate() {
+                let line = tbl
+                    .span()
+                    .map(|s| byte_offset_to_line(content, s.start))
+                    .unwrap_or(idx + 1);
+                check_entry(line, tbl, &mut count_v12, &mut seen_ids, &mut violations);
             }
-            flush_entry(&mut current);
-            in_requirement_subtable = false;
-            if segs.len() == 1 && segs[0] == "requirement" {
-                current = Some(TraceabilityEntry {
-                    line: line_no,
-                    ..TraceabilityEntry::default()
-                });
-            }
-            continue;
         }
-        if stmt.starts_with('[') && stmt.ends_with(']') {
-            let segs = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
-            if segs.len() > 1 && segs[0] == "requirement" && current.is_some() {
-                in_requirement_subtable = true;
-                continue;
-            }
-            flush_entry(&mut current);
-            in_requirement_subtable = false;
-            continue;
-        }
-        if in_requirement_subtable {
-            continue;
-        }
-        let Some(entry) = current.as_mut() else {
-            continue;
-        };
-        if let Some(v) = parse_toml_string_field_full(&stmt, "id") {
-            entry.id = Some(v);
-        } else if let Some(v) = parse_toml_string_field_full(&stmt, "component") {
-            entry.component = Some(v);
-        } else if let Some(v) = parse_toml_string_field_full(&stmt, "release") {
-            entry.release = Some(v);
-        } else if let Some((lhs, val)) = split_once_outside_quotes(&stmt, '=') {
-            let lhs_segs = split_toml_key_segments(lhs);
-            if lhs_segs.len() == 1 {
-                match lhs_segs[0].as_str() {
-                    "acceptance_tests" => {
-                        entry.acceptance_tests = parse_toml_string_array(val);
-                    }
-                    "evidence" => {
-                        entry.evidence = parse_toml_string_array(val);
-                    }
-                    _ => {}
+        Some(TomlItem::Value(TomlValue::Array(arr))) => {
+            for (idx, elem) in arr.iter().enumerate() {
+                let line = elem
+                    .span()
+                    .map(|s| byte_offset_to_line(content, s.start))
+                    .unwrap_or(idx + 1);
+                if let Some(tbl) = elem.as_inline_table() {
+                    check_entry(line, tbl, &mut count_v12, &mut seen_ids, &mut violations);
+                } else {
+                    violations.push(format!(
+                        "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: `requirement` entry at line {line} must be a table"
+                    ));
                 }
             }
         }
+        Some(_) => {
+            violations.push(
+                "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: `requirement` must be an array of tables (`[[requirement]]`)"
+                    .to_string(),
+            );
+        }
     }
-    flush_entry(&mut current);
 
     if count_v12 < 47 {
         violations.push(format!(
@@ -4986,7 +3946,6 @@ pub fn run_phase3_check(repo_root: &Path) -> Phase3CheckReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch_check::decode_toml_statements;
     use tempfile::TempDir;
 
     #[test]
@@ -5708,13 +4667,13 @@ disallowed_types = { level = "allow", note = "level='deny'" }
         assert_eq!(members, vec!["a", "b"]);
 
         let inline_lints =
-            decode_toml_statements("[package]\nname = \"a\"\nlints = { workspace = true }\n");
+            TomlDocument::parse("[package]\nname = \"a\"\nlints = { workspace = true }\n").unwrap();
         assert!(
             !crate_inherits_workspace_lints(&inline_lints),
             "lints inside [package] must not count as root lints"
         );
         let root_inline_lints =
-            decode_toml_statements("lints = { workspace = true }\n[package]\nname = \"a\"\n");
+            TomlDocument::parse("lints = { workspace = true }\n[package]\nname = \"a\"\n").unwrap();
         assert!(
             crate_inherits_workspace_lints(&root_inline_lints),
             "root `lints = {{ workspace = true }}` must be accepted"
@@ -6150,12 +5109,15 @@ path = "sub/escape.rs"
 
     #[test]
     fn round8_traceability_subtable_and_non_string_array_elements() {
+        let ok_doc = TomlDocument::parse(r#"arr = ["a", 'b']"#).unwrap();
         assert_eq!(
-            parse_toml_string_array(r#"["a", 'b']"#),
+            ok_doc.get("arr").and_then(toml_string_array),
             Some(vec!["a".to_string(), "b".to_string()])
         );
-        assert_eq!(parse_toml_string_array(r#"["a", 123]"#), None);
-        assert_eq!(parse_toml_string_array("[true]"), None);
+        let mixed_doc = TomlDocument::parse(r#"arr = ["a", 123]"#).unwrap();
+        assert_eq!(mixed_doc.get("arr").and_then(toml_string_array), None);
+        let bool_doc = TomlDocument::parse("arr = [true]").unwrap();
+        assert_eq!(bool_doc.get("arr").and_then(toml_string_array), None);
 
         let mut toml = String::new();
         for idx in 1..=47 {
@@ -6289,7 +5251,7 @@ path = "sub/escape.rs"
         let tmp_inline = TempDir::new().unwrap();
         fs::write(
             tmp_inline.path().join("Cargo.toml"),
-            "workspace.lints.clippy = { disallowed_types = \"deny\" }\n[workspace]\nmembers = [\"a\"]\n",
+            "workspace.members = [\"a\"]\nworkspace.lints.clippy = { disallowed_types = \"deny\" }\n",
         )
         .unwrap();
         let mut v_inline = Vec::new();
@@ -6917,19 +5879,23 @@ disallowed_types = { level = "deny", priority = 0 }
 
     #[test]
     fn round15_parse_toml_i64_supports_radix_prefixes_and_rejects_unparseable_priority() {
-        assert_eq!(parse_toml_i64("0x10"), Some(16));
-        assert_eq!(parse_toml_i64("0X1_A"), Some(26));
-        assert_eq!(parse_toml_i64("0o755"), Some(493));
-        assert_eq!(parse_toml_i64("0O1_7"), Some(15));
-        assert_eq!(parse_toml_i64("0b1010_0101"), Some(165));
-        assert_eq!(parse_toml_i64("0B11"), Some(3));
-        assert_eq!(parse_toml_i64("+1_000"), Some(1000));
-        assert_eq!(parse_toml_i64("-42"), Some(-42));
-        assert_eq!(parse_toml_i64("-0x1"), None);
-        assert_eq!(parse_toml_i64("0x_1"), None);
-        assert_eq!(parse_toml_i64("0x1_"), None);
-        assert_eq!(parse_toml_i64("0x1__2"), None);
-        assert_eq!(parse_toml_i64("\"high\""), None);
+        let parse_prio = |val: &str| -> Option<i64> {
+            let doc = TomlDocument::parse(format!("p = {val}")).ok()?;
+            doc.get("p").and_then(|i| i.as_integer())
+        };
+        assert_eq!(parse_prio("0x10"), Some(16));
+        assert_eq!(parse_prio("0x1_A"), Some(26));
+        assert_eq!(parse_prio("0o755"), Some(493));
+        assert_eq!(parse_prio("0o1_7"), Some(15));
+        assert_eq!(parse_prio("0b1010_0101"), Some(165));
+        assert_eq!(parse_prio("0b11"), Some(3));
+        assert_eq!(parse_prio("+1_000"), Some(1000));
+        assert_eq!(parse_prio("-42"), Some(-42));
+        assert_eq!(parse_prio("-0x1"), None);
+        assert_eq!(parse_prio("0x_1"), None);
+        assert_eq!(parse_prio("0x1_"), None);
+        assert_eq!(parse_prio("0x1__2"), None);
+        assert_eq!(parse_prio("\"high\""), None);
 
         // Hex/octal/binary priorities work in `[workspace.lints.clippy]`.
         let tmp_radix = TempDir::new().unwrap();
@@ -6973,7 +5939,7 @@ disallowed_types = { level = "deny", priority = "not_an_int" }
             "unparseable inline priority must record a violation: {bad_inline_violations:?}"
         );
 
-        // Unparseable dotted priority must also record a violation.
+        // Unparseable dotted priority (`0xZZ` syntax error) must fail closed with TOML parse error.
         let tmp_bad_dotted = TempDir::new().unwrap();
         fs::write(
             tmp_bad_dotted.path().join("Cargo.toml"),
@@ -6991,8 +5957,30 @@ disallowed_types.priority = 0xZZ
         assert!(
             bad_dotted_violations
                 .iter()
+                .any(|v| v.contains("TOML parse error")),
+            "unparseable dotted priority must fail closed with TOML parse error: {bad_dotted_violations:?}"
+        );
+
+        // Non-integer dotted priority (`"high"`) must record an invalid integer priority violation.
+        let tmp_str_dotted = TempDir::new().unwrap();
+        fs::write(
+            tmp_str_dotted.path().join("Cargo.toml"),
+            r#"[workspace]
+members = ["ucc-spec-gen"]
+
+[workspace.lints.clippy]
+disallowed_types.level = "deny"
+disallowed_types.priority = "high"
+"#,
+        )
+        .unwrap();
+        let mut str_dotted_violations = Vec::new();
+        check_tools_workspace_cargo_toml(tmp_str_dotted.path(), &mut str_dotted_violations);
+        assert!(
+            str_dotted_violations
+                .iter()
                 .any(|v| v.contains("invalid integer `priority`")),
-            "unparseable dotted priority must record a violation: {bad_dotted_violations:?}"
+            "non-integer dotted priority must record a violation: {str_dotted_violations:?}"
         );
     }
 
@@ -7009,6 +5997,33 @@ disallowed_types.priority = 0xZZ
         assert!(!report.uccd_facade_complexity.passed);
         assert!(!report.tools_workspace_hygiene.passed);
         assert!(!report.requirements_traceability_present.passed);
+    }
+
+    fn env_val_truthy(val: Option<&str>) -> bool {
+        val.is_some_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+        })
+    }
+
+    fn root_test_skip_policy(
+        ci: Option<&str>,
+        require_non_root: Option<&str>,
+        allow_skip_root: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if env_val_truthy(ci) || env_val_truthy(require_non_root) {
+            return Err(
+                "non-root permission tests cannot be skipped when CI or UCC_REQUIRE_NON_ROOT_TESTS is set",
+            );
+        }
+        if !env_val_truthy(allow_skip_root) {
+            return Err(
+                "running as root bypasses DAC permission checks; run as non-root or set UCC_ALLOW_SKIP_ROOT_TESTS=1 to explicitly allow skipping",
+            );
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -7034,23 +6049,19 @@ disallowed_types.priority = 0xZZ
         fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
         if !unreadable {
-            let env_truthy = |name: &str| {
-                std::env::var(name).ok().is_some_and(|v| {
-                    let trimmed = v.trim();
-                    !trimmed.is_empty()
-                        && !trimmed.eq_ignore_ascii_case("0")
-                        && !trimmed.eq_ignore_ascii_case("false")
-                })
-            };
-            if env_truthy("CI") || env_truthy("UCC_REQUIRE_NON_ROOT_TESTS") {
-                panic!(
-                    "chmod 0o111 did not prevent read_dir (running as root?); \
-                     non-root permission tests are required in CI / UCC_REQUIRE_NON_ROOT_TESTS=1"
-                );
+            let ci = std::env::var("CI").ok();
+            let require_non_root = std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").ok();
+            let allow_skip_root = std::env::var("UCC_ALLOW_SKIP_ROOT_TESTS").ok();
+            if let Err(reason) = root_test_skip_policy(
+                ci.as_deref(),
+                require_non_root.as_deref(),
+                allow_skip_root.as_deref(),
+            ) {
+                panic!("chmod 0o111 did not prevent read_dir (running as root?): {reason}");
             }
             eprintln!(
                 "skipping round16_uccd_facade_complexity_fails_closed_on_crates_read_dir_error: \
-                 running with DAC bypass (e.g. root)"
+                 running with DAC bypass (UCC_ALLOW_SKIP_ROOT_TESTS=1)"
             );
             return;
         }
@@ -7219,7 +6230,7 @@ id = "M16.TWO"
 release = '''1.2.0'''
 status = """verified"""
 "#;
-        let summary = parse_traceability_v1_2_0(toml);
+        let summary = parse_traceability_v1_2_0(toml).unwrap();
         assert_eq!(
             summary.total, 2,
             "expected both v1.2.0 entries: {summary:?}"
@@ -8197,5 +7208,214 @@ pub struct UccdFacade {
                 .any(|v| v.contains("failed parsing Rust source")),
             "check_tools_rs_file must fail closed on invalid Rust, got: {tool_violations:?}"
         );
+    }
+
+    #[test]
+    fn r8_01_r8_02_multiline_toml_strings_preserved_across_parsers() {
+        // Multiline basic and literal strings in traceability.
+        let mut trace_toml = String::new();
+        for idx in 1..=47 {
+            trace_toml.push_str(&format!(
+                "[[requirement]]\n\
+                 id = \"\"\"\nREQ-{idx}\"\"\"\n\
+                 component = '''\nuccd'''\n\
+                 release = \"\"\"\n1.2.0\"\"\"\n\
+                 status = '''\nverified'''\n\
+                 acceptance_tests = [\"\"\"\ntest_{idx}\"\"\"]\n\
+                 evidence = ['''\nevidence_{idx}''']\n"
+            ));
+        }
+        let summary = parse_traceability_v1_2_0(&trace_toml).expect("valid multiline traceability");
+        assert_eq!(summary.total, 47);
+        assert_eq!(summary.verified, 47);
+        assert_eq!(summary.open, 0);
+        assert_eq!(summary.other, 0);
+
+        let gate = check_requirements_traceability_content(&trace_toml);
+        assert!(
+            gate.passed,
+            "multiline TOML strings must be preserved accurately in traceability gate: {:?}",
+            gate.violations
+        );
+        assert_eq!(gate.items_checked, 47);
+
+        // Multiline strings in tools/Cargo.toml and tools/clippy.toml.
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[workspace]\n\
+             members = [\"\"\"\nucc-spec-gen\"\"\"]\n\
+             [workspace.lints.clippy]\n\
+             disallowed_types = '''\ndeny'''\n",
+        )
+        .unwrap();
+        let mut ws_violations = Vec::new();
+        let (members, has_root) = check_tools_workspace_cargo_toml(tmp.path(), &mut ws_violations);
+        assert!(!has_root);
+        assert_eq!(members, vec!["ucc-spec-gen"]);
+        assert!(
+            ws_violations.is_empty(),
+            "multiline strings in tools/Cargo.toml must pass: {ws_violations:?}"
+        );
+
+        fs::write(
+            tmp.path().join("clippy.toml"),
+            "disallowed-types = [\n\
+             \"\"\"\nstd::collections::HashMap\"\"\",\n\
+             { path = '''\nstd::collections::HashSet''' },\n\
+             ]\n",
+        )
+        .unwrap();
+        let mut clippy_violations = Vec::new();
+        check_tools_clippy_toml(tmp.path(), &mut clippy_violations);
+        assert!(
+            clippy_violations.is_empty(),
+            "multiline strings in tools/clippy.toml must pass: {clippy_violations:?}"
+        );
+    }
+
+    #[test]
+    fn r8_01_r10_02_malformed_and_duplicate_key_toml_fails_closed() {
+        // Unclosed `[` in REQUIREMENTS_TRACEABILITY.toml
+        let unclosed_trace = "[[requirement]]\nid = \"R1\"\nrelease = \"1.2.0\"\n[unclosed\n";
+        assert!(
+            parse_traceability_v1_2_0(unclosed_trace).is_err(),
+            "unclosed table header must fail closed in parse_traceability_v1_2_0"
+        );
+        let rep_unclosed = check_requirements_traceability_content(unclosed_trace);
+        assert!(!rep_unclosed.passed);
+        assert!(
+            rep_unclosed
+                .violations
+                .iter()
+                .any(|v| v.contains("TOML parse error")),
+            "expected TOML parse error violation, got: {:?}",
+            rep_unclosed.violations
+        );
+
+        // Duplicate key in REQUIREMENTS_TRACEABILITY.toml
+        let dup_trace = "[[requirement]]\nid = \"R1\"\nid = \"R2\"\nrelease = \"1.2.0\"\nstatus = \"verified\"\n";
+        assert!(
+            parse_traceability_v1_2_0(dup_trace).is_err(),
+            "duplicate key must fail closed in parse_traceability_v1_2_0"
+        );
+        let rep_dup = check_requirements_traceability_content(dup_trace);
+        assert!(!rep_dup.passed);
+        assert!(
+            rep_dup
+                .violations
+                .iter()
+                .any(|v| v.contains("TOML parse error")),
+            "duplicate key must produce TOML parse error, got: {:?}",
+            rep_dup.violations
+        );
+
+        // Duplicate key in tools/clippy.toml
+        let tmp_clippy = TempDir::new().unwrap();
+        fs::write(
+            tmp_clippy.path().join("clippy.toml"),
+            "disallowed-types = [\"std::collections::HashMap\", \"std::collections::HashSet\"]\n\
+             disallowed-types = []\n",
+        )
+        .unwrap();
+        let mut clippy_v = Vec::new();
+        check_tools_clippy_toml(tmp_clippy.path(), &mut clippy_v);
+        assert!(
+            clippy_v.iter().any(|v| v.contains("TOML parse error")),
+            "duplicate key in clippy.toml must fail closed: {clippy_v:?}"
+        );
+
+        // Duplicate table in tools/Cargo.toml
+        let tmp_ws = TempDir::new().unwrap();
+        fs::write(
+            tmp_ws.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\"]\n\
+             [workspace.lints.clippy]\ndisallowed_types = \"deny\"\n\
+             [workspace.lints.clippy]\ndisallowed_types = \"allow\"\n",
+        )
+        .unwrap();
+        let mut ws_v = Vec::new();
+        let (members, _) = check_tools_workspace_cargo_toml(tmp_ws.path(), &mut ws_v);
+        assert!(members.is_empty());
+        assert!(
+            ws_v.iter().any(|v| v.contains("TOML parse error")),
+            "duplicate table in tools/Cargo.toml must fail closed: {ws_v:?}"
+        );
+    }
+
+    #[test]
+    fn r8_03_virtual_workspace_empty_members_still_invokes_resolver() {
+        let tmp = TempDir::new().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n[workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+        )
+        .unwrap();
+
+        let mut violations = Vec::new();
+        let dirs = resolve_workspace_member_dirs(&tools_dir, &[], &mut violations);
+        assert!(dirs.is_empty());
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("tools/Cargo.toml:") && v.contains("members")),
+            "virtual tools/Cargo.toml with empty members must not skip crate::resolve_workspace_member_dirs: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn r8_04_check_tools_rs_file_does_not_bypass_non_root_files_without_keywords() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let non_root = root.join("tools/demo/src/helper.rs");
+        fs::create_dir_all(non_root.parent().unwrap()).unwrap();
+
+        // Non-root file with no literal `HashMap`/`HashSet`/`clippy`/`warnings` keywords
+        // but broken Rust syntax must still run `preprocess_rust_source` and fail closed.
+        fs::write(
+            &non_root,
+            "// SPDX-License-Identifier: GPL-3.0-or-later\npub fn broken( {\n",
+        )
+        .unwrap();
+        let mut violations = Vec::new();
+        check_tools_rs_file(root, &non_root, false, &mut violations);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("failed parsing Rust source")),
+            "non-root .rs file without keywords must not skip preprocess_rust_source: {violations:?}"
+        );
+
+        // Non-root file with raw-identifier/spaced lint override must be caught.
+        fs::write(
+            &non_root,
+            "// SPDX-License-Identifier: GPL-3.0-or-later\n#[allow(r#clippy :: disallowed_types)]\npub fn f() {}\n",
+        )
+        .unwrap();
+        let mut raw_violations = Vec::new();
+        check_tools_rs_file(root, &non_root, false, &mut raw_violations);
+        assert!(
+            raw_violations
+                .iter()
+                .any(|v| v.contains("forbidden `allow`/`expect`/`warn(clippy::disallowed_types)`")),
+            "raw-ident/spaced clippy override in non-root file must be caught: {raw_violations:?}"
+        );
+    }
+
+    #[test]
+    fn r10_03_root_test_skip_policy_requires_explicit_ucc_allow_skip_root_tests() {
+        // Default (unset): fail closed (do NOT skip).
+        assert!(root_test_skip_policy(None, None, None).is_err());
+        // Falsey values of UCC_ALLOW_SKIP_ROOT_TESTS: fail closed.
+        assert!(root_test_skip_policy(None, None, Some("")).is_err());
+        assert!(root_test_skip_policy(None, None, Some("0")).is_err());
+        assert!(root_test_skip_policy(None, None, Some("false")).is_err());
+        // Explicitly opting in with UCC_ALLOW_SKIP_ROOT_TESTS=1 outside CI: skip allowed.
+        assert!(root_test_skip_policy(None, None, Some("1")).is_ok());
+        // CI or UCC_REQUIRE_NON_ROOT_TESTS overrides UCC_ALLOW_SKIP_ROOT_TESTS=1.
+        assert!(root_test_skip_policy(Some("1"), None, Some("1")).is_err());
+        assert!(root_test_skip_policy(None, Some("1"), Some("1")).is_err());
     }
 }
