@@ -1153,6 +1153,31 @@ impl FlowUsesScanner {
     }
 }
 
+fn truncate_after_closing_quote(line: &str, quote: u8) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == b'"' {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                return Some(&line[..=i]);
+            }
+        } else if b == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            return Some(&line[..=i]);
+        }
+        i += 1;
+    }
+    None
+}
+
 #[derive(Clone)]
 enum ExplicitKeyState {
     Empty,
@@ -1181,6 +1206,10 @@ impl ExplicitKeyState {
         !matches!(self, Self::Plain(_))
     }
 
+    fn is_quoted_open(&self) -> bool {
+        matches!(self, Self::Quoted { .. })
+    }
+
     fn feed_continuation(&mut self, raw_line: &str) {
         match self {
             Self::Empty => {
@@ -1194,11 +1223,13 @@ impl ExplicitKeyState {
                 buf.push_str(raw_line.trim());
             }
             Self::Quoted { buf, quote } => {
-                buf.push_str(raw_line);
-                buf.push('\n');
-                if advance_yaml_quote_state(raw_line, Some(*quote)).is_none() {
+                if let Some(up_to_close) = truncate_after_closing_quote(raw_line, *quote) {
+                    buf.push_str(up_to_close);
                     let decoded = decode_yaml_quoted_scalar(buf);
                     *self = Self::Plain(decoded);
+                } else {
+                    buf.push_str(raw_line);
+                    buf.push('\n');
                 }
             }
             Self::Plain(_) => {}
@@ -1237,6 +1268,14 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
         if flow.is_active() {
             flow.feed_line(wf_label, line, idx + 1);
             continue;
+        }
+        if let Some((mut exp_state, exp_col)) = pending_explicit_key.take() {
+            if exp_state.is_quoted_open() {
+                exp_state.feed_continuation(line);
+                pending_explicit_key = Some((exp_state, exp_col));
+                continue;
+            }
+            pending_explicit_key = Some((exp_state, exp_col));
         }
         let mut trimmed = trimmed_start.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1404,6 +1443,14 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
         if flow.is_active() {
             flow.feed_line(wf_name, line, idx + 1);
             continue;
+        }
+        if let Some((mut exp_state, exp_col)) = pending_explicit_key.take() {
+            if exp_state.is_quoted_open() {
+                exp_state.feed_continuation(line);
+                pending_explicit_key = Some((exp_state, exp_col));
+                continue;
+            }
+            pending_explicit_key = Some((exp_state, exp_col));
         }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -3170,4 +3217,68 @@ fn round44_yaml_explicit_key_edge_cases_flow_compact_and_multiline() {
         let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r44-exp-run", wf));
         assert!(res.is_err(), "secret run bypass must be rejected: {wf}");
     }
+}
+
+#[test]
+fn round45_yaml_explicit_quoted_key_precedence_dedent_and_trailing_comment() {
+    // R7-45-P2-1 (a): `: "` at exp_col inside open quoted key must not swallow subsequent steps
+    let colon_inside_uses =
+        "steps:\n  - ? \"foo\n    : \"\n    : 1\n    uses: actions/checkout@v4\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_uses_pinned(
+            "r45-colon-uses",
+            colon_inside_uses
+        ))
+        .is_err(),
+        "unpinned uses after quoted key containing colon-quote must be caught"
+    );
+
+    let colon_inside_run =
+        "steps:\n  - ? \"foo\n    : \"\n    : 1\n    run: echo ${{ secrets.API_TOKEN }}\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_run_no_secrets(
+            "r45-colon-run",
+            colon_inside_run
+        ))
+        .is_err(),
+        "secret in run after quoted key containing colon-quote must be caught"
+    );
+
+    // R7-45-P2-1 (b): dedented continuation line (`indent <= exp_col`) inside quoted key
+    let dedent_uses = "steps:\n  - ? \"u\\\nses\"\n    : actions/checkout@v4\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_uses_pinned("r45-dedent-uses", dedent_uses))
+            .is_err(),
+        "dedented quoted explicit key for uses must be caught"
+    );
+    let dedent_run = "steps:\n  - ? \"r\\\nun\"\n    : echo ${{ secrets.API_TOKEN }}\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r45-dedent-run", dedent_run))
+            .is_err(),
+        "dedented quoted explicit key for run must be caught"
+    );
+
+    // R7-45-P2-1 (c): continuation line starting with `#` closes quoted key
+    let hash_close_uses =
+        "steps:\n  - ? \"foo\n    # bar\"\n    : 1\n    uses: actions/checkout@v4\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_uses_pinned("r45-hash-uses", hash_close_uses))
+            .is_err(),
+        "quoted key closing on hash-prefixed continuation line must not swallow uses"
+    );
+
+    // R7-45-P2-2: trailing `# comment` after closing quote on continuation line
+    let comment_uses = "steps:\n  - ? \"u\\\n      ses\" # comment\n    : actions/checkout@v4\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_uses_pinned("r45-comment-uses", comment_uses))
+            .is_err(),
+        "trailing comment after closing quote in explicit uses key must be caught"
+    );
+    let comment_run =
+        "steps:\n  - ? \"r\\\n      un\" # comment\n    : echo ${{ secrets.API_TOKEN }}\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r45-comment-run", comment_run))
+            .is_err(),
+        "trailing comment after closing quote in explicit run key must be caught"
+    );
 }

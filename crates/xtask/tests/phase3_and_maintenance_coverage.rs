@@ -166,7 +166,7 @@ fn lib_unique_temp_path_and_atomic_write_error_paths() {
     assert!(!target.exists());
     let leftovers: Vec<_> = fs::read_dir(tmp.path())
         .unwrap()
-        .filter_map(|e| e.ok())
+        .map(|e| e.expect("read tmp dir entry"))
         .filter(|e| {
             e.file_name()
                 .to_string_lossy()
@@ -188,7 +188,7 @@ fn lib_unique_temp_path_and_atomic_write_error_paths() {
     );
     let dir_leftovers: Vec<_> = fs::read_dir(tmp.path())
         .unwrap()
-        .filter_map(|e| e.ok())
+        .map(|e| e.expect("read tmp dir entry"))
         .filter(|e| {
             e.file_name()
                 .to_string_lossy()
@@ -954,9 +954,18 @@ pub struct UccdFacade(
 "#;
     let violations = check_uccd_facade_struct("crates/uccd/src/tuple.rs", tuple_src)
         .expect("tuple UccdFacade should be found");
+    assert_eq!(
+        violations.len(),
+        2,
+        "expected exact 2 violations for MyLock and RwLock, got: {violations:?}"
+    );
     assert!(
-        violations.len() >= 2,
-        "expected violations for MyLock and RwLock, got: {violations:?}"
+        violations.iter().any(|v| v.contains("MyLock")),
+        "expected MyLock violation in: {violations:?}"
+    );
+    assert!(
+        violations.iter().any(|v| v.contains("RwLock")),
+        "expected RwLock violation in: {violations:?}"
     );
 }
 

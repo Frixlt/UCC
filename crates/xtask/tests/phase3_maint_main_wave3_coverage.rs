@@ -143,9 +143,18 @@ pub struct UccdFacade<
 "#;
     let violations = check_uccd_facade_struct("crates/uccd/src/complex.rs", src_complex)
         .expect("UccdFacade should be detected");
+    assert_eq!(
+        violations.len(),
+        2,
+        "expected exact 2 violations for Callback and T default, got: {violations:?}"
+    );
     assert!(
-        violations.len() >= 2,
-        "expected violations for Callback (via RawAlias) and T default (RwLock), got: {violations:?}"
+        violations.iter().any(|v| v.contains("valid")),
+        "expected `valid` (Callback/RawAlias) violation in: {violations:?}"
+    );
+    assert!(
+        violations.iter().any(|v| v.contains("lock_default")),
+        "expected `lock_default` (T default RwLock) violation in: {violations:?}"
     );
 
     // 2. Named struct exercising `find_field_colon` with `->`, `()`, `[]`, `<>`, `{}`, `::`,

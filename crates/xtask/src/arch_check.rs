@@ -1875,23 +1875,100 @@ fn unwrap_tuple_projection_inner<'a>(expr: &'a str, depth: usize) -> Option<(&'a
     None
 }
 
-enum InlineTupleProj {
-    None,
-    Matched(usize),
-    WrongElement,
+fn find_transparent_ctor_prefix_start(code: &str, open_idx: usize) -> Option<usize> {
+    let before = code[..open_idx].trim_end();
+    if before.is_empty() {
+        return None;
+    }
+    // Extract trailing identifier (optionally after `::` path segments or turbofish `::<...>`).
+    let mut end = before.len();
+    // Skip trailing turbofish `::<...>` if present
+    if before[..end].ends_with('>') {
+        let mut depth = 0usize;
+        let mut idx = end;
+        for (pos, ch) in before[..end].char_indices().rev() {
+            if ch == '>' {
+                depth += 1;
+            } else if ch == '<' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    idx = pos;
+                    break;
+                }
+            }
+        }
+        let pre_tf = before[..idx].trim_end();
+        if let Some(stripped) = pre_tf.strip_suffix("::") {
+            end = stripped.trim_end().len();
+        }
+    }
+    let ident_start = before[..end]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_ident_continue_char(c))
+        .last()
+        .map(|(i, _)| i)?;
+    let last_ident = &before[ident_start..end];
+    if !matches!(last_ident, "new" | "Owned" | "Borrowed" | "new_unchecked") {
+        return None;
+    }
+    // Walk backwards across `::` path segments (e.g. `std::boxed::Box::new`, `Cow::Owned`, `Owned`).
+    let mut start = ident_start;
+    loop {
+        let pre = before[..start].trim_end();
+        if let Some(before_colons) = pre.strip_suffix("::") {
+            let seg_end = before_colons.trim_end().len();
+            if seg_end == 0 {
+                start = 0;
+                break;
+            }
+            // Skip turbofish on type segment (e.g. `Box::<(RealClock, i32)>::new`)
+            let mut seg_scan = seg_end;
+            if before[..seg_scan].ends_with('>') {
+                let mut depth = 0usize;
+                for (pos, ch) in before[..seg_scan].char_indices().rev() {
+                    if ch == '>' {
+                        depth += 1;
+                    } else if ch == '<' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            seg_scan = pos;
+                            break;
+                        }
+                    }
+                }
+                let pre_tf = before[..seg_scan].trim_end();
+                if let Some(stripped) = pre_tf.strip_suffix("::") {
+                    seg_scan = stripped.trim_end().len();
+                } else {
+                    seg_scan = pre_tf.len();
+                }
+            }
+            if let Some((seg_start, _)) = before[..seg_scan]
+                .char_indices()
+                .rev()
+                .take_while(|&(_, c)| is_ident_continue_char(c))
+                .last()
+            {
+                start = seg_start;
+                continue;
+            }
+        }
+        break;
+    }
+    Some(start)
 }
 
-fn check_inline_tuple_projection(
-    code: &str,
-    match_pos: usize,
-    match_end: usize,
-) -> InlineTupleProj {
+fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize) -> Option<usize> {
     let bytes = code.as_bytes();
     let mut scan = match_pos;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
     let mut checked = 0usize;
+    let mut best_proj_end: Option<usize> = None;
+    let mut cur_start = match_pos;
+    let mut cur_end = match_end;
 
     while scan > 0 && checked < 16 {
         scan -= 1;
@@ -1903,14 +1980,56 @@ fn check_inline_tuple_projection(
                 } else if bracket_depth == 0 && brace_depth == 0 {
                     checked += 1;
                     let open_idx = scan;
-                    // Reject function/macro call parentheses (preceded by ident, `)`, `]`, `>`, `!`).
                     let before = code[..open_idx].trim_end();
-                    let is_call = before.chars().next_back().is_some_and(|c| {
-                        is_ident_continue_char(c) || matches!(c, ')' | ']' | '>' | '!')
-                    });
-                    if is_call {
-                        continue;
-                    }
+                    let expr_start = if let Some(ctor_start) =
+                        find_transparent_ctor_prefix_start(code, open_idx)
+                    {
+                        ctor_start
+                    } else {
+                        // Reject function/macro call parentheses, while allowing Rust expression
+                        // keywords (`return`, `break`, `match`, `if`, `while`, `in`, `yield`, etc.).
+                        let is_call = if let Some(last_ch) = before.chars().next_back() {
+                            if matches!(last_ch, ')' | ']' | '>' | '!') {
+                                true
+                            } else if is_ident_continue_char(last_ch) {
+                                let kw_start = before
+                                    .char_indices()
+                                    .rev()
+                                    .take_while(|&(_, c)| is_ident_continue_char(c))
+                                    .last()
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(before.len());
+                                let kw = &before[kw_start..];
+                                !matches!(
+                                    kw,
+                                    "return"
+                                        | "break"
+                                        | "match"
+                                        | "if"
+                                        | "while"
+                                        | "in"
+                                        | "yield"
+                                        | "else"
+                                        | "loop"
+                                        | "for"
+                                        | "as"
+                                        | "ref"
+                                        | "mut"
+                                        | "move"
+                                        | "unsafe"
+                                        | "async"
+                                )
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if is_call {
+                            continue;
+                        }
+                        open_idx
+                    };
                     // Find matching `)`
                     let mut pd = 0usize;
                     let mut close_idx = None;
@@ -1928,7 +2047,7 @@ fn check_inline_tuple_projection(
                     let Some(cp) = close_idx else {
                         continue;
                     };
-                    if cp < match_end {
+                    if cp < cur_end {
                         continue;
                     }
                     // Consume one or more `. <digits>` tuple projections after `)`
@@ -1958,15 +2077,18 @@ fn check_inline_tuple_projection(
                     let Some(pe) = proj_end else {
                         continue;
                     };
-                    let slice = &code[open_idx..pe];
+                    let slice = &code[expr_start..pe];
                     if let Some((elem, _)) = unwrap_tuple_projection_inner(slice, 0) {
                         let elem_start =
-                            open_idx + (elem.as_ptr() as usize - slice.as_ptr() as usize);
+                            expr_start + (elem.as_ptr() as usize - slice.as_ptr() as usize);
                         let elem_end = elem_start + elem.len();
-                        if elem_start <= match_pos && match_end <= elem_end {
-                            return InlineTupleProj::Matched(pe);
+                        if elem_start <= cur_start && cur_end <= elem_end {
+                            best_proj_end = Some(pe);
+                            cur_start = expr_start;
+                            cur_end = pe;
                         } else {
-                            return InlineTupleProj::WrongElement;
+                            // An enclosing projected tuple discarded our expression.
+                            return None;
                         }
                     }
                 }
@@ -1985,7 +2107,7 @@ fn check_inline_tuple_projection(
             _ => {}
         }
     }
-    InlineTupleProj::None
+    best_proj_end
 }
 
 fn unwrap_rhs_wrappers_and_refs(mut s: &str) -> (&str, usize) {
@@ -4374,7 +4496,7 @@ fn scan_rust_source_for_direct_real_clock(
             let fpos = scan + rel;
             scan = fpos + 2;
             let is_raw_ident = fpos >= 2 && bytes[fpos - 2] == b'r' && bytes[fpos - 1] == b'#';
-            let left_ok = !is_raw_ident && (fpos == 0 || !is_ident_continue(bytes[fpos - 1]));
+            let left_ok = !is_raw_ident && is_ident_boundary_left(code, fpos);
             let right_ok = fpos + 2 < bytes.len() && bytes[fpos + 2].is_ascii_whitespace();
             if !left_ok || !right_ok {
                 continue;
@@ -4675,90 +4797,33 @@ fn scan_rust_source_for_direct_real_clock(
                     }
                 }
             }
-            // Resolve inline tuple field projections (`(RealClock, 0).0.now()`,
-            // `(0, RealClock).1.now()`, `((RealClock, 0), 1).0.0.now()`) while avoiding
-            // false positives when a different tuple element is projected (`(RealClock, mock).1.now()`).
-            match check_inline_tuple_projection(code, pos, end) {
-                InlineTupleProj::Matched(proj_end) => {
-                    cursor = proj_end;
-                }
-                InlineTupleProj::WrongElement => {
-                    continue;
-                }
-                InlineTupleProj::None => {}
+            // Try direct method-call resolution first (so `(RealClock.now(), 0).0` and
+            // `(sink.push(RealClock.now()), 0).1` are caught directly), then fall back to
+            // inline tuple field projections (`(RealClock, 0).0.now()`, `((RealClock, 0).0, 1).0.now()`,
+            // `Box::new((RealClock, 0)).0.now()`, `return (RealClock, 0).0.now()`).
+            let mut candidate_cursors = [Some(cursor), None];
+            if let Some(proj_end) = check_inline_tuple_projection(code, pos, end) {
+                candidate_cursors[1] = Some(proj_end);
             }
-            // Check method-call syntax: `rc.now(...)`, `(rc).now(...)`, `RealClock {}.now(...)`,
-            // `RealClock::default().now(...)`, `RealClock.clone().now(...)`,
-            // `(&RealClock as &dyn Clock).now(...)`, `[RealClock][0].now(...)`.
-            loop {
-                let prev = cursor;
-                while cursor < bytes.len()
-                    && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b')')
-                {
-                    cursor += 1;
+            let mut recorded_for_match = false;
+            for mut cursor in candidate_cursors.into_iter().flatten() {
+                if recorded_for_match {
+                    break;
                 }
-                // Handle trailing comma before `)` (`Box::new(RealClock,).now()`).
-                if cursor < bytes.len() && bytes[cursor] == b',' {
-                    let mut p = cursor + 1;
-                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                        p += 1;
+                // Check method-call syntax: `rc.now(...)`, `(rc).now(...)`, `RealClock {}.now(...)`,
+                // `RealClock::default().now(...)`, `RealClock.clone().now(...)`,
+                // `(&RealClock as &dyn Clock).now(...)`, `[RealClock][0].now(...)`.
+                loop {
+                    let prev = cursor;
+                    while cursor < bytes.len()
+                        && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b')')
+                    {
+                        cursor += 1;
                     }
-                    if p < bytes.len() && bytes[p] == b')' {
-                        cursor = p + 1;
-                        continue;
-                    }
-                }
-                // Handle array literal + index: `[RealClock][0]` or `[RealClock; N][0]`
-                if cursor < bytes.len() && bytes[cursor] == b';' {
-                    let mut p = cursor + 1;
-                    let mut b_depth = 0usize;
-                    while p < bytes.len() {
-                        match bytes[p] {
-                            b'[' => b_depth += 1,
-                            b']' if b_depth == 0 => break,
-                            b']' => b_depth = b_depth.saturating_sub(1),
-                            b'{' | b'}' => break,
-                            _ => {}
-                        }
-                        p += 1;
-                    }
-                    if p < bytes.len() && bytes[p] == b']' {
-                        cursor = p;
-                    }
-                }
-                if cursor < bytes.len() && bytes[cursor] == b']' {
-                    let mut p = cursor + 1;
-                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                        p += 1;
-                    }
-                    if p < bytes.len() && bytes[p] == b'[' {
-                        let mut depth = 0usize;
-                        let mut close_b = None;
-                        for (idx, &b) in bytes.iter().enumerate().skip(p) {
-                            if b == b'[' {
-                                depth += 1;
-                            } else if b == b']' {
-                                depth = depth.saturating_sub(1);
-                                if depth == 0 {
-                                    close_b = Some(idx);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(cb) = close_b {
-                            cursor = cb + 1;
-                            continue;
-                        }
-                    }
-                }
-                // Handle parenthesized trait-object cast: `(&RealClock as &dyn Clock).now()`
-                if code[cursor..].starts_with("as") {
-                    let after_as = cursor + 2;
-                    if after_as < bytes.len() && bytes[after_as].is_ascii_whitespace() {
-                        let mut p = after_as;
-                        while p < bytes.len()
-                            && !matches!(bytes[p], b')' | b';' | b'{' | b'}' | b',')
-                        {
+                    // Handle trailing comma before `)` (`Box::new(RealClock,).now()`).
+                    if cursor < bytes.len() && bytes[cursor] == b',' {
+                        let mut p = cursor + 1;
+                        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
                             p += 1;
                         }
                         if p < bytes.len() && bytes[p] == b')' {
@@ -4766,56 +4831,116 @@ fn scan_rust_source_for_direct_real_clock(
                             continue;
                         }
                     }
-                }
-                // Handle `.clone()` chaining before `.now()`
-                if cursor < bytes.len() && bytes[cursor] == b'.' {
-                    let mut p = cursor + 1;
-                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                        p += 1;
-                    }
-                    if code[p..].starts_with("clone") {
-                        let after_cl = p + 5;
-                        if is_ident_boundary_right(code, after_cl) {
-                            let mut q = after_cl;
-                            while q < bytes.len() && bytes[q].is_ascii_whitespace() {
-                                q += 1;
+                    // Handle array literal + index: `[RealClock][0]` or `[RealClock; N][0]`
+                    if cursor < bytes.len() && bytes[cursor] == b';' {
+                        let mut p = cursor + 1;
+                        let mut b_depth = 0usize;
+                        while p < bytes.len() {
+                            match bytes[p] {
+                                b'[' => b_depth += 1,
+                                b']' if b_depth == 0 => break,
+                                b']' => b_depth = b_depth.saturating_sub(1),
+                                b'{' | b'}' => break,
+                                _ => {}
                             }
-                            if q < bytes.len() && bytes[q] == b'(' {
-                                let mut r = q + 1;
-                                while r < bytes.len() && bytes[r].is_ascii_whitespace() {
-                                    r += 1;
-                                }
-                                if r < bytes.len() && bytes[r] == b')' {
-                                    cursor = r + 1;
-                                    continue;
-                                }
-                            }
+                            p += 1;
+                        }
+                        if p < bytes.len() && bytes[p] == b']' {
+                            cursor = p;
                         }
                     }
-                }
-                if cursor == prev {
-                    break;
-                }
-            }
-            if cursor < bytes.len() && bytes[cursor] == b'.' {
-                cursor += 1;
-                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                    cursor += 1;
-                }
-                if code[cursor..].starts_with("r#") {
-                    cursor += 2;
-                }
-                if code[cursor..].starts_with("now") {
-                    let after_now = cursor + "now".len();
-                    let now_boundary_ok = is_ident_boundary_right(code, after_now);
-                    if now_boundary_ok {
-                        let mut p = after_now;
+                    if cursor < bytes.len() && bytes[cursor] == b']' {
+                        let mut p = cursor + 1;
                         while p < bytes.len() && bytes[p].is_ascii_whitespace() {
                             p += 1;
                         }
-                        if p < bytes.len() && bytes[p] == b'(' {
-                            let end_line = byte_offset_to_line(p);
-                            record_violation(start_line, end_line);
+                        if p < bytes.len() && bytes[p] == b'[' {
+                            let mut depth = 0usize;
+                            let mut close_b = None;
+                            for (idx, &b) in bytes.iter().enumerate().skip(p) {
+                                if b == b'[' {
+                                    depth += 1;
+                                } else if b == b']' {
+                                    depth = depth.saturating_sub(1);
+                                    if depth == 0 {
+                                        close_b = Some(idx);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(cb) = close_b {
+                                cursor = cb + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    // Handle parenthesized trait-object cast: `(&RealClock as &dyn Clock).now()`
+                    if code[cursor..].starts_with("as") {
+                        let after_as = cursor + 2;
+                        if after_as < bytes.len() && bytes[after_as].is_ascii_whitespace() {
+                            let mut p = after_as;
+                            while p < bytes.len()
+                                && !matches!(bytes[p], b')' | b';' | b'{' | b'}' | b',')
+                            {
+                                p += 1;
+                            }
+                            if p < bytes.len() && bytes[p] == b')' {
+                                cursor = p + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    // Handle `.clone()` chaining before `.now()`
+                    if cursor < bytes.len() && bytes[cursor] == b'.' {
+                        let mut p = cursor + 1;
+                        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                            p += 1;
+                        }
+                        if code[p..].starts_with("clone") {
+                            let after_cl = p + 5;
+                            if is_ident_boundary_right(code, after_cl) {
+                                let mut q = after_cl;
+                                while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                                    q += 1;
+                                }
+                                if q < bytes.len() && bytes[q] == b'(' {
+                                    let mut r = q + 1;
+                                    while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+                                        r += 1;
+                                    }
+                                    if r < bytes.len() && bytes[r] == b')' {
+                                        cursor = r + 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if cursor == prev {
+                        break;
+                    }
+                }
+                if cursor < bytes.len() && bytes[cursor] == b'.' {
+                    cursor += 1;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    if code[cursor..].starts_with("r#") {
+                        cursor += 2;
+                    }
+                    if code[cursor..].starts_with("now") {
+                        let after_now = cursor + "now".len();
+                        let now_boundary_ok = is_ident_boundary_right(code, after_now);
+                        if now_boundary_ok {
+                            let mut p = after_now;
+                            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                                p += 1;
+                            }
+                            if p < bytes.len() && bytes[p] == b'(' {
+                                let end_line = byte_offset_to_line(p);
+                                record_violation(start_line, end_line);
+                                recorded_for_match = true;
+                            }
                         }
                     }
                 }
@@ -20365,6 +20490,76 @@ pub fn via_qpath() -> std::time::Instant {
             "expected 9 violations, got {}: {:#?}",
             report.violations.len(),
             report.violations
+        );
+    }
+
+    #[test]
+    fn round45_inline_tuple_now_keywords_boxed_nested_and_unicode_fn_spans() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        for dir in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        let bad_src = r#"
+use ucc_hardware::traits::{Clock, RealClock};
+
+pub fn bypass_proj_0() -> std::time::Instant {
+    (RealClock.now(), 0).0
+}
+pub fn bypass_proj_1(sink: &mut Vec<std::time::Instant>) -> i32 {
+    (sink.push(RealClock.now()), 0).1
+}
+pub fn bypass_local_proj() -> std::time::Instant {
+    let c = RealClock;
+    (c.now(), 0).0
+}
+pub fn via_return() -> std::time::Instant {
+    return (RealClock, 0).0.now();
+}
+pub fn via_return_chained() -> std::time::Instant {
+    return ((RealClock, 0), 1).0.0.now();
+}
+pub fn inline_boxed_tuple_proj() -> std::time::Instant {
+    Box::new((RealClock, 0)).0.now()
+}
+pub fn inline_owned_tuple_proj() -> std::time::Instant {
+    std::borrow::Cow::Owned((RealClock, 0)).0.now()
+}
+pub fn nested_inline_proj() -> std::time::Instant {
+    ((RealClock, 0).0, 1).0.now()
+}
+trait αfn { const C: RealClock; }
+struct Foo;
+impl αfn for Foo { const C: RealClock = RealClock; }
+pub fn caller() -> std::time::Instant {
+    <Foo as αfn>::C.now()
+}
+"#;
+        let ok_src = r#"
+use ucc_hardware::traits::{Clock, RealClock};
+pub fn clean_discard(mock: &dyn Clock) -> std::time::Instant {
+    ((RealClock, 0).0, mock).1.now()
+}
+"#;
+        fs::write(root.join("crates/uccd/src/r45_bad.rs"), bad_src).expect("write bad");
+        fs::write(root.join("crates/uccd/src/r45_ok.rs"), ok_src).expect("write ok");
+        let rep = check_clock_hygiene(root);
+        assert!(rep.error.is_none(), "unexpected error: {:?}", rep.error);
+        assert!(!rep.passed);
+        assert!(
+            !rep.violations.iter().any(|v| v.file.ends_with("r45_ok.rs")),
+            "discarded inner tuple must not false-positive: {:?}",
+            rep.violations
+        );
+        let bad_hits: Vec<_> = rep
+            .violations
+            .iter()
+            .filter(|v| v.file.ends_with("r45_bad.rs"))
+            .collect();
+        assert_eq!(
+            bad_hits.len(),
+            9,
+            "expected all 9 Round 45 bypasses flagged, got: {bad_hits:?}"
         );
     }
 

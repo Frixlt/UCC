@@ -1903,9 +1903,22 @@ fn r2_01_02_clock_hygiene_rejects_string_literal_marker_multiline_and_method_rea
         .iter()
         .filter(|v| v.file == "crates/uccd/src/multiline_and_method.rs")
         .collect();
+    assert_eq!(
+        uccd_hits.len(),
+        2,
+        "expected exact 2 violations (multiline Clock::now(&RealClock) and RealClock.now()): {:?}",
+        uccd_hits
+    );
     assert!(
-        uccd_hits.len() >= 2,
-        "expected both multiline Clock::now(&RealClock) and RealClock.now() violations: {:?}",
+        uccd_hits.iter().any(|v| v.snippet.contains("Clock::now")),
+        "missing multiline Clock::now violation: {:?}",
+        uccd_hits
+    );
+    assert!(
+        uccd_hits
+            .iter()
+            .any(|v| v.snippet.contains("RealClock.now()")),
+        "missing RealClock.now() violation: {:?}",
         uccd_hits
     );
 }
@@ -2560,15 +2573,16 @@ mod tests {
         !files.contains(&"crates/ucc-core/src/clean_generic.rs"),
         "unexpected false positive on clean generic Clock::now: {rep:?}"
     );
-    let worker_lines: Vec<usize> = rep
+    let worker_lines: std::collections::BTreeSet<usize> = rep
         .violations
         .iter()
         .filter(|v| v.file == "crates/uccd/src/worker.rs")
         .map(|v| v.line)
         .collect();
-    assert!(
-        worker_lines.len() >= 10,
-        "expected all worker.rs bypasses flagged, got lines {worker_lines:?}: {rep:?}"
+    assert_eq!(
+        worker_lines.len(),
+        10,
+        "expected exact 10 distinct violation lines in worker.rs, got {worker_lines:?}: {rep:?}"
     );
 }
 
@@ -2704,7 +2718,21 @@ pub fn bypass_qualified() -> std::time::Instant { <Id<std::time::Instant>>::now(
             !rep.passed,
             "expected transparent generic Instant bypasses to fail"
         );
-        assert!(rep.violations.len() >= 2, "got {:?}", rep.violations);
+        assert_eq!(rep.violations.len(), 2, "got {:?}", rep.violations);
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.snippet.contains("Id::<std::time::Instant>::now()")),
+            "missing Id turbofish violation: {:?}",
+            rep.violations
+        );
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.snippet.contains("<Id<std::time::Instant>>::now()")),
+            "missing qualified <Id<...>>::now() violation: {:?}",
+            rep.violations
+        );
     }
 
     // 2. R2-P1-2: private module-level const RealClock passed to bare Clock::now
@@ -2750,7 +2778,18 @@ pub fn bypass_direct_repeat() { let _ = [RealClock; 1][0].now(); }
             !rep.passed,
             "expected repeat array RealClock bypasses to fail"
         );
-        assert!(rep.violations.len() >= 3, "got {:?}", rep.violations);
+        assert_eq!(rep.violations.len(), 3, "got {:?}", rep.violations);
+        for expected in [
+            "bypass_repeat_index",
+            "bypass_repeat_pat",
+            "bypass_direct_repeat",
+        ] {
+            assert!(
+                rep.violations.iter().any(|v| v.snippet.contains(expected)),
+                "missing `{expected}` violation: {:?}",
+                rep.violations
+            );
+        }
     }
 
     // 4. R2-P1-4: multiline `<SelfTy \n as Trait>::Assoc`
@@ -2818,7 +2857,14 @@ pub fn bypass_param(&c: &RealClock) { let _ = c.now(); }
             !rep.passed,
             "expected &c tuple/param RealClock bypasses to fail"
         );
-        assert!(rep.violations.len() >= 2, "got {:?}", rep.violations);
+        assert_eq!(rep.violations.len(), 2, "got {:?}", rep.violations);
+        for expected in ["bypass_tuple", "bypass_param"] {
+            assert!(
+                rep.violations.iter().any(|v| v.snippet.contains(expected)),
+                "missing `{expected}` violation: {:?}",
+                rep.violations
+            );
+        }
     }
 
     // 7. R2-P2-1, R2-P2-2, R2-P2-3: false positives must stay clean
@@ -2970,14 +3016,16 @@ pub fn tick(clock: &dyn Clock) -> std::time::Instant {
             rep.violations
         );
     }
-    let match_if_let_count = rep
+    let match_if_let_lines: std::collections::BTreeSet<usize> = rep
         .violations
         .iter()
         .filter(|v| v.file == "crates/uccd/src/match_if_let.rs")
-        .count();
-    assert!(
-        match_if_let_count >= 2,
-        "expected both match and if-let bypasses flagged in match_if_let.rs, got {match_if_let_count}: {:?}",
+        .map(|v| v.line)
+        .collect();
+    assert_eq!(
+        match_if_let_lines.len(),
+        2,
+        "expected exact 2 distinct violation lines (match and if-let) in match_if_let.rs, got {match_if_let_lines:?}: {:?}",
         rep.violations
     );
     assert!(
