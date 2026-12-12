@@ -4891,5 +4891,16 @@ mod r4_w3_2_tests {
             "set_state_map must update StateStore desired.base_profile_id even while TempProfile lease is active"
         );
         assert_eq!(snap.desired.active_profile_id, "performance");
+
+        // R5-R3-01: clearing state_map via empty profile_id must also sync desired.base_profile_id
+        assert!(backend.set_state_map(&cur_state, ""));
+        let expected_fallback = backend.base_profile_id_for_current_power_state();
+        assert_ne!(expected_fallback, "Quiet [Built-in]");
+        let snap_after_clear = backend.facade.state_store().load();
+        assert_eq!(
+            snap_after_clear.desired.base_profile_id, expected_fallback,
+            "clearing state_map must update StateStore desired.base_profile_id while TempProfile lease is active"
+        );
+        assert_eq!(snap_after_clear.desired.active_profile_id, "performance");
     }
 }
