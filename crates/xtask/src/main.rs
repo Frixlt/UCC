@@ -2625,7 +2625,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut in_func = false;
             for line in content.lines() {
                 if in_func {
-                    if line.trim_end() == "}" {
+                    if xtask::release::is_top_level_func_end(line) {
                         in_func = false;
                     }
                     continue;
@@ -2722,7 +2722,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut in_func = false;
             for line in content.lines() {
                 if in_func {
-                    if line.trim_end() == "}" {
+                    if xtask::release::is_top_level_func_end(line) {
                         in_func = false;
                     }
                     continue;
@@ -2746,7 +2746,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut in_func = false;
             for line in content.lines() {
                 if in_func {
-                    if line.trim_end() == "}" {
+                    if xtask::release::is_top_level_func_end(line) {
                         in_func = false;
                     }
                     continue;
@@ -3138,6 +3138,7 @@ fn rewrite_manifest_version(
             }
         }
         ManifestKind::Pkgbuild => {
+            xtask::release::validate_bash_syntax(content, "PKGBUILD")?;
             let version_changed = parse_manifest_version(ManifestKind::Pkgbuild, content)
                 .map(|cur| cur != new_version)
                 .unwrap_or(true);
@@ -3148,7 +3149,7 @@ fn rewrite_manifest_version(
             for (idx, line) in lines.iter_mut().enumerate() {
                 let orig = line.clone();
                 if in_func {
-                    if orig.trim_end() == "}" {
+                    if xtask::release::is_top_level_func_end(&orig) {
                         in_func = false;
                     }
                     continue;
@@ -3252,12 +3253,13 @@ fn rewrite_manifest_version(
             lines = combined;
         }
         ManifestKind::DkmsConf => {
+            xtask::release::validate_bash_syntax(content, "dkms.conf")?;
             let mut found = false;
             let mut in_func = false;
             for line in &mut lines {
                 let orig = line.clone();
                 if in_func {
-                    if orig.trim_end() == "}" {
+                    if xtask::release::is_top_level_func_end(&orig) {
                         in_func = false;
                     }
                     continue;
@@ -3288,6 +3290,7 @@ fn rewrite_manifest_version(
             }
         }
         ManifestKind::KernelPkgbuild => {
+            xtask::release::validate_bash_syntax(content, "kernel PKGBUILD")?;
             let version_changed = parse_manifest_version(ManifestKind::KernelPkgbuild, content)
                 .map(|cur| cur != new_version)
                 .unwrap_or(true);
@@ -3298,7 +3301,7 @@ fn rewrite_manifest_version(
             for (idx, line) in lines.iter_mut().enumerate() {
                 let orig = line.clone();
                 if in_func {
-                    if orig.trim_end() == "}" {
+                    if xtask::release::is_top_level_func_end(&orig) {
                         in_func = false;
                     }
                     continue;
@@ -3340,6 +3343,12 @@ fn rewrite_manifest_version(
     let mut out = lines.join("\n");
     if trailing_nl {
         out.push('\n');
+    }
+    if matches!(
+        kind,
+        ManifestKind::Pkgbuild | ManifestKind::DkmsConf | ManifestKind::KernelPkgbuild
+    ) {
+        xtask::release::validate_bash_syntax(&out, "rewritten shell manifest")?;
     }
     Ok(out)
 }
@@ -5071,5 +5080,10 @@ mod tests {
             rewrite_manifest_version(ManifestKind::PackageNix, nix_ident_quotes, "2.1.0").unwrap();
         assert!(rewritten2.contains("version ? \"9.9.9\""));
         assert!(rewritten2.contains("version ? \"2.1.0\","));
+    }
+    #[test]
+    fn versioned_manifests_matches_arch_check_ssot() {
+        let main_paths: Vec<&str> = VERSIONED_MANIFESTS.iter().map(|(p, _)| *p).collect();
+        assert_eq!(main_paths, xtask::arch_check::VERSIONED_MANIFEST_REL_PATHS);
     }
 }

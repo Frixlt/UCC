@@ -236,3 +236,127 @@ fn load_workspace_inventory_fails_closed_on_missing_manifest() {
     let dir = TempDir::new().unwrap();
     assert!(load_workspace_inventory(&dir.path().join("Cargo.toml")).is_err());
 }
+
+#[test]
+fn clock_hygiene_covers_impl_methods_monotonic_now_and_cfg_all_test() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_file(
+        tmp.path(),
+        "crates/ucc-core/src/lib.rs",
+        concat!(
+            "use ucc_hardware::RealClock;\n",
+            "pub struct S;\n",
+            "impl S {\n",
+            "    pub fn bad_local(&self) { let c = RealClock; let _ = c.now(); }\n",
+            "    pub fn bad_mono(&self) { let _ = RealClock::monotonic_now(); }\n",
+            "    #[cfg(all(feature = \"extra\", test))]\n",
+            "    fn test_only(&self) { let _ = std::time::Instant::now(); }\n",
+            "}\n",
+        ),
+    );
+    let report = check_clock_hygiene(tmp.path());
+    assert!(!report.passed);
+    assert_eq!(
+        report.violations.len(),
+        2,
+        "expected 2 violations, got {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn octal_nofollow_catches_macro_literals_and_skips_cfg_test_impl() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_file(
+        tmp.path(),
+        "crates/ucc-core/src/lib.rs",
+        concat!(
+            "macro_rules! flags { ($x:expr) => { $x }; }\n",
+            "pub fn bad() -> i32 { flags!(0o400000i32) }\n",
+            "pub fn ok() -> u32 { 0o644 }\n",
+            "pub struct S;\n",
+            "impl S {\n",
+            "    #[cfg(all(target_os = \"linux\", test))]\n",
+            "    fn ignored(&self) -> i32 { 0o400_000 }\n",
+            "}\n",
+        ),
+    );
+    let report = check_no_hardcoded_o_nofollow_octal(tmp.path());
+    assert!(!report.passed);
+    assert_eq!(
+        report.violations.len(),
+        1,
+        "expected 1 violation, got {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn safety_contract_rejects_build_rs_firmware_disassembly_and_tools_patch() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_file(
+        tmp.path(),
+        "tools/Cargo.toml",
+        "[workspace]\n[patch.crates-io]\nserde = { path = \"../evil\" }\n",
+    );
+    write_file(
+        tmp.path(),
+        "tools/ucc-safety-contract/Cargo.toml",
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"1.0.0\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "tools/ucc-safety-contract/build.rs",
+        "fn main() {}\n",
+    );
+    write_file(
+        tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        "pub fn leak() { let _ = FirmwareDisassembly::default(); }\n",
+    );
+    let iso = check_safety_contract_isolation(tmp.path());
+    assert!(!iso.passed);
+    assert!(iso.violations.iter().any(|v| v.contains("build.rs")));
+    assert!(iso
+        .violations
+        .iter()
+        .any(|v| v.contains("tools/Cargo.toml")));
+    assert!(iso
+        .violations
+        .iter()
+        .any(|v| v.contains("FirmwareDisassembly")));
+}
+
+#[test]
+fn kernel_validation_rejects_relaxed_bounds_inverted_ranges_and_shadowing_arm() {
+    let bad = concat!(
+        "pub const UWCC_SMRW_MAX_LEN: usize = 64;\n",
+        "pub const UWCC_SMRW_TABLE_LIMIT: usize = 0x0100;\n",
+        "pub const UWCC_PWUP_MAX_LEVEL: u8 = 7;\n",
+        "pub const UWCC_PWBT_MAX_WATTS: u16 = 2400;\n",
+        "pub const UWCC_PWDB_MAX_WATTS: u16 = 800;\n",
+        "pub const UWCC_FAN_DUTY_MAX_RAW: u8 = 201;\n",
+        "pub const UWCC_DEADMAN_MIN_MS: u32 = 20_000;\n",
+        "pub const UWCC_DEADMAN_MAX_MS: u32 = 10_000;\n",
+        "pub const UWCC_DEADMAN_DEFAULT_MS: u32 = 15_000;\n",
+        "pub const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1_000_000;\n",
+        "pub const EC_READ_ADDR_MIN: u16 = 0x0400;\n",
+        "pub const EC_READ_ADDR_MAX: u16 = 0x18FF;\n",
+        "pub const UWCC_MUX_MODE_MIN: u8 = 0;\n",
+        "pub const UWCC_MUX_MODE_MAX: u8 = 4;\n",
+        "pub fn ec_write_clear_mask(addr: u16) -> u8 { match addr { _ => 0, 0x07C5 => 0x10, 0x07B9 => 0x80 } }\n",
+    );
+    let errs = validate_kernel_validation_content(bad, KernelSafetyBounds::default());
+    assert!(
+        errs.iter().any(|e| e.contains("UWCC_FAN_DUTY_MAX_RAW")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("inverted safety range")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("shadows required")),
+        "{errs:?}"
+    );
+}

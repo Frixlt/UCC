@@ -234,6 +234,12 @@ pub fn is_top_level_func_start(line: &str) -> bool {
     before.ends_with("()") && before.len() > 2
 }
 
+/// Returns `true` if `line` closes a top-level shell function body (`}` at column 0,
+/// optionally followed by whitespace and a `#` comment).
+pub fn is_top_level_func_end(line: &str) -> bool {
+    !line.starts_with(char::is_whitespace) && strip_bash_comment(line).trim_end() == "}"
+}
+
 fn find_close_paren(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut in_sq = false;
@@ -289,9 +295,10 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     let mut var_indices = Vec::new();
     let mut sha_refs_var = false;
     let mut in_func = false;
+    let mut in_sha_array = false;
     for (idx, line) in lines.iter().enumerate() {
         if in_func {
-            if line.trim_end() == "}" {
+            if is_top_level_func_end(line) {
                 in_func = false;
             }
             continue;
@@ -305,10 +312,21 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
         if trimmed.starts_with("_release_sha256=") {
             var_indices.push(idx);
         }
-        if trimmed.starts_with("sha256sums=(")
-            && (code.contains("$_release_sha256") || code.contains("${_release_sha256"))
-        {
-            sha_refs_var = true;
+        if let Some(after_open) = trimmed.strip_prefix("sha256sums=(") {
+            in_sha_array = true;
+            if after_open.contains("$_release_sha256") || after_open.contains("${_release_sha256") {
+                sha_refs_var = true;
+            }
+            if find_close_paren(after_open).is_some() {
+                in_sha_array = false;
+            }
+        } else if in_sha_array {
+            if code.contains("$_release_sha256") || code.contains("${_release_sha256") {
+                sha_refs_var = true;
+            }
+            if find_close_paren(code).is_some() {
+                in_sha_array = false;
+            }
         }
     }
 
@@ -347,7 +365,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     let mut i = 0;
     while i < lines.len() {
         if in_func {
-            if lines[i].trim_end() == "}" {
+            if is_top_level_func_end(&lines[i]) {
                 in_func = false;
             }
             i += 1;
@@ -419,6 +437,16 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
                     format!(
                         "{indent}sha256sums=('{normalized}' {extra}{ws_before_comment}{comment}"
                     )
+                };
+            } else if entry_idx == end_j {
+                let close_pos = find_close_paren(c).unwrap_or(c.len());
+                let before_close = c[..close_pos].trim();
+                let tail = &orig[close_pos..];
+                let extra = split_first_bash_token(before_close).1.trim();
+                lines[entry_idx] = if extra.is_empty() {
+                    format!("{entry_indent}'{normalized}'{tail}")
+                } else {
+                    format!("{entry_indent}'{normalized}' {extra}{tail}")
                 };
             } else {
                 let extra = split_first_bash_token(c.trim()).1.trim();
@@ -605,5 +633,28 @@ fi
             .contains("00000000000000000000000000000000"));
         assert!(update_pkgbuild_sha256(&pkgbuild, &digest, false).unwrap());
         assert!(!update_pkgbuild_sha256(&pkgbuild, &digest, false).unwrap());
+    }
+    #[test]
+    fn rewrite_pkgbuild_multiline_sha256sums_and_func_end_comment() {
+        let valid_sha = "a".repeat(64);
+        let pk_var = "pkgver=1.2.0\nbuild() {\n  _release_sha256='ignored'\n} # end build\n_release_sha256='SKIP'\nsha256sums=(\n  \"${UCC_TARBALL_SHA256:-$_release_sha256}\"\n  'SKIP'\n)\n";
+        let out = rewrite_pkgbuild_sha256(pk_var, &valid_sha).expect("multiline var ref");
+        assert!(out.contains(&format!("_release_sha256='{valid_sha}'")));
+        assert!(out.contains("  _release_sha256='ignored'"));
+
+        let pk_close = "pkgver=1.2.0\nsha256sums=(\n  'SKIP')\n";
+        let out2 =
+            rewrite_pkgbuild_sha256(pk_close, &valid_sha).expect("close paren on entry line");
+        assert!(out2.contains(&format!("  '{valid_sha}')")));
+
+        let pk_dup =
+            "_release_sha256='a'\n_release_sha256='b'\nsha256sums=(\"$_release_sha256\")\n";
+        assert!(rewrite_pkgbuild_sha256(pk_dup, &valid_sha).is_err());
+
+        let pk_orphan = "_release_sha256='SKIP'\nsha256sums=('SKIP')\n";
+        assert!(rewrite_pkgbuild_sha256(pk_orphan, &valid_sha).is_err());
+
+        assert!(validate_bash_syntax("pkgver=1.2.0\n", "test").is_ok());
+        assert!(validate_bash_syntax("if then fi\n", "test").is_err());
     }
 }

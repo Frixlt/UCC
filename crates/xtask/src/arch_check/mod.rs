@@ -4,6 +4,7 @@
 //! verification (`baseline-check`), and Phase 2 safety gates (`phase2-check`).
 
 mod baseline;
+mod clock_hygiene;
 mod manifests;
 mod phase2;
 mod rust_ast;
@@ -26,11 +27,12 @@ pub(crate) use manifests::{
     split_once_outside_quotes, split_toml_key_segments,
 };
 
+pub use clock_hygiene::check_clock_hygiene;
 pub use phase2::{
-    check_kernel_validation_bounds, check_validation_gen_zero_diff, compare_validation_gen_bytes,
+    check_kernel_validation_bounds, check_validation_gen_zero_diff,
     validate_kernel_validation_content, KernelSafetyBounds,
 };
-pub use rust_ast::{check_clock_hygiene, check_no_hardcoded_o_nofollow_octal};
+pub use rust_ast::check_no_hardcoded_o_nofollow_octal;
 pub(crate) use rust_ast::{is_cfg_test_attribute, preprocess_rust_source};
 pub use safety_contract::{
     check_safety_contract_citations, check_safety_contract_isolation,
@@ -349,6 +351,9 @@ pub(crate) fn check_path_no_symlinks(
         }
     }
     match fs::symlink_metadata(&cur) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("symlink is forbidden: {}", cur.display()))
+        }
         Ok(meta) => Ok(Some(meta)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("failed inspecting {}: {e}", cur.display())),

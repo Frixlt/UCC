@@ -514,25 +514,31 @@ fn collect_cargo_tomls(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Resu
 }
 
 fn extract_package_name_from_toml(content: &str) -> Option<String> {
-    let mut in_pkg = false;
+    let (mut in_root, mut in_pkg) = (true, false);
     for (_, stmt) in combine_multiline_toml_statements(content) {
         if stmt.starts_with('[') && stmt.ends_with(']') {
             let segs = split_toml_key_segments(stmt.trim_matches(|c| c == '[' || c == ']'));
+            in_root = false;
             in_pkg = segs.len() == 1 && segs[0] == "package";
             continue;
         }
         if let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') {
             let segs = split_toml_key_segments(lhs);
             if (in_pkg && segs.len() == 1 && segs[0] == "name")
-                || (segs.len() == 2 && segs[0] == "package" && segs[1] == "name")
+                || (in_root && segs.len() == 2 && segs[0] == "package" && segs[1] == "name")
             {
                 return crate::phase3_check::parse_toml_string_literal(rhs);
             }
-            if segs.len() == 1 && segs[0] == "package" {
-                let inner = rhs.trim().strip_prefix('{')?.strip_suffix('}')?;
-                for part in split_top_level_commas(inner) {
-                    if let Some(val) = parse_toml_string_field(part, "name") {
-                        return Some(val);
+            if in_root && segs.len() == 1 && segs[0] == "package" {
+                if let Some(inner) = rhs
+                    .trim()
+                    .strip_prefix('{')
+                    .and_then(|s| s.strip_suffix('}'))
+                {
+                    for part in split_top_level_commas(inner) {
+                        if let Some(val) = parse_toml_string_field(part, "name") {
+                            return Some(val);
+                        }
                     }
                 }
             }
@@ -554,17 +560,18 @@ pub(crate) fn parse_toml_string_field(stmt: &str, key: &str) -> Option<String> {
 }
 
 pub(super) fn parse_workspace_array_from_toml(content: &str, key: &str) -> Vec<String> {
-    let (mut in_ws, mut out) = (false, Vec::new());
+    let (mut in_root, mut in_ws, mut out) = (true, false, Vec::new());
     for (_, stmt) in combine_multiline_toml_statements(content) {
         if stmt.starts_with('[') && stmt.ends_with(']') {
             let segs = split_toml_key_segments(stmt.trim_matches(|c| c == '[' || c == ']'));
+            in_root = false;
             in_ws = segs.len() == 1 && segs[0] == "workspace";
             continue;
         }
         if let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') {
             let segs = split_toml_key_segments(lhs);
             let matched = (in_ws && segs.len() == 1 && segs[0] == key)
-                || (segs.len() == 2 && segs[0] == "workspace" && segs[1] == key);
+                || (in_root && segs.len() == 2 && segs[0] == "workspace" && segs[1] == key);
             if matched {
                 if let Some(arr) = rhs
                     .trim()
@@ -602,27 +609,41 @@ fn step_quote(quote: &mut Option<char>, esc: &mut bool, ch: char) -> bool {
 }
 
 pub(crate) fn split_toml_key_segments(key_path: &str) -> Vec<String> {
-    let (mut segs, mut cur, mut quote, mut esc) = (Vec::new(), String::new(), None, false);
+    let (mut segs, mut cur, mut quote, mut esc, mut saw_q) =
+        (Vec::new(), String::new(), None, false, false);
     for ch in key_path.chars() {
-        let (was_quoted, was_esc) = (quote.is_some(), esc);
+        let (was_q, was_esc) = (quote.is_some(), esc);
         if step_quote(&mut quote, &mut esc, ch) {
-            if was_quoted && (was_esc || (!esc && quote.is_some())) {
+            saw_q = true;
+            if was_q && (was_esc || (!esc && quote.is_some())) {
                 cur.push(ch);
             }
             continue;
         }
         if ch == '.' {
-            if !cur.trim().is_empty() {
-                segs.push(cur.trim().to_string());
+            let seg = if saw_q {
+                cur.clone()
+            } else {
+                cur.trim().to_string()
+            };
+            if !saw_q && seg.is_empty() {
+                return Vec::new();
             }
+            segs.push(seg);
             cur.clear();
-        } else {
+            saw_q = false;
+        } else if !saw_q || !ch.is_whitespace() {
             cur.push(ch);
         }
     }
-    if !cur.trim().is_empty() {
-        segs.push(cur.trim().to_string());
+    if quote.is_some() {
+        return Vec::new();
     }
+    let seg = if saw_q { cur } else { cur.trim().to_string() };
+    if !saw_q && seg.is_empty() {
+        return Vec::new();
+    }
+    segs.push(seg);
     segs
 }
 
@@ -661,44 +682,35 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     parts
 }
 
-fn strip_toml_line_comment(line: &str) -> &str {
-    let (mut quote, mut esc) = (None, false);
-    for (idx, ch) in line.char_indices() {
-        if !step_quote(&mut quote, &mut esc, ch) && ch == '#' {
-            return &line[..idx];
-        }
-    }
-    line
-}
-
 pub(crate) fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
     let (mut out, mut acc, mut start_line, mut brk, mut brc) =
         (Vec::new(), String::new(), 0, 0i32, 0i32);
+    let mut scanner = crate::TomlLineScanner::new();
     for (idx, raw) in content.lines().enumerate() {
-        let trimmed = strip_toml_line_comment(raw).trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if acc.is_empty() {
-            start_line = idx + 1;
-        } else {
-            acc.push(' ');
-        }
-        acc.push_str(trimmed);
-        let (mut quote, mut esc) = (None, false);
-        for ch in trimmed.chars() {
-            if step_quote(&mut quote, &mut esc, ch) {
-                continue;
+        let stripped = scanner.strip_line(raw);
+        let trimmed = stripped.trim();
+        if !trimmed.is_empty() {
+            if acc.is_empty() {
+                start_line = idx + 1;
+            } else {
+                acc.push(' ');
             }
-            match ch {
-                '[' => brk += 1,
-                ']' => brk -= 1,
-                '{' => brc += 1,
-                '}' => brc -= 1,
-                _ => {}
+            acc.push_str(trimmed);
+            let (mut quote, mut esc) = (None, false);
+            for ch in trimmed.chars() {
+                if step_quote(&mut quote, &mut esc, ch) {
+                    continue;
+                }
+                match ch {
+                    '[' => brk += 1,
+                    ']' => brk -= 1,
+                    '{' => brc += 1,
+                    '}' => brc -= 1,
+                    _ => {}
+                }
             }
         }
-        if brk <= 0 && brc <= 0 {
+        if !acc.is_empty() && !scanner.in_multiline_string() && brk <= 0 && brc <= 0 {
             brk = 0;
             brc = 0;
             out.push((start_line, std::mem::take(&mut acc)));
@@ -752,8 +764,12 @@ fn expand_workspace_pattern_inner(
             let next_segs = if head == "**" { segs } else { rest };
             for e in fs::read_dir(cur).map_err(|e| format!("read_dir {}: {e}", cur.display()))? {
                 let e = e.map_err(|e| format!("dir entry: {e}"))?;
+                let fname = e.file_name();
+                if head == "**" && (fname == "target" || fname == ".git") {
+                    continue;
+                }
                 let matched = head == "**"
-                    || e.file_name()
+                    || fname
                         .to_str()
                         .is_some_and(|s| glob_segment_matches(head, s));
                 let p = e.path();

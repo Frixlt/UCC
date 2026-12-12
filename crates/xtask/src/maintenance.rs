@@ -1683,7 +1683,7 @@ fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
     let mut in_func = false;
     for line in pkgbuild.lines() {
         if in_func {
-            if line.trim_end() == "}" {
+            if crate::release::is_top_level_func_end(line) {
                 in_func = false;
             }
             continue;

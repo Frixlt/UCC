@@ -54,28 +54,6 @@ impl Default for KernelSafetyBounds {
     }
 }
 
-/// Compares expected vs actual `validation_gen.rs` bytes, returning a concise diff message.
-pub fn compare_validation_gen_bytes(expected: &[u8], actual: &[u8]) -> Result<(), String> {
-    if expected == actual {
-        return Ok(());
-    }
-    let exp = String::from_utf8_lossy(expected);
-    let act = String::from_utf8_lossy(actual);
-    for (idx, (el, al)) in exp.lines().zip(act.lines()).enumerate() {
-        if el != al {
-            return Err(format!(
-                "validation_gen.rs drifted at line {}: expected `{el}`, found `{al}`",
-                idx + 1
-            ));
-        }
-    }
-    Err(format!(
-        "validation_gen.rs length drifted: expected {} bytes, found {} bytes",
-        expected.len(),
-        actual.len()
-    ))
-}
-
 /// Gate 3: Runs `ucc-spec-gen --check` to verify `validation_gen.rs` has zero drift.
 pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
     const RULE: &str = "VALIDATION_GEN_ZERO_DIFF";
@@ -191,7 +169,13 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
                 )
             }
         };
-        if let Ok(file) = syn::parse_file(&csrc) {
+        let Ok(file) = syn::parse_file(&csrc) else {
+            return Phase2GateReport::err(
+                RULE,
+                format!("Failed parsing safety-contract AST: {}", path.display()),
+            );
+        };
+        {
             let mut v = ContractBoundsVisitor::default();
             v.visit_file(&file);
             for (name, val) in v.consts {
@@ -308,9 +292,9 @@ struct ContractBoundsVisitor {
 }
 
 impl<'ast> Visit<'ast> for ContractBoundsVisitor {
-    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
-        if !has_cfg_test_attr(&item.attrs) {
-            visit::visit_item_mod(self, item);
+    fn visit_item(&mut self, item: &'ast Item) {
+        if !has_cfg_test_attr(item_attrs(item)) {
+            visit::visit_item(self, item);
         }
     }
     fn visit_item_const(&mut self, item: &'ast ItemConst) {
@@ -497,30 +481,65 @@ fn validate_kernel_validation_source(
         }
     }
 
-    if let Some(Ok(default_ms)) = top_consts.get("UWCC_DEADMAN_DEFAULT_MS") {
-        extracted.insert("UWCC_DEADMAN_DEFAULT_MS".to_string(), *default_ms);
-        let eff = |n: &str, fb: u64| {
-            extracted.get(n).copied().or_else(|| {
-                (allow_ssot && gen_reexports.contains(n))
-                    .then(|| gen_vals.and_then(|v| v.get(n).copied()).unwrap_or(fb))
-            })
-        };
-        if let (Some(lo), Some(hi)) = (
-            eff("UWCC_DEADMAN_MIN_MS", bounds.min_deadman_ms),
-            eff("UWCC_DEADMAN_MAX_MS", bounds.max_deadman_ms),
-        ) {
-            if *default_ms < lo || *default_ms > hi {
+    let eff = |ex: &BTreeMap<String, u64>, n: &str, fb: u64| {
+        ex.get(n).copied().or_else(|| {
+            (allow_ssot && gen_reexports.contains(n))
+                .then(|| gen_vals.and_then(|v| v.get(n).copied()).unwrap_or(fb))
+        })
+    };
+    let mut eff_default = None;
+    match top_consts.get("UWCC_DEADMAN_DEFAULT_MS") {
+        Some(Ok(d)) => {
+            if allow_ssot && gen_reexports.contains("UWCC_DEADMAN_DEFAULT_MS") {
                 violations.push(format!(
-                    "{rel_path}: `UWCC_DEADMAN_DEFAULT_MS` ({default_ms}) outside [{lo}..={hi}]"
+                    "{rel_path}: duplicate `UWCC_DEADMAN_DEFAULT_MS` (re-exported and locally defined)"
+                ));
+            }
+            extracted.insert("UWCC_DEADMAN_DEFAULT_MS".to_string(), *d);
+            eff_default = Some(*d);
+        }
+        Some(Err(e)) => violations.push(format!("{rel_path}: {e}")),
+        None if allow_ssot && gen_reexports.contains("UWCC_DEADMAN_DEFAULT_MS") => {
+            eff_default = gen_vals.and_then(|v| v.get("UWCC_DEADMAN_DEFAULT_MS").copied());
+        }
+        None => violations.push(format!(
+            "{rel_path}: missing required safety constant `UWCC_DEADMAN_DEFAULT_MS`"
+        )),
+    }
+    for (min_k, max_k, fb_lo, fb_hi) in [
+        (
+            "UWCC_DEADMAN_MIN_MS",
+            "UWCC_DEADMAN_MAX_MS",
+            bounds.min_deadman_ms,
+            bounds.max_deadman_ms,
+        ),
+        (
+            "EC_READ_ADDR_MIN",
+            "EC_READ_ADDR_MAX",
+            bounds.min_ec_read_addr,
+            bounds.max_ec_read_addr,
+        ),
+        ("UWCC_MUX_MODE_MIN", "UWCC_MUX_MODE_MAX", 0, 4),
+    ] {
+        if let (Some(lo), Some(hi)) = (eff(&extracted, min_k, fb_lo), eff(&extracted, max_k, fb_hi))
+        {
+            if lo > hi {
+                violations.push(format!(
+                    "{rel_path}: inverted safety range `{min_k}` ({lo}) > `{max_k}` ({hi})"
                 ));
             }
         }
-    } else if let Some(Err(e)) = top_consts.get("UWCC_DEADMAN_DEFAULT_MS") {
-        violations.push(format!("{rel_path}: {e}"));
-    } else if !(allow_ssot && gen_reexports.contains("UWCC_DEADMAN_DEFAULT_MS")) {
-        violations.push(format!(
-            "{rel_path}: missing required safety constant `UWCC_DEADMAN_DEFAULT_MS`"
-        ));
+    }
+    if let (Some(d), Some(lo), Some(hi)) = (
+        eff_default,
+        eff(&extracted, "UWCC_DEADMAN_MIN_MS", bounds.min_deadman_ms),
+        eff(&extracted, "UWCC_DEADMAN_MAX_MS", bounds.max_deadman_ms),
+    ) {
+        if d < lo || d > hi {
+            violations.push(format!(
+                "{rel_path}: `UWCC_DEADMAN_DEFAULT_MS` ({d}) outside [{lo}..={hi}]"
+            ));
+        }
     }
 
     match clear_mask_fns.len() {
@@ -559,7 +578,9 @@ fn collect_validation_gen_reexports(
         UseTree::Name(n) if prefix.iter().any(|s| s == "validation_gen") => {
             out.insert(n.ident.to_string());
         }
-        UseTree::Rename(r) if prefix.iter().any(|s| s == "validation_gen") => {
+        UseTree::Rename(r)
+            if prefix.iter().any(|s| s == "validation_gen") && r.ident == r.rename =>
+        {
             out.insert(r.rename.to_string());
         }
         _ => {}
@@ -625,8 +646,14 @@ fn validate_ec_write_clear_mask_fn(
         ));
         return;
     };
-    let mut found_07c5 = false;
-    let mut found_07b9 = false;
+    if let Some(p) = &param_name {
+        if !matches!(&*em.expr, Expr::Path(ep) if ep.path.is_ident(p)) {
+            violations.push(format!(
+                "{rel_path}: `{fn_name}` must match directly on parameter `{p}`"
+            ));
+        }
+    }
+    let (mut found_07c5, mut found_07b9) = (false, false);
     for arm in &em.arms {
         if arm.guard.is_some() {
             violations.push(format!(
@@ -644,6 +671,10 @@ fn validate_ec_write_clear_mask_fn(
                     found_07b9 = true;
                 }
             }
+        } else if !(found_07c5 && found_07b9) {
+            violations.push(format!(
+                "{rel_path}: `{fn_name}` non-literal arm shadows required `0x07C5`/`0x07B9` mappings"
+            ));
         }
     }
     if !found_07c5 {
