@@ -281,13 +281,17 @@ impl CommandPort for ArbiterCommandPort {
                 expected: expected_gen,
                 actual,
             }),
-            Err(ArbiterError::TimedOut { .. } | ArbiterError::TaskPanicked { .. }) => {
-                Ok(OpReceipt {
-                    op_id,
-                    owner_generation: expected_gen,
-                    deadline,
-                })
+            Err(ArbiterError::TimedOut { .. }) => {
+                if self.arbiter.domain_health(domain) == crate::HardwareHealth::Poisoned {
+                    Err(DispatchReject::RuntimeShuttingDown)
+                } else {
+                    Err(DispatchReject::Backpressure {
+                        lane,
+                        limit: self.arbiter.limits().limit_for(priority),
+                    })
+                }
             }
+            Err(ArbiterError::TaskPanicked { .. }) => Err(DispatchReject::RuntimeShuttingDown),
             Err(
                 ArbiterError::Fenced { .. }
                 | ArbiterError::CancelledBeforeStart

@@ -898,12 +898,13 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
     );
     fail_handler.store(false, Ordering::Release);
 
-    // 6. Handler panics after TASK_STARTED -> ArbiterError::TaskPanicked -> Ok(OpReceipt), not completed
+    // 6. Handler panics after TASK_STARTED -> ArbiterError::TaskPanicked -> fail-closed RuntimeShuttingDown, not completed
     panic_handler.store(true, Ordering::Release);
-    let panic_receipt = port
-        .dispatch(make_cmd(44, OffloadLane::Misc), tok.clone())
-        .expect("started task panic must return OpReceipt, not Suspending");
-    assert_eq!(panic_receipt.op_id, OpId(44));
+    assert_eq!(
+        port.dispatch(make_cmd(44, OffloadLane::Misc), tok.clone())
+            .unwrap_err(),
+        DispatchReject::RuntimeShuttingDown
+    );
     assert_eq!(port.cancel(OpId(44)), CancelOutcome::NotFound);
     panic_handler.store(false, Ordering::Release);
 

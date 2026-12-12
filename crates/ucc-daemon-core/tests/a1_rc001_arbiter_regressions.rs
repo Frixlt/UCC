@@ -547,3 +547,63 @@ fn r3_3_arbiter_command_port_completed_ops_is_bounded_ring_buffer() {
         CancelOutcome::AlreadyCompleted
     );
 }
+
+#[test]
+fn l2_p2_arbiter_command_port_fails_closed_on_panic_and_timeout() {
+    // 1. Handler panic must fail closed with RuntimeShuttingDown (never Ok(OpReceipt)).
+    {
+        let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        let epoch = arbiter.claim_ownership().expect("claim");
+        let port = ArbiterCommandPort::new(Arc::clone(&arbiter), Duration::from_secs(2), |_| {
+            panic!("simulated handler panic");
+        });
+        let auth = AuthToken {
+            principal: "uid:1000".into(),
+            generation: epoch,
+        };
+        let cmd = EffectCommand {
+            op_id: OpId(901),
+            lane: OffloadLane::Display,
+            resource: ResourceKey::new("display.probe"),
+            target: ResourceValue::U64(1),
+            deadline: OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(1_000))),
+        };
+        let res = port.dispatch(cmd, auth);
+        assert!(
+            matches!(res, Err(DispatchReject::RuntimeShuttingDown)),
+            "TaskPanicked must fail closed with RuntimeShuttingDown, got {res:?}"
+        );
+        arbiter.shutdown_workers();
+    }
+
+    // 2. Post-start timeout poisons domain and must fail closed with RuntimeShuttingDown.
+    {
+        let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        let epoch = arbiter.claim_ownership().expect("claim");
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let rel_bg = Arc::clone(&release);
+        let port =
+            ArbiterCommandPort::new(Arc::clone(&arbiter), Duration::from_millis(30), move |_| {
+                rel_bg.wait();
+                Ok(())
+            });
+        let auth = AuthToken {
+            principal: "uid:1000".into(),
+            generation: epoch,
+        };
+        let cmd = EffectCommand {
+            op_id: OpId(902),
+            lane: OffloadLane::Display,
+            resource: ResourceKey::new("display.probe"),
+            target: ResourceValue::U64(2),
+            deadline: OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(1_000))),
+        };
+        let res = port.dispatch(cmd, auth);
+        assert!(
+            matches!(res, Err(DispatchReject::RuntimeShuttingDown)),
+            "post-start TimedOut poisoning domain must fail closed, got {res:?}"
+        );
+        release.wait();
+        arbiter.shutdown_workers();
+    }
+}

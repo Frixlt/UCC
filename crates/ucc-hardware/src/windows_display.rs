@@ -353,6 +353,7 @@ mod win32 {
     use std::ptr;
 
     const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+    const MAX_DISPLAY_MODES: u32 = 8192;
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
     const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
     const CDS_TEST: u32 = 0x0000_0002;
@@ -778,7 +779,6 @@ mod win32 {
         ) -> Result<Vec<DisplayModeSpec>, WindowsDisplayError> {
             let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
-            const MAX_DISPLAY_MODES: u32 = 512;
             let mut modes = Vec::new();
             let mut mode = DevModeW::zeroed();
             let mut idx: u32 = 0;
@@ -807,7 +807,6 @@ mod win32 {
             let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
             let mut mode = DevModeW::zeroed();
-            const MAX_DISPLAY_MODES: u32 = 512;
             let mut saw_any = false;
             let mut idx: u32 = 0;
             while idx < MAX_DISPLAY_MODES {
