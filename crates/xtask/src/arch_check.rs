@@ -1190,18 +1190,14 @@ fn strip_let_else_tail(rhs: &str) -> &str {
             b']' => r_kd = r_kd.saturating_sub(1),
             _ if r_pd == 0 && r_bd == 0 && r_kd == 0 => {
                 let is_raw_ident = ri >= 2 && rb[ri - 2] == b'r' && rb[ri - 1] == b'#';
-                let left_ok = !is_raw_ident && (ri == 0 || !is_ident_continue(rb[ri - 1]));
-                if left_ok
-                    && rb[ri..].starts_with(b"if")
-                    && (ri + 2 == rb.len() || !is_ident_continue(rb[ri + 2]))
-                {
+                let left_ok =
+                    !is_raw_ident && rhs.is_char_boundary(ri) && is_ident_boundary_left(rhs, ri);
+                if left_ok && rb[ri..].starts_with(b"if") && is_ident_boundary_right(rhs, ri + 2) {
                     top_if_depth += 1;
                     ri += 2;
                     continue;
                 }
-                if left_ok
-                    && rb[ri..].starts_with(b"else")
-                    && (ri + 4 == rb.len() || !is_ident_continue(rb[ri + 4]))
+                if left_ok && rb[ri..].starts_with(b"else") && is_ident_boundary_right(rhs, ri + 4)
                 {
                     if top_if_depth > 0 {
                         top_if_depth -= 1;
@@ -1795,7 +1791,7 @@ fn unwrap_smart_pointer_ctor_expr(s: &str) -> Option<&str> {
     let ty_base = extract_smart_pointer_base(ty_path);
     let is_smart_ctor = (matches!(ty_base, "Box" | "Arc" | "Rc")
         && matches!(method, "new" | "from" | "pin"))
-        || (ty_base == "Pin" && matches!(method, "new" | "new_unchecked"))
+        || (ty_base == "Pin" && matches!(method, "new" | "new_unchecked" | "from"))
         || (ty_base == "ManuallyDrop" && method == "new")
         || (ty_base == "Cow" && matches!(method, "Borrowed" | "Owned"));
     if is_smart_ctor {
@@ -1933,29 +1929,82 @@ fn find_transparent_ctor_prefix_start(code: &str, open_idx: usize) -> Option<usi
                 break;
             }
             // Skip turbofish on type segment (e.g. `Box::<(RealClock, i32)>::new`)
+            // or UFCS qualified type (e.g. `<Box<_> as From<_>>::from`, `<Box<(RealClock, i32)>>::new`).
             let mut seg_scan = seg_end;
             if before[..seg_scan].ends_with('>') {
                 let mut depth = 0usize;
+                let mut lt_pos = None;
                 let b_bytes = before.as_bytes();
                 for (pos, ch) in before[..seg_scan].char_indices().rev() {
                     if ch == '>' {
-                        if pos > 0 && b_bytes[pos - 1] == b'-' {
+                        if pos > 0 && matches!(b_bytes[pos - 1], b'-' | b'=') {
                             continue;
                         }
                         depth += 1;
                     } else if ch == '<' {
                         depth = depth.saturating_sub(1);
                         if depth == 0 {
-                            seg_scan = pos;
+                            lt_pos = Some(pos);
                             break;
                         }
                     }
                 }
-                let pre_tf = before[..seg_scan].trim_end();
-                if let Some(stripped) = pre_tf.strip_suffix("::") {
-                    seg_scan = stripped.trim_end().len();
-                } else {
-                    seg_scan = pre_tf.len();
+                if let Some(open_lt) = lt_pos {
+                    let pre_tf = before[..open_lt].trim_end();
+                    if let Some(stripped) = pre_tf.strip_suffix("::") {
+                        seg_scan = stripped.trim_end().len();
+                    } else {
+                        let is_type_ident_before = pre_tf
+                            .chars()
+                            .next_back()
+                            .is_some_and(is_ident_continue_char)
+                            && {
+                                let kw_start = pre_tf
+                                    .char_indices()
+                                    .rev()
+                                    .take_while(|&(_, c)| is_ident_continue_char(c))
+                                    .last()
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(pre_tf.len());
+                                let is_label = (kw_start > 0
+                                    && pre_tf.as_bytes()[kw_start - 1] == b'\'')
+                                    || (kw_start >= 3
+                                        && &pre_tf.as_bytes()[kw_start - 3..kw_start] == b"'r#");
+                                let is_raw = kw_start >= 2
+                                    && &pre_tf.as_bytes()[kw_start - 2..kw_start] == b"r#"
+                                    && !is_label;
+                                !is_label
+                                    && (is_raw
+                                        || !matches!(
+                                            &pre_tf[kw_start..],
+                                            "return"
+                                                | "break"
+                                                | "match"
+                                                | "if"
+                                                | "while"
+                                                | "in"
+                                                | "yield"
+                                                | "else"
+                                                | "loop"
+                                                | "for"
+                                                | "as"
+                                                | "ref"
+                                                | "mut"
+                                                | "move"
+                                                | "unsafe"
+                                                | "async"
+                                                | "let"
+                                                | "const"
+                                                | "static"
+                                        ))
+                            };
+                        if is_type_ident_before {
+                            seg_scan = pre_tf.len();
+                        } else {
+                            start = open_lt;
+                            break;
+                        }
+                    }
                 }
             }
             if let Some((mut seg_start, _)) = before[..seg_scan]
@@ -1984,20 +2033,51 @@ fn ends_with_turbofish_before_paren(before: &str) -> bool {
         return false;
     }
     let b_bytes = before.as_bytes();
-    let mut depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
     let mut open_lt = None;
     for (pos, ch) in before.char_indices().rev() {
-        if ch == '>' {
-            if pos > 0 && matches!(b_bytes[pos - 1], b'-' | b'=') {
-                continue;
+        match ch {
+            ')' => paren_depth += 1,
+            '(' => {
+                if paren_depth == 0 {
+                    return false;
+                }
+                paren_depth -= 1;
             }
-            depth += 1;
-        } else if ch == '<' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                open_lt = Some(pos);
-                break;
+            ']' => bracket_depth += 1,
+            '[' => {
+                if bracket_depth == 0 {
+                    return false;
+                }
+                bracket_depth -= 1;
             }
+            '}' => brace_depth += 1,
+            '{' => {
+                if brace_depth == 0 {
+                    return false;
+                }
+                brace_depth -= 1;
+            }
+            ';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                return false;
+            }
+            '>' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                if pos > 0 && matches!(b_bytes[pos - 1], b'-' | b'=') {
+                    continue;
+                }
+                angle_depth += 1;
+            }
+            '<' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                angle_depth = angle_depth.saturating_sub(1);
+                if angle_depth == 0 {
+                    open_lt = Some(pos);
+                    break;
+                }
+            }
+            _ => {}
         }
     }
     let Some(lt_idx) = open_lt else {
@@ -2036,43 +2116,61 @@ fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize)
                         // Reject function/macro call parentheses, while allowing Rust expression
                         // keywords (`return`, `break`, `match`, `if`, `while`, `in`, `yield`, etc.),
                         // `match` fat arrows (`=>`), binary comparison `>`, and loop/block labels (`'blk`).
+                        let is_ordinary_ident_tail = |s: &str| -> bool {
+                            let Some(tail_ch) = s.chars().next_back() else {
+                                return false;
+                            };
+                            if !is_ident_continue_char(tail_ch) {
+                                return false;
+                            }
+                            let kw_start = s
+                                .char_indices()
+                                .rev()
+                                .take_while(|&(_, c)| is_ident_continue_char(c))
+                                .last()
+                                .map(|(i, _)| i)
+                                .unwrap_or(s.len());
+                            let is_label = (kw_start > 0 && s.as_bytes()[kw_start - 1] == b'\'')
+                                || (kw_start >= 3
+                                    && &s.as_bytes()[kw_start - 3..kw_start] == b"'r#");
+                            if is_label {
+                                return false;
+                            }
+                            let is_raw =
+                                kw_start >= 2 && &s.as_bytes()[kw_start - 2..kw_start] == b"r#";
+                            if is_raw {
+                                return true;
+                            }
+                            !matches!(
+                                &s[kw_start..],
+                                "return"
+                                    | "break"
+                                    | "match"
+                                    | "if"
+                                    | "while"
+                                    | "in"
+                                    | "yield"
+                                    | "else"
+                                    | "loop"
+                                    | "for"
+                                    | "as"
+                                    | "ref"
+                                    | "mut"
+                                    | "move"
+                                    | "unsafe"
+                                    | "async"
+                            )
+                        };
                         let is_call = if let Some(last_ch) = before.chars().next_back() {
-                            if matches!(last_ch, ')' | ']' | '!') {
+                            if matches!(last_ch, ')' | ']') {
                                 true
+                            } else if last_ch == '!' {
+                                let before_bang = before[..before.len() - 1].trim_end();
+                                is_ordinary_ident_tail(before_bang)
                             } else if last_ch == '>' {
                                 ends_with_turbofish_before_paren(before)
                             } else if is_ident_continue_char(last_ch) {
-                                let kw_start = before
-                                    .char_indices()
-                                    .rev()
-                                    .take_while(|&(_, c)| is_ident_continue_char(c))
-                                    .last()
-                                    .map(|(i, _)| i)
-                                    .unwrap_or(before.len());
-                                if kw_start > 0 && before.as_bytes()[kw_start - 1] == b'\'' {
-                                    false
-                                } else {
-                                    let kw = &before[kw_start..];
-                                    !matches!(
-                                        kw,
-                                        "return"
-                                            | "break"
-                                            | "match"
-                                            | "if"
-                                            | "while"
-                                            | "in"
-                                            | "yield"
-                                            | "else"
-                                            | "loop"
-                                            | "for"
-                                            | "as"
-                                            | "ref"
-                                            | "mut"
-                                            | "move"
-                                            | "unsafe"
-                                            | "async"
-                                    )
-                                }
+                                is_ordinary_ident_tail(before)
                             } else {
                                 false
                             }
@@ -2459,9 +2557,10 @@ fn extract_pat_idents(pat: &str) -> Vec<(&str, bool, usize)> {
             pat_deref += 1;
             s = rest.trim_start();
             if let Some(after_mut) = s.strip_prefix("mut") {
-                if after_mut.is_empty()
-                    || (!after_mut.as_bytes()[0].is_ascii_alphanumeric()
-                        && after_mut.as_bytes()[0] != b'_')
+                if after_mut
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_ident_continue_char(c))
                 {
                     s = after_mut.trim_start();
                 }
@@ -2578,8 +2677,11 @@ fn strip_match_arm_guard(pat_raw: &str) -> &str {
             b']' => kd = kd.saturating_sub(1),
             b'i' if pd == 0 && bd == 0 && kd == 0 && i + 1 < len && bytes[i + 1] == b'f' => {
                 let is_raw_ident = i >= 2 && bytes[i - 2] == b'r' && bytes[i - 1] == b'#';
-                let left_ok = i > 0 && !is_raw_ident && !is_ident_continue(bytes[i - 1]);
-                let right_ok = i + 2 < len && !is_ident_continue(bytes[i + 2]);
+                let left_ok = i > 0
+                    && !is_raw_ident
+                    && pat_raw.is_char_boundary(i)
+                    && is_ident_boundary_left(pat_raw, i);
+                let right_ok = i + 2 < len && is_ident_boundary_right(pat_raw, i + 2);
                 if left_ok && right_ok {
                     return pat_raw[..i].trim();
                 }
@@ -6819,29 +6921,33 @@ fn scan_rust_source_for_instant_now_with_generics(
                                         .last()
                                         .map(|(i, _)| i)
                                         .unwrap_or(before_lt);
-                                    matches!(
-                                        &preprocessed[kw_start..before_lt],
-                                        "return"
-                                            | "break"
-                                            | "yield"
-                                            | "match"
-                                            | "if"
-                                            | "else"
-                                            | "while"
-                                            | "for"
-                                            | "in"
-                                            | "let"
-                                            | "mut"
-                                            | "ref"
-                                            | "move"
-                                            | "unsafe"
-                                            | "async"
-                                            | "const"
-                                            | "static"
-                                            | "where"
-                                            | "as"
-                                            | "box"
-                                    )
+                                    let is_label = (kw_start > 0 && bytes[kw_start - 1] == b'\'')
+                                        || (kw_start >= 3
+                                            && &bytes[kw_start - 3..kw_start] == b"'r#");
+                                    is_label
+                                        || matches!(
+                                            &preprocessed[kw_start..before_lt],
+                                            "return"
+                                                | "break"
+                                                | "yield"
+                                                | "match"
+                                                | "if"
+                                                | "else"
+                                                | "while"
+                                                | "for"
+                                                | "in"
+                                                | "let"
+                                                | "mut"
+                                                | "ref"
+                                                | "move"
+                                                | "unsafe"
+                                                | "async"
+                                                | "const"
+                                                | "static"
+                                                | "where"
+                                                | "as"
+                                                | "box"
+                                        )
                                 } else {
                                     !(before_lt >= 2
                                         && bytes[before_lt - 1] == b':'
@@ -7248,7 +7354,7 @@ fn parse_workspace_array_from_toml(content: &str, key: &str) -> Vec<String> {
     let mut section: Vec<String> = Vec::new();
     let mut in_array = false;
     let mut values = Vec::new();
-    for (_, stmt) in decode_toml_statements(content) {
+    for (_, stmt) in combine_multiline_toml_statements(content) {
         if !in_array && stmt.starts_with('[') && stmt.ends_with(']') {
             if stmt.starts_with("[[") && stmt.ends_with("]]") {
                 section = vec!["[[".to_string()];

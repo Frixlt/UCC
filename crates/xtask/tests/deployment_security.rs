@@ -1246,15 +1246,55 @@ impl ExplicitKeyState {
     }
 }
 
+fn is_yaml_doc_marker_or_directive(trimmed: &str) -> bool {
+    if trimmed.starts_with('%') {
+        return true;
+    }
+    for marker in ["---", "..."] {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() || rest.starts_with('#')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_yaml_compact_seq_start(s: &str) -> bool {
+    s.strip_prefix('-')
+        .is_some_and(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
+}
+
 fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
     let mut scalar_indent: Option<usize> = None;
-    let mut plain_min_indent: Option<usize> = None;
+    let mut pending_parent_col: Option<usize> = None;
     let mut non_uses_quote: Option<u8> = None;
     let mut pending_explicit_key: Option<(ExplicitKeyState, usize)> = None;
     let mut flow = FlowUsesScanner::new();
     for (idx, line) in content.lines().enumerate() {
         let mut trimmed_start = line.trim_start();
-        let indent = line.len() - trimmed_start.len();
+        let mut indent = line.len() - trimmed_start.len();
+        if indent == 0 && is_yaml_doc_marker_or_directive(trimmed_start) {
+            if flow.is_active() {
+                flow.flush_uses(wf_label);
+                flow = FlowUsesScanner::new();
+            }
+            scalar_indent = None;
+            pending_parent_col = None;
+            non_uses_quote = None;
+            pending_explicit_key = None;
+            if let Some(rest) = trimmed_start.strip_prefix("---") {
+                let after = rest.trim_start();
+                if after.is_empty() || after.starts_with('#') {
+                    continue;
+                }
+                trimmed_start = after;
+                indent = line.len() - trimmed_start.len();
+            } else {
+                continue;
+            }
+        }
         if let Some(nq) = non_uses_quote {
             non_uses_quote = advance_yaml_quote_state(line, Some(nq));
             continue;
@@ -1262,13 +1302,6 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
         if let Some(si) = scalar_indent {
             if !trimmed_start.is_empty() && indent <= si {
                 scalar_indent = None;
-            } else {
-                continue;
-            }
-        }
-        if let Some(pmi) = plain_min_indent {
-            if !trimmed_start.is_empty() && indent < pmi {
-                plain_min_indent = None;
             } else {
                 continue;
             }
@@ -1289,6 +1322,11 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if let Some(pc) = pending_parent_col {
+            if indent <= pc {
+                pending_parent_col = None;
+            }
+        }
         if let Some((mut exp_state, exp_col)) = pending_explicit_key.take() {
             if trimmed_start.starts_with(':')
                 && trimmed_start[1..]
@@ -1302,6 +1340,7 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                 let raw_v = strip_yaml_comment(after_colon).trim_end();
                 let v_clean = strip_yaml_anchor(raw_v).trim();
                 if exp_key == "uses" {
+                    pending_parent_col = None;
                     if v_clean.starts_with('{') || v_clean.starts_with('[') {
                         flow.feed_line(wf_label, after_colon, idx + 1);
                     } else {
@@ -1309,23 +1348,32 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                     }
                     continue;
                 } else if v_clean.starts_with('|') || v_clean.starts_with('>') {
+                    pending_parent_col = None;
                     scalar_indent = Some(exp_col);
                     continue;
                 } else if v_clean.starts_with('{') || v_clean.starts_with('[') {
+                    pending_parent_col = None;
                     flow.feed_line(wf_label, after_colon, idx + 1);
                     continue;
                 } else if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
+                    pending_parent_col = None;
                     non_uses_quote = Some(q);
                     continue;
-                } else if after_colon.is_empty() {
+                } else if v_clean.is_empty() {
+                    pending_parent_col = Some(exp_col);
                     continue;
-                } else if !v_clean.starts_with('-') && yaml_key_value_split(v_clean).is_none() {
+                } else if !is_yaml_compact_seq_start(v_clean)
+                    && yaml_key_value_split(v_clean).is_none()
+                {
+                    pending_parent_col = None;
                     scalar_indent = Some(exp_col);
                     continue;
                 } else {
                     // Compact block sequence or mapping on the `:` line (e.g. `: - uses: ...`)
+                    pending_parent_col = None;
                     trimmed_start = after_colon;
                     trimmed = trimmed_start.trim();
+                    indent = line.len() - trimmed_start.len();
                 }
             } else if exp_state.needs_continuation() && indent > exp_col {
                 exp_state.feed_continuation(trimmed_start);
@@ -1336,9 +1384,7 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                 continue;
             }
         }
-        let had_dash = trimmed_start
-            .strip_prefix('-')
-            .is_some_and(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace());
+        let had_dash = is_yaml_compact_seq_start(trimmed_start);
         let without_dash_start = if had_dash {
             trimmed_start[1..].trim_start()
         } else {
@@ -1352,6 +1398,7 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
             .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
             .map(str::trim_start)
         {
+            pending_parent_col = None;
             pending_explicit_key = Some((ExplicitKeyState::from_rest(exp_rest), key_col));
             continue;
         }
@@ -1362,34 +1409,52 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                 vt.starts_with('{') || vt.starts_with('[')
             });
         if starts_flow_container {
+            pending_parent_col = None;
             flow.feed_line(wf_label, without_dash_start, idx + 1);
             continue;
         }
         let Some((raw_k, raw_v)) = yaml_key_value_split(anchored) else {
             if let Some(q) = unclosed_yaml_scalar_quote(anchored) {
+                pending_parent_col = None;
                 non_uses_quote = Some(q);
-            } else if !anchored.is_empty()
-                && !anchored.starts_with('"')
-                && !anchored.starts_with('\'')
-            {
+            } else if anchored.is_empty() {
                 if had_dash {
-                    scalar_indent = Some(indent);
-                } else {
-                    plain_min_indent = Some(indent);
+                    pending_parent_col = Some(indent);
                 }
+            } else if !anchored.starts_with('"') && !anchored.starts_with('\'') {
+                if had_dash {
+                    pending_parent_col = None;
+                    scalar_indent = Some(indent);
+                } else if let Some(pc) = pending_parent_col.take() {
+                    if indent > pc {
+                        scalar_indent = Some(pc);
+                    }
+                } else {
+                    scalar_indent = Some(indent);
+                }
+            } else {
+                pending_parent_col = None;
             }
             continue;
         };
         let k_unquoted = decode_yaml_quoted_scalar(strip_yaml_anchor(raw_k).trim());
         let v_clean = strip_yaml_anchor(raw_v).trim();
         if k_unquoted == "uses" {
+            pending_parent_col = None;
             assert_pinned_uses_value(wf_label, idx + 1, v_clean, trimmed);
         } else if v_clean.starts_with('|') || v_clean.starts_with('>') {
+            pending_parent_col = None;
             scalar_indent = Some(key_col);
         } else if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
+            pending_parent_col = None;
             non_uses_quote = Some(q);
-        } else if !v_clean.is_empty() && !v_clean.starts_with('"') && !v_clean.starts_with('\'') {
+        } else if v_clean.is_empty() {
+            pending_parent_col = Some(key_col);
+        } else if !v_clean.starts_with('"') && !v_clean.starts_with('\'') {
+            pending_parent_col = None;
             scalar_indent = Some(key_col);
+        } else {
+            pending_parent_col = None;
         }
     }
     flow.flush_uses(wf_label);
@@ -1400,7 +1465,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
     let mut run_awaiting_val = false;
     let mut run_quote: Option<u8> = None;
     let mut scalar_indent: Option<usize> = None;
-    let mut plain_min_indent: Option<usize> = None;
+    let mut pending_parent_col: Option<usize> = None;
     let mut non_run_quote: Option<u8> = None;
     let mut run_buf = String::new();
     let mut run_start_line = 0usize;
@@ -1408,7 +1473,39 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
     let mut flow = FlowRunScanner::new();
     for (idx, line) in wf_raw.lines().enumerate() {
         let mut trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
+        let mut indent = line.len() - trimmed.len();
+        if indent == 0 && is_yaml_doc_marker_or_directive(trimmed) {
+            if run_quote.is_some() {
+                let decoded = decode_yaml_quoted_scalar(&run_buf);
+                assert_no_secrets_in_run_expressions(wf_name, &decoded, run_start_line);
+                run_buf.clear();
+                run_quote = None;
+            }
+            if run_indent.is_some() {
+                assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
+                run_buf.clear();
+                run_indent = None;
+                run_awaiting_val = false;
+            }
+            if flow.is_active() {
+                flow.flush_run(wf_name);
+                flow = FlowRunScanner::new();
+            }
+            scalar_indent = None;
+            pending_parent_col = None;
+            non_run_quote = None;
+            pending_explicit_key = None;
+            if let Some(rest) = trimmed.strip_prefix("---") {
+                let after = rest.trim_start();
+                if after.is_empty() || after.starts_with('#') {
+                    continue;
+                }
+                trimmed = after;
+                indent = line.len() - trimmed.len();
+            } else {
+                continue;
+            }
+        }
         if let Some(rq) = run_quote {
             run_buf.push_str(line);
             run_buf.push('\n');
@@ -1468,13 +1565,6 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 continue;
             }
         }
-        if let Some(pmi) = plain_min_indent {
-            if !trimmed.is_empty() && indent < pmi {
-                plain_min_indent = None;
-            } else {
-                continue;
-            }
-        }
         if flow.is_active() {
             flow.feed_line(wf_name, line, idx + 1);
             continue;
@@ -1490,6 +1580,11 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if let Some(pc) = pending_parent_col {
+            if indent <= pc {
+                pending_parent_col = None;
+            }
+        }
         if let Some((mut exp_state, exp_col)) = pending_explicit_key.take() {
             if trimmed.starts_with(':')
                 && trimmed[1..]
@@ -1503,6 +1598,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 let raw_v = strip_yaml_comment(after_colon).trim_end();
                 let v_clean = strip_yaml_anchor(raw_v).trim();
                 if exp_key == "run" {
+                    pending_parent_col = None;
                     if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
                         run_quote = Some(q);
                         run_start_line = idx + 1;
@@ -1527,22 +1623,31 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                     }
                     continue;
                 } else if v_clean.starts_with('|') || v_clean.starts_with('>') {
+                    pending_parent_col = None;
                     scalar_indent = Some(exp_col);
                     continue;
                 } else if v_clean.starts_with('{') || v_clean.starts_with('[') {
+                    pending_parent_col = None;
                     flow.feed_line(wf_name, after_colon, idx + 1);
                     continue;
                 } else if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
+                    pending_parent_col = None;
                     non_run_quote = Some(q);
                     continue;
-                } else if after_colon.is_empty() {
+                } else if v_clean.is_empty() {
+                    pending_parent_col = Some(exp_col);
                     continue;
-                } else if !v_clean.starts_with('-') && yaml_key_value_split(v_clean).is_none() {
+                } else if !is_yaml_compact_seq_start(v_clean)
+                    && yaml_key_value_split(v_clean).is_none()
+                {
+                    pending_parent_col = None;
                     scalar_indent = Some(exp_col);
                     continue;
                 } else {
                     // Compact block sequence or mapping on the `:` line (e.g. `: - run: ...`)
+                    pending_parent_col = None;
                     trimmed = after_colon;
+                    indent = line.len() - trimmed.len();
                 }
             } else if exp_state.needs_continuation() && indent > exp_col {
                 exp_state.feed_continuation(trimmed);
@@ -1553,9 +1658,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 continue;
             }
         }
-        let had_dash = trimmed
-            .strip_prefix('-')
-            .is_some_and(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace());
+        let had_dash = is_yaml_compact_seq_start(trimmed);
         let without_dash_start = if had_dash {
             trimmed[1..].trim_start()
         } else {
@@ -1569,6 +1672,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
             .map(str::trim_start)
         {
+            pending_parent_col = None;
             pending_explicit_key = Some((ExplicitKeyState::from_rest(exp_rest), run_col));
             continue;
         }
@@ -1591,6 +1695,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 vt.starts_with('{') || vt.starts_with('[')
             });
         if is_direct_run_key {
+            pending_parent_col = None;
             let v_clean = kv.map(|(_, v)| strip_yaml_anchor(v).trim()).unwrap_or("");
             if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
                 run_quote = Some(q);
@@ -1615,25 +1720,44 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 run_buf.push('\n');
             }
         } else if starts_non_run_block_scalar {
+            pending_parent_col = None;
             scalar_indent = Some(run_col);
         } else if starts_flow_container {
+            pending_parent_col = None;
             flow.feed_line(wf_name, without_dash_start, idx + 1);
         } else if let Some((_, v)) = kv {
             let vt = strip_yaml_anchor(v).trim();
             if let Some(q) = unclosed_yaml_scalar_quote(vt) {
+                pending_parent_col = None;
                 non_run_quote = Some(q);
-            } else if !vt.is_empty() && !vt.starts_with('"') && !vt.starts_with('\'') {
+            } else if vt.is_empty() {
+                pending_parent_col = Some(run_col);
+            } else if !vt.starts_with('"') && !vt.starts_with('\'') {
+                pending_parent_col = None;
                 scalar_indent = Some(run_col);
+            } else {
+                pending_parent_col = None;
             }
         } else if let Some(q) = unclosed_yaml_scalar_quote(anchored) {
+            pending_parent_col = None;
             non_run_quote = Some(q);
-        } else if !anchored.is_empty() && !anchored.starts_with('"') && !anchored.starts_with('\'')
-        {
+        } else if anchored.is_empty() {
             if had_dash {
-                scalar_indent = Some(indent);
-            } else {
-                plain_min_indent = Some(indent);
+                pending_parent_col = Some(indent);
             }
+        } else if !anchored.starts_with('"') && !anchored.starts_with('\'') {
+            if had_dash {
+                pending_parent_col = None;
+                scalar_indent = Some(indent);
+            } else if let Some(pc) = pending_parent_col.take() {
+                if indent > pc {
+                    scalar_indent = Some(pc);
+                }
+            } else {
+                scalar_indent = Some(indent);
+            }
+        } else {
+            pending_parent_col = None;
         }
     }
     flow.flush_run(wf_name);
@@ -3392,6 +3516,85 @@ fn round46_yaml_multiline_plain_scalar_and_explicit_plain_key_continuations() {
         assert!(
             std::panic::catch_unwind(|| assert_workflow_run_no_secrets(label, wf)).is_err(),
             "{label}: secret in run after plain continuation must be caught"
+        );
+    }
+}
+
+#[test]
+fn round47_yaml_doc_markers_explicit_dash_scalars_and_dedented_nextline_plain() {
+    // R7-47-P1-1: YAML document markers (`---`, `...`) and directives (`%YAML`, `%TAG`) at col 0
+    for (label, wf) in [
+        (
+            "r47-doc-start-uses",
+            "---\nsteps:\n  - uses: actions/checkout@v4\n",
+        ),
+        (
+            "r47-directive-uses",
+            "%YAML 1.2\n%TAG ! tag:example.com,2000:app/\n---\nsteps:\n  - uses: actions/checkout@v4\n",
+        ),
+        (
+            "r47-doc-end-uses",
+            "name: first\n...\n---\nsteps:\n  - uses: actions/checkout@v4\n",
+        ),
+        // R7-47-P2-1: explicit key with negative number / dash-prefixed scalar `: -1` / `: -foo`
+        (
+            "r47-exp-neg-num-uses",
+            "steps:\n  - ? offset\n    : -1\n    uses: actions/checkout@v4\n",
+        ),
+        (
+            "r47-exp-dash-word-uses",
+            "steps:\n  - ? flag\n    : -foo\n    uses: actions/checkout@v4\n",
+        ),
+        // R7-47-P2-2: compact sequence `: - hello` followed by sibling `- uses:`
+        (
+            "r47-exp-compact-seq-uses",
+            "steps:\n  ? items\n  : - hello\n    - uses: actions/checkout@v4\n",
+        ),
+        // R7-47-P2-3: next-line plain scalar where key_col < cont_indent < first_line_indent
+        (
+            "r47-nextline-dedent-uses",
+            "steps:\n  - name:\n        hello\n      \"world\n    uses: actions/checkout@v4\n",
+        ),
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| assert_workflow_uses_pinned(label, wf)).is_err(),
+            "{label}: unpinned uses must be caught"
+        );
+    }
+
+    for (label, wf) in [
+        (
+            "r47-doc-start-run",
+            "---\nsteps:\n  - run: echo ${{ secrets.API_TOKEN }}\n",
+        ),
+        (
+            "r47-directive-run",
+            "%YAML 1.2\n---\nsteps:\n  - run: echo ${{ secrets.API_TOKEN }}\n",
+        ),
+        (
+            "r47-doc-end-run",
+            "name: first\n...\n---\nsteps:\n  - run: echo ${{ secrets.API_TOKEN }}\n",
+        ),
+        (
+            "r47-exp-neg-num-run",
+            "steps:\n  - ? offset\n    : -1\n    run: echo ${{ secrets.API_TOKEN }}\n",
+        ),
+        (
+            "r47-exp-dash-word-run",
+            "steps:\n  - ? flag\n    : -foo\n    run: echo ${{ secrets.API_TOKEN }}\n",
+        ),
+        (
+            "r47-exp-compact-seq-run",
+            "steps:\n  ? items\n  : - hello\n    - run: echo ${{ secrets.API_TOKEN }}\n",
+        ),
+        (
+            "r47-nextline-dedent-run",
+            "steps:\n  - name:\n        hello\n      'world\n    run: echo ${{ secrets.API_TOKEN }}\n",
+        ),
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| assert_workflow_run_no_secrets(label, wf)).is_err(),
+            "{label}: secret in run must be caught"
         );
     }
 }

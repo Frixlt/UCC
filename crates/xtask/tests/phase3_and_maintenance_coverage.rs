@@ -441,7 +441,11 @@ fn maintenance_parse_junit_xml_cdata_attrs_and_malformed_cases() {
         "<testsuite><testcase name=\"x\"><![CDATA[oops</testcase></testsuite>",
     )
     .unwrap();
-    assert!(parse_junit_xml(&bad_body_cdata).is_err());
+    let err_cdata = parse_junit_xml(&bad_body_cdata).unwrap_err();
+    assert!(
+        err_cdata.contains("CDATA") || err_cdata.contains("Unterminated"),
+        "expected unterminated CDATA diagnostic, got: {err_cdata}"
+    );
 
     let bad_body_comment = tmp.path().join("bad_body_comment.xml");
     fs::write(
@@ -449,7 +453,11 @@ fn maintenance_parse_junit_xml_cdata_attrs_and_malformed_cases() {
         "<testsuite><testcase name=\"x\"><!--oops</testcase></testsuite>",
     )
     .unwrap();
-    assert!(parse_junit_xml(&bad_body_comment).is_err());
+    let err_comment = parse_junit_xml(&bad_body_comment).unwrap_err();
+    assert!(
+        err_comment.contains("comment") || err_comment.contains("Unterminated"),
+        "expected unterminated comment diagnostic, got: {err_comment}"
+    );
 
     // Unclosed attribute quote inside self-closing tag stops attribute parsing cleanly.
     let unclosed_attr = tmp.path().join("unclosed_attr.xml");
@@ -458,7 +466,11 @@ fn maintenance_parse_junit_xml_cdata_attrs_and_malformed_cases() {
         "<testsuite><testcase name=\"unclosed/></testsuite>",
     )
     .unwrap();
-    assert!(parse_junit_xml(&unclosed_attr).is_err());
+    let err_attr = parse_junit_xml(&unclosed_attr).unwrap_err();
+    assert!(
+        err_attr.contains("Unterminated") || err_attr.contains("quote"),
+        "expected unterminated attribute diagnostic, got: {err_attr}"
+    );
 }
 
 #[test]
@@ -798,9 +810,14 @@ fn maintenance_desktop_transition_error_and_rollback_paths() {
             let dt_a = DesktopTransition::new(&st, &h, &lock_on_active).without_user_unit_dir();
             let res = dt_a.activate(&prefs);
             drop(_st_guard);
-            assert!(
-                res.is_err(),
+            let save_err = res.expect_err(&format!(
                 "expected save failure for prev_existed={prev_existed}"
+            ));
+            assert!(
+                save_err.contains("Permission denied")
+                    || save_err.contains("state")
+                    || save_err.contains("write"),
+                "expected state save failure diagnostic for prev_existed={prev_existed}, got: {save_err}"
             );
             if prev_existed {
                 assert_eq!(

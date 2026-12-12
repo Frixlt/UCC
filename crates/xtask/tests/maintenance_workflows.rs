@@ -337,7 +337,11 @@ fn prepare_deployment_stages_package_and_validates_junit() {
         output_dir: tmp.path().join("bundle-fail"),
         ..args.clone()
     };
-    assert!(prepare_deployment(&bad_args, &repo_root, &runner, true).is_err());
+    let bad_err = prepare_deployment(&bad_args, &repo_root, &runner, true).unwrap_err();
+    assert!(
+        bad_err.contains("test_gui_audit") || bad_err.contains("failing test"),
+        "expected GUI audit failure diagnostic, got: {bad_err}"
+    );
 
     let allowed_args = PrepareDeploymentArgs {
         normal_tests: failing_xml,
@@ -353,11 +357,20 @@ fn prepare_deployment_stages_package_and_validates_junit() {
         "<testsuite><testcase name=\"test_gui_audit\"><failure message=\"boom\"/></testcase><testcase name=\"test_power_policy\"><failure message=\"policy boom\"/></testcase></testsuite>",
     )
     .unwrap();
-    assert!(verify_junit_report(&mixed_failing_xml, true).is_err());
+    let mixed_err = verify_junit_report(&mixed_failing_xml, true).unwrap_err();
+    assert!(
+        mixed_err.contains("Missing or failing test results")
+            && mixed_err.contains("mixed-failing.xml"),
+        "expected non-GUI failing testcase name, got: {mixed_err}"
+    );
 
     let empty_xml = tmp.path().join("empty.xml");
     fs::write(&empty_xml, "<testsuite/>").unwrap();
-    assert!(verify_junit_report(&empty_xml, true).is_err());
+    let empty_err = verify_junit_report(&empty_xml, true).unwrap_err();
+    assert!(
+        empty_err.contains("Missing or failing test results") && empty_err.contains("empty.xml"),
+        "expected empty junit diagnostic, got: {empty_err}"
+    );
 }
 
 #[test]
@@ -488,7 +501,15 @@ fn deployment_install_rollback_and_checksum_verification() {
         );
     }
     // Re-running rollback on already rolled-back deployment fails cleanly.
-    assert!(DeploymentManager::from_backup(&backup, &root, &rb_runner).is_err());
+    let rb_err = DeploymentManager::from_backup(&backup, &root, &rb_runner)
+        .err()
+        .expect("expected from_backup error");
+    assert!(
+        rb_err.contains("already rolled back")
+            || rb_err.contains("rolled_back")
+            || rb_err.contains("rollback"),
+        "expected already-rolled-back diagnostic, got: {rb_err}"
+    );
 
     // 2) Auto-rollback triggered when sleep resume loses manual mode.
     let fail_runner = RecordingRunner::default();
@@ -812,7 +833,11 @@ fn capture_gallery_verifies_all_pages_and_writes_manifest() {
 
     // Remove one page and ensure verify_gallery_output rejects incomplete captures.
     fs::remove_file(output_dir.join("light/overview.png")).unwrap();
-    assert!(verify_gallery_output(&output_dir.join("light")).is_err());
+    let gallery_err = verify_gallery_output(&output_dir.join("light")).unwrap_err();
+    assert!(
+        gallery_err.contains("Unexpected gallery files"),
+        "expected missing overview.png diagnostic, got: {gallery_err}"
+    );
 
     // Verify GALLERY_PAGES stays in exact sync with tests/test_gui_audit/preview_and_gallery.cpp.
     let cpp_path = repo_root.join("tests/test_gui_audit/preview_and_gallery.cpp");
@@ -909,10 +934,20 @@ fn parser_check_rejects_duplicate_json_keys_and_passes_on_repo() {
     );
 
     assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"type":"library","name":"foo","purl":"pkg:cargo/foo@0.1.0"}]}"#).is_ok());
-    assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"type":"library","name":"foo","purl":""}]}"#).is_err());
-    assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"type":"library","name":"foo","purl":"not-a-purl"}]}"#).is_err());
-    assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"purl":"pkg:cargo/foo@0.1.0"}]}"#).is_err());
-    assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"wrong"}},"components":[]}"#).is_err());
+    let err_empty_purl = verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"type":"library","name":"foo","purl":""}]}"#).unwrap_err();
+    assert!(err_empty_purl.contains("purl"), "got: {err_empty_purl}");
+    let err_bad_purl = verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"type":"library","name":"foo","purl":"not-a-purl"}]}"#).unwrap_err();
+    assert!(err_bad_purl.contains("purl"), "got: {err_bad_purl}");
+    let err_missing_fields = verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"purl":"pkg:cargo/foo@0.1.0"}]}"#).unwrap_err();
+    assert!(
+        err_missing_fields.contains("name") || err_missing_fields.contains("type"),
+        "got: {err_missing_fields}"
+    );
+    let err_wrong_meta = verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"wrong"}},"components":[]}"#).unwrap_err();
+    assert!(
+        err_wrong_meta.contains("ucc-rusted") || err_wrong_meta.contains("metadata"),
+        "got: {err_wrong_meta}"
+    );
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
         .arg("parser-check")
@@ -1360,7 +1395,11 @@ fn desktop_transition_activate_rolls_back_on_restart_failure_and_poll_timeout() 
     t1.poll_attempts = 1;
     t1.poll_interval = std::time::Duration::ZERO;
     t1.quiesce(&source).unwrap();
-    assert!(t1.activate(&prefs).is_err());
+    let act_err = t1.activate(&prefs).unwrap_err();
+    assert!(
+        act_err.contains("restart boom") || act_err.contains("restart"),
+        "expected restart failure diagnostic, got: {act_err}"
+    );
 
     let c1 = r1.calls();
     let first_unit = DESKTOP_ACTIVATE_UNITS[0];

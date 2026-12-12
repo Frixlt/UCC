@@ -1053,3 +1053,98 @@ fn workspace_inventory_and_semantic_clippy_edge_cases() {
         }
     }
 }
+
+#[test]
+fn round47_clock_hygiene_and_multiline_toml_workspace_members() {
+    use xtask::arch_check::{check_clock_hygiene, check_no_sim_deps_in_prod_lock};
+
+    // R2-47-P2-1..5 & R2-47-P3-1..2: clock hygiene bypasses & non-FP cases
+    let tmp = TempDir::new().expect("tempdir");
+    write_file(
+        tmp.path(),
+        "crates/ucc-core/src/lib.rs",
+        r#"
+use ucc_contracts::RealClock;
+pub fn bypasses() {
+    // R2-47-P2-1 (FN): turbofish const generic `<` before `;`, then binary `>` before tuple
+    let _ = helper::<{ 1 < 2 }>();
+    let _ = deadline > (RealClock, 0).0.now();
+    // R2-47-P2-2: unary `!` before tuple projection
+    let _ = !(RealClock, 0).0.now().elapsed().is_zero();
+    // R2-47-P2-3: UFCS smart-pointer constructors
+    let _ = <Box<_> as From<_>>::from((RealClock, 0)).0.now();
+    let _ = <Box<(RealClock, i32)>>::new((RealClock, 0)).0.now();
+    // R2-47-P2-4: Pin::from
+    let _ = std::pin::Pin::from(Box::new((RealClock, 0))).0.now();
+    // R2-47-P2-5: loop/block label before UFCS Instant::now
+    let _ = 'blk: { break 'blk <std::time::Instant>::now(); };
+    // R2-47-P3-1: raw label before tuple projection
+    let _ = 'r#blk: { break 'r#blk (RealClock, 0).0.now(); };
+    // R2-47-P3-2: Unicode idents adjacent to `if` / `mut`
+    match &RealClock {
+        &mutα if true => { let _ = mutα.now(); }
+    }
+    let αif = RealClock;
+    let _ = match αif {
+        αif if true => αif.now(),
+    };
+    let Some(c_le) = Some(αif) else { return; };
+    let _ = c_le.now();
+}
+pub fn clean_turbofish_call() {
+    // R2-47-P2-1 (FP guard): turbofish const generic `>` inside `{}` is still a call, not tuple
+    let _ = helper::<{ 2 > 1 }>(1, 2).0.now();
+}
+"#,
+    );
+    let report = check_clock_hygiene(tmp.path());
+    assert!(!report.passed, "expected clock hygiene violations");
+    let lines: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+    assert!(
+        lines.len() >= 10,
+        "expected all 10 Round 47 bypasses to be caught (got {}): {:?}",
+        lines.len(),
+        report.violations
+    );
+    // Verify clean_turbofish_call did NOT trigger a false positive
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.snippet.contains("helper::<{ 2 > 1 }>")),
+        "unexpected FP on turbofish call: {:?}",
+        report.violations
+    );
+
+    // R3-47-P2-1: multiline TOML 1.1 `workspace = { \n members = [...] \n }`
+    let toml_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        toml_tmp.path(),
+        "Cargo.lock",
+        "[[package]]\nname = \"secret-tool\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        toml_tmp.path(),
+        "tools/Cargo.toml",
+        "workspace = {\n  members = [\"secret-tool\"]\n}\n",
+    );
+    write_file(
+        toml_tmp.path(),
+        "tools/secret-tool/Cargo.toml",
+        "[package]\nname = \"secret-tool\"\nversion = \"0.1.0\"\n",
+    );
+    let sim_report = check_no_sim_deps_in_prod_lock(toml_tmp.path());
+    assert!(
+        !sim_report.passed,
+        "multiline TOML 1.1 workspace table in tools/Cargo.toml must discover secret-tool: {:?}",
+        sim_report
+    );
+    assert!(
+        sim_report
+            .violations
+            .iter()
+            .any(|v| v.crate_name == "secret-tool"),
+        "expected secret-tool violation, got: {:?}",
+        sim_report
+    );
+}
