@@ -350,6 +350,7 @@ fn extract_yaml_flow_map_interiors(s: &str) -> Vec<&str> {
 
 /// Recursively collects all YAML flow key-value pair fragments from a line,
 /// including sibling pairs outside `{...}` on continuation lines and nested flow maps.
+#[allow(dead_code)]
 fn collect_yaml_flow_pairs_recursive<'a>(s: &'a str, out: &mut Vec<&'a str>, depth: usize) {
     if depth >= 16 {
         return;
@@ -713,6 +714,448 @@ impl FlowRunScanner {
     }
 }
 
+fn advance_yaml_quote_state(s: &str, mut quote: Option<u8>) -> Option<u8> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(q) = quote else {
+            break;
+        };
+        let b = bytes[i];
+        if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if q == b'\'' && b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            i += 2;
+            continue;
+        }
+        if b == q {
+            quote = None;
+            break;
+        }
+        i += 1;
+    }
+    quote
+}
+
+fn unclosed_yaml_scalar_quote(val_trimmed: &str) -> Option<u8> {
+    let first = *val_trimmed.as_bytes().first()?;
+    if first == b'"' || first == b'\'' {
+        advance_yaml_quote_state(&val_trimmed[1..], Some(first))
+    } else {
+        None
+    }
+}
+
+fn assert_pinned_uses_value(wf_label: &str, line_num: usize, raw_val: &str, context_line: &str) {
+    let v_clean = strip_yaml_anchor(raw_val).trim();
+    assert!(
+        !(v_clean.starts_with('|') || v_clean.starts_with('>')),
+        "{wf_label}:{line_num} uses entry must not use a YAML block scalar: {context_line}"
+    );
+    let trimmed_val = v_clean.trim();
+    let spec = if trimmed_val.len() >= 2
+        && ((trimmed_val.starts_with('"') && trimmed_val.ends_with('"'))
+            || (trimmed_val.starts_with('\'') && trimmed_val.ends_with('\'')))
+    {
+        &trimmed_val[1..trimmed_val.len() - 1]
+    } else {
+        trimmed_val.split_whitespace().next().unwrap_or("")
+    }
+    .trim();
+    let Some((_, rev)) = spec.split_once('@') else {
+        panic!("{wf_label}:{line_num} uses entry missing '@<sha>': {context_line}");
+    };
+    assert!(
+        rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{wf_label}:{line_num} action must be pinned to a 40-char commit SHA, got: {spec}"
+    );
+}
+
+struct FlowUsesScanner {
+    depth: isize,
+    quote: Option<u8>,
+    at_scalar_start: bool,
+    just_closed_quote: bool,
+    token_buf: String,
+    in_uses: bool,
+    uses_depth: isize,
+    uses_buf: String,
+    uses_start_line: usize,
+}
+
+impl FlowUsesScanner {
+    fn new() -> Self {
+        Self {
+            depth: 0,
+            quote: None,
+            at_scalar_start: true,
+            just_closed_quote: false,
+            token_buf: String::new(),
+            in_uses: false,
+            uses_depth: 0,
+            uses_buf: String::new(),
+            uses_start_line: 0,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.depth > 0 || self.quote.is_some() || self.in_uses
+    }
+
+    fn flush_uses(&mut self, wf_label: &str) {
+        if self.in_uses {
+            assert_pinned_uses_value(
+                wf_label,
+                self.uses_start_line,
+                &self.uses_buf,
+                &self.uses_buf,
+            );
+            self.uses_buf.clear();
+            self.in_uses = false;
+        }
+    }
+
+    fn feed_line(&mut self, wf_label: &str, raw_line: &str, line_num: usize) {
+        if self.in_uses {
+            self.uses_buf.push(' ');
+        } else {
+            self.token_buf.push(' ');
+        }
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = self.quote {
+                if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                    let next_ch = raw_line[i + 1..].chars().next().unwrap();
+                    if self.in_uses {
+                        self.uses_buf.push('\\');
+                        self.uses_buf.push(next_ch);
+                    } else {
+                        self.token_buf.push('\\');
+                        self.token_buf.push(next_ch);
+                    }
+                    i += 1 + next_ch.len_utf8();
+                    continue;
+                }
+                if q == b'\'' && b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    if self.in_uses {
+                        self.uses_buf.push_str("''");
+                    } else {
+                        self.token_buf.push_str("''");
+                    }
+                    i += 2;
+                    continue;
+                }
+                let ch = raw_line[i..].chars().next().unwrap();
+                if self.in_uses {
+                    self.uses_buf.push(ch);
+                } else {
+                    self.token_buf.push(ch);
+                }
+                if b == q {
+                    self.quote = None;
+                    self.just_closed_quote = true;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+            if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                break;
+            }
+            if b == b'$' && i + 2 < bytes.len() && bytes[i + 1] == b'{' && bytes[i + 2] == b'{' {
+                if let Some(rel_close) = find_gh_expr_close(&raw_line[i + 3..]) {
+                    let end_i = i + 3 + rel_close + 2;
+                    if self.in_uses {
+                        self.uses_buf.push_str(&raw_line[i..end_i]);
+                    } else {
+                        self.token_buf.push_str(&raw_line[i..end_i]);
+                    }
+                    self.at_scalar_start = false;
+                    self.just_closed_quote = false;
+                    i = end_i;
+                    continue;
+                }
+            }
+            if self.at_scalar_start && b == b'&' {
+                let next_i = skip_yaml_anchor_bytes(bytes, i);
+                if self.in_uses {
+                    self.uses_buf.push_str(&raw_line[i..next_i]);
+                } else {
+                    self.token_buf.push_str(&raw_line[i..next_i]);
+                }
+                self.just_closed_quote = false;
+                i = next_i;
+                continue;
+            }
+            if self.at_scalar_start && (b == b'"' || b == b'\'') {
+                self.quote = Some(b);
+                self.at_scalar_start = false;
+                self.just_closed_quote = false;
+                if self.in_uses {
+                    self.uses_buf.push(b as char);
+                } else {
+                    self.token_buf.push(b as char);
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'{' || b == b'[' {
+                self.depth += 1;
+                self.at_scalar_start = true;
+                self.just_closed_quote = false;
+                if self.in_uses {
+                    self.uses_buf.push(b as char);
+                } else {
+                    self.token_buf.clear();
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'}' || b == b']' {
+                if self.in_uses {
+                    if self.depth > self.uses_depth {
+                        self.depth -= 1;
+                        self.uses_buf.push(b as char);
+                    } else {
+                        self.flush_uses(wf_label);
+                        self.depth = (self.depth - 1).max(0);
+                        self.token_buf.clear();
+                    }
+                } else {
+                    self.depth = (self.depth - 1).max(0);
+                    self.token_buf.clear();
+                }
+                self.at_scalar_start = true;
+                self.just_closed_quote = false;
+                i += 1;
+                continue;
+            }
+            if b == b',' {
+                if self.in_uses && self.depth <= self.uses_depth {
+                    self.flush_uses(wf_label);
+                    self.token_buf.clear();
+                } else if self.in_uses {
+                    self.uses_buf.push(',');
+                } else {
+                    self.token_buf.clear();
+                }
+                self.at_scalar_start = true;
+                self.just_closed_quote = false;
+                i += 1;
+                continue;
+            }
+            if b == b':' && !self.in_uses {
+                let tok_end = self.token_buf.trim_end();
+                let is_sep = i + 1 == bytes.len()
+                    || bytes[i + 1].is_ascii_whitespace()
+                    || self.just_closed_quote;
+                if is_sep {
+                    let key = strip_yaml_anchor(tok_end)
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'');
+                    if key == "uses" && self.depth > 0 {
+                        self.in_uses = true;
+                        self.uses_depth = self.depth;
+                        self.uses_start_line = line_num;
+                        self.uses_buf.clear();
+                    }
+                    self.token_buf.clear();
+                    self.at_scalar_start = true;
+                    self.just_closed_quote = false;
+                    i += 1;
+                    continue;
+                }
+            }
+            let ch = raw_line[i..].chars().next().unwrap();
+            if self.in_uses {
+                self.uses_buf.push(ch);
+            } else {
+                self.token_buf.push(ch);
+            }
+            if !b.is_ascii_whitespace() {
+                self.at_scalar_start = false;
+                self.just_closed_quote = false;
+            }
+            i += ch.len_utf8();
+        }
+    }
+}
+
+fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
+    let mut scalar_indent: Option<usize> = None;
+    let mut non_uses_quote: Option<u8> = None;
+    let mut flow = FlowUsesScanner::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed_start = line.trim_start();
+        let indent = line.len() - trimmed_start.len();
+        if let Some(nq) = non_uses_quote {
+            non_uses_quote = advance_yaml_quote_state(line, Some(nq));
+            continue;
+        }
+        if let Some(si) = scalar_indent {
+            if !trimmed_start.is_empty() && indent <= si {
+                scalar_indent = None;
+            } else {
+                continue;
+            }
+        }
+        if flow.is_active() {
+            flow.feed_line(wf_label, line, idx + 1);
+            continue;
+        }
+        let trimmed = trimmed_start.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let without_dash_start = trimmed_start
+            .strip_prefix('-')
+            .map(str::trim_start)
+            .unwrap_or(trimmed_start);
+        let key_col = line.len() - without_dash_start.len();
+        let without_dash = strip_yaml_comment(without_dash_start).trim_end();
+        let anchored = strip_yaml_anchor(without_dash);
+        let starts_flow_container = anchored.starts_with('{')
+            || anchored.starts_with('[')
+            || yaml_key_value_split(anchored).is_some_and(|(_, v)| {
+                let vt = strip_yaml_anchor(v);
+                vt.starts_with('{') || vt.starts_with('[')
+            });
+        if starts_flow_container {
+            flow.feed_line(wf_label, without_dash_start, idx + 1);
+            continue;
+        }
+        let stripped_closing = anchored
+            .trim_end_matches(|c: char| c == '}' || c == ']' || c == ',' || c.is_whitespace());
+        let Some((raw_k, raw_v)) = yaml_key_value_split(stripped_closing) else {
+            continue;
+        };
+        let k_unquoted = strip_yaml_anchor(raw_k)
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'');
+        let v_clean = strip_yaml_anchor(raw_v).trim();
+        if k_unquoted == "uses" {
+            assert_pinned_uses_value(wf_label, idx + 1, v_clean, trimmed);
+        } else if v_clean.starts_with('|') || v_clean.starts_with('>') {
+            scalar_indent = Some(key_col);
+        } else if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
+            non_uses_quote = Some(q);
+        }
+    }
+    flow.flush_uses(wf_label);
+}
+
+fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
+    let mut run_indent: Option<usize> = None;
+    let mut run_quote: Option<u8> = None;
+    let mut scalar_indent: Option<usize> = None;
+    let mut non_run_quote: Option<u8> = None;
+    let mut run_buf = String::new();
+    let mut run_start_line = 0usize;
+    let mut flow = FlowRunScanner::new();
+    for (idx, line) in wf_raw.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if let Some(rq) = run_quote {
+            run_buf.push_str(line);
+            run_buf.push('\n');
+            run_quote = advance_yaml_quote_state(line, Some(rq));
+            if run_quote.is_none() {
+                assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
+                run_buf.clear();
+            }
+            continue;
+        }
+        if let Some(ri) = run_indent {
+            if !trimmed.is_empty() && indent <= ri {
+                assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
+                run_buf.clear();
+                run_indent = None;
+            } else {
+                run_buf.push_str(line);
+                run_buf.push('\n');
+                continue;
+            }
+        }
+        if let Some(nq) = non_run_quote {
+            non_run_quote = advance_yaml_quote_state(line, Some(nq));
+            continue;
+        }
+        if let Some(si) = scalar_indent {
+            if !trimmed.is_empty() && indent <= si {
+                scalar_indent = None;
+            } else {
+                continue;
+            }
+        }
+        if flow.is_active() {
+            flow.feed_line(wf_name, line, idx + 1);
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let without_dash_start = trimmed
+            .strip_prefix('-')
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let run_col = line.len() - without_dash_start.len();
+        let without_dash_clean = strip_yaml_comment(without_dash_start).trim_end();
+        let anchored = strip_yaml_anchor(without_dash_clean);
+        let kv = if !anchored.starts_with('{') && !anchored.starts_with('[') {
+            yaml_key_value_split(anchored)
+        } else {
+            None
+        };
+        let is_direct_run_key =
+            kv.is_some_and(|(k, _)| k.trim().trim_matches(|c| c == '"' || c == '\'') == "run");
+        let starts_non_run_block_scalar = !is_direct_run_key
+            && kv.is_some_and(|(_, v)| {
+                let vt = strip_yaml_anchor(v);
+                vt.starts_with('|') || vt.starts_with('>')
+            });
+        let starts_flow_container = anchored.starts_with('{')
+            || anchored.starts_with('[')
+            || kv.is_some_and(|(_, v)| {
+                let vt = strip_yaml_anchor(v);
+                vt.starts_with('{') || vt.starts_with('[')
+            });
+        if is_direct_run_key {
+            let v_clean = kv.map(|(_, v)| strip_yaml_anchor(v).trim()).unwrap_or("");
+            if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
+                run_quote = Some(q);
+                run_start_line = idx + 1;
+                run_buf.clear();
+                run_buf.push_str(line);
+                run_buf.push('\n');
+            } else if v_clean.starts_with('"') || v_clean.starts_with('\'') {
+                assert_no_secrets_in_run_expressions(wf_name, line, idx + 1);
+            } else {
+                run_indent = Some(run_col);
+                run_start_line = idx + 1;
+                run_buf.clear();
+                run_buf.push_str(line);
+                run_buf.push('\n');
+            }
+        } else if starts_non_run_block_scalar {
+            scalar_indent = Some(run_col);
+        } else if starts_flow_container {
+            flow.feed_line(wf_name, without_dash_start, idx + 1);
+        } else if let Some((_, v)) = kv {
+            let vt = strip_yaml_anchor(v).trim();
+            if let Some(q) = unclosed_yaml_scalar_quote(vt) {
+                non_run_quote = Some(q);
+            }
+        }
+    }
+    flow.flush_run(wf_name);
+    if run_indent.is_some() || run_quote.is_some() {
+        assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
+    }
+}
+
 fn extract_yaml_job<'a>(workflow: &'a str, job_name: &str) -> &'a str {
     let mut offset = 0usize;
     let mut in_jobs = false;
@@ -817,13 +1260,78 @@ fn gh_expr_references_secrets(expr: &str) -> bool {
             {
                 i += 1;
             }
-            if expr[start..i].eq_ignore_ascii_case("secrets") {
+            let ident = &expr[start..i];
+            if ident.eq_ignore_ascii_case("secrets") {
                 let mut prev = start;
                 while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
                     prev -= 1;
                 }
                 if prev == 0 || bytes[prev - 1] != b'.' {
                     return true;
+                }
+            } else if ident.eq_ignore_ascii_case("github") {
+                let mut prev = start;
+                while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+                    prev -= 1;
+                }
+                if prev == 0 || bytes[prev - 1] != b'.' {
+                    let mut next = i;
+                    while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                        next += 1;
+                    }
+                    if next < bytes.len() && bytes[next] == b'.' {
+                        next += 1;
+                        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                            next += 1;
+                        }
+                        let prop_start = next;
+                        while next < bytes.len()
+                            && (bytes[next].is_ascii_alphanumeric()
+                                || bytes[next] == b'_'
+                                || bytes[next] == b'-')
+                        {
+                            next += 1;
+                        }
+                        if expr[prop_start..next].eq_ignore_ascii_case("token") {
+                            return true;
+                        }
+                    } else if next < bytes.len() && bytes[next] == b'[' {
+                        next += 1;
+                        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                            next += 1;
+                        }
+                        if next < bytes.len() && bytes[next] == b'\'' {
+                            next += 1;
+                            let mut key_buf = String::new();
+                            let mut closed = false;
+                            while next < bytes.len() {
+                                if bytes[next] == b'\'' {
+                                    if next + 1 < bytes.len() && bytes[next + 1] == b'\'' {
+                                        key_buf.push('\'');
+                                        next += 2;
+                                        continue;
+                                    }
+                                    next += 1;
+                                    closed = true;
+                                    break;
+                                }
+                                let ch = expr[next..].chars().next().unwrap();
+                                key_buf.push(ch);
+                                next += ch.len_utf8();
+                            }
+                            if closed {
+                                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                                    next += 1;
+                                }
+                                if next < bytes.len()
+                                    && bytes[next] == b']'
+                                    && key_buf.eq_ignore_ascii_case("token")
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             continue;
@@ -1415,95 +1923,7 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
         }
         let content = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-        let mut scalar_indent: Option<usize> = None;
-        let mut flow_depth: isize = 0;
-        for (idx, line) in content.lines().enumerate() {
-            let trimmed_start = line.trim_start();
-            let indent = line.len() - trimmed_start.len();
-            if let Some(si) = scalar_indent {
-                if !trimmed_start.is_empty() && indent <= si {
-                    scalar_indent = None;
-                } else {
-                    continue;
-                }
-            }
-            let trimmed = trimmed_start.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let without_dash_start = trimmed_start
-                .strip_prefix('-')
-                .map(str::trim_start)
-                .unwrap_or(trimmed_start);
-            let key_col = line.len() - without_dash_start.len();
-            let without_dash = strip_yaml_comment(without_dash_start).trim_end();
-            let anchored = strip_yaml_anchor(without_dash);
-            let starts_flow_container = anchored.starts_with('{')
-                || anchored.starts_with('[')
-                || yaml_key_value_split(anchored).is_some_and(|(_, v)| {
-                    let vt = strip_yaml_anchor(v);
-                    vt.starts_with('{') || vt.starts_with('[')
-                });
-            let is_flow_map = starts_flow_container || flow_depth > 0;
-            let mut pairs: Vec<&str> = Vec::new();
-            if is_flow_map {
-                collect_yaml_flow_pairs_recursive(anchored, &mut pairs, 0);
-                flow_depth = (flow_depth + yaml_flow_brace_delta(anchored)).max(0);
-            } else {
-                let stripped_closing = anchored.trim_end_matches(|c: char| {
-                    c == '}' || c == ']' || c == ',' || c.is_whitespace()
-                });
-                pairs.push(stripped_closing);
-            }
-            for pair in pairs {
-                let pair_clean = pair
-                    .trim()
-                    .trim_start_matches(['{', '[', ','])
-                    .trim_end_matches(['}', ']', ','])
-                    .trim();
-                let Some((raw_k, raw_v)) = yaml_key_value_split(pair_clean) else {
-                    continue;
-                };
-                let k_unquoted = strip_yaml_anchor(raw_k)
-                    .trim()
-                    .trim_matches(|c| c == '"' || c == '\'');
-                let v_clean = strip_yaml_anchor(raw_v).trim();
-                if k_unquoted == "uses" {
-                    assert!(
-                        !(v_clean.starts_with('|') || v_clean.starts_with('>')),
-                        "{}:{} uses entry must not use a YAML block scalar: {trimmed}",
-                        path.display(),
-                        idx + 1
-                    );
-                    let raw_spec = v_clean.split_whitespace().next().unwrap_or("");
-                    let spec = raw_spec
-                        .strip_prefix('"')
-                        .and_then(|s| s.strip_suffix('"'))
-                        .or_else(|| {
-                            raw_spec
-                                .strip_prefix('\'')
-                                .and_then(|s| s.strip_suffix('\''))
-                        })
-                        .unwrap_or(raw_spec);
-                    let Some((_, rev)) = spec.split_once('@') else {
-                        panic!(
-                            "{}:{} uses entry missing '@<sha>': {trimmed}",
-                            path.display(),
-                            idx + 1
-                        );
-                    };
-                    assert!(
-                        rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
-                        "{}:{} action must be pinned to a 40-char commit SHA, got: {spec}",
-                        path.display(),
-                        idx + 1
-                    );
-                } else if !is_flow_map && (v_clean.starts_with('|') || v_clean.starts_with('>')) {
-                    scalar_indent = Some(key_col);
-                    break;
-                }
-            }
-        }
+        assert_workflow_uses_pinned(&path.display().to_string(), &content);
     }
 }
 
@@ -1666,80 +2086,7 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
             .unwrap_or("workflow.yml");
         let wf_raw = fs::read_to_string(&wf_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", wf_path.display()));
-        let mut run_indent: Option<usize> = None;
-        let mut scalar_indent: Option<usize> = None;
-        let mut run_buf = String::new();
-        let mut run_start_line = 0usize;
-        let mut flow = FlowRunScanner::new();
-        for (idx, line) in wf_raw.lines().enumerate() {
-            let trimmed = line.trim_start();
-            let indent = line.len() - trimmed.len();
-            if let Some(ri) = run_indent {
-                if !trimmed.is_empty() && indent <= ri {
-                    assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
-                    run_buf.clear();
-                    run_indent = None;
-                } else {
-                    run_buf.push_str(line);
-                    run_buf.push('\n');
-                    continue;
-                }
-            }
-            if let Some(si) = scalar_indent {
-                if !trimmed.is_empty() && indent <= si {
-                    scalar_indent = None;
-                } else {
-                    continue;
-                }
-            }
-            if flow.is_active() {
-                flow.feed_line(wf_name, line, idx + 1);
-                continue;
-            }
-            if trimmed.starts_with('#') {
-                continue;
-            }
-            let without_dash_start = trimmed
-                .strip_prefix('-')
-                .map(str::trim_start)
-                .unwrap_or(trimmed);
-            let run_col = line.len() - without_dash_start.len();
-            let without_dash_clean = strip_yaml_comment(without_dash_start).trim_end();
-            let anchored = strip_yaml_anchor(without_dash_clean);
-            let is_direct_run_key = !anchored.starts_with('{')
-                && !anchored.starts_with('[')
-                && yaml_key_value_split(anchored).is_some_and(|(k, _)| {
-                    k.trim().trim_matches(|c| c == '"' || c == '\'') == "run"
-                });
-            let starts_non_run_block_scalar = !is_direct_run_key
-                && !anchored.starts_with('{')
-                && !anchored.starts_with('[')
-                && yaml_key_value_split(anchored).is_some_and(|(_, v)| {
-                    let vt = strip_yaml_anchor(v);
-                    vt.starts_with('|') || vt.starts_with('>')
-                });
-            let starts_flow_container = anchored.starts_with('{')
-                || anchored.starts_with('[')
-                || yaml_key_value_split(anchored).is_some_and(|(_, v)| {
-                    let vt = strip_yaml_anchor(v);
-                    vt.starts_with('{') || vt.starts_with('[')
-                });
-            if is_direct_run_key {
-                run_indent = Some(run_col);
-                run_start_line = idx + 1;
-                run_buf.clear();
-                run_buf.push_str(line);
-                run_buf.push('\n');
-            } else if starts_non_run_block_scalar {
-                scalar_indent = Some(run_col);
-            } else if starts_flow_container {
-                flow.feed_line(wf_name, without_dash_start, idx + 1);
-            }
-        }
-        flow.flush_run(wf_name);
-        if run_indent.is_some() {
-            assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
-        }
+        assert_workflow_run_no_secrets(wf_name, &wf_raw);
     }
 }
 
@@ -2070,4 +2417,41 @@ fn round35_yaml_flow_json_compat_gh_expr_and_anchored_quoted_keys() {
     let mut scanner2 = FlowRunScanner::new();
     scanner2.feed_line("test.yml", "- { name: run':echo ${{ secrets.TOKEN }} }", 1);
     scanner2.flush_run("test.yml");
+}
+
+#[test]
+fn round37_workflow_scanners_multiline_quotes_flow_uses_and_github_token() {
+    // R7-P1-1: Multi-line quoted run: scalar with continuation indent <= run_col must still be scanned.
+    let quoted_run = "    - run: \"echo\n${{ secrets.API_TOKEN }}\"\n";
+    let res_run = std::panic::catch_unwind(|| {
+        assert_workflow_run_no_secrets("test.yml", quoted_run);
+    });
+    assert!(
+        res_run.is_err(),
+        "multi-line quoted run: scalar with dedented continuation must catch secrets"
+    );
+
+    // R7-P1-2: Multi-line quoted value in flow mapping before unpinned uses: must still catch uses:.
+    let flow_uses = "    - { name: \"hello\n\", uses: actions/checkout@v4 }\n";
+    let res_uses = std::panic::catch_unwind(|| {
+        assert_workflow_uses_pinned("test.yml", flow_uses);
+    });
+    assert!(
+        res_uses.is_err(),
+        "FlowUsesScanner must persist quote state across lines and catch unpinned uses:"
+    );
+
+    // R7-P2-1: github.token and github['token'] (case-insensitive) must be treated as secrets.
+    assert!(gh_expr_references_secrets("github.token"));
+    assert!(gh_expr_references_secrets("GITHUB.TOKEN"));
+    assert!(gh_expr_references_secrets("github['token']"));
+    assert!(gh_expr_references_secrets("github[ 'Token' ]"));
+    assert!(!gh_expr_references_secrets("github.actor"));
+    assert!(!gh_expr_references_secrets("foo.github.token"));
+
+    // R7-P3-1: Multi-line quoted non-target scalar containing `uses:` or `run:` must not false-positive.
+    let benign_uses = "    - name: \"Document how\n  uses: foo/bar works\"\n";
+    assert_workflow_uses_pinned("test.yml", benign_uses);
+    let benign_run = "    - name: \"Document how\n  run: echo ${{ secrets.TOKEN }} works\"\n";
+    assert_workflow_run_no_secrets("test.yml", benign_run);
 }

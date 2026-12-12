@@ -1416,57 +1416,294 @@ fn is_outer_delim_pair(s: &str, open: u8, close: u8) -> bool {
     depth == 0
 }
 
-fn unwrap_indexed_or_sliced_array_literal(mut s: &str) -> Option<&str> {
-    loop {
-        s = s.trim();
-        if is_outer_delim_pair(s, b'[', b']') {
-            return Some(&s[1..s.len() - 1]);
+fn split_top_level_semi(s: &str) -> Option<(&str, &str)> {
+    let mut pd = 0usize;
+    let mut bd = 0usize;
+    let mut kd = 0usize;
+    for (idx, &b) in s.as_bytes().iter().enumerate() {
+        match b {
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b'{' => bd += 1,
+            b'}' => bd = bd.saturating_sub(1),
+            b'[' => kd += 1,
+            b']' => kd = kd.saturating_sub(1),
+            b';' if pd == 0 && bd == 0 && kd == 0 => {
+                return Some((&s[..idx], &s[idx + 1..]));
+            }
+            _ => {}
         }
-        if !s.ends_with(']') {
-            return None;
+    }
+    None
+}
+
+fn split_top_level_single_colon(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut pd = 0usize;
+    let mut kd = 0usize;
+    let mut bd = 0usize;
+    let mut ad = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b'[' => kd += 1,
+            b']' => kd = kd.saturating_sub(1),
+            b'{' => bd += 1,
+            b'}' => bd = bd.saturating_sub(1),
+            b'<' => ad += 1,
+            b'>' => ad = ad.saturating_sub(1),
+            b':' if pd == 0 && kd == 0 && bd == 0 && ad == 0 => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                    i += 2;
+                    continue;
+                }
+                return Some((s[..i].trim(), s[i + 1..].trim()));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unwrap_grouping_parens_and_block(mut s: &str) -> &str {
+    loop {
+        let prev = s;
+        s = s.trim();
+        if is_outer_delim_pair(s, b'(', b')') {
+            let inner = s[1..s.len() - 1].trim();
+            if !has_top_level_comma(inner) {
+                s = inner;
+                continue;
+            }
+        }
+        if is_outer_delim_pair(s, b'{', b'}') {
+            let inner = s[1..s.len() - 1].trim();
+            let mut last_semi = None;
+            let mut d_paren = 0usize;
+            let mut d_brace = 0usize;
+            let mut d_bracket = 0usize;
+            for (idx, b) in inner.bytes().enumerate() {
+                match b {
+                    b'(' => d_paren += 1,
+                    b')' => d_paren = d_paren.saturating_sub(1),
+                    b'{' => d_brace += 1,
+                    b'}' => d_brace = d_brace.saturating_sub(1),
+                    b'[' => d_bracket += 1,
+                    b']' => d_bracket = d_bracket.saturating_sub(1),
+                    b';' if d_paren == 0 && d_brace == 0 && d_bracket == 0 => {
+                        last_semi = Some(idx);
+                    }
+                    _ => {}
+                }
+            }
+            let tail = match last_semi {
+                Some(semi) => inner[semi + 1..].trim(),
+                None => inner,
+            };
+            if !tail.is_empty() {
+                s = tail;
+                continue;
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    s
+}
+
+enum ArrayElems<'a> {
+    Repeat(&'a str),
+    List(Vec<&'a str>),
+}
+
+fn resolve_array_literal_elements(expr: &str) -> Option<ArrayElems<'_>> {
+    let s = unwrap_grouping_parens_and_block(expr);
+    if is_outer_delim_pair(s, b'[', b']') {
+        let inner = &s[1..s.len() - 1];
+        if let Some((elem, _)) = split_top_level_semi(inner) {
+            return Some(ArrayElems::Repeat(elem.trim()));
+        }
+        return Some(ArrayElems::List(split_top_level_commas(inner)));
+    }
+    if !s.ends_with(']') {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut depth = 0usize;
+    let mut open_idx = None;
+    for idx in (0..b.len()).rev() {
+        if b[idx] == b']' {
+            depth += 1;
+        } else if b[idx] == b'[' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                open_idx = Some(idx);
+                break;
+            }
+        }
+    }
+    let idx_open = open_idx?;
+    let idx_inner = s[idx_open + 1..b.len() - 1].trim();
+    let base = s[..idx_open].trim_end();
+    if base.is_empty() {
+        return None;
+    }
+    let base_elems = resolve_array_literal_elements(base)?;
+    if let Some((start_s, rest)) = idx_inner.split_once("..") {
+        match base_elems {
+            ArrayElems::Repeat(e) => Some(ArrayElems::Repeat(e)),
+            ArrayElems::List(elems) => {
+                let start_s = start_s.trim();
+                let start = if start_s.is_empty() {
+                    Some(0usize)
+                } else {
+                    start_s.parse::<usize>().ok()
+                };
+                let (inclusive, end_s) = if let Some(after_eq) = rest.strip_prefix('=') {
+                    (true, after_eq.trim())
+                } else {
+                    (false, rest.trim())
+                };
+                let end = if end_s.is_empty() {
+                    Some(elems.len())
+                } else {
+                    end_s
+                        .parse::<usize>()
+                        .ok()
+                        .map(|n| if inclusive { n.saturating_add(1) } else { n })
+                };
+                match (start, end) {
+                    (Some(st), Some(en)) if st <= en && st <= elems.len() => {
+                        let clamped_en = en.min(elems.len());
+                        Some(ArrayElems::List(elems[st..clamped_en].to_vec()))
+                    }
+                    (Some(st), None) if st <= elems.len() => {
+                        Some(ArrayElems::List(elems[st..].to_vec()))
+                    }
+                    (Some(_), _) => Some(ArrayElems::List(Vec::new())),
+                    (None, _) => Some(ArrayElems::List(elems)),
+                }
+            }
+        }
+    } else {
+        let chosen = match base_elems {
+            ArrayElems::Repeat(e) => Some(e),
+            ArrayElems::List(elems) => {
+                if let Ok(n) = idx_inner.parse::<usize>() {
+                    elems.get(n).copied()
+                } else {
+                    elems
+                        .iter()
+                        .copied()
+                        .find(|e| resolve_array_literal_elements(e).is_some())
+                }
+            }
+        }?;
+        resolve_array_literal_elements(chosen)
+    }
+}
+
+fn strip_leading_rust_attrs(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if !s.starts_with("#[") {
+            return s;
         }
         let b = s.as_bytes();
         let mut depth = 0usize;
-        let mut open_idx = None;
-        for idx in (0..b.len()).rev() {
-            if b[idx] == b']' {
+        let mut close = None;
+        for (idx, &ch) in b.iter().enumerate().skip(1) {
+            if ch == b'[' {
                 depth += 1;
-            } else if b[idx] == b'[' {
+            } else if ch == b']' {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    open_idx = Some(idx);
+                    close = Some(idx);
                     break;
                 }
             }
         }
-        let idx_open = open_idx?;
-        let idx_inner = s[idx_open + 1..b.len() - 1].trim();
-        let base = s[..idx_open].trim_end();
-        if base.is_empty() {
-            return None;
+        if let Some(c) = close {
+            s = &s[c + 1..];
+        } else {
+            return s;
         }
-        if idx_inner.contains("..") {
-            s = base;
-            continue;
-        }
-        if is_outer_delim_pair(base, b'[', b']') {
-            let base_inner = &base[1..base.len() - 1];
-            if let Some(first_elem) = split_top_level_commas(base_inner).into_iter().next() {
-                let first_val = first_elem.split(';').next().unwrap_or(first_elem).trim();
-                if is_outer_delim_pair(first_val, b'[', b']') {
-                    return Some(&first_val[1..first_val.len() - 1]);
-                }
-            }
-        }
-        return None;
     }
 }
 
-fn extract_pat_ident(pat: &str) -> Option<(&str, bool, usize)> {
-    let mut s = pat.trim();
+fn split_top_level_or_patterns(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut pd = 0usize;
+    let mut bd = 0usize;
+    let mut kd = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b'{' => bd += 1,
+            b'}' => bd = bd.saturating_sub(1),
+            b'[' => kd += 1,
+            b']' => kd = kd.saturating_sub(1),
+            b'|' if pd == 0 && bd == 0 && kd == 0 => {
+                let seg = s[start..idx].trim();
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn split_top_level_at_pattern(s: &str) -> Option<(&str, &str)> {
+    let mut pd = 0usize;
+    let mut bd = 0usize;
+    let mut kd = 0usize;
+    for (idx, &b) in s.as_bytes().iter().enumerate() {
+        match b {
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b'{' => bd += 1,
+            b'}' => bd = bd.saturating_sub(1),
+            b'[' => kd += 1,
+            b']' => kd = kd.saturating_sub(1),
+            b'@' if pd == 0 && bd == 0 && kd == 0 => {
+                return Some((s[..idx].trim(), s[idx + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_pat_idents(pat: &str) -> Vec<(&str, bool, usize)> {
+    let s0 = strip_leading_rust_attrs(pat.trim());
+    let or_parts = split_top_level_or_patterns(s0);
+    if or_parts.len() > 1 || (or_parts.len() == 1 && s0.starts_with('|')) {
+        let mut out = Vec::new();
+        for part in or_parts {
+            out.extend(extract_pat_idents(part));
+        }
+        return out;
+    }
+    let mut s = s0;
     let mut is_ref = false;
     let mut pat_deref = 0usize;
     loop {
+        let prev = s;
+        s = strip_leading_rust_attrs(s.trim());
         if is_outer_delim_pair(s, b'(', b')') {
             let inner = s[1..s.len() - 1].trim();
             if !has_top_level_comma(inner) {
@@ -1500,18 +1737,21 @@ fn extract_pat_ident(pat: &str) -> Option<(&str, bool, usize)> {
                 continue;
             }
         }
-        break;
-    }
-    // Handle `@`-binding patterns (e.g., `c @ _`, `ref c @ Some(_)`).
-    if let Some((lhs, _rhs)) = s.split_once('@') {
-        let lhs = lhs.trim();
-        if !lhs.is_empty() {
-            let lhs_clean = lhs.strip_prefix("r#").unwrap_or(lhs);
-            if !lhs_clean.is_empty() && lhs_clean != "_" && lhs_clean.bytes().all(is_ident_continue)
-            {
-                return Some((lhs_clean, is_ref, pat_deref));
-            }
+        if s == prev {
+            break;
         }
+    }
+    // Handle `@`-binding patterns (e.g., `c @ _`, `ref c @ Some(_)`, `_unused @ Some(c)`).
+    if let Some((lhs, rhs)) = split_top_level_at_pattern(s) {
+        let mut out = Vec::new();
+        let lhs_clean = lhs.strip_prefix("r#").unwrap_or(lhs);
+        if !lhs_clean.is_empty() && lhs_clean != "_" && lhs_clean.bytes().all(is_ident_continue) {
+            out.push((lhs_clean, is_ref, pat_deref));
+        }
+        for (inner_ident, inner_ref, inner_deref) in extract_pat_idents(rhs) {
+            out.push((inner_ident, is_ref || inner_ref, pat_deref + inner_deref));
+        }
+        return out;
     }
     // Unwrap single-argument enum/tuple-struct patterns like `Some(c)`, `Ok(c)`, `Err(c)`,
     // `Option::Some(ref c)`, etc.
@@ -1521,17 +1761,44 @@ fn extract_pat_ident(pat: &str) -> Option<(&str, bool, usize)> {
             let last_seg = prefix.rsplit("::").next().unwrap_or(prefix).trim();
             if matches!(last_seg, "Some" | "Ok" | "Err") {
                 let inner = s[open_p + 1..s.len() - 1].trim();
-                if let Some((inner_ident, inner_ref, inner_deref)) = extract_pat_ident(inner) {
-                    return Some((inner_ident, is_ref || inner_ref, pat_deref + inner_deref));
+                let inner_idents = extract_pat_idents(inner);
+                if !inner_idents.is_empty() {
+                    return inner_idents
+                        .into_iter()
+                        .map(|(id, ir, ideref)| (id, is_ref || ir, pat_deref + ideref))
+                        .collect();
                 }
             }
         }
     }
     let s = s.strip_prefix("r#").unwrap_or(s);
     if !s.is_empty() && s != "_" && s.bytes().all(is_ident_continue) {
-        Some((s, is_ref, pat_deref))
+        vec![(s, is_ref, pat_deref)]
     } else {
-        None
+        Vec::new()
+    }
+}
+
+fn record_real_clock_binding(
+    name: &str,
+    eff_ref_depth: usize,
+    vars: &mut std::collections::BTreeSet<String>,
+    ref_depths: &mut std::collections::BTreeMap<String, usize>,
+) {
+    vars.insert(name.to_string());
+    if eff_ref_depth > 0 {
+        ref_depths
+            .entry(name.to_string())
+            .and_modify(|d| *d = (*d).max(eff_ref_depth))
+            .or_insert(eff_ref_depth);
+    }
+}
+
+fn calc_eff_ref_depth(source_ref_depth: usize, pat_is_ref: bool, pat_deref: usize) -> usize {
+    if pat_is_ref {
+        source_ref_depth.saturating_sub(pat_deref) + 1
+    } else {
+        source_ref_depth.saturating_sub(pat_deref)
     }
 }
 
@@ -1570,7 +1837,7 @@ fn rhs_resolves_to_real_clock(
     rhs_raw: &str,
     real_clock_names: &std::collections::BTreeSet<String>,
     vars: &std::collections::BTreeSet<String>,
-    ref_vars: &std::collections::BTreeSet<String>,
+    ref_depths: &std::collections::BTreeMap<String, usize>,
 ) -> Option<usize> {
     let mut rhs = rhs_raw.trim();
     let mut ref_depth: isize = 0;
@@ -1617,13 +1884,18 @@ fn rhs_resolves_to_real_clock(
                 let mut last_semi = None;
                 let mut d_paren = 0usize;
                 let mut d_brace = 0usize;
+                let mut d_bracket = 0usize;
                 for (idx, b) in inner.bytes().enumerate() {
                     match b {
                         b'(' => d_paren += 1,
                         b')' => d_paren = d_paren.saturating_sub(1),
                         b'{' => d_brace += 1,
                         b'}' => d_brace = d_brace.saturating_sub(1),
-                        b';' if d_paren == 0 && d_brace == 0 => last_semi = Some(idx),
+                        b'[' => d_bracket += 1,
+                        b']' => d_bracket = d_bracket.saturating_sub(1),
+                        b';' if d_paren == 0 && d_brace == 0 && d_bracket == 0 => {
+                            last_semi = Some(idx);
+                        }
                         _ => {}
                     }
                 }
@@ -1656,7 +1928,20 @@ fn rhs_resolves_to_real_clock(
                 if matches_end {
                     let prefix = rhs[..open_p].trim();
                     let last_seg = prefix.rsplit("::").next().unwrap_or(prefix).trim();
-                    if matches!(last_seg, "Some" | "Ok" | "Err") {
+                    let is_smart_ptr_new = if last_seg == "new" {
+                        prefix.rsplit_once("::").is_some_and(|(before_new, _)| {
+                            let before_trim = before_new.trim();
+                            let before_tf = before_trim
+                                .split_once("::<")
+                                .map(|(l, _)| l)
+                                .unwrap_or(before_trim);
+                            let ptr_seg = before_tf.rsplit("::").next().unwrap_or(before_tf).trim();
+                            matches!(ptr_seg, "Box" | "Arc" | "Rc")
+                        })
+                    } else {
+                        false
+                    };
+                    if matches!(last_seg, "Some" | "Ok" | "Err") || is_smart_ptr_new {
                         rhs = rhs[open_p + 1..rhs.len() - 1].trim();
                         continue;
                     }
@@ -1757,14 +2042,50 @@ fn rhs_resolves_to_real_clock(
             }
             if let Some(idx_open) = open_idx {
                 let base = rhs[..idx_open].trim_end();
-                if base.starts_with('[') && base.ends_with(']') && base.len() >= 2 {
-                    let inner = &base[1..base.len() - 1];
-                    for elem in split_top_level_commas(inner) {
-                        let elem_val = elem.split(';').next().unwrap_or(elem).trim();
-                        if let Some(elem_ref_depth) =
-                            rhs_resolves_to_real_clock(elem_val, real_clock_names, vars, ref_vars)
-                        {
-                            return Some((ref_depth + elem_ref_depth as isize).max(0) as usize);
+                let idx_inner = rhs[idx_open + 1..rhs.len() - 1].trim();
+                if let Some(elems) = resolve_array_literal_elements(base) {
+                    match elems {
+                        ArrayElems::Repeat(elem_val) => {
+                            if let Some(elem_ref_depth) = rhs_resolves_to_real_clock(
+                                elem_val,
+                                real_clock_names,
+                                vars,
+                                ref_depths,
+                            ) {
+                                return Some((ref_depth + elem_ref_depth as isize).max(0) as usize);
+                            }
+                        }
+                        ArrayElems::List(list) => {
+                            if !idx_inner.contains("..") {
+                                if let Ok(n) = idx_inner.parse::<usize>() {
+                                    if let Some(elem_val) = list.get(n) {
+                                        if let Some(elem_ref_depth) = rhs_resolves_to_real_clock(
+                                            elem_val,
+                                            real_clock_names,
+                                            vars,
+                                            ref_depths,
+                                        ) {
+                                            return Some(
+                                                (ref_depth + elem_ref_depth as isize).max(0)
+                                                    as usize,
+                                            );
+                                        }
+                                    }
+                                    return None;
+                                }
+                            }
+                            for elem_val in list {
+                                if let Some(elem_ref_depth) = rhs_resolves_to_real_clock(
+                                    elem_val,
+                                    real_clock_names,
+                                    vars,
+                                    ref_depths,
+                                ) {
+                                    return Some(
+                                        (ref_depth + elem_ref_depth as isize).max(0) as usize
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1802,7 +2123,7 @@ fn rhs_resolves_to_real_clock(
             if let Some(c) = close {
                 let branch = &rhs[open..=c];
                 if let Some(br_ref_depth) =
-                    rhs_resolves_to_real_clock(branch, real_clock_names, vars, ref_vars)
+                    rhs_resolves_to_real_clock(branch, real_clock_names, vars, ref_depths)
                 {
                     return Some((ref_depth + br_ref_depth as isize).max(0) as usize);
                 }
@@ -1847,7 +2168,7 @@ fn rhs_resolves_to_real_clock(
     {
         if let Some(last_seg) = compact_clean.rsplit("::").next() {
             if real_clock_names.contains(last_seg) || vars.contains(last_seg) {
-                let base_ref: isize = if ref_vars.contains(last_seg) { 1 } else { 0 };
+                let base_ref: isize = ref_depths.get(last_seg).copied().unwrap_or(0) as isize;
                 return Some((ref_depth + base_ref).max(0) as usize);
             }
         }
@@ -1884,11 +2205,15 @@ fn collect_real_clock_bindings(
 ) {
     let const_static_only = scope != RealClockBindingScope::AllLocal;
     let mut vars = seed_vars.clone();
-    let mut ref_vars = seed_ref_vars.clone();
+    let mut ref_depths: std::collections::BTreeMap<String, usize> = seed_ref_vars
+        .iter()
+        .map(|name| (name.clone(), 1usize))
+        .collect();
     let mut matched_vars = std::collections::BTreeSet::new();
-    let mut matched_ref_vars = std::collections::BTreeSet::new();
+    let mut matched_ref_depths: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     if !const_static_only {
-        collect_typed_param_real_clock_vars(code, real_clock_names, &mut vars, &mut ref_vars);
+        collect_typed_param_real_clock_vars(code, real_clock_names, &mut vars, &mut ref_depths);
     }
     let bytes = code.as_bytes();
     let mut binding_sites: Vec<(usize, usize)> = Vec::new();
@@ -1931,7 +2256,11 @@ fn collect_real_clock_bindings(
     }
 
     for _ in 0..8 {
-        let prev_counts = (vars.len(), ref_vars.len());
+        let prev_counts = (
+            vars.len(),
+            ref_depths.len(),
+            ref_depths.values().sum::<usize>(),
+        );
         for &(kw_pos, after_kw) in &binding_sites {
             let cond_let = !const_static_only && is_conditional_let(code, kw_pos);
             let mut cursor = after_kw;
@@ -1967,21 +2296,39 @@ fn collect_real_clock_bindings(
                     if has_top_level_comma(pat_inner) {
                         let mut eq_cur = end_p + 1;
                         let mut found_eq = None;
+                        let mut eq_kd = 0usize;
+                        let mut eq_pd = 0usize;
                         while eq_cur < bytes.len() {
                             let b = bytes[eq_cur];
-                            if b == b'=' {
-                                if eq_cur + 1 < bytes.len() && bytes[eq_cur + 1] == b'=' {
+                            match b {
+                                b'(' => eq_pd += 1,
+                                b')' => eq_pd = eq_pd.saturating_sub(1),
+                                b'[' => eq_kd += 1,
+                                b']' => eq_kd = eq_kd.saturating_sub(1),
+                                b'=' if eq_pd == 0 && eq_kd == 0 => {
+                                    if eq_cur + 1 < bytes.len() && bytes[eq_cur + 1] == b'=' {
+                                        break;
+                                    }
+                                    found_eq = Some(eq_cur);
                                     break;
                                 }
-                                found_eq = Some(eq_cur);
-                                break;
-                            }
-                            if b == b';' || b == b'{' || b == b'}' {
-                                break;
+                                b';' | b'{' | b'}' if eq_pd == 0 && eq_kd == 0 => break,
+                                _ => {}
                             }
                             eq_cur += 1;
                         }
                         if let Some(eq_pos) = found_eq {
+                            if let Some(ty_ann) = code[end_p + 1..eq_pos].trim().strip_prefix(':') {
+                                bind_pattern_from_type(
+                                    &code[cursor..=end_p],
+                                    ty_ann,
+                                    0,
+                                    real_clock_names,
+                                    &mut vars,
+                                    &mut ref_depths,
+                                    Some((&mut matched_vars, &mut matched_ref_depths)),
+                                );
+                            }
                             let rhs_start = eq_pos + 1;
                             let mut rhs_end = rhs_start;
                             let mut paren_d = 0usize;
@@ -1994,7 +2341,8 @@ fn collect_real_clock_bindings(
                                     b'{' if cond_let
                                         && paren_d == 0
                                         && brace_d == 0
-                                        && bracket_d == 0 =>
+                                        && bracket_d == 0
+                                        && !code[rhs_start..rhs_end].trim().is_empty() =>
                                     {
                                         break
                                     }
@@ -2024,7 +2372,8 @@ fn collect_real_clock_bindings(
                             if !const_static_only && !cond_let {
                                 rhs_trim = strip_let_else_tail(rhs_trim);
                             }
-                            let (rhs_val, rhs_ref_depth) = strip_leading_amp_mut(rhs_trim);
+                            let (rhs_val_raw, rhs_ref_depth) = strip_leading_amp_mut(rhs_trim);
+                            let rhs_val = unwrap_grouping_parens_and_block(rhs_val_raw);
                             let inherited_ref_depth = rhs_ref_depth.saturating_sub(tup_pat_deref);
                             if is_outer_delim_pair(rhs_val, b'(', b')') {
                                 let rhs_inner = &rhs_val[1..rhs_val.len() - 1];
@@ -2033,22 +2382,26 @@ fn collect_real_clock_bindings(
                                 for (pat_elem, rhs_elem) in
                                     pair_pat_and_rhs_with_rest(&pat_parts, &rhs_parts)
                                 {
-                                    if let Some((vname, pat_is_ref, pat_deref)) =
-                                        extract_pat_ident(pat_elem)
-                                    {
-                                        if let Some(rhs_elem_ref_depth) = rhs_resolves_to_real_clock(
-                                            rhs_elem,
-                                            real_clock_names,
-                                            &vars,
-                                            &ref_vars,
-                                        ) {
-                                            vars.insert(vname.to_string());
-                                            if pat_is_ref
-                                                || (rhs_elem_ref_depth + inherited_ref_depth
-                                                    > pat_deref)
-                                            {
-                                                ref_vars.insert(vname.to_string());
-                                            }
+                                    if let Some(rhs_elem_ref_depth) = rhs_resolves_to_real_clock(
+                                        rhs_elem,
+                                        real_clock_names,
+                                        &vars,
+                                        &ref_depths,
+                                    ) {
+                                        for (vname, pat_is_ref, pat_deref) in
+                                            extract_pat_idents(pat_elem)
+                                        {
+                                            let eff = calc_eff_ref_depth(
+                                                rhs_elem_ref_depth + inherited_ref_depth,
+                                                pat_is_ref,
+                                                pat_deref,
+                                            );
+                                            record_real_clock_binding(
+                                                vname,
+                                                eff,
+                                                &mut vars,
+                                                &mut ref_depths,
+                                            );
                                         }
                                     }
                                 }
@@ -2080,21 +2433,39 @@ fn collect_real_clock_bindings(
                     let pat_inner = &code[open_b + 1..end_b];
                     let mut eq_cur = end_b + 1;
                     let mut found_eq = None;
+                    let mut eq_kd = 0usize;
+                    let mut eq_pd = 0usize;
                     while eq_cur < bytes.len() {
                         let b = bytes[eq_cur];
-                        if b == b'=' {
-                            if eq_cur + 1 < bytes.len() && bytes[eq_cur + 1] == b'=' {
+                        match b {
+                            b'(' => eq_pd += 1,
+                            b')' => eq_pd = eq_pd.saturating_sub(1),
+                            b'[' => eq_kd += 1,
+                            b']' => eq_kd = eq_kd.saturating_sub(1),
+                            b'=' if eq_pd == 0 && eq_kd == 0 => {
+                                if eq_cur + 1 < bytes.len() && bytes[eq_cur + 1] == b'=' {
+                                    break;
+                                }
+                                found_eq = Some(eq_cur);
                                 break;
                             }
-                            found_eq = Some(eq_cur);
-                            break;
-                        }
-                        if b == b';' || b == b'{' || b == b'}' {
-                            break;
+                            b';' | b'{' | b'}' if eq_pd == 0 && eq_kd == 0 => break,
+                            _ => {}
                         }
                         eq_cur += 1;
                     }
                     if let Some(eq_pos) = found_eq {
+                        if let Some(ty_ann) = code[end_b + 1..eq_pos].trim().strip_prefix(':') {
+                            bind_pattern_from_type(
+                                &code[cursor..=end_b],
+                                ty_ann,
+                                0,
+                                real_clock_names,
+                                &mut vars,
+                                &mut ref_depths,
+                                Some((&mut matched_vars, &mut matched_ref_depths)),
+                            );
+                        }
                         let rhs_start = eq_pos + 1;
                         let mut rhs_end = rhs_start;
                         let mut paren_d = 0usize;
@@ -2107,7 +2478,8 @@ fn collect_real_clock_bindings(
                                 b'{' if cond_let
                                     && paren_d == 0
                                     && brace_d == 0
-                                    && bracket_d == 0 =>
+                                    && bracket_d == 0
+                                    && !code[rhs_start..rhs_end].trim().is_empty() =>
                                 {
                                     break
                                 }
@@ -2138,76 +2510,63 @@ fn collect_real_clock_bindings(
                             rhs_trim = strip_let_else_tail(rhs_trim);
                         }
                         let (rhs_val, rhs_ref_depth) = strip_leading_amp_mut(rhs_trim);
-                        if let Some(rhs_inner) = unwrap_indexed_or_sliced_array_literal(rhs_val) {
+                        if let Some(elems) = resolve_array_literal_elements(rhs_val) {
                             let inherited_ref_depth = rhs_ref_depth.saturating_sub(arr_pat_deref);
                             let pat_parts = split_top_level_commas(pat_inner);
-                            // Handle repeat array literal `[elem; N]` as well as comma-separated `[a, b]`.
-                            let mut semi_pos = None;
-                            {
-                                let mut pd = 0usize;
-                                let mut bd = 0usize;
-                                let mut kd = 0usize;
-                                for (ri, &rb) in rhs_inner.as_bytes().iter().enumerate() {
-                                    match rb {
-                                        b'(' => pd += 1,
-                                        b')' => pd = pd.saturating_sub(1),
-                                        b'{' => bd += 1,
-                                        b'}' => bd = bd.saturating_sub(1),
-                                        b'[' => kd += 1,
-                                        b']' => kd = kd.saturating_sub(1),
-                                        b';' if pd == 0 && bd == 0 && kd == 0 => {
-                                            semi_pos = Some(ri);
-                                            break;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            if let Some(sp) = semi_pos {
-                                let repeat_elem = rhs_inner[..sp].trim();
-                                if let Some(rhs_elem_ref_depth) = rhs_resolves_to_real_clock(
-                                    repeat_elem,
-                                    real_clock_names,
-                                    &vars,
-                                    &ref_vars,
-                                ) {
-                                    for pat_elem in &pat_parts {
-                                        if is_rest_pattern(pat_elem) {
-                                            continue;
-                                        }
-                                        if let Some((vname, pat_is_ref, pat_deref)) =
-                                            extract_pat_ident(pat_elem)
-                                        {
-                                            vars.insert(vname.to_string());
-                                            if pat_is_ref
-                                                || (rhs_elem_ref_depth + inherited_ref_depth
-                                                    > pat_deref)
+                            match elems {
+                                ArrayElems::Repeat(repeat_elem) => {
+                                    if let Some(rhs_elem_ref_depth) = rhs_resolves_to_real_clock(
+                                        repeat_elem,
+                                        real_clock_names,
+                                        &vars,
+                                        &ref_depths,
+                                    ) {
+                                        for pat_elem in &pat_parts {
+                                            if is_rest_pattern(pat_elem) {
+                                                continue;
+                                            }
+                                            for (vname, pat_is_ref, pat_deref) in
+                                                extract_pat_idents(pat_elem)
                                             {
-                                                ref_vars.insert(vname.to_string());
+                                                let eff = calc_eff_ref_depth(
+                                                    rhs_elem_ref_depth + inherited_ref_depth,
+                                                    pat_is_ref,
+                                                    pat_deref,
+                                                );
+                                                record_real_clock_binding(
+                                                    vname,
+                                                    eff,
+                                                    &mut vars,
+                                                    &mut ref_depths,
+                                                );
                                             }
                                         }
                                     }
                                 }
-                            } else {
-                                let rhs_parts = split_top_level_commas(rhs_inner);
-                                for (pat_elem, rhs_elem) in
-                                    pair_pat_and_rhs_with_rest(&pat_parts, &rhs_parts)
-                                {
-                                    if let Some((vname, pat_is_ref, pat_deref)) =
-                                        extract_pat_ident(pat_elem)
+                                ArrayElems::List(rhs_parts) => {
+                                    for (pat_elem, rhs_elem) in
+                                        pair_pat_and_rhs_with_rest(&pat_parts, &rhs_parts)
                                     {
                                         if let Some(rhs_elem_ref_depth) = rhs_resolves_to_real_clock(
                                             rhs_elem,
                                             real_clock_names,
                                             &vars,
-                                            &ref_vars,
+                                            &ref_depths,
                                         ) {
-                                            vars.insert(vname.to_string());
-                                            if pat_is_ref
-                                                || (rhs_elem_ref_depth + inherited_ref_depth
-                                                    > pat_deref)
+                                            for (vname, pat_is_ref, pat_deref) in
+                                                extract_pat_idents(pat_elem)
                                             {
-                                                ref_vars.insert(vname.to_string());
+                                                let eff = calc_eff_ref_depth(
+                                                    rhs_elem_ref_depth + inherited_ref_depth,
+                                                    pat_is_ref,
+                                                    pat_deref,
+                                                );
+                                                record_real_clock_binding(
+                                                    vname,
+                                                    eff,
+                                                    &mut vars,
+                                                    &mut ref_depths,
+                                                );
                                             }
                                         }
                                     }
@@ -2275,9 +2634,10 @@ fn collect_real_clock_bindings(
                 Some(ci) => (lhs_full[..ci].trim(), lhs_full[ci..].trim()),
                 None => (lhs_full, ""),
             };
-            let Some((var_name, pat_is_ref, pat_deref)) = extract_pat_ident(pat_only) else {
+            let pat_idents = extract_pat_idents(pat_only);
+            if pat_idents.is_empty() {
                 continue;
-            };
+            }
             let (type_ann_is_real_clock, type_ann_ref_depth) =
                 if let Some(ty) = type_ann_slice.strip_prefix(':') {
                     let (clean_ty, ty_ref_depth) = strip_type_wrappers(ty);
@@ -2338,21 +2698,29 @@ fn collect_real_clock_bindings(
             if type_ann_is_real_clock {
                 let (_, rhs_ref_depth) = strip_leading_amp_mut(rhs_slice);
                 let total_ref_depth = type_ann_ref_depth.max(rhs_ref_depth);
-                vars.insert(var_name.to_string());
-                matched_vars.insert(var_name.to_string());
-                if pat_is_ref || (total_ref_depth > pat_deref) {
-                    ref_vars.insert(var_name.to_string());
-                    matched_ref_vars.insert(var_name.to_string());
+                for (var_name, pat_is_ref, pat_deref) in &pat_idents {
+                    let eff = calc_eff_ref_depth(total_ref_depth, *pat_is_ref, *pat_deref);
+                    record_real_clock_binding(var_name, eff, &mut vars, &mut ref_depths);
+                    record_real_clock_binding(
+                        var_name,
+                        eff,
+                        &mut matched_vars,
+                        &mut matched_ref_depths,
+                    );
                 }
             } else if let Some(rhs_ref_depth) =
-                rhs_resolves_to_real_clock(rhs_slice, real_clock_names, &vars, &ref_vars)
+                rhs_resolves_to_real_clock(rhs_slice, real_clock_names, &vars, &ref_depths)
             {
                 let total_ref_depth = rhs_ref_depth.max(type_ann_ref_depth);
-                vars.insert(var_name.to_string());
-                matched_vars.insert(var_name.to_string());
-                if pat_is_ref || (total_ref_depth > pat_deref) {
-                    ref_vars.insert(var_name.to_string());
-                    matched_ref_vars.insert(var_name.to_string());
+                for (var_name, pat_is_ref, pat_deref) in &pat_idents {
+                    let eff = calc_eff_ref_depth(total_ref_depth, *pat_is_ref, *pat_deref);
+                    record_real_clock_binding(var_name, eff, &mut vars, &mut ref_depths);
+                    record_real_clock_binding(
+                        var_name,
+                        eff,
+                        &mut matched_vars,
+                        &mut matched_ref_depths,
+                    );
                 }
             }
         }
@@ -2389,7 +2757,7 @@ fn collect_real_clock_bindings(
             };
             let scrutinee = code[after_match..ob].trim();
             let Some(rhs_ref_depth) =
-                rhs_resolves_to_real_clock(scrutinee, real_clock_names, &vars, &ref_vars)
+                rhs_resolves_to_real_clock(scrutinee, real_clock_names, &vars, &ref_depths)
             else {
                 continue;
             };
@@ -2429,11 +2797,9 @@ fn collect_real_clock_bindings(
                 {
                     let pat_raw = body[arm_start..bi].trim();
                     let pat_no_guard = strip_match_arm_guard(pat_raw);
-                    if let Some((vname, pat_is_ref, pat_deref)) = extract_pat_ident(pat_no_guard) {
-                        vars.insert(vname.to_string());
-                        if pat_is_ref || (rhs_ref_depth > pat_deref) {
-                            ref_vars.insert(vname.to_string());
-                        }
+                    for (vname, pat_is_ref, pat_deref) in extract_pat_idents(pat_no_guard) {
+                        let eff = calc_eff_ref_depth(rhs_ref_depth, pat_is_ref, pat_deref);
+                        record_real_clock_binding(vname, eff, &mut vars, &mut ref_depths);
                     }
                     in_arm_body = true;
                     bi += 2;
@@ -2461,24 +2827,78 @@ fn collect_real_clock_bindings(
                 bi += 1;
             }
         }
-        if (vars.len(), ref_vars.len()) == prev_counts {
+        if (
+            vars.len(),
+            ref_depths.len(),
+            ref_depths.values().sum::<usize>(),
+        ) == prev_counts
+        {
             break;
         }
     }
     if scope == RealClockBindingScope::PubConstStatic {
-        (matched_vars, matched_ref_vars)
+        (matched_vars, matched_ref_depths.into_keys().collect())
     } else {
-        (vars, ref_vars)
+        (vars, ref_depths.into_keys().collect())
     }
 }
 
-fn strip_type_wrappers(mut ty: &str) -> (String, usize) {
+fn unwrap_smart_pointer_type(ty: &str) -> Option<&str> {
+    let open = ty.find('<')?;
+    if !ty.ends_with('>') || open == 0 {
+        return None;
+    }
+    let bytes = ty.as_bytes();
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate().skip(open) {
+        if b == b'<' {
+            depth += 1;
+        } else if b == b'>' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 && idx + 1 < bytes.len() {
+                return None;
+            }
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let prefix = ty[..open].trim();
+    let last_seg = prefix.rsplit("::").next().unwrap_or(prefix).trim();
+    if !matches!(last_seg, "Box" | "Arc" | "Rc") {
+        return None;
+    }
+    let inner = ty[open + 1..ty.len() - 1].trim();
+    // Take first top-level generic argument (e.g. `Box<RealClock, Global>` -> `RealClock`).
+    let mut pd = 0usize;
+    let mut kd = 0usize;
+    let mut ad = 0usize;
+    for (idx, &b) in inner.as_bytes().iter().enumerate() {
+        match b {
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b'[' => kd += 1,
+            b']' => kd = kd.saturating_sub(1),
+            b'<' => ad += 1,
+            b'>' => ad = ad.saturating_sub(1),
+            b',' if pd == 0 && kd == 0 && ad == 0 => return Some(inner[..idx].trim()),
+            _ => {}
+        }
+    }
+    Some(inner)
+}
+
+fn strip_type_refs_and_smart_ptrs(mut ty: &str) -> (&str, usize) {
     let mut ref_depth = 0usize;
     loop {
         let prev = ty;
         ty = ty.trim();
         if is_outer_delim_pair(ty, b'(', b')') {
-            ty = ty[1..ty.len() - 1].trim();
+            let inner = ty[1..ty.len() - 1].trim();
+            if !has_top_level_comma(inner) {
+                ty = inner;
+                continue;
+            }
         }
         if let Some(rest) = ty.strip_prefix('&') {
             ref_depth += 1;
@@ -2497,17 +2917,106 @@ fn strip_type_wrappers(mut ty: &str) -> (String, usize) {
                     ty = mrest.trim();
                 }
             }
+            continue;
+        }
+        if let Some(inner) = unwrap_smart_pointer_type(ty) {
+            ty = inner;
+            continue;
         }
         if ty == prev {
             break;
         }
     }
-    let ty_clean: String = ty
+    (ty, ref_depth)
+}
+
+fn strip_type_wrappers(ty: &str) -> (String, usize) {
+    let (inner, ref_depth) = strip_type_refs_and_smart_ptrs(ty);
+    let ty_clean: String = inner
         .chars()
         .filter(|c| !c.is_ascii_whitespace())
         .collect::<String>()
         .replace("r#", "");
     (ty_clean, ref_depth)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_pattern_from_type(
+    pat_raw: &str,
+    ty_raw: &str,
+    inherited_ref_depth: usize,
+    real_clock_names: &std::collections::BTreeSet<String>,
+    vars: &mut std::collections::BTreeSet<String>,
+    ref_depths: &mut std::collections::BTreeMap<String, usize>,
+    mut matched: Option<(
+        &mut std::collections::BTreeSet<String>,
+        &mut std::collections::BTreeMap<String, usize>,
+    )>,
+) {
+    let pat_no_attr = strip_leading_rust_attrs(pat_raw.trim());
+    let (pat_stripped, pat_deref) = strip_leading_amp_mut(pat_no_attr);
+    let (ty_stripped, ty_ref_depth) = strip_type_refs_and_smart_ptrs(ty_raw);
+    let eff_container_depth = (inherited_ref_depth + ty_ref_depth).saturating_sub(pat_deref);
+
+    if is_outer_delim_pair(pat_stripped, b'(', b')')
+        && has_top_level_comma(&pat_stripped[1..pat_stripped.len() - 1])
+        && is_outer_delim_pair(ty_stripped, b'(', b')')
+    {
+        let pat_parts = split_top_level_commas(&pat_stripped[1..pat_stripped.len() - 1]);
+        let ty_parts = split_top_level_commas(&ty_stripped[1..ty_stripped.len() - 1]);
+        for (p_elem, t_elem) in pair_pat_and_rhs_with_rest(&pat_parts, &ty_parts) {
+            let sub_matched = matched.as_mut().map(|(mv, mr)| (&mut **mv, &mut **mr));
+            bind_pattern_from_type(
+                p_elem,
+                t_elem,
+                eff_container_depth,
+                real_clock_names,
+                vars,
+                ref_depths,
+                sub_matched,
+            );
+        }
+        return;
+    }
+
+    if is_outer_delim_pair(pat_stripped, b'[', b']') && is_outer_delim_pair(ty_stripped, b'[', b']')
+    {
+        let ty_inner = &ty_stripped[1..ty_stripped.len() - 1];
+        let elem_ty = split_top_level_semi(ty_inner)
+            .map(|(e, _)| e.trim())
+            .unwrap_or_else(|| ty_inner.trim());
+        for p_elem in split_top_level_commas(&pat_stripped[1..pat_stripped.len() - 1]) {
+            if is_rest_pattern(p_elem) {
+                continue;
+            }
+            let sub_matched = matched.as_mut().map(|(mv, mr)| (&mut **mv, &mut **mr));
+            bind_pattern_from_type(
+                p_elem,
+                elem_ty,
+                eff_container_depth,
+                real_clock_names,
+                vars,
+                ref_depths,
+                sub_matched,
+            );
+        }
+        return;
+    }
+
+    let (ty_clean, _) = strip_type_wrappers(ty_stripped);
+    if !ty_clean.is_empty() && ty_clean.bytes().all(|b| is_ident_continue(b) || b == b':') {
+        if let Some(last_seg) = ty_clean.rsplit("::").next() {
+            if real_clock_names.contains(last_seg) {
+                for (var_name, pat_is_ref, inner_deref) in extract_pat_idents(pat_stripped) {
+                    let eff = calc_eff_ref_depth(eff_container_depth, pat_is_ref, inner_deref);
+                    record_real_clock_binding(var_name, eff, vars, ref_depths);
+                    if let Some((ref mut mv, ref mut mr)) = matched {
+                        record_real_clock_binding(var_name, eff, mv, mr);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn split_qualified_self_type(orig_before_def: &str) -> &str {
@@ -2540,12 +3049,13 @@ fn collect_typed_params_from_slice(
     params: &str,
     real_clock_names: &std::collections::BTreeSet<String>,
     vars: &mut std::collections::BTreeSet<String>,
-    ref_vars: &mut std::collections::BTreeSet<String>,
+    ref_depths: &mut std::collections::BTreeMap<String, usize>,
 ) {
     let bytes = params.as_bytes();
     let mut start = 0usize;
     let mut pdepth = 0usize;
     let mut adepth = 0usize;
+    let mut kdepth = 0usize;
     let mut bdepth = 0usize;
     let mut splits = Vec::new();
     for (idx, &b) in bytes.iter().enumerate() {
@@ -2554,9 +3064,11 @@ fn collect_typed_params_from_slice(
             b')' => pdepth = pdepth.saturating_sub(1),
             b'<' => adepth += 1,
             b'>' => adepth = adepth.saturating_sub(1),
-            b'[' => bdepth += 1,
-            b']' => bdepth = bdepth.saturating_sub(1),
-            b',' if pdepth == 0 && adepth == 0 && bdepth == 0 => {
+            b'[' => kdepth += 1,
+            b']' => kdepth = kdepth.saturating_sub(1),
+            b'{' => bdepth += 1,
+            b'}' => bdepth = bdepth.saturating_sub(1),
+            b',' if pdepth == 0 && adepth == 0 && kdepth == 0 && bdepth == 0 => {
                 splits.push(&params[start..idx]);
                 start = idx + 1;
             }
@@ -2568,26 +3080,10 @@ fn collect_typed_params_from_slice(
     }
     for param in splits {
         let param = param.trim();
-        let Some((pat, ty)) = param.split_once(':') else {
+        let Some((pat, ty)) = split_top_level_single_colon(param) else {
             continue;
         };
-        if ty.starts_with(':') {
-            continue;
-        }
-        let Some((var_name, pat_is_ref, pat_deref)) = extract_pat_ident(pat) else {
-            continue;
-        };
-        let (ty_clean, ty_ref_depth) = strip_type_wrappers(ty);
-        if !ty_clean.is_empty() && ty_clean.bytes().all(|b| is_ident_continue(b) || b == b':') {
-            if let Some(last_seg) = ty_clean.rsplit("::").next() {
-                if real_clock_names.contains(last_seg) {
-                    vars.insert(var_name.to_string());
-                    if pat_is_ref || (ty_ref_depth > pat_deref) {
-                        ref_vars.insert(var_name.to_string());
-                    }
-                }
-            }
-        }
+        bind_pattern_from_type(pat, ty, 0, real_clock_names, vars, ref_depths, None);
     }
 }
 
@@ -2595,7 +3091,7 @@ fn collect_typed_param_real_clock_vars(
     code: &str,
     real_clock_names: &std::collections::BTreeSet<String>,
     vars: &mut std::collections::BTreeSet<String>,
-    ref_vars: &mut std::collections::BTreeSet<String>,
+    ref_depths: &mut std::collections::BTreeMap<String, usize>,
 ) {
     let bytes = code.as_bytes();
     // 1. Collect `fn name<...>(params)` bindings.
@@ -2636,6 +3132,8 @@ fn collect_typed_param_real_clock_vars(
         if cur < bytes.len() && bytes[cur] == b'(' {
             let open = cur;
             let mut pdepth = 0usize;
+            let mut kdepth = 0usize;
+            let mut bdepth = 0usize;
             let mut close = None;
             while cur < bytes.len() {
                 match bytes[cur] {
@@ -2647,7 +3145,16 @@ fn collect_typed_param_real_clock_vars(
                             break;
                         }
                     }
-                    b';' | b'{' | b'}' => break,
+                    b'[' => kdepth += 1,
+                    b']' => kdepth = kdepth.saturating_sub(1),
+                    b'{' => bdepth += 1,
+                    b'}' => {
+                        if bdepth == 0 {
+                            break;
+                        }
+                        bdepth -= 1;
+                    }
+                    b';' if kdepth == 0 && bdepth == 0 => break,
                     _ => {}
                 }
                 cur += 1;
@@ -2657,7 +3164,7 @@ fn collect_typed_param_real_clock_vars(
                     &code[open + 1..close_idx],
                     real_clock_names,
                     vars,
-                    ref_vars,
+                    ref_depths,
                 );
             }
         }
@@ -2674,6 +3181,8 @@ fn collect_typed_param_real_clock_vars(
             let mut cur = i + 1;
             let mut pdepth = 0usize;
             let mut adepth = 0usize;
+            let mut kdepth = 0usize;
+            let mut bdepth = 0usize;
             let mut close = None;
             while cur < bytes.len() {
                 match bytes[cur] {
@@ -2681,11 +3190,20 @@ fn collect_typed_param_real_clock_vars(
                     b')' => pdepth = pdepth.saturating_sub(1),
                     b'<' => adepth += 1,
                     b'>' => adepth = adepth.saturating_sub(1),
-                    b'|' if pdepth == 0 && adepth == 0 => {
+                    b'[' => kdepth += 1,
+                    b']' => kdepth = kdepth.saturating_sub(1),
+                    b'{' => bdepth += 1,
+                    b'}' => {
+                        if bdepth == 0 {
+                            break;
+                        }
+                        bdepth -= 1;
+                    }
+                    b'|' if pdepth == 0 && adepth == 0 && kdepth == 0 && bdepth == 0 => {
                         close = Some(cur);
                         break;
                     }
-                    b';' | b'{' | b'}' => break,
+                    b';' if kdepth == 0 && bdepth == 0 => break,
                     _ => {}
                 }
                 cur += 1;
@@ -2693,7 +3211,7 @@ fn collect_typed_param_real_clock_vars(
             if let Some(close_idx) = close {
                 let inner = &code[open + 1..close_idx];
                 if inner.contains(':') {
-                    collect_typed_params_from_slice(inner, real_clock_names, vars, ref_vars);
+                    collect_typed_params_from_slice(inner, real_clock_names, vars, ref_depths);
                 }
                 i = close_idx + 1;
                 continue;
@@ -18035,6 +18553,124 @@ struct Fields {
         assert!(
             d_vars.contains("d2") && !d_refs.contains("d2"),
             "d2 must be dereferenced value: {d_refs:?}"
+        );
+    }
+
+    #[test]
+    fn round37_real_clock_bindings_params_destructuring_smart_ptrs_and_ref_depth() {
+        let rc_names: std::collections::BTreeSet<String> = ["RealClock".to_string()].into();
+        let empty = std::collections::BTreeSet::new();
+
+        // R2-P1-1, R2-P2-2, R2-P2-4, R2-P2-5, R2-P2-6:
+        // fn/closure params with [u8; 4], struct-pattern @, path-qualified @, #[allow(unused)],
+        // tuple/array destructured params, and Box/Arc/Rc smart-pointer wrappers.
+        let params_src = r#"
+            fn f1(_buf: [u8; 4], c_arr: RealClock, c_struct @ RealClock {}: RealClock) {}
+            fn f2(c_path @ ucc_hardware::RealClock: ucc_hardware::RealClock, #[allow(unused)] c_attr: &RealClock) {}
+            fn f3((c_tup, _): (RealClock, i32), [c_elem]: [Arc<RealClock>; 1], c_box: Box<RealClock>) {}
+            fn f4() {
+                let _cl = |_buf: [u8; 4], c_cl: Rc<RealClock>| { let _ = c_cl; };
+                let (l_tup, _): (RealClock, i32) = get_pair();
+                let [l_arr]: [&RealClock; 1] = get_arr();
+                let l_arc = std::sync::Arc::new(RealClock);
+                let l_box = Box::new(RealClock);
+            }
+        "#;
+        let (p_vars, p_refs) = collect_real_clock_bindings(
+            params_src,
+            &rc_names,
+            &empty,
+            &empty,
+            RealClockBindingScope::AllLocal,
+        );
+        for v in [
+            "c_arr", "c_struct", "c_path", "c_attr", "c_tup", "c_elem", "c_box", "c_cl", "l_tup",
+            "l_arr", "l_arc", "l_box",
+        ] {
+            assert!(p_vars.contains(v), "expected `{v}` in {p_vars:?}");
+        }
+        assert!(
+            p_refs.contains("c_attr") && p_refs.contains("l_arr"),
+            "refs: {p_refs:?}"
+        );
+
+        // R2-P2-1, R2-P2-3, R2-P3-2:
+        // Exact array index [1], slice offset [1..2], chained indexing [0][0], block tail with [RealClock; 1][0],
+        // repeat semi inside nested block, and cond_let `{ ... }` block RHS.
+        let idx_src = r#"
+            fn idx_cases() {
+                let [a_idx1] = [[0], [RealClock]][1];
+                let [a_slice] = [0, RealClock][1..2];
+                let [a_chain] = [[[RealClock]]][0][0];
+                let a_blk = { [RealClock; 1][0] };
+                let a_nest = [{ let _ = 0; RealClock }][0];
+                if let (a_cond, _) = { (RealClock, 0) } { let _ = a_cond; }
+                if let [a_cond_arr] = { [RealClock] } { let _ = a_cond_arr; }
+            }
+        "#;
+        let (i_vars, _) = collect_real_clock_bindings(
+            idx_src,
+            &rc_names,
+            &empty,
+            &empty,
+            RealClockBindingScope::AllLocal,
+        );
+        for v in [
+            "a_idx1",
+            "a_slice",
+            "a_chain",
+            "a_blk",
+            "a_nest",
+            "a_cond",
+            "a_cond_arr",
+        ] {
+            assert!(i_vars.contains(v), "expected `{v}` in {i_vars:?}");
+        }
+
+        // R2-P2-5: OR-patterns with leading `|` and `_unused @ Some(c)`.
+        let or_src = r#"
+            fn or_cases() {
+                match Some(RealClock) {
+                    | Some(m_or) | Err(m_or) => { let _ = m_or; }
+                    _unused @ Some(m_at) => { let _ = m_at; }
+                    None => {}
+                }
+            }
+        "#;
+        let (o_vars, _) = collect_real_clock_bindings(
+            or_src,
+            &rc_names,
+            &empty,
+            &empty,
+            RealClockBindingScope::AllLocal,
+        );
+        assert!(
+            o_vars.contains("m_or") && o_vars.contains("m_at"),
+            "OR/@ match patterns: {o_vars:?}"
+        );
+
+        // R2-P3-1: Multi-level ref depth preserved across intermediate binding.
+        let ref_src = r#"
+            fn ref_chain() {
+                let r = &&RealClock;
+                let &still_ref = r;
+                let &&val_only = r;
+            }
+        "#;
+        let (r_vars, r_refs) = collect_real_clock_bindings(
+            ref_src,
+            &rc_names,
+            &empty,
+            &empty,
+            RealClockBindingScope::AllLocal,
+        );
+        assert!(
+            r_vars.contains("still_ref") && r_refs.contains("still_ref"),
+            "still_ref must remain ref: {r_refs:?}"
+        );
+        assert!(
+            r_vars.contains("val_only") && !r_refs.contains("val_only"),
+            "val_only must be dereferenced value: {r_refs:?}"
         );
     }
 }

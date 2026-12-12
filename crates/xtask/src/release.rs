@@ -251,7 +251,7 @@ fn first_shell_token_span(s: &str) -> Result<Option<(usize, usize)>, String> {
 /// at the beginning of a word (start of line or preceded by whitespace or a shell
 /// metacharacter `; ( ) & | < >`). Parameter expansions like `${#arr[@]}` or
 /// unquoted `foo#bar` are preserved intact.
-fn strip_bash_comment(line: &str) -> &str {
+pub(crate) fn strip_bash_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -554,23 +554,88 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     let trailing_nl = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(ToString::to_string).collect();
 
-    // First, check for the `_release_sha256=...` variable pattern used with `UCC_TARBALL_SHA256`.
+    // First, check for the `_release_sha256=...` variable pattern used with `UCC_TARBALL_SHA256`
+    // at top-level (outside shell function bodies `{ ... }`, including indented `if/else` blocks).
     let mut release_var_count = 0usize;
+    let mut brace_depth = 0usize;
     for line in &mut lines {
-        let code = strip_bash_comment(line);
-        let comment_suffix = &line[code.len()..];
-        if let Some(rest) = code.strip_prefix("_release_sha256=") {
-            let tok_end = if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
-                0
-            } else {
-                match first_shell_token_span(rest)? {
-                    Some((_, end)) => end,
-                    None => 0,
+        let mut replacement = None;
+        {
+            let code = strip_bash_comment(line);
+            let comment_suffix = &line[code.len()..];
+            let trimmed = code.trim_start();
+            let indent = &code[..code.len() - trimmed.len()];
+            if brace_depth == 0 {
+                if let Some(rest) = trimmed.strip_prefix("_release_sha256=") {
+                    let tok_end = if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                        0
+                    } else {
+                        match first_shell_token_span(rest)? {
+                            Some((_, end)) => end,
+                            None => 0,
+                        }
+                    };
+                    let trailing = &rest[tok_end..];
+                    replacement = Some(format!(
+                        "{indent}_release_sha256='{normalized}'{trailing}{comment_suffix}"
+                    ));
+                    release_var_count += 1;
                 }
-            };
-            let trailing = &rest[tok_end..];
-            *line = format!("_release_sha256='{normalized}'{trailing}{comment_suffix}");
-            release_var_count += 1;
+            }
+        }
+        if let Some(rep) = replacement {
+            *line = rep;
+        }
+        let code = strip_bash_comment(line);
+        // Update function brace depth ignoring quotes, escapes, and `${...}` parameter expansions.
+        let b = code.as_bytes();
+        let mut bi = 0usize;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        while bi < b.len() {
+            if in_sq {
+                if b[bi] == b'\'' {
+                    in_sq = false;
+                }
+                bi += 1;
+                continue;
+            }
+            if in_dq {
+                if b[bi] == b'\\' && bi + 1 < b.len() {
+                    bi += 2;
+                    continue;
+                }
+                if b[bi] == b'"' {
+                    in_dq = false;
+                }
+                bi += 1;
+                continue;
+            }
+            match b[bi] {
+                b'\\' if bi + 1 < b.len() => {
+                    bi += 2;
+                    continue;
+                }
+                b'\'' => in_sq = true,
+                b'"' => in_dq = true,
+                b'$' if bi + 1 < b.len() && b[bi + 1] == b'{' => {
+                    let mut pdepth = 1usize;
+                    bi += 2;
+                    while bi < b.len() && pdepth > 0 {
+                        if b[bi] == b'{' {
+                            pdepth += 1;
+                        } else if b[bi] == b'}' {
+                            pdepth -= 1;
+                        }
+                        bi += 1;
+                    }
+                    continue;
+                }
+                b'{' => brace_depth += 1,
+                b'}' => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+            bi += 1;
         }
     }
     if release_var_count == 1 {
@@ -1198,6 +1263,16 @@ prepare() {
                 "_release_sha256='{SAMPLE_HASH_A}'&&export _release_sha256"
             )),
             "chained &&export must be preserved: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn round37_rewrite_pkgbuild_sha256_preserves_indented_release_var() {
+        let indented = "if [[ -z \"${UCC_SOURCE_DIR:-}\" ]]; then\n  _release_sha256='SKIP' # keep\n  sha256sums=(\"${UCC_TARBALL_SHA256:-$_release_sha256}\")\nfi\n";
+        let rewritten = rewrite_pkgbuild_sha256(indented, SAMPLE_HASH_A).unwrap();
+        assert!(
+            rewritten.contains(&format!("  _release_sha256='{SAMPLE_HASH_A}' # keep")),
+            "indented _release_sha256= must be rewritten preserving indent and comment: {rewritten}"
         );
     }
 }

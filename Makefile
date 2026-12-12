@@ -1,32 +1,45 @@
 .PHONY: all dist clean distclean print-name help build check-gui-ldd rpm srpm deb arch nix
 
-# Extract canonical SemVer from Cargo.toml workspace (supports prereleases like 1.0.0-rc1)
-VERSION := $(shell sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' Cargo.toml 2>/dev/null | head -n 1)
-
-# Fallback to CMakeLists.txt numeric version
-ifeq ($(VERSION),)
-  VERSION := $(shell grep -E 'VERSION[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
-endif
-
-# If VERSION is empty, try git tag
-ifeq ($(VERSION),)
-  VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
-endif
-
-# Generic fallback if all version sources (Cargo.toml / CMakeLists.txt / git) are unavailable
-ifeq ($(VERSION),)
-  VERSION := 1.0.0
-endif
-
 define _NL
 
 
 endef
-ifneq ($(findstring $(_NL),$(VERSION)),)
+
+# Guard raw (unexpanded) VERSION before any $(VERSION) expansion so CLI/env overrides
+# like `make 'VERSION=1.0.0$(shell ...)'` or `make -e` fail closed without execution.
+ifneq ($(findstring $$,$(value VERSION)),)
+  $(error Invalid VERSION: must not contain '$$')
+endif
+ifneq ($(findstring $(_NL),$(value VERSION)),)
   $(error Invalid VERSION: must not contain newlines)
 endif
-ifneq ($(shell printf '%s' '$(subst ','\'',$(VERSION))' | awk 'BEGIN{ok=0} NR==1 && /^[0-9A-Za-z][0-9A-Za-z._+-]*$$/{ok=1} NR>1{ok=0} END{if(ok) printf "ok"}'),ok)
-  $(error Invalid VERSION '$(VERSION)': must match ^[0-9A-Za-z][0-9A-Za-z._+-]*$$)
+
+# Extract canonical SemVer from Cargo.toml workspace (supports prereleases like 1.0.0-rc1)
+VERSION := $(shell sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' Cargo.toml 2>/dev/null | head -n 1)
+
+# Fallback to CMakeLists.txt numeric version
+ifeq ($(value VERSION),)
+  VERSION := $(shell grep -E 'VERSION[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+endif
+
+# If VERSION is empty, try git tag
+ifeq ($(value VERSION),)
+  VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
+endif
+
+# Generic fallback if all version sources (Cargo.toml / CMakeLists.txt / git) are unavailable
+ifeq ($(value VERSION),)
+  VERSION := 1.0.0
+endif
+
+ifneq ($(findstring $$,$(value VERSION)),)
+  $(error Invalid VERSION: must not contain '$$')
+endif
+ifneq ($(findstring $(_NL),$(value VERSION)),)
+  $(error Invalid VERSION: must not contain newlines)
+endif
+ifneq ($(shell printf '%s' '$(subst ','\'',$(value VERSION))' | LC_ALL=C awk 'BEGIN{ok=0} NR==1 && /^[0-9A-Za-z][0-9A-Za-z._+-]*$$/{ok=1} NR>1{ok=0} END{if(ok) printf "ok"}'),ok)
+  $(error Invalid VERSION '$(value VERSION)': must match ^[0-9A-Za-z][0-9A-Za-z._+-]*$$)
 endif
 
 # Get git hash for archive naming
