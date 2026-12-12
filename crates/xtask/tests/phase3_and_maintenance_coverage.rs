@@ -591,9 +591,24 @@ fn maintenance_deployment_manager_from_backup_install_and_rollback_safety() {
             let mut mgr = DeploymentManager::from_backup(&b_unreadable, &root, &runner).unwrap();
             let res = mgr.rollback();
             drop(_secret_guard);
+            let err = res
+                .expect_err("expected rollback failure on unreadable backup file")
+                .to_string();
             assert!(
-                res.is_err(),
-                "expected rollback failure on unreadable backup file"
+                err.contains("secret.json")
+                    || err.contains("Permission denied")
+                    || err.contains("failed to copy"),
+                "unexpected rollback error: {err}"
+            );
+            let leftover: Vec<String> = fs::read_dir(root.join("etc"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains("restore"))
+                .collect();
+            assert!(
+                leftover.is_empty(),
+                "rollback must clean up restore temp dir on copy failure: {leftover:?}"
             );
         }
     }

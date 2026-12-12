@@ -132,7 +132,8 @@ pub const fn ec_write_clear_mask(addr: u16) -> u8 {
 #[test]
 fn load_workspace_inventory_and_semantic_clippy_validate_paths() {
     let tmp = TempDir::new().expect("tempdir");
-    let root = tmp.path();
+    let root_buf = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let root = root_buf.as_path();
 
     // Missing manifest fails closed.
     let err = load_workspace_inventory(&root.join("Cargo.toml")).unwrap_err();
@@ -635,7 +636,7 @@ fn sim_deps_prod_lock_discovers_tools_members_and_rejects_symlinks() {
     );
     write_file(
         root,
-        "tools/deep/target/Cargo.toml",
+        "tools/target/Cargo.toml",
         "[package]\nname = \"should-skip-target\"\nversion = \"0.1.0\"\n",
     );
     write_file(
@@ -656,7 +657,9 @@ fn sim_deps_prod_lock_discovers_tools_members_and_rejects_symlinks() {
             "[[package]]\nname = \"sim-alpha\"\nversion = \"0.1.0\"\n\n",
             "[[package]]\nname = \"sim-nested\"\nversion = \"0.1.0\"\n\n",
             "[[package]]\nname = \"sim-deep\"\nversion = \"0.1.0\"\n\n",
-            "[[package]]\nname = \"sim-excluded\"\nversion = \"0.1.0\"\n",
+            "[[package]]\nname = \"sim-excluded\"\nversion = \"0.1.0\"\n\n",
+            "[[package]]\nname = \"should-skip-target\"\nversion = \"0.1.0\"\n\n",
+            "[[package]]\nname = \"should-skip-git\"\nversion = \"0.1.0\"\n",
         ),
     );
 
@@ -671,6 +674,8 @@ fn sim_deps_prod_lock_discovers_tools_members_and_rejects_symlinks() {
     assert!(names.contains(&"sim-nested"), "{names:?}");
     assert!(names.contains(&"sim-deep"), "{names:?}");
     assert!(names.contains(&"sim-excluded"), "{names:?}");
+    assert!(!names.contains(&"should-skip-target"), "{names:?}");
+    assert!(!names.contains(&"should-skip-git"), "{names:?}");
 
     #[cfg(unix)]
     {
@@ -1613,7 +1618,8 @@ fn safety_contract_manifest_inline_false_and_nested_delims() {
 #[test]
 fn run_semantic_clippy_check_executes_and_enforces_disallowed_methods() {
     let tmp = TempDir::new().expect("tempdir");
-    let root = tmp.path();
+    let root_buf = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let root = root_buf.as_path();
 
     write_file(
         root,

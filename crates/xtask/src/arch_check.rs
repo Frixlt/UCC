@@ -1827,6 +1827,38 @@ fn unwrap_single_arg_wrapper_expr(s: &str) -> Option<&str> {
     None
 }
 
+fn unwrap_tuple_projection_inner(expr: &str, depth: usize) -> Option<(&str, usize)> {
+    if depth > 16 {
+        return None;
+    }
+    let s = expr.trim();
+    let dot_pos = s.rfind('.')?;
+    let field_s = s[dot_pos + 1..].trim();
+    if field_s.is_empty() || !field_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let field_idx = field_s.parse::<usize>().ok()?;
+    let base = s[..dot_pos].trim_end();
+    let (mut base_val, mut base_ref_depth) = unwrap_parens_blocks_and_refs(base);
+    if !(is_outer_delim_pair(base_val, b'(', b')')
+        && has_top_level_comma(&base_val[1..base_val.len() - 1]))
+    {
+        let (proj_val, proj_ref) = unwrap_tuple_projection_inner(base_val, depth + 1)?;
+        let (unwrapped_proj, extra_ref) = unwrap_parens_blocks_and_refs(proj_val);
+        base_val = unwrapped_proj;
+        base_ref_depth += proj_ref + extra_ref;
+    }
+    if is_outer_delim_pair(base_val, b'(', b')')
+        && has_top_level_comma(&base_val[1..base_val.len() - 1])
+    {
+        let parts = split_top_level_commas(&base_val[1..base_val.len() - 1]);
+        if let Some(&elem) = parts.get(field_idx) {
+            return Some((elem, base_ref_depth));
+        }
+    }
+    None
+}
+
 fn unwrap_rhs_wrappers_and_refs(mut s: &str) -> (&str, usize) {
     let mut ref_depth = 0usize;
     loop {
@@ -1834,6 +1866,11 @@ fn unwrap_rhs_wrappers_and_refs(mut s: &str) -> (&str, usize) {
         ref_depth += d;
         if let Some(inner) = unwrap_single_arg_wrapper_expr(unwrapped) {
             s = inner;
+            continue;
+        }
+        if let Some((elem, proj_ref)) = unwrap_tuple_projection_inner(unwrapped, 0) {
+            ref_depth += proj_ref;
+            s = elem;
             continue;
         }
         return (unwrapped, ref_depth);
@@ -1881,7 +1918,7 @@ fn unwrap_structured_pattern_arms<'a>(
                 let prefix = strip_trailing_turbofish(p[..open].trim());
                 let last_raw = prefix.rsplit("::").next().unwrap_or(prefix).trim();
                 let last_seg = last_raw.strip_prefix("r#").unwrap_or(last_raw);
-                if matches!(last_seg, "Some" | "Ok" | "Err") {
+                if matches!(last_seg, "Some" | "Ok" | "Err" | "Borrowed" | "Owned") {
                     let raw_inner = p[open + 1..p.len() - 1].trim();
                     let inner = raw_inner.strip_suffix(',').unwrap_or(raw_inner).trim();
                     if !inner.is_empty() && !has_top_level_comma(inner) {
@@ -2172,7 +2209,7 @@ fn extract_pat_idents(pat: &str) -> Vec<(&str, bool, usize)> {
         let prefix = strip_trailing_turbofish(s[..open_p].trim());
         let last_raw = prefix.rsplit("::").next().unwrap_or(prefix).trim();
         let last_seg = last_raw.strip_prefix("r#").unwrap_or(last_raw);
-        if matches!(last_seg, "Some" | "Ok" | "Err") {
+        if matches!(last_seg, "Some" | "Ok" | "Err" | "Borrowed" | "Owned") {
             let raw_inner = s[open_p + 1..s.len() - 1].trim();
             let inner = raw_inner.strip_suffix(',').unwrap_or(raw_inner).trim();
             if !inner.is_empty() && !has_top_level_comma(inner) {
@@ -2637,25 +2674,11 @@ fn rhs_resolves_to_real_clock(
                 }
             }
         }
-        // Unwrap tuple field projection `(e0, e1).0` / `(e0, e1).1`.
-        if let Some(dot_pos) = rhs.rfind('.') {
-            let field_s = rhs[dot_pos + 1..].trim();
-            if !field_s.is_empty() && field_s.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(field_idx) = field_s.parse::<usize>() {
-                    let base = rhs[..dot_pos].trim_end();
-                    let (base_val, base_ref_depth) = unwrap_parens_blocks_and_refs(base);
-                    if is_outer_delim_pair(base_val, b'(', b')')
-                        && has_top_level_comma(&base_val[1..base_val.len() - 1])
-                    {
-                        let parts = split_top_level_commas(&base_val[1..base_val.len() - 1]);
-                        if let Some(&elem) = parts.get(field_idx) {
-                            ref_depth += base_ref_depth as isize;
-                            rhs = elem;
-                            continue;
-                        }
-                    }
-                }
-            }
+        // Unwrap single or chained tuple field projections `(e0, e1).0` / `((e0, e1), e2).0.0`.
+        if let Some((elem, base_ref_depth)) = unwrap_tuple_projection_inner(rhs, 0) {
+            ref_depth += base_ref_depth as isize;
+            rhs = elem;
+            continue;
         }
         // Unwrap array indexing `[e1, ...][idx]` -> check elements of array literal.
         if rhs.ends_with(']') {
@@ -3801,7 +3824,11 @@ fn bind_pattern_from_type(
 
     if let Some((lhs, rhs)) = split_top_level_at_pattern(pat_stripped) {
         let (ty_clean, _) = strip_type_wrappers(ty_stripped);
-        if !ty_clean.is_empty() && ty_clean.bytes().all(|b| is_ident_continue(b) || b == b':') {
+        if !ty_clean.is_empty()
+            && ty_clean
+                .chars()
+                .all(|c| is_ident_continue_char(c) || c == ':')
+        {
             if let Some(last_seg) = ty_clean.rsplit("::").next() {
                 if real_clock_names.contains(last_seg) {
                     for (var_name, pat_is_ref, inner_deref) in extract_pat_idents(lhs) {
@@ -3873,7 +3900,11 @@ fn bind_pattern_from_type(
     }
 
     let (ty_clean, _) = strip_type_wrappers(ty_stripped);
-    if !ty_clean.is_empty() && ty_clean.bytes().all(|b| is_ident_continue(b) || b == b':') {
+    if !ty_clean.is_empty()
+        && ty_clean
+            .chars()
+            .all(|c| is_ident_continue_char(c) || c == ':')
+    {
         if let Some(last_seg) = ty_clean.rsplit("::").next() {
             if real_clock_names.contains(last_seg) {
                 for (var_name, pat_is_ref, inner_deref) in extract_pat_idents(pat_stripped) {
@@ -4526,7 +4557,8 @@ fn scan_rust_source_for_direct_real_clock(
                 {
                     cursor += 1;
                 }
-                // Handle trailing comma before `)` in 1-arg smart-pointer calls: `Box::new(RealClock,).now()`
+                // Handle trailing comma before `)` (`Box::new(RealClock,).now()`) and inline
+                // tuple field projections (`(RealClock, 0).0.now()`, `((RealClock, 0), 1).0.0.now()`).
                 if cursor < bytes.len() && bytes[cursor] == b',' {
                     let mut p = cursor + 1;
                     while p < bytes.len() && bytes[p].is_ascii_whitespace() {
@@ -4534,6 +4566,63 @@ fn scan_rust_source_for_direct_real_clock(
                     }
                     if p < bytes.len() && bytes[p] == b')' {
                         cursor = p + 1;
+                        continue;
+                    }
+                    // Scan to closing `)` of tuple literal if immediately followed by `.<digits>`
+                    let mut pd = 0usize;
+                    let mut bd = 0usize;
+                    let mut kd = 0usize;
+                    let mut close_p = None;
+                    while p < bytes.len() {
+                        match bytes[p] {
+                            b'(' => pd += 1,
+                            b')' if pd == 0 && bd == 0 && kd == 0 => {
+                                close_p = Some(p);
+                                break;
+                            }
+                            b')' => pd = pd.saturating_sub(1),
+                            b'{' => bd += 1,
+                            b'}' if bd == 0 => break,
+                            b'}' => bd = bd.saturating_sub(1),
+                            b'[' => kd += 1,
+                            b']' if kd == 0 => break,
+                            b']' => kd = kd.saturating_sub(1),
+                            b';' if pd == 0 && bd == 0 && kd == 0 => break,
+                            _ => {}
+                        }
+                        p += 1;
+                    }
+                    if let Some(cp) = close_p {
+                        let mut q = cp + 1;
+                        while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                            q += 1;
+                        }
+                        if q < bytes.len() && bytes[q] == b'.' {
+                            let mut r = q + 1;
+                            while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+                                r += 1;
+                            }
+                            if r < bytes.len() && bytes[r].is_ascii_digit() {
+                                while r < bytes.len() && bytes[r].is_ascii_digit() {
+                                    r += 1;
+                                }
+                                cursor = r;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Handle tuple field projection after closing `)`: `(0, RealClock).1.now()`
+                if cursor < bytes.len() && bytes[cursor] == b'.' {
+                    let mut r = cursor + 1;
+                    while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+                        r += 1;
+                    }
+                    if r < bytes.len() && bytes[r].is_ascii_digit() {
+                        while r < bytes.len() && bytes[r].is_ascii_digit() {
+                            r += 1;
+                        }
+                        cursor = r;
                         continue;
                     }
                 }
@@ -5220,11 +5309,13 @@ fn extract_type_rhs_target(raw_rhs: &str) -> Option<TypeRhsTarget<'_>> {
     let mut seg_count = 0usize;
 
     loop {
-        if i >= len || !is_ident_start(bytes[i]) {
+        if i >= len || !is_ident_start_or_utf8(bytes[i]) {
             return None;
         }
-        let is_raw =
-            i + 2 < len && bytes[i] == b'r' && bytes[i + 1] == b'#' && is_ident_start(bytes[i + 2]);
+        let is_raw = i + 2 < len
+            && bytes[i] == b'r'
+            && bytes[i + 1] == b'#'
+            && is_ident_start_or_utf8(bytes[i + 2]);
         let (seg, seg_end) = read_rust_ident(bytes, i)?;
         if seg_count == 0
             && !is_raw
@@ -6043,11 +6134,11 @@ fn impl_header_targets_instant(
     let target_bytes = target.as_bytes();
     let mut ti = 0usize;
     while ti < target_bytes.len() {
-        if is_ident_start(target_bytes[ti]) {
+        if is_ident_start_or_utf8(target_bytes[ti]) {
             let is_raw = ti + 2 < target_bytes.len()
                 && target_bytes[ti] == b'r'
                 && target_bytes[ti + 1] == b'#'
-                && is_ident_start(target_bytes[ti + 2]);
+                && is_ident_start_or_utf8(target_bytes[ti + 2]);
             if let Some((ident, tend)) = read_rust_ident(target_bytes, ti) {
                 let is_kw = !is_raw
                     && matches!(
@@ -6427,8 +6518,12 @@ fn scan_rust_source_for_instant_now_with_generics(
                                     while back > 0 && bytes[back - 1].is_ascii_whitespace() {
                                         back -= 1;
                                     }
-                                    while back > 0 && is_ident_continue(bytes[back - 1]) {
-                                        back -= 1;
+                                    while let Some(ch) = preprocessed[..back]
+                                        .chars()
+                                        .next_back()
+                                        .filter(|&c| is_ident_continue_char(c))
+                                    {
+                                        back -= ch.len_utf8();
                                     }
                                     if back >= 2
                                         && bytes[back - 2] == b'r'
@@ -20110,6 +20205,83 @@ pub fn unicode_real_clock_var() -> std::time::Instant {
             report.violations.len(),
             16,
             "expected 16 violations, got {}: {:#?}",
+            report.violations.len(),
+            report.violations
+        );
+    }
+
+    #[test]
+    fn round43_tuple_proj_inline_chained_cow_pat_and_unicode_aliases() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let src_dir = root.join("crates/uccd/src");
+        fs::create_dir_all(&src_dir).expect("mkdir");
+        fs::write(
+            src_dir.join("r43_repro.rs"),
+            r#"
+use std::borrow::Cow;
+use std::time::Instant as Τ;
+use ucc_hardware::traits::{Clock, RealClock, RealClock as Κ};
+
+pub fn inline_proj_first() -> std::time::Instant {
+    (RealClock, 0).0.now()
+}
+
+pub fn inline_proj_second() -> std::time::Instant {
+    (0, RealClock).1.now()
+}
+
+pub fn chained_proj() -> std::time::Instant {
+    let c = ((RealClock, 0), 1).0.0;
+    c.now()
+}
+
+pub fn cow_if_let() -> std::time::Instant {
+    if let Cow::Owned(c) = Cow::Owned(RealClock) {
+        return c.now();
+    }
+    unreachable!()
+}
+
+pub fn cow_match_borrowed() -> std::time::Instant {
+    match Cow::Borrowed(&RealClock) {
+        Cow::Borrowed(c) | Cow::Owned(c) => c.now(),
+    }
+}
+
+type T2 = Τ;
+pub fn via_type_alias() -> std::time::Instant {
+    T2::now()
+}
+
+pub fn via_param(c: Κ) -> std::time::Instant {
+    c.now()
+}
+
+trait Ext { fn f() -> Τ; }
+impl Ext for Τ {
+    fn f() -> Τ {
+        Self::now()
+    }
+}
+
+mod α { pub use std::time::Instant; }
+pub fn via_qpath() -> std::time::Instant {
+    <α::Instant>::now()
+}
+"#,
+        )
+        .expect("write");
+
+        let report = check_clock_hygiene(root);
+        assert!(
+            !report.passed,
+            "Round 43 clock hygiene cases must be flagged"
+        );
+        assert_eq!(
+            report.violations.len(),
+            9,
+            "expected 9 violations, got {}: {:#?}",
             report.violations.len(),
             report.violations
         );

@@ -1067,9 +1067,10 @@ fn maintenance_capture_gallery_stale_png_dir_and_non_png_entries() {
 #[test]
 fn xtask_cli_semantic_check_rejects_symlink_target_dir_without_running_clippy() {
     let tmp = TempDir::new().unwrap();
-    let real_target = tmp.path().join("real_target");
+    let root = tmp.path().canonicalize().unwrap();
+    let real_target = root.join("real_target");
     fs::create_dir_all(&real_target).unwrap();
-    let symlink_target = tmp.path().join("sym_target");
+    let symlink_target = root.join("sym_target");
     symlink(&real_target, &symlink_target).unwrap();
 
     // Invoking `semantic-check` without `--inventory-only` exercises the non-inventory-only

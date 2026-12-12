@@ -695,7 +695,9 @@ impl FlowRunScanner {
                     || bytes[i + 1].is_ascii_whitespace()
                     || self.just_closed_quote;
                 if is_sep {
-                    let key = decode_yaml_quoted_scalar(strip_yaml_anchor(tok_end).trim());
+                    let key = decode_yaml_quoted_scalar(
+                        strip_yaml_anchor(strip_yaml_explicit_key_prefix(tok_end)).trim(),
+                    );
                     if key == "run" && self.depth > 0 {
                         self.in_run = true;
                         self.run_depth = self.depth;
@@ -875,6 +877,16 @@ fn decode_yaml_quoted_scalar(raw: &str) -> String {
     raw.to_string()
 }
 
+fn strip_yaml_explicit_key_prefix(s: &str) -> &str {
+    let t = s.trim_start();
+    if let Some(rest) = t.strip_prefix('?') {
+        if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
+            return rest.trim_start();
+        }
+    }
+    t
+}
+
 fn assert_pinned_uses_value(wf_label: &str, line_num: usize, raw_val: &str, context_line: &str) {
     let v_clean = strip_yaml_anchor(raw_val).trim();
     assert!(
@@ -948,7 +960,7 @@ impl FlowUsesScanner {
 
     fn feed_line(&mut self, wf_label: &str, raw_line: &str, line_num: usize) {
         if self.in_uses {
-            self.uses_buf.push(' ');
+            self.uses_buf.push('\n');
         } else {
             self.token_buf.push(' ');
         }
@@ -1082,7 +1094,9 @@ impl FlowUsesScanner {
                     || bytes[i + 1].is_ascii_whitespace()
                     || self.just_closed_quote;
                 if is_sep {
-                    let key = decode_yaml_quoted_scalar(strip_yaml_anchor(tok_end).trim());
+                    let key = decode_yaml_quoted_scalar(
+                        strip_yaml_anchor(strip_yaml_explicit_key_prefix(tok_end)).trim(),
+                    );
                     if key == "uses" && self.depth > 0 {
                         self.in_uses = true;
                         self.uses_depth = self.depth;
@@ -1114,6 +1128,7 @@ impl FlowUsesScanner {
 fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
     let mut scalar_indent: Option<usize> = None;
     let mut non_uses_quote: Option<u8> = None;
+    let mut pending_explicit_key: Option<(String, usize)> = None;
     let mut flow = FlowUsesScanner::new();
     for (idx, line) in content.lines().enumerate() {
         let trimmed_start = line.trim_start();
@@ -1137,6 +1152,42 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if let Some((exp_key, exp_col)) = pending_explicit_key.clone() {
+            if trimmed_start.starts_with(':')
+                && trimmed_start[1..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace())
+                && indent == exp_col
+            {
+                pending_explicit_key = None;
+                let after_colon = trimmed_start[1..].trim_start();
+                let raw_v = strip_yaml_comment(after_colon).trim_end();
+                let v_clean = strip_yaml_anchor(raw_v).trim();
+                if exp_key == "uses" {
+                    if v_clean.starts_with('{') || v_clean.starts_with('[') {
+                        flow.feed_line(wf_label, after_colon, idx + 1);
+                    } else {
+                        assert_pinned_uses_value(wf_label, idx + 1, v_clean, trimmed);
+                    }
+                } else if v_clean.starts_with('|') || v_clean.starts_with('>') {
+                    scalar_indent = Some(exp_col);
+                } else if v_clean.starts_with('{') || v_clean.starts_with('[') {
+                    flow.feed_line(wf_label, after_colon, idx + 1);
+                } else if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
+                    non_uses_quote = Some(q);
+                }
+                continue;
+            } else if exp_key.is_empty() && indent > exp_col {
+                let key_clean =
+                    strip_yaml_anchor(strip_yaml_comment(trimmed_start).trim_end()).trim();
+                let decoded_key = decode_yaml_quoted_scalar(key_clean);
+                pending_explicit_key = Some((decoded_key, exp_col));
+                continue;
+            } else if indent <= exp_col {
+                pending_explicit_key = None;
+            }
+        }
         let without_dash_start = trimmed_start
             .strip_prefix('-')
             .map(str::trim_start)
@@ -1144,6 +1195,19 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
         let key_col = line.len() - without_dash_start.len();
         let without_dash = strip_yaml_comment(without_dash_start).trim_end();
         let anchored = strip_yaml_anchor(without_dash);
+        if let Some(exp_rest) = anchored
+            .strip_prefix('?')
+            .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
+            .map(str::trim_start)
+        {
+            let exp_key = if exp_rest.is_empty() {
+                String::new()
+            } else {
+                decode_yaml_quoted_scalar(strip_yaml_anchor(exp_rest).trim())
+            };
+            pending_explicit_key = Some((exp_key, key_col));
+            continue;
+        }
         let starts_flow_container = anchored.starts_with('{')
             || anchored.starts_with('[')
             || yaml_key_value_split(anchored).is_some_and(|(_, v)| {
@@ -1181,6 +1245,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
     let mut non_run_quote: Option<u8> = None;
     let mut run_buf = String::new();
     let mut run_start_line = 0usize;
+    let mut pending_explicit_key: Option<(String, usize)> = None;
     let mut flow = FlowRunScanner::new();
     for (idx, line) in wf_raw.lines().enumerate() {
         let trimmed = line.trim_start();
@@ -1248,8 +1313,60 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             flow.feed_line(wf_name, line, idx + 1);
             continue;
         }
-        if trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
+        }
+        if let Some((exp_key, exp_col)) = pending_explicit_key.clone() {
+            if trimmed.starts_with(':')
+                && trimmed[1..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace())
+                && indent == exp_col
+            {
+                pending_explicit_key = None;
+                let after_colon = trimmed[1..].trim_start();
+                let raw_v = strip_yaml_comment(after_colon).trim_end();
+                let v_clean = strip_yaml_anchor(raw_v).trim();
+                if exp_key == "run" {
+                    if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
+                        run_quote = Some(q);
+                        run_start_line = idx + 1;
+                        run_buf.clear();
+                        run_buf.push_str(v_clean);
+                        run_buf.push('\n');
+                    } else if v_clean.starts_with('"') || v_clean.starts_with('\'') {
+                        let decoded = decode_yaml_quoted_scalar(v_clean);
+                        assert_no_secrets_in_run_expressions(wf_name, &decoded, idx + 1);
+                    } else if v_clean.is_empty() {
+                        run_indent = Some(exp_col);
+                        run_awaiting_val = true;
+                        run_start_line = idx + 1;
+                        run_buf.clear();
+                    } else {
+                        run_indent = Some(exp_col);
+                        run_awaiting_val = false;
+                        run_start_line = idx + 1;
+                        run_buf.clear();
+                        run_buf.push_str(line);
+                        run_buf.push('\n');
+                    }
+                } else if v_clean.starts_with('|') || v_clean.starts_with('>') {
+                    scalar_indent = Some(exp_col);
+                } else if v_clean.starts_with('{') || v_clean.starts_with('[') {
+                    flow.feed_line(wf_name, after_colon, idx + 1);
+                } else if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
+                    non_run_quote = Some(q);
+                }
+                continue;
+            } else if exp_key.is_empty() && indent > exp_col {
+                let key_clean = strip_yaml_anchor(strip_yaml_comment(trimmed).trim_end()).trim();
+                let decoded_key = decode_yaml_quoted_scalar(key_clean);
+                pending_explicit_key = Some((decoded_key, exp_col));
+                continue;
+            } else if indent <= exp_col {
+                pending_explicit_key = None;
+            }
         }
         let without_dash_start = trimmed
             .strip_prefix('-')
@@ -1258,6 +1375,19 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
         let run_col = line.len() - without_dash_start.len();
         let without_dash_clean = strip_yaml_comment(without_dash_start).trim_end();
         let anchored = strip_yaml_anchor(without_dash_clean);
+        if let Some(exp_rest) = anchored
+            .strip_prefix('?')
+            .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
+            .map(str::trim_start)
+        {
+            let exp_key = if exp_rest.is_empty() {
+                String::new()
+            } else {
+                decode_yaml_quoted_scalar(strip_yaml_anchor(exp_rest).trim())
+            };
+            pending_explicit_key = Some((exp_key, run_col));
+            continue;
+        }
         let kv = if !anchored.starts_with('{') && !anchored.starts_with('[') {
             yaml_key_value_split(anchored)
         } else {
@@ -2858,4 +2988,60 @@ fn round42_uses_quoted_escape_and_block_trailing_delims_rejected() {
             "block uses with trailing char/token must be rejected: {wf}"
         );
     }
+}
+
+#[test]
+fn round43_yaml_explicit_keys_and_flow_uses_line_continuation() {
+    // R7-P2-1: Explicit YAML mapping keys (`? uses` / `? run`) in both block and flow forms.
+    for wf in [
+        "steps:\n  - ? uses\n    : actions/checkout@v4\n",
+        "steps:\n  - ?\n      uses\n    : actions/checkout@v4\n",
+        "steps:\n  - ? \"uses\"\n    : actions/checkout@v4\n",
+        "steps:\n  - ? !!str uses\n    : actions/checkout@v4\n",
+        "steps:\n  - { ? uses: actions/checkout@v4 }\n",
+        "steps:\n  - { ? \"uses\": actions/checkout@v4 }\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r43-exp-uses", wf));
+        assert!(
+            res.is_err(),
+            "explicit-key unpinned uses must be rejected: {wf}"
+        );
+    }
+    assert_workflow_uses_pinned(
+        "r43-exp-uses-ok",
+        "steps:\n  - ? uses\n    : actions/checkout@0123456789abcdef0123456789abcdef01234567\n",
+    );
+
+    for wf in [
+        "steps:\n  - ? run\n    : echo ${{ secrets.API_TOKEN }}\n",
+        "steps:\n  - ?\n      run\n    : echo ${{ secrets.API_TOKEN }}\n",
+        "steps:\n  - ? run\n    : |\n      echo ${{ secrets.API_TOKEN }}\n",
+        "steps:\n  - ? \"run\"\n    : \"echo ${{ \\u0073ecrets.API_TOKEN }}\"\n",
+        "steps:\n  - { ? run: echo ${{ secrets.API_TOKEN }} }\n",
+        "steps:\n  - { ? \"run\": echo ${{ secrets.API_TOKEN }} }\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r43-exp-run", wf));
+        assert!(
+            res.is_err(),
+            "explicit-key secret run must be rejected: {wf}"
+        );
+    }
+    assert_workflow_run_no_secrets("r43-exp-run-ok", "steps:\n  - ? run\n    : echo safe\n");
+
+    // R7-P3-1: FlowUsesScanner must preserve line boundaries so a `#` comment on a
+    // continuation line cannot swallow the `uses` value on the next line.
+    let res = std::panic::catch_unwind(|| {
+        assert_workflow_uses_pinned(
+            "r43-flow-uses-comment",
+            "steps:\n  - { uses: # inline comment\n      actions/checkout@v4 }\n",
+        )
+    });
+    assert!(
+        res.is_err(),
+        "unpinned flow uses after comment newline must be rejected"
+    );
+    assert_workflow_uses_pinned(
+        "r43-flow-uses-comment-ok",
+        "steps:\n  - { uses: # inline comment\n      actions/checkout@0123456789abcdef0123456789abcdef01234567 }\n",
+    );
 }

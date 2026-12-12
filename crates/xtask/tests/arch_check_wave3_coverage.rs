@@ -68,15 +68,7 @@ impl Drop for ChmodGuard {
 
 #[cfg(unix)]
 fn is_root() -> bool {
-    fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(2))
-                .map(|euid| euid == "0")
-        })
-        .unwrap_or(false)
+    xtask::maintenance::current_euid_is_root()
 }
 
 #[cfg(unix)]
@@ -194,7 +186,8 @@ pub const fn ec_write_clear_mask(addr: u16) -> u8 {
 #[test]
 fn semantic_clippy_and_ancestor_validation_edge_cases() {
     let tmp = TempDir::new().expect("tempdir");
-    let root = tmp.path();
+    let root_buf = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let root = root_buf.as_path();
 
     write_file(
         root,
@@ -521,8 +514,30 @@ pub fn turbofish_cases(t: Instant) {
     let report = check_clock_hygiene(root);
     assert!(!report.passed);
     assert!(
-        report.violations.len() >= 2,
-        "expected violations from impl Self::now and turbofish calls: {:?}",
+        report.error.is_none(),
+        "unexpected error: {:?}",
+        report.error
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.snippet.contains("Self::now()")),
+        "expected impl Self::now() violation: {:?}",
+        report.violations
+    );
+    assert!(
+        report.violations.iter().any(|v| v
+            .snippet
+            .contains("Instant::<fn() -> [u8; { 1 }], Option<u8>>::now()")),
+        "expected turbofish Instant::now() violation: {:?}",
+        report.violations
+    );
+    assert!(
+        report.violations.iter().any(|v| v
+            .snippet
+            .contains("t.elapsed::<fn() -> [u8; 1], Option<u8>>()")),
+        "expected turbofish elapsed() violation: {:?}",
         report.violations
     );
 }

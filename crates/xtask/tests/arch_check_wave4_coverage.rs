@@ -64,16 +64,7 @@ impl Drop for ChmodGuard {
 
 #[cfg(unix)]
 fn is_root() -> bool {
-    // Root bypasses DAC 0o000 permission checks on Linux.
-    fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(2))
-                .map(|euid| euid == "0")
-        })
-        .unwrap_or(false)
+    xtask::maintenance::current_euid_is_root()
 }
 
 #[cfg(unix)]
@@ -193,13 +184,21 @@ fn clock_hygiene_preprocessor_generics_comments_and_closures() {
         "expected byte0_closure.rs violation: {:?}",
         report.violations
     );
-    assert!(
-        report
-            .violations
-            .iter()
-            .any(|v| v.file.ends_with("complex.rs")),
-        "expected complex.rs prod_generics_and_cfg_items violation: {:?}",
-        report.violations
+    let complex_violations: Vec<_> = report
+        .violations
+        .iter()
+        .filter(|v| v.file.ends_with("complex.rs"))
+        .collect();
+    assert_eq!(
+        complex_violations.len(),
+        1,
+        "expected exactly 1 production violation in complex.rs (0 from #[cfg(test)]): {:?}",
+        complex_violations
+    );
+    assert_eq!(
+        complex_violations[0].line, 31,
+        "expected production Instant::now() on line 31 of complex.rs: {:?}",
+        complex_violations[0]
     );
 }
 
@@ -269,8 +268,19 @@ pub fn turbofish_hits() {
         report.error
     );
     assert!(
-        report.violations.len() >= 2,
-        "expected turbofish and RawAlias violations, got: {:?}",
+        report.violations.iter().any(|v| {
+            v.snippet
+                .contains("<Instant as Trait>::sub::<fn() -> (), [u8; 1], { 1 }, Foo<Bar>>::now()")
+        }),
+        "expected qualified turbofish violation, got: {:?}",
+        report.violations
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.snippet.contains("RawAlias::now()")),
+        "expected RawAlias::now() violation, got: {:?}",
         report.violations
     );
 
@@ -739,13 +749,26 @@ pub fn decl_sites(
     let report = check_safety_contract_citations(tmp.path());
     assert!(!report.passed);
     assert!(
+        report.error.is_none(),
+        "unexpected error: {:?}",
+        report.error
+    );
+    assert!(
         report.violations.iter().any(|v| v.contains("include")),
         "expected include import violation: {:?}",
         report.violations
     );
     assert!(
-        report.violations.len() >= 3,
-        "expected multiple citation violations: {:?}",
+        report
+            .violations
+            .iter()
+            .any(|v| v.contains("b_citations.rs")),
+        "expected b_citations.rs violation: {:?}",
+        report.violations
+    );
+    assert!(
+        report.violations.iter().any(|v| v.contains("c_eof.rs")),
+        "expected c_eof.rs violation: {:?}",
         report.violations
     );
 }
@@ -942,20 +965,21 @@ fn kernel_validation_bounds_and_source_edge_cases() {
 #[test]
 fn workspace_inventory_and_semantic_clippy_edge_cases() {
     let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize tempdir");
 
     // 1. Workspace with member outside workspace root (`../outside_crate`).
-    let ws_root = tmp.path().join("ws");
+    let ws_root = root.join("ws");
     write_file(
         &ws_root,
         "Cargo.toml",
         "[workspace]\nresolver = \"2\"\nmembers = [\"../outside_crate\"]\n",
     );
     write_file(
-        tmp.path(),
+        &root,
         "outside_crate/Cargo.toml",
         "[package]\nname = \"outside-crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     );
-    write_file(tmp.path(), "outside_crate/src/lib.rs", "pub fn hi() {}\n");
+    write_file(&root, "outside_crate/src/lib.rs", "pub fn hi() {}\n");
 
     let inv_err = load_workspace_inventory(&ws_root.join("Cargo.toml"))
         .expect_err("workspace member outside workspace_root must fail");
@@ -968,7 +992,7 @@ fn workspace_inventory_and_semantic_clippy_edge_cases() {
     //    - `Component::CurDir` (`.`) in `clippy_conf_dir`
     //    - symlinked `target_dir`
     //    - `target_dir` under an unreadable parent directory (Unix non-root)
-    let clippy_ws = tmp.path().join("clippy_ws");
+    let clippy_ws = root.join("clippy_ws");
     write_file(
         &clippy_ws,
         "Cargo.toml",
@@ -979,9 +1003,9 @@ fn workspace_inventory_and_semantic_clippy_edge_cases() {
 
     #[cfg(unix)]
     {
-        let real_target = tmp.path().join("real_target");
+        let real_target = root.join("real_target");
         fs::create_dir_all(&real_target).expect("create real_target");
-        let sym_target = tmp.path().join("sym_target");
+        let sym_target = root.join("sym_target");
         make_symlink(&real_target, &sym_target);
 
         let err = run_semantic_clippy_check(
@@ -997,7 +1021,7 @@ fn workspace_inventory_and_semantic_clippy_edge_cases() {
         );
 
         if require_non_root_or_skip("arch_check_wave4_coverage chmod 0o000") {
-            let locked_parent = tmp.path().join("locked_parent");
+            let locked_parent = root.join("locked_parent");
             fs::create_dir_all(&locked_parent).expect("create locked_parent");
             let _guard = ChmodGuard::set(&locked_parent, 0o000);
             let err = run_semantic_clippy_check(

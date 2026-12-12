@@ -599,7 +599,8 @@ fn phase3_check_tools_attributes_toml_escapes_targets_and_traceability_subtables
 #[test]
 fn phase3_check_wiring_inline_mods_escapes_and_semantic_clippy_dispatch() {
     let tmp = TempDir::new().unwrap();
-    let root = tmp.path();
+    let root_buf = tmp.path().canonicalize().unwrap();
+    let root = root_buf.as_path();
     let uccd_src = root.join("crates/uccd/src");
     fs::create_dir_all(uccd_src.join("outer")).unwrap();
     fs::create_dir_all(root.join("docs/architecture")).unwrap();
@@ -674,11 +675,11 @@ const ESC_CHAR: char = '\x41';
     fs::create_dir_all(root.join("tools")).unwrap();
     fs::write(root.join("tools/Cargo.toml"), "not valid toml ===\n").unwrap();
     fs::write(root.join("tools/clippy.toml"), "disallowed-types = []\n").unwrap();
-    let target_dir = tmp.path().join("clippy_target");
+    let target_dir = root.join("clippy_target");
     let err = run_tools_semantic_clippy_check(root, &["--offline"], &target_dir).unwrap_err();
     assert!(
-        !err.is_empty(),
-        "expected cargo clippy failure on invalid manifest"
+        err.contains("`cargo metadata` failed"),
+        "expected cargo clippy failure on invalid manifest, got: {err}"
     );
 }
 
