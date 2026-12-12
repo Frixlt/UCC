@@ -647,6 +647,15 @@ struct BashParamFrame {
     p_dq: bool,
 }
 
+#[derive(Default, Clone, Copy)]
+struct BashCmdSubFrame {
+    paren_depth: usize,
+    in_sq: bool,
+    in_ansi_sq: bool,
+    in_dq: bool,
+    outer_param_depth: usize,
+}
+
 #[derive(Default)]
 pub struct BashBraceTracker {
     brace_depth: usize,
@@ -654,6 +663,7 @@ pub struct BashBraceTracker {
     in_ansi_sq: bool,
     in_dq: bool,
     param_stack: Vec<BashParamFrame>,
+    cmdsub_stack: Vec<BashCmdSubFrame>,
     arith_parens: Vec<usize>,
     heredoc_active: std::collections::VecDeque<(String, bool)>,
     heredoc_pending: std::collections::VecDeque<(String, bool)>,
@@ -667,6 +677,7 @@ impl BashBraceTracker {
             && !self.in_ansi_sq
             && !self.in_dq
             && self.param_stack.is_empty()
+            && self.cmdsub_stack.is_empty()
             && self.arith_parens.is_empty()
             && self.heredoc_active.is_empty()
             && self.heredoc_pending.is_empty()
@@ -704,11 +715,30 @@ impl BashBraceTracker {
         }
         let mut delim = String::new();
         let mut in_s = false;
+        let mut in_ansi_s = false;
         let mut in_d = false;
         let mut saw_quote = false;
         while bi < b.len() {
             let cb = b[bi];
-            if in_s {
+            if in_ansi_s {
+                if cb == b'\\' {
+                    if bi + 1 >= b.len() {
+                        return None;
+                    }
+                    let next_ch = line[bi + 1..].chars().next()?;
+                    delim.push(next_ch);
+                    bi += 1 + next_ch.len_utf8();
+                    continue;
+                }
+                if cb == b'\'' {
+                    in_ansi_s = false;
+                    bi += 1;
+                    continue;
+                }
+                let ch = line[bi..].chars().next()?;
+                delim.push(ch);
+                bi += ch.len_utf8();
+            } else if in_s {
                 if cb == b'\'' {
                     in_s = false;
                     bi += 1;
@@ -718,14 +748,16 @@ impl BashBraceTracker {
                 delim.push(ch);
                 bi += ch.len_utf8();
             } else if in_d {
-                if cb == b'\\'
-                    && bi + 1 < b.len()
-                    && matches!(b[bi + 1], b'$' | b'`' | b'"' | b'\\')
-                {
-                    let next_ch = line[bi + 1..].chars().next()?;
-                    delim.push(next_ch);
-                    bi += 1 + next_ch.len_utf8();
-                    continue;
+                if cb == b'\\' {
+                    if bi + 1 >= b.len() {
+                        return None;
+                    }
+                    if matches!(b[bi + 1], b'$' | b'`' | b'"' | b'\\') {
+                        let next_ch = line[bi + 1..].chars().next()?;
+                        delim.push(next_ch);
+                        bi += 1 + next_ch.len_utf8();
+                        continue;
+                    }
                 }
                 if cb == b'"' {
                     in_d = false;
@@ -743,10 +775,25 @@ impl BashBraceTracker {
                 {
                     break;
                 }
-                if cb == b'\\' && bi + 1 < b.len() {
+                if cb == b'\\' {
+                    if bi + 1 >= b.len() {
+                        return None;
+                    }
                     let next_ch = line[bi + 1..].chars().next()?;
                     delim.push(next_ch);
                     bi += 1 + next_ch.len_utf8();
+                    continue;
+                }
+                if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'\'' {
+                    in_ansi_s = true;
+                    saw_quote = true;
+                    bi += 2;
+                    continue;
+                }
+                if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'"' {
+                    in_d = true;
+                    saw_quote = true;
+                    bi += 2;
                     continue;
                 }
                 if cb == b'\'' {
@@ -766,7 +813,7 @@ impl BashBraceTracker {
                 bi += ch.len_utf8();
             }
         }
-        if (delim.is_empty() && !saw_quote) || in_s || in_d {
+        if (delim.is_empty() && !saw_quote) || in_s || in_ansi_s || in_d {
             None
         } else {
             Some((delim, strip_tabs, bi))
@@ -875,22 +922,133 @@ impl BashBraceTracker {
         let mut next_line_continuation = false;
         while bi < b.len() {
             let cb = b[bi];
-            if let Some(frame) = self.param_stack.last_mut() {
-                if frame.p_ansi_sq {
+            let param_active = self.param_stack.len()
+                > self
+                    .cmdsub_stack
+                    .last()
+                    .map_or(0, |cs| cs.outer_param_depth);
+            if param_active {
+                if let Some(frame) = self.param_stack.last_mut() {
+                    if frame.p_ansi_sq {
+                        if cb == b'\\' && bi + 1 < b.len() {
+                            bi += 2;
+                            prev_escaped = false;
+                            continue;
+                        }
+                        if cb == b'\'' {
+                            frame.p_ansi_sq = false;
+                        }
+                    } else if frame.p_sq {
+                        if cb == b'\'' {
+                            frame.p_sq = false;
+                        }
+                    } else if frame.p_dq {
+                        if cb == b'\\' && bi + 1 < b.len() {
+                            bi += 2;
+                            prev_escaped = false;
+                            continue;
+                        }
+                        if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'(' {
+                            if self.cmdsub_stack.len() < 64 {
+                                let outer_param_depth = self.param_stack.len();
+                                self.cmdsub_stack.push(BashCmdSubFrame {
+                                    outer_param_depth,
+                                    ..BashCmdSubFrame::default()
+                                });
+                            }
+                            bi += 2;
+                            prev_escaped = false;
+                            continue;
+                        }
+                        if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'{' {
+                            if self.param_stack.len() < 64 {
+                                self.param_stack.push(BashParamFrame {
+                                    in_double: true,
+                                    ..BashParamFrame::default()
+                                });
+                            }
+                            bi += 2;
+                            prev_escaped = false;
+                            continue;
+                        }
+                        if cb == b'"' {
+                            frame.p_dq = false;
+                        }
+                    } else if cb == b'\\' && bi + 1 < b.len() {
+                        bi += 2;
+                        prev_escaped = false;
+                        continue;
+                    } else if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'(' {
+                        if self.cmdsub_stack.len() < 64 {
+                            let outer_param_depth = self.param_stack.len();
+                            self.cmdsub_stack.push(BashCmdSubFrame {
+                                outer_param_depth,
+                                ..BashCmdSubFrame::default()
+                            });
+                        }
+                        bi += 2;
+                        prev_escaped = false;
+                        continue;
+                    } else if cb == b'$'
+                        && !frame.in_double
+                        && bi + 1 < b.len()
+                        && b[bi + 1] == b'\''
+                    {
+                        frame.p_ansi_sq = true;
+                        bi += 2;
+                        prev_escaped = false;
+                        continue;
+                    } else if cb == b'\'' && !frame.in_double {
+                        frame.p_sq = true;
+                    } else if cb == b'"' {
+                        frame.p_dq = true;
+                    } else if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'{' {
+                        let in_double = frame.in_double;
+                        if self.param_stack.len() < 64 {
+                            self.param_stack.push(BashParamFrame {
+                                in_double,
+                                ..BashParamFrame::default()
+                            });
+                        }
+                        bi += 2;
+                        prev_escaped = false;
+                        continue;
+                    } else if cb == b'}' {
+                        self.param_stack.pop();
+                    }
+                    prev_escaped = false;
+                    bi += 1;
+                    continue;
+                }
+            }
+            if let Some(cs) = self.cmdsub_stack.last_mut() {
+                if cs.in_ansi_sq {
                     if cb == b'\\' && bi + 1 < b.len() {
                         bi += 2;
                         prev_escaped = false;
                         continue;
                     }
                     if cb == b'\'' {
-                        frame.p_ansi_sq = false;
+                        cs.in_ansi_sq = false;
                     }
-                } else if frame.p_sq {
+                } else if cs.in_sq {
                     if cb == b'\'' {
-                        frame.p_sq = false;
+                        cs.in_sq = false;
                     }
-                } else if frame.p_dq {
+                } else if cs.in_dq {
                     if cb == b'\\' && bi + 1 < b.len() {
+                        bi += 2;
+                        prev_escaped = false;
+                        continue;
+                    }
+                    if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'(' {
+                        if self.cmdsub_stack.len() < 64 {
+                            let outer_param_depth = self.param_stack.len();
+                            self.cmdsub_stack.push(BashCmdSubFrame {
+                                outer_param_depth,
+                                ..BashCmdSubFrame::default()
+                            });
+                        }
                         bi += 2;
                         prev_escaped = false;
                         continue;
@@ -907,34 +1065,59 @@ impl BashBraceTracker {
                         continue;
                     }
                     if cb == b'"' {
-                        frame.p_dq = false;
+                        cs.in_dq = false;
                     }
+                } else if cb == b'#'
+                    && !prev_escaped
+                    && (bi == 0
+                        || matches!(
+                            b[bi - 1],
+                            b' ' | b'\t' | b';' | b'(' | b')' | b'&' | b'|' | b'<' | b'>'
+                        ))
+                {
+                    break;
                 } else if cb == b'\\' && bi + 1 < b.len() {
                     bi += 2;
-                    prev_escaped = false;
+                    prev_escaped = true;
                     continue;
-                } else if cb == b'$' && !frame.in_double && bi + 1 < b.len() && b[bi + 1] == b'\'' {
-                    frame.p_ansi_sq = true;
+                } else if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'\'' {
+                    cs.in_ansi_sq = true;
                     bi += 2;
                     prev_escaped = false;
                     continue;
-                } else if cb == b'\'' && !frame.in_double {
-                    frame.p_sq = true;
+                } else if cb == b'\'' {
+                    cs.in_sq = true;
                 } else if cb == b'"' {
-                    frame.p_dq = true;
+                    cs.in_dq = true;
+                } else if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'(' {
+                    if self.cmdsub_stack.len() < 64 {
+                        let outer_param_depth = self.param_stack.len();
+                        self.cmdsub_stack.push(BashCmdSubFrame {
+                            outer_param_depth,
+                            ..BashCmdSubFrame::default()
+                        });
+                    }
+                    bi += 2;
+                    prev_escaped = false;
+                    continue;
                 } else if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'{' {
-                    let in_double = frame.in_double;
                     if self.param_stack.len() < 64 {
                         self.param_stack.push(BashParamFrame {
-                            in_double,
+                            in_double: false,
                             ..BashParamFrame::default()
                         });
                     }
                     bi += 2;
                     prev_escaped = false;
                     continue;
-                } else if cb == b'}' {
-                    self.param_stack.pop();
+                } else if cb == b'(' {
+                    cs.paren_depth += 1;
+                } else if cb == b')' {
+                    if cs.paren_depth > 0 {
+                        cs.paren_depth -= 1;
+                    } else {
+                        self.cmdsub_stack.pop();
+                    }
                 }
                 prev_escaped = false;
                 bi += 1;
@@ -963,6 +1146,18 @@ impl BashBraceTracker {
             }
             if self.in_dq {
                 if cb == b'\\' && bi + 1 < b.len() {
+                    bi += 2;
+                    prev_escaped = false;
+                    continue;
+                }
+                if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'(' {
+                    if self.cmdsub_stack.len() < 64 {
+                        let outer_param_depth = self.param_stack.len();
+                        self.cmdsub_stack.push(BashCmdSubFrame {
+                            outer_param_depth,
+                            ..BashCmdSubFrame::default()
+                        });
+                    }
                     bi += 2;
                     prev_escaped = false;
                     continue;
@@ -1038,7 +1233,12 @@ impl BashBraceTracker {
                         *top += 1;
                     }
                 }
-                b'(' if !prev_escaped && bi + 1 < b.len() && b[bi + 1] == b'(' => {
+                b'(' if !prev_escaped
+                    && (bi == 0
+                        || matches!(b[bi - 1], b' ' | b'\t' | b';' | b'(' | b'&' | b'|'))
+                    && bi + 1 < b.len()
+                    && b[bi + 1] == b'(' =>
+                {
                     if self.arith_parens.len() < 64 {
                         self.arith_parens.push(0);
                     }
@@ -1055,6 +1255,10 @@ impl BashBraceTracker {
                             bi += 2;
                             prev_escaped = false;
                             continue;
+                        } else {
+                            // Single `)` at depth 0 means `((` was a nested subshell `( (`
+                            // rather than an arithmetic command.
+                            self.arith_parens.pop();
                         }
                     }
                 }
@@ -1101,6 +1305,7 @@ impl BashBraceTracker {
             && !self.in_ansi_sq
             && !self.in_dq
             && self.param_stack.is_empty()
+            && self.cmdsub_stack.is_empty()
             && self.arith_parens.is_empty()
             && !self.heredoc_pending.is_empty()
         {
