@@ -1527,11 +1527,23 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
 fn parse_kbuild_module_name(kbuild_raw: &str) -> Option<String> {
     for raw_line in kbuild_raw.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
-        if let Some(rest) = line.strip_prefix("obj-m") {
-            if let Some(rhs) = rest.split_once('=').map(|(_, v)| v.trim()) {
-                let first = rhs.split_whitespace().next()?;
-                return Some(first.trim_end_matches(".o").to_string());
-            }
+        let Some(rest) = line.strip_prefix("obj-m") else {
+            continue;
+        };
+        let trimmed_rest = rest.trim_start();
+        let rhs = if let Some(v) = trimmed_rest.strip_prefix(":=") {
+            v.trim()
+        } else if let Some(v) = trimmed_rest.strip_prefix("+=") {
+            v.trim()
+        } else if let Some(v) = trimmed_rest.strip_prefix("?=") {
+            v.trim()
+        } else if let Some(v) = trimmed_rest.strip_prefix('=') {
+            v.trim()
+        } else {
+            continue;
+        };
+        if let Some(first) = rhs.split_whitespace().next() {
+            return Some(first.trim_end_matches(".o").to_string());
         }
     }
     None
@@ -4774,5 +4786,14 @@ mod tests {
         fs::remove_file(&first_bin).unwrap();
         symlink(&ext, &first_bin).unwrap();
         assert!(stage_release_metadata(&root, &dest, None).is_err());
+    }
+
+    #[test]
+    fn parse_kbuild_module_name_ignores_prefix_collision_and_empty_rhs() {
+        let kbuild = "obj-m-extra := wrong.o\nobj-m :=\nobj-m += custom_mod.o\n";
+        assert_eq!(
+            parse_kbuild_module_name(kbuild).as_deref(),
+            Some("custom_mod")
+        );
     }
 }

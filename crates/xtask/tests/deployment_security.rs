@@ -185,6 +185,14 @@ fn strip_yaml_comment(line: &str) -> &str {
             i += 1;
             continue;
         }
+        if b == b'$' && i + 2 < bytes.len() && bytes[i + 1] == b'{' && bytes[i + 2] == b'{' {
+            if let Some(rel_close) = find_gh_expr_close(&line[i + 3..]) {
+                i = i + 3 + rel_close + 2;
+                at_scalar_start = false;
+                just_closed_quote = false;
+                continue;
+            }
+        }
         if at_scalar_start && b == b'&' {
             i = skip_yaml_anchor_bytes(bytes, i);
             just_closed_quote = false;
@@ -506,6 +514,7 @@ struct FlowRunScanner {
     depth: isize,
     quote: Option<u8>,
     at_scalar_start: bool,
+    just_closed_quote: bool,
     in_run: bool,
     run_depth: isize,
     run_start_line: usize,
@@ -519,6 +528,7 @@ impl FlowRunScanner {
             depth: 0,
             quote: None,
             at_scalar_start: true,
+            just_closed_quote: false,
             in_run: false,
             run_depth: 0,
             run_start_line: 0,
@@ -576,6 +586,7 @@ impl FlowRunScanner {
                 }
                 if b == q {
                     self.quote = None;
+                    self.just_closed_quote = true;
                 }
                 i += ch.len_utf8();
                 continue;
@@ -592,6 +603,7 @@ impl FlowRunScanner {
                         self.token_buf.push_str(&raw_line[i..end_i]);
                     }
                     self.at_scalar_start = false;
+                    self.just_closed_quote = false;
                     i = end_i;
                     continue;
                 }
@@ -603,12 +615,14 @@ impl FlowRunScanner {
                 } else {
                     self.token_buf.push_str(&raw_line[i..next_i]);
                 }
+                self.just_closed_quote = false;
                 i = next_i;
                 continue;
             }
             if self.at_scalar_start && (b == b'"' || b == b'\'') {
                 self.quote = Some(b);
                 self.at_scalar_start = false;
+                self.just_closed_quote = false;
                 if self.in_run {
                     self.run_buf.push(b as char);
                 } else {
@@ -620,6 +634,7 @@ impl FlowRunScanner {
             if b == b'{' || b == b'[' {
                 self.depth += 1;
                 self.at_scalar_start = true;
+                self.just_closed_quote = false;
                 if self.in_run {
                     self.run_buf.push(b as char);
                 } else {
@@ -643,6 +658,7 @@ impl FlowRunScanner {
                     self.token_buf.clear();
                 }
                 self.at_scalar_start = true;
+                self.just_closed_quote = false;
                 i += 1;
                 continue;
             }
@@ -656,6 +672,7 @@ impl FlowRunScanner {
                     self.token_buf.clear();
                 }
                 self.at_scalar_start = true;
+                self.just_closed_quote = false;
                 i += 1;
                 continue;
             }
@@ -663,8 +680,7 @@ impl FlowRunScanner {
                 let tok_end = self.token_buf.trim_end();
                 let is_sep = i + 1 == bytes.len()
                     || bytes[i + 1].is_ascii_whitespace()
-                    || tok_end.ends_with('"')
-                    || tok_end.ends_with('\'');
+                    || self.just_closed_quote;
                 if is_sep {
                     let key = strip_yaml_anchor(tok_end)
                         .trim()
@@ -677,6 +693,7 @@ impl FlowRunScanner {
                     }
                     self.token_buf.clear();
                     self.at_scalar_start = true;
+                    self.just_closed_quote = false;
                     i += 1;
                     continue;
                 }
@@ -689,6 +706,7 @@ impl FlowRunScanner {
             }
             if !b.is_ascii_whitespace() {
                 self.at_scalar_start = false;
+                self.just_closed_quote = false;
             }
             i += ch.len_utf8();
         }
@@ -2039,4 +2057,17 @@ fn round35_yaml_flow_json_compat_gh_expr_and_anchored_quoted_keys() {
         yaml_key_value_split(r#"&k "uses":actions/checkout@v4"#),
         Some((r#""uses""#, "actions/checkout@v4"))
     );
+
+    // R36 R7-P1-1: strip_yaml_comment must not truncate `${{ ... ' #' ... }}` expressions.
+    let gh_hash = "run: echo ${{ contains(github.ref, ' #') }} ${{ secrets.TOKEN }}";
+    assert_eq!(strip_yaml_comment(gh_hash), gh_hash);
+    assert_eq!(
+        strip_yaml_comment("run: echo ${{ ' #' }} # trailing comment"),
+        "run: echo ${{ ' #' }} "
+    );
+
+    // R36 R7-P2-1: Unquoted plain scalar ending in `'` followed by `:` without space must not act as key separator.
+    let mut scanner2 = FlowRunScanner::new();
+    scanner2.feed_line("test.yml", "- { name: run':echo ${{ secrets.TOKEN }} }", 1);
+    scanner2.flush_run("test.yml");
 }

@@ -18,7 +18,14 @@ ifeq ($(VERSION),)
   VERSION := 1.0.0
 endif
 
-ifneq ($(shell printf '%s' '$(subst ','\'',$(VERSION))' | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._+-]*$$' && printf 'ok'),ok)
+define _NL
+
+
+endef
+ifneq ($(findstring $(_NL),$(VERSION)),)
+  $(error Invalid VERSION: must not contain newlines)
+endif
+ifneq ($(shell printf '%s' '$(subst ','\'',$(VERSION))' | awk 'BEGIN{ok=0} NR==1 && /^[0-9A-Za-z][0-9A-Za-z._+-]*$$/{ok=1} NR>1{ok=0} END{if(ok) printf "ok"}'),ok)
   $(error Invalid VERSION '$(VERSION)': must match ^[0-9A-Za-z][0-9A-Za-z._+-]*$$)
 endif
 
@@ -29,7 +36,7 @@ GITHASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 RELEASE_TS := 0.$(shell date +%Y%m%d.%H%M)
 
 # RPM and Debian prerelease versions use tilde (~) so 1.0.0~rc1 < 1.0.0
-RPM_VERSION := $(shell printf '%s' "$(VERSION)" | sed -E 's/-/~/; s/-/./g')
+RPM_VERSION := $(shell printf '%s' '$(subst ','\'',$(VERSION))' | sed -E 's/-/~/; s/-/./g')
 DEB_VERSION := $(RPM_VERSION)
 
 # Canonical release archive name matching PKGBUILD and ucc.spec: ucc-<version>.tar.gz
