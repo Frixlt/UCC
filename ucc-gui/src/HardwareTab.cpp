@@ -74,6 +74,10 @@ void HardwareTab::connectSignals()
   // Outbound: user changes -> daemon
   connect( m_displayBrightnessSlider, &QSlider::valueChanged,
            this, &HardwareTab::onDisplayBrightnessSliderChanged );
+  connect( m_displayBrightnessSlider, &QSlider::sliderReleased, this, [this]() {
+    if ( !m_pendingBrightnessTarget.has_value() )
+      onDisplayBrightnessUpdated();
+  } );
 
   connect( m_webcamCheckBox, &QCheckBox::toggled,
            this, &HardwareTab::onWebcamToggled );
@@ -274,7 +278,7 @@ void HardwareTab::onFnLockToggled( bool checked )
 
 void HardwareTab::onDisplayBrightnessUpdated()
 {
-  if ( not m_systemMonitor || m_displayBrightnessSlider->isSliderDown() )
+  if ( not m_systemMonitor )
     return;
 
   const int brightness = m_systemMonitor->displayBrightness();
@@ -286,6 +290,9 @@ void HardwareTab::onDisplayBrightnessUpdated()
       clearControlError();
     m_pendingBrightnessTarget.reset();
   }
+
+  if ( m_displayBrightnessSlider->isSliderDown() )
+    return;
 
   m_updatingFromMonitor = true;
   m_displayBrightnessSlider->setEnabled( m_daemonConnected && brightness >= 0 && !readOnlyPreview );

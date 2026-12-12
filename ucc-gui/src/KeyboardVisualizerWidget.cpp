@@ -399,8 +399,17 @@ void KeyboardVisualizerWidget::focusOutEvent( QFocusEvent *event )
 
 void KeyboardVisualizerWidget::changeEvent( QEvent *event )
 {
-  if ( event && ( event->type() == QEvent::WindowDeactivate || event->type() == QEvent::ActivationChange ) )
-    releaseShiftGrab();
+  if ( event )
+  {
+    if ( event->type() == QEvent::WindowDeactivate || event->type() == QEvent::ActivationChange )
+      releaseShiftGrab();
+    else if ( event->type() == QEvent::EnabledChange && !isEnabled() )
+    {
+      releaseShiftGrab();
+      if ( m_colorDialog )
+        m_colorDialog->hide();
+    }
+  }
   QWidget::changeEvent( event );
 }
 
@@ -504,6 +513,8 @@ void KeyboardVisualizerWidget::onKeyClicked()
 
 void ucc::KeyboardVisualizerWidget::onColorChanged( const QColor &color )
 {
+  if ( !isEnabled() )
+    return;
   bool anyChanged = false;
   const bool batch = m_selectedZoneIds.size() > 1 && updatesEnabled();
   if ( batch )

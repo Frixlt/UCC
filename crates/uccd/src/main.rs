@@ -423,17 +423,10 @@ fn stop_daemon(pid_path: &Path) -> i32 {
         return 0;
     }
 
-    let initial_starttime = match verify_daemon_process(pid_raw, current_uid, None) {
-        Ok(st) => st,
-        Err(msg) => {
-            write_stderr_line(&msg);
-            return 1;
-        }
-    };
-
-    // Confirm a live daemon actually holds the exclusive `flock` on the PID file before signalling,
-    // so a stale unlocked PID file whose PID was recycled to another `uccd` CLI process is cleaned up
-    // instead of terminating the unrelated process.
+    // Confirm a live daemon actually holds the exclusive `flock` on the PID file before verifying
+    // or signalling the PID, so a stale unlocked PID file whose PID was recycled to any unrelated
+    // process (or another `uccd` CLI invocation) is cleaned up cleanly instead of failing or
+    // signalling the wrong process.
     if is_pid_file_unlocked(file) {
         write_stderr_line(&format!(
             "PID file {} is not locked by a running daemon (stale PID {pid_raw}); removing.",
@@ -442,6 +435,14 @@ fn stop_daemon(pid_path: &Path) -> i32 {
         remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
         return 0;
     }
+
+    let initial_starttime = match verify_daemon_process(pid_raw, current_uid, None) {
+        Ok(st) => st,
+        Err(msg) => {
+            write_stderr_line(&msg);
+            return 1;
+        }
+    };
 
     let send_signal = |sig: Signal| -> Result<(), Errno> {
         #[cfg(target_os = "linux")]

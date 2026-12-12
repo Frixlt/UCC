@@ -562,9 +562,14 @@ void DashboardTab::updateWaterCoolerPolling()
 
 void DashboardTab::updateWaterCoolerStatus()
 {
-  if (!isVisible() || (window() && window()->isMinimized()) ||
-      !m_waterCoolerSupported || !m_waterCoolerHeader ||
+  refreshWaterCoolerStatus(false);
+}
+
+void DashboardTab::refreshWaterCoolerStatus(bool forceRefresh)
+{
+  if (!m_waterCoolerSupported || !m_waterCoolerHeader ||
       (m_uccdClient && !m_uccdClient->isConnected())) return;
+  const bool hiddenOrMinimized = !isVisible() || (window() && window()->isMinimized());
 
   auto setWCStatus = [ this ]( const bool connected )
   {
@@ -607,6 +612,7 @@ void DashboardTab::updateWaterCoolerStatus()
     return;
   }
 
+  if ( !forceRefresh && hiddenOrMinimized ) return;
   if ( m_waterCoolerReadOp.busy || m_wcFanWriteOp.busy || m_wcPumpWriteOp.busy ) return;
   const quint64 gen = m_waterCoolerReadOp.begin();
   static const QStringList kWcMethods = {
@@ -616,10 +622,10 @@ void DashboardTab::updateWaterCoolerStatus()
     QStringLiteral("GetWaterCoolerFanSpeed"),
     QStringLiteral("GetWaterCoolerPumpLevel")
   };
-  readUccdBatch(this, kWcMethods, [this, gen, setWCStatus, emitStatus](const QVariantMap &values) {
+  readUccdBatch(this, kWcMethods, [this, gen, forceRefresh, setWCStatus, emitStatus](const QVariantMap &values) {
     if (!m_waterCoolerReadOp.isCurrent(gen)) return;
     m_waterCoolerReadOp.finish(gen);
-    if (!isVisible() || (window() && window()->isMinimized()) || !m_waterCoolerSupported ||
+    if ((!forceRefresh && (!isVisible() || (window() && window()->isMinimized()))) || !m_waterCoolerSupported ||
         (m_uccdClient && !m_uccdClient->isConnected()) ||
         !values.contains("GetWaterCoolerAvailable") || !values.contains("GetWaterCoolerConnected")) return;
     const bool scanning = values.value("GetWaterCoolerAvailable").toBool();
@@ -1063,7 +1069,7 @@ void DashboardTab::setWaterCoolerEnabled( bool enabled )
     m_waterCoolerEnableCheckBox->setChecked( enabled );
   }
   updateWaterCoolerPolling();
-  updateWaterCoolerStatus();
+  refreshWaterCoolerStatus( true );
 }
 
 void DashboardTab::setWaterCoolerEnableBusy( bool busy )
@@ -1160,7 +1166,7 @@ void DashboardTab::onConnectionStatusChanged( bool connected )
         emit waterCoolerEnableSynced( wcEnabled );
       }
       else
-        updateWaterCoolerStatus();
+        refreshWaterCoolerStatus( true );
     } );
   }
 }

@@ -482,6 +482,8 @@ void MainWindow::onKeyboardColorClicked()
     return;
   if ( color.isValid() )
   {
+    if ( !m_UccdClient || !m_UccdClient->isConnected() )
+      return;
     m_keyboardProfileDirty = true;
     // Update visualizer if it exists
     if ( m_keyboardVisualizer )
@@ -489,8 +491,6 @@ void MainWindow::onKeyboardColorClicked()
     else
     {
       // Fallback for single zone keyboards
-      if ( !m_UccdClient || !m_UccdClient->isConnected() )
-        return;
       const QColor previousColor = m_singleZoneKeyboardColor;
       m_singleZoneKeyboardColor = color;
       updateKeyboardAppearanceLabels();
@@ -515,12 +515,35 @@ void MainWindow::onKeyboardColorClicked()
             return;
           if ( !ok )
           {
-            m_singleZoneKeyboardColor = previousColor;
-            updateKeyboardAppearanceLabels();
             statusBar()->showMessage(
               err.isEmpty() ? QStringLiteral( "Failed to set keyboard backlight" )
                             : QStringLiteral( "Failed to set keyboard backlight: %1" ).arg( err ),
               4000 );
+            readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
+              [this, gen, previousColor]( std::optional< QVariant > val ) {
+                if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
+                  return;
+                bool restoredFromHw = false;
+                if ( val )
+                {
+                  const QJsonDocument statesDoc = QJsonDocument::fromJson( val->toString().toUtf8() );
+                  if ( statesDoc.isArray() && !statesDoc.array().isEmpty() )
+                  {
+                    const QJsonObject first = statesDoc.array().first().toObject();
+                    if ( first.contains( "red" ) && first.contains( "green" ) && first.contains( "blue" ) )
+                    {
+                      m_singleZoneKeyboardColor = QColor(
+                        qBound( 0, first["red"].toInt(), 255 ),
+                        qBound( 0, first["green"].toInt(), 255 ),
+                        qBound( 0, first["blue"].toInt(), 255 ) );
+                      restoredFromHw = true;
+                    }
+                  }
+                }
+                if ( !restoredFromHw )
+                  m_singleZoneKeyboardColor = previousColor;
+                updateKeyboardAppearanceLabels();
+              } );
           }
         } );
     }
@@ -1015,7 +1038,9 @@ void MainWindow::onRemoveKeyboardProfileClicked()
 
   if ( reply == QMessageBox::Yes )
   {
-    if ( m_keyboardMutationOp.busy || !m_UccdClient || !m_UccdClient->isConnected() )
+    if ( m_keyboardMutationOp.busy || !m_UccdClient || !m_UccdClient->isConnected()
+         || !m_keyboardProfileCombo || m_keyboardProfileCombo->count() <= 1
+         || m_keyboardProfileCombo->findData( currentId ) < 0 )
       return;
     const quint64 deleteGen = m_keyboardMutationOp.begin();
     updateKeyboardProfileButtonStates();

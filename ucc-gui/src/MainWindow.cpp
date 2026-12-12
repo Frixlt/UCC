@@ -2517,6 +2517,9 @@ void MainWindow::onAllProfilesChanged()
 {
   const QString prevId = m_profileCombo ? m_profileCombo->currentData().toString() : QString();
   const bool keepUnsavedEdits = ( m_saveOp.busy || m_profileChanged ) && !prevId.isEmpty();
+  const QString prevEditText = ( keepUnsavedEdits && m_profileCombo && m_profileCombo->lineEdit() )
+    ? m_profileCombo->lineEdit()->text()
+    : QString();
 
   // Block combo signals to prevent cascading loadProfileDetails calls
   // while we repopulate the list.
@@ -2542,6 +2545,12 @@ void MainWindow::onAllProfilesChanged()
   if ( targetIdx < 0 && m_profileCombo->count() > 0 )
     targetIdx = 0;
   m_profileCombo->setCurrentIndex( targetIdx );
+  if ( keepUnsavedEdits && targetIdx >= 0
+       && m_profileCombo->itemData( targetIdx ).toString() == prevId
+       && !prevEditText.isEmpty() && m_profileCombo->isEditable() )
+  {
+    m_profileCombo->setEditText( prevEditText );
+  }
   m_profileCombo->blockSignals( false );
   m_selectedProfileIndex = targetIdx;
 
@@ -2993,35 +3002,49 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     if ( m_fanControlTab )
       m_fanControlTab->setWaterCoolerAutoControl( autoControl );
 
-    // Apply profile value immediately, then refresh runtime water-cooler enable state asynchronously
+    // Track the loaded profile's enableWaterCooler value separately so viewing an inactive profile
+    // never mutates live water-cooler controls or gets clobbered by live daemon state.
     const bool profileWcEnable = fanObj["enableWaterCooler"].toBool( true );
-    if ( !( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() ) )
+    m_loadedProfileWaterCoolerEnabled = profileWcEnable;
+    const bool isActiveProfile = !m_profileManager || m_profileManager->activeProfileId().isEmpty()
+                                 || profileId == m_profileManager->activeProfileId();
+    if ( isActiveProfile )
     {
-      if ( m_fanControlTab )
-        m_fanControlTab->setWaterCoolerEnabled( profileWcEnable );
-      if ( m_dashboardTab )
-        m_dashboardTab->setWaterCoolerEnabled( profileWcEnable );
-    }
-    if ( m_waterCoolerSupported && m_UccdClient && m_UccdClient->isConnected() )
-    {
-      const quint64 wcGen = ++m_wcEnableReadGen;
-      readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {},
-        [this, loadGen, wcGen]( std::optional< QVariant > value ) {
-          if ( m_closing || loadGen != m_profileLoadGen || wcGen != m_wcEnableReadGen || !value )
-            return;
-          if ( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() )
-            return;
-          const bool wcEnable = value->toBool();
-          if ( m_fanControlTab )
-            m_fanControlTab->setWaterCoolerEnabled( wcEnable );
-          if ( m_dashboardTab )
-            m_dashboardTab->setWaterCoolerEnabled( wcEnable );
-        } );
+      if ( !( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() ) )
+      {
+        if ( m_fanControlTab )
+          m_fanControlTab->setWaterCoolerEnabled( profileWcEnable );
+        if ( m_dashboardTab )
+          m_dashboardTab->setWaterCoolerEnabled( profileWcEnable );
+      }
+      if ( m_waterCoolerSupported && m_UccdClient && m_UccdClient->isConnected() )
+      {
+        const quint64 wcGen = ++m_wcEnableReadGen;
+        readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {},
+          [this, loadGen, wcGen, profileId]( std::optional< QVariant > value ) {
+            if ( m_closing || loadGen != m_profileLoadGen || wcGen != m_wcEnableReadGen || !value )
+              return;
+            if ( m_profileManager && !m_profileManager->activeProfileId().isEmpty()
+                 && profileId != m_profileManager->activeProfileId() )
+              return;
+            if ( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() )
+              return;
+            const bool wcEnable = value->toBool();
+            m_loadedProfileWaterCoolerEnabled = wcEnable;
+            if ( m_fanControlTab )
+              m_fanControlTab->setWaterCoolerEnabled( wcEnable );
+            if ( m_dashboardTab )
+              m_dashboardTab->setWaterCoolerEnabled( wcEnable );
+          } );
+      }
     }
   }
   else
   {
-    if ( !( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() ) )
+    m_loadedProfileWaterCoolerEnabled = true;
+    const bool isActiveProfile = !m_profileManager || m_profileManager->activeProfileId().isEmpty()
+                                 || profileId == m_profileManager->activeProfileId();
+    if ( isActiveProfile && !( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() ) )
     {
       if ( m_fanControlTab )
         m_fanControlTab->setWaterCoolerEnabled( true );
@@ -4100,7 +4123,11 @@ QString MainWindow::buildProfileJSON() const
   fanObj["fanProfile"]       = fanProfileId;
   fanObj["sameSpeed"]        = m_sameFanSpeedCheckBox   ? m_sameFanSpeedCheckBox->isChecked()   : true;
   fanObj["autoControlWC"]    = m_autoWaterControlCheckBox ? m_autoWaterControlCheckBox->isChecked() : true;
-  fanObj["enableWaterCooler"] = m_fanControlTab          ? m_fanControlTab->isWaterCoolerEnabled() : true;
+  const bool isActiveForWc = !m_profileManager || m_profileManager->activeProfileId().isEmpty()
+                             || m_currentLoadedProfile == m_profileManager->activeProfileId();
+  fanObj["enableWaterCooler"] = ( isActiveForWc && m_fanControlTab )
+                                  ? m_fanControlTab->isWaterCoolerEnabled()
+                                  : m_loadedProfileWaterCoolerEnabled;
   profileObj["fan"] = fanObj;
 
   // CPU
@@ -4268,6 +4295,11 @@ void MainWindow::onApplyClicked()
     return;
 
   const QString appliedName = m_profileCombo->currentText();
+  const bool isActiveForWc = !m_profileManager || m_profileManager->activeProfileId().isEmpty()
+                             || m_currentLoadedProfile == m_profileManager->activeProfileId();
+  const bool targetWcEnable = ( isActiveForWc && m_fanControlTab )
+                                ? m_fanControlTab->isWaterCoolerEnabled()
+                                : m_loadedProfileWaterCoolerEnabled;
   const QString profileJSON = buildProfileJSON();
   if ( m_applyButton )
     m_applyButton->setEnabled( false );
@@ -4277,7 +4309,7 @@ void MainWindow::onApplyClicked()
   m_pendingApplyWatcher = m_profileManager->getClient()->applyProfileAsync(
     profileJSON.toStdString(),
     this,
-    [this, appliedName, applyGen]( bool ok, const QString &err ) {
+    [this, appliedName, applyGen, targetWcEnable]( bool ok, const QString &err ) {
       if ( m_closing || !m_applyOp.isCurrent( applyGen ) )
         return;
       m_applyOp.finish( applyGen );
@@ -4312,8 +4344,8 @@ void MainWindow::onApplyClicked()
 
       // Only re-send water cooler enable state if the target state differs from the current applied state.
       if ( m_waterCoolerSupported && m_fanControlTab && !m_fanControlTab->isWaterCoolerEnableBusy()
-           && m_fanControlTab->isWaterCoolerEnabled() != m_fanControlTab->lastAppliedWaterCoolerEnabled() )
-        m_fanControlTab->sendWaterCoolerEnable( m_fanControlTab->isWaterCoolerEnabled() );
+           && targetWcEnable != m_fanControlTab->lastAppliedWaterCoolerEnabled() )
+        m_fanControlTab->sendWaterCoolerEnable( targetWcEnable );
 
       statusBar()->showMessage( QStringLiteral( "Profile applied: " ) + appliedName );
     } );

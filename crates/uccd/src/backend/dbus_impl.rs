@@ -670,7 +670,7 @@ impl UccdBackend for LiveUccdBackend {
             {
                 return false;
             }
-            let prev_hw = self.platform.read_webcam().ok();
+            let prev_hw = self.snapshot_unmanaged_webcam_baseline(0);
             if self
                 .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                 .is_err()
@@ -707,6 +707,23 @@ impl UccdBackend for LiveUccdBackend {
                 } else {
                     true
                 };
+                {
+                    let mut baselines = self.lock_mutex(&self.in_flight_webcam_baselines);
+                    *self.lock_mutex(&self.last_direct_webcam) =
+                        if !rollback_failed { prev_hw } else { None };
+                    self.webcam_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
+                    if !rollback_failed {
+                        if let Some(prev) = prev_hw {
+                            for (_, base) in baselines.iter_mut() {
+                                *base = prev;
+                            }
+                        } else {
+                            baselines.clear();
+                        }
+                    } else {
+                        baselines.clear();
+                    }
+                }
                 drop(_reconcile_guard);
                 if rollback_failed
                     && !self.shutdown_wait_expired.load(Ordering::SeqCst)

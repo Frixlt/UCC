@@ -1584,7 +1584,7 @@ impl LiveUccdBackend {
                 let mut rollback_hw_failed = false;
                 if let (Some(snap), Some(seq)) = (prev_kb, my_seq) {
                     match self.restore_keyboard_rollback_if_seq(snap.clone(), seq) {
-                        KeyboardRollbackOutcome::Restored => {
+                        KeyboardRollbackOutcome::Restored | KeyboardRollbackOutcome::Superseded => {
                             for (_, existing) in
                                 self.lock_mutex(&self.in_flight_kb_baselines).iter_mut()
                             {
@@ -1597,7 +1597,6 @@ impl LiveUccdBackend {
                         | KeyboardRollbackOutcome::Aborted => {
                             rollback_hw_failed = true;
                         }
-                        KeyboardRollbackOutcome::Superseded => {}
                     }
                 } else if !passive_mode && !ucc_config::is_read_only_preview() {
                     rollback_hw_failed = true;

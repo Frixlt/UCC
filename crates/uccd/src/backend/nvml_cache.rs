@@ -464,7 +464,10 @@ impl LiveUccdBackend {
                 }
             }
             drop(_reconcile_guard);
-            if !restored {
+            if !restored
+                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 self.set_mode_reapply_pending(true);
                 self.facade.state_store().commit_transition(|st| {
                     st.applied.mode_reapply_pending = true;

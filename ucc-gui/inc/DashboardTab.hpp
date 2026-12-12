@@ -112,6 +112,7 @@ private slots:
     void connectSignals();
     void updateActiveProfileLabel();
     void updateWaterCoolerStatus();
+    void refreshWaterCoolerStatus(bool forceRefresh);
     void updateWaterCoolerPolling();
     void switchGpuView( bool showIGpu );
     void updateGpuSwitchVisibility();
