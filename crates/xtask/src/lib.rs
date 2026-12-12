@@ -1258,14 +1258,22 @@ pub fn verify_workspace_msrv_and_members(
             open_braces = (open_braces + brd).max(0);
             continue;
         }
-        if let Some((hdr_segs, _is_array)) = parse_toml_table_header(code) {
-            section = hdr_segs;
+        if code.starts_with('[') && code.ends_with(']') {
+            section = parse_toml_table_header(code)
+                .map(|(hdr_segs, _)| hdr_segs)
+                .unwrap_or_else(|| vec!["[invalid]".to_string()]);
             continue;
         }
         let (bd, brd) = toml_bracket_brace_deltas(code);
         if let Some((raw_k, raw_v)) = split_once_eq_outside_quotes(code) {
+            let k_segs = split_toml_key_path(raw_k);
+            if k_segs.is_empty() {
+                open_brackets = (open_brackets + bd).max(0);
+                open_braces = (open_braces + brd).max(0);
+                continue;
+            }
             let mut full_segs = section.clone();
-            full_segs.extend(split_toml_key_path(raw_k));
+            full_segs.extend(k_segs);
             let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
             let val = raw_v.trim();
             if seg_refs.as_slice() == ["workspace", "package", "rust-version"] && ver_str.is_none()
@@ -1546,8 +1554,12 @@ pub fn verify_workspace_msrv_and_members(
 
         let check_member_stmt = |stmt: &str, m_section: &[String]| -> bool {
             if let Some((raw_k, raw_v)) = split_once_eq_outside_quotes(stmt) {
+                let k_segs = split_toml_key_path(raw_k);
+                if k_segs.is_empty() {
+                    return false;
+                }
                 let mut full_segs = m_section.to_vec();
-                full_segs.extend(split_toml_key_path(raw_k));
+                full_segs.extend(k_segs);
                 let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
                 let v = raw_v.trim();
                 if seg_refs.as_slice() == ["package", "rust-version", "workspace"] && v == "true" {
@@ -1590,8 +1602,10 @@ pub fn verify_workspace_msrv_and_members(
                 }
                 continue;
             }
-            if let Some((hdr_segs, _)) = parse_toml_table_header(code) {
-                m_section = hdr_segs;
+            if code.starts_with('[') && code.ends_with(']') {
+                m_section = parse_toml_table_header(code)
+                    .map(|(hdr_segs, _)| hdr_segs)
+                    .unwrap_or_else(|| vec!["[invalid]".to_string()]);
                 continue;
             }
             let (bd, brd) = toml_bracket_brace_deltas(code);

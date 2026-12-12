@@ -772,23 +772,27 @@ impl FlowRunScanner {
                 i += 1;
                 continue;
             }
-            if b == b':' && !self.in_run {
-                let tok_end = self.token_buf.trim_end();
+            if b == b':' && (!self.in_run || self.depth > self.run_depth) {
                 let is_sep = i + 1 == bytes.len()
                     || bytes[i + 1].is_ascii_whitespace()
                     || self.just_closed_quote
                     || (self.depth > 0 && matches!(bytes[i + 1], b',' | b']' | b'}' | b'[' | b'{'));
                 if is_sep {
-                    let key = decode_yaml_quoted_scalar(
-                        strip_yaml_anchor(strip_yaml_explicit_key_prefix(tok_end)).trim(),
-                    );
-                    if key == "run" && self.depth > 0 {
-                        self.in_run = true;
-                        self.run_depth = self.depth;
-                        self.run_start_line = line_num;
-                        self.run_buf.clear();
+                    if self.in_run {
+                        self.run_buf.push(':');
+                    } else {
+                        let tok_end = self.token_buf.trim_end();
+                        let key = decode_yaml_quoted_scalar(
+                            strip_yaml_anchor(strip_yaml_explicit_key_prefix(tok_end)).trim(),
+                        );
+                        if key == "run" && self.depth > 0 {
+                            self.in_run = true;
+                            self.run_depth = self.depth;
+                            self.run_start_line = line_num;
+                            self.run_buf.clear();
+                        }
+                        self.token_buf.clear();
                     }
-                    self.token_buf.clear();
                     self.at_scalar_start = true;
                     self.just_closed_quote = false;
                     i += 1;
@@ -796,11 +800,15 @@ impl FlowRunScanner {
                 }
             }
             if b == b'?'
-                && !self.in_run
+                && (!self.in_run || self.depth > self.run_depth)
                 && self.at_scalar_start
                 && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace())
             {
-                self.token_buf.push('?');
+                if self.in_run {
+                    self.run_buf.push('?');
+                } else {
+                    self.token_buf.push('?');
+                }
                 self.just_closed_quote = false;
                 i += 1;
                 continue;
@@ -1254,23 +1262,27 @@ impl FlowUsesScanner {
                 i += 1;
                 continue;
             }
-            if b == b':' && !self.in_uses {
-                let tok_end = self.token_buf.trim_end();
+            if b == b':' && (!self.in_uses || self.depth > self.uses_depth) {
                 let is_sep = i + 1 == bytes.len()
                     || bytes[i + 1].is_ascii_whitespace()
                     || self.just_closed_quote
                     || (self.depth > 0 && matches!(bytes[i + 1], b',' | b']' | b'}' | b'[' | b'{'));
                 if is_sep {
-                    let key = decode_yaml_quoted_scalar(
-                        strip_yaml_anchor(strip_yaml_explicit_key_prefix(tok_end)).trim(),
-                    );
-                    if key == "uses" && self.depth > 0 {
-                        self.in_uses = true;
-                        self.uses_depth = self.depth;
-                        self.uses_start_line = line_num;
-                        self.uses_buf.clear();
+                    if self.in_uses {
+                        self.uses_buf.push(':');
+                    } else {
+                        let tok_end = self.token_buf.trim_end();
+                        let key = decode_yaml_quoted_scalar(
+                            strip_yaml_anchor(strip_yaml_explicit_key_prefix(tok_end)).trim(),
+                        );
+                        if key == "uses" && self.depth > 0 {
+                            self.in_uses = true;
+                            self.uses_depth = self.depth;
+                            self.uses_start_line = line_num;
+                            self.uses_buf.clear();
+                        }
+                        self.token_buf.clear();
                     }
-                    self.token_buf.clear();
                     self.at_scalar_start = true;
                     self.just_closed_quote = false;
                     i += 1;
@@ -1278,11 +1290,15 @@ impl FlowUsesScanner {
                 }
             }
             if b == b'?'
-                && !self.in_uses
+                && (!self.in_uses || self.depth > self.uses_depth)
                 && self.at_scalar_start
                 && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace())
             {
-                self.token_buf.push('?');
+                if self.in_uses {
+                    self.uses_buf.push('?');
+                } else {
+                    self.token_buf.push('?');
+                }
                 self.just_closed_quote = false;
                 i += 1;
                 continue;
@@ -4613,5 +4629,43 @@ jobs:
     assert_run_secret_panics(
         || assert_workflow_run_no_secrets("r58_step_flow_json_key.yml", step_flow_json_key),
         "R7-58-P3-2: `{a}:\"b}c\"` in step flow mapping must not exit flow early",
+    );
+}
+
+#[test]
+fn round59_yaml_nested_flow_run_colon_and_explicit_q_regressions() {
+    // R7-59-P3-1: nested flow-mapping `run:` values with `:`, JSON-like `{a}:`, and explicit `?`
+    // must keep quote tracking active so `}}` inside strings cannot close `in_run` early.
+    let nested_normal = r#"
+jobs:
+  j:
+    steps:
+      - { run: { a: "b}}c", x: "${{ secrets.FLOW_RUN_NESTED_LEAK }}" } }
+"#;
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r59-normal.yml", nested_normal),
+        "nested flow-mapping run: with normal key",
+    );
+
+    let nested_json_key = r#"
+jobs:
+  j:
+    steps:
+      - { run: { {a}:"b}}c", x: "${{ secrets.FLOW_RUN_JSON_KEY_LEAK }}" } }
+"#;
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r59-json.yml", nested_json_key),
+        "nested flow-mapping run: with JSON-like key",
+    );
+
+    let nested_explicit_q = r#"
+jobs:
+  j:
+    steps:
+      - { run: { ? "a}}b": "c", x: "${{ secrets.FLOW_RUN_EXPLICIT_Q_LEAK }}" } }
+"#;
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r59-q.yml", nested_explicit_q),
+        "nested flow-mapping run: with explicit ? key",
     );
 }

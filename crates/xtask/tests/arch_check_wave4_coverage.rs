@@ -2961,7 +2961,7 @@ pub fn r58_p2_3_break_in_if_and_match_header() {
     write_file(
         iso_tmp.path(),
         "tools/ucc-safety-contract/src/lib.rs",
-        "pub const Q: char = '\"';\npub const P: &str = \"specs\\x2fhardware\";\n",
+        "pub const Q: char = '\"';\npub const BQ: u8 = b'\"';\npub const P: &str = \"specs\\x2fhardware\";\n",
     );
     let iso_rep = check_safety_contract_isolation(iso_tmp.path());
     assert!(
@@ -2984,12 +2984,13 @@ pub fn r58_p2_3_break_in_if_and_match_header() {
 pub enum SafetySource { KernelDoc }
 pub struct SafetyInvariant { pub citation: &'static str }
 pub const INV: SafetyInvariant = SafetyInvariant { citation: "DOC-1" };
-pub fn f_hrtb(citation: &str) -> Foo<u8, for<'a> fn(&'a str)> { citation }
+pub fn f_hrtb(citation: &str) -> Foo<Item = for<'a> fn(&'a str)> { citation }
 pub struct S_hrtb<T: Trait<Item = for<'a> fn(&'a str)>> { citation: &'static str, _t: T }
 pub fn f_const_lt(citation: &str) -> Foo<{ 1 }, { 1 < 2 }> { citation }
 pub struct S_const_lt<const A: bool = { 1 < 2 }> { citation: String }
-pub fn f_pat_const_lt(x: Out) {
+pub fn f_pat_const_lt(x: Out, y: Foo<{ 1 < 2 }>) {
     let <T as Trait<Assoc = [u8; (1 < 2 && 3 < 4) as usize]>>::Out { citation } = x;
+    let Foo<{ 1 < 2 }> { citation } = y;
     let _ = citation;
 }
 pub fn f_where_macro(citation: &str) -> &str where id! { () }: Copy { citation }
@@ -3000,5 +3001,174 @@ pub fn f_where_macro(citation: &str) -> &str where id! { () }: Copy { citation }
         cit_rep.passed && cit_rep.violations.is_empty(),
         "R3-58-P2-1/P2-2/P3-1: valid HRTB, const-generic `<`, and macro in where must not false-positive: {:?}",
         cit_rep.violations
+    );
+}
+
+#[test]
+fn round59_clock_safety_contract_and_toml_regressions() {
+    // 1. Clock hygiene R2-59-P1-1, P1-2, P1-3, P2-1, P2-2 (7 violations) + P1-4 (0 FP)
+    let tmp = TempDir::new().expect("tempdir");
+    write_file(
+        tmp.path(),
+        "crates/uccd/src/r59_clock.rs",
+        r#"
+use std::time::Instant;
+
+struct S { f: () }
+trait T {}
+impl T for S {}
+
+pub fn r59_p1_1_break_if_and_match(flag: bool) {
+    let c1 = loop {
+        break if flag { RealClock } else { RealClock };
+    };
+    let _ = c1.now();
+    let c2 = 'blk: {
+        break 'blk match flag {
+            true => RealClock,
+            false => RealClock,
+        };
+    };
+    let _ = c2.now();
+}
+
+pub fn r59_p1_2_for_macro_and_and_header(a: bool, b: bool) {
+    let c = loop {
+        let _ = stringify!(for x in y);
+        while a && b {
+            break;
+        }
+        let _ = S { f: break RealClock };
+    };
+    let _ = c.now();
+}
+
+pub fn r59_p1_3_impl_for_inside_loop() {
+    let c = loop {
+        trait LocalT {}
+        struct LocalS { f: () }
+        impl LocalT for LocalS {}
+        let _ = LocalS { f: break RealClock };
+    };
+    let _ = c.now();
+}
+
+pub fn r59_p2_1_labeled_break_in_for_iter() {
+    let c = 'a: loop {
+        for _ in 0..break 'a RealClock::default() {
+            let _ = 0;
+        }
+    };
+    let _ = c.now();
+}
+
+pub fn r59_p2_2_if_tuple_destructure(flag: bool) {
+    match if flag { (RealClock, 0) } else { (RealClock, 1) } {
+        (c, _) => {
+            let _ = c.now();
+        }
+    }
+    let (c2, _) = if flag { (RealClock, 0) } else { (RealClock, 1) };
+    let _ = c2.now();
+}
+
+pub fn r59_p1_4_benign_discarded_real_clock_in_block_tuple(mock: MockClock) {
+    ({
+        let _ = RealClock;
+        mock
+    }, 0)
+        .0
+        .now();
+}
+"#,
+    );
+    let rep = check_clock_hygiene(tmp.path());
+    assert!(
+        !rep.passed && rep.violations.len() == 7,
+        "R2-59: expected exactly 7 clock violations (0 FP on P1-4), got {}: {:?}",
+        rep.violations.len(),
+        rep.violations
+    );
+
+    // 2. Safety contract R3-59-P1-1 (HRTB bypass caught), P2-1 (sibling struct pattern 0 FP),
+    //    P2-2 (Option<&str> private field & 2nd param 0 FP), P3-1 (macro in struct where 0 FP)
+    let cit_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        cit_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"
+pub enum SafetySource { Datasheet }
+pub struct SafetyInvariant {
+    pub source: SafetySource,
+    pub citation: &'static str,
+}
+pub const OK_INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::Datasheet,
+    citation: "DOC-59",
+};
+pub struct Outer { pub a: u8 }
+struct Helper {
+    citation: Option<&'static str>,
+}
+fn log_entry(id: u32, citation: Option<&str>) {
+    let _ = (id, citation);
+}
+struct WithMacroWhere<T>
+where
+    my_ty! { T }: Sized,
+{
+    citation: String,
+    _t: T,
+}
+pub fn destructure_pair(outer: Outer, inv: SafetyInvariant) -> &'static str {
+    let (Outer { a: _ }, SafetyInvariant { citation }) = (outer, inv);
+    citation
+}
+fn take_with_hrtb(_: for<'a> fn(&'a str), inv: SafetyInvariant) -> SafetyInvariant {
+    inv
+}
+pub fn bypass_hrtb(citation: &'static str) -> SafetyInvariant {
+    take_with_hrtb(
+        (|_| {}) as for<'a> fn(&'a str),
+        SafetyInvariant { source: SafetySource::Datasheet, citation },
+    )
+}
+"#,
+    );
+    let cit_rep = check_safety_contract_citations(cit_tmp.path());
+    assert!(
+        !cit_rep.passed && cit_rep.violations.len() == 1,
+        "R3-59: expected exactly 1 violation (bypass_hrtb) and 0 FPs, got {}: {:?}",
+        cit_rep.violations.len(),
+        cit_rep.violations
+    );
+
+    // 3. R4-59-P3-4: malformed header / empty LHS in safety-contract manifest checkers must not FP
+    let ws_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        ws_tmp.path(),
+        "tools/Cargo.toml",
+        "[workspace]\nmembers = [\"ucc-safety-contract\"]\n[workspace.dependencies]\n= \"x\"\n[]\nworkspace.dependencies = \"y\"\n",
+    );
+    write_file(
+        ws_tmp.path(),
+        "tools/ucc-safety-contract/Cargo.toml",
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"1.2.0\"\n[dependencies]\n= \"x\"\n",
+    );
+    write_file(
+        ws_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        "pub fn ok() {}\n",
+    );
+    let ws_rep = check_safety_contract_isolation(ws_tmp.path());
+    assert!(
+        ws_rep.passed && ws_rep.violations.is_empty(),
+        "R4-59-P3-4: malformed header/empty LHS in workspace/safety-contract manifests must not FP: {:?}",
+        ws_rep.violations
+    );
+    let sc_v = check_safety_contract_manifest_content("[dependencies]\n= \"x\"\n");
+    assert!(
+        sc_v.is_empty(),
+        "R4-59-P3-4: malformed empty LHS under [dependencies] must not FP: {sc_v:?}"
     );
 }

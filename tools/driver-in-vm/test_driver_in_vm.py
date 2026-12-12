@@ -12,6 +12,7 @@ import pathlib
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 
 def _load_runner():
@@ -1104,8 +1105,6 @@ class CausalVmRestoreTests(unittest.TestCase):
 
     def test_open_parent_dir_nofollow_nested_mkdir_and_symlink_race(self):
         """R8-55-P3-1 / R9-55-P3-1 / R9-55-P3-2 / R9-55-P3-3 coverage."""
-        import os
-        import unittest.mock
 
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
@@ -1172,7 +1171,7 @@ class CausalVmRestoreTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "fdopen failed"):
                     RUNNER._write_report_atomic(out_path, "{}")
             self.assertEqual(len(opened_fds), 1)
-            self.assertIn(opened_fds[0], closed_fds)
+            self.assertEqual(closed_fds.count(opened_fds[0]), 1)
             with self.assertRaises(OSError) as cm:
                 os.fstat(opened_fds[0])
             self.assertEqual(cm.exception.errno, errno.EBADF)

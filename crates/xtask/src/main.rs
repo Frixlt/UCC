@@ -2544,11 +2544,14 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Some((segs, is_arr)) = xtask::parse_toml_table_header(trimmed) {
-                    in_workspace_pkg = !is_arr
-                        && segs.len() == 2
-                        && segs[0] == "workspace"
-                        && segs[1] == "package";
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    in_workspace_pkg =
+                        xtask::parse_toml_table_header(trimmed).is_some_and(|(segs, is_arr)| {
+                            !is_arr
+                                && segs.len() == 2
+                                && segs[0] == "workspace"
+                                && segs[1] == "package"
+                        });
                     continue;
                 }
                 if in_workspace_pkg {
@@ -2999,11 +3002,14 @@ fn rewrite_manifest_version(
                 if was_ml || trimmed.is_empty() {
                     continue;
                 }
-                if let Some((segs, is_arr)) = xtask::parse_toml_table_header(trimmed) {
-                    in_workspace_pkg = !is_arr
-                        && segs.len() == 2
-                        && segs[0] == "workspace"
-                        && segs[1] == "package";
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    in_workspace_pkg =
+                        xtask::parse_toml_table_header(trimmed).is_some_and(|(segs, is_arr)| {
+                            !is_arr
+                                && segs.len() == 2
+                                && segs[0] == "workspace"
+                                && segs[1] == "package"
+                        });
                     continue;
                 }
                 if in_workspace_pkg {
@@ -5127,6 +5133,89 @@ mod tests {
         assert_eq!(
             parse_manifest_version(ManifestKind::Pkgbuild, midword_brace).unwrap(),
             "1.2.0"
+        );
+    }
+
+    #[test]
+    fn round59_bash_tracker_herestring_arith_boundaries_delim_and_malformed_cargo_header() {
+        // R1-59-P1-1: here-string `<<<` must not be parsed as heredoc `<<`
+        let hs = "read -r _x <<< \"hello\"\npkgver=1.2.0\npkgrel=1\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, hs).expect("here-string"),
+            "1.2.0"
+        );
+
+        // R1-59-P2-1: `{}.bak`, `foo{}`, `{#foo`, and `}>/dev/null` brace word boundaries
+        let brace_bak = "build() {\n  find . -exec mv {} {}.bak \\;\n}\npkgver=1.2.0\npkgrel=1\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, brace_bak).expect("{}.bak"),
+            "1.2.0"
+        );
+        let brace_foo = "pkgver=1.2.0\nbuild() {\n  echo foo{}\n  pkgver=0.0.0\n}\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, brace_foo).expect("foo{}"),
+            "1.2.0"
+        );
+        let brace_redir = "{\n  echo hi\n}>/dev/null\npkgver=1.2.0\npkgrel=1\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, brace_redir).expect("}>/dev/null"),
+            "1.2.0"
+        );
+        let brace_hash = "echo {#foo\npkgver=1.2.0\npkgrel=1\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, brace_hash).expect("{#foo"),
+            "1.2.0"
+        );
+
+        // R1-59-P2-2: arithmetic `<<` inside `$((...))` and `((...))`
+        let arith = "_mask=$((1 << 4))\n(( _mask <<= 1 ))\npkgver=1.2.0\npkgrel=1\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, arith).expect("arithmetic <<"),
+            "1.2.0"
+        );
+
+        // R1-59-P2-3: multiline quote on same line as `<<'EOF'` must close before heredoc body
+        let ml_hd = "cat <<'EOF'; _msg=\"hello\nworld\"\npkgver=0.0.0\nEOF\npkgver=1.2.0\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, ml_hd).expect("multiline quote heredoc"),
+            "1.2.0"
+        );
+
+        // R1-59-P3-1: empty quoted delim `<<''`, mid-word `#` in `<<EOF#1`, double-quoted `"\EOF"`
+        let empty_hd = "pkgver=1.2.0\ncat <<''\npkgver=0.0.0\n\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, empty_hd).expect("empty quoted delim"),
+            "1.2.0"
+        );
+        let hash_hd = "cat <<EOF#1\nhi\nEOF#1\npkgver=1.2.0\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, hash_hd).expect("hash in delim"),
+            "1.2.0"
+        );
+        let dq_bs_hd = "cat <<\"\\EOF\"\nhi\n\\EOF\npkgver=1.2.0\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, dq_bs_hd).expect("dq backslash delim"),
+            "1.2.0"
+        );
+
+        // R8-59-OBS-2: `version_changed == false` must still validate `pkgrel=` RHS strictly
+        let unchanged_bad_pkgrel = "pkgver=1.2.0\npkgrel=1; id\n";
+        assert!(
+            rewrite_manifest_version(ManifestKind::Pkgbuild, unchanged_bad_pkgrel, "1.2.0")
+                .is_err(),
+            "unchanged version must still reject shell metacharacters in pkgrel"
+        );
+        assert!(
+            rewrite_manifest_version(ManifestKind::KernelPkgbuild, unchanged_bad_pkgrel, "1.2.0")
+                .is_err(),
+            "unchanged version must still reject shell metacharacters in kernel pkgrel"
+        );
+
+        // R4-59-P3-5: malformed Cargo.toml header after [workspace.package] leaves the section
+        let malformed_cargo = "[workspace.package]\n[]\nversion = \"9.9.9\"\n";
+        assert!(
+            parse_manifest_version(ManifestKind::CargoToml, malformed_cargo).is_err(),
+            "malformed [] header must exit [workspace.package]"
         );
     }
 }

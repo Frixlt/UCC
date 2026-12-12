@@ -3493,9 +3493,12 @@ fn expand_toml_value(
                 let entry = inner[start..i].trim();
                 if !entry.is_empty() {
                     if let Some((k, v)) = split_toml_top_level_eq(entry) {
-                        let mut full = prefix.to_vec();
-                        full.extend(split_toml_key_path(k.trim()));
-                        expand_toml_value(&full, v, out, depth + 1);
+                        let k_segs = split_toml_key_path(k.trim());
+                        if !k_segs.is_empty() {
+                            let mut full = prefix.to_vec();
+                            full.extend(k_segs);
+                            expand_toml_value(&full, v, out, depth + 1);
+                        }
                     }
                 }
                 start = i + 1;
@@ -3524,18 +3527,31 @@ fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
             if trimmed.is_empty() {
                 return;
             }
-            if trimmed.starts_with("[[") && trimmed.ends_with("]]") {
-                *section = split_toml_key_path(trimmed[2..trimmed.len() - 2].trim());
+            if trimmed.starts_with("[[") && trimmed.ends_with("]]") && trimmed.len() >= 4 {
+                let segs = split_toml_key_path(trimmed[2..trimmed.len() - 2].trim());
+                *section = if segs.is_empty() {
+                    vec!["[invalid]".to_string()]
+                } else {
+                    segs
+                };
                 return;
             }
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                *section = split_toml_key_path(trimmed[1..trimmed.len() - 1].trim());
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+                let segs = split_toml_key_path(trimmed[1..trimmed.len() - 1].trim());
+                *section = if segs.is_empty() {
+                    vec!["[invalid]".to_string()]
+                } else {
+                    segs
+                };
                 return;
             }
             if let Some((k, v)) = split_toml_top_level_eq(trimmed) {
-                let mut full = section.clone();
-                full.extend(split_toml_key_path(k.trim()));
-                expand_toml_value(&full, v, out, 0);
+                let k_segs = split_toml_key_path(k.trim());
+                if !k_segs.is_empty() {
+                    let mut full = section.clone();
+                    full.extend(k_segs);
+                    expand_toml_value(&full, v, out, 0);
+                }
             }
         };
 

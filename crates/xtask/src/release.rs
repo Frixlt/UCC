@@ -654,6 +654,7 @@ pub struct BashBraceTracker {
     in_ansi_sq: bool,
     in_dq: bool,
     param_stack: Vec<BashParamFrame>,
+    arith_parens: Vec<usize>,
     heredoc_active: std::collections::VecDeque<(String, bool)>,
     heredoc_pending: std::collections::VecDeque<(String, bool)>,
     in_line_continuation: bool,
@@ -666,6 +667,7 @@ impl BashBraceTracker {
             && !self.in_ansi_sq
             && !self.in_dq
             && self.param_stack.is_empty()
+            && self.arith_parens.is_empty()
             && self.heredoc_active.is_empty()
             && self.heredoc_pending.is_empty()
             && !self.in_line_continuation
@@ -675,15 +677,12 @@ impl BashBraceTracker {
         if prev_escaped {
             return false;
         }
-        let prev_ok = idx == 0
-            || matches!(
-                b[idx - 1],
-                b' ' | b'\t' | b';' | b'(' | b')' | b'&' | b'|' | b'{' | b'}'
-            );
+        let prev_ok =
+            idx == 0 || matches!(b[idx - 1], b' ' | b'\t' | b';' | b'(' | b')' | b'&' | b'|');
         let next_ok = idx + 1 >= b.len()
             || matches!(
                 b[idx + 1],
-                b' ' | b'\t' | b';' | b'(' | b')' | b'&' | b'|' | b'{' | b'}' | b'#'
+                b' ' | b'\t' | b';' | b'(' | b')' | b'&' | b'|' | b'<' | b'>'
             );
         prev_ok && next_ok
     }
@@ -706,6 +705,7 @@ impl BashBraceTracker {
         let mut delim = String::new();
         let mut in_s = false;
         let mut in_d = false;
+        let mut saw_quote = false;
         while bi < b.len() {
             let cb = b[bi];
             if in_s {
@@ -718,7 +718,10 @@ impl BashBraceTracker {
                 delim.push(ch);
                 bi += ch.len_utf8();
             } else if in_d {
-                if cb == b'\\' && bi + 1 < b.len() {
+                if cb == b'\\'
+                    && bi + 1 < b.len()
+                    && matches!(b[bi + 1], b'$' | b'`' | b'"' | b'\\')
+                {
                     let next_ch = line[bi + 1..].chars().next()?;
                     delim.push(next_ch);
                     bi += 1 + next_ch.len_utf8();
@@ -735,8 +738,9 @@ impl BashBraceTracker {
             } else {
                 if matches!(
                     cb,
-                    b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'#'
-                ) {
+                    b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+                ) || (cb == b'#' && delim.is_empty() && !saw_quote)
+                {
                     break;
                 }
                 if cb == b'\\' && bi + 1 < b.len() {
@@ -747,11 +751,13 @@ impl BashBraceTracker {
                 }
                 if cb == b'\'' {
                     in_s = true;
+                    saw_quote = true;
                     bi += 1;
                     continue;
                 }
                 if cb == b'"' {
                     in_d = true;
+                    saw_quote = true;
                     bi += 1;
                     continue;
                 }
@@ -760,7 +766,7 @@ impl BashBraceTracker {
                 bi += ch.len_utf8();
             }
         }
-        if delim.is_empty() {
+        if (delim.is_empty() && !saw_quote) || in_s || in_d {
             None
         } else {
             Some((delim, strip_tabs, bi))
@@ -1008,6 +1014,14 @@ impl BashBraceTracker {
                     prev_escaped = false;
                     continue;
                 }
+                b'$' if bi + 2 < b.len() && b[bi + 1] == b'(' && b[bi + 2] == b'(' => {
+                    if self.arith_parens.len() < 64 {
+                        self.arith_parens.push(0);
+                    }
+                    bi += 3;
+                    prev_escaped = false;
+                    continue;
+                }
                 b'$' if bi + 1 < b.len() && b[bi + 1] == b'{' => {
                     if self.param_stack.len() < 64 {
                         self.param_stack.push(BashParamFrame {
@@ -1019,7 +1033,44 @@ impl BashBraceTracker {
                     prev_escaped = false;
                     continue;
                 }
-                b'<' if bi + 1 < b.len() && b[bi + 1] == b'<' && b.get(bi + 2) != Some(&b'<') => {
+                b'(' if !self.arith_parens.is_empty() => {
+                    if let Some(top) = self.arith_parens.last_mut() {
+                        *top += 1;
+                    }
+                }
+                b'(' if !prev_escaped && bi + 1 < b.len() && b[bi + 1] == b'(' => {
+                    if self.arith_parens.len() < 64 {
+                        self.arith_parens.push(0);
+                    }
+                    bi += 2;
+                    prev_escaped = false;
+                    continue;
+                }
+                b')' if !self.arith_parens.is_empty() => {
+                    if let Some(top) = self.arith_parens.last_mut() {
+                        if *top > 0 {
+                            *top -= 1;
+                        } else if bi + 1 < b.len() && b[bi + 1] == b')' {
+                            self.arith_parens.pop();
+                            bi += 2;
+                            prev_escaped = false;
+                            continue;
+                        }
+                    }
+                }
+                b'<' if bi + 2 < b.len() && b[bi + 1] == b'<' && b[bi + 2] == b'<' => {
+                    while bi < b.len() && b[bi] == b'<' {
+                        bi += 1;
+                    }
+                    prev_escaped = false;
+                    continue;
+                }
+                b'<' if self.arith_parens.is_empty()
+                    && (bi == 0 || b[bi - 1] != b'<')
+                    && bi + 1 < b.len()
+                    && b[bi + 1] == b'<'
+                    && b.get(bi + 2) != Some(&b'<') =>
+                {
                     if let Some((delim, strip_tabs, next_bi)) =
                         Self::parse_heredoc_delim(line, bi + 2)
                     {
@@ -1029,10 +1080,14 @@ impl BashBraceTracker {
                         continue;
                     }
                 }
-                b'{' if Self::is_brace_word_boundary(b, bi, prev_escaped) => {
+                b'{' if self.arith_parens.is_empty()
+                    && Self::is_brace_word_boundary(b, bi, prev_escaped) =>
+                {
                     self.brace_depth += 1;
                 }
-                b'}' if Self::is_brace_word_boundary(b, bi, prev_escaped) => {
+                b'}' if self.arith_parens.is_empty()
+                    && Self::is_brace_word_boundary(b, bi, prev_escaped) =>
+                {
                     self.brace_depth = self.brace_depth.saturating_sub(1);
                 }
                 _ => {}
@@ -1041,7 +1096,14 @@ impl BashBraceTracker {
             bi += 1;
         }
         self.in_line_continuation = next_line_continuation;
-        if !self.in_line_continuation && !self.heredoc_pending.is_empty() {
+        if !self.in_line_continuation
+            && !self.in_sq
+            && !self.in_ansi_sq
+            && !self.in_dq
+            && self.param_stack.is_empty()
+            && self.arith_parens.is_empty()
+            && !self.heredoc_pending.is_empty()
+        {
             self.heredoc_active.append(&mut self.heredoc_pending);
         }
     }

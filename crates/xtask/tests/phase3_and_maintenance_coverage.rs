@@ -2997,3 +2997,61 @@ fn round57_toml_scanner_and_key_segments_regressions() {
         rep_bs.tools_workspace_hygiene.violations
     );
 }
+
+#[test]
+fn round59_malformed_toml_headers_and_empty_lhs_regressions() {
+    // R8-59-P3-2: crate_inherits_workspace_lints & collect_crate_root_targets_with_statements
+    // under tools_workspace_hygiene with malformed headers and empty LHS keys.
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("tools/member-a/src")).unwrap();
+    fs::write(
+        root.join("tools/Cargo.toml"),
+        "[workspace]\nmembers = [\"member-a\"]\n\n[workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/clippy.toml"),
+        "disallowed-types = [\n  { path = \"std::sync::Mutex\", reason = \"use parking_lot\" },\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/member-a/Cargo.toml"),
+        "[package]\nname = \"member-a\"\nversion = \"1.2.0\"\nedition = \"2021\"\n\n[bad..section]\nlints.workspace = true\n[[bin]]\n= \"bad\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/member-a/src/lib.rs"),
+        "#![forbid(unsafe_code)]\npub fn ok() {}\n",
+    )
+    .unwrap();
+    let rep = run_phase3_check(root).tools_workspace_hygiene;
+    assert!(
+        !rep.passed
+            && rep
+                .violations
+                .iter()
+                .any(|v| v.contains("missing `[lints]` `workspace = true`")),
+        "R8-59-P3-2: lints.workspace = true under [bad..section] must NOT satisfy inheritance: {:?}",
+        rep.violations
+    );
+
+    // R4-59-P3-5: verify_workspace_msrv_and_members rejects malformed headers and empty LHS keys
+    let msrv_tmp = TempDir::new().expect("tempdir");
+    fs::create_dir_all(msrv_tmp.path().join("crates/m")).unwrap();
+    fs::write(
+        msrv_tmp.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/m\"]\n[workspace.package]\nrust-version = \"1.89\"\n",
+    )
+    .unwrap();
+    fs::write(
+        msrv_tmp.path().join("crates/m/Cargo.toml"),
+        "[package]\n[]\nrust-version.workspace = true\n[package.rust-version.workspace]\n= true\n",
+    )
+    .unwrap();
+    let msrv_res = xtask::verify_workspace_msrv_and_members(msrv_tmp.path(), "Cargo.toml");
+    assert!(
+        msrv_res.is_err(),
+        "R4-59-P3-5: malformed [] header or empty LHS must not satisfy MSRV inheritance: {msrv_res:?}"
+    );
+}

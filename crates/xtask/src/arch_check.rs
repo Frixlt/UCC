@@ -1690,11 +1690,12 @@ fn extract_block_break_exprs<'a>(
                                     let nxt = skip_ws(bytes, kw_end);
                                     (nxt < len && bytes[nxt] == b'{').then_some(nxt)
                                 } else if matches!(kw, "while" | "for") {
-                                    let (hdr_end, found) = find_header_expr_end_with_pat(
+                                    let (hdr_end, found) = find_header_expr_end_full(
                                         inner,
                                         kw_end,
-                                        true,
                                         false,
+                                        true,
+                                        true,
                                         kw == "for",
                                     );
                                     if found && kw == "for" {
@@ -1743,9 +1744,12 @@ fn extract_block_break_exprs<'a>(
                                 continue;
                             }
                         }
-                    } else if w != "for" || bytes.get(skip_ws(bytes, w_end)) != Some(&b'<') {
+                    } else if w != "for"
+                        || (bytes.get(skip_ws(bytes, w_end)) != Some(&b'<')
+                            && !header_has_keyword(inner, i, "impl"))
+                    {
                         let (hdr_end, found) =
-                            find_header_expr_end_with_pat(inner, w_end, true, false, w == "for");
+                            find_header_expr_end_full(inner, w_end, false, true, true, w == "for");
                         if found {
                             // Recursively scan the `while`/`for` header expression itself in case
                             // it contains an unlabeled `break` targeting the outer loop, then skip body.
@@ -1816,9 +1820,10 @@ fn extract_block_break_exprs<'a>(
                                     if pd == 0
                                         && kd == 0
                                         && bd == 0
-                                        && (header_has_keyword(inner, j, "if")
-                                            || header_has_keyword(inner, j, "match")
-                                            || header_has_keyword(inner, j, "while"))
+                                        && (header_has_keyword_before(inner, j, i, "if")
+                                            || header_has_keyword_before(inner, j, i, "match")
+                                            || header_has_keyword_before(inner, j, i, "while")
+                                            || header_has_keyword_before(inner, j, i, "for"))
                                     {
                                         break;
                                     }
@@ -1970,6 +1975,111 @@ fn unwrap_grouping_parens_and_block_branches_inner<'a>(
                 if !tail.is_empty() {
                     cur = tail;
                     continue;
+                }
+            }
+        }
+        if cur.starts_with("if") && cur.len() > 2 && is_ident_boundary_right(cur, 2) {
+            let rb = cur.as_bytes();
+            let mut cursor = 2usize;
+            let mut branches: Vec<&'a str> = Vec::new();
+            loop {
+                let (open, found_brace) = find_header_expr_end(cur, cursor, false, false);
+                if !found_brace {
+                    break;
+                }
+                let Some(c) = find_matching_close_brace(rb, open) else {
+                    break;
+                };
+                branches.push(&cur[open..=c]);
+                let after_branch = skip_ws(rb, c + 1);
+                if after_branch >= rb.len()
+                    || !is_ident_start(rb[after_branch])
+                    || is_raw_ident_prefix(cur, after_branch)
+                {
+                    break;
+                }
+                let Some((w, w_end)) = read_ident(rb, after_branch) else {
+                    break;
+                };
+                if w != "else" || !is_ident_boundary_right(cur, w_end) {
+                    break;
+                }
+                let after_else = skip_ws(rb, w_end);
+                if after_else < rb.len() && rb[after_else] == b'{' {
+                    if let Some(ec) = find_matching_close_brace(rb, after_else) {
+                        branches.push(&cur[after_else..=ec]);
+                    }
+                    break;
+                } else if after_else < rb.len()
+                    && is_ident_start(rb[after_else])
+                    && !is_raw_ident_prefix(cur, after_else)
+                {
+                    if let Some((w2, w2_end)) = read_ident(rb, after_else) {
+                        if w2 == "if" && is_ident_boundary_right(cur, w2_end) {
+                            cursor = w2_end;
+                            continue;
+                        }
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if !branches.is_empty() {
+                for br in branches {
+                    unwrap_grouping_parens_and_block_branches_inner(br, depth + 1, out);
+                }
+                return;
+            }
+        }
+        if cur.starts_with("match")
+            && cur.len() > 5
+            && is_ident_boundary_right(cur, 5)
+            && cur.ends_with('}')
+        {
+            let (end_pos, found_brace) = find_header_expr_end(cur, 5, false, false);
+            if found_brace && end_pos + 1 < cur.len() {
+                let body = &cur[end_pos + 1..cur.len() - 1];
+                let bb = body.as_bytes();
+                let mut bi = 0usize;
+                let mut apd = 0usize;
+                let mut abd = 0usize;
+                let mut akd = 0usize;
+                let mut arms: Vec<&'a str> = Vec::new();
+                while bi < bb.len() {
+                    let b = bb[bi];
+                    if apd == 0
+                        && abd == 0
+                        && akd == 0
+                        && b == b'='
+                        && bi + 1 < bb.len()
+                        && bb[bi + 1] == b'>'
+                    {
+                        let expr_start = bi + 2;
+                        let (expr_end, next_arm) = find_match_arm_body_end(body, expr_start);
+                        let arm_expr = body[expr_start..expr_end].trim();
+                        if !arm_expr.is_empty() {
+                            arms.push(arm_expr);
+                        }
+                        bi = next_arm;
+                        continue;
+                    }
+                    match b {
+                        b'(' => apd += 1,
+                        b')' => apd = apd.saturating_sub(1),
+                        b'[' => akd += 1,
+                        b']' => akd = akd.saturating_sub(1),
+                        b'{' => abd += 1,
+                        b'}' => abd = abd.saturating_sub(1),
+                        _ => {}
+                    }
+                    bi += 1;
+                }
+                if !arms.is_empty() {
+                    for arm in arms {
+                        unwrap_grouping_parens_and_block_branches_inner(arm, depth + 1, out);
+                    }
+                    return;
                 }
             }
         }
@@ -2627,7 +2737,6 @@ fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize)
     let mut unmatched_braces = 0usize;
     let mut checked = 0usize;
     let mut proj_ends: Vec<usize> = Vec::new();
-    let mut cur_start = match_pos;
     let mut cur_end = match_end;
 
     while scan > min_scan && checked < 16 {
@@ -2765,15 +2874,25 @@ fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize)
                     let slice = &code[expr_start..pe];
                     let projs = unwrap_tuple_projection_all(slice, 0);
                     if !projs.is_empty() {
+                        let slice_ptr = slice.as_ptr() as usize;
                         let matched = projs.iter().any(|(elem, _)| {
-                            let elem_start =
-                                expr_start + (elem.as_ptr() as usize - slice.as_ptr() as usize);
-                            let elem_end = elem_start + elem.len();
-                            elem_start <= cur_start && cur_end <= elem_end
+                            unwrap_rhs_wrappers_and_refs_all(elem)
+                                .into_iter()
+                                .any(|(leaf, _)| {
+                                    let leaf_ptr = leaf.as_ptr() as usize;
+                                    if leaf_ptr >= slice_ptr
+                                        && leaf_ptr + leaf.len() <= slice_ptr + slice.len()
+                                    {
+                                        let leaf_start = expr_start + (leaf_ptr - slice_ptr);
+                                        let leaf_end = leaf_start + leaf.len();
+                                        leaf_start <= match_pos && match_end <= leaf_end
+                                    } else {
+                                        false
+                                    }
+                                })
                         });
                         if matched {
                             proj_ends.push(pe);
-                            cur_start = expr_start;
                             cur_end = pe;
                         } else {
                             // An enclosing projected tuple discarded our expression; preserve
@@ -3052,6 +3171,24 @@ fn find_header_expr_end_with_pat(
     stop_at_semi: bool,
     start_in_pat: bool,
 ) -> (usize, bool) {
+    find_header_expr_end_full(
+        code,
+        start,
+        cond_let,
+        cond_let || !stop_at_semi,
+        stop_at_semi,
+        start_in_pat,
+    )
+}
+
+fn find_header_expr_end_full(
+    code: &str,
+    start: usize,
+    cond_let: bool,
+    stop_at_header_brace: bool,
+    stop_at_semi: bool,
+    start_in_pat: bool,
+) -> (usize, bool) {
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut cur = start;
@@ -3192,7 +3329,7 @@ fn find_header_expr_end_with_pat(
                 };
                 if is_inner_block {
                     bd = 1;
-                } else if cond_let || !stop_at_semi {
+                } else if stop_at_header_brace {
                     return (cur, true);
                 } else {
                     bd = 1;
@@ -8420,7 +8557,12 @@ fn parse_workspace_array_from_toml(content: &str, key: &str) -> Vec<String> {
             if stmt.starts_with("[[") && stmt.ends_with("]]") {
                 section = vec!["[[".to_string()];
             } else {
-                section = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+                let parsed = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+                section = if parsed.is_empty() {
+                    vec!["[invalid]".to_string()]
+                } else {
+                    parsed
+                };
             }
             continue;
         }
@@ -8978,7 +9120,12 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
                 if stmt.starts_with("[[") && stmt.ends_with("]]") {
                     section = vec!["[[".to_string()];
                 } else {
-                    section = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+                    let parsed = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+                    section = if parsed.is_empty() {
+                        vec!["[invalid]".to_string()]
+                    } else {
+                        parsed
+                    };
                 }
                 continue;
             }
@@ -12822,14 +12969,22 @@ fn check_tools_workspace_manifest_for_safety_contract(content: &str) -> Vec<Stri
                     "tools/Cargo.toml:{line_no}: `[patch]`/`[replace]` section `{line}` is forbidden in tools workspace"
                 ));
             }
-            current_section_segs = segs;
+            current_section_segs = if segs.is_empty() {
+                vec!["[invalid]".to_string()]
+            } else {
+                segs
+            };
             continue;
         }
         let Some((lhs, _)) = split_once_outside_quotes(&line, '=') else {
             continue;
         };
+        let lhs_segs = split_toml_key_segments(lhs);
+        if lhs_segs.is_empty() {
+            continue;
+        }
         let mut full_segs = current_section_segs.clone();
-        full_segs.extend(split_toml_key_segments(lhs));
+        full_segs.extend(lhs_segs);
         if full_segs
             .first()
             .is_some_and(|s| s == "patch" || s == "replace")
@@ -12892,7 +13047,11 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
                 ));
             }
             in_deps_section = key_segments_reference_deps(&segs);
-            current_section_segs = segs.clone();
+            current_section_segs = if segs.is_empty() {
+                vec!["[invalid]".to_string()]
+            } else {
+                segs.clone()
+            };
             for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
                 if section.contains(forbidden) || segs.iter().any(|s| s.contains(forbidden)) {
                     violations.push(format!(
@@ -12977,6 +13136,9 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
 
         // Determine the dependency name from section or LHS segments (supporting `serde.workspace = true`
         // and `[dependencies.serde]`).
+        if lhs_segs.is_empty() {
+            continue;
+        }
         let mut full_segs = current_section_segs.clone();
         full_segs.extend(lhs_segs.iter().cloned());
         if let Some(dep_idx) = full_segs.iter().position(|s| is_dep_table_key(s)) {
@@ -14068,7 +14230,9 @@ fn has_matching_lt_backward(prod_masked: &str, bytes: &[u8], gt_pos: usize) -> b
             }
             b';' if pd == 0 && kd == 0 && bd == 0 => return false,
             b'>' if pd == 0 && kd == 0 && bd == 0 => {
-                if s >= 2 && (bytes[s - 2] == b'-' || bytes[s - 2] == b'=') {
+                if s >= 2 && bytes[s - 2] == b'=' {
+                    return false;
+                } else if s >= 2 && bytes[s - 2] == b'-' {
                     s -= 2;
                 } else {
                     depth += 1;
@@ -14110,6 +14274,15 @@ fn has_matching_lt_backward(prod_masked: &str, bytes: &[u8], gt_pos: usize) -> b
 }
 
 fn header_has_keyword(prod_masked: &str, delim_pos: usize, kw: &str) -> bool {
+    header_has_keyword_before(prod_masked, delim_pos, delim_pos, kw)
+}
+
+fn header_has_keyword_before(
+    prod_masked: &str,
+    delim_pos: usize,
+    max_kw_pos: usize,
+    kw: &str,
+) -> bool {
     let bytes = prod_masked.as_bytes();
     let mut i = delim_pos;
     let allow_header_blocks = matches!(kw, "if" | "match" | "while" | "for");
@@ -14181,6 +14354,19 @@ fn header_has_keyword(prod_masked: &str, delim_pos: usize, kw: &str) -> bool {
                 }
                 break;
             }
+            if b == b'}' && !allow_header_blocks {
+                if let Some(open_brace) = find_enclosing_brace(bytes, i - 1) {
+                    let mut pb = open_brace;
+                    while pb > 0 && bytes[pb - 1].is_ascii_whitespace() {
+                        pb -= 1;
+                    }
+                    if pb > 0 && bytes[pb - 1] == b'!' {
+                        i = open_brace;
+                        continue;
+                    }
+                }
+                break;
+            }
             if matches!(b, b';' | b'{' | b'}') {
                 break;
             }
@@ -14189,7 +14375,8 @@ fn header_has_keyword(prod_masked: &str, delim_pos: usize, kw: &str) -> bool {
                 while i > 0 && is_ident_continue(bytes[i - 1]) {
                     i -= 1;
                 }
-                if !is_raw_ident_prefix(prod_masked, i)
+                if i < max_kw_pos
+                    && !is_raw_ident_prefix(prod_masked, i)
                     && is_ident_boundary_left(prod_masked, i)
                     && &prod_masked[i..end] == kw
                 {
@@ -14618,6 +14805,7 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
             let mut crossed_open_bracket = false;
             let mut open_parens = 0usize;
             let mut open_brackets = 0usize;
+            let mut saw_top_comma = false;
             while scan > 0 {
                 let b = bytes[scan - 1];
                 if b == b')' {
@@ -14684,6 +14872,55 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                     }
                     scan -= 1;
                 } else if p_depth == 0 && b_depth == 0 && c_depth == 0 && angle == 0 {
+                    if b == b',' {
+                        saw_top_comma = true;
+                        scan -= 1;
+                        continue;
+                    }
+                    if b == b'}' && saw_top_comma {
+                        if let Some(open_brace) = find_enclosing_brace(bytes, scan - 1) {
+                            let mut pb = open_brace;
+                            while pb > 0 && bytes[pb - 1].is_ascii_whitespace() {
+                                pb -= 1;
+                            }
+                            let is_pat_struct = if pb > 0 && bytes[pb - 1] == b'>' {
+                                true
+                            } else if pb > 0 && is_ident_continue(bytes[pb - 1]) {
+                                let wend = pb;
+                                while pb > 0 && is_ident_continue(bytes[pb - 1]) {
+                                    pb -= 1;
+                                }
+                                let pw = &prod_masked[pb..wend];
+                                is_raw_ident_prefix(prod_masked, pb)
+                                    || !matches!(
+                                        pw,
+                                        "if" | "else"
+                                            | "match"
+                                            | "loop"
+                                            | "while"
+                                            | "for"
+                                            | "unsafe"
+                                            | "async"
+                                            | "const"
+                                            | "try"
+                                            | "fn"
+                                            | "struct"
+                                            | "enum"
+                                            | "trait"
+                                            | "impl"
+                                            | "mod"
+                                            | "where"
+                                    )
+                            } else {
+                                false
+                            };
+                            if is_pat_struct {
+                                scan = open_brace;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
                     if matches!(b, b';' | b'{' | b'}' | b'=') {
                         break;
                     }
@@ -14788,7 +15025,9 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                         }
                         let word = &prod_masked[scan..end];
                         if !is_raw_ident_prefix(prod_masked, scan) {
-                            if matches!(word, "let" | "for") {
+                            if word == "let"
+                                || (word == "for" && bytes.get(skip_ws(bytes, end)) != Some(&b'<'))
+                            {
                                 return false;
                             }
                             if matches!(word, "if" | "while" | "match" | "return") {
@@ -15920,11 +16159,6 @@ fn scan_safety_contract_source_preprocessed(
         let is_explicit_type_rhs = is_colon
             && (prefix.ends_with(',') || prefix.ends_with('{'))
             && is_in_type_decl_or_fn_param_context(prod_masked, abs)
-            && (rhs.starts_with('&')
-                || rhs.starts_with("String")
-                || rhs.starts_with("std::string::String")
-                || rhs.starts_with("Cow<")
-                || rhs.starts_with("std::borrow::Cow<"))
             && is_citation_type_annotation(rhs, false);
         if (is_decl_site && is_citation_type_annotation(rhs, is_let_binding))
             || is_explicit_type_rhs
