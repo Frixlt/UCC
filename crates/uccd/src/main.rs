@@ -352,7 +352,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     };
 
     let mut pid_str = String::new();
-    if file.take(64).read_to_string(&mut pid_str).is_err() {
+    if (&file).take(64).read_to_string(&mut pid_str).is_err() {
         write_stderr_line("Failed to read PID file");
         return 1;
     }
@@ -365,6 +365,28 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     if pid_raw <= 1 {
         write_stderr_line(&format!(
             "Invalid PID ({pid_raw}); refusing to send signal to system processes."
+        ));
+        return 1;
+    }
+    let is_pid_file_unlocked = |mut f: std::fs::File| -> bool {
+        loop {
+            match Flock::lock(f, FlockArg::LockExclusiveNonblock) {
+                Ok(_guard) => return true,
+                Err((returned, Errno::EINTR)) => f = returned,
+                Err(_) => return false,
+            }
+        }
+    };
+    if pid_raw == std::process::id() as i32 {
+        if is_pid_file_unlocked(file) {
+            write_stderr_line(&format!(
+                "Stale unlocked PID file references current process (PID {pid_raw}); removing."
+            ));
+            remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
+            return 0;
+        }
+        write_stderr_line(&format!(
+            "PID file references current process (PID {pid_raw}); refusing to signal self."
         ));
         return 1;
     }
@@ -408,6 +430,18 @@ fn stop_daemon(pid_path: &Path) -> i32 {
             return 1;
         }
     };
+
+    // Confirm a live daemon actually holds the exclusive `flock` on the PID file before signalling,
+    // so a stale unlocked PID file whose PID was recycled to another `uccd` CLI process is cleaned up
+    // instead of terminating the unrelated process.
+    if is_pid_file_unlocked(file) {
+        write_stderr_line(&format!(
+            "PID file {} is not locked by a running daemon (stale PID {pid_raw}); removing.",
+            pid_path.display()
+        ));
+        remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
+        return 0;
+    }
 
     let send_signal = |sig: Signal| -> Result<(), Errno> {
         #[cfg(target_os = "linux")]
