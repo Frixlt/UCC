@@ -580,17 +580,35 @@ fn l2_p2_arbiter_command_port_fails_closed_on_panic_and_timeout() {
     {
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
         let epoch = arbiter.claim_ownership().expect("claim");
-        let release = Arc::new(std::sync::Barrier::new(2));
-        let rel_bg = Arc::clone(&release);
-        let port =
-            ArbiterCommandPort::new(Arc::clone(&arbiter), Duration::from_millis(30), move |_| {
-                rel_bg.wait();
-                Ok(())
-            });
         let auth = AuthToken {
             principal: "uid:1000".into(),
             generation: epoch,
         };
+        // Warm up the SysfsDevice worker thread so dispatch enters the handler deterministically.
+        arbiter
+            .execute_sync(
+                HardwareDomain::SysfsDevice,
+                ArbiterPriority::P2Interactive,
+                None,
+                Duration::from_secs(2),
+                |_| {},
+            )
+            .expect("warmup");
+
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let rel_bg = Arc::clone(&release);
+        let port = ArbiterCommandPort::new(
+            Arc::clone(&arbiter),
+            Duration::from_millis(100),
+            move |_| {
+                let (lock, cv) = &*rel_bg;
+                let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*done {
+                    done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                }
+                Ok(())
+            },
+        );
         let cmd = EffectCommand {
             op_id: OpId(902),
             lane: OffloadLane::Display,
@@ -599,11 +617,85 @@ fn l2_p2_arbiter_command_port_fails_closed_on_panic_and_timeout() {
             deadline: OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(1_000))),
         };
         let res = port.dispatch(cmd, auth);
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
         assert!(
             matches!(res, Err(DispatchReject::RuntimeShuttingDown)),
             "post-start TimedOut poisoning domain must fail closed, got {res:?}"
         );
-        release.wait();
+        assert_eq!(
+            arbiter.domain_health(HardwareDomain::SysfsDevice),
+            ucc_daemon_core::HardwareHealth::Poisoned
+        );
+        arbiter.shutdown_workers();
+    }
+
+    // 3. Pre-start timeout (worker busy with another task) aborts TASK_PENDING without
+    //    poisoning the domain and fails closed with DispatchReject::Backpressure.
+    {
+        let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        let epoch = arbiter.claim_ownership().expect("claim");
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let s_bg = Arc::clone(&started);
+        let r_bg = Arc::clone(&release);
+        let arb_bg = Arc::clone(&arbiter);
+        let blocker = std::thread::spawn(move || {
+            let _ = arb_bg.execute_sync(
+                HardwareDomain::SysfsDevice,
+                ArbiterPriority::P2Interactive,
+                None,
+                Duration::from_secs(5),
+                move |_| {
+                    s_bg.wait();
+                    let (lock, cv) = &*r_bg;
+                    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*done {
+                        done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                    }
+                },
+            );
+        });
+        started.wait();
+
+        let port =
+            ArbiterCommandPort::new(Arc::clone(&arbiter), Duration::from_millis(30), |_| Ok(()));
+        let auth = AuthToken {
+            principal: "uid:1000".into(),
+            generation: epoch,
+        };
+        let cmd = EffectCommand {
+            op_id: OpId(903),
+            lane: OffloadLane::Display,
+            resource: ResourceKey::new("display.probe"),
+            target: ResourceValue::U64(3),
+            deadline: OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(1_000))),
+        };
+        let res = port.dispatch(cmd, auth);
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        blocker.join().expect("blocker");
+        assert!(
+            matches!(
+                res,
+                Err(DispatchReject::Backpressure {
+                    lane: OffloadLane::Display,
+                    ..
+                })
+            ),
+            "pre-start TimedOut must fail closed with Backpressure, got {res:?}"
+        );
+        assert_ne!(
+            arbiter.domain_health(HardwareDomain::SysfsDevice),
+            ucc_daemon_core::HardwareHealth::Poisoned,
+            "pre-start TimedOut must not poison the domain"
+        );
         arbiter.shutdown_workers();
     }
 }
