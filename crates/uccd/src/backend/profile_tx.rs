@@ -1592,8 +1592,44 @@ impl LiveUccdBackend {
         let mut applied_brightness: Option<i32> = None;
         let mut post_phase2_brightness_seq = self.brightness_write_seq.load(Ordering::SeqCst);
         if profile.display.use_brightness && self.discover_backlight_device().is_some() {
-            if let Some(prev_br) = undo.prev_brightness {
-                self.record_in_flight_brightness_baseline(tx_id, prev_br);
+            let mut br_baseline_recorded = undo.prev_brightness.is_none();
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    undo.pre_brightness_direct_commit_seq =
+                        self.brightness_direct_commit_seq.load(Ordering::SeqCst);
+                    undo.prev_brightness = self.snapshot_unmanaged_brightness_baseline(tx_id);
+                }
+                let Some(prev_br) = undo.prev_brightness else {
+                    br_baseline_recorded = true;
+                    break;
+                };
+                if self.record_in_flight_brightness_baseline(
+                    tx_id,
+                    prev_br,
+                    undo.pre_brightness_direct_commit_seq,
+                ) {
+                    br_baseline_recorded = true;
+                    break;
+                }
+            }
+            if !br_baseline_recorded {
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
+                }
+                if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
+                    if matches!(
+                        self.reconcile_latest_recording(undo, rollback_failed),
+                        ApplyOutcome::Failed
+                    ) {
+                        warn!(profile_id = %profile.id, "Profile reconciliation after brightness baseline race reported incomplete restoration");
+                    }
+                    return ApplyOutcome::Failed;
+                }
+                if !self.rollback_tx(undo, Some(start_epoch)) {
+                    *rollback_failed = true;
+                    warn!(profile_id = %profile.id, "Profile transaction rollback after brightness baseline race reported incomplete restoration");
+                }
+                return ApplyOutcome::Failed;
             }
             let pre_brightness_seq = self.brightness_write_seq.load(Ordering::SeqCst);
             let (br_ok, br_own_writes) =
@@ -1633,8 +1669,44 @@ impl LiveUccdBackend {
         let mut applied_webcam: Option<bool> = None;
         let mut post_phase2_webcam_seq = self.webcam_write_seq.load(Ordering::SeqCst);
         if profile.webcam.use_status && self.webcam_sw_available_impl() {
-            if let Some(prev_wc) = undo.prev_webcam {
-                self.record_in_flight_webcam_baseline(tx_id, prev_wc);
+            let mut wc_baseline_recorded = undo.prev_webcam.is_none();
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    undo.pre_webcam_direct_commit_seq =
+                        self.webcam_direct_commit_seq.load(Ordering::SeqCst);
+                    undo.prev_webcam = self.snapshot_unmanaged_webcam_baseline(tx_id);
+                }
+                let Some(prev_wc) = undo.prev_webcam else {
+                    wc_baseline_recorded = true;
+                    break;
+                };
+                if self.record_in_flight_webcam_baseline(
+                    tx_id,
+                    prev_wc,
+                    undo.pre_webcam_direct_commit_seq,
+                ) {
+                    wc_baseline_recorded = true;
+                    break;
+                }
+            }
+            if !wc_baseline_recorded {
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
+                }
+                if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
+                    if matches!(
+                        self.reconcile_latest_recording(undo, rollback_failed),
+                        ApplyOutcome::Failed
+                    ) {
+                        warn!(profile_id = %profile.id, "Profile reconciliation after webcam baseline race reported incomplete restoration");
+                    }
+                    return ApplyOutcome::Failed;
+                }
+                if !self.rollback_tx(undo, Some(start_epoch)) {
+                    *rollback_failed = true;
+                    warn!(profile_id = %profile.id, "Profile transaction rollback after webcam baseline race reported incomplete restoration");
+                }
+                return ApplyOutcome::Failed;
             }
             let pre_webcam_seq = self.webcam_write_seq.load(Ordering::SeqCst);
             if !self.set_webcam_internal(profile.webcam.status) {
@@ -4573,15 +4645,32 @@ impl LiveUccdBackend {
             if self.read_rw(&self.active_profile).id == profile_id {
                 continue;
             }
-            let removed_name = self.update_settings(|s| {
-                let removed = s.profiles.remove(profile_id)?;
-                for target in s.state_map.values_mut() {
-                    if target == profile_id {
-                        *target = fallback_id.clone();
+            let mut base_changed = false;
+            let removed_name = self.update_settings_with_commit(
+                |s| {
+                    let removed = s.profiles.remove(profile_id)?;
+                    for target in s.state_map.values_mut() {
+                        if target == profile_id {
+                            *target = fallback_id.clone();
+                        }
                     }
-                }
-                Some(removed.name)
-            });
+                    Some(removed.name)
+                },
+                || {
+                    let next_base = self.base_profile_id_for_current_power_state();
+                    base_changed =
+                        next_base != self.facade.state_store().load().desired.base_profile_id;
+                    if base_changed && self.facade.active_temp_profile_lease_target().is_some() {
+                        self.facade.state_store().commit_transition(|st| {
+                            st.desired.base_profile_id = next_base.clone();
+                            if let Some(live_lease) = self.facade.active_temp_profile_lease_target()
+                            {
+                                st.desired.active_profile_id = live_lease;
+                            }
+                        });
+                    }
+                },
+            );
             if self.is_tx_journal_blocked() {
                 return (false, false);
             }
@@ -4595,17 +4684,7 @@ impl LiveUccdBackend {
                 if self.expire_due_power_requests() {
                     self.notify_power_event();
                 }
-                let next_base = self.base_profile_id_for_current_power_state();
-                if next_base != self.facade.state_store().load().desired.base_profile_id {
-                    if self.facade.active_temp_profile_lease_target().is_some() {
-                        self.facade.state_store().commit_transition(|st| {
-                            st.desired.base_profile_id = next_base.clone();
-                            if let Some(live_lease) = self.facade.active_temp_profile_lease_target()
-                            {
-                                st.desired.active_profile_id = live_lease;
-                            }
-                        });
-                    }
+                if base_changed {
                     *self.lock_mutex(&self.last_applied_profile_state) = None;
                 }
                 let revoked_leases = self.facade.revoke_temp_profile_leases_for_profile(

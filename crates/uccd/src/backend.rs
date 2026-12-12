@@ -2167,11 +2167,11 @@ impl LiveUccdBackend {
                                     rec.hw_webcam = Some(enabled);
                                 }
                             }
-                            *self.lock_mutex(&self.last_direct_webcam) = Some(enabled);
-                            self.webcam_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
                             {
                                 let mut baselines =
                                     self.lock_mutex(&self.in_flight_webcam_baselines);
+                                *self.lock_mutex(&self.last_direct_webcam) = Some(enabled);
+                                self.webcam_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
                                 for (_, base) in baselines.iter_mut() {
                                     *base = enabled;
                                 }
@@ -4902,5 +4902,47 @@ mod r4_w3_2_tests {
             "clearing state_map must update StateStore desired.base_profile_id while TempProfile lease is active"
         );
         assert_eq!(snap_after_clear.desired.active_profile_id, "performance");
+    }
+
+    #[test]
+    fn r6_r3_01_in_flight_brightness_and_webcam_baseline_rejects_stale_direct_commit_seq() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (backend, _platform) = make_r4_test_backend(&tmp);
+
+        let br_seq = backend.brightness_direct_commit_seq.load(Ordering::SeqCst);
+        let wc_seq = backend.webcam_direct_commit_seq.load(Ordering::SeqCst);
+
+        // Simulate concurrent direct commit bumping sequence before baseline recording.
+        backend
+            .brightness_direct_commit_seq
+            .fetch_add(1, Ordering::SeqCst);
+        backend
+            .webcam_direct_commit_seq
+            .fetch_add(1, Ordering::SeqCst);
+
+        assert!(
+            !backend.record_in_flight_brightness_baseline(101, 50, br_seq),
+            "stale brightness direct_commit_seq must be rejected"
+        );
+        assert!(
+            backend.lookup_other_in_flight_brightness(999).is_none(),
+            "rejected brightness baseline must not be inserted"
+        );
+        assert!(
+            !backend.record_in_flight_webcam_baseline(101, true, wc_seq),
+            "stale webcam direct_commit_seq must be rejected"
+        );
+        assert!(
+            backend.lookup_other_in_flight_webcam(999).is_none(),
+            "rejected webcam baseline must not be inserted"
+        );
+
+        // Matching sequence succeeds and records the fresh baseline.
+        let fresh_br_seq = backend.brightness_direct_commit_seq.load(Ordering::SeqCst);
+        let fresh_wc_seq = backend.webcam_direct_commit_seq.load(Ordering::SeqCst);
+        assert!(backend.record_in_flight_brightness_baseline(101, 25, fresh_br_seq));
+        assert_eq!(backend.lookup_other_in_flight_brightness(999), Some(25));
+        assert!(backend.record_in_flight_webcam_baseline(101, false, fresh_wc_seq));
+        assert_eq!(backend.lookup_other_in_flight_webcam(999), Some(false));
     }
 }

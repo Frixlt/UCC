@@ -313,13 +313,22 @@ impl LiveUccdBackend {
             .or_else(|| self.platform.read_tcc_offset().ok())
     }
 
-    pub(super) fn record_in_flight_brightness_baseline(&self, tx_id: u64, baseline: i32) {
+    pub(super) fn record_in_flight_brightness_baseline(
+        &self,
+        tx_id: u64,
+        baseline: i32,
+        expected_direct_commit_seq: u64,
+    ) -> bool {
         let mut inflight = self.lock_mutex(&self.in_flight_brightness_baselines);
+        if self.brightness_direct_commit_seq.load(Ordering::SeqCst) != expected_direct_commit_seq {
+            return false;
+        }
         if !inflight.iter().any(|(id, _)| *id == tx_id) {
             let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
             inflight.push((tx_id, effective));
         }
         self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
+        true
     }
 
     pub(super) fn lookup_other_in_flight_brightness(&self, tx_id: u64) -> Option<i32> {
@@ -347,13 +356,22 @@ impl LiveUccdBackend {
             .or_else(|| Some(self.get_display_brightness_impl()).filter(|&b| b >= 0))
     }
 
-    pub(super) fn record_in_flight_webcam_baseline(&self, tx_id: u64, baseline: bool) {
+    pub(super) fn record_in_flight_webcam_baseline(
+        &self,
+        tx_id: u64,
+        baseline: bool,
+        expected_direct_commit_seq: u64,
+    ) -> bool {
         let mut inflight = self.lock_mutex(&self.in_flight_webcam_baselines);
+        if self.webcam_direct_commit_seq.load(Ordering::SeqCst) != expected_direct_commit_seq {
+            return false;
+        }
         if !inflight.iter().any(|(id, _)| *id == tx_id) {
             let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
             inflight.push((tx_id, effective));
         }
         self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+        true
     }
 
     pub(super) fn lookup_other_in_flight_webcam(&self, tx_id: u64) -> Option<bool> {

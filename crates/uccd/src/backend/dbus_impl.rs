@@ -738,10 +738,10 @@ impl UccdBackend for LiveUccdBackend {
                     rec.hw_webcam = Some(enabled);
                 }
             }
-            *self.lock_mutex(&self.last_direct_webcam) = Some(enabled);
-            self.webcam_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
             {
                 let mut baselines = self.lock_mutex(&self.in_flight_webcam_baselines);
+                *self.lock_mutex(&self.last_direct_webcam) = Some(enabled);
+                self.webcam_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
                 for (_, base) in baselines.iter_mut() {
                     *base = enabled;
                 }
@@ -799,11 +799,11 @@ impl UccdBackend for LiveUccdBackend {
                         rec.hw_brightness = Some(brightness);
                     }
                 }
-                *self.lock_mutex(&self.last_direct_brightness) = Some(brightness);
-                self.brightness_direct_commit_seq
-                    .fetch_add(1, Ordering::SeqCst);
                 {
                     let mut baselines = self.lock_mutex(&self.in_flight_brightness_baselines);
+                    *self.lock_mutex(&self.last_direct_brightness) = Some(brightness);
+                    self.brightness_direct_commit_seq
+                        .fetch_add(1, Ordering::SeqCst);
                     for (_, base) in baselines.iter_mut() {
                         *base = brightness;
                     }
@@ -1556,35 +1556,43 @@ impl UccdBackend for LiveUccdBackend {
             };
             let key = parsed.as_str().to_string();
             if profile_id.trim().is_empty() {
+                let mut base_changed = false;
                 let cleared = self
-                    .update_settings(|s| {
-                        if self.is_tx_journal_blocked()
-                            || self.cooler_suspending.load(Ordering::SeqCst)
-                            || !self.allows_runtime_mutation()
-                        {
-                            return None;
-                        }
-                        s.state_map.remove(&key);
-                        Some(())
-                    })
+                    .update_settings_with_commit(
+                        |s| {
+                            if self.is_tx_journal_blocked()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                                || !self.allows_runtime_mutation()
+                            {
+                                return None;
+                            }
+                            s.state_map.remove(&key);
+                            Some(())
+                        },
+                        || {
+                            let next_base = self.base_profile_id_for_current_power_state();
+                            base_changed = next_base
+                                != self.facade.state_store().load().desired.base_profile_id;
+                            if base_changed
+                                && self.facade.active_temp_profile_lease_target().is_some()
+                            {
+                                self.facade.state_store().commit_transition(|st| {
+                                    st.desired.base_profile_id = next_base.clone();
+                                    if let Some(live_lease) =
+                                        self.facade.active_temp_profile_lease_target()
+                                    {
+                                        st.desired.active_profile_id = live_lease;
+                                    }
+                                });
+                            }
+                        },
+                    )
                     .is_some();
                 if cleared {
                     if self.expire_due_power_requests() {
                         self.notify_power_event();
                     }
                     let dec = self.current_decision();
-                    let next_base = self.base_profile_id_for_current_power_state();
-                    let base_changed =
-                        next_base != self.facade.state_store().load().desired.base_profile_id;
-                    if base_changed && self.facade.active_temp_profile_lease_target().is_some() {
-                        self.facade.state_store().commit_transition(|st| {
-                            st.desired.base_profile_id = next_base.clone();
-                            if let Some(live_lease) = self.facade.active_temp_profile_lease_target()
-                            {
-                                st.desired.active_profile_id = live_lease;
-                            }
-                        });
-                    }
                     if base_changed
                         || dec.profile_state.as_str() == key.as_str()
                         || dec.effective.as_str() == key.as_str()
@@ -1627,35 +1635,42 @@ impl UccdBackend for LiveUccdBackend {
                         | ApplyOutcome::OutcomeUnknown => return false,
                     }
                 } else {
+                    let mut base_changed = false;
                     let updated = self
-                        .update_settings(|s| {
-                            if self.is_tx_journal_blocked()
-                                || self.cooler_suspending.load(Ordering::SeqCst)
-                                || !self.allows_runtime_mutation()
-                                || !s.profiles.contains_key(&prof.id)
-                            {
-                                return None;
-                            }
-                            s.state_map.insert(key.clone(), prof.id.clone());
-                            Some(())
-                        })
+                        .update_settings_with_commit(
+                            |s| {
+                                if self.is_tx_journal_blocked()
+                                    || self.cooler_suspending.load(Ordering::SeqCst)
+                                    || !self.allows_runtime_mutation()
+                                    || !s.profiles.contains_key(&prof.id)
+                                {
+                                    return None;
+                                }
+                                s.state_map.insert(key.clone(), prof.id.clone());
+                                Some(())
+                            },
+                            || {
+                                let next_base = self.base_profile_id_for_current_power_state();
+                                base_changed = next_base
+                                    != self.facade.state_store().load().desired.base_profile_id;
+                                if base_changed
+                                    && self.facade.active_temp_profile_lease_target().is_some()
+                                {
+                                    self.facade.state_store().commit_transition(|st| {
+                                        st.desired.base_profile_id = next_base.clone();
+                                        if let Some(live_lease) =
+                                            self.facade.active_temp_profile_lease_target()
+                                        {
+                                            st.desired.active_profile_id = live_lease;
+                                        }
+                                    });
+                                }
+                            },
+                        )
                         .is_some();
-                    if updated {
-                        let next_base = self.base_profile_id_for_current_power_state();
-                        if next_base != self.facade.state_store().load().desired.base_profile_id {
-                            if self.facade.active_temp_profile_lease_target().is_some() {
-                                self.facade.state_store().commit_transition(|st| {
-                                    st.desired.base_profile_id = next_base.clone();
-                                    if let Some(live_lease) =
-                                        self.facade.active_temp_profile_lease_target()
-                                    {
-                                        st.desired.active_profile_id = live_lease;
-                                    }
-                                });
-                            }
-                            *self.lock_mutex(&self.last_applied_profile_state) = None;
-                            self.notify_power_event();
-                        }
+                    if updated && base_changed {
+                        *self.lock_mutex(&self.last_applied_profile_state) = None;
+                        self.notify_power_event();
                     }
                     return updated && !self.is_tx_journal_blocked();
                 }
@@ -1766,26 +1781,46 @@ impl UccdBackend for LiveUccdBackend {
                         | ApplyOutcome::OutcomeUnknown => return false,
                     }
                 } else {
+                    let mut base_changed = false;
                     let updated = self
-                        .update_settings(|s| {
-                            if self.is_tx_journal_blocked()
-                                || self.cooler_suspending.load(Ordering::SeqCst)
-                                || !self.allows_runtime_mutation()
-                                || updates.iter().any(|(_, prof_id)| {
-                                    !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
-                                })
-                            {
-                                return None;
-                            }
-                            for (k, prof_id) in &updates {
-                                if prof_id.is_empty() {
-                                    s.state_map.remove(k);
-                                } else {
-                                    s.state_map.insert(k.clone(), prof_id.clone());
+                        .update_settings_with_commit(
+                            |s| {
+                                if self.is_tx_journal_blocked()
+                                    || self.cooler_suspending.load(Ordering::SeqCst)
+                                    || !self.allows_runtime_mutation()
+                                    || updates.iter().any(|(_, prof_id)| {
+                                        !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
+                                    })
+                                {
+                                    return None;
                                 }
-                            }
-                            Some(())
-                        })
+                                for (k, prof_id) in &updates {
+                                    if prof_id.is_empty() {
+                                        s.state_map.remove(k);
+                                    } else {
+                                        s.state_map.insert(k.clone(), prof_id.clone());
+                                    }
+                                }
+                                Some(())
+                            },
+                            || {
+                                let next_base = self.base_profile_id_for_current_power_state();
+                                base_changed = next_base
+                                    != self.facade.state_store().load().desired.base_profile_id;
+                                if base_changed
+                                    && self.facade.active_temp_profile_lease_target().is_some()
+                                {
+                                    self.facade.state_store().commit_transition(|st| {
+                                        st.desired.base_profile_id = next_base.clone();
+                                        if let Some(live_lease) =
+                                            self.facade.active_temp_profile_lease_target()
+                                        {
+                                            st.desired.active_profile_id = live_lease;
+                                        }
+                                    });
+                                }
+                            },
+                        )
                         .is_some();
                     if updated {
                         let dec = self.current_decision();
@@ -1795,20 +1830,6 @@ impl UccdBackend for LiveUccdBackend {
                                     || k.as_str() == dec.profile_state.as_str()
                                     || k.as_str() == dec.effective.as_str())
                         });
-                        let next_base = self.base_profile_id_for_current_power_state();
-                        let base_changed =
-                            next_base != self.facade.state_store().load().desired.base_profile_id;
-                        if base_changed && self.facade.active_temp_profile_lease_target().is_some()
-                        {
-                            self.facade.state_store().commit_transition(|st| {
-                                st.desired.base_profile_id = next_base.clone();
-                                if let Some(live_lease) =
-                                    self.facade.active_temp_profile_lease_target()
-                                {
-                                    st.desired.active_profile_id = live_lease;
-                                }
-                            });
-                        }
                         if cleared_active || base_changed {
                             *self.lock_mutex(&self.last_applied_profile_state) = None;
                             self.notify_power_event();
