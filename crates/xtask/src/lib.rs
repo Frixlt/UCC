@@ -1313,6 +1313,9 @@ pub fn verify_workspace_msrv_and_members(
                     }
                     continue;
                 }
+                return Err(format!(
+                    "{label} Cargo.toml [workspace] exclude must be an array ([...])"
+                ));
             }
         }
         open_brackets = bd.max(0);
@@ -1443,7 +1446,13 @@ pub fn verify_workspace_msrv_and_members(
                     &mut excluded_dirs,
                 )?;
             } else {
-                excluded_dirs.push(workspace_root.join(&ex_entry));
+                let mut ex_path = workspace_root.to_path_buf();
+                for comp in rel.components() {
+                    if let std::path::Component::Normal(seg) = comp {
+                        ex_path.push(seg);
+                    }
+                }
+                excluded_dirs.push(ex_path);
             }
         }
     }
@@ -1477,9 +1486,28 @@ pub fn verify_workspace_msrv_and_members(
                     members.push(expanded);
                 }
             }
-        } else if seen_members.insert(entry.clone()) {
-            members.push(entry.clone());
+        } else {
+            let norm_parts: Vec<String> = rel
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            let normalized = if norm_parts.is_empty() {
+                ".".to_string()
+            } else {
+                norm_parts.join("/")
+            };
+            if seen_members.insert(normalized.clone()) {
+                members.push(normalized);
+            }
         }
+    }
+    if members.is_empty() {
+        return Err(format!(
+            "{label} workspace members = [...] resolved to zero crates after applying exclude"
+        ));
     }
 
     for unquoted in &members {

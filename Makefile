@@ -18,7 +18,7 @@ ifeq ($(VERSION),)
   VERSION := 1.0.0
 endif
 
-ifeq ($(shell printf '%s' '$(subst ',''',$(VERSION))' | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._+-]*$$' && echo ok),)
+ifneq ($(shell printf '%s' '$(subst ','\'',$(VERSION))' | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._+-]*$$' && printf 'ok'),ok)
   $(error Invalid VERSION '$(VERSION)': must match ^[0-9A-Za-z][0-9A-Za-z._+-]*$$)
 endif
 
@@ -100,7 +100,7 @@ dist:
 	@echo "SHA256: $$(cat "dist/$(ARCHIVE).sha256")"
 
 print-name:
-	@echo $(DISTNAME)
+	@printf '%s\n' "$(DISTNAME)"
 
 rpm: dist
 	@echo "Building RPM packages..."

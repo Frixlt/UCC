@@ -199,40 +199,44 @@ fn first_shell_token_span(s: &str) -> Result<Option<(usize, usize)>, String> {
         return Ok(None);
     }
     let start = i;
-    if bytes[i] == b'\'' {
-        i += 1;
-        while i < len && bytes[i] != b'\'' {
+    while i < len {
+        let b = bytes[i];
+        if b == b'\'' {
             i += 1;
-        }
-        if i >= len {
-            return Err("Unterminated single-quoted token in sha256sums=(...)".to_string());
-        }
-        i += 1;
-        return Ok(Some((start, i)));
-    }
-    if bytes[i] == b'"' {
-        i += 1;
-        let mut escaped = false;
-        let mut closed = false;
-        while i < len {
-            if escaped {
-                escaped = false;
-            } else if bytes[i] == b'\\' {
-                escaped = true;
-            } else if bytes[i] == b'"' {
+            while i < len && bytes[i] != b'\'' {
                 i += 1;
-                closed = true;
-                break;
+            }
+            if i >= len {
+                return Err("Unterminated single-quoted token in sha256sums=(...)".to_string());
             }
             i += 1;
+            continue;
         }
-        if !closed {
-            return Err("Unterminated double-quoted token in sha256sums=(...)".to_string());
+        if b == b'"' {
+            i += 1;
+            let mut escaped = false;
+            let mut closed = false;
+            while i < len {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("Unterminated double-quoted token in sha256sums=(...)".to_string());
+            }
+            continue;
         }
-        return Ok(Some((start, i)));
-    }
-    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b')' && bytes[i] != b';' {
-        if bytes[i] == b'\\' && i + 1 < len {
+        if b.is_ascii_whitespace() || matches!(b, b')' | b';' | b'&' | b'|' | b'<' | b'>' | b'(') {
+            break;
+        }
+        if b == b'\\' && i + 1 < len {
             i += 2;
             continue;
         }
@@ -1166,5 +1170,34 @@ prepare() {
         let (out, closed) = scan_bash_array_line(r"foo\ #bar $_release_sha256)", &mut sq, &mut dq);
         assert!(closed);
         assert!(out.contains("$_release_sha256"), "unexpected out: {out}");
+    }
+    #[test]
+    fn round35_first_shell_token_span_escapes_control_ops_and_composite_quotes() {
+        assert_eq!(
+            first_shell_token_span(r"foo\ bar 'extra'").unwrap(),
+            Some((0, 8))
+        );
+        assert_eq!(
+            first_shell_token_span("SKIP&&export _release_sha256").unwrap(),
+            Some((0, 4))
+        );
+        assert_eq!(
+            first_shell_token_span("'SKIP''extra' next").unwrap(),
+            Some((0, 13))
+        );
+        assert_eq!(
+            first_shell_token_span("foo'bar baz' next").unwrap(),
+            Some((0, 12))
+        );
+
+        let chained =
+            "_release_sha256=SKIP&&export _release_sha256\nsha256sums=(\"$_release_sha256\")\n";
+        let rewritten = rewrite_pkgbuild_sha256(chained, SAMPLE_HASH_A).unwrap();
+        assert!(
+            rewritten.contains(&format!(
+                "_release_sha256='{SAMPLE_HASH_A}'&&export _release_sha256"
+            )),
+            "chained &&export must be preserved: {rewritten}"
+        );
     }
 }

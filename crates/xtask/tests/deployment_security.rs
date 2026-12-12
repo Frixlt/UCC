@@ -53,6 +53,7 @@ fn split_yaml_flow_pairs(s: &str) -> Vec<&str> {
     let mut in_dq = false;
     let mut in_sq = false;
     let mut at_scalar_start = true;
+    let mut just_closed_quote = false;
     let mut brace_d = 0usize;
     let mut bracket_d = 0usize;
     while i < bytes.len() {
@@ -64,6 +65,7 @@ fn split_yaml_flow_pairs(s: &str) -> Vec<&str> {
             }
             if b == b'"' {
                 in_dq = false;
+                just_closed_quote = true;
             }
         } else if in_sq {
             if b == b'\'' {
@@ -72,48 +74,75 @@ fn split_yaml_flow_pairs(s: &str) -> Vec<&str> {
                     continue;
                 }
                 in_sq = false;
+                just_closed_quote = true;
             }
         } else {
+            if b == b'$' && i + 2 < bytes.len() && bytes[i + 1] == b'{' && bytes[i + 2] == b'{' {
+                if let Some(rel_close) = find_gh_expr_close(&s[i + 3..]) {
+                    i = i + 3 + rel_close + 2;
+                    at_scalar_start = false;
+                    just_closed_quote = false;
+                    continue;
+                }
+            }
             if at_scalar_start && b == b'&' {
                 i = skip_yaml_anchor_bytes(bytes, i);
+                just_closed_quote = false;
                 continue;
             }
             match b {
                 b'"' if at_scalar_start => {
                     in_dq = true;
                     at_scalar_start = false;
+                    just_closed_quote = false;
                 }
                 b'\'' if at_scalar_start => {
                     in_sq = true;
                     at_scalar_start = false;
+                    just_closed_quote = false;
                 }
                 b'{' => {
                     brace_d += 1;
                     at_scalar_start = true;
+                    just_closed_quote = false;
                 }
                 b'}' => {
                     brace_d = brace_d.saturating_sub(1);
                     at_scalar_start = true;
+                    just_closed_quote = false;
                 }
                 b'[' => {
                     bracket_d += 1;
                     at_scalar_start = true;
+                    just_closed_quote = false;
                 }
                 b']' => {
                     bracket_d = bracket_d.saturating_sub(1);
                     at_scalar_start = true;
+                    just_closed_quote = false;
                 }
                 b',' if brace_d == 0 && bracket_d == 0 => {
                     out.push(&s[start..i]);
                     start = i + 1;
                     at_scalar_start = true;
+                    just_closed_quote = false;
                 }
-                b',' => at_scalar_start = true,
-                b':' if i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace() => {
+                b',' => {
                     at_scalar_start = true;
+                    just_closed_quote = false;
+                }
+                b':' if just_closed_quote
+                    || i + 1 == bytes.len()
+                    || bytes[i + 1].is_ascii_whitespace() =>
+                {
+                    at_scalar_start = true;
+                    just_closed_quote = false;
                 }
                 b' ' | b'\t' => {}
-                _ => at_scalar_start = false,
+                _ => {
+                    at_scalar_start = false;
+                    just_closed_quote = false;
+                }
             }
         }
         i += 1;
@@ -128,6 +157,7 @@ fn strip_yaml_comment(line: &str) -> &str {
     let mut in_sq = false;
     let mut in_dq = false;
     let mut at_scalar_start = true;
+    let mut just_closed_quote = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -138,6 +168,7 @@ fn strip_yaml_comment(line: &str) -> &str {
                     continue;
                 }
                 in_sq = false;
+                just_closed_quote = true;
             }
             i += 1;
             continue;
@@ -149,32 +180,46 @@ fn strip_yaml_comment(line: &str) -> &str {
             }
             if b == b'"' {
                 in_dq = false;
+                just_closed_quote = true;
             }
             i += 1;
             continue;
         }
         if at_scalar_start && b == b'&' {
             i = skip_yaml_anchor_bytes(bytes, i);
+            just_closed_quote = false;
             continue;
         }
         match b {
             b'\'' if at_scalar_start => {
                 in_sq = true;
                 at_scalar_start = false;
+                just_closed_quote = false;
             }
             b'"' if at_scalar_start => {
                 in_dq = true;
                 at_scalar_start = false;
+                just_closed_quote = false;
             }
             b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
                 return &line[..i];
             }
-            b'{' | b'}' | b'[' | b']' | b',' => at_scalar_start = true,
-            b':' if i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace() => {
+            b'{' | b'}' | b'[' | b']' | b',' => {
                 at_scalar_start = true;
+                just_closed_quote = false;
+            }
+            b':' if just_closed_quote
+                || i + 1 == bytes.len()
+                || bytes[i + 1].is_ascii_whitespace() =>
+            {
+                at_scalar_start = true;
+                just_closed_quote = false;
             }
             b' ' | b'\t' => {}
-            _ => at_scalar_start = false,
+            _ => {
+                at_scalar_start = false;
+                just_closed_quote = false;
+            }
         }
         i += 1;
     }
@@ -200,6 +245,7 @@ fn extract_yaml_flow_map_interiors(s: &str) -> Vec<&str> {
     let mut in_sq = false;
     let mut in_dq = false;
     let mut at_scalar_start = true;
+    let mut just_closed_quote = false;
     let mut depth = 0usize;
     let mut start = 0usize;
     let mut i = 0usize;
@@ -212,6 +258,7 @@ fn extract_yaml_flow_map_interiors(s: &str) -> Vec<&str> {
                     continue;
                 }
                 in_sq = false;
+                just_closed_quote = true;
             }
             i += 1;
             continue;
@@ -223,6 +270,7 @@ fn extract_yaml_flow_map_interiors(s: &str) -> Vec<&str> {
             }
             if b == b'"' {
                 in_dq = false;
+                just_closed_quote = true;
             }
             i += 1;
             continue;
@@ -231,21 +279,25 @@ fn extract_yaml_flow_map_interiors(s: &str) -> Vec<&str> {
             if let Some(rel_close) = find_gh_expr_close(&s[i + 3..]) {
                 i = i + 3 + rel_close + 2;
                 at_scalar_start = false;
+                just_closed_quote = false;
                 continue;
             }
         }
         if at_scalar_start && b == b'&' {
             i = skip_yaml_anchor_bytes(bytes, i);
+            just_closed_quote = false;
             continue;
         }
         match b {
             b'\'' if at_scalar_start => {
                 in_sq = true;
                 at_scalar_start = false;
+                just_closed_quote = false;
             }
             b'"' if at_scalar_start => {
                 in_dq = true;
                 at_scalar_start = false;
+                just_closed_quote = false;
             }
             b'{' => {
                 if depth == 0 {
@@ -253,6 +305,7 @@ fn extract_yaml_flow_map_interiors(s: &str) -> Vec<&str> {
                 }
                 depth += 1;
                 at_scalar_start = true;
+                just_closed_quote = false;
             }
             b'}' if depth > 0 => {
                 depth -= 1;
@@ -260,13 +313,24 @@ fn extract_yaml_flow_map_interiors(s: &str) -> Vec<&str> {
                     out.push(&s[start..i]);
                 }
                 at_scalar_start = true;
+                just_closed_quote = false;
             }
-            b'[' | b']' | b',' => at_scalar_start = true,
-            b':' if i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace() => {
+            b'[' | b']' | b',' => {
                 at_scalar_start = true;
+                just_closed_quote = false;
+            }
+            b':' if just_closed_quote
+                || i + 1 == bytes.len()
+                || bytes[i + 1].is_ascii_whitespace() =>
+            {
+                at_scalar_start = true;
+                just_closed_quote = false;
             }
             b' ' | b'\t' => {}
-            _ => at_scalar_start = false,
+            _ => {
+                at_scalar_start = false;
+                just_closed_quote = false;
+            }
         }
         i += 1;
     }
@@ -303,6 +367,7 @@ fn yaml_flow_brace_delta(s: &str) -> isize {
     let mut in_sq = false;
     let mut in_dq = false;
     let mut at_scalar_start = true;
+    let mut just_closed_quote = false;
     let mut delta = 0isize;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -314,6 +379,7 @@ fn yaml_flow_brace_delta(s: &str) -> isize {
                     continue;
                 }
                 in_sq = false;
+                just_closed_quote = true;
             }
             i += 1;
             continue;
@@ -325,6 +391,7 @@ fn yaml_flow_brace_delta(s: &str) -> isize {
             }
             if b == b'"' {
                 in_dq = false;
+                just_closed_quote = true;
             }
             i += 1;
             continue;
@@ -333,36 +400,52 @@ fn yaml_flow_brace_delta(s: &str) -> isize {
             if let Some(rel_close) = find_gh_expr_close(&s[i + 3..]) {
                 i = i + 3 + rel_close + 2;
                 at_scalar_start = false;
+                just_closed_quote = false;
                 continue;
             }
         }
         if at_scalar_start && b == b'&' {
             i = skip_yaml_anchor_bytes(bytes, i);
+            just_closed_quote = false;
             continue;
         }
         match b {
             b'\'' if at_scalar_start => {
                 in_sq = true;
                 at_scalar_start = false;
+                just_closed_quote = false;
             }
             b'"' if at_scalar_start => {
                 in_dq = true;
                 at_scalar_start = false;
+                just_closed_quote = false;
             }
             b'{' => {
                 delta += 1;
                 at_scalar_start = true;
+                just_closed_quote = false;
             }
             b'}' => {
                 delta -= 1;
                 at_scalar_start = true;
+                just_closed_quote = false;
             }
-            b'[' | b']' | b',' => at_scalar_start = true,
-            b':' if i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace() => {
+            b'[' | b']' | b',' => {
                 at_scalar_start = true;
+                just_closed_quote = false;
+            }
+            b':' if just_closed_quote
+                || i + 1 == bytes.len()
+                || bytes[i + 1].is_ascii_whitespace() =>
+            {
+                at_scalar_start = true;
+                just_closed_quote = false;
             }
             b' ' | b'\t' => {}
-            _ => at_scalar_start = false,
+            _ => {
+                at_scalar_start = false;
+                just_closed_quote = false;
+            }
         }
         i += 1;
     }
@@ -382,7 +465,7 @@ fn strip_yaml_anchor(s: &str) -> &str {
 }
 
 fn yaml_key_value_split(s: &str) -> Option<(&str, &str)> {
-    let trimmed = s.trim_start();
+    let trimmed = strip_yaml_anchor(s);
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() {
         return None;
@@ -499,6 +582,19 @@ impl FlowRunScanner {
             }
             if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
                 break;
+            }
+            if b == b'$' && i + 2 < bytes.len() && bytes[i + 1] == b'{' && bytes[i + 2] == b'{' {
+                if let Some(rel_close) = find_gh_expr_close(&raw_line[i + 3..]) {
+                    let end_i = i + 3 + rel_close + 2;
+                    if self.in_run {
+                        self.run_buf.push_str(&raw_line[i..end_i]);
+                    } else {
+                        self.token_buf.push_str(&raw_line[i..end_i]);
+                    }
+                    self.at_scalar_start = false;
+                    i = end_i;
+                    continue;
+                }
             }
             if self.at_scalar_start && b == b'&' {
                 let next_i = skip_yaml_anchor_bytes(bytes, i);
@@ -1894,5 +1990,53 @@ fn r10_001_release_workflow_wires_out_of_band_evidence_dir_and_export_ignore() {
     assert!(
         arch_block.contains("--evidence-dir") && arch_block.contains("--require-payload-coverage"),
         "publish-arch-repo must enforce --require-payload-coverage with out-of-band --evidence-dir"
+    );
+}
+
+#[test]
+fn round35_yaml_flow_json_compat_gh_expr_and_anchored_quoted_keys() {
+    // R7-P1-1: JSON-style `"key":"value"` without space after `:` must preserve `#`, `}`, `,` inside quotes.
+    let json_line = r#"- {"name":"step # 1","uses":"actions/checkout@v4"}"#;
+    assert_eq!(strip_yaml_comment(json_line), json_line);
+    let interiors =
+        extract_yaml_flow_map_interiors(r#"- {"name":"a}b","uses":"actions/checkout@v4"}"#);
+    assert_eq!(
+        interiors,
+        vec![r#""name":"a}b","uses":"actions/checkout@v4""#]
+    );
+    let pairs = split_yaml_flow_pairs(r#""name":"a,b","uses":"actions/checkout@v4""#);
+    assert_eq!(
+        pairs,
+        vec![r#""name":"a,b""#, r#""uses":"actions/checkout@v4""#]
+    );
+    assert_eq!(
+        yaml_flow_brace_delta(r#"- {"name":"a}b","uses":"actions/checkout@v4"}"#),
+        0
+    );
+
+    // R7-P1-2: `${{ ... }}` containing `'{'` or `'}'` must not corrupt split_yaml_flow_pairs or FlowRunScanner.
+    let gh_pairs = split_yaml_flow_pairs("if: ${{ github.ref == '{' }}, uses: actions/checkout@v4");
+    assert_eq!(
+        gh_pairs,
+        vec!["if: ${{ github.ref == '{' }}", " uses: actions/checkout@v4"]
+    );
+    let mut scanner = FlowRunScanner::new();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scanner.feed_line(
+            "test.yml",
+            "- { if: ${{ github.ref == '}' }}, run: echo ${{ secrets.TOKEN }} }",
+            1,
+        );
+        scanner.flush_run("test.yml");
+    }));
+    assert!(
+        res.is_err(),
+        "FlowRunScanner must still detect secrets.TOKEN after a gh expr containing a closing brace"
+    );
+
+    // R7-P2-1: Anchored quoted key without whitespace after `:` must still split cleanly.
+    assert_eq!(
+        yaml_key_value_split(r#"&k "uses":actions/checkout@v4"#),
+        Some((r#""uses""#, "actions/checkout@v4"))
     );
 }

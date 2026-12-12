@@ -2514,6 +2514,12 @@ def check_candidate_manifest(
                 )
 
             if lookup_rel is not None:
+                if artifacts_dir is not None and (artifacts_dir.is_symlink() or not artifacts_dir.is_dir()):
+                    resolved_art = None
+                    errors.append(
+                        f"candidate manifest artifact `{art_label}` (`{lookup_rel}`): `--artifacts-dir` must be an existing non-symlink directory (`{artifacts_dir}`)."
+                    )
+                    continue
                 base_dir = artifacts_dir if artifacts_dir is not None else repo_root
                 resolved_art = _resolve_repo_relative_file(base_dir, lookup_rel, disallow_symlink=True)
                 if resolved_art is None:
@@ -4990,7 +4996,17 @@ def main(argv: list[str] | None = None) -> int:
     ta_resolved = Path(args.trust_anchors).resolve() if args.trust_anchors is not None else None
     pqc_resolved = Path(args.pqc_verifier).resolve() if args.pqc_verifier is not None else None
     cm_resolved = Path(args.candidate_manifest).resolve() if args.candidate_manifest is not None else None
-    art_dir_resolved = Path(args.artifacts_dir).resolve() if args.artifacts_dir is not None else None
+    if args.artifacts_dir is not None:
+        raw_art_dir = Path(args.artifacts_dir)
+        if raw_art_dir.is_symlink() or not raw_art_dir.is_dir():
+            print(
+                f"error: --artifacts-dir must be an existing non-symlink directory: {args.artifacts_dir}",
+                file=sys.stderr,
+            )
+            return 1
+        art_dir_resolved = raw_art_dir.resolve()
+    else:
+        art_dir_resolved = None
     if args.evidence_dir is not None:
         raw_ev_dir = Path(args.evidence_dir)
         if raw_ev_dir.is_symlink() or not raw_ev_dir.is_dir():

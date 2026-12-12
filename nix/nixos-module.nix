@@ -55,7 +55,10 @@ in
     # system level.  environment.systemPackages alone is not sufficient for
     # system-bus configs and Polkit action definitions.
     services.dbus.packages = [ cfg.package ];
-    environment.pathsToLink = [ "/share/polkit-1" ];
+    environment.pathsToLink = [
+      "/share/polkit-1"
+      "/share/ucc"
+    ];
 
     environment.etc = {
       "xdg/autostart/ucc-desktop-tray.desktop".source =
