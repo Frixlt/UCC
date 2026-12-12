@@ -2516,16 +2516,28 @@ fn resolve_array_literal_elements(expr: &str) -> Option<ArrayElems<'_>> {
     }
 }
 
+fn is_raw_ident_prefix(s: &str, pos: usize) -> bool {
+    let bytes = s.as_bytes();
+    pos >= 2
+        && bytes[pos - 2] == b'r'
+        && bytes[pos - 1] == b'#'
+        && is_ident_boundary_left(s, pos - 2)
+}
+
 fn strip_leading_rust_attrs(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
-        if !s.starts_with("#[") {
+        let Some(after_hash) = s.strip_prefix('#') else {
+            return s;
+        };
+        let after_ws = after_hash.trim_start();
+        if !after_ws.starts_with('[') {
             return s;
         }
-        let b = s.as_bytes();
+        let b = after_ws.as_bytes();
         let mut depth = 0usize;
         let mut close = None;
-        for (idx, &ch) in b.iter().enumerate().skip(1) {
+        for (idx, &ch) in b.iter().enumerate() {
             if ch == b'[' {
                 depth += 1;
             } else if ch == b']' {
@@ -2537,11 +2549,143 @@ fn strip_leading_rust_attrs(mut s: &str) -> &str {
             }
         }
         if let Some(c) = close {
-            s = &s[c + 1..];
+            s = &after_ws[c + 1..];
         } else {
             return s;
         }
     }
+}
+
+/// Scans a Rust expression inside an `if let` / `while let` / `match` / `for` header
+/// (where bare struct literals are disallowed) and returns `(pos, is_header_brace)` for the
+/// enclosing header's opening `{` (or `;` / let-chain `&&` / EOF).
+/// Skips inner expression blocks such as `{ ... }`, `&{ ... }`, `if cond { ... } else { ... }`,
+/// `match x { ... }`, `loop { ... }`, `unsafe { ... }`, `async { ... }`, `const { ... }`.
+fn find_header_expr_end(
+    code: &str,
+    start: usize,
+    cond_let: bool,
+    stop_at_semi: bool,
+) -> (usize, bool) {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut cur = start;
+    let mut pd = 0usize;
+    let mut kd = 0usize;
+    let mut bd = 0usize;
+    let mut expect_expr_blocks = 0usize;
+    while cur < len {
+        let b = bytes[cur];
+        if pd == 0 && kd == 0 && bd == 0 && is_ident_start(b) {
+            let is_raw = is_raw_ident_prefix(code, cur);
+            if let Some((ident, end)) = read_ident(bytes, cur) {
+                if !is_raw && is_ident_boundary_right(code, end) {
+                    if matches!(ident, "if" | "while" | "match" | "for") {
+                        expect_expr_blocks += 1;
+                    } else if ident == "else" {
+                        let next = skip_ws(bytes, end);
+                        let followed_by_if = read_ident(bytes, next).is_some_and(|(w, w_end)| {
+                            w == "if" && is_ident_boundary_right(code, w_end)
+                        });
+                        if !followed_by_if {
+                            expect_expr_blocks += 1;
+                        }
+                    }
+                }
+                cur = end;
+                continue;
+            }
+        }
+        match b {
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b'[' => kd += 1,
+            b']' => kd = kd.saturating_sub(1),
+            b'{' if pd == 0 && kd == 0 && bd == 0 => {
+                let prefix = code[start..cur].trim();
+                let is_inner_block = if prefix.is_empty() {
+                    true
+                } else if expect_expr_blocks > 0 {
+                    expect_expr_blocks -= 1;
+                    true
+                } else {
+                    let last = prefix.as_bytes()[prefix.len() - 1];
+                    if matches!(
+                        last,
+                        b'&' | b'*'
+                            | b'!'
+                            | b'-'
+                            | b'+'
+                            | b'/'
+                            | b'%'
+                            | b'^'
+                            | b'|'
+                            | b'='
+                            | b'<'
+                            | b'>'
+                            | b','
+                            | b';'
+                            | b':'
+                            | b'.'
+                    ) {
+                        true
+                    } else if is_ident_continue(last) {
+                        let mut wstart = prefix.len();
+                        while wstart > 0 && is_ident_continue(prefix.as_bytes()[wstart - 1]) {
+                            wstart -= 1;
+                        }
+                        let word = &prefix[wstart..];
+                        !is_raw_ident_prefix(prefix, wstart)
+                            && matches!(
+                                word,
+                                "mut"
+                                    | "const"
+                                    | "unsafe"
+                                    | "async"
+                                    | "move"
+                                    | "try"
+                                    | "loop"
+                                    | "else"
+                                    | "return"
+                                    | "break"
+                                    | "yield"
+                                    | "in"
+                                    | "as"
+                                    | "ref"
+                            )
+                    } else {
+                        false
+                    }
+                };
+                if is_inner_block {
+                    bd = 1;
+                } else if cond_let || !stop_at_semi {
+                    return (cur, true);
+                } else {
+                    bd = 1;
+                }
+            }
+            b'{' if pd == 0 && kd == 0 => bd += 1,
+            b'}' if pd == 0 && kd == 0 => bd = bd.saturating_sub(1),
+            b'&' if cond_let
+                && pd == 0
+                && bd == 0
+                && kd == 0
+                && cur + 1 < len
+                && bytes[cur + 1] == b'&' =>
+            {
+                if is_let_chain_and_and(code, start, cur) {
+                    return (cur, false);
+                }
+                cur += 2;
+                continue;
+            }
+            b';' if stop_at_semi && pd == 0 && bd == 0 && kd == 0 => return (cur, false),
+            _ => {}
+        }
+        cur += 1;
+    }
+    (cur, false)
 }
 
 fn split_top_level_or_patterns(s: &str) -> Vec<&str> {
@@ -3229,32 +3373,8 @@ fn rhs_resolves_to_real_clock(
         && is_ident_boundary_right(rhs, 5)
         && rhs.ends_with('}')
     {
-        let rb = rhs.as_bytes();
-        let mut cur = 5usize;
-        let mut pd = 0usize;
-        let mut kd = 0usize;
-        let mut bd_scrut = 0usize;
-        let mut open_brace = None;
-        while cur < rb.len() {
-            match rb[cur] {
-                b'(' => pd += 1,
-                b')' => pd = pd.saturating_sub(1),
-                b'[' => kd += 1,
-                b']' => kd = kd.saturating_sub(1),
-                b'{' if pd == 0 && kd == 0 && bd_scrut == 0 => {
-                    if rhs[5..cur].trim().is_empty() {
-                        bd_scrut = 1;
-                    } else {
-                        open_brace = Some(cur);
-                        break;
-                    }
-                }
-                b'{' if pd == 0 && kd == 0 => bd_scrut += 1,
-                b'}' if pd == 0 && kd == 0 => bd_scrut = bd_scrut.saturating_sub(1),
-                _ => {}
-            }
-            cur += 1;
-        }
+        let (end_pos, found_brace) = find_header_expr_end(rhs, 5, false, false);
+        let open_brace = found_brace.then_some(end_pos);
         if let Some(ob) = open_brace {
             if ob + 1 < rhs.len() {
                 let body = &rhs[ob + 1..rhs.len() - 1];
@@ -3552,44 +3672,8 @@ fn collect_real_clock_bindings(
                                 );
                             }
                             let rhs_start = eq_pos + 1;
-                            let mut rhs_end = rhs_start;
-                            let mut paren_d = 0usize;
-                            let mut brace_d = 0usize;
-                            let mut bracket_d = 0usize;
-                            while rhs_end < bytes.len() {
-                                match bytes[rhs_end] {
-                                    b'(' => paren_d += 1,
-                                    b')' => paren_d = paren_d.saturating_sub(1),
-                                    b'{' if cond_let
-                                        && paren_d == 0
-                                        && brace_d == 0
-                                        && bracket_d == 0
-                                        && !code[rhs_start..rhs_end].trim().is_empty() =>
-                                    {
-                                        break
-                                    }
-                                    b'{' => brace_d += 1,
-                                    b'}' => brace_d = brace_d.saturating_sub(1),
-                                    b'[' => bracket_d += 1,
-                                    b']' => bracket_d = bracket_d.saturating_sub(1),
-                                    b'&' if cond_let
-                                        && paren_d == 0
-                                        && brace_d == 0
-                                        && bracket_d == 0
-                                        && rhs_end + 1 < bytes.len()
-                                        && bytes[rhs_end + 1] == b'&' =>
-                                    {
-                                        if is_let_chain_and_and(code, rhs_start, rhs_end) {
-                                            break;
-                                        }
-                                        rhs_end += 2;
-                                        continue;
-                                    }
-                                    b';' if paren_d == 0 && brace_d == 0 && bracket_d == 0 => break,
-                                    _ => {}
-                                }
-                                rhs_end += 1;
-                            }
+                            let (rhs_end, _) =
+                                find_header_expr_end(code, rhs_start, cond_let, true);
                             let mut rhs_trim = code[rhs_start..rhs_end].trim();
                             if !const_static_only && !cond_let {
                                 rhs_trim = strip_let_else_tail(rhs_trim);
@@ -3669,44 +3753,7 @@ fn collect_real_clock_bindings(
                             );
                         }
                         let rhs_start = eq_pos + 1;
-                        let mut rhs_end = rhs_start;
-                        let mut paren_d = 0usize;
-                        let mut brace_d = 0usize;
-                        let mut bracket_d = 0usize;
-                        while rhs_end < bytes.len() {
-                            match bytes[rhs_end] {
-                                b'(' => paren_d += 1,
-                                b')' => paren_d = paren_d.saturating_sub(1),
-                                b'{' if cond_let
-                                    && paren_d == 0
-                                    && brace_d == 0
-                                    && bracket_d == 0
-                                    && !code[rhs_start..rhs_end].trim().is_empty() =>
-                                {
-                                    break
-                                }
-                                b'{' => brace_d += 1,
-                                b'}' => brace_d = brace_d.saturating_sub(1),
-                                b'[' => bracket_d += 1,
-                                b']' => bracket_d = bracket_d.saturating_sub(1),
-                                b'&' if cond_let
-                                    && paren_d == 0
-                                    && brace_d == 0
-                                    && bracket_d == 0
-                                    && rhs_end + 1 < bytes.len()
-                                    && bytes[rhs_end + 1] == b'&' =>
-                                {
-                                    if is_let_chain_and_and(code, rhs_start, rhs_end) {
-                                        break;
-                                    }
-                                    rhs_end += 2;
-                                    continue;
-                                }
-                                b';' if paren_d == 0 && brace_d == 0 && bracket_d == 0 => break,
-                                _ => {}
-                            }
-                            rhs_end += 1;
-                        }
+                        let (rhs_end, _) = find_header_expr_end(code, rhs_start, cond_let, true);
                         let mut rhs_trim = code[rhs_start..rhs_end].trim();
                         if !const_static_only && !cond_let {
                             rhs_trim = strip_let_else_tail(rhs_trim);
@@ -3815,44 +3862,7 @@ fn collect_real_clock_bindings(
                 };
 
             let rhs_start = eq_pos + 1;
-            let mut rhs_end = rhs_start;
-            let mut paren_d = 0usize;
-            let mut brace_d = 0usize;
-            let mut bracket_d = 0usize;
-            while rhs_end < bytes.len() {
-                match bytes[rhs_end] {
-                    b'(' => paren_d += 1,
-                    b')' => paren_d = paren_d.saturating_sub(1),
-                    b'{' if cond_let
-                        && paren_d == 0
-                        && brace_d == 0
-                        && bracket_d == 0
-                        && !code[rhs_start..rhs_end].trim().is_empty() =>
-                    {
-                        break
-                    }
-                    b'{' => brace_d += 1,
-                    b'}' => brace_d = brace_d.saturating_sub(1),
-                    b'[' => bracket_d += 1,
-                    b']' => bracket_d = bracket_d.saturating_sub(1),
-                    b'&' if cond_let
-                        && paren_d == 0
-                        && brace_d == 0
-                        && bracket_d == 0
-                        && rhs_end + 1 < bytes.len()
-                        && bytes[rhs_end + 1] == b'&' =>
-                    {
-                        if is_let_chain_and_and(code, rhs_start, rhs_end) {
-                            break;
-                        }
-                        rhs_end += 2;
-                        continue;
-                    }
-                    b';' if paren_d == 0 && brace_d == 0 && bracket_d == 0 => break,
-                    _ => {}
-                }
-                rhs_end += 1;
-            }
+            let (rhs_end, _) = find_header_expr_end(code, rhs_start, cond_let, true);
             let mut rhs_slice = code[rhs_start..rhs_end].trim();
             // Strip `else { ... }` tail for `let Pat = expr else { ... };` without
             // stripping the `else` branch of an `if ... else ...` initializer or nested `if/else`.
@@ -3902,33 +3912,8 @@ fn collect_real_clock_bindings(
             }
         }
         for &after_match in &match_sites {
-            let mut cur = after_match;
-            let mut pd = 0usize;
-            let mut kd = 0usize;
-            let mut bd_scrut = 0usize;
-            let mut open_brace = None;
-            while cur < bytes.len() {
-                match bytes[cur] {
-                    b'(' => pd += 1,
-                    b')' => pd = pd.saturating_sub(1),
-                    b'[' => kd += 1,
-                    b']' => kd = kd.saturating_sub(1),
-                    b'{' if pd == 0 && kd == 0 && bd_scrut == 0 => {
-                        if code[after_match..cur].trim().is_empty() {
-                            // Leading block expression as match scrutinee: `match { RealClock } { ... }`
-                            bd_scrut = 1;
-                        } else {
-                            open_brace = Some(cur);
-                            break;
-                        }
-                    }
-                    b'{' if pd == 0 && kd == 0 => bd_scrut += 1,
-                    b'}' if pd == 0 && kd == 0 => bd_scrut = bd_scrut.saturating_sub(1),
-                    b';' if pd == 0 && kd == 0 && bd_scrut == 0 => break,
-                    _ => {}
-                }
-                cur += 1;
-            }
+            let (end_pos, found_brace) = find_header_expr_end(code, after_match, true, true);
+            let open_brace = found_brace.then_some(end_pos);
             let Some(ob) = open_brace else {
                 continue;
             };
@@ -4067,32 +4052,8 @@ fn collect_real_clock_bindings(
                 continue;
             }
             let iter_start = ip + 2;
-            let mut icur = iter_start;
-            let mut ipd = 0usize;
-            let mut ikd = 0usize;
-            let mut ibd = 0usize;
-            let mut iter_end = None;
-            while icur < bytes.len() {
-                match bytes[icur] {
-                    b'(' => ipd += 1,
-                    b')' => ipd = ipd.saturating_sub(1),
-                    b'[' => ikd += 1,
-                    b']' => ikd = ikd.saturating_sub(1),
-                    b'{' if ipd == 0 && ikd == 0 && ibd == 0 => {
-                        if code[iter_start..icur].trim().is_empty() {
-                            ibd = 1;
-                        } else {
-                            iter_end = Some(icur);
-                            break;
-                        }
-                    }
-                    b'{' if ipd == 0 && ikd == 0 => ibd += 1,
-                    b'}' if ipd == 0 && ikd == 0 => ibd = ibd.saturating_sub(1),
-                    b';' if ipd == 0 && ikd == 0 && ibd == 0 => break,
-                    _ => {}
-                }
-                icur += 1;
-            }
+            let (end_pos, found_brace) = find_header_expr_end(code, iter_start, true, true);
+            let iter_end = found_brace.then_some(end_pos);
             let Some(ie) = iter_end else {
                 continue;
             };
@@ -4428,8 +4389,8 @@ fn split_qualified_self_type(orig_before_def: &str) -> &str {
             && i > 0
             && i + 2 < bytes.len()
             && &bytes[i..i + 2] == b"as"
-            && bytes[i - 1].is_ascii_whitespace()
-            && bytes[i + 2].is_ascii_whitespace()
+            && is_ident_boundary_left(orig_before_def, i)
+            && is_ident_boundary_right(orig_before_def, i + 2)
         {
             return orig_before_def[..i].trim();
         }
@@ -9417,6 +9378,30 @@ fn has_matching_closure_pipe_params(bytes: &[u8], pipe_pos: usize) -> bool {
                 }
                 continue;
             }
+            if b == b'\'' && j + 1 < len {
+                if bytes[j + 1] == b'\\' {
+                    let mut k = j + 2;
+                    if k < len && bytes[k] != b'\n' {
+                        k += 1;
+                    }
+                    while k < len && bytes[k] != b'\'' && bytes[k] != b'\n' {
+                        k += 1;
+                    }
+                    if k < len && bytes[k] == b'\'' {
+                        j = k + 1;
+                        continue;
+                    }
+                } else if let Some(ch) = std::str::from_utf8(&bytes[j + 1..])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                {
+                    let close_pos = j + 1 + ch.len_utf8();
+                    if close_pos < len && bytes[close_pos] == b'\'' {
+                        j = close_pos + 1;
+                        continue;
+                    }
+                }
+            }
             if j + 1 < len
                 && ((b == b'-' && bytes[j + 1] == b'>')
                     || (b == b'=' && bytes[j + 1] == b'>')
@@ -9492,6 +9477,24 @@ fn has_matching_closure_pipe_params(bytes: &[u8], pipe_pos: usize) -> bool {
                 br += 1;
                 j += 1;
             }
+            b'{' => {
+                // Struct destructuring pattern in closure param: `|S { a }: S, ...|`
+                // Must be preceded by a path/generic token (ident, `>`, `]`), never bare `| { 1 } |`.
+                let mut prev = j;
+                while prev > pipe_pos + 1 && bytes[prev - 1].is_ascii_whitespace() {
+                    prev -= 1;
+                }
+                if prev > pipe_pos + 1
+                    && (is_ident_continue(bytes[prev - 1])
+                        || bytes[prev - 1] == b'>'
+                        || bytes[prev - 1] == b']')
+                {
+                    bc += 1;
+                    j += 1;
+                } else {
+                    return false;
+                }
+            }
             b'<' => {
                 if j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
                     return false;
@@ -9552,6 +9555,8 @@ fn preprocess_rust_source_impl(
     let mut pending_semi_terminated = false;
     let mut pending_item_kw = PendingItemKw::Unknown;
     let mut in_where_clause = false;
+    let mut pending_is_cond_header = false;
+    let mut cfg_test_in_cond_header = false;
     let mut in_cfg_test = false;
     let mut cfg_test_depth = 0usize;
     let mut cfg_test_is_inner = false;
@@ -9806,7 +9811,7 @@ fn preprocess_rust_source_impl(
                                 let allowed = match next {
                                     b',' | b';' | b')' | b']' | b'}' | b'=' | b'+' => true,
                                     b'(' | b':' => !in_expr_context || is_turbofish,
-                                    b'{' => !in_expr_context,
+                                    b'{' => !in_expr_context || is_turbofish,
                                     b'-' => k + 1 < len && bytes[k + 1] == b'>',
                                     b if is_ident_start(b) => {
                                         !in_expr_context
@@ -10147,6 +10152,9 @@ fn preprocess_rust_source_impl(
                         } else if !is_raw && matches!(kw, "const" | "static" | "type" | "let") {
                             pending_item_kw = PendingItemKw::SemiInit;
                         } else {
+                            if !is_raw && matches!(kw, "if" | "while") {
+                                pending_is_cond_header = true;
+                            }
                             pending_item_kw = PendingItemKw::Other;
                         }
                     }
@@ -10179,6 +10187,8 @@ fn preprocess_rust_source_impl(
                 {
                     in_cfg_test = true;
                     cfg_test_depth = brace_depth;
+                    cfg_test_in_cond_header = pending_is_cond_header;
+                    pending_is_cond_header = false;
                     pending_cfg_test = false;
                     pending_item_kw = PendingItemKw::Unknown;
                     in_where_clause = false;
@@ -10268,7 +10278,19 @@ fn preprocess_rust_source_impl(
                         let next_is_else = la + 4 <= len
                             && &bytes[la..la + 4] == b"else"
                             && is_ident_boundary_right(content, la + 4);
-                        if next_is_else {
+                        let next_is_fat_arrow =
+                            la + 1 < len && bytes[la] == b'=' && bytes[la + 1] == b'>';
+                        let next_is_logic_op = la + 1 < len
+                            && ((bytes[la] == b'&' && bytes[la + 1] == b'&')
+                                || (bytes[la] == b'|' && bytes[la + 1] == b'|'));
+                        let next_is_cond_body =
+                            cfg_test_in_cond_header && la < len && bytes[la] == b'{';
+                        cfg_test_in_cond_header = false;
+                        if next_is_else
+                            || next_is_fat_arrow
+                            || next_is_logic_op
+                            || next_is_cond_body
+                        {
                             pending_cfg_test = true;
                             pending_depth = brace_depth;
                             pending_paren = paren_depth;
@@ -10278,6 +10300,7 @@ fn preprocess_rust_source_impl(
                             pending_semi_terminated = false;
                             pending_item_kw = PendingItemKw::Unknown;
                             in_where_clause = false;
+                            pending_is_cond_header = next_is_logic_op;
                         }
                     }
                 }
@@ -12388,7 +12411,7 @@ fn header_has_keyword(prod_masked: &str, delim_pos: usize, kw: &str) -> bool {
                 while i > 0 && is_ident_continue(bytes[i - 1]) {
                     i -= 1;
                 }
-                if &prod_masked[i..end] == kw {
+                if !is_raw_ident_prefix(prod_masked, i) && &prod_masked[i..end] == kw {
                     return true;
                 }
             } else {
@@ -12566,11 +12589,13 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                         scan -= 1;
                     }
                     let word = &prod_masked[scan..end];
-                    if matches!(word, "let" | "for" | "fn") {
-                        return false;
-                    }
-                    if word == "in" {
-                        break;
+                    if !is_raw_ident_prefix(prod_masked, scan) {
+                        if matches!(word, "let" | "for" | "fn") {
+                            return false;
+                        }
+                        if word == "in" {
+                            break;
+                        }
                     }
                 } else {
                     scan -= 1;
@@ -12626,7 +12651,9 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                         while scan > 0 && is_ident_continue(bytes[scan - 1]) {
                             scan -= 1;
                         }
-                        if &prod_masked[scan..end] == "if" {
+                        if !is_raw_ident_prefix(prod_masked, scan)
+                            && &prod_masked[scan..end] == "if"
+                        {
                             saw_fat_arrow_or_if = true;
                             break;
                         }
@@ -12784,10 +12811,37 @@ fn code_contains_include_macro_or_import(code: &str) -> bool {
                     Some(stmt_start) => prev_trimmed[stmt_start + 1..].trim_start(),
                     None => prev_trimmed.trim_start(),
                 };
-                if stmt_prefix.starts_with("use ")
-                    || stmt_prefix.starts_with("pub use ")
-                    || (stmt_prefix.starts_with("pub(") && stmt_prefix.contains(" use "))
-                {
+                let mut head = strip_leading_rust_attrs(stmt_prefix).trim_start();
+                if let Some(after_pub) = head.strip_prefix("pub") {
+                    if after_pub
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+                    {
+                        let mut rest = after_pub.trim_start();
+                        if rest.starts_with('(') {
+                            let rb = rest.as_bytes();
+                            let mut pd = 0usize;
+                            let mut close = None;
+                            for (idx, &ch) in rb.iter().enumerate() {
+                                if ch == b'(' {
+                                    pd += 1;
+                                } else if ch == b')' {
+                                    pd = pd.saturating_sub(1);
+                                    if pd == 0 {
+                                        close = Some(idx);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(c) = close {
+                                rest = rest[c + 1..].trim_start();
+                            }
+                        }
+                        head = strip_leading_rust_attrs(rest).trim_start();
+                    }
+                }
+                if head.starts_with("use") && is_ident_boundary_right(head, 3) {
                     return true;
                 }
             }
@@ -14329,6 +14383,7 @@ fn find_monitored_as_aliases<'a>(prod: &str, monitored: &[&'a str]) -> Vec<&'a s
         if &bytes[i..i + 2] == b"as"
             && bytes[i + 2].is_ascii_whitespace()
             && !prev_char_is_ident_continue(prod, i)
+            && !is_raw_ident_prefix(prod, i)
         {
             let mut j = i + 2;
             while j < len && bytes[j].is_ascii_whitespace() {

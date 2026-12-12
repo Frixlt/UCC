@@ -1840,14 +1840,20 @@ fn phase3_check_traceability_loc_facade_and_toml_literals() {
     assert!(!rep.passed);
     assert!(!rep.daemon_core_file_loc_limit.passed);
     assert!(
-        !rep.daemon_core_file_loc_limit.violations.is_empty(),
-        "expected missing-dir diagnostic in daemon_core_file_loc_limit: {:?}",
+        rep.daemon_core_file_loc_limit
+            .violations
+            .iter()
+            .any(|v| v.contains("crates/ucc-daemon-core/src")),
+        "expected missing crates/ucc-daemon-core/src diagnostic in daemon_core_file_loc_limit: {:?}",
         rep.daemon_core_file_loc_limit
     );
     assert!(!rep.uccd_facade_complexity.passed);
     assert!(
-        !rep.uccd_facade_complexity.violations.is_empty(),
-        "expected missing-dir diagnostic in uccd_facade_complexity: {:?}",
+        rep.uccd_facade_complexity
+            .violations
+            .iter()
+            .any(|v| v.contains("crates/uccd/src")),
+        "expected missing crates/uccd/src diagnostic in uccd_facade_complexity: {:?}",
         rep.uccd_facade_complexity
     );
     assert!(!rep.requirements_traceability_present.passed);
@@ -2022,4 +2028,106 @@ fn xtask_cli_readonly_repo_checks() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn round50_phase3_target_component_cfg_test_block_and_renamed_dep_alias() {
+    // R4-50-P2-1: explicit target path containing `target` or `.git` in any path component
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("tools/ucc-sim-runtime/sub/target")).unwrap();
+    fs::write(
+        root.join("tools/Cargo.toml"),
+        "[workspace]\nmembers = [\"ucc-sim-runtime\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/ucc-sim-runtime/Cargo.toml"),
+        "[package]\nname = \"ucc-sim-runtime\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"sub/target/sneak.rs\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/ucc-sim-runtime/sub/target/sneak.rs"),
+        "#![forbid(unsafe_code)]\npub fn x() {}\n",
+    )
+    .unwrap();
+    fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+    let rep_target = run_phase3_check(root);
+    assert!(!rep_target.tools_workspace_hygiene.passed);
+    assert!(
+        rep_target
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("sub/target/sneak.rs")
+                && (v.contains("target") || v.contains("build/VCS"))),
+        "expected nested target component rejection, got {:?}",
+        rep_target.tools_workspace_hygiene.violations
+    );
+
+    // R4-50-P2-2: #[path = "..."] mod inside #[cfg(test)] fn body must be excluded from production LOC
+    let tmp2 = TempDir::new().unwrap();
+    let root2 = tmp2.path();
+    fs::create_dir_all(root2.join("crates/ucc-daemon-core/src")).unwrap();
+    fs::create_dir_all(root2.join("crates/uccd/src")).unwrap();
+    fs::write(
+        root2.join("crates/ucc-daemon-core/src/lib.rs"),
+        r#"
+#[cfg(test)]
+fn test_wrapper() {
+    #[path = "huge_test_helper.rs"]
+    mod huge_test_helper;
+}
+pub type HiddenLock = std::sync::Mutex<u32>;
+pub fn ok() {}
+"#,
+    )
+    .unwrap();
+    // Create a file exceeding the LOC limit (> 700 lines) that is only included inside #[cfg(test)] fn
+    let huge = "pub fn line() {}\n".repeat(800);
+    fs::write(
+        root2.join("crates/ucc-daemon-core/src/huge_test_helper.rs"),
+        huge,
+    )
+    .unwrap();
+    fs::write(
+        root2.join("crates/uccd/Cargo.toml"),
+        r#"[package]
+name = "uccd"
+version = "1.2.0"
+
+[dependencies]
+core_alias = { package = "ucc-daemon-core", path = "../ucc-daemon-core" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root2.join("crates/ucc-daemon-core/Cargo.toml"),
+        "[package]\nname = \"ucc-daemon-core\"\nversion = \"1.2.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root2.join("crates/uccd/src/lib.rs"),
+        "pub struct UccdFacade { lock: core_alias::HiddenLock }\n",
+    )
+    .unwrap();
+    fs::write(root2.join("Cargo.lock"), "version = 4\n").unwrap();
+    let rep2 = run_phase3_check(root2);
+    assert!(
+        rep2.daemon_core_file_loc_limit.passed,
+        "#[cfg(test)] fn-scoped #[path] mod should be excluded from LOC limit: {:?}",
+        rep2.daemon_core_file_loc_limit
+    );
+    // R4-50-P3-1: renamed dependency alias `core_alias` for `ucc-daemon-core` must resolve
+    // cross-crate lock aliases inside UccdFacade.
+    assert!(
+        !rep2.uccd_facade_complexity.passed
+            && rep2
+                .uccd_facade_complexity
+                .violations
+                .iter()
+                .any(|v| v.contains("HiddenLock") || v.contains("business mutex")),
+        "renamed dep alias `core_alias::HiddenLock` must be caught by uccd_facade_complexity: {:?}",
+        rep2.uccd_facade_complexity
+    );
 }

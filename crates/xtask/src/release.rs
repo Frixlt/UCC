@@ -157,33 +157,46 @@ pub fn resolve_release_sha256(source: &ReleaseChecksumSource) -> Result<String, 
 }
 
 fn find_unquoted_close_paren(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
-    let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i = BashBraceTracker::scan_param_expansion(bytes, i + 2, true);
+                continue;
+            }
+            if b == b'"' {
                 in_double = false;
             }
-        } else if in_single {
-            if ch == '\'' {
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
                 in_single = false;
             }
-        } else if escaped {
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            in_double = true;
-        } else if ch == '\'' {
-            in_single = true;
-        } else if ch == ')' {
-            return Some(idx);
+            i += 1;
+            continue;
         }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b')' {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
@@ -221,6 +234,9 @@ fn first_shell_token_span(s: &str) -> Result<Option<(usize, usize)>, String> {
                     escaped = false;
                 } else if bytes[i] == b'\\' {
                     escaped = true;
+                } else if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                    i = BashBraceTracker::scan_param_expansion(bytes, i + 2, true);
+                    continue;
                 } else if bytes[i] == b'"' {
                     i += 1;
                     closed = true;
@@ -273,6 +289,11 @@ pub fn strip_bash_comment(line: &str) -> &str {
                 prev_escaped = false;
                 continue;
             }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i = BashBraceTracker::scan_param_expansion(bytes, i + 2, true);
+                prev_escaped = false;
+                continue;
+            }
             if b == b'"' {
                 in_double = false;
             }
@@ -318,6 +339,10 @@ pub fn strip_bash_comment(line: &str) -> &str {
 }
 
 fn shell_expr_references_var(expr: &str, var_name: &str) -> bool {
+    shell_expr_references_var_inner(expr, var_name, false)
+}
+
+fn shell_expr_references_var_inner(expr: &str, var_name: &str, outer_in_double: bool) -> bool {
     let bytes = expr.as_bytes();
     let var_bytes = var_name.as_bytes();
     let is_var_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -348,7 +373,7 @@ fn shell_expr_references_var(expr: &str, var_name: &str) -> bool {
                 i += 2;
                 continue;
             }
-            if b == b'\'' {
+            if b == b'\'' && !outer_in_double {
                 in_single = true;
                 i += 1;
                 continue;
@@ -363,7 +388,10 @@ fn shell_expr_references_var(expr: &str, var_name: &str) -> bool {
             let after_dollar = i + 1;
             if after_dollar < bytes.len() && bytes[after_dollar] == b'{' {
                 let name_start = after_dollar + 1;
-                if bytes[name_start..].starts_with(var_bytes) {
+                let effective_dq = in_double || outer_in_double;
+                let (end, closed) =
+                    BashBraceTracker::scan_param_expansion_closed(bytes, name_start, effective_dq);
+                if closed && bytes[name_start..].starts_with(var_bytes) {
                     let after_name = name_start + var_bytes.len();
                     if after_name < bytes.len()
                         && matches!(
@@ -381,46 +409,21 @@ fn shell_expr_references_var(expr: &str, var_name: &str) -> bool {
                                 | b'@'
                         )
                     {
-                        // Verify the `${...}` expansion has a matching closing `}`.
-                        let mut k = after_name;
-                        let mut brace_depth = 1usize;
-                        let mut p_sq = false;
-                        let mut p_dq = false;
-                        while k < bytes.len() && brace_depth > 0 {
-                            let cb = bytes[k];
-                            if p_sq {
-                                if cb == b'\'' {
-                                    p_sq = false;
-                                }
-                            } else if p_dq {
-                                if cb == b'\\' && k + 1 < bytes.len() {
-                                    k += 2;
-                                    continue;
-                                }
-                                if cb == b'"' {
-                                    p_dq = false;
-                                }
-                            } else if cb == b'\\' && k + 1 < bytes.len() {
-                                k += 2;
-                                continue;
-                            } else if cb == b'\'' && !in_double {
-                                p_sq = true;
-                            } else if cb == b'"' {
-                                p_dq = true;
-                            } else if cb == b'$' && k + 1 < bytes.len() && bytes[k + 1] == b'{' {
-                                brace_depth += 1;
-                                k += 2;
-                                continue;
-                            } else if cb == b'}' {
-                                brace_depth -= 1;
-                            }
-                            k += 1;
-                        }
-                        if brace_depth == 0 {
-                            return true;
-                        }
+                        return true;
                     }
                 }
+                if closed
+                    && end > name_start + 1
+                    && shell_expr_references_var_inner(
+                        &expr[name_start..end - 1],
+                        var_name,
+                        effective_dq,
+                    )
+                {
+                    return true;
+                }
+                i = end;
+                continue;
             } else if bytes[after_dollar..].starts_with(var_bytes) {
                 let after_name = after_dollar + var_bytes.len();
                 if after_name == bytes.len() || !is_var_char(bytes[after_name]) {
@@ -456,6 +459,13 @@ fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) 
                 out.push('\\');
                 out.push(next_ch);
                 i += 1 + next_ch.len_utf8();
+                prev_escaped = false;
+                continue;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                let next = BashBraceTracker::scan_param_expansion(bytes, i + 2, true);
+                out.push_str(&line[i..next]);
+                i = next;
                 prev_escaped = false;
                 continue;
             }
@@ -519,7 +529,11 @@ impl BashBraceTracker {
         self.brace_depth == 0 && !self.in_sq && !self.in_dq
     }
 
-    fn scan_param_expansion(b: &[u8], start_after_open: usize, in_double: bool) -> usize {
+    fn scan_param_expansion_closed(
+        b: &[u8],
+        start_after_open: usize,
+        in_double: bool,
+    ) -> (usize, bool) {
         let mut bi = start_after_open;
         let mut pdepth = 1usize;
         let mut p_sq = false;
@@ -554,7 +568,11 @@ impl BashBraceTracker {
             }
             bi += 1;
         }
-        bi
+        (bi, pdepth == 0)
+    }
+
+    fn scan_param_expansion(b: &[u8], start_after_open: usize, in_double: bool) -> usize {
+        Self::scan_param_expansion_closed(b, start_after_open, in_double).0
     }
 
     fn feed_line(&mut self, line: &str) {
@@ -1411,6 +1429,52 @@ prepare() {
         assert!(
             out.contains("sha256sums=(\"${_prefix:-'}$_release_sha256\")"),
             "sha256sums referencing _release_sha256 after single quote in double-quoted ${{...}} must remain intact:\n{out}"
+        );
+        // Also cover direct `${_release_sha256:-'}` branch.
+        let direct = concat!(
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"${_release_sha256:-'}\")\n",
+        );
+        let out_direct = rewrite_pkgbuild_sha256(direct, &digest)
+            .expect("single quote inside double-quoted ${_release_sha256:-'} must match");
+        assert!(out_direct.contains(&format!("_release_sha256='{digest}'")));
+    }
+
+    #[test]
+    fn round50_nested_double_quotes_in_param_expansion() {
+        let digest = "b".repeat(64);
+        // 1. Nested double quotes containing `'` or `)` inside `"${var:-"..."}"`.
+        let with_sq = concat!(
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"${UCC_TARBALL_SHA256:-\"'\"}$_release_sha256\")\n",
+        );
+        let out_sq = rewrite_pkgbuild_sha256(with_sq, &digest)
+            .expect("nested double-quoted single quote inside ${...} must not desync");
+        assert!(out_sq.contains(&format!("_release_sha256='{digest}'")));
+        assert!(shell_expr_references_var(
+            "\"${UCC_TARBALL_SHA256:-\"'\"}$_release_sha256\"",
+            "_release_sha256"
+        ));
+
+        let with_paren = concat!(
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"${UCC_TARBALL_SHA256:-\")\"}$_release_sha256\")\n",
+        );
+        let out_paren = rewrite_pkgbuild_sha256(with_paren, &digest)
+            .expect("nested double-quoted `)` inside ${...} must not prematurely close array");
+        assert!(out_paren.contains(&format!("_release_sha256='{digest}'")));
+
+        // 2. Fallback rewrite with nested `)` inside `"${_prefix:-")"}"`.
+        let fallback = "sha256sums=(\"${_prefix:-\")\"}\")\n";
+        let out_fb = rewrite_pkgbuild_sha256(fallback, &digest)
+            .expect("find_unquoted_close_paren must ignore `)` inside nested double-quoted ${...}");
+        assert_eq!(out_fb, format!("sha256sums=('{digest}')\n"));
+
+        // 3. strip_bash_comment preserves `#` inside `"${_prefix:-" # default"}"`.
+        let comment_line = "_release_sha256=\"${_prefix:-\" # default\"}\" # real comment";
+        assert_eq!(
+            strip_bash_comment(comment_line).trim_end(),
+            "_release_sha256=\"${_prefix:-\" # default\"}\""
         );
     }
 }

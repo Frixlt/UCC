@@ -65,7 +65,8 @@ elif [ -n "${RUSTFLAGS:-}" ]; then
   done
   set +f
 fi
-ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}--remap-path-prefix=%{_builddir}=.${SEP}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+BUILD_ROOT="$(cd .. && pwd)"
+ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}--remap-path-prefix=${BUILD_ROOT}=.${SEP}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 unset RUSTFLAGS
 CARGO_ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}" \
   cargo build --workspace --release --locked ${OFFLINE_FLAG} %{?_smp_build_ncpus:-j%{_smp_build_ncpus}} --bins --target-dir target/rpm
@@ -87,10 +88,10 @@ CARGO_ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}" \
 target/rpm/release/xtask install-runtime "%{buildroot}%{_prefix}" target/rpm/release
 
 # Create configuration directory
-mkdir -p %{buildroot}%{_sysconfdir}/ucc
+mkdir -p -- "%{buildroot}%{_sysconfdir}/ucc"
 
 # Set permissions
-chmod 755 %{buildroot}%{_sysconfdir}/ucc
+chmod 755 -- "%{buildroot}%{_sysconfdir}/ucc"
 
 %check
 bash scripts/check_gui_ldd.sh "%{buildroot}%{_bindir}/ucc-gui"

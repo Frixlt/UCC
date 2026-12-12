@@ -2073,8 +2073,12 @@ fn r2_f1_no_sim_deps_fails_closed_when_tools_is_regular_file() {
     write_file(root, "Cargo.lock", "version = 4\n");
     let rep = check_no_sim_deps_in_prod_lock(root);
     assert!(
-        !rep.passed && rep.error.is_some(),
-        "regular file replacing tools/ must fail closed, got {rep:?}"
+        !rep.passed
+            && rep
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("tools") && e.contains("non-directory")),
+        "regular file replacing tools/ must fail closed with tools/ directory error, got {rep:?}"
     );
 }
 
@@ -2771,6 +2775,14 @@ pub fn bypass() { let _ = (Clock::now)(&LOCAL_CLK); }
             !rep.passed,
             "expected private const LOCAL_CLK Clock::now bypass to fail"
         );
+        assert_eq!(rep.violations.len(), 1, "got {:?}", rep.violations);
+        assert!(
+            rep.violations[0]
+                .snippet
+                .contains("(Clock::now)(&LOCAL_CLK)"),
+            "unexpected violation snippet: {:?}",
+            rep.violations
+        );
     }
 
     // 3. R2-P1-3: array repeat syntax `[RealClock; 1][0]`, `let [c] = [RealClock; 1]`, `[RealClock; 1][0].now()`
@@ -2830,6 +2842,12 @@ pub fn bypass() -> std::time::Instant { Sneaky::now() }
             !rep.passed,
             "expected multiline as-projection Instant bypass to fail"
         );
+        assert_eq!(rep.violations.len(), 1, "got {:?}", rep.violations);
+        assert!(
+            rep.violations[0].snippet.contains("Sneaky::now()"),
+            "unexpected violation snippet: {:?}",
+            rep.violations
+        );
     }
 
     // 5. R2-P1-5: generic fn bound containing `->` before RealClock param
@@ -2850,6 +2868,12 @@ pub fn bypass<F: Fn() -> ()>(_cb: F, c: RealClock) { let _ = c.now(); }
         assert!(
             !rep.passed,
             "expected Fn() -> () generic bound RealClock param bypass to fail"
+        );
+        assert_eq!(rep.violations.len(), 1, "got {:?}", rep.violations);
+        assert!(
+            rep.violations[0].snippet.contains("c.now()"),
+            "unexpected violation snippet: {:?}",
+            rep.violations
         );
     }
 

@@ -127,8 +127,8 @@ if [[ -z "$OUT_DIR" ]]; then
   exit 2
 fi
 
-mkdir -p "$OUT_DIR"
-OUT_DIR="$(readlink -f "$OUT_DIR")"
+mkdir -p -- "$OUT_DIR"
+OUT_DIR="$(readlink -f -- "$OUT_DIR")"
 ARCH_OUT_DIR="${OUT_DIR}/arch/x86_64"
 
 WORK_DIR=""
@@ -140,20 +140,20 @@ STAGED_TMP_PATHS=()
 
 cleanup() {
   if [[ -n "$ACTIVE_TMP_FILE" && -f "$ACTIVE_TMP_FILE" ]]; then
-    rm -f "$ACTIVE_TMP_FILE"
+    rm -f -- "$ACTIVE_TMP_FILE"
   fi
   if [[ "${#STAGED_TMP_PATHS[@]}" -gt 0 ]]; then
     rm -rf -- "${STAGED_TMP_PATHS[@]}"
   fi
   if [[ -n "$PASS_FILE" && -f "$PASS_FILE" ]]; then
-    rm -f "$PASS_FILE"
+    rm -f -- "$PASS_FILE"
   fi
   if [[ -n "$GPG_TMP" && -d "$GPG_TMP" ]]; then
     GNUPGHOME="$GPG_TMP" gpgconf --kill gpg-agent >/dev/null 2>&1 || true
-    rm -rf "$GPG_TMP"
+    rm -rf -- "$GPG_TMP"
   fi
   if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
-    rm -rf "$WORK_DIR"
+    rm -rf -- "$WORK_DIR"
   fi
 }
 trap cleanup EXIT
@@ -179,9 +179,9 @@ require_build_inputs() {
     fi
   done
 
-  TARBALL="$(readlink -f "$TARBALL")"
-  PKGBUILD_PATH="$(readlink -f "$PKGBUILD_PATH")"
-  INSTALL_PATH="$(readlink -f "$INSTALL_PATH")"
+  TARBALL="$(readlink -f -- "$TARBALL")"
+  PKGBUILD_PATH="$(readlink -f -- "$PKGBUILD_PATH")"
+  INSTALL_PATH="$(readlink -f -- "$INSTALL_PATH")"
 }
 
 require_gpg_key() {
@@ -198,7 +198,7 @@ setup_gpg_home() {
   fi
 
   GPG_TMP="$(mktemp -d)"
-  chmod 700 "$GPG_TMP"
+  chmod 700 -- "$GPG_TMP"
   cat > "${GPG_TMP}/gpg.conf" <<'EOF'
 batch
 yes
@@ -215,7 +215,7 @@ EOF
   if [[ -n "${ARCH_REPO_GPG_PASSPHRASE:-}" ]]; then
     PASS_FILE="${GPG_TMP}/passphrase"
     (umask 077 && printf '%s' "$ARCH_REPO_GPG_PASSPHRASE" > "$PASS_FILE")
-    chmod 600 "$PASS_FILE"
+    chmod 600 -- "$PASS_FILE"
   fi
 
   local import_args=(--batch --pinentry-mode loopback)
@@ -244,16 +244,16 @@ gpg_detach_sign() {
     gpg_args+=(--passphrase-file "$PASS_FILE")
   fi
   local dir tmp_file
-  dir="$(dirname "$target_file")"
+  dir="$(dirname -- "$target_file")"
   tmp_file="$(mktemp "${dir}/.tmp.XXXXXX")"
   ACTIVE_TMP_FILE="$tmp_file"
   if ! gpg "${gpg_args[@]}" --output "$tmp_file" "$target_file"; then
-    rm -f "$tmp_file"
+    rm -f -- "$tmp_file"
     ACTIVE_TMP_FILE=""
     return 1
   fi
-  if ! chmod 0644 "$tmp_file" || ! mv -f "$tmp_file" "${target_file}.sig"; then
-    rm -f "$tmp_file"
+  if ! chmod 0644 -- "$tmp_file" || ! mv -f -- "$tmp_file" "${target_file}.sig"; then
+    rm -f -- "$tmp_file"
     ACTIVE_TMP_FILE=""
     return 1
   fi
@@ -264,17 +264,17 @@ atomic_write_cmd() {
   local dest="$1"
   shift
   local dir tmp_file
-  dir="$(dirname "$dest")"
-  mkdir -p "$dir"
+  dir="$(dirname -- "$dest")"
+  mkdir -p -- "$dir"
   tmp_file="$(mktemp "${dir}/.tmp.XXXXXX")"
   ACTIVE_TMP_FILE="$tmp_file"
   if ! "$@" > "$tmp_file"; then
-    rm -f "$tmp_file"
+    rm -f -- "$tmp_file"
     ACTIVE_TMP_FILE=""
     return 1
   fi
-  if ! chmod 0644 "$tmp_file" || ! mv -f "$tmp_file" "$dest"; then
-    rm -f "$tmp_file"
+  if ! chmod 0644 -- "$tmp_file" || ! mv -f -- "$tmp_file" "$dest"; then
+    rm -f -- "$tmp_file"
     ACTIVE_TMP_FILE=""
     return 1
   fi
@@ -282,7 +282,7 @@ atomic_write_cmd() {
 }
 
 export_public_key() {
-  mkdir -p "$ARCH_OUT_DIR"
+  mkdir -p -- "$ARCH_OUT_DIR"
   atomic_write_cmd "${OUT_DIR}/ucc-rusted.gpg" gpg --armor --export "$GPG_FPR"
   atomic_write_cmd "${ARCH_OUT_DIR}/ucc-rusted.gpg" cat "${OUT_DIR}/ucc-rusted.gpg"
   atomic_write_cmd "${ARCH_OUT_DIR}/KEY_FINGERPRINT.txt" printf '%s\n' "$GPG_FPR"
@@ -296,15 +296,15 @@ run_build_only() {
   fi
 
   WORK_DIR="$(mktemp -d /tmp/ucc-arch-build.XXXXXX)"
-  WORK_DIR="$(readlink -f "$WORK_DIR")"
+  WORK_DIR="$(readlink -f -- "$WORK_DIR")"
   mkdir -p \
     "${WORK_DIR}/ucc-rusted" \
     "${WORK_DIR}/pkgs/ucc-rusted" \
     "${WORK_DIR}/pkgs/uwcc-dkms"
 
-  cp "$PKGBUILD_PATH" "${WORK_DIR}/ucc-rusted/PKGBUILD"
-  cp "$INSTALL_PATH" "${WORK_DIR}/ucc-rusted/ucc.install"
-  cp "$TARBALL" "${WORK_DIR}/ucc-rusted/ucc-${VERSION}.tar.gz"
+  cp -- "$PKGBUILD_PATH" "${WORK_DIR}/ucc-rusted/PKGBUILD"
+  cp -- "$INSTALL_PATH" "${WORK_DIR}/ucc-rusted/ucc.install"
+  cp -- "$TARBALL" "${WORK_DIR}/ucc-rusted/ucc-${VERSION}.tar.gz"
 
   local pkgbuild_distver
   pkgbuild_distver="$(
@@ -316,7 +316,7 @@ run_build_only() {
   fi
 
   chown root:root "$WORK_DIR" "${WORK_DIR}/pkgs"
-  chmod 0755 "$WORK_DIR" "${WORK_DIR}/pkgs"
+  chmod 0755 -- "$WORK_DIR" "${WORK_DIR}/pkgs"
   chown -R builder: \
     "${WORK_DIR}/ucc-rusted" \
     "${WORK_DIR}/pkgs/ucc-rusted" \
@@ -359,7 +359,7 @@ run_build_only() {
   env -u ARCH_REPO_GPG_KEY -u ARCH_REPO_GPG_PASSPHRASE su -s /bin/bash builder -c \
     "cd ${q_dkms_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_dkms_pkgdest} BUILDDIR=${q_dkms_dir} PKGEXT='.pkg.tar.zst' makepkg --noconfirm --nodeps"
 
-  mkdir -p "$ARCH_OUT_DIR"
+  mkdir -p -- "$ARCH_OUT_DIR"
 
   if ! [[ ! -L "${WORK_DIR}/pkgs" && ! -L "${WORK_DIR}/pkgs/ucc-rusted" && ! -L "${WORK_DIR}/pkgs/uwcc-dkms" ]]; then
     echo "ERROR: package output directory is a symlink under ${WORK_DIR}/pkgs" >&2
@@ -369,7 +369,7 @@ run_build_only() {
     pkill -KILL -u builder 2>/dev/null || true
   fi
   chown -R --no-dereference root:root "${WORK_DIR}/pkgs/ucc-rusted" "${WORK_DIR}/pkgs/uwcc-dkms"
-  chmod 0755 "${WORK_DIR}/pkgs/ucc-rusted" "${WORK_DIR}/pkgs/uwcc-dkms"
+  chmod 0755 -- "${WORK_DIR}/pkgs/ucc-rusted" "${WORK_DIR}/pkgs/uwcc-dkms"
 
   local -a staged_tmps=()
   local -a staged_names=()
@@ -380,18 +380,18 @@ run_build_only() {
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
-    if ! [[ ! -L "$pkg" && -f "$pkg" ]] || [[ "$(readlink -f "$pkg")" != "${WORK_DIR}/pkgs/"* ]]; then
-      rm -f "${staged_tmps[@]}"
+    if ! [[ ! -L "$pkg" && -f "$pkg" ]] || [[ "$(readlink -f -- "$pkg")" != "${WORK_DIR}/pkgs/"* ]]; then
+      rm -f -- "${staged_tmps[@]}"
       echo "ERROR: built package entry is not a regular file inside ${WORK_DIR}/pkgs: ${pkg}" >&2
       exit 1
     fi
-    base_name="$(basename "$pkg")"
+    base_name="$(basename -- "$pkg")"
     safe_name="${base_name//:/_}"
     tmp_pkg="$(mktemp "${ARCH_OUT_DIR}/.tmp.pkg.XXXXXX")"
     STAGED_TMP_PATHS+=("$tmp_pkg")
     ACTIVE_TMP_FILE="$tmp_pkg"
-    if ! cp --no-dereference "$pkg" "$tmp_pkg" || ! chmod 0644 "$tmp_pkg"; then
-      rm -f "$tmp_pkg" "${staged_tmps[@]}"
+    if ! cp --no-dereference -- "$pkg" "$tmp_pkg" || ! chmod 0644 -- "$tmp_pkg"; then
+      rm -f -- "$tmp_pkg" "${staged_tmps[@]}"
       ACTIVE_TMP_FILE=""
       exit 1
     fi
@@ -406,18 +406,18 @@ run_build_only() {
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
-    if ! [[ ! -L "$pkg" && -f "$pkg" ]] || [[ "$(readlink -f "$pkg")" != "${WORK_DIR}/pkgs/"* ]]; then
-      rm -f "${staged_tmps[@]}"
+    if ! [[ ! -L "$pkg" && -f "$pkg" ]] || [[ "$(readlink -f -- "$pkg")" != "${WORK_DIR}/pkgs/"* ]]; then
+      rm -f -- "${staged_tmps[@]}"
       echo "ERROR: built package entry is not a regular file inside ${WORK_DIR}/pkgs: ${pkg}" >&2
       exit 1
     fi
-    base_name="$(basename "$pkg")"
+    base_name="$(basename -- "$pkg")"
     safe_name="${base_name//:/_}"
     tmp_pkg="$(mktemp "${ARCH_OUT_DIR}/.tmp.pkg.XXXXXX")"
     STAGED_TMP_PATHS+=("$tmp_pkg")
     ACTIVE_TMP_FILE="$tmp_pkg"
-    if ! cp --no-dereference "$pkg" "$tmp_pkg" || ! chmod 0644 "$tmp_pkg"; then
-      rm -f "$tmp_pkg" "${staged_tmps[@]}"
+    if ! cp --no-dereference -- "$pkg" "$tmp_pkg" || ! chmod 0644 -- "$tmp_pkg"; then
+      rm -f -- "$tmp_pkg" "${staged_tmps[@]}"
       ACTIVE_TMP_FILE=""
       exit 1
     fi
@@ -429,12 +429,12 @@ run_build_only() {
   shopt -u nullglob
 
   if [[ "$copied_main" -eq 0 || "$copied_dkms" -eq 0 ]]; then
-    rm -f "${staged_tmps[@]}"
+    rm -f -- "${staged_tmps[@]}"
     echo "ERROR: expected both ucc-rusted (${copied_main}) and uwcc-dkms (${copied_dkms}) packages" >&2
     exit 1
   fi
 
-  rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig \
+  rm -f -- "${ARCH_OUT_DIR}"/*.pkg.tar.zst "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig \
     "${ARCH_OUT_DIR}/ucc-rusted.db"* "${ARCH_OUT_DIR}/ucc-rusted.files"* \
     "${ARCH_OUT_DIR}/SHA256SUMS" "${ARCH_OUT_DIR}/arch-packages-manifest.sha256" "${ARCH_OUT_DIR}/VERSION.txt" \
     "${ARCH_OUT_DIR}/KEY_FINGERPRINT.txt" "${ARCH_OUT_DIR}/ucc-rusted.gpg" \
@@ -442,7 +442,7 @@ run_build_only() {
 
   local idx
   for idx in "${!staged_tmps[@]}"; do
-    mv -f "${staged_tmps[$idx]}" "${ARCH_OUT_DIR}/${staged_names[$idx]}"
+    mv -f -- "${staged_tmps[$idx]}" "${ARCH_OUT_DIR}/${staged_names[$idx]}"
   done
   STAGED_TMP_PATHS=()
 
@@ -453,7 +453,7 @@ run_build_only() {
   sha256sum -c "./arch-packages-manifest.sha256"
   popd >/dev/null
   verify_expected_packages
-  chmod -R a+rX "$OUT_DIR"
+  chmod -R a+rX -- "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
 }
 
@@ -597,14 +597,14 @@ run_sign_packages() {
   shopt -s nullglob
   for sig_file in ./*.pkg.tar.zst.sig; do
     if [[ ! -f "${sig_file%.sig}" ]]; then
-      rm -f "$sig_file"
+      rm -f -- "$sig_file"
     fi
   done
   shopt -u nullglob
   popd >/dev/null
 
   export_public_key
-  chmod -R a+rX "$OUT_DIR"
+  chmod -R a+rX -- "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
 }
 
@@ -667,27 +667,27 @@ run_index_db() {
   repo_add_help="$(repo-add --help 2>&1 || true)"
   if [[ "$repo_add_help" == *"--include-sigs"* ]]; then
     if ! repo-add --include-sigs "${db_stage_dir}/ucc-rusted.db.tar.gz" "${pkgs[@]}"; then
-      rm -rf "$db_stage_dir"
+      rm -rf -- "$db_stage_dir"
       exit 1
     fi
   else
     if ! repo-add "${db_stage_dir}/ucc-rusted.db.tar.gz" "${pkgs[@]}"; then
-      rm -rf "$db_stage_dir"
+      rm -rf -- "$db_stage_dir"
       exit 1
     fi
   fi
 
   # Atomically publish staged DB archives and materialized regular files (GitHub Pages does not serve symlinks reliably).
-  chmod 0644 "${db_stage_dir}/ucc-rusted.db.tar.gz" "${db_stage_dir}/ucc-rusted.files.tar.gz"
+  chmod 0644 -- "${db_stage_dir}/ucc-rusted.db.tar.gz" "${db_stage_dir}/ucc-rusted.files.tar.gz"
   atomic_write_cmd "./ucc-rusted.db" cat "${db_stage_dir}/ucc-rusted.db.tar.gz"
   atomic_write_cmd "./ucc-rusted.files" cat "${db_stage_dir}/ucc-rusted.files.tar.gz"
-  mv -f "${db_stage_dir}/ucc-rusted.db.tar.gz" "./ucc-rusted.db.tar.gz"
-  mv -f "${db_stage_dir}/ucc-rusted.files.tar.gz" "./ucc-rusted.files.tar.gz"
-  rm -rf "$db_stage_dir"
+  mv -f -- "${db_stage_dir}/ucc-rusted.db.tar.gz" "./ucc-rusted.db.tar.gz"
+  mv -f -- "${db_stage_dir}/ucc-rusted.files.tar.gz" "./ucc-rusted.files.tar.gz"
+  rm -rf -- "$db_stage_dir"
   STAGED_TMP_PATHS=()
   rm -f ucc-rusted.db*.old ucc-rusted.files*.old ucc-rusted.db*.sig ucc-rusted.files*.sig
   popd >/dev/null
-  chmod -R a+rX "$OUT_DIR"
+  chmod -R a+rX -- "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
 }
 
@@ -1029,7 +1029,7 @@ run_finalize_signed() {
   export_public_key
   atomic_write_cmd "${ARCH_OUT_DIR}/VERSION.txt" printf '%s\n' "$VERSION"
   render_site_html 1
-  chmod -R a+rX "$OUT_DIR"
+  chmod -R a+rX -- "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
 }
 
@@ -1063,7 +1063,7 @@ case "$MODE" in
       verify_pacman_db_contents 0
       popd >/dev/null
       render_site_html 0
-      chmod -R a+rX "$OUT_DIR"
+      chmod -R a+rX -- "$OUT_DIR"
     fi
     ;;
 esac

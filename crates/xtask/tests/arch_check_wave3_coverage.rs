@@ -952,7 +952,12 @@ fn safety_contract_manifest_and_isolation_edge_cases() {
             let _guard = ChmodGuard::set(&root.join(SAFETY_CONTRACT_SRC_REL_PATH), 0o000);
             let report = check_safety_contract_isolation(root);
             assert!(!report.passed);
-            assert!(report.error.is_some(), "expected scan error: {report:?}");
+            assert!(
+                report.error.as_deref().is_some_and(
+                    |e| e.contains("ucc-safety-contract") || e.contains("Failed reading")
+                ),
+                "expected safety contract src scan error: {report:?}"
+            );
         }
     }
 }
@@ -1273,19 +1278,32 @@ fn phase2_check_handles_empty_and_unreadable_safety_contract_preload() {
     assert!(!report.passed);
     assert!(
         !report.safety_contract_isolation.passed
-            && report.safety_contract_isolation.error.is_some(),
-        "expected safety_contract_isolation error on empty repo: {:?}",
+            && report
+                .safety_contract_isolation
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("tools/ucc-safety-contract/Cargo.toml")),
+        "expected safety_contract_isolation tools/Cargo.toml error on empty repo: {:?}",
         report.safety_contract_isolation
     );
     assert!(
         !report.safety_contract_citations.passed
-            && report.safety_contract_citations.error.is_some(),
-        "expected safety_contract_citations error on empty repo: {:?}",
+            && report
+                .safety_contract_citations
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("safety contract") || e.contains("ucc-safety-contract")),
+        "expected safety_contract_citations missing contract error on empty repo: {:?}",
         report.safety_contract_citations
     );
     assert!(
-        !report.kernel_validation_bounds.passed && report.kernel_validation_bounds.error.is_some(),
-        "expected kernel_validation_bounds error on empty repo: {:?}",
+        !report.kernel_validation_bounds.passed
+            && report
+                .kernel_validation_bounds
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("kernel/uwcc-rs/src/validation.rs")),
+        "expected kernel_validation_bounds missing validation.rs error on empty repo: {:?}",
         report.kernel_validation_bounds
     );
 

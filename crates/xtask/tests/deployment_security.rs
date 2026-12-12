@@ -531,6 +531,8 @@ fn yaml_key_value_split(s: &str) -> Option<(&str, &str)> {
 struct FlowRunScanner {
     depth: isize,
     quote: Option<u8>,
+    in_gh_expr: bool,
+    gh_expr_in_sq: bool,
     at_scalar_start: bool,
     just_closed_quote: bool,
     in_run: bool,
@@ -545,6 +547,8 @@ impl FlowRunScanner {
         Self {
             depth: 0,
             quote: None,
+            in_gh_expr: false,
+            gh_expr_in_sq: false,
             at_scalar_start: true,
             just_closed_quote: false,
             in_run: false,
@@ -556,7 +560,7 @@ impl FlowRunScanner {
     }
 
     fn is_active(&self) -> bool {
-        self.depth > 0 || self.quote.is_some() || self.in_run
+        self.depth > 0 || self.quote.is_some() || self.in_run || self.in_gh_expr
     }
 
     fn flush_run(&mut self, wf_name: &str) {
@@ -578,6 +582,43 @@ impl FlowRunScanner {
         let mut i = 0usize;
         while i < bytes.len() {
             let b = bytes[i];
+            if self.in_gh_expr {
+                if self.gh_expr_in_sq {
+                    if b == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            if self.in_run {
+                                self.run_buf.push_str("''");
+                            } else {
+                                self.token_buf.push_str("''");
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        self.gh_expr_in_sq = false;
+                    }
+                } else if b == b'\'' {
+                    self.gh_expr_in_sq = true;
+                } else if b == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    if self.in_run {
+                        self.run_buf.push_str("}}");
+                    } else {
+                        self.token_buf.push_str("}}");
+                    }
+                    self.in_gh_expr = false;
+                    self.at_scalar_start = false;
+                    self.just_closed_quote = false;
+                    i += 2;
+                    continue;
+                }
+                let ch = raw_line[i..].chars().next().unwrap();
+                if self.in_run {
+                    self.run_buf.push(ch);
+                } else {
+                    self.token_buf.push(ch);
+                }
+                i += ch.len_utf8();
+                continue;
+            }
             if let Some(q) = self.quote {
                 if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
                     let ch_len = raw_line[i + 1..].chars().next().map_or(1, char::len_utf8);
@@ -628,6 +669,17 @@ impl FlowRunScanner {
                     i = end_i;
                     continue;
                 }
+                if self.in_run {
+                    self.run_buf.push_str("${{");
+                } else {
+                    self.token_buf.push_str("${{");
+                }
+                self.in_gh_expr = true;
+                self.gh_expr_in_sq = false;
+                self.at_scalar_start = false;
+                self.just_closed_quote = false;
+                i += 3;
+                continue;
             }
             if self.at_scalar_start && (b == b'&' || b == b'!') {
                 let next_i = skip_yaml_anchor_bytes(bytes, i);
@@ -935,6 +987,8 @@ fn assert_pinned_uses_value(wf_label: &str, line_num: usize, raw_val: &str, cont
 struct FlowUsesScanner {
     depth: isize,
     quote: Option<u8>,
+    in_gh_expr: bool,
+    gh_expr_in_sq: bool,
     at_scalar_start: bool,
     just_closed_quote: bool,
     token_buf: String,
@@ -949,6 +1003,8 @@ impl FlowUsesScanner {
         Self {
             depth: 0,
             quote: None,
+            in_gh_expr: false,
+            gh_expr_in_sq: false,
             at_scalar_start: true,
             just_closed_quote: false,
             token_buf: String::new(),
@@ -960,7 +1016,7 @@ impl FlowUsesScanner {
     }
 
     fn is_active(&self) -> bool {
-        self.depth > 0 || self.quote.is_some() || self.in_uses
+        self.depth > 0 || self.quote.is_some() || self.in_uses || self.in_gh_expr
     }
 
     fn flush_uses(&mut self, wf_label: &str) {
@@ -986,6 +1042,43 @@ impl FlowUsesScanner {
         let mut i = 0usize;
         while i < bytes.len() {
             let b = bytes[i];
+            if self.in_gh_expr {
+                if self.gh_expr_in_sq {
+                    if b == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            if self.in_uses {
+                                self.uses_buf.push_str("''");
+                            } else {
+                                self.token_buf.push_str("''");
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        self.gh_expr_in_sq = false;
+                    }
+                } else if b == b'\'' {
+                    self.gh_expr_in_sq = true;
+                } else if b == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    if self.in_uses {
+                        self.uses_buf.push_str("}}");
+                    } else {
+                        self.token_buf.push_str("}}");
+                    }
+                    self.in_gh_expr = false;
+                    self.at_scalar_start = false;
+                    self.just_closed_quote = false;
+                    i += 2;
+                    continue;
+                }
+                let ch = raw_line[i..].chars().next().unwrap();
+                if self.in_uses {
+                    self.uses_buf.push(ch);
+                } else {
+                    self.token_buf.push(ch);
+                }
+                i += ch.len_utf8();
+                continue;
+            }
             if let Some(q) = self.quote {
                 if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
                     let next_ch = raw_line[i + 1..].chars().next().unwrap();
@@ -1037,6 +1130,17 @@ impl FlowUsesScanner {
                     i = end_i;
                     continue;
                 }
+                if self.in_uses {
+                    self.uses_buf.push_str("${{");
+                } else {
+                    self.token_buf.push_str("${{");
+                }
+                self.in_gh_expr = true;
+                self.gh_expr_in_sq = false;
+                self.at_scalar_start = false;
+                self.just_closed_quote = false;
+                i += 3;
+                continue;
             }
             if self.at_scalar_start && (b == b'&' || b == b'!') {
                 let next_i = skip_yaml_anchor_bytes(bytes, i);
@@ -3007,6 +3111,37 @@ fn r10_001_release_workflow_wires_out_of_band_evidence_dir_and_export_ignore() {
     );
 }
 
+fn panic_payload_msg(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    }
+}
+
+fn assert_run_secret_panics<F: FnOnce() + std::panic::UnwindSafe>(f: F, ctx: &str) {
+    let err = std::panic::catch_unwind(f).expect_err(ctx);
+    let msg = panic_payload_msg(err.as_ref());
+    assert!(
+        msg.contains("must pass secrets via env:"),
+        "{ctx}: unexpected panic message (not a secret-expression rejection): {msg}"
+    );
+}
+
+fn assert_uses_pin_panics<F: FnOnce() + std::panic::UnwindSafe>(f: F, ctx: &str) {
+    let err = std::panic::catch_unwind(f).expect_err(ctx);
+    let msg = panic_payload_msg(err.as_ref());
+    assert!(
+        msg.contains("40-char commit SHA")
+            || msg.contains("missing '@<sha>'")
+            || msg.contains("YAML block scalar")
+            || msg.contains("unclosed quoted uses"),
+        "{ctx}: unexpected panic message (not a uses-pinning rejection): {msg}"
+    );
+}
+
 #[test]
 fn round35_yaml_flow_json_compat_gh_expr_and_anchored_quoted_keys() {
     // R7-P1-1: JSON-style `"key":"value"` without space after `:` must preserve `#`, `}`, `,` inside quotes.
@@ -3035,17 +3170,16 @@ fn round35_yaml_flow_json_compat_gh_expr_and_anchored_quoted_keys() {
         vec!["if: ${{ github.ref == '{' }}", " uses: actions/checkout@v4"]
     );
     let mut scanner = FlowRunScanner::new();
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        scanner.feed_line(
-            "test.yml",
-            "- { if: ${{ github.ref == '}' }}, run: echo ${{ secrets.TOKEN }} }",
-            1,
-        );
-        scanner.flush_run("test.yml");
-    }));
-    assert!(
-        res.is_err(),
-        "FlowRunScanner must still detect secrets.TOKEN after a gh expr containing a closing brace"
+    assert_run_secret_panics(
+        std::panic::AssertUnwindSafe(|| {
+            scanner.feed_line(
+                "test.yml",
+                "- { if: ${{ github.ref == '}' }}, run: echo ${{ secrets.TOKEN }} }",
+                1,
+            );
+            scanner.flush_run("test.yml");
+        }),
+        "FlowRunScanner must still detect secrets.TOKEN after a gh expr containing a closing brace",
     );
 
     // R7-P2-1: Anchored quoted key without whitespace after `:` must still split cleanly.
@@ -3072,22 +3206,16 @@ fn round35_yaml_flow_json_compat_gh_expr_and_anchored_quoted_keys() {
 fn round37_workflow_scanners_multiline_quotes_flow_uses_and_github_token() {
     // R7-P1-1: Multi-line quoted run: scalar with continuation indent <= run_col must still be scanned.
     let quoted_run = "    - run: \"echo\n${{ secrets.API_TOKEN }}\"\n";
-    let res_run = std::panic::catch_unwind(|| {
-        assert_workflow_run_no_secrets("test.yml", quoted_run);
-    });
-    assert!(
-        res_run.is_err(),
-        "multi-line quoted run: scalar with dedented continuation must catch secrets"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("test.yml", quoted_run),
+        "multi-line quoted run: scalar with dedented continuation must catch secrets",
     );
 
     // R7-P1-2: Multi-line quoted value in flow mapping before unpinned uses: must still catch uses:.
     let flow_uses = "    - { name: \"hello\n\", uses: actions/checkout@v4 }\n";
-    let res_uses = std::panic::catch_unwind(|| {
-        assert_workflow_uses_pinned("test.yml", flow_uses);
-    });
-    assert!(
-        res_uses.is_err(),
-        "FlowUsesScanner must persist quote state across lines and catch unpinned uses:"
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("test.yml", flow_uses),
+        "FlowUsesScanner must persist quote state across lines and catch unpinned uses:",
     );
 
     // R7-P2-1: github.token and github['token'] (case-insensitive) must be treated as secrets.
@@ -3109,27 +3237,26 @@ fn round37_workflow_scanners_multiline_quotes_flow_uses_and_github_token() {
 fn round38_yaml_quoted_run_decoding_next_line_scalars_and_unclosed_uses() {
     // R7-P1-1: next-line quoted run scalar with dedented continuation containing secrets.
     let next_line_run = "steps:\n  - run:\n      \"echo\n${{ secrets.API_TOKEN }}\"\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("t.yml", next_line_run))
-            .is_err(),
-        "next-line quoted run scalar with dedented secret must fail"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("t.yml", next_line_run),
+        "next-line quoted run scalar with dedented secret must fail",
     );
 
     // R7-P1-2: YAML single-quoted '' escape and double-quoted \u0073 / line-continuation escapes.
     let sq_escaped = "steps:\n  - run: 'echo ${{ github[''token''] }}'\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("t.yml", sq_escaped)).is_err(),
-        "single-quoted github[''token''] must be decoded and rejected"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("t.yml", sq_escaped),
+        "single-quoted github[''token''] must be decoded and rejected",
     );
     let dq_unicode = "steps:\n  - run: \"echo ${{ \\u0073ecrets.API_TOKEN }}\"\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("t.yml", dq_unicode)).is_err(),
-        "double-quoted \\u0073ecrets must be decoded and rejected"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("t.yml", dq_unicode),
+        "double-quoted \\u0073ecrets must be decoded and rejected",
     );
     let dq_cont = "steps:\n  - run: \"echo ${{ sec\\\n      rets.API_TOKEN }}\"\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("t.yml", dq_cont)).is_err(),
-        "double-quoted line-continuation sec\\<nl>rets must be decoded and rejected"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("t.yml", dq_cont),
+        "double-quoted line-continuation sec\\<nl>rets must be decoded and rejected",
     );
 
     // R7-P2-1: next-line quoted non-target scalar must not cause false positives.
@@ -3147,9 +3274,9 @@ fn round38_yaml_quoted_run_decoding_next_line_scalars_and_unclosed_uses() {
     // R7-P3-1: unclosed quote on uses entry must fail closed even if first token ends with @40-hex.
     let unclosed_uses =
         "steps:\n  - uses: \"actions/checkout@0123456789abcdef0123456789abcdef01234567\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_uses_pinned("t.yml", unclosed_uses)).is_err(),
-        "unclosed quoted uses entry must fail closed"
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("t.yml", unclosed_uses),
+        "unclosed quoted uses entry must fail closed",
     );
 }
 
@@ -3161,8 +3288,10 @@ fn round39_yaml_anchored_run_comments_and_escaped_keys() {
         "steps:\n  - { run: &r2 \"echo ${{ \\u0073ecrets.API_TOKEN }}\" }\n",
         "steps:\n  - run:\n      &r3 \"echo\n      ${{ \\u0073ecrets.API_TOKEN }}\"\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r39-anchor", wf));
-        assert!(res.is_err(), "anchored quoted run must be rejected: {wf}");
+        assert_run_secret_panics(
+            || assert_workflow_run_no_secrets("r39-anchor", wf),
+            &format!("anchored quoted run must be rejected: {wf}"),
+        );
     }
 
     // R7-P1-2: Comment line between `run:` and next-line scalar (indented & column 0)
@@ -3171,10 +3300,9 @@ fn round39_yaml_anchored_run_comments_and_escaped_keys() {
         "steps:\n  - run:\n      # note\n      \"echo ${{ \\u0073ecrets.API_TOKEN }}\"\n",
         "steps:\n  - run:\n# note\n      \"echo ${{ secrets.API_TOKEN }}\"\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r39-comment", wf));
-        assert!(
-            res.is_err(),
-            "comment before next-line run must be rejected: {wf}"
+        assert_run_secret_panics(
+            || assert_workflow_run_no_secrets("r39-comment", wf),
+            &format!("comment before next-line run must be rejected: {wf}"),
         );
     }
 
@@ -3183,50 +3311,60 @@ fn round39_yaml_anchored_run_comments_and_escaped_keys() {
         "steps:\n  - \"\\u0075ses\": actions/checkout@v4\n",
         "steps:\n  - { \"\\u0075ses\": actions/checkout@v4 }\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r39-key-uses", wf));
-        assert!(res.is_err(), "escaped uses key must be rejected: {wf}");
+        assert_uses_pin_panics(
+            || assert_workflow_uses_pinned("r39-key-uses", wf),
+            &format!("escaped uses key must be rejected: {wf}"),
+        );
     }
     for wf in [
         "steps:\n  - \"\\u0072un\": echo ${{ secrets.API_TOKEN }}\n",
         "steps:\n  - { \"\\u0072un\": \"echo ${{ secrets.API_TOKEN }}\" }\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r39-key-run", wf));
-        assert!(res.is_err(), "escaped run key must be rejected: {wf}");
+        assert_run_secret_panics(
+            || assert_workflow_run_no_secrets("r39-key-run", wf),
+            &format!("escaped run key must be rejected: {wf}"),
+        );
     }
 }
 
 #[test]
 fn round41_yaml_tag_comments_multiline_tag_and_dynamic_github_bracket() {
     // R7-P1-1: YAML node tags before quoted scalars containing ` # `
-    assert!(std::panic::catch_unwind(|| {
-        assert_workflow_run_no_secrets(
-            "tag-comment.yml",
-            r#"steps:
+    assert_run_secret_panics(
+        || {
+            assert_workflow_run_no_secrets(
+                "tag-comment.yml",
+                r#"steps:
   - run: !!str "echo ' # ' && echo ${{ secrets.API_TOKEN }}"
 "#,
-        );
-    })
-    .is_err());
-    assert!(std::panic::catch_unwind(|| {
-        assert_workflow_uses_pinned(
-            "tag-comment-desync.yml",
-            r#"steps:
+            );
+        },
+        "tagged quoted run with # must reject secrets",
+    );
+    assert_uses_pin_panics(
+        || {
+            assert_workflow_uses_pinned(
+                "tag-comment-desync.yml",
+                r#"steps:
   - name: !!str "a # b"
     uses: actions/checkout@v4
 "#,
-        );
-    })
-    .is_err());
-    assert!(std::panic::catch_unwind(|| {
-        assert_workflow_run_no_secrets(
-            "tag-comment-desync-run.yml",
-            r#"steps:
+            );
+        },
+        "tagged quoted name with # must not desync uses check",
+    );
+    assert_run_secret_panics(
+        || {
+            assert_workflow_run_no_secrets(
+                "tag-comment-desync-run.yml",
+                r#"steps:
   - name: !!str "a # b"
     run: echo ${{ secrets.API_TOKEN }}
 "#,
-        );
-    })
-    .is_err());
+            );
+        },
+        "tagged quoted name with # must not desync run check",
+    );
 
     // R7-P2-1: dynamic / parenthesized / boolean-chained `github[...]` bracket indexing
     assert!(gh_expr_references_secrets("github[('token')]"));
@@ -3238,29 +3376,33 @@ fn round41_yaml_tag_comments_multiline_tag_and_dynamic_github_bracket() {
     assert!(!gh_expr_references_secrets("github.sha"));
 
     // R7-P2-2: standalone next-line `&anchor` / `!!str` under `run:`
-    assert!(std::panic::catch_unwind(|| {
-        assert_workflow_run_no_secrets(
-            "multiline-tag-escape.yml",
-            r#"steps:
+    assert_run_secret_panics(
+        || {
+            assert_workflow_run_no_secrets(
+                "multiline-tag-escape.yml",
+                r#"steps:
   - run:
       !!str
       "echo ${{ \u0073ecrets.API_TOKEN }}"
 "#,
-        );
-    })
-    .is_err());
-    assert!(std::panic::catch_unwind(|| {
-        assert_workflow_run_no_secrets(
-            "multiline-anchor-dedent.yml",
-            r#"steps:
+            );
+        },
+        "standalone next-line !!str tag before escaped secret must be rejected",
+    );
+    assert_run_secret_panics(
+        || {
+            assert_workflow_run_no_secrets(
+                "multiline-anchor-dedent.yml",
+                r#"steps:
   - run:
       &a
       "echo
 ${{ secrets.API_TOKEN }}"
 "#,
-        );
-    })
-    .is_err());
+            );
+        },
+        "standalone next-line &a anchor before dedented secret must be rejected",
+    );
 }
 
 #[test]
@@ -3271,8 +3413,10 @@ fn round40_github_whole_context_and_yaml_node_tags() {
         "steps:\n  - run: echo '${{ join(github.*, \" \") }}'\n",
         "steps:\n  - run: echo '${{ join(github[*], \" \") }}'\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r40-github", wf));
-        assert!(res.is_err(), "whole-object github must be rejected: {wf}");
+        assert_run_secret_panics(
+            || assert_workflow_run_no_secrets("r40-github", wf),
+            &format!("whole-object github must be rejected: {wf}"),
+        );
     }
     // Benign property access on `github` must still pass
     assert_workflow_run_no_secrets(
@@ -3286,8 +3430,10 @@ fn round40_github_whole_context_and_yaml_node_tags() {
         "steps:\n  - !!map { uses: actions/checkout@v4 }\n",
         "steps:\n  - !<tag:yaml.org,2002:str> uses: &a !!str actions/checkout@v4\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r40-tag-uses", wf));
-        assert!(res.is_err(), "tagged unpinned uses must be rejected: {wf}");
+        assert_uses_pin_panics(
+            || assert_workflow_uses_pinned("r40-tag-uses", wf),
+            &format!("tagged unpinned uses must be rejected: {wf}"),
+        );
     }
     for wf in [
         "steps:\n  - !!str run: echo ${{ secrets.API_TOKEN }}\n",
@@ -3295,8 +3441,10 @@ fn round40_github_whole_context_and_yaml_node_tags() {
         "steps:\n  - { !!str run: echo ${{ secrets.API_TOKEN }} }\n",
         "steps:\n  - &a !<tag:yaml.org,2002:str> run: &b !!str \"echo ${{ \\u0073ecrets.API_TOKEN }}\"\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r40-tag-run", wf));
-        assert!(res.is_err(), "tagged secret run must be rejected: {wf}");
+        assert_run_secret_panics(
+            || assert_workflow_run_no_secrets("r40-tag-run", wf),
+            &format!("tagged secret run must be rejected: {wf}"),
+        );
     }
 }
 
@@ -3310,8 +3458,10 @@ fn round42_uses_quoted_escape_and_block_trailing_delims_rejected() {
         "steps:\n  - uses: \"actions/checkout\\U00000040v4@0123456789abcdef0123456789abcdef01234567\"\n",
         "steps:\n  - { uses: \"actions/checkout\\u0040v4@0123456789abcdef0123456789abcdef01234567\" }\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r42-escaped-uses", wf));
-        assert!(res.is_err(), "escaped mutable uses ref must be rejected: {wf}");
+        assert_uses_pin_panics(
+            || assert_workflow_uses_pinned("r42-escaped-uses", wf),
+            &format!("escaped mutable uses ref must be rejected: {wf}"),
+        );
     }
     // Valid double-quoted pinned `uses:` still passes
     assert_workflow_uses_pinned(
@@ -3326,10 +3476,9 @@ fn round42_uses_quoted_escape_and_block_trailing_delims_rejected() {
         "steps:\n  - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567]\n",
         "steps:\n  - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567 trailing\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r42-block-delim", wf));
-        assert!(
-            res.is_err(),
-            "block uses with trailing char/token must be rejected: {wf}"
+        assert_uses_pin_panics(
+            || assert_workflow_uses_pinned("r42-block-delim", wf),
+            &format!("block uses with trailing char/token must be rejected: {wf}"),
         );
     }
 }
@@ -3345,10 +3494,9 @@ fn round43_yaml_explicit_keys_and_flow_uses_line_continuation() {
         "steps:\n  - { ? uses: actions/checkout@v4 }\n",
         "steps:\n  - { ? \"uses\": actions/checkout@v4 }\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r43-exp-uses", wf));
-        assert!(
-            res.is_err(),
-            "explicit-key unpinned uses must be rejected: {wf}"
+        assert_uses_pin_panics(
+            || assert_workflow_uses_pinned("r43-exp-uses", wf),
+            &format!("explicit-key unpinned uses must be rejected: {wf}"),
         );
     }
     assert_workflow_uses_pinned(
@@ -3364,25 +3512,23 @@ fn round43_yaml_explicit_keys_and_flow_uses_line_continuation() {
         "steps:\n  - { ? run: echo ${{ secrets.API_TOKEN }} }\n",
         "steps:\n  - { ? \"run\": echo ${{ secrets.API_TOKEN }} }\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r43-exp-run", wf));
-        assert!(
-            res.is_err(),
-            "explicit-key secret run must be rejected: {wf}"
+        assert_run_secret_panics(
+            || assert_workflow_run_no_secrets("r43-exp-run", wf),
+            &format!("explicit-key secret run must be rejected: {wf}"),
         );
     }
     assert_workflow_run_no_secrets("r43-exp-run-ok", "steps:\n  - ? run\n    : echo safe\n");
 
     // R7-P3-1: FlowUsesScanner must preserve line boundaries so a `#` comment on a
     // continuation line cannot swallow the `uses` value on the next line.
-    let res = std::panic::catch_unwind(|| {
-        assert_workflow_uses_pinned(
-            "r43-flow-uses-comment",
-            "steps:\n  - { uses: # inline comment\n      actions/checkout@v4 }\n",
-        )
-    });
-    assert!(
-        res.is_err(),
-        "unpinned flow uses after comment newline must be rejected"
+    assert_uses_pin_panics(
+        || {
+            assert_workflow_uses_pinned(
+                "r43-flow-uses-comment",
+                "steps:\n  - { uses: # inline comment\n      actions/checkout@v4 }\n",
+            )
+        },
+        "unpinned flow uses after comment newline must be rejected",
     );
     assert_workflow_uses_pinned(
         "r43-flow-uses-comment-ok",
@@ -3404,8 +3550,10 @@ fn round44_yaml_explicit_key_edge_cases_flow_compact_and_multiline() {
         "steps:\n  - ? |-\n      uses\n    : actions/checkout@v4\n",
         "steps:\n  - ? \"u\\\n      ses\"\n    : actions/checkout@v4\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r44-exp-uses", wf));
-        assert!(res.is_err(), "unpinned uses bypass must be rejected: {wf}");
+        assert_uses_pin_panics(
+            || assert_workflow_uses_pinned("r44-exp-uses", wf),
+            &format!("unpinned uses bypass must be rejected: {wf}"),
+        );
     }
 
     for wf in [
@@ -3417,8 +3565,10 @@ fn round44_yaml_explicit_key_edge_cases_flow_compact_and_multiline() {
         "steps:\n  - ? |-\n      run\n    : echo ${{ secrets.API_TOKEN }}\n",
         "steps:\n  - ? \"r\\\n      un\"\n    : echo ${{ secrets.API_TOKEN }}\n",
     ] {
-        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r44-exp-run", wf));
-        assert!(res.is_err(), "secret run bypass must be rejected: {wf}");
+        assert_run_secret_panics(
+            || assert_workflow_run_no_secrets("r44-exp-run", wf),
+            &format!("secret run bypass must be rejected: {wf}"),
+        );
     }
 }
 
@@ -3427,62 +3577,49 @@ fn round45_yaml_explicit_quoted_key_precedence_dedent_and_trailing_comment() {
     // R7-45-P2-1 (a): `: "` at exp_col inside open quoted key must not swallow subsequent steps
     let colon_inside_uses =
         "steps:\n  - ? \"foo\n    : \"\n    : 1\n    uses: actions/checkout@v4\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_uses_pinned(
-            "r45-colon-uses",
-            colon_inside_uses
-        ))
-        .is_err(),
-        "unpinned uses after quoted key containing colon-quote must be caught"
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r45-colon-uses", colon_inside_uses),
+        "unpinned uses after quoted key containing colon-quote must be caught",
     );
 
     let colon_inside_run =
         "steps:\n  - ? \"foo\n    : \"\n    : 1\n    run: echo ${{ secrets.API_TOKEN }}\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_run_no_secrets(
-            "r45-colon-run",
-            colon_inside_run
-        ))
-        .is_err(),
-        "secret in run after quoted key containing colon-quote must be caught"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r45-colon-run", colon_inside_run),
+        "secret in run after quoted key containing colon-quote must be caught",
     );
 
     // R7-45-P2-1 (b): dedented continuation line (`indent <= exp_col`) inside quoted key
     let dedent_uses = "steps:\n  - ? \"u\\\nses\"\n    : actions/checkout@v4\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_uses_pinned("r45-dedent-uses", dedent_uses))
-            .is_err(),
-        "dedented quoted explicit key for uses must be caught"
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r45-dedent-uses", dedent_uses),
+        "dedented quoted explicit key for uses must be caught",
     );
     let dedent_run = "steps:\n  - ? \"r\\\nun\"\n    : echo ${{ secrets.API_TOKEN }}\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r45-dedent-run", dedent_run))
-            .is_err(),
-        "dedented quoted explicit key for run must be caught"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r45-dedent-run", dedent_run),
+        "dedented quoted explicit key for run must be caught",
     );
 
     // R7-45-P2-1 (c): continuation line starting with `#` closes quoted key
     let hash_close_uses =
         "steps:\n  - ? \"foo\n    # bar\"\n    : 1\n    uses: actions/checkout@v4\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_uses_pinned("r45-hash-uses", hash_close_uses))
-            .is_err(),
-        "quoted key closing on hash-prefixed continuation line must not swallow uses"
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r45-hash-uses", hash_close_uses),
+        "quoted key closing on hash-prefixed continuation line must not swallow uses",
     );
 
     // R7-45-P2-2: trailing `# comment` after closing quote on continuation line
     let comment_uses = "steps:\n  - ? \"u\\\n      ses\" # comment\n    : actions/checkout@v4\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_uses_pinned("r45-comment-uses", comment_uses))
-            .is_err(),
-        "trailing comment after closing quote in explicit uses key must be caught"
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r45-comment-uses", comment_uses),
+        "trailing comment after closing quote in explicit uses key must be caught",
     );
     let comment_run =
         "steps:\n  - ? \"r\\\n      un\" # comment\n    : echo ${{ secrets.API_TOKEN }}\n";
-    assert!(
-        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r45-comment-run", comment_run))
-            .is_err(),
-        "trailing comment after closing quote in explicit run key must be caught"
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r45-comment-run", comment_run),
+        "trailing comment after closing quote in explicit run key must be caught",
     );
 }
 
@@ -3516,9 +3653,9 @@ fn round46_yaml_multiline_plain_scalar_and_explicit_plain_key_continuations() {
             "steps:\n  - ? foo\n      {\"bar\n    : 1\n    uses: actions/checkout@v4\n",
         ),
     ] {
-        assert!(
-            std::panic::catch_unwind(|| assert_workflow_uses_pinned(label, wf)).is_err(),
-            "{label}: unpinned uses after plain continuation must be caught"
+        assert_uses_pin_panics(
+            || assert_workflow_uses_pinned(label, wf),
+            &format!("{label}: unpinned uses after plain continuation must be caught"),
         );
     }
 
@@ -3540,9 +3677,9 @@ fn round46_yaml_multiline_plain_scalar_and_explicit_plain_key_continuations() {
             "steps:\n  - ? foo\n      'bar\n    : 1\n    run: echo ${{ secrets.API_TOKEN }}\n",
         ),
     ] {
-        assert!(
-            std::panic::catch_unwind(|| assert_workflow_run_no_secrets(label, wf)).is_err(),
-            "{label}: secret in run after plain continuation must be caught"
+        assert_run_secret_panics(
+            || assert_workflow_run_no_secrets(label, wf),
+            &format!("{label}: secret in run after plain continuation must be caught"),
         );
     }
 }
@@ -3583,9 +3720,9 @@ fn round47_yaml_doc_markers_explicit_dash_scalars_and_dedented_nextline_plain() 
             "steps:\n  - name:\n        hello\n      \"world\n    uses: actions/checkout@v4\n",
         ),
     ] {
-        assert!(
-            std::panic::catch_unwind(|| assert_workflow_uses_pinned(label, wf)).is_err(),
-            "{label}: unpinned uses must be caught"
+        assert_uses_pin_panics(
+            || assert_workflow_uses_pinned(label, wf),
+            &format!("{label}: unpinned uses must be caught"),
         );
     }
 
@@ -3619,9 +3756,9 @@ fn round47_yaml_doc_markers_explicit_dash_scalars_and_dedented_nextline_plain() 
             "steps:\n  - name:\n        hello\n      'world\n    run: echo ${{ secrets.API_TOKEN }}\n",
         ),
     ] {
-        assert!(
-            std::panic::catch_unwind(|| assert_workflow_run_no_secrets(label, wf)).is_err(),
-            "{label}: secret in run must be caught"
+        assert_run_secret_panics(
+            || assert_workflow_run_no_secrets(label, wf),
+            &format!("{label}: secret in run must be caught"),
         );
     }
 }
@@ -3650,14 +3787,13 @@ fn round48_yaml_col0_percent_and_nested_explicit_key_regression() {
         ),
     ] {
         let should_fail = label != "r48-dash-hash-not-doc-marker-uses";
-        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned(label, wf));
         if should_fail {
-            assert!(res.is_err(), "{label}: unpinned uses must be caught");
-        } else {
-            assert!(
-                res.is_ok(),
-                "{label}: `---#` inside quoted scalar must NOT terminate quote and cause FP"
+            assert_uses_pin_panics(
+                || assert_workflow_uses_pinned(label, wf),
+                &format!("{label}: unpinned uses must be caught"),
             );
+        } else {
+            assert_workflow_uses_pinned(label, wf);
         }
     }
 
@@ -3681,14 +3817,44 @@ fn round48_yaml_col0_percent_and_nested_explicit_key_regression() {
         ),
     ] {
         let should_fail = label != "r48-dash-hash-in-quoted-non-run";
-        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets(label, wf));
         if should_fail {
-            assert!(res.is_err(), "{label}: secret in run must be caught");
-        } else {
-            assert!(
-                res.is_ok(),
-                "{label}: `---#` inside quoted non-run scalar must NOT terminate quote"
+            assert_run_secret_panics(
+                || assert_workflow_run_no_secrets(label, wf),
+                &format!("{label}: secret in run must be caught"),
             );
+        } else {
+            assert_workflow_run_no_secrets(label, wf);
         }
     }
+}
+
+#[test]
+fn round50_multiline_gh_expr_in_flow_mapping_cannot_bypass_scanners() {
+    let uses_wf = concat!(
+        "steps:\n",
+        "  - {\n",
+        "      if: ${{\n",
+        "        github.ref == '}'\n",
+        "      }}\n",
+        "    }\n",
+        "  - uses: actions/checkout@v4\n",
+    );
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r50-multiline-gh-uses", uses_wf),
+        "multiline ${{ ... }} with '}' in flow mapping must not bypass uses pinning",
+    );
+
+    let run_wf = concat!(
+        "steps:\n",
+        "  - {\n",
+        "      if: ${{\n",
+        "        github.ref == '}'\n",
+        "      }}\n",
+        "    }\n",
+        "  - run: echo ${{ secrets.API_TOKEN }}\n",
+    );
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r50-multiline-gh-run", run_wf),
+        "multiline ${{ ... }} with '}' in flow mapping must not bypass run secret check",
+    );
 }

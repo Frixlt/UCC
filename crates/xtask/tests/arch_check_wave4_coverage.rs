@@ -1311,3 +1311,116 @@ pub fn r49_clean_cfg_test_turbofish() {
         report.violations
     );
 }
+
+#[test]
+fn round50_clock_hygiene_and_safety_contract_systemic_regressions() {
+    let tmp = TempDir::new().expect("tempdir");
+    for rel in CLOCK_HYGIENE_TARGETS {
+        fs::create_dir_all(tmp.path().join(rel)).expect("create clock hygiene target dir");
+    }
+    write_file(
+        tmp.path(),
+        "crates/ucc-dbus/src/lib.rs",
+        r#"
+use ucc_contracts::{Clock, RealClock};
+pub struct Wrap { pub c: RealClock }
+pub struct IdTraitHelper;
+pub trait IdTrait { type Out; }
+impl<T> IdTrait for T { type Out = T; }
+pub fn r50_bypasses(r: RealClock, w: Wrap) {
+    // R2-50-P1-1: closure with struct pattern param `{ .. }` and RealClock param
+    let f_struct = |Wrap { .. }: Wrap, c: RealClock| c.now();
+    let _ = f_struct(w, r);
+    // R2-50-P1-1: #[cfg(test)] closure with struct pattern param must NOT mask following prod code
+    #[cfg(test)]
+    let _ = |Wrap { .. }: Wrap| ();
+    let _ = std::time::Instant::now();
+    // R2-50-P2-1: UFCS `<... as::Trait>` where self-type contains `as` inside ident
+    type AliasAs = <std::time::Instant as::core::convert::Into<std::time::Instant>>::Output;
+    let _ = AliasAs::now();
+    // R2-50-P2-2: if-let / match / for header with block expression before outer `{`
+    if let Some(x) = { Some(r) } {
+        let _ = x.now();
+    }
+    for y in { [r] } {
+        let _ = y.now();
+    }
+    // R2-50-P2-3: whitespace between `#` and `[` in leading attribute
+    # [allow(unused)]
+    let a = r;
+    let _ = a.now();
+}
+// R2-50-P2-4 & R2-50-P3-1: #[cfg(test)] on turbofish const-generic `{ ... }` and if-block condition
+pub fn r50_clean_cfg_test_cond_block(flag: bool) {
+    #[cfg(test)]
+    if { flag } {
+        let _ = std::time::Instant::elapsed(&std::time::Instant::now());
+    }
+    #[cfg(test)]
+    let _ = core::mem::size_of::<[u8; { 1 + 1 }]>();
+}
+"#,
+    );
+    let report = check_clock_hygiene(tmp.path());
+    assert!(
+        report.error.is_none(),
+        "unexpected clock hygiene error: {:?}",
+        report.error
+    );
+    assert!(!report.passed, "expected Round 50 clock hygiene violations");
+    for expected_snippet in [
+        "c.now()",
+        "let _ = std::time::Instant::now();",
+        "AliasAs::now()",
+        "x.now()",
+        "y.now()",
+        "a.now()",
+    ] {
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.snippet.contains(expected_snippet)),
+            "missing Round 50 violation for `{expected_snippet}`: {:?}",
+            report.violations
+        );
+    }
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.snippet.contains("std::time::Instant::elapsed")),
+        "unexpected FP on #[cfg(test)] if-block condition: {:?}",
+        report.violations
+    );
+
+    // R3-50-P1-1: `#[allow(unused)] pub(crate) use core::include_str;` in safety_contract_isolation
+    let tmp_sc = TempDir::new().expect("tempdir");
+    write_file(
+        tmp_sc.path(),
+        "tools/Cargo.toml",
+        "[workspace]\nmembers = [\"ucc-safety-contract\"]\n",
+    );
+    write_file(
+        tmp_sc.path(),
+        "tools/ucc-safety-contract/Cargo.toml",
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        tmp_sc.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        "#[allow(unused)]\npub(crate)\nuse core::include_str;\n",
+    );
+    let iso = check_safety_contract_isolation(tmp_sc.path());
+    assert!(
+        !iso.passed && iso.error.is_none(),
+        "expected attr + pub(crate) use include_str violation: {iso:?}"
+    );
+    assert!(
+        iso.violations
+            .iter()
+            .any(|v| v.contains("include_str") || v.contains("include")),
+        "expected include_str diagnostic: {:?}",
+        iso.violations
+    );
+}
