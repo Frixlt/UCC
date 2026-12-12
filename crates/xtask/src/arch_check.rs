@@ -1550,10 +1550,46 @@ fn strip_trailing_await_or_try(s: &str) -> Option<&str> {
     None
 }
 
+/// Normalizes a Rust label (`'blk` or `'r#blk`) to its canonical identifier (`"blk"`).
+fn normalize_rust_label(label: &str) -> &str {
+    let s = label.strip_prefix('\'').unwrap_or(label);
+    s.strip_prefix("r#").unwrap_or(s)
+}
+
+/// Parses a leading Rust label (`'ident` or `'r#ident`) starting at byte 0 of `s`.
+/// Returns `(raw_label_slice, end_byte_offset)` if a valid non-empty label is found.
+fn parse_leading_rust_label(s: &str) -> Option<(&str, usize)> {
+    let rb = s.as_bytes();
+    if rb.first() != Some(&b'\'') {
+        return None;
+    }
+    let mut ls = 1usize;
+    let is_raw = ls + 2 <= rb.len() && rb[ls] == b'r' && rb[ls + 1] == b'#';
+    if is_raw {
+        ls += 2;
+    }
+    let ident_start = ls;
+    while ls < rb.len() {
+        if let Some(ch) = s[ls..].chars().next() {
+            if is_rust_ident_char(ch) {
+                ls += ch.len_utf8();
+                continue;
+            }
+        }
+        break;
+    }
+    if ls > ident_start {
+        Some((&s[..ls], ls))
+    } else {
+        None
+    }
+}
+
 /// Strips a leading block modifier (`const { ... }`, `unsafe { ... }`, `async [move] { ... }`,
-/// `try { ... }`, or `'label: { ... }`) when the block's matching `}` is at `s.len() - 1`.
-/// Returns `(optional_label, "{ ... }")`.
-fn strip_leading_block_modifier(s: &str) -> Option<(Option<&str>, &str)> {
+/// `try { ... }`, `loop { ... }`, `'label: { ... }`, or `'label: loop { ... }`) when the
+/// block's matching `}` is at `s.len() - 1`.
+/// Returns `(optional_label, is_loop, "{ ... }")`.
+fn strip_leading_block_modifier(s: &str) -> Option<(Option<&str>, bool, &str)> {
     let s = s.trim();
     if !s.ends_with('}') {
         return None;
@@ -1561,110 +1597,237 @@ fn strip_leading_block_modifier(s: &str) -> Option<(Option<&str>, &str)> {
     let rb = s.as_bytes();
     let mut blk_start: Option<usize> = None;
     let mut label: Option<&str> = None;
-    if rb.first() == Some(&b'\'') {
-        let mut ls = 1usize;
-        if ls + 2 <= rb.len() && rb[ls] == b'r' && rb[ls + 1] == b'#' {
-            ls += 2;
-        }
-        while ls < rb.len() {
-            if let Some(ch) = s[ls..].chars().next() {
-                if is_rust_ident_char(ch) {
-                    ls += ch.len_utf8();
-                    continue;
-                }
-            }
-            break;
-        }
+    let mut is_loop = false;
+    if let Some((raw_lbl, ls)) = parse_leading_rust_label(s) {
         let after_lbl = skip_ws(rb, ls);
-        if ls > 1 && after_lbl < rb.len() && rb[after_lbl] == b':' {
+        if after_lbl < rb.len() && rb[after_lbl] == b':' {
             let after_colon = skip_ws(rb, after_lbl + 1);
             if after_colon < rb.len() && rb[after_colon] == b'{' {
-                label = Some(&s[..ls]);
+                label = Some(raw_lbl);
                 blk_start = Some(after_colon);
-            }
-        }
-    } else if let Some((kw, kw_end)) = read_ident(rb, 0) {
-        if is_ident_boundary_right(s, kw_end) && matches!(kw, "const" | "unsafe" | "async" | "try")
-        {
-            let mut nxt = skip_ws(rb, kw_end);
-            if kw == "async" && nxt < rb.len() && is_ident_start(rb[nxt]) {
-                if let Some((w2, w2_end)) = read_ident(rb, nxt) {
-                    if w2 == "move" && is_ident_boundary_right(s, w2_end) {
-                        nxt = skip_ws(rb, w2_end);
+            } else if after_colon < rb.len() && is_ident_start(rb[after_colon]) {
+                if let Some((kw, kw_end)) = read_ident(rb, after_colon) {
+                    if kw == "loop"
+                        && !is_raw_ident_prefix(s, after_colon)
+                        && is_ident_boundary_right(s, kw_end)
+                    {
+                        let nxt = skip_ws(rb, kw_end);
+                        if nxt < rb.len() && rb[nxt] == b'{' {
+                            label = Some(raw_lbl);
+                            is_loop = true;
+                            blk_start = Some(nxt);
+                        }
                     }
                 }
             }
-            if nxt < rb.len() && rb[nxt] == b'{' {
-                blk_start = Some(nxt);
+        }
+    } else if let Some((kw, kw_end)) = read_ident(rb, 0) {
+        if is_ident_boundary_right(s, kw_end) {
+            if kw == "loop" {
+                let nxt = skip_ws(rb, kw_end);
+                if nxt < rb.len() && rb[nxt] == b'{' {
+                    is_loop = true;
+                    blk_start = Some(nxt);
+                }
+            } else if matches!(kw, "const" | "unsafe" | "async" | "try") {
+                let mut nxt = skip_ws(rb, kw_end);
+                if kw == "async" && nxt < rb.len() && is_ident_start(rb[nxt]) {
+                    if let Some((w2, w2_end)) = read_ident(rb, nxt) {
+                        if w2 == "move" && is_ident_boundary_right(s, w2_end) {
+                            nxt = skip_ws(rb, w2_end);
+                        }
+                    }
+                }
+                if nxt < rb.len() && rb[nxt] == b'{' {
+                    blk_start = Some(nxt);
+                }
             }
         }
     }
     if let Some(bs) = blk_start {
         if find_matching_close_brace(rb, bs) == Some(rb.len() - 1) {
-            return Some((label, &s[bs..]));
+            return Some((label, is_loop, &s[bs..]));
         }
     }
     None
 }
 
-/// Extracts value expressions from `break 'label <expr>` inside a labeled block body `inner`.
-fn extract_labeled_block_break_exprs<'a>(inner: &'a str, label: &str) -> Vec<&'a str> {
+/// Extracts value expressions from `break ['label] <expr>` inside a labeled block or loop body
+/// `inner`, respecting label shadowing (`R2-57-P1-2`), nested `break` inside break expressions
+/// (`R2-57-P2-1`), raw/non-raw label equivalence (`R2-57-P2-2`), and nested unlabeled loops
+/// (`R2-57-P2-3`).
+fn extract_block_break_exprs<'a>(
+    inner: &'a str,
+    target_label: Option<&str>,
+    depth: usize,
+) -> Vec<&'a str> {
     let mut out = Vec::new();
+    if depth > 8 {
+        return out;
+    }
+    let target_norm = target_label.map(normalize_rust_label);
     let bytes = inner.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     while i < len {
+        // Skip shadowed inner labeled blocks / loops with the same canonical label (R2-57-P1-2).
+        if bytes[i] == b'\'' {
+            if let Some((inner_lbl, rel_end)) = parse_leading_rust_label(&inner[i..]) {
+                let after_lbl = skip_ws(bytes, i + rel_end);
+                if after_lbl < len && bytes[after_lbl] == b':' {
+                    let after_colon = skip_ws(bytes, after_lbl + 1);
+                    if target_norm == Some(normalize_rust_label(inner_lbl)) {
+                        let open_brace = if after_colon < len && bytes[after_colon] == b'{' {
+                            Some(after_colon)
+                        } else if after_colon < len && is_ident_start(bytes[after_colon]) {
+                            read_ident(bytes, after_colon).and_then(|(kw, kw_end)| {
+                                if is_raw_ident_prefix(inner, after_colon)
+                                    || !is_ident_boundary_right(inner, kw_end)
+                                {
+                                    return None;
+                                }
+                                if kw == "loop" {
+                                    let nxt = skip_ws(bytes, kw_end);
+                                    (nxt < len && bytes[nxt] == b'{').then_some(nxt)
+                                } else if matches!(kw, "while" | "for") {
+                                    let (hdr_end, found) = find_header_expr_end_with_pat(
+                                        inner,
+                                        kw_end,
+                                        false,
+                                        false,
+                                        kw == "for",
+                                    );
+                                    found.then_some(hdr_end)
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(ob) = open_brace {
+                            if let Some(cb) = find_matching_close_brace(bytes, ob) {
+                                i = cb + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    i = after_lbl + 1;
+                    continue;
+                }
+            }
+        }
         if is_ident_start(bytes[i]) {
             if let Some((w, w_end)) = read_ident(bytes, i) {
-                if w == "break"
-                    && !is_raw_ident_prefix(inner, i)
+                let is_kw = !is_raw_ident_prefix(inner, i)
                     && is_ident_boundary_left(inner, i)
-                    && is_ident_boundary_right(inner, w_end)
-                {
-                    let after_break = skip_ws(bytes, w_end);
-                    if inner[after_break..].starts_with(label) {
-                        let lbl_end = after_break + label.len();
-                        if is_ident_boundary_right(inner, lbl_end) {
-                            let expr_start = skip_ws(bytes, lbl_end);
-                            let mut j = expr_start;
-                            let mut pd = 0usize;
-                            let mut kd = 0usize;
-                            let mut bd = 0usize;
-                            while j < len {
-                                match bytes[j] {
-                                    b'(' => pd += 1,
-                                    b')' => {
-                                        if pd == 0 {
-                                            break;
-                                        }
-                                        pd -= 1;
-                                    }
-                                    b'[' => kd += 1,
-                                    b']' => {
-                                        if kd == 0 {
-                                            break;
-                                        }
-                                        kd -= 1;
-                                    }
-                                    b'{' => bd += 1,
-                                    b'}' => {
-                                        if bd == 0 {
-                                            break;
-                                        }
-                                        bd -= 1;
-                                    }
-                                    b';' | b',' if pd == 0 && kd == 0 && bd == 0 => break,
-                                    _ => {}
-                                }
-                                j += 1;
+                    && is_ident_boundary_right(inner, w_end);
+                // When collecting unlabeled `break <expr>` for an enclosing `loop`, skip bodies of
+                // nested loops (`loop`, `while`, `for`) whose unlabeled `break` targets them.
+                if is_kw && target_norm.is_none() && matches!(w, "loop" | "while" | "for") {
+                    if w == "loop" {
+                        let nxt = skip_ws(bytes, w_end);
+                        if nxt < len && bytes[nxt] == b'{' {
+                            if let Some(cb) = find_matching_close_brace(bytes, nxt) {
+                                i = cb + 1;
+                                continue;
                             }
-                            let expr = inner[expr_start..j].trim();
-                            if !expr.is_empty() {
-                                out.push(expr);
-                            }
-                            i = j;
-                            continue;
                         }
+                    } else {
+                        let (hdr_end, found) =
+                            find_header_expr_end_with_pat(inner, w_end, false, false, w == "for");
+                        if found {
+                            // Recursively scan the `while`/`for` header expression itself in case
+                            // it contains an unlabeled `break` targeting the outer loop, then skip body.
+                            let hdr_expr = inner[w_end..hdr_end].trim();
+                            if !hdr_expr.is_empty() && hdr_expr.len() < inner.len() {
+                                out.extend(extract_block_break_exprs(
+                                    hdr_expr,
+                                    target_label,
+                                    depth + 1,
+                                ));
+                            }
+                            if let Some(cb) = find_matching_close_brace(bytes, hdr_end) {
+                                i = cb + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if is_kw && w == "break" {
+                    let after_break = skip_ws(bytes, w_end);
+                    let expr_start_opt = match target_norm {
+                        Some(tn) => {
+                            if let Some((b_lbl, rel_end)) =
+                                parse_leading_rust_label(&inner[after_break..])
+                            {
+                                let lbl_end = after_break + rel_end;
+                                if normalize_rust_label(b_lbl) == tn
+                                    && is_ident_boundary_right(inner, lbl_end)
+                                {
+                                    Some(skip_ws(bytes, lbl_end))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        None => {
+                            if parse_leading_rust_label(&inner[after_break..]).is_none() {
+                                Some(after_break)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(expr_start) = expr_start_opt {
+                        let mut j = expr_start;
+                        let mut pd = 0usize;
+                        let mut kd = 0usize;
+                        let mut bd = 0usize;
+                        while j < len {
+                            match bytes[j] {
+                                b'(' => pd += 1,
+                                b')' => {
+                                    if pd == 0 {
+                                        break;
+                                    }
+                                    pd -= 1;
+                                }
+                                b'[' => kd += 1,
+                                b']' => {
+                                    if kd == 0 {
+                                        break;
+                                    }
+                                    kd -= 1;
+                                }
+                                b'{' => bd += 1,
+                                b'}' => {
+                                    if bd == 0 {
+                                        break;
+                                    }
+                                    bd -= 1;
+                                }
+                                b';' | b',' if pd == 0 && kd == 0 && bd == 0 => break,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        let expr = inner[expr_start..j].trim();
+                        if !expr.is_empty() {
+                            out.push(expr);
+                            // Also scan inside `expr` for nested `break 'label <expr>` (R2-57-P2-1).
+                            if expr.len() < inner.len() {
+                                out.extend(extract_block_break_exprs(
+                                    expr,
+                                    target_label,
+                                    depth + 1,
+                                ));
+                            }
+                        }
+                        i = j;
+                        continue;
                     }
                 }
                 i = w_end;
@@ -1676,75 +1839,162 @@ fn extract_labeled_block_break_exprs<'a>(inner: &'a str, label: &str) -> Vec<&'a
     out
 }
 
-fn unwrap_grouping_parens_and_block(mut s: &str) -> &str {
+fn unwrap_grouping_parens_and_block_branches_inner<'a>(
+    s: &'a str,
+    depth: usize,
+    out: &mut Vec<&'a str>,
+) {
+    if depth > 8 || out.len() >= 32 {
+        out.push(s.trim());
+        return;
+    }
+    let mut cur = s;
     loop {
-        let prev = s;
-        s = s.trim();
-        if let Some(stripped) = strip_trailing_await_or_try(s) {
+        let prev = cur;
+        cur = cur.trim();
+        if let Some(stripped) = strip_trailing_await_or_try(cur) {
             if !stripped.is_empty() {
-                s = stripped;
+                cur = stripped;
                 continue;
             }
         }
-        if is_outer_delim_pair(s, b'(', b')') {
-            let inner = s[1..s.len() - 1].trim();
+        if is_outer_delim_pair(cur, b'(', b')') {
+            let inner = cur[1..cur.len() - 1].trim();
             if !has_top_level_comma(inner) {
-                s = inner;
+                cur = inner;
                 continue;
             }
         }
         let mut active_label: Option<&str> = None;
-        if let Some((lbl, blk)) = strip_leading_block_modifier(s) {
+        let mut is_loop = false;
+        if let Some((lbl, lp, blk)) = strip_leading_block_modifier(cur) {
             active_label = lbl;
-            s = blk;
+            is_loop = lp;
+            cur = blk;
         }
-        if is_outer_delim_pair(s, b'{', b'}') {
-            let inner = s[1..s.len() - 1].trim();
-            let mut last_semi = None;
-            let mut d_paren = 0usize;
-            let mut d_brace = 0usize;
-            let mut d_bracket = 0usize;
-            for (idx, b) in inner.bytes().enumerate() {
-                match b {
-                    b'(' => d_paren += 1,
-                    b')' => d_paren = d_paren.saturating_sub(1),
-                    b'{' => d_brace += 1,
-                    b'}' => d_brace = d_brace.saturating_sub(1),
-                    b'[' => d_bracket += 1,
-                    b']' => d_bracket = d_bracket.saturating_sub(1),
-                    b';' if d_paren == 0 && d_brace == 0 && d_bracket == 0 => {
-                        last_semi = Some(idx);
+        if is_outer_delim_pair(cur, b'{', b'}') {
+            let inner = cur[1..cur.len() - 1].trim();
+            if active_label.is_some() || is_loop {
+                let mut candidates = extract_block_break_exprs(inner, active_label, 0);
+                if !is_loop {
+                    let mut last_semi = None;
+                    let mut d_paren = 0usize;
+                    let mut d_brace = 0usize;
+                    let mut d_bracket = 0usize;
+                    for (idx, b) in inner.bytes().enumerate() {
+                        match b {
+                            b'(' => d_paren += 1,
+                            b')' => d_paren = d_paren.saturating_sub(1),
+                            b'{' => d_brace += 1,
+                            b'}' => d_brace = d_brace.saturating_sub(1),
+                            b'[' => d_bracket += 1,
+                            b']' => d_bracket = d_bracket.saturating_sub(1),
+                            b';' if d_paren == 0 && d_brace == 0 && d_bracket == 0 => {
+                                last_semi = Some(idx);
+                            }
+                            _ => {}
+                        }
                     }
-                    _ => {}
+                    let tail = match last_semi {
+                        Some(semi) => inner[semi + 1..].trim(),
+                        None => inner,
+                    };
+                    if !tail.is_empty() && !candidates.contains(&tail) {
+                        candidates.push(tail);
+                    }
                 }
-            }
-            let tail = match last_semi {
-                Some(semi) => inner[semi + 1..].trim(),
-                None => inner,
-            };
-            if !tail.is_empty() {
-                if let Some(lbl) = active_label {
-                    let breaks = extract_labeled_block_break_exprs(tail, lbl);
-                    if breaks.len() == 1 {
-                        s = breaks[0];
+                if !candidates.is_empty() {
+                    if candidates.len() == 1 {
+                        cur = candidates[0];
                         continue;
                     }
+                    for cand in candidates {
+                        unwrap_grouping_parens_and_block_branches_inner(cand, depth + 1, out);
+                    }
+                    return;
                 }
-                s = tail;
-                continue;
-            } else if let Some(lbl) = active_label {
-                let breaks = extract_labeled_block_break_exprs(inner, lbl);
-                if breaks.len() == 1 {
-                    s = breaks[0];
+                if is_loop {
+                    break;
+                }
+            } else {
+                let mut last_semi = None;
+                let mut d_paren = 0usize;
+                let mut d_brace = 0usize;
+                let mut d_bracket = 0usize;
+                for (idx, b) in inner.bytes().enumerate() {
+                    match b {
+                        b'(' => d_paren += 1,
+                        b')' => d_paren = d_paren.saturating_sub(1),
+                        b'{' => d_brace += 1,
+                        b'}' => d_brace = d_brace.saturating_sub(1),
+                        b'[' => d_bracket += 1,
+                        b']' => d_bracket = d_bracket.saturating_sub(1),
+                        b';' if d_paren == 0 && d_brace == 0 && d_bracket == 0 => {
+                            last_semi = Some(idx);
+                        }
+                        _ => {}
+                    }
+                }
+                let tail = match last_semi {
+                    Some(semi) => inner[semi + 1..].trim(),
+                    None => inner,
+                };
+                if !tail.is_empty() {
+                    cur = tail;
                     continue;
                 }
             }
         }
-        if s == prev {
+        if cur == prev {
             break;
         }
     }
-    s
+    if !out.contains(&cur) {
+        out.push(cur);
+    }
+}
+
+fn unwrap_grouping_parens_and_block_branches(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    unwrap_grouping_parens_and_block_branches_inner(s, 0, &mut out);
+    out
+}
+
+fn unwrap_parens_blocks_and_refs_branches(s: &str) -> Vec<(&str, usize)> {
+    let mut out: Vec<(&str, usize)> = Vec::new();
+    let mut stack: Vec<(&str, isize, usize)> = vec![(s, 0, 0)];
+    while let Some((cur_s, mut net_ref_depth, depth)) = stack.pop() {
+        if depth > 12 || out.len() >= 32 {
+            let entry = (cur_s.trim(), net_ref_depth.max(0) as usize);
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+            continue;
+        }
+        let mut v = cur_s.trim();
+        let prev = v;
+        while let Some(rest) = v.strip_prefix('*') {
+            net_ref_depth -= 1;
+            v = rest.trim_start();
+        }
+        let (after_amp, d) = strip_leading_amp_mut(v);
+        net_ref_depth += d as isize;
+        let branches = unwrap_grouping_parens_and_block_branches(after_amp);
+        for mut b in branches {
+            if let Some(inner) = unwrap_smart_pointer_ctor_expr(b) {
+                b = inner;
+            }
+            if b != prev {
+                stack.push((b, net_ref_depth, depth + 1));
+            } else {
+                let entry = (b, net_ref_depth.max(0) as usize);
+                if !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+        }
+    }
+    out
 }
 
 enum ArrayElems<'a> {
@@ -1988,52 +2238,72 @@ fn unwrap_single_arg_wrapper_expr(s: &str) -> Option<&str> {
     None
 }
 
-fn unwrap_tuple_projection_inner<'a>(expr: &'a str, depth: usize) -> Option<(&'a str, usize)> {
+fn unwrap_tuple_projection_all<'a>(expr: &'a str, depth: usize) -> Vec<(&'a str, usize)> {
+    let mut out = Vec::new();
     if depth > 16 {
-        return None;
+        return out;
     }
     let s = expr.trim();
-    let dot_pos = s.rfind('.')?;
+    let Some(dot_pos) = s.rfind('.') else {
+        return out;
+    };
     let field_s = s[dot_pos + 1..].trim();
     if field_s.is_empty() || !field_s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return out;
     }
-    let field_idx = field_s.parse::<usize>().ok()?;
-    let base = s[..dot_pos].trim_end();
-    let unwrap_base = |mut v: &'a str| -> (&'a str, usize) {
-        let mut rd = 0usize;
-        loop {
-            let prev = v;
-            let (u, d) = unwrap_parens_blocks_and_refs(v);
-            v = u;
-            rd += d;
-            if let Some(inner) = unwrap_single_arg_wrapper_expr(v) {
-                v = inner;
-            }
-            if v == prev {
-                break;
-            }
-        }
-        (v, rd)
+    let Ok(field_idx) = field_s.parse::<usize>() else {
+        return out;
     };
-    let (mut base_val, mut base_ref_depth) = unwrap_base(base);
-    if !(is_outer_delim_pair(base_val, b'(', b')')
-        && has_top_level_comma(&base_val[1..base_val.len() - 1]))
-    {
-        let (proj_val, proj_ref) = unwrap_tuple_projection_inner(base_val, depth + 1)?;
-        let (unwrapped_proj, extra_ref) = unwrap_base(proj_val);
-        base_val = unwrapped_proj;
-        base_ref_depth += proj_ref + extra_ref;
-    }
-    if is_outer_delim_pair(base_val, b'(', b')')
-        && has_top_level_comma(&base_val[1..base_val.len() - 1])
-    {
-        let parts = split_top_level_commas(&base_val[1..base_val.len() - 1]);
-        if let Some(&elem) = parts.get(field_idx) {
-            return Some((elem, base_ref_depth));
+    let base = s[..dot_pos].trim_end();
+    let unwrap_base_all = |start: &'a str| -> Vec<(&'a str, usize)> {
+        let mut res = Vec::new();
+        let mut stack: Vec<(&'a str, usize, usize)> = vec![(start, 0, 0)];
+        while let Some((v, rd, d)) = stack.pop() {
+            if d > 8 || res.len() >= 32 {
+                res.push((v, rd));
+                continue;
+            }
+            for (u, add_rd) in unwrap_parens_blocks_and_refs_branches(v) {
+                let total_rd = rd + add_rd;
+                if let Some(inner) = unwrap_single_arg_wrapper_expr(u) {
+                    stack.push((inner, total_rd, d + 1));
+                } else if !res.contains(&(u, total_rd)) {
+                    res.push((u, total_rd));
+                }
+            }
+        }
+        res
+    };
+    for (base_val, base_ref_depth) in unwrap_base_all(base) {
+        if is_outer_delim_pair(base_val, b'(', b')')
+            && has_top_level_comma(&base_val[1..base_val.len() - 1])
+        {
+            let parts = split_top_level_commas(&base_val[1..base_val.len() - 1]);
+            if let Some(&elem) = parts.get(field_idx) {
+                if !out.contains(&(elem, base_ref_depth)) {
+                    out.push((elem, base_ref_depth));
+                }
+            }
+        } else {
+            for (proj_val, proj_ref) in unwrap_tuple_projection_all(base_val, depth + 1) {
+                for (unwrapped_proj, extra_ref) in unwrap_base_all(proj_val) {
+                    if is_outer_delim_pair(unwrapped_proj, b'(', b')')
+                        && has_top_level_comma(&unwrapped_proj[1..unwrapped_proj.len() - 1])
+                    {
+                        let parts =
+                            split_top_level_commas(&unwrapped_proj[1..unwrapped_proj.len() - 1]);
+                        if let Some(&elem) = parts.get(field_idx) {
+                            let total_rd = base_ref_depth + proj_ref + extra_ref;
+                            if !out.contains(&(elem, total_rd)) {
+                                out.push((elem, total_rd));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    None
+    out
 }
 
 fn find_transparent_ctor_prefix_start(code: &str, open_idx: usize) -> Option<usize> {
@@ -2463,11 +2733,15 @@ fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize)
                         continue;
                     };
                     let slice = &code[expr_start..pe];
-                    if let Some((elem, _)) = unwrap_tuple_projection_inner(slice, 0) {
-                        let elem_start =
-                            expr_start + (elem.as_ptr() as usize - slice.as_ptr() as usize);
-                        let elem_end = elem_start + elem.len();
-                        if elem_start <= cur_start && cur_end <= elem_end {
+                    let projs = unwrap_tuple_projection_all(slice, 0);
+                    if !projs.is_empty() {
+                        let matched = projs.iter().any(|(elem, _)| {
+                            let elem_start =
+                                expr_start + (elem.as_ptr() as usize - slice.as_ptr() as usize);
+                            let elem_end = elem_start + elem.len();
+                            elem_start <= cur_start && cur_end <= elem_end
+                        });
+                        if matched {
                             proj_ends.push(pe);
                             cur_start = expr_start;
                             cur_end = pe;
@@ -2496,21 +2770,41 @@ fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize)
     proj_ends
 }
 
-fn unwrap_rhs_wrappers_and_refs(mut s: &str) -> (&str, usize) {
-    let mut ref_depth = 0usize;
-    loop {
-        let (unwrapped, d) = unwrap_parens_blocks_and_refs(s);
-        ref_depth += d;
-        if let Some(inner) = unwrap_single_arg_wrapper_expr(unwrapped) {
-            s = inner;
+fn unwrap_rhs_wrappers_and_refs_all(s: &str) -> Vec<(&str, usize)> {
+    let mut out: Vec<(&str, usize)> = Vec::new();
+    let mut stack: Vec<(&str, usize, usize)> = vec![(s, 0, 0)];
+    while let Some((cur, ref_depth, depth)) = stack.pop() {
+        if depth > 8 || out.len() >= 32 {
+            out.push((cur.trim(), ref_depth));
             continue;
         }
-        if let Some((elem, proj_ref)) = unwrap_tuple_projection_inner(unwrapped, 0) {
-            ref_depth += proj_ref;
-            s = elem;
-            continue;
+        for (unwrapped, d) in unwrap_parens_blocks_and_refs_branches(cur) {
+            let rd = ref_depth + d;
+            if let Some(inner) = unwrap_single_arg_wrapper_expr(unwrapped) {
+                stack.push((inner, rd, depth + 1));
+                continue;
+            }
+            let projs = unwrap_tuple_projection_all(unwrapped, 0);
+            if !projs.is_empty() {
+                for (elem, proj_ref) in projs {
+                    stack.push((elem, rd + proj_ref, depth + 1));
+                }
+                continue;
+            }
+            if !out.contains(&(unwrapped, rd)) {
+                out.push((unwrapped, rd));
+            }
         }
-        return (unwrapped, ref_depth);
+    }
+    out
+}
+
+fn unwrap_rhs_wrappers_and_refs(s: &str) -> (&str, usize) {
+    let all = unwrap_rhs_wrappers_and_refs_all(s);
+    if all.len() == 1 {
+        all[0]
+    } else {
+        (s.trim(), 0)
     }
 }
 
@@ -2583,28 +2877,6 @@ fn unwrap_structured_pattern_arms<'a>(
     out
 }
 
-fn unwrap_parens_blocks_and_refs(mut s: &str) -> (&str, usize) {
-    let mut net_ref_depth: isize = 0;
-    loop {
-        let prev = s;
-        s = s.trim();
-        while let Some(rest) = s.strip_prefix('*') {
-            net_ref_depth -= 1;
-            s = rest.trim_start();
-        }
-        let (after_amp, d) = strip_leading_amp_mut(s);
-        net_ref_depth += d as isize;
-        s = unwrap_grouping_parens_and_block(after_amp);
-        if let Some(inner) = unwrap_smart_pointer_ctor_expr(s) {
-            s = inner;
-        }
-        if s == prev {
-            break;
-        }
-    }
-    (s, net_ref_depth.max(0) as usize)
-}
-
 fn parse_rust_usize_literal(s: &str) -> Option<usize> {
     let t = s.trim();
     let without_suffix = t.strip_suffix("usize").unwrap_or(t);
@@ -2643,7 +2915,21 @@ fn parse_rust_usize_literal(s: &str) -> Option<usize> {
 }
 
 fn resolve_array_literal_elements(expr: &str) -> Option<ArrayElems<'_>> {
-    let (s, _) = unwrap_parens_blocks_and_refs(expr);
+    let branches = unwrap_parens_blocks_and_refs_branches(expr);
+    if branches.len() > 1 {
+        let mut variants = Vec::new();
+        for (b, _) in branches {
+            if let Some(elems) = resolve_array_literal_elements(b) {
+                variants.push(elems);
+            }
+        }
+        return match variants.len() {
+            0 => None,
+            1 => variants.into_iter().next(),
+            _ => Some(ArrayElems::AnyOf(variants)),
+        };
+    }
+    let (s, _) = branches.into_iter().next().unwrap_or((expr.trim(), 0));
     if is_outer_delim_pair(s, b'[', b']') {
         let inner = &s[1..s.len() - 1];
         if let Some((elem, _)) = split_top_level_semi(inner) {
@@ -3441,7 +3727,22 @@ fn bind_for_iter_expr(
             break;
         }
     }
-    let (iter_val, iter_ref_depth) = unwrap_rhs_wrappers_and_refs(iter_base);
+    let iter_branches = unwrap_rhs_wrappers_and_refs_all(iter_base);
+    if iter_branches.len() > 1 {
+        for (branch_val, branch_ref_depth) in iter_branches {
+            bind_for_iter_expr(
+                pat_str,
+                branch_val,
+                outer_ref_depth + branch_ref_depth,
+                real_clock_names,
+                vars,
+                ref_depths,
+                depth + 1,
+            );
+        }
+        return;
+    }
+    let (iter_val, iter_ref_depth) = iter_branches.into_iter().next().unwrap_or((iter_base, 0));
     let total_ref_depth = outer_ref_depth + iter_ref_depth;
     if let Some(elems) = resolve_array_literal_elements(iter_val) {
         bind_for_array_elems(
@@ -3686,7 +3987,23 @@ fn bind_pattern_from_value(
             record_real_clock_binding(vname, eff, vars, ref_depths);
         }
     }
-    let (rhs_val, rhs_ref_depth) = unwrap_rhs_wrappers_and_refs(rhs);
+    let rhs_branches = unwrap_rhs_wrappers_and_refs_all(rhs);
+    if rhs_branches.len() > 1 {
+        for (branch_val, branch_ref_depth) in rhs_branches {
+            bind_pattern_from_value(
+                pat,
+                branch_val,
+                inherited_ref_depth + branch_ref_depth,
+                const_static_only,
+                depth + 1,
+                real_clock_names,
+                vars,
+                ref_depths,
+            );
+        }
+        return;
+    }
+    let (rhs_val, rhs_ref_depth) = rhs_branches.into_iter().next().unwrap_or((rhs.trim(), 0));
     let rhs_is_tuple = is_outer_delim_pair(rhs_val, b'(', b')')
         && has_top_level_comma(&rhs_val[1..rhs_val.len() - 1]);
     let rhs_array_elems = resolve_array_literal_elements(rhs_val);
@@ -3770,16 +4087,19 @@ fn rhs_resolves_to_real_clock(
             }
         }
         // Strip leading block modifiers (`const { ... }`, `unsafe { ... }`, `async [move] { ... }`,
-        // `try { ... }`, and `'label: { ... }`) when the block spans the entire RHS.
-        if let Some((opt_label, blk)) = strip_leading_block_modifier(rhs) {
-            if let Some(lbl) = opt_label {
+        // `try { ... }`, `loop { ... }`, `'label: { ... }`, and `'label: loop { ... }`).
+        if let Some((opt_label, is_loop, blk)) = strip_leading_block_modifier(rhs) {
+            if opt_label.is_some() || is_loop {
                 let inner = blk[1..blk.len() - 1].trim();
-                for break_expr in extract_labeled_block_break_exprs(inner, lbl) {
+                for break_expr in extract_block_break_exprs(inner, opt_label, 0) {
                     if let Some(d) =
                         rhs_resolves_to_real_clock(break_expr, real_clock_names, vars, ref_depths)
                     {
                         return Some((d as isize + ref_depth).max(0) as usize);
                     }
+                }
+                if is_loop {
+                    return None;
                 }
             }
             rhs = blk;
@@ -3980,10 +4300,21 @@ fn rhs_resolves_to_real_clock(
             }
         }
         // Unwrap single or chained tuple field projections `(e0, e1).0` / `((e0, e1), e2).0.0`.
-        if let Some((elem, base_ref_depth)) = unwrap_tuple_projection_inner(rhs, 0) {
+        let tuple_projs = unwrap_tuple_projection_all(rhs, 0);
+        if tuple_projs.len() == 1 {
+            let (elem, base_ref_depth) = tuple_projs[0];
             ref_depth += base_ref_depth as isize;
             rhs = elem;
             continue;
+        } else if !tuple_projs.is_empty() {
+            for (elem, base_ref_depth) in tuple_projs {
+                if let Some(d) =
+                    rhs_resolves_to_real_clock(elem, real_clock_names, vars, ref_depths)
+                {
+                    return Some((ref_depth + base_ref_depth as isize + d as isize).max(0) as usize);
+                }
+            }
+            return None;
         }
         // Unwrap array indexing `[e1, ...][idx]` -> check elements of array literal.
         if rhs.ends_with(']') {
@@ -9618,6 +9949,11 @@ fn for_each_toml_statement(content: &str, mut f: impl FnMut(usize, &str) -> bool
                     break;
                 }
                 if bytes[i] == b'\\' {
+                    if i + 1 >= len || bytes[i + 1] == b'\n' || bytes[i + 1] == b'\r' {
+                        cur.push_str("\\\\");
+                        i += 1;
+                        break;
+                    }
                     i += 1;
                     let (decoded, consumed) = decode_toml_escape(&content[i..], false);
                     if let Some(ch) = decoded {
@@ -11761,7 +12097,7 @@ fn check_safety_contract_isolation_with_preloaded(
                     ));
                 }
                 let (with_strings, code_only) = preprocess_rust_source_pair(src, false);
-                let unescaped_all = unescape_rust_string_body(&with_strings);
+                let unescaped_all = unescape_rust_strings_in_source(&with_strings);
                 let norm_paths = collapse_dotdot_in_text(&unescaped_all);
                 for forbidden_path in [
                     "specs/hardware",
@@ -11858,11 +12194,17 @@ fn check_safety_contract_isolation_with_preloaded(
 }
 
 pub(crate) fn split_toml_key_segments(key_path: &str) -> Vec<String> {
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum KeyState {
+        ExpectSegment,
+        InBare,
+        AfterSegment,
+    }
     let mut segs = Vec::new();
     let mut cur = String::new();
     let mut in_quote: Option<char> = None;
-    let mut was_quoted = false;
     let mut escaped = false;
+    let mut state = KeyState::ExpectSegment;
     for ch in key_path.chars() {
         if let Some(q) = in_quote {
             if q == '"' && escaped {
@@ -11872,30 +12214,59 @@ pub(crate) fn split_toml_key_segments(key_path: &str) -> Vec<String> {
                 escaped = true;
             } else if ch == q {
                 in_quote = None;
+                segs.push(std::mem::take(&mut cur));
+                state = KeyState::AfterSegment;
             } else {
                 cur.push(ch);
             }
-        } else {
-            match ch {
+            continue;
+        }
+        match state {
+            KeyState::ExpectSegment => match ch {
+                ' ' | '\t' => {}
                 '"' | '\'' => {
                     in_quote = Some(ch);
-                    was_quoted = true;
+                }
+                c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => {
+                    cur.push(c);
+                    state = KeyState::InBare;
+                }
+                _ => return Vec::new(),
+            },
+            KeyState::InBare => match ch {
+                c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => {
+                    cur.push(c);
+                }
+                ' ' | '\t' => {
+                    segs.push(std::mem::take(&mut cur));
+                    state = KeyState::AfterSegment;
                 }
                 '.' => {
-                    if was_quoted || !cur.is_empty() {
-                        segs.push(std::mem::take(&mut cur));
-                    }
-                    was_quoted = false;
+                    segs.push(std::mem::take(&mut cur));
+                    state = KeyState::ExpectSegment;
                 }
-                c if c.is_ascii_whitespace() => {}
-                _ => cur.push(ch),
-            }
+                _ => return Vec::new(),
+            },
+            KeyState::AfterSegment => match ch {
+                ' ' | '\t' => {}
+                '.' => {
+                    state = KeyState::ExpectSegment;
+                }
+                _ => return Vec::new(),
+            },
         }
     }
-    if was_quoted || !cur.is_empty() {
-        segs.push(cur);
+    if in_quote.is_some() || escaped {
+        return Vec::new();
     }
-    segs
+    match state {
+        KeyState::InBare => {
+            segs.push(cur);
+            segs
+        }
+        KeyState::AfterSegment => segs,
+        KeyState::ExpectSegment => Vec::new(),
+    }
 }
 
 pub(crate) fn split_once_outside_quotes(s: &str, delim: char) -> Option<(&str, &str)> {
@@ -12903,6 +13274,7 @@ fn unescape_rust_string_body(raw: &str) -> String {
                             continue;
                         }
                     }
+                    out.push('x');
                     i += 1;
                 }
                 b'u' if i + 2 < bytes.len() && bytes[i + 1] == b'{' => {
@@ -12940,6 +13312,111 @@ fn unescape_rust_string_body(raw: &str) -> String {
             out.push(ch);
             i += ch.len_utf8();
         }
+    }
+    out
+}
+
+/// Unescapes only normal Rust string literal interiors (`"..."`, `b"..."`, `c"..."`) while
+/// preserving raw string literals (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`) and non-string
+/// code verbatim so Windows-style backslashes in raw strings are never mangled (`R3-57-P1-1`).
+fn unescape_rust_strings_in_source(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        // Check for raw string literal: r#*"..."#*, br#*"..."#*, cr#*"..."#*
+        let raw_prefix_end = if bytes[i] == b'r' && is_ident_boundary_left(src, i) {
+            Some(i + 1)
+        } else if (bytes[i] == b'b' || bytes[i] == b'c')
+            && i + 1 < len
+            && bytes[i + 1] == b'r'
+            && is_ident_boundary_left(src, i)
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_prefix_end {
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                j += 1;
+                let mut closed = false;
+                while j < len {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut h = 0usize;
+                        while h < hashes && k < len && bytes[k] == b'#' {
+                            h += 1;
+                            k += 1;
+                        }
+                        if h == hashes {
+                            out.push_str(&src[i..k]);
+                            i = k;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    out.push_str(&src[i..]);
+                    break;
+                }
+                continue;
+            }
+        }
+        // Check for normal string literal: "...", b"...", c"..."
+        let quote_pos = if bytes[i] == b'"' {
+            Some(i)
+        } else if (bytes[i] == b'b' || bytes[i] == b'c')
+            && i + 1 < len
+            && bytes[i + 1] == b'"'
+            && is_ident_boundary_left(src, i)
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(q) = quote_pos {
+            out.push_str(&src[i..=q]);
+            let body_start = q + 1;
+            let mut j = body_start;
+            let mut escaped = false;
+            let mut body_end = len;
+            let mut next_i = len;
+            while j < len {
+                if escaped {
+                    escaped = false;
+                    j += 1;
+                    continue;
+                }
+                if bytes[j] == b'\\' {
+                    escaped = true;
+                    j += 1;
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    body_end = j;
+                    next_i = j + 1;
+                    break;
+                }
+                j += 1;
+            }
+            out.push_str(&unescape_rust_string_body(&src[body_start..body_end]));
+            if next_i <= len && body_end < len {
+                out.push('"');
+            }
+            i = next_i;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -13410,6 +13887,7 @@ fn has_matching_lt_backward(prod_masked: &str, bytes: &[u8], gt_pos: usize) -> b
     let mut depth = 1usize;
     let mut pd = 0usize;
     let mut kd = 0usize;
+    let mut bd = 0usize;
     while s > 0 {
         let b = bytes[s - 1];
         match b {
@@ -13435,8 +13913,19 @@ fn has_matching_lt_backward(prod_masked: &str, bytes: &[u8], gt_pos: usize) -> b
                 kd -= 1;
                 s -= 1;
             }
-            b';' | b'{' | b'}' if pd == 0 && kd == 0 => return false,
-            b'>' if pd == 0 && kd == 0 => {
+            b'}' => {
+                bd += 1;
+                s -= 1;
+            }
+            b'{' => {
+                if bd == 0 {
+                    return false;
+                }
+                bd -= 1;
+                s -= 1;
+            }
+            b';' if pd == 0 && kd == 0 && bd == 0 => return false,
+            b'>' if pd == 0 && kd == 0 && bd == 0 => {
                 if s >= 2 && (bytes[s - 2] == b'-' || bytes[s - 2] == b'=') {
                     s -= 2;
                 } else {
@@ -13444,14 +13933,14 @@ fn has_matching_lt_backward(prod_masked: &str, bytes: &[u8], gt_pos: usize) -> b
                     s -= 1;
                 }
             }
-            b'<' if pd == 0 && kd == 0 => {
+            b'<' if pd == 0 && kd == 0 && bd == 0 => {
                 depth -= 1;
                 if depth == 0 {
                     return true;
                 }
                 s -= 1;
             }
-            _ if pd == 0 && kd == 0 && is_ident_continue(b) => {
+            _ if pd == 0 && kd == 0 && bd == 0 && is_ident_continue(b) => {
                 let wend = s;
                 while s > 0 && is_ident_continue(bytes[s - 1]) {
                     s -= 1;
@@ -13459,7 +13948,10 @@ fn has_matching_lt_backward(prod_masked: &str, bytes: &[u8], gt_pos: usize) -> b
                 let w = &prod_masked[s..wend];
                 if !is_raw_ident_prefix(prod_masked, s)
                     && is_ident_boundary_left(prod_masked, s)
-                    && matches!(w, "if" | "while" | "match" | "let" | "return")
+                    && matches!(
+                        w,
+                        "if" | "while" | "match" | "for" | "in" | "let" | "return"
+                    )
                 {
                     return false;
                 }
@@ -13534,6 +14026,10 @@ fn header_has_keyword(prod_masked: &str, delim_pos: usize, kw: &str) -> bool {
             if b == b'=' {
                 if i >= 2 && matches!(bytes[i - 2], b'=' | b'!' | b'<' | b'>') {
                     i -= 2;
+                    continue;
+                }
+                if allow_header_blocks {
+                    i -= 1;
                     continue;
                 }
                 break;
@@ -13817,6 +14313,7 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
             let mut ha = 0usize;
             let mut crossed_comma = false;
             let mut crossed_eq = false;
+            let mut crossed_closed_brace = false;
             while h > 0 {
                 let hb = bytes[h - 1];
                 if hb == b')' {
@@ -13838,6 +14335,9 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                     hk -= 1;
                     h -= 1;
                 } else if hb == b'}' {
+                    if hp == 0 && hk == 0 && hb_brace == 0 && ha == 0 {
+                        crossed_closed_brace = true;
+                    }
                     hb_brace += 1;
                     h -= 1;
                 } else if hb == b'{' {
@@ -13897,7 +14397,7 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                         if !is_raw_ident_prefix(prod_masked, h)
                             && is_ident_boundary_left(prod_masked, h)
                         {
-                            if hw == "where" && !crossed_eq {
+                            if hw == "where" && !crossed_eq && !crossed_closed_brace {
                                 return false;
                             }
                             if !crossed_comma {
@@ -13922,10 +14422,13 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                                         break;
                                     }
                                 }
-                                if !crossed_eq && matches!(hw, "impl" | "trait") {
+                                if !crossed_eq
+                                    && !crossed_closed_brace
+                                    && matches!(hw, "impl" | "trait")
+                                {
                                     return false;
                                 }
-                                if !crossed_eq && hw == "fn" {
+                                if !crossed_eq && !crossed_closed_brace && hw == "fn" {
                                     let after_fn = skip_ws(bytes, hend);
                                     if after_fn < bytes.len() && is_ident_start(bytes[after_fn]) {
                                         return false;
@@ -13999,7 +14502,12 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                         }
                         scan -= 2;
                     } else {
-                        angle += 1;
+                        if p_depth == 0
+                            && b_depth == 0
+                            && (angle > 0 || has_matching_lt_backward(prod_masked, bytes, scan - 1))
+                        {
+                            angle += 1;
+                        }
                         scan -= 1;
                     }
                 } else if b == b'<' {
@@ -14124,7 +14632,7 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                                 {
                                     return false;
                                 }
-                            } else if matches!(word, "in" | "as" | "return" | "where") {
+                            } else if matches!(word, "in" | "as" | "where") {
                                 break;
                             }
                         }

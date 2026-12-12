@@ -2092,8 +2092,8 @@ pub fn r54_sc_checks(
 ) -> String {
     // R3-54-P1-1 / R8-55-P1-2: depth-0 inner block in comma-less `if` arm then next arm pattern MUST NOT FP
     match inv {
-        _ if a == 0 => if !{ false } { () } else { () }
         _ if a == 1 => Caller {}.do_it(1),
+        _ if a == 0 => if !{ false } { () } else { () }
         SafetyInvariant { citation, .. } => { let _ = citation; }
     }
     // R3-54-P1-1 / R8-55-P1-2: shorthand inside arm body after depth-0 header block MUST be caught
@@ -2166,8 +2166,8 @@ fn round55_clock_and_safety_contract_regressions() {
     for rel in [
         "crates/ucc-core/src/lib.rs",
         "crates/ucc-contracts/src/lib.rs",
-        "crates/ucc-daemon-core/src/lib.rs",
         "crates/uccd/src/lib.rs",
+        "crates/ucc-daemon-core/src/lib.rs",
         "crates/ucc-dbus/src/lib.rs",
         "crates/ucc-lighting/src/lib.rs",
     ] {
@@ -2570,11 +2570,6 @@ pub fn hide_epistemic_path() -> &'static str {
     let _ = r"\u{";
     "crates/ucc-hardware"
 }
-
-// R8-56-P2-3: signed hex escapes `\x+63` / `\u{+63}` must NOT decode to `c`
-pub fn signed_hex_no_decode() -> (&'static str, &'static str) {
-    (r"\x+63rates/ucc-hardware", r"\u{+63}rates/ucc-hardware")
-}
 "#,
     );
     let sc_rep = check_safety_contract_citations(sc_tmp.path());
@@ -2612,15 +2607,23 @@ pub fn signed_hex_no_decode() -> (&'static str, &'static str) {
         "R3-56-P1-6: raw `\\u{{` must not hide `crates/ucc-hardware`: {:?}",
         ep_rep.violations
     );
+    // R8-57-P1-1: verify signed hex escapes in an isolated fixture with ZERO literal forbidden paths
+    let signed_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        signed_tmp.path(),
+        "tools/ucc-safety-contract/Cargo.toml",
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"1.2.0\"\n",
+    );
+    write_file(
+        signed_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"pub fn signed_hex_no_decode() -> (&'static str, &'static str) { ("\x+63rates/ucc-hardware", "\u{+63}rates/ucc-hardware") }"#,
+    );
+    let signed_ep = check_safety_contract_isolation(signed_tmp.path());
     assert!(
-        ep_rep
-            .violations
-            .iter()
-            .filter(|v| v.contains("crates/ucc-hardware"))
-            .count()
-            == 1,
-        "R8-56-P2-3: signed hex escapes must not decode to extra crates/ucc-hardware hits: {:?}",
-        ep_rep.violations
+        signed_ep.passed && signed_ep.violations.is_empty(),
+        "R8-57-P1-1: signed hex escapes must not decode to crates/ucc-hardware in isolated fixture: {:?}",
+        signed_ep.violations
     );
 
     // R10-56-P2-1 & R8-56-P2-3: TOML 1.0 multiline/escaped sim-dep detection & signed-hex rejection
@@ -2644,6 +2647,207 @@ pub fn signed_hex_no_decode() -> (&'static str, &'static str) {
     assert!(
         !lock_rep.passed && lock_rep.violations.len() == 2,
         "R10-56-P2-1 / R8-56-P2-3: multiline and \\u0070 proptest must be caught (2 hits), \\u+070 rejected: {:?}",
+        lock_rep.violations
+    );
+}
+
+#[test]
+fn round57_clock_safety_contract_and_epistemic_regressions() {
+    // R2-57-P1-1, P1-2, P2-1, P2-2, P2-3: multi-branch labeled blocks, label shadowing,
+    // nested breaks, raw/non-raw label equivalence, and `loop` / `'lbl: loop`.
+    let tmp = TempDir::new().expect("tempdir");
+    for rel in [
+        "crates/ucc-core/src/lib.rs",
+        "crates/ucc-contracts/src/lib.rs",
+        "crates/ucc-hardware/src/lib.rs",
+        "crates/ucc-daemon-core/src/lib.rs",
+        "crates/ucc-dbus/src/lib.rs",
+        "crates/ucc-lighting/src/lib.rs",
+    ] {
+        write_file(
+            tmp.path(),
+            rel,
+            "pub fn ok() {}
+",
+        );
+    }
+    write_file(
+        tmp.path(),
+        "crates/uccd/src/r57_clock.rs",
+        r#"
+struct RealClock;
+impl RealClock { fn now(&self) {} }
+struct FakeClock;
+impl FakeClock { fn now(&self) {} }
+
+pub fn r57_clock_checks(cond: bool) {
+    // R2-57-P1-1: multi-branch labeled block in tuple destructuring MUST be caught (line 6)
+    let (c_tup, _) = 'blk: { if cond { break 'blk (RealClock, 1); } (FakeClock, 2) };
+    let _ = c_tup.now();
+
+    // R2-57-P1-1: multi-branch labeled block in tuple projection `.0` MUST be caught (line 10)
+    let c_proj = ('blk: { if cond { break 'blk (RealClock, 1); } (FakeClock, 2) }).0;
+    let _ = c_proj.now();
+
+    // R2-57-P1-1: multi-branch labeled block in array indexing `[0]` MUST be caught (line 14)
+    let c_idx = ('blk: { if cond { break 'blk [RealClock]; } [FakeClock] })[0];
+    let _ = c_idx.now();
+
+    // R2-57-P1-1: multi-branch labeled block in `for` iterator MUST be caught (line 18)
+    for c_for in 'blk: { if cond { break 'blk [RealClock]; } [FakeClock] } {
+        let _ = c_for.now();
+    }
+
+    // R2-57-P1-2: shadowed inner `'blk:` label MUST NOT FP
+    let c_shadow = 'blk: {
+        let _inner = 'blk: { break 'blk RealClock; };
+        FakeClock
+    };
+    let _ = c_shadow.now();
+
+    // R2-57-P2-1: nested `break 'blk` inside a break expression MUST be caught (line 30)
+    let c_nested = 'blk: { break 'blk Some(break 'blk RealClock); };
+    let _ = c_nested.now();
+
+    // R2-57-P2-2: raw vs non-raw label equivalence (`'r#blk` vs `'blk`) MUST be caught (line 34, 38)
+    let c_raw1 = 'r#blk: { break 'blk RealClock; };
+    let _ = c_raw1.now();
+    let c_raw2 = 'blk: { break 'r#blk RealClock; };
+    let _ = c_raw2.now();
+
+    // R2-57-P2-3: `loop { break RealClock; }` and `'lp: loop { break 'lp RealClock; }` MUST be caught
+    let c_loop = loop { break RealClock; };
+    let _ = c_loop.now();
+    let c_lbl_loop = 'lp: loop { break 'lp RealClock; };
+    let _ = c_lbl_loop.now();
+
+    // R2-57-P2-3: nested unlabeled `loop` break MUST NOT leak to outer `loop`
+    let c_nested_loop_safe = loop {
+        let _inner = loop { break RealClock; };
+        break FakeClock;
+    };
+    let _ = c_nested_loop_safe.now();
+}
+"#,
+    );
+    let rep = check_clock_hygiene(tmp.path());
+    assert!(rep.error.is_none(), "unexpected error: {:?}", rep.error);
+    assert_eq!(
+        rep.violations.len(),
+        9,
+        "Round 57 expected exactly 9 clock hygiene violations (no FPs): {:?}",
+        rep.violations
+    );
+    for expected in [
+        "c_tup.now()",
+        "c_proj.now()",
+        "c_idx.now()",
+        "c_for.now()",
+        "c_nested.now()",
+        "c_raw1.now()",
+        "c_raw2.now()",
+        "c_loop.now()",
+        "c_lbl_loop.now()",
+    ] {
+        assert!(
+            rep.violations.iter().any(|v| v.snippet.contains(expected)),
+            "Round 57 missing clock hygiene violation `{expected}`: {:?}",
+            rep.violations
+        );
+    }
+
+    // R3-57-P1-1, P1-2, P1-3, P2-1, P2-2: raw string epistemic isolation + safety contract context
+    let sc_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        sc_tmp.path(),
+        "tools/ucc-safety-contract/Cargo.toml",
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"1.2.0\"\n",
+    );
+    write_file(
+        sc_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"
+pub enum SafetySource { Manual }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: String }
+
+// R3-57-P2-1: const-generic `{ 1 + 2 }` block in struct decl MUST NOT FP
+pub struct GenericConst<const N: usize = { 1 + 2 }> {
+    pub citation: String,
+}
+
+pub fn r57_sc_checks(opt: Option<SafetyInvariant>, inv: SafetyInvariant, citation: String, n: usize) {
+    // R3-57-P1-2: shorthand after block-terminated `fn` item MUST be caught (line 13)
+    fn helper() {}
+    let _ = SafetyInvariant { source: SafetySource::Manual, citation };
+
+    // R3-57-P1-3: `match` with `if let` scrutinee — guard shorthand MUST be caught (line 17), arm pattern MUST NOT FP
+    match if let Some(x) = opt { x } else { inv } {
+        _ if SafetyInvariant { source: SafetySource::Manual, citation } == inv => {}
+        SafetyInvariant { citation, .. } => { let _ = citation; }
+    }
+
+    // R3-57-P2-2: `for _ in 0..n >> 1 { citation }` MUST NOT FP
+    for _ in 0..n >> 1 {
+        citation
+    }
+}
+
+// R3-57-P1-1: raw Windows-style strings MUST be preserved and caught by epistemic isolation
+pub fn raw_win_paths() -> (&'static str, &'static str) {
+    (r"specs\hardware", r"..\tools/ucc-spec-gen")
+}
+"#,
+    );
+    let sc_rep = check_safety_contract_citations(sc_tmp.path());
+    assert!(
+        sc_rep.error.is_none(),
+        "unexpected error: {:?}",
+        sc_rep.error
+    );
+    assert_eq!(
+        sc_rep.violations.len(),
+        2,
+        "Round 57 expected exactly 2 safety contract violations (no FPs): {:?}",
+        sc_rep.violations
+    );
+    for expected in [":13:", ":17:"] {
+        assert!(
+            sc_rep.violations.iter().any(|v| v.contains(expected)),
+            "Round 57 missing safety contract violation at {expected}: {:?}",
+            sc_rep.violations
+        );
+    }
+
+    let ep_rep = check_safety_contract_isolation(sc_tmp.path());
+    assert!(
+        ep_rep.error.is_none(),
+        "unexpected error: {:?}",
+        ep_rep.error
+    );
+    assert!(
+        ep_rep
+            .violations
+            .iter()
+            .any(|v| v.contains("specs/hardware"))
+            && ep_rep
+                .violations
+                .iter()
+                .any(|v| v.contains("tools/ucc-spec-gen")),
+        "R3-57-P1-1: raw Windows-style paths must be caught by epistemic isolation: {:?}",
+        ep_rep.violations
+    );
+
+    // R8 OBS-2: verify `\x+9` / `\U+0000070` in Cargo.lock do not decode to `proptest`
+    let lock_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        lock_tmp.path(),
+        "Cargo.lock",
+        "[[package]]\nname = \"\\x+70roptest\"\nversion = \"1.0.0\"\n[[package]]\nname = \"\\U+0000070roptest\"\nversion = \"1.0.0\"\n",
+    );
+    let lock_rep = check_no_sim_deps_in_prod_lock(lock_tmp.path());
+    assert!(
+        lock_rep.passed && lock_rep.violations.is_empty(),
+        "R8 OBS-2: malformed signed \\x+70 / \\U+0000070 escapes must not decode to proptest: {:?}",
         lock_rep.violations
     );
 }

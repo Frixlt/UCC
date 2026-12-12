@@ -1331,16 +1331,20 @@ pub fn verify_workspace_msrv_and_members(
             "{label} workspace rust-version ({ver_str}) is not a valid MSRV (expected MAJOR.MINOR[.PATCH])"
         ));
     }
-    let major: u32 = parts[0].parse().map_err(|_| {
-        format!("{label} workspace rust-version ({ver_str}) has invalid major version")
-    })?;
-    let minor: u32 = parts[1].parse().map_err(|_| {
-        format!("{label} workspace rust-version ({ver_str}) has invalid minor version")
-    })?;
-    let patch: u32 = match parts.get(2) {
-        Some(p) => p.parse().map_err(|_| {
-            format!("{label} workspace rust-version ({ver_str}) has invalid patch version")
-        })?,
+    let parse_msrv_part = |part: &str, name: &str| -> Result<u32, String> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "{label} workspace rust-version ({ver_str}) has invalid {name} version"
+            ));
+        }
+        part.parse::<u32>().map_err(|_| {
+            format!("{label} workspace rust-version ({ver_str}) has invalid {name} version")
+        })
+    };
+    let major = parse_msrv_part(parts[0], "major")?;
+    let minor = parse_msrv_part(parts[1], "minor")?;
+    let patch = match parts.get(2) {
+        Some(p) => parse_msrv_part(p, "patch")?,
         None => 0,
     };
     if (major, minor, patch) < (1, 89, 0) {
@@ -1697,6 +1701,29 @@ mod tests {
         let err = verify_workspace_msrv_and_members(root, "malformed").unwrap_err();
         assert!(
             err.contains("unrecognized workspace member entry") && err.contains("crates/b"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn round57_verify_workspace_msrv_rejects_signed_components() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let manifest = tmp.path().join("Cargo.toml");
+        std::fs::create_dir_all(tmp.path().join("crates/a")).unwrap();
+        std::fs::write(
+            tmp.path().join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"1.2.0\"\nrust-version.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &manifest,
+            "[workspace]\nmembers = [\"crates/a\"]\n[workspace.package]\nrust-version = \"+1.+89.+0\"\n",
+        )
+        .unwrap();
+        let err = verify_workspace_msrv_and_members(tmp.path(), "root")
+            .expect_err("signed MSRV components must be rejected");
+        assert!(
+            err.contains("invalid major version"),
             "unexpected error: {err}"
         );
     }

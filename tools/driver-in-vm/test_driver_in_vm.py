@@ -1174,6 +1174,35 @@ class CausalVmRestoreTests(unittest.TestCase):
             self.assertIn(opened_fds[0], closed_fds)
             self.assertEqual(list(pathlib.Path(td).iterdir()), [])
 
+    def test_write_report_atomic_no_double_close_on_replace_failure(self) -> None:
+        """R8 OBS-3: once os.fdopen takes ownership, os.replace failure must not double-close fd."""
+        with tempfile.TemporaryDirectory() as td:
+            out_path = pathlib.Path(td) / "report.json"
+            opened_fds: list[int] = []
+            closed_fds: list[int] = []
+            real_open = os.open
+            real_close = os.close
+
+            def _track_open(path, flags, mode=0o777, *, dir_fd=None):
+                fd = real_open(path, flags, mode, dir_fd=dir_fd)
+                if str(path).startswith(".report.json.tmp."):
+                    opened_fds.append(fd)
+                return fd
+
+            def _track_close(fd):
+                if opened_fds:
+                    closed_fds.append(fd)
+                return real_close(fd)
+
+            with unittest.mock.patch.object(RUNNER.os, "open", side_effect=_track_open), \
+                 unittest.mock.patch.object(RUNNER.os, "close", side_effect=_track_close), \
+                 unittest.mock.patch.object(RUNNER.os, "replace", side_effect=OSError("replace failed")):
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    RUNNER._write_report_atomic(out_path, "{}")
+            self.assertEqual(len(opened_fds), 1)
+            self.assertNotIn(opened_fds[0], closed_fds)
+            self.assertEqual(list(pathlib.Path(td).iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

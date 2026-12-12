@@ -2768,8 +2768,12 @@ fn check_tools_workspace_cargo_toml(
                 if let Some(body) = val.strip_prefix('{').and_then(|b| b.strip_suffix('}')) {
                     for entry in split_toml_top_level_commas(body) {
                         if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
+                            let ek_segs = split_toml_key_segments(ek);
+                            if ek_segs.is_empty() {
+                                continue;
+                            }
                             let mut child = segs.clone();
-                            child.extend(split_toml_key_segments(ek));
+                            child.extend(ek_segs);
                             queue.push((child, ev.trim().to_string()));
                         }
                     }

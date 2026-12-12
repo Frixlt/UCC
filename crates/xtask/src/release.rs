@@ -640,7 +640,7 @@ fn scan_bash_array_line(
 }
 
 #[derive(Default)]
-struct BashBraceTracker {
+pub struct BashBraceTracker {
     brace_depth: usize,
     in_sq: bool,
     in_ansi_sq: bool,
@@ -648,7 +648,7 @@ struct BashBraceTracker {
 }
 
 impl BashBraceTracker {
-    fn is_top_level(&self) -> bool {
+    pub fn is_top_level(&self) -> bool {
         self.brace_depth == 0 && !self.in_sq && !self.in_ansi_sq && !self.in_dq
     }
 
@@ -735,7 +735,7 @@ impl BashBraceTracker {
         Self::scan_param_expansion_closed(b, start_after_open, in_double).0
     }
 
-    fn feed_line(&mut self, line: &str) {
+    pub fn feed_line(&mut self, line: &str) {
         let b = line.as_bytes();
         let mut bi = 0usize;
         let mut prev_escaped = false;

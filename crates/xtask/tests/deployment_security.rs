@@ -163,10 +163,14 @@ fn split_yaml_flow_pairs(s: &str) -> Vec<&str> {
 
 /// Strips a YAML `#` comment outside single/double quotes (only at start of line or after whitespace).
 fn strip_yaml_comment(line: &str) -> &str {
+    strip_yaml_comment_inner(line, true)
+}
+
+fn strip_yaml_comment_inner(line: &str, initial_at_scalar_start: bool) -> &str {
     let bytes = line.as_bytes();
     let mut in_sq = false;
     let mut in_dq = false;
-    let mut at_scalar_start = true;
+    let mut at_scalar_start = initial_at_scalar_start;
     let mut just_closed_quote = false;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1619,18 +1623,57 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
 }
 
 fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
-    fn update_yaml_flow_depth<'a>(
-        line: &'a str,
-        depth: &mut usize,
-        quote: &mut Option<u8>,
-        at_scalar_start: &mut bool,
-    ) -> &'a str {
+    #[derive(Default)]
+    struct RunFlowState {
+        depth: usize,
+        quote: Option<u8>,
+        at_scalar_start: bool,
+        just_closed_quote: bool,
+        in_gh_expr: bool,
+        gh_expr_in_sq: bool,
+    }
+    impl RunFlowState {
+        fn new() -> Self {
+            Self {
+                depth: 0,
+                quote: None,
+                at_scalar_start: true,
+                just_closed_quote: false,
+                in_gh_expr: false,
+                gh_expr_in_sq: false,
+            }
+        }
+        fn reset(&mut self) {
+            *self = Self::new();
+        }
+    }
+    fn update_yaml_flow_depth<'a>(line: &'a str, st: &mut RunFlowState) -> &'a str {
         let bytes = line.as_bytes();
         let mut i = 0usize;
-        let mut just_closed_quote = false;
         while i < bytes.len() {
             let b = bytes[i];
-            if let Some(q) = *quote {
+            if st.in_gh_expr {
+                if st.gh_expr_in_sq {
+                    if b == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        st.gh_expr_in_sq = false;
+                    }
+                } else if b == b'\'' {
+                    st.gh_expr_in_sq = true;
+                } else if b == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    st.in_gh_expr = false;
+                    st.at_scalar_start = false;
+                    st.just_closed_quote = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(q) = st.quote {
                 if q == b'"' && b == b'\\' {
                     i += 2;
                     continue;
@@ -1640,9 +1683,9 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                     continue;
                 }
                 if b == q {
-                    *quote = None;
-                    *at_scalar_start = false;
-                    just_closed_quote = true;
+                    st.quote = None;
+                    st.at_scalar_start = false;
+                    st.just_closed_quote = true;
                 }
                 i += 1;
                 continue;
@@ -1651,42 +1694,51 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 return &line[..i];
             }
             if b == b'$' && i + 2 < bytes.len() && bytes[i + 1] == b'{' && bytes[i + 2] == b'{' {
-                if let Some(rel_end) = find_gh_expr_close(&line[i + 3..]) {
-                    i = i + 3 + rel_end + 2;
-                    *at_scalar_start = false;
-                    just_closed_quote = false;
-                    continue;
-                }
-            }
-            if *at_scalar_start && (b == b'&' || b == b'!') {
-                i = skip_yaml_anchor_bytes(bytes, i);
-                just_closed_quote = false;
+                st.in_gh_expr = true;
+                st.gh_expr_in_sq = false;
+                st.at_scalar_start = false;
+                st.just_closed_quote = false;
+                i += 3;
                 continue;
             }
-            if (b == b'"' || b == b'\'') && *at_scalar_start {
-                *quote = Some(b);
-                *at_scalar_start = false;
-                just_closed_quote = false;
+            if st.at_scalar_start && (b == b'&' || b == b'!') {
+                i = skip_yaml_anchor_bytes(bytes, i);
+                st.just_closed_quote = false;
+                continue;
+            }
+            if st.at_scalar_start
+                && b == b'?'
+                && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace())
+            {
+                st.at_scalar_start = true;
+                st.just_closed_quote = false;
+                i += 1;
+                continue;
+            }
+            if (b == b'"' || b == b'\'') && st.at_scalar_start {
+                st.quote = Some(b);
+                st.at_scalar_start = false;
+                st.just_closed_quote = false;
             } else if b == b'[' || b == b'{' {
-                *depth += 1;
-                *at_scalar_start = true;
-                just_closed_quote = false;
+                st.depth += 1;
+                st.at_scalar_start = true;
+                st.just_closed_quote = false;
             } else if b == b']' || b == b'}' {
-                *depth = depth.saturating_sub(1);
-                *at_scalar_start = false;
-                just_closed_quote = false;
+                st.depth = st.depth.saturating_sub(1);
+                st.at_scalar_start = false;
+                st.just_closed_quote = false;
             } else if b == b','
                 || (b == b':'
-                    && (just_closed_quote
+                    && (st.just_closed_quote
                         || i + 1 == bytes.len()
                         || bytes[i + 1].is_ascii_whitespace()
                         || matches!(bytes[i + 1], b',' | b'[' | b']' | b'{' | b'}')))
             {
-                *at_scalar_start = true;
-                just_closed_quote = false;
+                st.at_scalar_start = true;
+                st.just_closed_quote = false;
             } else if !b.is_ascii_whitespace() {
-                *at_scalar_start = false;
-                just_closed_quote = false;
+                st.at_scalar_start = false;
+                st.just_closed_quote = false;
             }
             i += 1;
         }
@@ -1695,9 +1747,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
     let mut run_indent: Option<usize> = None;
     let mut run_awaiting_val = false;
     let mut run_is_block_scalar = false;
-    let mut run_flow_depth: usize = 0;
-    let mut run_flow_quote: Option<u8> = None;
-    let mut run_flow_at_scalar_start = true;
+    let mut run_flow = RunFlowState::new();
     let mut run_quote: Option<u8> = None;
     let mut scalar_indent: Option<usize> = None;
     let mut pending_parent_col: Option<usize> = None;
@@ -1733,9 +1783,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 run_indent = None;
                 run_awaiting_val = false;
             }
-            run_flow_depth = 0;
-            run_flow_quote = None;
-            run_flow_at_scalar_start = true;
+            run_flow.reset();
             run_is_block_scalar = false;
             if flow.is_active() {
                 flow.flush_run(wf_name);
@@ -1771,23 +1819,17 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             continue;
         }
         if let Some(ri) = run_indent {
-            if run_flow_depth > 0 {
-                let flow_code = update_yaml_flow_depth(
-                    line,
-                    &mut run_flow_depth,
-                    &mut run_flow_quote,
-                    &mut run_flow_at_scalar_start,
-                );
+            if run_flow.depth > 0 {
+                let flow_code = update_yaml_flow_depth(line, &mut run_flow);
                 run_buf.push_str(flow_code);
                 run_buf.push('\n');
-                if run_flow_depth == 0 {
+                if run_flow.depth == 0 {
                     assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
                     run_buf.clear();
                     run_indent = None;
                     run_awaiting_val = false;
                     run_is_block_scalar = false;
-                    run_flow_quote = None;
-                    run_flow_at_scalar_start = true;
+                    run_flow.reset();
                 }
                 continue;
             }
@@ -1814,21 +1856,13 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                     } else if body_clean.starts_with('[') || body_clean.starts_with('{') {
                         run_buf.push_str(body_clean);
                         run_buf.push('\n');
-                        run_flow_depth = 0;
-                        run_flow_quote = None;
-                        run_flow_at_scalar_start = true;
-                        update_yaml_flow_depth(
-                            body_clean,
-                            &mut run_flow_depth,
-                            &mut run_flow_quote,
-                            &mut run_flow_at_scalar_start,
-                        );
-                        if run_flow_depth == 0 {
+                        run_flow.reset();
+                        update_yaml_flow_depth(body_clean, &mut run_flow);
+                        if run_flow.depth == 0 {
                             assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
                             run_buf.clear();
                             run_indent = None;
-                            run_flow_quote = None;
-                            run_flow_at_scalar_start = true;
+                            run_flow.reset();
                         }
                         continue;
                     } else if let Some(q) = unclosed_yaml_scalar_quote(body_clean) {
@@ -1853,7 +1887,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 if run_is_block_scalar {
                     run_buf.push_str(line);
                 } else {
-                    run_buf.push_str(strip_yaml_comment(line));
+                    run_buf.push_str(strip_yaml_comment_inner(line, false));
                 }
                 run_buf.push('\n');
                 continue;
@@ -1930,21 +1964,13 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                         run_buf.clear();
                         run_buf.push_str(v_clean);
                         run_buf.push('\n');
-                        run_flow_depth = 0;
-                        run_flow_quote = None;
-                        run_flow_at_scalar_start = true;
-                        update_yaml_flow_depth(
-                            v_clean,
-                            &mut run_flow_depth,
-                            &mut run_flow_quote,
-                            &mut run_flow_at_scalar_start,
-                        );
-                        if run_flow_depth == 0 {
+                        run_flow.reset();
+                        update_yaml_flow_depth(v_clean, &mut run_flow);
+                        if run_flow.depth == 0 {
                             assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
                             run_buf.clear();
                             run_indent = None;
-                            run_flow_quote = None;
-                            run_flow_at_scalar_start = true;
+                            run_flow.reset();
                         } else {
                             run_indent = Some(exp_col);
                             run_awaiting_val = false;
@@ -2064,21 +2090,13 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 run_buf.clear();
                 run_buf.push_str(v_clean);
                 run_buf.push('\n');
-                run_flow_depth = 0;
-                run_flow_quote = None;
-                run_flow_at_scalar_start = true;
-                update_yaml_flow_depth(
-                    v_clean,
-                    &mut run_flow_depth,
-                    &mut run_flow_quote,
-                    &mut run_flow_at_scalar_start,
-                );
-                if run_flow_depth == 0 {
+                run_flow.reset();
+                update_yaml_flow_depth(v_clean, &mut run_flow);
+                if run_flow.depth == 0 {
                     assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
                     run_buf.clear();
                     run_indent = None;
-                    run_flow_quote = None;
-                    run_flow_at_scalar_start = true;
+                    run_flow.reset();
                 } else {
                     run_indent = Some(run_col);
                     run_awaiting_val = false;
@@ -4439,4 +4457,91 @@ steps:
     run: echo \"$TOKEN\"
 ";
     assert_workflow_run_no_secrets("r56-ml-fp.yml", ml_fp);
+}
+
+#[test]
+fn round57_yaml_flow_and_plain_run_regressions() {
+    // R7-57-P3-1: explicit `?` key indicator inside flow-style `run:` must keep `at_scalar_start = true`
+    let explicit_q_flow = r#"
+jobs:
+  j:
+    steps:
+      - run:
+          {
+            ? "a}b":
+              echo "${{ secrets.EXPLICIT_Q_LEAK }}"
+          }
+"#;
+    assert!(
+        std::panic::catch_unwind(|| {
+            assert_workflow_run_no_secrets("r57_explicit_q.yml", explicit_q_flow)
+        })
+        .is_err(),
+        "R7-57-P3-1: explicit `?` key with `}}` inside quotes must not exit flow early"
+    );
+
+    // R7-57-P3-2: multi-line `${{ ... }}` inside flow-style `run:` must not let `}}` decrement flow depth
+    let multiline_gh_expr = r#"
+jobs:
+  j:
+    steps:
+      - run:
+          [
+            ${{
+              format('{0}', 'x}}y')
+            }},
+            "echo ${{ secrets.MULTILINE_EXPR_LEAK }}"
+          ]
+"#;
+    assert!(
+        std::panic::catch_unwind(|| {
+            assert_workflow_run_no_secrets("r57_multiline_gh.yml", multiline_gh_expr)
+        })
+        .is_err(),
+        "R7-57-P3-2: multi-line `${{ ... }}` in flow run must not prematurely close flow"
+    );
+
+    // R7-57-P3-3: multi-line plain `run:` continuation line starting with `'` must NOT open a YAML quote
+    // and swallow a trailing `# ${{ secrets.COMMENT_ONLY }}` comment!
+    let plain_cont_quote = r#"
+jobs:
+  j:
+    steps:
+      - run: echo hello
+          'world # ${{ secrets.COMMENT_ONLY_SAFE }}
+"#;
+    assert_workflow_run_no_secrets("r57_plain_cont.yml", plain_cont_quote);
+
+    // R7-57-OBS-1: `just_closed_quote` persisted across newline before `:` in flow-style `run:`
+    let cross_line_colon = r#"
+jobs:
+  j:
+    steps:
+      - run:
+          {
+            "key"
+            :"val}x",
+            "leak": "${{ secrets.CROSS_LINE_COLON_LEAK }}"
+          }
+"#;
+    assert!(
+        std::panic::catch_unwind(|| {
+            assert_workflow_run_no_secrets("r57_cross_line_colon.yml", cross_line_colon)
+        })
+        .is_err(),
+        "R7-57-OBS-1: quote closed on previous line before `:val` must keep at_scalar_start=true"
+    );
+
+    // R8 OBS-1: control pair — safe unclosed flow `run:` passes, secret unclosed flow `run:` panics
+    let safe_unclosed_flow = "jobs:\n  j:\n    steps:\n      - run: [\n          echo ok\n";
+    assert_workflow_run_no_secrets("r57_safe_unclosed.yml", safe_unclosed_flow);
+    let leak_unclosed_flow =
+        "jobs:\n  j:\n    steps:\n      - run: [\n          echo ${{ secrets.UNCLOSED_LEAK }}\n";
+    assert!(
+        std::panic::catch_unwind(|| {
+            assert_workflow_run_no_secrets("r57_leak_unclosed.yml", leak_unclosed_flow)
+        })
+        .is_err(),
+        "R8 OBS-1: unclosed flow run with secret must be caught at EOF"
+    );
 }

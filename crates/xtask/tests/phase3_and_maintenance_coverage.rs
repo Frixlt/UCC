@@ -2895,7 +2895,7 @@ fn round56_phase3_empty_quoted_keys_inline_lints_and_json_hex() {
                 .tools_workspace_hygiene
                 .violations
                 .iter()
-                .any(|v| v.contains("lints")),
+                .any(|v| v.contains("sample-tool")),
         "R4-56-P2-1: `[\\\"\\\".workspace.lints.clippy]` and `[\\\"\\\".lints]` must fail hygiene: {:?}",
         rep_bad.tools_workspace_hygiene.violations
     );
@@ -2916,5 +2916,75 @@ fn round56_phase3_empty_quoted_keys_inline_lints_and_json_hex() {
         rep_ok.tools_workspace_hygiene.passed,
         "R4-56-P3-1: inline `lints = {{ clippy = {{ disallowed_types = \"deny\" }} }}` under `[workspace]` must pass: {:?}",
         rep_ok.tools_workspace_hygiene.violations
+    );
+}
+
+#[test]
+fn round57_toml_scanner_and_key_segments_regressions() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("tools/sample-tool/src")).unwrap();
+    fs::write(
+        root.join("tools/sample-tool/src/lib.rs"),
+        "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\npub fn ok() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/clippy.toml"),
+        "disallowed-types = [\n  { path = \"std::collections::HashMap\" },\n  { path = \"std::collections::HashSet\" },\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/sample-tool/Cargo.toml"),
+        "[package]\nname = \"sample-tool\"\nversion = \"1.2.0\"\n[lints]\nworkspace = true\n",
+    )
+    .unwrap();
+
+    // R8 OBS-4: negative inline `lints = { clippy = { disallowed_types = "allow" } }` must fail hygiene
+    fs::write(
+        root.join("tools/Cargo.toml"),
+        "[workspace]\nmembers = [\"sample-tool\"]\nlints = { clippy = { disallowed_types = \"allow\" } }\n",
+    )
+    .unwrap();
+    let rep_allow = run_phase3_check(root);
+    assert!(
+        !rep_allow.tools_workspace_hygiene.passed
+            && rep_allow
+                .tools_workspace_hygiene
+                .violations
+                .iter()
+                .any(|v| v.contains("disallowed_types")),
+        "R8 OBS-4: inline disallowed_types = \"allow\" must fail hygiene: {:?}",
+        rep_allow.tools_workspace_hygiene.violations
+    );
+
+    // R4-57-P3-2: malformed TOML keys (`workspace..lints.clippy`, `"disallowed_" "types"`, `""workspace.lints.clippy`)
+    // must be rejected and NOT satisfy workspace lints hygiene.
+    for bad_toml in [
+        "[workspace]\nmembers = [\"sample-tool\"]\n[workspace..lints.clippy]\ndisallowed_types = \"deny\"\n",
+        "[workspace]\nmembers = [\"sample-tool\"]\n[workspace.lints.clippy]\n\"disallowed_\" \"types\" = \"deny\"\n",
+        "[workspace]\nmembers = [\"sample-tool\"]\n[workspace.lints.clippy]\ndisallowed _types = \"deny\"\n",
+        "[workspace]\nmembers = [\"sample-tool\"]\n[\"\"workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+    ] {
+        fs::write(root.join("tools/Cargo.toml"), bad_toml).unwrap();
+        let rep = run_phase3_check(root);
+        assert!(
+            !rep.tools_workspace_hygiene.passed,
+            "R4-57-P3-2: malformed TOML key must not satisfy hygiene:\n{bad_toml}\nviolations: {:?}",
+            rep.tools_workspace_hygiene.violations
+        );
+    }
+
+    // R2-57-P3-1 / R4-57-P3-1: single-line basic string with trailing `\` before `\n` must NOT merge next line
+    fs::write(
+        root.join("tools/Cargo.toml"),
+        "[workspace]\nmembers = [\"sample-tool\"]\nbroken = \"abc\\\n[workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+    )
+    .unwrap();
+    let rep_bs = run_phase3_check(root);
+    assert!(
+        rep_bs.tools_workspace_hygiene.passed,
+        "R2/R4-57-P3-1: trailing backslash in unterminated single-line string must not swallow next line `[workspace.lints.clippy]`: {:?}",
+        rep_bs.tools_workspace_hygiene.violations
     );
 }
