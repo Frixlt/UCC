@@ -1038,53 +1038,93 @@ fn t_pkg_09_gui_ldd_invariant_script_and_ci_wiring() {
                 .arg(&script_path)
                 .env("UCC_LDD_OUTPUT", ldd_output)
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap_or_else(|e| panic!("run check_gui_ldd.sh {label}: {e}"))
         };
 
-        let mut ok_child = spawn_case(
+        let ok_child = spawn_case(
             "\tlibQt6Widgets.so.6 => /usr/lib/libQt6Widgets.so.6\n\tlibc.so.6 => /usr/lib/libc.so.6\n",
             "clean",
         );
-        let mut empty_child = spawn_case("   \n\t  ", "empty");
+        let empty_child = spawn_case("   \n\t  ", "empty");
 
         let bad_children: Vec<_> = [
-            "\tlibfoo.so.1 => not found",
-            "\tlibKF6WidgetsAddons.so.6 => /usr/lib/libKF6WidgetsAddons.so.6",
-            "\tlibQt6Qml.so.6 => /usr/lib/libQt6Qml.so.6",
-            "\tlibQt6Quick.so.6 => /usr/lib/libQt6Quick.so.6",
-            "\tlibQt6Bluetooth.so.6 => /usr/lib/libQt6Bluetooth.so.6",
-            "\tlibucc-dbus.so => /usr/lib/libucc-dbus.so",
-            "\tlibucc-dbus-preview.so => /usr/lib/libucc-dbus-preview.so",
+            ("\tlibfoo.so.1 => not found", "FAIL [not found]"),
+            (
+                "\tlibKF6WidgetsAddons.so.6 => /usr/lib/libKF6WidgetsAddons.so.6",
+                "FAIL [KF6]",
+            ),
+            (
+                "\tlibQt6Qml.so.6 => /usr/lib/libQt6Qml.so.6",
+                "FAIL [Qt6Qml]",
+            ),
+            (
+                "\tlibQt6Quick.so.6 => /usr/lib/libQt6Quick.so.6",
+                "FAIL [Qt6Quick]",
+            ),
+            (
+                "\tlibQt6Bluetooth.so.6 => /usr/lib/libQt6Bluetooth.so.6",
+                "FAIL [Qt6Bluetooth]",
+            ),
+            (
+                "\tlibucc-dbus.so => /usr/lib/libucc-dbus.so",
+                "FAIL [libucc-dbus.so]",
+            ),
+            (
+                "\tlibucc-dbus-preview.so => /usr/lib/libucc-dbus-preview.so",
+                "FAIL [libucc-dbus.so]",
+            ),
         ]
         .into_iter()
-        .map(|bad_line| {
+        .map(|(bad_line, expected_err)| {
             let ldd_output = format!("\tlibc.so.6 => /usr/lib/libc.so.6\n{bad_line}\n");
-            (bad_line, spawn_case(&ldd_output, "bad"))
+            (bad_line, expected_err, spawn_case(&ldd_output, "bad"))
         })
         .collect();
 
-        let ok_status = ok_child.wait().expect("wait check_gui_ldd.sh clean");
-        let empty_status = empty_child.wait().expect("wait check_gui_ldd.sh empty");
-        let bad_statuses: Vec<_> = bad_children
+        let ok_out = ok_child
+            .wait_with_output()
+            .expect("wait check_gui_ldd.sh clean");
+        let empty_out = empty_child
+            .wait_with_output()
+            .expect("wait check_gui_ldd.sh empty");
+        let bad_outputs: Vec<_> = bad_children
             .into_iter()
-            .map(|(bad_line, mut child)| {
-                (bad_line, child.wait().expect("wait check_gui_ldd.sh bad"))
+            .map(|(bad_line, expected_err, child)| {
+                (
+                    bad_line,
+                    expected_err,
+                    child.wait_with_output().expect("wait check_gui_ldd.sh bad"),
+                )
             })
             .collect();
 
-        assert!(ok_status.success(), "clean ldd output must exit 0");
+        assert!(
+            ok_out.status.success(),
+            "clean ldd output must exit 0: {}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
         assert_eq!(
-            empty_status.code(),
+            empty_out.status.code(),
             Some(1),
             "whitespace-only ldd output must exit 1"
         );
-        for (bad_line, status) in bad_statuses {
+        let empty_stderr = String::from_utf8_lossy(&empty_out.stderr);
+        assert!(
+            empty_stderr.contains("ERROR: empty ldd output"),
+            "expected empty ldd diagnostic, got: {empty_stderr}"
+        );
+        for (bad_line, expected_err, out) in bad_outputs {
             assert_eq!(
-                status.code(),
+                out.status.code(),
                 Some(1),
                 "forbidden ldd line must exit 1: {bad_line}"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(expected_err),
+                "expected `{expected_err}` in stderr for `{bad_line}`, got: {stderr}"
             );
         }
     }

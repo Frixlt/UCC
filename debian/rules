@@ -2,7 +2,7 @@
 # -*- makefile -*-
 
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
-RUST_TARGET_DIR = $(CURDIR)/target/deb
+RUST_TARGET_DIR = target/deb
 CARGO_OFFLINE_FLAGS := $(if $(wildcard vendor),--offline,)
 CARGO_JOBS_FLAGS :=
 ifneq (,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
@@ -37,7 +37,8 @@ override_dh_auto_build:
 			old_ifs="$$IFS"; IFS="$$sep"; encoded_rustflags="$$*"; IFS="$$old_ifs"; \
 		fi; \
 	fi; \
-	remap_src="--remap-path-prefix=$(CURDIR)=."; \
+	curdir="$$(pwd)"; \
+	remap_src="--remap-path-prefix=$$curdir=."; \
 	remap_cargo="--remap-path-prefix=$${CARGO_HOME:-$$HOME/.cargo}=/cargo"; \
 	relro_flag="-Clink-arg=-Wl,-z,relro"; \
 	now_flag="-Clink-arg=-Wl,-z,now"; \

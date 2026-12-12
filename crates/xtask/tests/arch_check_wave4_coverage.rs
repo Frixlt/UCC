@@ -1233,3 +1233,81 @@ pub fn r48_bypasses() {
         );
     }
 }
+
+#[test]
+fn round49_clock_hygiene_raw_let_chain_unicode_mut_ws_free_ops_and_cfg_test_turbofish() {
+    let tmp = TempDir::new().expect("tempdir");
+    for rel in CLOCK_HYGIENE_TARGETS {
+        fs::create_dir_all(tmp.path().join(rel)).expect("create clock hygiene target dir");
+    }
+    write_file(
+        tmp.path(),
+        "crates/ucc-dbus/src/lib.rs",
+        r#"
+use ucc_contracts::{Clock, RealClock};
+pub fn r49_bypasses(flag: bool, r: RealClock, mutα: RealClock) {
+    // R2-49-P2-1: raw keyword identifier before `&&` in let-chain
+    let r#in = Some(r);
+    if let Some(x) = r#in && let Some(y) = Some(x) {
+        let _ = y.now();
+    }
+    // R2-49-P2-2: Unicode ident starting with `mut` after `&`
+    let c_mut = &mutα;
+    let _ = c_mut.now();
+    let (c_tup, _) = (&mutα, 0);
+    let _ = c_tup.now();
+    // R2-49-P2-3: whitespace-free `as`, `if`, `match`
+    let c1 = &r as&dyn Clock;
+    let _ = c1.now();
+    let _ = (&r as&dyn Clock).now();
+    let f = <RealClock as::ucc_contracts::Clock>::now;
+    let _ = f(&r);
+    let c2 = if!flag { r } else { r };
+    let _ = c2.now();
+    let c3 = match&r { z => z };
+    let _ = c3.now();
+}
+#[cfg(test)]
+fn helper<const N: usize>(_: std::time::Instant) {}
+pub fn r49_clean_cfg_test_turbofish() {
+    // R2-49-P2-4: #[cfg(test)] statement with const-generic turbofish block must stay masked
+    #[cfg(test)]
+    helper::<{ 1 + 2 }>(std::time::Instant::now());
+}
+"#,
+    );
+    let report = check_clock_hygiene(tmp.path());
+    assert!(
+        report.error.is_none(),
+        "unexpected clock hygiene error: {:?}",
+        report.error
+    );
+    assert!(!report.passed, "expected Round 49 clock hygiene violations");
+    for expected_snippet in [
+        "y.now()",
+        "c_mut.now()",
+        "c_tup.now()",
+        "c1.now()",
+        "(&r as&dyn Clock).now()",
+        "<RealClock as::ucc_contracts::Clock>::now",
+        "c2.now()",
+        "c3.now()",
+    ] {
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.snippet.contains(expected_snippet)),
+            "missing Round 49 violation for `{expected_snippet}`: {:?}",
+            report.violations
+        );
+    }
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.snippet.contains("helper::<{ 1 + 2 }>")),
+        "unexpected FP on #[cfg(test)] const-generic turbofish call: {:?}",
+        report.violations
+    );
+}

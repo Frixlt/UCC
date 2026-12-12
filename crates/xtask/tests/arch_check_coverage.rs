@@ -1208,7 +1208,10 @@ pub fn bad_mutations(arr: &mut [Wrapper<()>]) {
 fn compare_validation_gen_bytes_and_ident_char() {
     assert!(compare_validation_gen_bytes(b"same", b"same").is_ok());
     let err = compare_validation_gen_bytes(b"a\nb", b"a\nc").unwrap_err();
-    assert!(!err.is_empty());
+    assert!(
+        err.contains("byte offset 2") && err.contains("expected 3 bytes, actual 3 bytes"),
+        "expected exact byte offset and lengths in diff error, got: {err}"
+    );
 
     assert!(is_rust_ident_char('a'));
     assert!(is_rust_ident_char('_'));
@@ -1953,8 +1956,21 @@ fn r2_04_cfg_attr_path_directive_avoids_false_positive_on_path_variable() {
     );
     let iso_bad = check_safety_contract_isolation(root);
     assert!(
+        iso_bad.error.is_none(),
+        "expected structured violation, not error: {:?}",
+        iso_bad.error
+    );
+    assert!(
         !iso_bad.passed,
         "actual #[cfg_attr(..., path = ...)] must still be rejected"
+    );
+    assert!(
+        iso_bad
+            .violations
+            .iter()
+            .any(|v| v.contains("path") && v.contains("lib.rs")),
+        "expected path-directive violation for lib.rs, got: {:?}",
+        iso_bad.violations
     );
 }
 

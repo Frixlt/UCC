@@ -1104,7 +1104,11 @@ const C4: char = 'é';
         .unwrap();
         let rep = run_wiring_check(sym_repo.path());
         assert!(!rep.passed);
-        assert!(rep.error.is_some());
+        let err = rep.error.as_deref().expect("expected symlink error");
+        assert!(
+            err.contains("symlink") && err.contains("REQUIREMENTS_TRACEABILITY.toml"),
+            "expected symlink rejection diagnostic, got: {err}"
+        );
     }
 }
 
@@ -1835,8 +1839,26 @@ fn phase3_check_traceability_loc_facade_and_toml_literals() {
     let rep = run_phase3_check(empty.path());
     assert!(!rep.passed);
     assert!(!rep.daemon_core_file_loc_limit.passed);
+    assert!(
+        !rep.daemon_core_file_loc_limit.violations.is_empty(),
+        "expected missing-dir diagnostic in daemon_core_file_loc_limit: {:?}",
+        rep.daemon_core_file_loc_limit
+    );
     assert!(!rep.uccd_facade_complexity.passed);
+    assert!(
+        !rep.uccd_facade_complexity.violations.is_empty(),
+        "expected missing-dir diagnostic in uccd_facade_complexity: {:?}",
+        rep.uccd_facade_complexity
+    );
     assert!(!rep.requirements_traceability_present.passed);
+    assert!(
+        rep.requirements_traceability_present
+            .violations
+            .iter()
+            .any(|v| v.contains("REQUIREMENTS_TRACEABILITY.toml")),
+        "expected missing REQUIREMENTS_TRACEABILITY.toml diagnostic, got: {:?}",
+        rep.requirements_traceability_present.violations
+    );
 
     // 2. Malformed REQUIREMENTS_TRACEABILITY.toml + single-quoted/escaped TOML arrays & inline tables.
     let tmp = TempDir::new().unwrap();
@@ -1896,6 +1918,14 @@ fn phase3_check_traceability_loc_facade_and_toml_literals() {
     let rep = run_phase3_check(root);
     assert!(!rep.passed);
     assert!(!rep.uccd_facade_complexity.passed);
+    assert!(
+        rep.uccd_facade_complexity
+            .violations
+            .iter()
+            .any(|v| v.contains("UccdFacade")),
+        "expected missing UccdFacade diagnostic, got: {:?}",
+        rep.uccd_facade_complexity.violations
+    );
     assert!(!rep.requirements_traceability_present.passed);
     assert!(
         rep.requirements_traceability_present

@@ -901,8 +901,12 @@ verify_pacman_db_contents() {
       echo "ERROR: missing %FILENAME% or %SHA256SUM% in db entry '${entry}'" >&2
       exit 1
     fi
+    if [[ ! "$db_file" =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*\.pkg\.tar\.zst$ ]]; then
+      echo "ERROR: unsafe %FILENAME% '${db_file}' in db entry '${entry}'" >&2
+      exit 1
+    fi
     _validate_sha256sums_format SHA256SUMS
-    expected_sha="$(awk -v target="$db_file" '{f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f==target) {print $1; exit}}' SHA256SUMS)"
+    expected_sha="$(TARGET_FILE="$db_file" awk '{f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f==ENVIRON["TARGET_FILE"]) {print $1; exit}}' SHA256SUMS)"
     if [[ -z "$expected_sha" || "$db_sha" != "$expected_sha" ]]; then
       echo "ERROR: db entry '${entry}' (${db_file}) SHA256 '${db_sha}' does not match verified SHA256SUMS ('${expected_sha}')" >&2
       exit 1
@@ -920,7 +924,7 @@ verify_pacman_db_contents() {
         echo "ERROR: db entry '${entry}' (${db_file}) contains %PGPSIG% but '${db_file}.sig' is missing or not a non-empty regular file" >&2
         exit 1
       fi
-      expected_pgpsig="$(base64 -w0 "${db_file}.sig")"
+      expected_pgpsig="$(base64 -w0 -- "${db_file}.sig")"
       if [[ "$db_pgpsig" != "$expected_pgpsig" ]]; then
         echo "ERROR: db entry '${entry}' (${db_file}) %PGPSIG% does not match '${db_file}.sig'" >&2
         exit 1

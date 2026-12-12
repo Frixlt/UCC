@@ -403,7 +403,7 @@ fn shell_expr_references_var(expr: &str, var_name: &str) -> bool {
                             } else if cb == b'\\' && k + 1 < bytes.len() {
                                 k += 2;
                                 continue;
-                            } else if cb == b'\'' {
+                            } else if cb == b'\'' && !in_double {
                                 p_sq = true;
                             } else if cb == b'"' {
                                 p_dq = true;
@@ -519,7 +519,7 @@ impl BashBraceTracker {
         self.brace_depth == 0 && !self.in_sq && !self.in_dq
     }
 
-    fn scan_param_expansion(b: &[u8], start_after_open: usize) -> usize {
+    fn scan_param_expansion(b: &[u8], start_after_open: usize, in_double: bool) -> usize {
         let mut bi = start_after_open;
         let mut pdepth = 1usize;
         let mut p_sq = false;
@@ -541,7 +541,7 @@ impl BashBraceTracker {
             } else if cb == b'\\' && bi + 1 < b.len() {
                 bi += 2;
                 continue;
-            } else if cb == b'\'' {
+            } else if cb == b'\'' && !in_double {
                 p_sq = true;
             } else if cb == b'"' {
                 p_dq = true;
@@ -578,7 +578,7 @@ impl BashBraceTracker {
                     continue;
                 }
                 if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'{' {
-                    bi = Self::scan_param_expansion(b, bi + 2);
+                    bi = Self::scan_param_expansion(b, bi + 2, true);
                     prev_escaped = false;
                     continue;
                 }
@@ -608,7 +608,7 @@ impl BashBraceTracker {
                 b'\'' => self.in_sq = true,
                 b'"' => self.in_dq = true,
                 b'$' if bi + 1 < b.len() && b[bi + 1] == b'{' => {
-                    bi = Self::scan_param_expansion(b, bi + 2);
+                    bi = Self::scan_param_expansion(b, bi + 2, false);
                     prev_escaped = false;
                     continue;
                 }
@@ -1392,5 +1392,25 @@ prepare() {
         let rewritten_fb = rewrite_pkgbuild_sha256(in_func_fallback, SAMPLE_HASH_A).unwrap();
         assert!(rewritten_fb.contains("  sha256sums=('SKIP')\n"));
         assert!(rewritten_fb.contains(&format!("\nsha256sums=('{SAMPLE_HASH_A}')\n")));
+    }
+
+    #[test]
+    fn round49_double_quoted_param_expansion_with_single_quote() {
+        let digest = "a".repeat(64);
+        let input = concat!(
+            "pkgdesc=\"${_prefix:-user's} tool\"\n",
+            "_release_sha256=\"${UCC_RELEASE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}\"\n",
+            "sha256sums=(\"${_prefix:-'}$_release_sha256\")\n",
+        );
+        let out = rewrite_pkgbuild_sha256(input, &digest)
+            .expect("single quote inside double-quoted ${...} must not desync tracker");
+        assert!(
+            out.contains(&format!("_release_sha256='{digest}'")),
+            "expected updated _release_sha256 in output:\n{out}"
+        );
+        assert!(
+            out.contains("sha256sums=(\"${_prefix:-'}$_release_sha256\")"),
+            "sha256sums referencing _release_sha256 after single quote in double-quoted ${{...}} must remain intact:\n{out}"
+        );
     }
 }

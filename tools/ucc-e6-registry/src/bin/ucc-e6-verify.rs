@@ -277,14 +277,14 @@ fn main() -> ExitCode {
     let args = match collect_utf8_args(env::args_os()) {
         Ok(args) => args,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            let _ = writeln!(io::stderr(), "error: {msg}");
             return ExitCode::FAILURE;
         }
     };
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            let _ = writeln!(io::stderr(), "error: {msg}");
             ExitCode::FAILURE
         }
     }

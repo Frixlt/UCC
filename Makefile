@@ -172,7 +172,7 @@ arch:
 	@echo "Building Arch Linux package..."
 	@mkdir -p dist/arch
 	@cp PKGBUILD ucc.install dist/arch/
-	@cd dist/arch && UCC_SOURCE_DIR="$(CURDIR)" makepkg -sf --noconfirm
+	@src_dir="$$(pwd)" && cd dist/arch && UCC_SOURCE_DIR="$$src_dir" makepkg -sf --noconfirm
 	@echo "Arch package created in dist/arch/"
 
 nix:

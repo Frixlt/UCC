@@ -1253,10 +1253,14 @@ fn is_let_chain_and_and(code: &str, rhs_start: usize, rhs_end: usize) -> bool {
         .rev()
         .find(|&(_, c)| !is_ident_continue_char(c))
         .map_or(0, |(i, c)| i + c.len_utf8());
-    !matches!(
-        &prefix[word_start..],
-        "mut" | "return" | "break" | "yield" | "in" | "as"
-    )
+    let is_raw = word_start >= 2
+        && &prefix.as_bytes()[word_start - 2..word_start] == b"r#"
+        && is_ident_boundary_left(prefix, word_start - 2);
+    is_raw
+        || !matches!(
+            &prefix[word_start..],
+            "mut" | "return" | "break" | "yield" | "in" | "as"
+        )
 }
 
 fn strip_leading_amp_mut(mut s: &str) -> (&str, usize) {
@@ -1267,10 +1271,7 @@ fn strip_leading_amp_mut(mut s: &str) -> (&str, usize) {
             depth += 1;
             let after_ws = after_amp.trim_start();
             if let Some(after_mut) = after_ws.strip_prefix("mut") {
-                if after_mut.is_empty()
-                    || (!after_mut.as_bytes()[0].is_ascii_alphanumeric()
-                        && after_mut.as_bytes()[0] != b'_')
-                {
+                if is_ident_boundary_right(after_ws, 3) {
                     s = after_mut;
                     continue;
                 }
@@ -1297,9 +1298,7 @@ fn skip_pat_ref_prefix(code: &str, mut cursor: usize) -> (usize, usize) {
             }
             if code[cursor..].starts_with("mut") {
                 let after = cursor + 3;
-                if after == bytes.len()
-                    || (!bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_')
-                {
+                if is_ident_boundary_right(code, after) {
                     cursor = after;
                 }
             }
@@ -3072,10 +3071,7 @@ fn rhs_resolves_to_real_clock(
             ref_depth += 1;
             rhs = rest.trim_start();
             if let Some(mut_rest) = rhs.strip_prefix("mut") {
-                if mut_rest.is_empty()
-                    || (!mut_rest.as_bytes()[0].is_ascii_alphanumeric()
-                        && mut_rest.as_bytes()[0] != b'_')
-                {
+                if is_ident_boundary_right(rhs, 3) {
                     rhs = mut_rest.trim_start();
                 }
             }
@@ -3133,8 +3129,9 @@ fn rhs_resolves_to_real_clock(
                         && idx + 2 <= rb.len()
                         && rb[idx + 1] == b's'
                         && idx > 0
-                        && rb[idx - 1].is_ascii_whitespace()
-                        && (idx + 2 == rb.len() || rb[idx + 2].is_ascii_whitespace()) =>
+                        && !(idx >= 2 && &rb[idx - 2..idx] == b"r#")
+                        && is_ident_boundary_left(rhs, idx)
+                        && is_ident_boundary_right(rhs, idx + 2) =>
                     {
                         top_as_pos = Some(idx);
                     }
@@ -3194,12 +3191,7 @@ fn rhs_resolves_to_real_clock(
     }
 
     // Handle `if ... { ... } else { ... }` branch expressions.
-    if rhs.starts_with("if")
-        && rhs
-            .as_bytes()
-            .get(2)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
-    {
+    if rhs.starts_with("if") && rhs.len() > 2 && is_ident_boundary_right(rhs, 2) {
         let mut cursor = 0usize;
         let rb = rhs.as_bytes();
         while let Some(rel) = rhs[cursor..].find('{') {
@@ -3233,10 +3225,8 @@ fn rhs_resolves_to_real_clock(
 
     // Handle `match <scrutinee> { pat => expr, ... }` RHS expressions.
     if rhs.starts_with("match")
-        && rhs
-            .as_bytes()
-            .get(5)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(' || *b == b'{')
+        && rhs.len() > 5
+        && is_ident_boundary_right(rhs, 5)
         && rhs.ends_with('}')
     {
         let rb = rhs.as_bytes();
@@ -4950,7 +4940,7 @@ fn scan_rust_source_for_direct_real_clock(
                 // Handle `<RealClock>::...` and `<RealClock as TraitPath>::...`.
                 if code[assoc_cur..].starts_with("as") {
                     let after_as = assoc_cur + 2;
-                    if after_as < bytes.len() && bytes[after_as].is_ascii_whitespace() {
+                    if after_as < bytes.len() && is_ident_boundary_right(code, after_as) {
                         let mut gt_cur = after_as;
                         let mut angle_depth = 1usize;
                         while gt_cur < bytes.len() {
@@ -5113,7 +5103,7 @@ fn scan_rust_source_for_direct_real_clock(
                     // Handle parenthesized trait-object cast: `(&RealClock as &dyn Clock).now()`
                     if code[cursor..].starts_with("as") {
                         let after_as = cursor + 2;
-                        if after_as < bytes.len() && bytes[after_as].is_ascii_whitespace() {
+                        if after_as < bytes.len() && is_ident_boundary_right(code, after_as) {
                             let mut p = after_as;
                             while p < bytes.len()
                                 && !matches!(bytes[p], b')' | b';' | b'{' | b'}' | b',')
@@ -7823,7 +7813,8 @@ fn collect_tools_manifest_dirs_inner(
         }
         let name = path.file_name().and_then(|n| n.to_str());
         if name == Some(".git")
-            || (name == Some("target") && (dir == tools_root || dir.join("Cargo.toml").is_file()))
+            || (name == Some("target")
+                && (dir == tools_root || check_file_not_symlink(&dir.join("Cargo.toml"))?))
         {
             continue;
         }
@@ -9751,7 +9742,7 @@ fn preprocess_rust_source_impl(
                         j += 1;
                     }
                     b'{' => {
-                        if p == 0 && br == 0 && in_expr_context {
+                        if p == 0 && br == 0 && in_expr_context && !is_turbofish {
                             return false;
                         }
                         bc += 1;
