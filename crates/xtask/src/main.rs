@@ -2690,6 +2690,90 @@ fn is_nix_ident_char(b: u8) -> bool {
 /// Multi-line Nix lexer that skips `/* ... */` block comments, `# ...` line comments,
 /// `"..."` strings (with `\"` / `\\`), and `''...''` indented strings (with `'''` / `''$` / `''\`)
 /// before matching `version ? "..."` and returning the inner value byte span `(start, end)`.
+fn skip_nix_interpolation(bytes: &[u8], start_after_open: usize, depth: usize) -> usize {
+    let len = bytes.len();
+    if depth >= 16 {
+        return len;
+    }
+    let mut i = start_after_open;
+    let mut brace_depth = 1usize;
+    while i < len && brace_depth > 0 {
+        if bytes[i] == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i = skip_nix_double_quoted(bytes, i, depth + 1);
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
+            i = skip_nix_indented_string(bytes, i, depth + 1);
+            continue;
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+        } else if bytes[i] == b'}' {
+            brace_depth -= 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn skip_nix_double_quoted(bytes: &[u8], start_quote: usize, depth: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start_quote + 1;
+    while i < len {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(len);
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            i = skip_nix_interpolation(bytes, i + 2, depth + 1);
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    len
+}
+
+fn skip_nix_indented_string(bytes: &[u8], start_quotes: usize, depth: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start_quotes + 2;
+    while i < len {
+        if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
+            if i + 2 < len && matches!(bytes[i + 2], b'\'' | b'$') {
+                i += 3;
+                continue;
+            }
+            if i + 2 < len && bytes[i + 2] == b'\\' {
+                i = (i + 4).min(len);
+                continue;
+            }
+            return i + 2;
+        }
+        if i + 1 < len && bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            i = skip_nix_interpolation(bytes, i + 2, depth + 1);
+            continue;
+        }
+        i += 1;
+    }
+    len
+}
+
 fn find_nix_version_value_span(content: &str) -> Result<Option<(usize, usize)>, String> {
     let bytes = content.as_bytes();
     let len = bytes.len();
@@ -2712,40 +2796,14 @@ fn find_nix_version_value_span(content: &str) -> Result<Option<(usize, usize)>, 
             i = if i + 1 < len { i + 2 } else { len };
             continue;
         }
-        // Double-quoted string `"..."`
+        // Double-quoted string `"..."` (with `${...}` interpolation)
         if bytes[i] == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+            i = skip_nix_double_quoted(bytes, i, 0);
             continue;
         }
-        // Indented string `''...''`
+        // Indented string `''...''` (with `${...}` interpolation)
         if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
-            i += 2;
-            while i < len {
-                if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
-                    if i + 2 < len && matches!(bytes[i + 2], b'\'' | b'$') {
-                        i += 3;
-                        continue;
-                    }
-                    if i + 2 < len && bytes[i + 2] == b'\\' {
-                        i = (i + 4).min(len);
-                        continue;
-                    }
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
+            i = skip_nix_indented_string(bytes, i, 0);
             continue;
         }
         // Identifier token
@@ -4815,5 +4873,25 @@ mod tests {
             rewritten.contains("pkgver=1.3.0\n") && !rewritten.contains("#bad"),
             "rewrite must replace the whole token without preserving `#bad` as a comment: {rewritten}"
         );
+    }
+
+    #[test]
+    fn round53_nix_version_skips_interpolated_strings() {
+        let nix = concat!(
+            "{\n",
+            "  stdenv,\n",
+            "  desc ? \"prefix ${\"version ? \\\"9.9.9\\\"\"} suffix\",\n",
+            "  notes ? ''\n",
+            "    ${''version ? \"8.8.8\"''}\n",
+            "  '',\n",
+            "  version ? \"1.2.0\",\n",
+            "}:\n",
+            "stdenv.mkDerivation { pname = \"ucc\"; inherit version; }\n",
+        );
+        let parsed = parse_manifest_version(ManifestKind::PackageNix, nix).unwrap();
+        assert_eq!(parsed, "1.2.0");
+        let rewritten = rewrite_manifest_version(ManifestKind::PackageNix, nix, "1.2.1").unwrap();
+        assert!(rewritten.contains("version ? \"1.2.1\","));
+        assert!(rewritten.contains("9.9.9") && rewritten.contains("8.8.8"));
     }
 }

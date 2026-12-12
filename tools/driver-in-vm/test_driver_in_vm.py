@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import pathlib
+import tempfile
 import time
 import unittest
 
@@ -1044,6 +1045,63 @@ class CausalVmRestoreTests(unittest.TestCase):
 
         res_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
         self.assertEqual(res_warnings, [], f"unexpected ResourceWarning(s): {res_warnings}")
+
+    def test_write_report_atomic_rejects_symlink_ancestor_before_mkdir(self):
+        """R9-53-P2-1: symlinked ancestor directory must be rejected before mkdir."""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            outside = base / "outside"
+            outside.mkdir()
+            link_dir = base / "link_dir"
+            link_dir.symlink_to(outside)
+            target = link_dir / "nested" / "report.json"
+            with self.assertRaises(RuntimeError) as ctx:
+                RUNNER._write_report_atomic(target, {"ok": True})
+            self.assertIn("symlink", str(ctx.exception).lower())
+            self.assertFalse((outside / "nested").exists())
+
+    def test_qmp_watcher_records_error_on_unterminated_trailing_frame(self):
+        """R9-53-P3-1: EOF with unterminated trailing JSON frame must set qmp_state['error']."""
+        import socket
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = pathlib.Path(td) / "qmp.sock"
+            unix_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            unix_srv.bind(str(sock_path))
+            unix_srv.listen(1)
+
+            def _server():
+                conn, _ = unix_srv.accept()
+                try:
+                    conn.sendall(b'{"QMP": {"version": {}}}\n')
+                    _ = conn.recv(4096)
+                    conn.sendall(b'{"return": {}}\n')
+                    # Send unterminated trailing frame without newline and close
+                    conn.sendall(b'{"event": "SUSPEND"')
+                finally:
+                    conn.close()
+                    unix_srv.close()
+
+            t = threading.Thread(target=_server, daemon=True)
+            t.start()
+            stop_ev = threading.Event()
+            qmp_state = {
+                "connected": False,
+                "suspended": False,
+                "wakeup_sent": False,
+                "error": None,
+            }
+            RUNNER.qmp_suspend_wakeup_watcher(
+                qmp_sock=sock_path,
+                stop_ev=stop_ev,
+                qmp_state=qmp_state,
+                state_lock=threading.Lock(),
+                connect_timeout_s=2.0,
+            )
+            t.join(timeout=2.0)
+            self.assertIsNotNone(qmp_state["error"])
+            self.assertIn("unterminated", qmp_state["error"].lower())
 
 
 if __name__ == "__main__":

@@ -739,7 +739,8 @@ impl FlowRunScanner {
                 let tok_end = self.token_buf.trim_end();
                 let is_sep = i + 1 == bytes.len()
                     || bytes[i + 1].is_ascii_whitespace()
-                    || self.just_closed_quote;
+                    || self.just_closed_quote
+                    || (self.depth > 0 && matches!(bytes[i + 1], b',' | b']' | b'}' | b'[' | b'{'));
                 if is_sep {
                     let key = decode_yaml_quoted_scalar(
                         strip_yaml_anchor(strip_yaml_explicit_key_prefix(tok_end)).trim(),
@@ -949,6 +950,10 @@ fn assert_pinned_uses_value(wf_label: &str, line_num: usize, raw_val: &str, cont
         !(v_clean.starts_with('|') || v_clean.starts_with('>')),
         "{wf_label}:{line_num} uses entry must not use a YAML block scalar: {context_line}"
     );
+    assert!(
+        !(v_clean.starts_with('{') || v_clean.starts_with('[')),
+        "{wf_label}:{line_num} uses entry must not use a YAML flow container: {context_line}"
+    );
     let trimmed_val = v_clean.trim();
     let spec_owned = if trimmed_val.starts_with('"') || trimmed_val.starts_with('\'') {
         let q = trimmed_val.as_bytes()[0] as char;
@@ -961,9 +966,16 @@ fn assert_pinned_uses_value(wf_label: &str, line_num: usize, raw_val: &str, cont
         trimmed_val.to_string()
     };
     let spec = spec_owned.trim();
-    let Some((_, rev)) = spec.split_once('@') else {
+    let Some((action, rev)) = spec.split_once('@') else {
         panic!("{wf_label}:{line_num} uses entry missing '@<sha>': {context_line}");
     };
+    assert!(
+        !action.is_empty()
+            && !action.bytes().any(|b| {
+                b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b'[' | b']' | b',' | b':')
+            }),
+        "{wf_label}:{line_num} invalid action name in uses entry: {spec}"
+    );
     assert!(
         rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
         "{wf_label}:{line_num} action must be pinned to a 40-char commit SHA, got: {spec}"
@@ -1209,7 +1221,8 @@ impl FlowUsesScanner {
                 let tok_end = self.token_buf.trim_end();
                 let is_sep = i + 1 == bytes.len()
                     || bytes[i + 1].is_ascii_whitespace()
-                    || self.just_closed_quote;
+                    || self.just_closed_quote
+                    || (self.depth > 0 && matches!(bytes[i + 1], b',' | b']' | b'}' | b'[' | b'{'));
                 if is_sep {
                     let key = decode_yaml_quoted_scalar(
                         strip_yaml_anchor(strip_yaml_explicit_key_prefix(tok_end)).trim(),
@@ -3200,6 +3213,8 @@ fn assert_uses_pin_panics<F: FnOnce() + std::panic::UnwindSafe>(f: F, ctx: &str)
         msg.contains("40-char commit SHA")
             || msg.contains("missing '@<sha>'")
             || msg.contains("YAML block scalar")
+            || msg.contains("YAML flow container")
+            || msg.contains("invalid action name in uses entry")
             || msg.contains("unclosed quoted uses"),
         "{ctx}: unexpected panic message (not a uses-pinning rejection): {msg}"
     );
@@ -3997,5 +4012,49 @@ fn round52_yaml_uses_next_line_tag_and_flow_container_rejection() {
     assert_uses_pin_panics(
         || assert_workflow_uses_pinned("r52-explicit-key-flow-map", explicit_key_flow_map),
         "explicit-key flow mapping as uses value must fail closed",
+    );
+}
+
+#[test]
+fn round53_flow_colon_before_flow_punct_and_invalid_uses_prefix() {
+    // R7-53-P3-1: flow containers or invalid prefix before `@<40-hex>` must fail closed
+    let flow_container_with_sha =
+        "steps:\n  - uses: { a: actions/checkout@0123456789abcdef0123456789abcdef01234567 }\n";
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r53-flow-map-with-sha", flow_container_with_sha),
+        "flow mapping containing @40-hex must fail closed",
+    );
+
+    let seq_with_sha =
+        "steps:\n  - uses: [actions/checkout@0123456789abcdef0123456789abcdef01234567]\n";
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r53-flow-seq-with-sha", seq_with_sha),
+        "flow sequence containing @40-hex must fail closed",
+    );
+
+    let empty_prefix = "steps:\n  - uses: @0123456789abcdef0123456789abcdef01234567\n";
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r53-empty-uses-prefix", empty_prefix),
+        "empty action prefix before @40-hex must fail closed",
+    );
+
+    // R7-53-P3-2: flow mapping `uses:[...]` and `run:{...}` without space after `:`
+    let compact_flow_uses = "steps:\n  - {uses:[actions/checkout@v4]}\n";
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r53-compact-flow-uses", compact_flow_uses),
+        "compact flow `uses:[...]` without space after colon must fail closed",
+    );
+
+    let mut flow_scanner = FlowRunScanner::new();
+    assert_run_secret_panics(
+        std::panic::AssertUnwindSafe(|| {
+            flow_scanner.feed_line(
+                "r53-compact-flow-run.yml",
+                "  - {run:[echo hi, ${{ secrets.TOKEN }}]}",
+                1,
+            );
+            flow_scanner.flush_run("r53-compact-flow-run.yml");
+        }),
+        "compact flow `run:[...]` without space after colon must be scanned for secrets",
     );
 }

@@ -2328,9 +2328,11 @@ fn round52_phase3_paren_mod_cfg_test_unclosed_toml_key_and_multiline_strings() {
         root.join("crates/ucc-daemon-core/src/lib.rs"),
         r#"
 #[cfg(test)]
-foo!(mod inner;);
-#[path = "huge_prod.rs"]
+foo!(mod huge_prod;);
 mod huge_prod;
+#[cfg(test)]
+foo![mod huge_prod2;];
+mod huge_prod2;
 pub type HiddenTargetLock = std::sync::Mutex<u32>;
 "#,
     )
@@ -2338,6 +2340,11 @@ pub type HiddenTargetLock = std::sync::Mutex<u32>;
     fs::write(
         root.join("crates/ucc-daemon-core/src/huge_prod.rs"),
         "pub fn prod_line() {}\n".repeat(805),
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/src/huge_prod2.rs"),
+        "pub fn prod_line2() {}\n".repeat(805),
     )
     .unwrap();
 
@@ -2401,4 +2408,99 @@ pub type HiddenTargetLock = std::sync::Mutex<u32>;
         fs::write(root.join("crates/uccd/Cargo.toml"), malformed).unwrap();
         let _ = run_phase3_check(root);
     }
+}
+
+#[test]
+fn round53_phase3_inner_cfg_test_in_macro_and_toml10_strings() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // R4-53-P1-1: `#![cfg(test)]` inside a macro call must NOT mark the file as cfg(test)
+    fs::create_dir_all(root.join("crates/ucc-daemon-core/src")).unwrap();
+    fs::create_dir_all(root.join("crates/uccd/src")).unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/src/lib.rs"),
+        "foo!(#![cfg(test)]);\nmod big_prod;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/src/big_prod.rs"),
+        "pub fn line() {}\n".repeat(805),
+    )
+    .unwrap();
+
+    // R4-53-P1-2, P1-3, P1-4, P2-1, P3-1: TOML 1.0 4-5 quote closings, \uXXXX/\UXXXXXXXX escapes,
+    // multiline strings in arrays, and trailing spaces on opening line of multiline strings.
+    fs::create_dir_all(root.join("tools/sample-tool/src")).unwrap();
+    fs::write(
+        root.join("tools/sample-tool/src/lib.rs"),
+        "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\npub fn ok() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/sample-tool/Cargo.toml"),
+        "[package]\nname = \"sample-tool\"\nversion = \"1.2.0\"\n[lints]\nworkspace = true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/Cargo.toml"),
+        concat!(
+            "[workspace]\n",
+            "members = [\n",
+            "  \"\"\"\nsample-tool\"\"\",\n",
+            "]\n",
+            "[workspace.lints.clippy]\n",
+            "disallowed_types = { level = \"deny\", note = \"\"\"ends with quote \"\"\"\" }\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/clippy.toml"),
+        concat!(
+            "disallowed-types = [\n",
+            "  { path = \"std::collections::\\u0048ashMap\", reason = \"\"\"use BTreeMap \"\"\"\" },\n",
+            "  '''std::collections::HashSet''',\n",
+            "  \"\"\"std::collections::hash_map::\\U00000052andomState\"\"\",\n",
+            "  \"\"\"std::collections::hash_map::DefaultHasher\"\"\",\n",
+            "]\n",
+        ),
+    )
+    .unwrap();
+
+    // Traceability matrix with multiline string array elements (R4-53-P1-4) and trailing-space opening line (R4-53-P3-1)
+    fs::create_dir_all(root.join("docs/architecture")).unwrap();
+    let mut trace_toml = String::from(concat!(
+        "[[requirement]]\n",
+        "id = \"\"\"REQ-R53-001\"\"\"\n",
+        "component = \"\\u0075ccd\"\n",
+        "release = \"1.2.0\"\n",
+        "acceptance_tests = [\"\"\"\ntest_a\"\"\", '''test_b''']\n",
+        "evidence = [\"\"\"ev_a \"\"\"\", \"\"\"trailing_space   \nline2\"\"\"]\n",
+    ));
+    for idx in 2..=47 {
+        trace_toml.push_str(&format!(
+            "[[requirement]]\nid = \"REQ-R53-{idx:03}\"\ncomponent = \"uccd\"\nrelease = \"1.2.0\"\nacceptance_tests = [\"t_{idx}\"]\nevidence = [\"e_{idx}\"]\n"
+        ));
+    }
+    fs::write(
+        root.join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml"),
+        trace_toml,
+    )
+    .unwrap();
+
+    let rep = run_phase3_check(root);
+    assert!(
+        !rep.daemon_core_file_loc_limit.passed,
+        "R4-53-P1-1: foo!(#![cfg(test)]) must NOT exclude big_prod.rs from LOC check"
+    );
+    assert!(
+        rep.tools_workspace_hygiene.passed,
+        "R4-53-P1-2/P1-3/P2-1: TOML 1.0 escapes, 4-quote closing, and multiline arrays must pass tools hygiene: {:?}",
+        rep.tools_workspace_hygiene.violations
+    );
+    assert!(
+        rep.requirements_traceability_present.passed,
+        "R4-53-P1-4/P3-1: multiline strings in traceability arrays must pass: {:?}",
+        rep.requirements_traceability_present.violations
+    );
 }

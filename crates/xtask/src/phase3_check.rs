@@ -2163,13 +2163,15 @@ fn collect_cfg_test_out_of_line_mod_targets(
                 let open = skip_ws(bytes, after_hash + 1);
                 if open < len && bytes[open] == b'[' {
                     if let Some(close) = find_matching_bracket(bytes, open) {
-                        let attr_body = &comment_stripped[open + 1..close];
-                        if arch_check::is_cfg_test_attribute(attr_body.trim()) {
-                            if brace_depth == 0 {
-                                file_is_cfg_test = true;
-                            } else if let Some(top) = inline_mod_stack.last_mut() {
-                                if brace_depth == top.0 + 1 {
-                                    top.2 = true;
+                        if paren_depth == 0 && bracket_depth == 0 {
+                            let attr_body = &comment_stripped[open + 1..close];
+                            if arch_check::is_cfg_test_attribute(attr_body.trim()) {
+                                if brace_depth == 0 {
+                                    file_is_cfg_test = true;
+                                } else if let Some(top) = inline_mod_stack.last_mut() {
+                                    if brace_depth == top.0 + 1 {
+                                        top.2 = true;
+                                    }
                                 }
                             }
                         }
@@ -3054,6 +3056,161 @@ fn check_tools_workspace_cargo_toml(
     (members, has_root_package)
 }
 
+/// Returns the byte length of a TOML 1.0 multiline closing quote run (`3..=5` consecutive
+/// quotes, where `run - 3` leading quotes are literal content and the last 3 close the string).
+fn toml_ml_closing_quote_run(bytes: &[u8], i: usize, q: u8) -> Option<usize> {
+    if i >= bytes.len() || bytes[i] != q {
+        return None;
+    }
+    let mut run = 0usize;
+    while i + run < bytes.len() && bytes[i + run] == q {
+        run += 1;
+    }
+    if run >= 3 {
+        Some(run.min(5))
+    } else {
+        None
+    }
+}
+
+/// Skips a TOML string literal (`"""..."""`, `'''...'''`, `"..."`, or `'...'`) starting at `start`,
+/// returning the byte index immediately after its closing delimiter (or `None` if unterminated).
+fn skip_toml_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if start >= len {
+        return None;
+    }
+    let q = bytes[start];
+    if q != b'"' && q != b'\'' {
+        return None;
+    }
+    if start + 2 < len && bytes[start + 1] == q && bytes[start + 2] == q {
+        let mut i = start + 3;
+        while i < len {
+            if q == b'"' && bytes[i] == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                let mut run = 0usize;
+                while i + run < len && bytes[i + run] == q {
+                    run += 1;
+                }
+                if run >= 3 {
+                    return Some(i + run.min(5));
+                }
+                i += run;
+                continue;
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let mut i = start + 1;
+    while i < len {
+        if q == b'"' && bytes[i] == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == q {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Decodes TOML 1.0 basic string escape sequences (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`,
+/// `\uXXXX`, `\UXXXXXXXX`, and multiline line-ending backslashes).
+fn decode_toml_basic_escapes(inner: &str, multiline: bool) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if multiline {
+                let mut ws = i + 1;
+                while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+                    ws += 1;
+                }
+                if ws < bytes.len() && matches!(bytes[ws], b'\n' | b'\r') {
+                    while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t' | b'\n' | b'\r') {
+                        ws += 1;
+                    }
+                    i = ws;
+                    continue;
+                }
+            }
+            match bytes[i + 1] {
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                }
+                b'b' => {
+                    out.push('\u{0008}');
+                    i += 2;
+                }
+                b'f' => {
+                    out.push('\u{000C}');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                }
+                b'u' if i + 6 <= bytes.len() => {
+                    if let Some(ch) = inner
+                        .get(i + 2..i + 6)
+                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                        .and_then(char::from_u32)
+                    {
+                        out.push(ch);
+                        i += 6;
+                    } else {
+                        out.push('u');
+                        i += 2;
+                    }
+                }
+                b'U' if i + 10 <= bytes.len() => {
+                    if let Some(ch) = inner
+                        .get(i + 2..i + 10)
+                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                        .and_then(char::from_u32)
+                    {
+                        out.push(ch);
+                        i += 10;
+                    } else {
+                        out.push('U');
+                        i += 2;
+                    }
+                }
+                _ => {
+                    let ch = inner[i + 1..].chars().next().unwrap_or(' ');
+                    out.push(ch);
+                    i += 1 + ch.len_utf8();
+                }
+            }
+        } else {
+            let ch = inner[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Splits a TOML array or inline-table body on top-level commas outside strings,
 /// brackets, and braces.
 fn split_toml_top_level_commas(s: &str) -> Vec<&str> {
@@ -3067,27 +3224,8 @@ fn split_toml_top_level_commas(s: &str) -> Vec<&str> {
 
     while i < len {
         match bytes[i] {
-            b'"' => {
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'\\' && i + 1 < len {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'\'' => {
-                i += 1;
-                while i < len && bytes[i] != b'\'' {
-                    i += 1;
-                }
-                if i < len {
-                    i += 1;
-                }
+            b'"' | b'\'' => {
+                i = skip_toml_string(bytes, i).unwrap_or(len);
             }
             b'{' => {
                 brace += 1;
@@ -3218,9 +3356,9 @@ fn expand_toml_value(
             let at_end = i == bytes.len();
             let b = if at_end { b',' } else { bytes[i] };
             if !at_end && in_ml_sq {
-                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
+                if let Some(take) = toml_ml_closing_quote_run(bytes, i, b'\'') {
                     in_ml_sq = false;
-                    i += 3;
+                    i += take;
                     continue;
                 }
                 i += 1;
@@ -3231,9 +3369,9 @@ fn expand_toml_value(
                     i += 2;
                     continue;
                 }
-                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                if let Some(take) = toml_ml_closing_quote_run(bytes, i, b'"') {
                     in_ml_dq = false;
-                    i += 3;
+                    i += take;
                     continue;
                 }
                 i += 1;
@@ -3368,17 +3506,17 @@ fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
         let mut i = 0usize;
         while i < bytes.len() {
             if in_ml_dq {
-                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
-                    line_clean.push_str("\"\"\"");
-                    in_ml_dq = false;
-                    i += 3;
-                    continue;
-                }
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     let ch = raw_line[i + 1..].chars().next().unwrap_or(' ');
                     line_clean.push('\\');
                     line_clean.push(ch);
                     i += 1 + ch.len_utf8();
+                    continue;
+                }
+                if let Some(take) = toml_ml_closing_quote_run(bytes, i, b'"') {
+                    line_clean.push_str(&raw_line[i..i + take]);
+                    in_ml_dq = false;
+                    i += take;
                     continue;
                 }
                 let ch = raw_line[i..].chars().next().unwrap_or(' ');
@@ -3387,10 +3525,10 @@ fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
                 continue;
             }
             if in_ml_sq {
-                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
-                    line_clean.push_str("'''");
+                if let Some(take) = toml_ml_closing_quote_run(bytes, i, b'\'') {
+                    line_clean.push_str(&raw_line[i..i + take]);
                     in_ml_sq = false;
-                    i += 3;
+                    i += take;
                     continue;
                 }
                 let ch = raw_line[i..].chars().next().unwrap_or(' ');
@@ -3457,6 +3595,8 @@ fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
         }
         if started_in_ml {
             stmt.push_str(&line_clean);
+        } else if in_ml_dq || in_ml_sq {
+            stmt.push_str(line_clean.trim_start());
         } else {
             stmt.push_str(line_clean.trim());
         }
@@ -3482,57 +3622,7 @@ fn parse_toml_string_literal(raw: &str) -> Option<String> {
         } else if let Some(rest) = inner.strip_prefix('\n') {
             inner = rest;
         }
-        let mut out = String::with_capacity(inner.len());
-        let bytes = inner.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                // Line-ending backslash trims whitespace and newlines in TOML multiline basic strings.
-                let mut ws = i + 1;
-                while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
-                    ws += 1;
-                }
-                if ws < bytes.len() && matches!(bytes[ws], b'\n' | b'\r') {
-                    while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t' | b'\n' | b'\r') {
-                        ws += 1;
-                    }
-                    i = ws;
-                    continue;
-                }
-                match bytes[i + 1] {
-                    b'"' => {
-                        out.push('"');
-                        i += 2;
-                    }
-                    b'\\' => {
-                        out.push('\\');
-                        i += 2;
-                    }
-                    b'n' => {
-                        out.push('\n');
-                        i += 2;
-                    }
-                    b'r' => {
-                        out.push('\r');
-                        i += 2;
-                    }
-                    b't' => {
-                        out.push('\t');
-                        i += 2;
-                    }
-                    _ => {
-                        let ch = inner[i + 1..].chars().next().unwrap_or(' ');
-                        out.push(ch);
-                        i += 1 + ch.len_utf8();
-                    }
-                }
-            } else {
-                let ch = inner[i..].chars().next().unwrap_or(' ');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-        return Some(out);
+        return Some(decode_toml_basic_escapes(inner, true));
     }
     if let Some(mut inner) = val.strip_prefix("'''").and_then(|s| s.strip_suffix("'''")) {
         if let Some(rest) = inner.strip_prefix("\r\n") {
@@ -3543,33 +3633,7 @@ fn parse_toml_string_literal(raw: &str) -> Option<String> {
         return Some(inner.to_string());
     }
     if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let bytes = inner.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'"' => {
-                        out.push('"');
-                        i += 2;
-                    }
-                    b'\\' => {
-                        out.push('\\');
-                        i += 2;
-                    }
-                    _ => {
-                        let ch = inner[i + 1..].chars().next().unwrap_or(' ');
-                        out.push(ch);
-                        i += 1 + ch.len_utf8();
-                    }
-                }
-            } else {
-                let ch = inner[i..].chars().next().unwrap_or(' ');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-        Some(out)
+        Some(decode_toml_basic_escapes(inner, false))
     } else {
         val.strip_prefix('\'')
             .and_then(|s| s.strip_suffix('\''))
@@ -3586,27 +3650,8 @@ fn extract_toml_array_body(raw: &str) -> Option<&str> {
     let mut depth = 1usize;
     while i < len {
         match bytes[i] {
-            b'"' => {
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'\\' && i + 1 < len {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'\'' => {
-                i += 1;
-                while i < len && bytes[i] != b'\'' {
-                    i += 1;
-                }
-                if i < len {
-                    i += 1;
-                }
+            b'"' | b'\'' => {
+                i = skip_toml_string(bytes, i).unwrap_or(len);
             }
             b'[' => {
                 depth += 1;
@@ -4483,54 +4528,11 @@ fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
             return None;
         }
         match bytes[i] {
-            b'"' => {
-                i += 1;
-                let mut val = String::new();
-                let mut closed = false;
-                while i < len {
-                    if bytes[i] == b'\\' && i + 1 < len {
-                        match bytes[i + 1] {
-                            b'"' => {
-                                val.push('"');
-                                i += 2;
-                            }
-                            b'\\' => {
-                                val.push('\\');
-                                i += 2;
-                            }
-                            _ => {
-                                let ch = inner[i + 1..].chars().next().unwrap_or(' ');
-                                val.push(ch);
-                                i += 1 + ch.len_utf8();
-                            }
-                        }
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        closed = true;
-                        break;
-                    } else {
-                        let ch = inner[i..].chars().next().unwrap_or(' ');
-                        val.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                if !closed {
-                    return None;
-                }
+            b'"' | b'\'' => {
+                let end = skip_toml_string(bytes, i)?;
+                let val = parse_toml_string_literal(&inner[i..end])?;
                 items.push(val);
-                expect_elem = false;
-            }
-            b'\'' => {
-                i += 1;
-                let start = i;
-                while i < len && bytes[i] != b'\'' {
-                    i += 1;
-                }
-                if i >= len {
-                    return None;
-                }
-                items.push(inner[start..i].to_string());
-                i += 1;
+                i = end;
                 expect_elem = false;
             }
             _ => return None,

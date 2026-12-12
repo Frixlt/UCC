@@ -702,6 +702,10 @@ def qmp_suspend_wakeup_watcher(
                     continue
                 chunk = sock.recv(4096)
                 if not chunk:
+                    if buf.strip():
+                        with state_lock:
+                            if qmp_state.get("error") is None:
+                                qmp_state["error"] = "QMP stream ended with unterminated trailing frame"
                     break
                 buf += chunk
                 if len(buf) > MAX_QMP_BUF_BYTES:
@@ -1169,13 +1173,19 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             ctx_mgr.cleanup()
 
 
+def _assert_no_symlink_components(path: pathlib.Path) -> None:
+    for candidate in (path, pathlib.Path(os.path.abspath(str(path)))):
+        cur = pathlib.Path()
+        for part in candidate.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise RuntimeError(f"refusing to write report through symlink path component: {cur}")
+
+
 def _write_report_atomic(out_path: pathlib.Path, text: str) -> None:
-    cur = pathlib.Path()
-    for part in out_path.parts:
-        cur = cur / part
-        if cur.is_symlink():
-            raise RuntimeError(f"refusing to write report through symlink path component: {cur}")
+    _assert_no_symlink_components(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_no_symlink_components(out_path)
     if out_path.is_symlink():
         raise RuntimeError(f"refusing to overwrite symlink report path: {out_path}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL

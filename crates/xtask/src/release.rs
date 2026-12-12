@@ -159,6 +159,7 @@ pub fn resolve_release_sha256(source: &ReleaseChecksumSource) -> Result<String, 
 fn find_unquoted_close_paren(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut in_single = false;
+    let mut in_ansi_single = false;
     let mut in_double = false;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -178,6 +179,17 @@ fn find_unquoted_close_paren(s: &str) -> Option<usize> {
             i += 1;
             continue;
         }
+        if in_ansi_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_ansi_single = false;
+            }
+            i += 1;
+            continue;
+        }
         if in_single {
             if b == b'\'' {
                 in_single = false;
@@ -186,6 +198,11 @@ fn find_unquoted_close_paren(s: &str) -> Option<usize> {
             continue;
         }
         if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            in_ansi_single = true;
             i += 2;
             continue;
         }
@@ -218,6 +235,26 @@ fn first_shell_token_span(s: &str) -> Result<Option<(usize, usize)>, String> {
     let start = i;
     while i < len {
         let b = bytes[i];
+        if b == b'$' && i + 1 < len && bytes[i + 1] == b'\'' {
+            i += 2;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("Unterminated ANSI-C quoted token in sha256sums=(...)".to_string());
+            }
+            continue;
+        }
         if b == b'\'' {
             i += 1;
             while i < len && bytes[i] != b'\'' {
@@ -278,11 +315,25 @@ fn first_shell_token_span(s: &str) -> Result<Option<(usize, usize)>, String> {
 pub fn strip_bash_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_single = false;
+    let mut in_ansi_single = false;
     let mut in_double = false;
     let mut prev_escaped = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
+        if in_ansi_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                prev_escaped = false;
+                continue;
+            }
+            if b == b'\'' {
+                in_ansi_single = false;
+            }
+            prev_escaped = false;
+            i += 1;
+            continue;
+        }
         if in_single {
             if b == b'\'' {
                 in_single = false;
@@ -312,6 +363,11 @@ pub fn strip_bash_comment(line: &str) -> &str {
         match b {
             b'\\' if i + 1 < bytes.len() => {
                 prev_escaped = true;
+                i += 2;
+            }
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'\'' => {
+                in_ansi_single = true;
+                prev_escaped = false;
                 i += 2;
             }
             b'\'' => {
@@ -359,10 +415,22 @@ fn shell_expr_references_var_inner(expr: &str, var_name: &str, outer_in_double: 
     let var_bytes = var_name.as_bytes();
     let is_var_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut in_single = false;
+    let mut in_ansi_single = false;
     let mut in_double = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
+        if in_ansi_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_ansi_single = false;
+            }
+            i += 1;
+            continue;
+        }
         if in_single {
             if b == b'\'' {
                 in_single = false;
@@ -382,6 +450,11 @@ fn shell_expr_references_var_inner(expr: &str, var_name: &str, outer_in_double: 
             }
         } else {
             if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'$' && !outer_in_double && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                in_ansi_single = true;
                 i += 2;
                 continue;
             }
@@ -448,13 +521,36 @@ fn shell_expr_references_var_inner(expr: &str, var_name: &str, outer_in_double: 
     false
 }
 
-fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) -> (String, bool) {
+fn scan_bash_array_line(
+    line: &str,
+    in_single: &mut bool,
+    in_ansi_single: &mut bool,
+    in_double: &mut bool,
+) -> (String, bool) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     let mut prev_escaped = false;
     let mut out = String::with_capacity(line.len());
     while i < bytes.len() {
         let b = bytes[i];
+        if *in_ansi_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let next_ch = line[i + 1..].chars().next().unwrap_or('\0');
+                out.push('\\');
+                out.push(next_ch);
+                i += 1 + next_ch.len_utf8();
+                prev_escaped = false;
+                continue;
+            }
+            if b == b'\'' {
+                *in_ansi_single = false;
+            }
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            prev_escaped = false;
+            continue;
+        }
         if *in_single {
             if b == b'\'' {
                 *in_single = false;
@@ -496,6 +592,13 @@ fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) 
             out.push(next_ch);
             i += 1 + next_ch.len_utf8();
             prev_escaped = true;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            *in_ansi_single = true;
+            out.push_str("$'");
+            i += 2;
+            prev_escaped = false;
             continue;
         }
         if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
@@ -540,12 +643,13 @@ fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) 
 struct BashBraceTracker {
     brace_depth: usize,
     in_sq: bool,
+    in_ansi_sq: bool,
     in_dq: bool,
 }
 
 impl BashBraceTracker {
     fn is_top_level(&self) -> bool {
-        self.brace_depth == 0 && !self.in_sq && !self.in_dq
+        self.brace_depth == 0 && !self.in_sq && !self.in_ansi_sq && !self.in_dq
     }
 
     fn scan_param_expansion_closed(
@@ -567,10 +671,19 @@ impl BashBraceTracker {
         }
         let mut bi = start_after_open;
         let mut p_sq = false;
+        let mut p_ansi_sq = false;
         let mut p_dq = false;
         while bi < b.len() {
             let cb = b[bi];
-            if p_sq {
+            if p_ansi_sq {
+                if cb == b'\\' && bi + 1 < b.len() {
+                    bi += 2;
+                    continue;
+                }
+                if cb == b'\'' {
+                    p_ansi_sq = false;
+                }
+            } else if p_sq {
                 if cb == b'\'' {
                     p_sq = false;
                 }
@@ -592,6 +705,10 @@ impl BashBraceTracker {
                     p_dq = false;
                 }
             } else if cb == b'\\' && bi + 1 < b.len() {
+                bi += 2;
+                continue;
+            } else if cb == b'$' && !in_double && bi + 1 < b.len() && b[bi + 1] == b'\'' {
+                p_ansi_sq = true;
                 bi += 2;
                 continue;
             } else if cb == b'\'' && !in_double {
@@ -624,6 +741,19 @@ impl BashBraceTracker {
         let mut prev_escaped = false;
         while bi < b.len() {
             let cb = b[bi];
+            if self.in_ansi_sq {
+                if cb == b'\\' && bi + 1 < b.len() {
+                    bi += 2;
+                    prev_escaped = false;
+                    continue;
+                }
+                if cb == b'\'' {
+                    self.in_ansi_sq = false;
+                }
+                prev_escaped = false;
+                bi += 1;
+                continue;
+            }
             if self.in_sq {
                 if cb == b'\'' {
                     self.in_sq = false;
@@ -668,6 +798,12 @@ impl BashBraceTracker {
                 }
                 b'\'' => self.in_sq = true,
                 b'"' => self.in_dq = true,
+                b'$' if bi + 1 < b.len() && b[bi + 1] == b'\'' => {
+                    self.in_ansi_sq = true;
+                    bi += 2;
+                    prev_escaped = false;
+                    continue;
+                }
                 b'$' if bi + 1 < b.len() && b[bi + 1] == b'{' => {
                     bi = Self::scan_param_expansion(b, bi + 2, false);
                     prev_escaped = false;
@@ -699,15 +835,21 @@ fn sha256sums_references_release_var(lines: &[String]) -> bool {
             continue;
         };
         let mut in_single = false;
+        let mut in_ansi_single = false;
         let mut in_double = false;
         let mut combined = String::new();
-        let (first_part, mut closed) = scan_bash_array_line(rest, &mut in_single, &mut in_double);
+        let (first_part, mut closed) =
+            scan_bash_array_line(rest, &mut in_single, &mut in_ansi_single, &mut in_double);
         combined.push_str(&first_part);
         tracker.feed_line(&lines[i]);
         i += 1;
         while !closed && i < lines.len() {
-            let (part, found_close) =
-                scan_bash_array_line(&lines[i], &mut in_single, &mut in_double);
+            let (part, found_close) = scan_bash_array_line(
+                &lines[i],
+                &mut in_single,
+                &mut in_ansi_single,
+                &mut in_double,
+            );
             combined.push('\n');
             combined.push_str(&part);
             closed = found_close;
@@ -716,6 +858,7 @@ fn sha256sums_references_release_var(lines: &[String]) -> bool {
         }
         if closed
             && !in_single
+            && !in_ansi_single
             && !in_double
             && shell_expr_references_var(&combined, "_release_sha256")
         {
@@ -855,13 +998,23 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
         }
 
         let mut in_single = false;
+        let mut in_ansi_single = false;
         let mut in_double = false;
-        let _ = scan_bash_array_line(&code[start_col..], &mut in_single, &mut in_double);
+        let _ = scan_bash_array_line(
+            &code[start_col..],
+            &mut in_single,
+            &mut in_ansi_single,
+            &mut in_double,
+        );
         let mut j = i + 1;
         while j < lines.len() {
-            let was_quoted = in_single || in_double;
-            let (scanned, is_closed) =
-                scan_bash_array_line(&lines[j], &mut in_single, &mut in_double);
+            let was_quoted = in_single || in_ansi_single || in_double;
+            let (scanned, is_closed) = scan_bash_array_line(
+                &lines[j],
+                &mut in_single,
+                &mut in_ansi_single,
+                &mut in_double,
+            );
             if !was_quoted && first_token_loc.is_none() {
                 if let Some((rel_s, rel_e)) = first_shell_token_span(&scanned)? {
                     first_token_loc = Some((j, rel_s, rel_e));
@@ -1377,8 +1530,14 @@ prepare() {
         ));
         // R5-P3-3: `#` after escaped space in scan_bash_array_line is not a comment.
         let mut sq = false;
+        let mut ansi_sq = false;
         let mut dq = false;
-        let (out, closed) = scan_bash_array_line(r"foo\ #bar $_release_sha256)", &mut sq, &mut dq);
+        let (out, closed) = scan_bash_array_line(
+            r"foo\ #bar $_release_sha256)",
+            &mut sq,
+            &mut ansi_sq,
+            &mut dq,
+        );
         assert!(closed);
         assert!(out.contains("$_release_sha256"), "unexpected out: {out}");
     }
@@ -1547,6 +1706,27 @@ prepare() {
         assert_eq!(
             strip_bash_comment(comment_line).trim_end(),
             "_release_sha256=\"${_prefix:-\" # default\"}\""
+        );
+    }
+
+    #[test]
+    fn round53_ansi_c_single_quoted_strings_in_pkgbuild() {
+        let digest = "b".repeat(64);
+        // ANSI-C $'...' with escaped quote + `)` and `#` inside must not break lexing
+        let pkgbuild = concat!(
+            "pkgver=1.2.0\n",
+            "note=$'it\\'s ) # not a comment'\n",
+            "sha256sums=($'a\\'b' 'SKIP')\n",
+        );
+        let out = rewrite_pkgbuild_sha256(pkgbuild, &digest)
+            .expect("ANSI-C $'...' with escaped single quote must parse cleanly");
+        assert!(
+            out.contains(&format!("sha256sums=('{digest}' 'SKIP')")),
+            "unexpected rewrite: {out}"
+        );
+        assert_eq!(
+            strip_bash_comment("x=$'a\\'#b' # real comment").trim_end(),
+            "x=$'a\\'#b'"
         );
     }
 }
