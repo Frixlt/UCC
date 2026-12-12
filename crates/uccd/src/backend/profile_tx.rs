@@ -1129,11 +1129,14 @@ impl LiveUccdBackend {
             undo.prev_dynamic_boost_w = self.snapshot_unmanaged_dynamic_boost_baseline(tx_id);
         }
 
+        undo.pre_brightness_direct_commit_seq =
+            self.brightness_direct_commit_seq.load(Ordering::SeqCst);
         undo.prev_brightness = profile
             .display
             .use_brightness
             .then(|| self.snapshot_unmanaged_brightness_baseline(tx_id))
             .flatten();
+        undo.pre_webcam_direct_commit_seq = self.webcam_direct_commit_seq.load(Ordering::SeqCst);
         undo.prev_webcam = profile
             .webcam
             .use_status

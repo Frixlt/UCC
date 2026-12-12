@@ -738,6 +738,8 @@ impl UccdBackend for LiveUccdBackend {
                     rec.hw_webcam = Some(enabled);
                 }
             }
+            *self.lock_mutex(&self.last_direct_webcam) = Some(enabled);
+            self.webcam_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
             {
                 let mut baselines = self.lock_mutex(&self.in_flight_webcam_baselines);
                 for (_, base) in baselines.iter_mut() {
@@ -797,6 +799,9 @@ impl UccdBackend for LiveUccdBackend {
                         rec.hw_brightness = Some(brightness);
                     }
                 }
+                *self.lock_mutex(&self.last_direct_brightness) = Some(brightness);
+                self.brightness_direct_commit_seq
+                    .fetch_add(1, Ordering::SeqCst);
                 {
                     let mut baselines = self.lock_mutex(&self.in_flight_brightness_baselines);
                     for (_, base) in baselines.iter_mut() {

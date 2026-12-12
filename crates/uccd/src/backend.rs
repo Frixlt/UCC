@@ -734,6 +734,10 @@ pub struct LiveUccdBackend {
     pub(super) kb_settings_commit_seq: AtomicU64,
     pub(super) kb_direct_commit_seq: AtomicU64,
     pub(super) last_direct_kb_snapshot: Mutex<Option<lighting_power::KeyboardRollbackSnapshot>>,
+    pub(super) webcam_direct_commit_seq: AtomicU64,
+    pub(super) last_direct_webcam: Mutex<Option<bool>>,
+    pub(super) brightness_direct_commit_seq: AtomicU64,
+    pub(super) last_direct_brightness: Mutex<Option<i32>>,
     pub(super) lightbar_commit_seq: AtomicU64,
     pub(super) in_flight_profile_txs: AtomicUsize,
     pub(super) sleep_state_pending_clear: AtomicBool,
@@ -1181,6 +1185,10 @@ impl LiveUccdBackend {
             kb_settings_commit_seq: AtomicU64::new(0),
             kb_direct_commit_seq: AtomicU64::new(0),
             last_direct_kb_snapshot: Mutex::new(None),
+            webcam_direct_commit_seq: AtomicU64::new(0),
+            last_direct_webcam: Mutex::new(None),
+            brightness_direct_commit_seq: AtomicU64::new(0),
+            last_direct_brightness: Mutex::new(None),
             lightbar_commit_seq: AtomicU64::new(0),
             in_flight_profile_txs: AtomicUsize::new(0),
             sleep_state_pending_clear: AtomicBool::new(false),
@@ -2157,6 +2165,8 @@ impl LiveUccdBackend {
                                     rec.hw_webcam = Some(enabled);
                                 }
                             }
+                            *self.lock_mutex(&self.last_direct_webcam) = Some(enabled);
+                            self.webcam_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
                             {
                                 let mut baselines =
                                     self.lock_mutex(&self.in_flight_webcam_baselines);

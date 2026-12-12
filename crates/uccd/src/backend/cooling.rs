@@ -5,7 +5,7 @@
 use super::{DbusSignalEvent, LiveUccdBackend};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -2740,9 +2740,13 @@ impl LiveUccdBackend {
         sink.packets()
     }
 
-    /// Atomically checks `is_overheat_override_active()` and drains emergency failsafe packets
-    /// under a single `cooler_controller` lock acquisition (`R23-R7-04`).
-    fn drain_emergency_cooler_commands(&self) -> Vec<[u8; 8]> {
+    /// Atomically checks `is_overheat_override_active()` and drains ready packets
+    /// under a single `cooler_controller` lock acquisition (`R23-R7-04`, `R2-R4-01`).
+    ///
+    /// Returns all ready packets without dropping non-emergency ones; the BLE worker's
+    /// [`BlePendingPacketQueue`] retains non-emergency packets until runtime admission
+    /// resumes while immediately emitting emergency failsafe packets.
+    fn drain_cooler_commands_if_overheat(&self) -> Vec<[u8; 8]> {
         let now = self.clock.now();
         let mut cooler = self.lock_mutex(&self.cooler_controller);
         if !cooler.is_overheat_override_active() || cooler.pending_len() == 0 {
@@ -2751,9 +2755,6 @@ impl LiveUccdBackend {
         let sink = MockBleTransport::new(true);
         let _ = cooler.flush_ready(&sink, now);
         sink.packets()
-            .into_iter()
-            .filter(is_emergency_wc_packet)
-            .collect()
     }
 }
 
@@ -2801,6 +2802,62 @@ fn is_emergency_wc_packet(pkt: &[u8; 8]) -> bool {
     Some(*pkt) == fan_100 || Some(*pkt) == pump_v11
 }
 
+/// Local BLE worker buffer that preserves drained packets across transient admission
+/// aborts and overheat emergency-only filtering (`R2-R4-01`).
+///
+/// Coalesces by the LCT command opcode (`pkt[1]`) so newer target state for a subsystem
+/// supersedes older queued packets while unrelated subsystems remain preserved.
+#[derive(Default)]
+struct BlePendingPacketQueue {
+    packets: VecDeque<[u8; 8]>,
+}
+
+impl BlePendingPacketQueue {
+    fn push_coalesced(&mut self, pkt: [u8; 8]) {
+        let opcode = pkt[1];
+        self.packets.retain(|existing| existing[1] != opcode);
+        self.packets.push_back(pkt);
+    }
+
+    fn extend_coalesced(&mut self, packets: impl IntoIterator<Item = [u8; 8]>) {
+        for pkt in packets {
+            self.push_coalesced(pkt);
+        }
+    }
+
+    fn requeue_front(&mut self, pkt: [u8; 8]) {
+        let opcode = pkt[1];
+        if !self.packets.iter().any(|existing| existing[1] == opcode) {
+            self.packets.push_front(pkt);
+        }
+    }
+
+    fn pop_next(&mut self, allow_runtime: bool, allow_emergency: bool) -> Option<[u8; 8]> {
+        if allow_runtime {
+            self.packets.pop_front()
+        } else if allow_emergency {
+            let idx = self.packets.iter().position(is_emergency_wc_packet)?;
+            self.packets.remove(idx)
+        } else {
+            None
+        }
+    }
+
+    fn has_eligible(&self, allow_runtime: bool, allow_emergency: bool) -> bool {
+        if allow_runtime {
+            !self.packets.is_empty()
+        } else if allow_emergency {
+            self.packets.iter().any(is_emergency_wc_packet)
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.packets.clear();
+    }
+}
+
 /// Asynchronous BlueZ BLE GATT worker loop for external liquid coolers (`ISSUE-02`).
 pub async fn run_water_cooler_ble_loop(
     connection: zbus::Connection,
@@ -2817,6 +2874,7 @@ pub async fn run_water_cooler_ble_loop(
     let mut backoff_idx: usize = 0;
     let mut last_wc_enabled = backend.water_cooler_enabled.load(Ordering::SeqCst);
     let mut sig_rx = backend.subscribe_signals();
+    let mut pending_ble_packets = BlePendingPacketQueue::default();
 
     loop {
         if *stop_rx.borrow() || backend.shutting_down.load(Ordering::SeqCst) {
@@ -2833,6 +2891,7 @@ pub async fn run_water_cooler_ble_loop(
             disconnect_since = None;
             last_conn_check = None;
             last_ble_write_done = None;
+            pending_ble_packets.clear();
             backoff_idx = 0;
             {
                 let mut cooler = backend.lock_mutex(&backend.cooler_controller);
@@ -2874,6 +2933,7 @@ pub async fn run_water_cooler_ble_loop(
             disconnect_since = None;
             last_conn_check = None;
             last_ble_write_done = None;
+            pending_ble_packets.clear();
             {
                 let mut cooler = backend.lock_mutex(&backend.cooler_controller);
                 if had_session || cooler.state() != CoolerState::Disconnected {
@@ -2997,6 +3057,7 @@ pub async fn run_water_cooler_ble_loop(
                 connect_since = None;
                 last_conn_check = None;
                 last_ble_write_done = None;
+                pending_ble_packets.clear();
                 disconnect_since.get_or_insert_with(|| backend.clock.now());
                 backend
                     .lock_mutex(&backend.cooler_controller)
@@ -3032,19 +3093,34 @@ pub async fn run_water_cooler_ble_loop(
 
                 let allow_runtime =
                     backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
-                let packets = if allow_runtime {
-                    backend.drain_cooler_commands()
+                if allow_runtime {
+                    pending_ble_packets.extend_coalesced(backend.drain_cooler_commands());
                 } else {
-                    // R7-P1 #2 / R21-R7-02 / R23-R7-04: Without runtime mutation admission
-                    // (e.g. watchdog-fenced or journal-blocked during overheat), atomically verify
-                    // `is_overheat_override_active()` under the same `cooler_controller` lock and
-                    // admit only emergency failsafe packets (100% fan / 11V pump).
-                    backend.drain_emergency_cooler_commands()
-                };
+                    // R7-P1 #2 / R21-R7-02 / R23-R7-04 / R2-R4-01: Without runtime mutation
+                    // admission (e.g. watchdog-fenced or journal-blocked during overheat),
+                    // atomically verify `is_overheat_override_active()` under the same
+                    // `cooler_controller` lock, buffer all drained packets without losing
+                    // non-emergency commands, and admit only emergency failsafe packets
+                    // (100% fan / 11V pump) while blocked.
+                    pending_ble_packets
+                        .extend_coalesced(backend.drain_cooler_commands_if_overheat());
+                }
                 let mut failed = false;
                 let mut aborted = false;
                 if let Some(ref sess) = active_session {
-                    for pkt in packets {
+                    loop {
+                        let pop_runtime =
+                            backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
+                        let pop_emergency = !pop_runtime
+                            && (backend.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                                || backend.facade.is_manual_thermal_override_blocked()
+                                || backend
+                                    .lock_mutex(&backend.cooler_controller)
+                                    .is_overheat_override_active());
+                        let Some(pkt) = pending_ble_packets.pop_next(pop_runtime, pop_emergency)
+                        else {
+                            break;
+                        };
                         if let Some(prev_done) = last_ble_write_done {
                             let wait = ucc_hardware::BLE_WRITE_GAP
                                 .saturating_sub(backend.clock.elapsed_since(prev_done));
@@ -3052,6 +3128,7 @@ pub async fn run_water_cooler_ble_loop(
                                 tokio::select! {
                                     biased;
                                     _ = stop_rx.changed() => {
+                                        pending_ble_packets.requeue_front(pkt);
                                         aborted = true;
                                         break;
                                     }
@@ -3074,6 +3151,7 @@ pub async fn run_water_cooler_ble_loop(
                             || *stop_rx.borrow()
                             || backend.shutting_down.load(Ordering::SeqCst)
                         {
+                            pending_ble_packets.requeue_front(pkt);
                             aborted = true;
                             break;
                         }
@@ -3097,6 +3175,7 @@ pub async fn run_water_cooler_ble_loop(
                     connect_since = None;
                     last_conn_check = None;
                     last_ble_write_done = None;
+                    pending_ble_packets.clear();
                     disconnect_since.get_or_insert_with(|| backend.clock.now());
                     backend
                         .lock_mutex(&backend.cooler_controller)
@@ -3126,10 +3205,21 @@ pub async fn run_water_cooler_ble_loop(
                 backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
             if active_session.is_some() {
                 let cooler = backend.lock_mutex(&backend.cooler_controller);
-                if cooler.pending_len() > 0
-                    && (allow_runtime_sleep || cooler.is_overheat_override_active())
+                let emergency_sleep_allowed = !allow_runtime_sleep
+                    && (backend.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                        || backend.facade.is_manual_thermal_override_blocked()
+                        || cooler.is_overheat_override_active());
+                let has_local_eligible =
+                    pending_ble_packets.has_eligible(allow_runtime_sleep, emergency_sleep_allowed);
+                if has_local_eligible
+                    || (cooler.pending_len() > 0
+                        && (allow_runtime_sleep || cooler.is_overheat_override_active()))
                 {
-                    let flush_delay = cooler.next_flush_delay_at(backend.clock.now());
+                    let flush_delay = if has_local_eligible {
+                        Duration::ZERO
+                    } else {
+                        cooler.next_flush_delay_at(backend.clock.now())
+                    };
                     let gap_delay = last_ble_write_done
                         .map(|t| {
                             ucc_hardware::BLE_WRITE_GAP
@@ -3184,5 +3274,57 @@ pub async fn run_water_cooler_ble_loop(
 
     if let Some(sess) = active_session {
         let _ = tokio::time::timeout(Duration::from_secs(2), sess.disconnect()).await;
+    }
+}
+
+#[cfg(test)]
+mod ble_pending_queue_tests {
+    use super::*;
+
+    #[test]
+    fn r2_r4_01_emergency_filter_preserves_non_emergency_packets_for_later_flush() {
+        let mut q = BlePendingPacketQueue::default();
+        let led_pkt = ucc_hardware::CoolerPacketEncoder::rgb(0x10, 0x20, 0x30, RgbState::Static);
+        let fan_40 = ucc_hardware::CoolerPacketEncoder::fan_speed(40).unwrap();
+        let fan_100 = ucc_hardware::CoolerPacketEncoder::fan_speed(100).unwrap();
+        let pump_11 = ucc_hardware::CoolerPacketEncoder::pump_voltage(PumpVoltage::V11).unwrap();
+
+        q.extend_coalesced([led_pkt, fan_40, fan_100, pump_11]);
+
+        // While runtime is blocked and only emergency packets are admitted, emit only
+        // 100% fan and 11V pump while preserving the non-emergency LED packet.
+        assert!(q.has_eligible(false, true));
+        assert_eq!(q.pop_next(false, true), Some(fan_100));
+        assert_eq!(q.pop_next(false, true), Some(pump_11));
+        assert_eq!(q.pop_next(false, true), None);
+        assert!(!q.has_eligible(false, true));
+
+        // Once runtime admission resumes, the preserved LED packet is still eligible and flushed.
+        assert!(q.has_eligible(true, false));
+        assert_eq!(q.pop_next(true, false), Some(led_pkt));
+        assert_eq!(q.pop_next(true, false), None);
+    }
+
+    #[test]
+    fn r2_r4_01_requeue_front_preserves_aborted_packet_and_coalesces_newer_opcode() {
+        let mut q = BlePendingPacketQueue::default();
+        let led_old = ucc_hardware::CoolerPacketEncoder::rgb(1, 2, 3, RgbState::Static);
+        let led_new = ucc_hardware::CoolerPacketEncoder::rgb(4, 5, 6, RgbState::Breathe);
+        let fan_60 = ucc_hardware::CoolerPacketEncoder::fan_speed(60).unwrap();
+
+        q.extend_coalesced([led_old, fan_60]);
+
+        // Simulate popping led_old and aborting before BLE write because gate flipped.
+        let popped = q.pop_next(true, false).unwrap();
+        assert_eq!(popped, led_old);
+        q.requeue_front(popped);
+        assert!(!q.has_eligible(false, false));
+        assert!(q.has_eligible(true, false));
+
+        // Newer LED command supersedes the older queued LED packet while keeping fan_60.
+        q.push_coalesced(led_new);
+        assert_eq!(q.pop_next(true, false), Some(fan_60));
+        assert_eq!(q.pop_next(true, false), Some(led_new));
+        assert_eq!(q.pop_next(true, false), None);
     }
 }

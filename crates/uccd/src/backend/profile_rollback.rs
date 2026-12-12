@@ -19,8 +19,10 @@ pub(super) struct TxUndo {
     pub(super) wrote_tcc: bool,
     pub(super) prev_brightness: Option<i32>,
     pub(super) wrote_brightness: bool,
+    pub(super) pre_brightness_direct_commit_seq: u64,
     pub(super) prev_webcam: Option<bool>,
     pub(super) wrote_webcam: bool,
+    pub(super) pre_webcam_direct_commit_seq: u64,
     pub(super) charging_rb: Option<super::charging::ChargingRollback>,
     pub(super) prev_ctgp: Option<i32>,
     pub(super) wrote_ctgp: bool,
@@ -637,10 +639,30 @@ impl LiveUccdBackend {
         }
 
         // 5. Webcam & Display brightness
+        let direct_webcam_committed = self.webcam_direct_commit_seq.load(Ordering::SeqCst)
+            != undo.pre_webcam_direct_commit_seq;
+        let target_webcam = if direct_webcam_committed {
+            self.lock_mutex(&self.latest_committed_profile)
+                .as_ref()
+                .and_then(|r| r.hw_webcam)
+                .or_else(|| *self.lock_mutex(&self.last_direct_webcam))
+        } else {
+            undo.prev_webcam
+        };
+        let direct_brightness_committed = self.brightness_direct_commit_seq.load(Ordering::SeqCst)
+            != undo.pre_brightness_direct_commit_seq;
+        let target_brightness = if direct_brightness_committed {
+            self.lock_mutex(&self.latest_committed_profile)
+                .as_ref()
+                .and_then(|r| r.hw_brightness)
+                .or_else(|| *self.lock_mutex(&self.last_direct_brightness))
+        } else {
+            undo.prev_brightness
+        };
         if !self.restore_device_writes(
-            undo.prev_brightness,
+            target_brightness,
             undo.wrote_brightness,
-            undo.prev_webcam,
+            target_webcam,
             undo.wrote_webcam,
             start_epoch,
         ) {
@@ -1035,7 +1057,16 @@ impl LiveUccdBackend {
 
         // Reconcile display brightness & webcam if overwritten and unmanaged by latest
         if undo.wrote_webcam && !latest.profile.webcam.use_status {
-            if let Some(prev) = latest.hw_webcam.or(undo.prev_webcam) {
+            let direct_webcam_committed = self.webcam_direct_commit_seq.load(Ordering::SeqCst)
+                != undo.pre_webcam_direct_commit_seq;
+            let target_webcam = if direct_webcam_committed {
+                latest
+                    .hw_webcam
+                    .or_else(|| *self.lock_mutex(&self.last_direct_webcam))
+            } else {
+                latest.hw_webcam.or(undo.prev_webcam)
+            };
+            if let Some(prev) = target_webcam {
                 if !self.set_webcam_internal_checked(prev, allow_during_shutdown_rollback) {
                     repair_ok = false;
                 }
@@ -1047,7 +1078,17 @@ impl LiveUccdBackend {
             return self.abort_reconcile();
         }
         if undo.wrote_brightness && !latest.profile.display.use_brightness {
-            if let Some(prev) = latest.hw_brightness.or(undo.prev_brightness) {
+            let direct_brightness_committed =
+                self.brightness_direct_commit_seq.load(Ordering::SeqCst)
+                    != undo.pre_brightness_direct_commit_seq;
+            let target_brightness = if direct_brightness_committed {
+                latest
+                    .hw_brightness
+                    .or_else(|| *self.lock_mutex(&self.last_direct_brightness))
+            } else {
+                latest.hw_brightness.or(undo.prev_brightness)
+            };
+            if let Some(prev) = target_brightness {
                 if !self
                     .set_display_brightness_internal_checked(prev, allow_during_shutdown_rollback)
                 {
@@ -1225,5 +1266,100 @@ impl LiveUccdBackend {
             self.mark_facade_partial_degraded();
             ApplyOutcome::Failed
         }
+    }
+}
+
+#[cfg(test)]
+mod r2_r3_01_direct_commit_rollback_tests {
+    use super::*;
+    use crate::backend::{LidPolicyConfig, UccdDependencies};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use ucc_config::ConfigManager;
+    use ucc_dbus::UccdBackend;
+    use ucc_hardware::{
+        default_process_runner, MockPlatformBackend, MockSysfs, PlatformBackend,
+        PlatformCapabilities, PowerDeviceController, Sysfs, TelemetryConfig,
+    };
+    use ucc_lighting::MockLightingTransport;
+
+    #[test]
+    fn r2_r3_01_rollback_does_not_overwrite_concurrent_direct_webcam_and_brightness_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/class/backlight/intel_backlight/max_brightness"),
+            "100",
+        );
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/class/backlight/intel_backlight/brightness"),
+            "50",
+        );
+        let mut caps = PlatformCapabilities::default();
+        caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+        caps.device.webcam_switch = true;
+        let platform = Arc::new(MockPlatformBackend::new(caps));
+        platform.set_webcam(true).unwrap();
+        let lighting = Arc::new(MockLightingTransport::new());
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "Test Laptop".into(),
+            platform: platform.clone(),
+            sysfs: sysfs as Arc<dyn Sysfs>,
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: LidPolicyConfig {
+                ignore_lid_on_ac: true,
+                ac_unplug_debounce: Duration::from_secs(3),
+            },
+        });
+        backend.activate_hardware();
+
+        // Simulate a profile transaction that snapshotted pre-tx webcam=true, brightness=50
+        // and pre-tx direct-commit seqs before writing webcam=true / brightness=80.
+        let undo = TxUndo {
+            prev_webcam: Some(true),
+            wrote_webcam: true,
+            pre_webcam_direct_commit_seq: backend.webcam_direct_commit_seq.load(Ordering::SeqCst),
+            prev_brightness: Some(50),
+            wrote_brightness: true,
+            pre_brightness_direct_commit_seq: backend
+                .brightness_direct_commit_seq
+                .load(Ordering::SeqCst),
+            ..TxUndo::default()
+        };
+
+        // Concurrent direct user commits occur before the profile transaction rolls back.
+        assert!(backend.set_webcam(false));
+        assert!(backend.set_display_brightness(25));
+        assert!(!platform.read_webcam().unwrap());
+        assert_eq!(backend.get_display_brightness(), 25);
+
+        // Rolling back the failed profile transaction must preserve the concurrent direct commits
+        // (webcam=false, brightness=25) instead of clobbering them with stale undo baselines.
+        assert!(backend.rollback_tx(undo, None));
+        assert!(
+            !platform.read_webcam().unwrap(),
+            "rollback must not clobber concurrent direct set_webcam(false)"
+        );
+        assert_eq!(
+            backend.get_display_brightness(),
+            25,
+            "rollback must not clobber concurrent direct set_display_brightness(25)"
+        );
+
+        backend.shutdown();
     }
 }
