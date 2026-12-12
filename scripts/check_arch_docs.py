@@ -4679,7 +4679,7 @@ def check_repo_consistency(
     # 5. Check live D-Bus method/signal parity across Master Plan, M16 plan, and Migration Plan
     dbus_rel = "crates/ucc-dbus/src/interface.rs"
     dbus_path = repo_root / dbus_rel
-    if not dbus_path.is_file():
+    if not os.path.lexists(dbus_path):
         errors.append(f"Missing {dbus_rel} required for live D-Bus parity check.")
     else:
         dbus = None
@@ -4707,7 +4707,7 @@ def check_repo_consistency(
     agents_read_attempted = False
     agents_text: str | None = None
     xtask_path = repo_root / XTASK_MAIN_REL
-    if not xtask_path.is_file():
+    if not os.path.lexists(xtask_path):
         errors.append(f"Missing {XTASK_MAIN_REL} required for VERSIONED_MANIFESTS parity check.")
     else:
         manifest_count = None
@@ -4764,7 +4764,7 @@ def check_repo_consistency(
             scan_text = cached_scan_texts[rel]
         else:
             path = repo_root / rel
-            if not path.is_file():
+            if not os.path.lexists(path):
                 continue
             scan_text = _read_utf8_text(path, rel, errors, repo_root=repo_root)
         if scan_text is not None and OLD_PLAN_NAME in scan_text:

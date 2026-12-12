@@ -1806,7 +1806,7 @@ pub fn r53_gt_after_turbofish(a: u32) {
     if foo::<u32>() > { a } {
         let _ = Instant::now();
     }
-    let _ = Instant::now(); // MUST be caught (line 44)
+    let _ = Instant::now(); // MUST be caught (line 45)
 }
 
 // R2-53-P1-4 / R8-54-P1-1: `#[cfg(test)]` + nested `if let RealClock {} = ...` exercises header end
@@ -1815,7 +1815,7 @@ pub fn r53_nested_if_let_struct_pat(cond: bool) {
     if if let RealClock {} = RealClock { cond } else { false } {
         let _ = Instant::now();
     }
-    let _ = Instant::now(); // MUST be caught (line 53)
+    let _ = Instant::now(); // MUST be caught (line 54)
 }
 
 // R2-53-P1-5: struct pattern in `let` and `for` binding RealClock
@@ -1981,10 +1981,10 @@ pub fn r54_range_open_followed_by_block() {
     }
 }
 
-// R2-54-P1-2: HRTB `for<'a>` inside `#[cfg(test)] if` header must NOT eat prod block
-pub fn r54_hrtb_in_if_header(f: fn(&u8) -> bool) {
+// R2-54-P1-2 / R8-55-P1-1: unparenthesized depth-0 HRTB `for<'a>` inside `#[cfg(test)] if` header
+pub fn r54_hrtb_in_if_header(f: fn(&u8) -> bool, g: for<'a> fn(&'a u8) -> bool) {
     #[cfg(test)]
-    if (f as for<'a> fn(&'a u8) -> bool)(&1) {
+    if f as for<'a> fn(&'a u8) -> bool == g {
         let _ = Instant::now();
     }
     let _ = Instant::now(); // MUST be caught (line 27)
@@ -1998,22 +1998,22 @@ pub fn r54_unicode_prefix_kw(αif: bool, αloop: bool) {
     let _ = c_unicode2.now(); // MUST be caught (line 35)
 }
 
-// R2-54-P1-4 & P1-5: match arm with `if check(&{ 1 }) { ... }` and `Caller {}` call
+// R2-54-P1-4 & P1-5 / R8-55-P1-2: depth-0 inner block in `if` arm (no comma) and `Caller {}` call
 pub fn r54_match_arms(flag: bool, x: i32) {
     let c_arm_if = match x {
-        1 => if check(&{ 1 }) { FakeClock } else { FakeClock },
+        1 => if !{ false } { FakeClock } else { FakeClock }
         2 => RealClock,
         _ => FakeClock,
     };
     let _ = c_arm_if.now(); // MUST be caught (line 45)
     for c_for_arm in match flag {
-        true => if check(&{ 1 }) { [FakeClock] } else { [FakeClock] },
+        true => if !{ false } { [FakeClock] } else { [FakeClock] }
         false => [RealClock],
     } {
         let _ = c_for_arm.now(); // MUST be caught (line 50)
     }
     match RealClock {
-        _ if false => Caller {}.call(1),
+        _ if false => if !{ false } { () } else { () }
         c_after_struct_call => {
             let _ = c_after_struct_call.now(); // MUST be caught (line 55)
         }
@@ -2090,16 +2090,20 @@ pub fn r54_sc_checks(
     a: i32,
     b: i32,
 ) -> String {
-    // R3-54-P1-1: match arm with `if check(&{ 1 }) { ... }` then next arm pattern MUST NOT FP
+    // R3-54-P1-1 / R8-55-P1-2: depth-0 inner block in comma-less `if` arm then next arm pattern MUST NOT FP
     match inv {
-        _ if a == 0 => if check(&{ 1 }) { () } else { () },
+        _ if a == 0 => if !{ false } { () } else { () }
         SafetyInvariant { citation, .. } => { let _ = citation; }
     }
-    // R3-54-P1-1: match arm with `Caller {}` call then next arm pattern MUST NOT FP
-    match inv {
-        _ if a == 1 => Caller {}.do_it(1),
-        SafetyInvariant { citation, .. } => { let _ = citation; }
-    }
+    // R3-54-P1-1 / R8-55-P1-2: shorthand inside arm body after depth-0 header block MUST be caught
+    let _sh = match a {
+        0 => if !{ false } {
+            SafetyInvariant { source: SafetySource::Manual, citation }
+        } else {
+            SafetyInvariant { source: SafetySource::Manual, citation: "SPEC-1".to_string() }
+        }
+        _ => SafetyInvariant { source: SafetySource::Manual, citation: "SPEC-2".to_string() },
+    };
     // R3-54-P1-2: `.citation.clone_from(...)` MUST be caught
     inv.citation.clone_from(&citation);
     // R3-54-P1-3: `(if a == b { inv } else { inv2 }.citation).truncate(4)` MUST be caught
@@ -2139,10 +2143,261 @@ pub fn r54_sc_checks(
         "R3-54-P1-3: missing &mut if-receiver violation: {:?}",
         sc_rep.violations
     );
+    assert!(
+        sc_rep
+            .violations
+            .iter()
+            .any(|v| v.contains("non-literal field-init shorthand")),
+        "R3-54-P1-1 / R8-55-P1-2: missing shorthand violation in arm body: {:?}",
+        sc_rep.violations
+    );
+    assert_eq!(
+        sc_rep.violations.len(),
+        4,
+        "expected exactly 4 safety contract violations (no FPs from R3-54-P1-1/P2-1/P2-2), got: {:?}",
+        sc_rep.violations
+    );
+}
+
+#[test]
+fn round55_clock_and_safety_contract_regressions() {
+    let tmp = TempDir::new().expect("tempdir");
+    for rel in [
+        "crates/ucc-core/src/lib.rs",
+        "crates/ucc-contracts/src/lib.rs",
+        "crates/ucc-daemon-core/src/lib.rs",
+        "crates/uccd/src/lib.rs",
+        "crates/ucc-dbus/src/lib.rs",
+        "crates/ucc-lighting/src/lib.rs",
+    ] {
+        write_file(
+            tmp.path(),
+            rel,
+            "pub fn ok() {}
+",
+        );
+    }
+    write_file(
+        tmp.path(),
+        "crates/ucc-hardware/src/r55.rs",
+        r#"
+use std::time::Instant;
+trait Clock { fn now(&self); }
+struct RealClock;
+struct FakeClock;
+impl Clock for RealClock { fn now(&self) {} }
+impl Clock for FakeClock { fn now(&self) {} }
+struct S { a: i32 }
+fn noop() {}
+
+// R2-55-P1-1: comma-less block arm followed by `-1 =>` and `&&ref c =>`
+pub fn r55_neg_and_ref_arms(x: i32, cond: bool, fake: &dyn Clock) {
+    let c_neg: &dyn Clock = match x {
+        0 => { fake }
+        -1 => &RealClock,
+        _ => fake,
+    };
+    let _ = c_neg.now();
+    match &&RealClock {
+        &&_ if cond => { noop() }
+        &&ref c_ref => { let _ = c_ref.now(); }
+    }
+}
+
+// R2-55-P1-2: `as` cast inside `if`/`match` header must NOT truncate header
+pub fn r55_as_in_headers(x: u16) {
+    let c_if_as = if x as u8 == 0 { RealClock } else { RealClock };
+    let _ = c_if_as.now();
+    let c_match_as = match x as u8 {
+        0 => RealClock,
+        _ => RealClock,
+    };
+    let _ = c_match_as.now();
+}
+
+// R2-55-P1-3: non-ASCII keyword-prefixed idents `ifα` / `whereα` must NOT leak `#[cfg(test)]`
+pub fn r55_unicode_kw_right_boundary(ifα: bool, whereα: i32) {
+    #[cfg(test)]
+    if ifα {
+        let _ = Instant::now();
+    }
+    let _ = Instant::now(); // MUST be caught (line 42)
+    let _ = (
+        #[cfg(test)]
+        whereα,
+        Instant::now(), // MUST be caught (line 46)
+    );
+}
+
+// R2-55-P2-1 & P2-2: Unicode/raw block labels and `for S { a: _ } in ...` arm
+pub fn r55_labels_and_for_pat_arms(cond: bool) {
+    match RealClock {
+        _ if cond => 'α: { noop() }
+        c_uni_lbl => { let _ = c_uni_lbl.now(); }
+    }
+    match RealClock {
+        _ if cond => 'r#loop: { noop() }
+        c_raw_lbl => { let _ = c_raw_lbl.now(); }
+    }
+    match RealClock {
+        _ if cond => for S { a: _ } in [S { a: 1 }] {}
+        c_for_pat => { let _ = c_for_pat.now(); }
+    }
+}
+
+// R2-55-P2-3: comment between `for` and `<'a>` in HRTB
+pub fn r55_hrtb_comment(g: for<'a> fn(&'a u8)) {
+    #[cfg(test)]
+    match g as for /* c */ <'a> fn(&'a u8) {
+        _ => { let _ = Instant::now(); }
+    }
+    let _ = Instant::now(); // MUST be caught (line 72)
+}
+
+// R2-55-P2-4: `const { ... }`, `unsafe { ... }`, and `'a: { ... }` blocks
+pub fn r55_block_modifiers() {
+    let c_const = const { RealClock };
+    let _ = c_const.now();
+    let c_unsafe = unsafe { RealClock };
+    let _ = c_unsafe.now();
+    let c_labeled = 'a: { RealClock };
+    let _ = c_labeled.now();
+}
+"#,
+    );
+    let rep = check_clock_hygiene(tmp.path());
+    assert!(rep.error.is_none(), "unexpected error: {:?}", rep.error);
+    assert!(!rep.passed, "expected Round 55 clock hygiene violations");
+    for expected in [
+        "c_neg.now()",
+        "c_ref.now()",
+        "c_if_as.now()",
+        "c_match_as.now()",
+        "c_uni_lbl.now()",
+        "c_raw_lbl.now()",
+        "c_for_pat.now()",
+        "c_const.now()",
+        "c_unsafe.now()",
+        "c_labeled.now()",
+    ] {
+        assert!(
+            rep.violations.iter().any(|v| v.snippet.contains(expected)),
+            "missing Round 55 violation `{expected}`, got: {:?}",
+            rep.violations
+        );
+    }
+    let instant_now_lines: Vec<usize> = rep
+        .violations
+        .iter()
+        .filter(|v| v.snippet.contains("Instant::now()"))
+        .map(|v| v.line)
+        .collect();
+    assert_eq!(
+        instant_now_lines,
+        vec![42, 46, 72],
+        "expected Instant::now() ONLY on prod lines 42, 46, 72: {:?}",
+        rep.violations
+    );
+
+    // R3-55-P1-1..P1-4, P2-1..P2-2: safety contract citations
+    let sc_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        sc_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"
+pub enum SafetySource { Manual }
+#[derive(PartialEq, Eq)]
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: String }
+pub struct S { pub a: usize }
+pub trait HasConst { const C: SafetyInvariant; }
+pub struct Holder;
+
+// R3-55-P1-1: `if a == b { citation }`, `if a > b { citation }`, `if let Some(_) = opt { citation }` MUST NOT FP
+pub fn r55_no_fp_if_blocks(a: usize, b: usize, opt: Option<u8>, citation: &'static str) -> &'static str {
+    let _1 = if a == b { citation } else { "SPEC-1" };
+    let _2 = if a > b { citation } else { "SPEC-2" };
+    if let Some(_) = opt { citation } else { "SPEC-3" }
+}
+
+// R3-55-P1-2: struct-literal shorthand inside a `match` arm guard MUST be caught
+pub fn r55_fn_match_guard(inv: &SafetyInvariant, citation: String) -> bool {
+    match inv {
+        _ if SafetyInvariant { source: SafetySource::Manual, citation } == *inv => true,
+        _ => false,
+    }
+}
+
+// R3-55-P1-3: `&mut if let &mut true = flag` MUST be caught; `&match &mut *x` MUST NOT FP
+pub fn r55_mut_header_checks<'a>(
+    flag: &mut bool,
+    x: &mut u8,
+    a: &'a mut SafetyInvariant,
+    b: &'a mut SafetyInvariant,
+    ro: &'a SafetyInvariant,
+) -> (&'a mut String, &'a String) {
+    let m = &mut if let &mut true = flag { a } else { b }.citation;
+    let r = &match &mut *x { _ => ro }.citation;
+    (m, r)
+}
+
+// R3-55-P1-4: `for S { a } in ...` arm shorthand MUST be caught; next arm pattern MUST NOT FP
+pub fn r55_for_arm_checks(x: u8, inv: SafetyInvariant, flag: bool, citation: String) {
+    match x {
+        0 => for S { a } in make(SafetyInvariant { source: SafetySource::Manual, citation }) {
+            let _ = a;
+        }
+        _ => {}
+    }
+    match inv {
+        SafetyInvariant { citation: "a", .. } => for S { a } in if flag { [S { a: 1 }] } else { [S { a: 2 }] } {
+            let _ = a;
+        }
+        SafetyInvariant { citation, .. } => { let _ = citation; }
+    }
+}
+
+// R3-55-P2-1: UFCS `<Holder as HasConst>::C` after comma-less block arm MUST NOT FP
+pub fn r55_ufcs_arm_no_fp(inv: SafetyInvariant) {
+    match inv {
+        SafetyInvariant { citation: "a", .. } => { let _ = 1; }
+        <Holder as HasConst>::C => { let _ = 2; }
+        SafetyInvariant { citation, .. } => { let _ = citation; }
+    }
+}
+
+// R3-55-P2-2: tuple/array/tuple-struct closure parameter patterns MUST NOT FP
+pub fn r55_closure_tuple_pat_no_fp() {
+    let _f = |(SafetyInvariant { citation, .. },): (SafetyInvariant,)| {
+        let _ = citation;
+    };
+}
+"#,
+    );
+    let sc_rep = check_safety_contract_citations(sc_tmp.path());
+    assert!(
+        sc_rep.error.is_none(),
+        "unexpected sc error: {:?}",
+        sc_rep.error
+    );
+    assert!(
+        !sc_rep.passed,
+        "expected Round 55 safety contract violations"
+    );
+    // Expected exactly 3 violations:
+    // 1. r55_fn_match_guard (line 19): non-literal field-init shorthand
+    // 2. r55_mut_header_checks (line 32): `&mut if let &mut true`
+    // 3. r55_for_arm_checks (line 40): shorthand inside `for` iterator
     assert_eq!(
         sc_rep.violations.len(),
         3,
-        "expected exactly 3 safety contract violations (no FPs from R3-54-P1-1/P2-1/P2-2), got: {:?}",
+        "expected exactly 3 Round 55 safety contract violations (no FPs, no FNs): {:?}",
         sc_rep.violations
     );
+    for expected_line in [":19:", ":32:", ":40:"] {
+        assert!(
+            sc_rep.violations.iter().any(|v| v.contains(expected_line)),
+            "missing Round 55 safety contract violation at `{expected_line}`, got: {:?}",
+            sc_rep.violations
+        );
+    }
 }

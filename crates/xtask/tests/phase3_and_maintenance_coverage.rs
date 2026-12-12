@@ -2547,12 +2547,13 @@ mod huge_from_brace_macro;
     )
     .unwrap();
 
-    // R8-54-P2-2: non-tautological check that opening-line trailing spaces in multiline TOML
-    // strings are preserved (triggering the trailing-whitespace violation on `id`).
+    // R8-54-P2-2 / R8-55-P2-1: non-tautological check that opening-line spaces before `\n`
+    // in multiline TOML strings are NOT trimmed (if trimmed, `"""\nREQ-R54-WS"""` would strip
+    // the immediate newline and produce clean `REQ-R54-WS` with zero violation).
     fs::create_dir_all(root.join("docs/architecture")).unwrap();
     let mut trace_toml = String::from(concat!(
         "[[requirement]]\n",
-        "id = \"\"\"REQ-R54-WS   \n\"\"\"\n",
+        "id = \"\"\"   \nREQ-R54-WS\"\"\"\n",
         "component = \"uccd\"\n",
         "release = \"1.2.0\"\n",
         "acceptance_tests = [\"t_1\"]\n",
@@ -2569,9 +2570,8 @@ mod huge_from_brace_macro;
     )
     .unwrap();
 
-    // R4-54-P3-1 & R4-54-P3-2 in tools/clippy.toml:
-    // `\u+048` must NOT decode as `H` (so HashMap is NOT recognized as banned),
-    // and unterminated `"""std::collections::HashSet"` must NOT parse as valid string.
+    // R4-54-P3-1 / R8-55-P1-3: isolate `\u+048` in its own valid array with HashSet valid,
+    // so `parse_toml_string_literal` + `decode_toml_basic_escapes` are genuinely exercised.
     fs::create_dir_all(root.join("tools/sample-tool/src")).unwrap();
     fs::write(
         root.join("tools/sample-tool/src/lib.rs"),
@@ -2593,9 +2593,7 @@ mod huge_from_brace_macro;
         concat!(
             "disallowed-types = [\n",
             "  \"std::collections::\\u+048ashMap\",\n",
-            "  \"\"\"std::collections::HashSet\",\n",
-            "  \"std::collections::hash_map::RandomState\",\n",
-            "  \"std::collections::hash_map::DefaultHasher\",\n",
+            "  \"std::collections::HashSet\",\n",
             "]\n",
         ),
     )
@@ -2633,13 +2631,135 @@ mod huge_from_brace_macro;
                 .tools_workspace_hygiene
                 .violations
                 .iter()
-                .any(|v| v.contains("HashMap"))
-            && rep
+                .any(|v| v.contains("HashMap")),
+        "R4-54-P3-1: signed \\u+048 escape must NOT decode as HashMap: {:?}",
+        rep.tools_workspace_hygiene.violations
+    );
+
+    // R4-54-P3-2 / R8-55-P1-3: isolate unterminated `"""std::collections::HashSet"` via
+    // `[[disallowed-types]]` so `parse_toml_string_literal` is invoked directly with HashMap valid.
+    fs::write(
+        root.join("tools/clippy.toml"),
+        concat!(
+            "[[disallowed-types]]\n",
+            "path = \"std::collections::HashMap\"\n",
+            "[[disallowed-types]]\n",
+            "path = \"\"\"std::collections::HashSet\"\n",
+        ),
+    )
+    .unwrap();
+    let rep2 = run_phase3_check(root);
+    assert!(
+        !rep2.tools_workspace_hygiene.passed
+            && rep2
                 .tools_workspace_hygiene
                 .violations
                 .iter()
                 .any(|v| v.contains("HashSet")),
-        "R4-54-P3-1/P3-2: signed \\u+048 escape and unterminated triple-quote must be rejected: {:?}",
+        "R4-54-P3-2: unterminated triple-quote must be rejected by parse_toml_string_literal: {:?}",
+        rep2.tools_workspace_hygiene.violations
+    );
+}
+
+#[test]
+fn round55_phase3_toml_v1_and_escape_regressions() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // R4-55-P2-1: `release = """1.2.0"""`, `'''1.2.0'''`, and `"\u0031.2.0"` must all be
+    // recognized as v1.2.0 in both `check_requirements_traceability_content` and `run_wiring_check`.
+    fs::create_dir_all(root.join("docs/architecture")).unwrap();
+    let mut trace_toml = String::from(concat!(
+        "[[requirement]]\n",
+        "id = \"REQ-R55-001\"\n",
+        "component = \"uccd\"\n",
+        "release = \"\"\"1.2.0\"\"\"\n",
+        "status = \"open\"\n",
+        "acceptance_tests = [\"t_1\"]\n",
+        "evidence = [\"e_1\"]\n",
+        "[[requirement]]\n",
+        "id = '''REQ-R55-002'''\n",
+        "component = \"uccd\"\n",
+        "release = '''1.2.0'''\n",
+        "status = \"implemented\"\n",
+        "acceptance_tests = [\"t_2\"]\n",
+        "evidence = [\"e_2\"]\n",
+        "[[requirement]]\n",
+        "id = \"REQ-R55-003\"\n",
+        "component = \"uccd\"\n",
+        "release = \"\\u0031.2.0\"\n",
+        "status = \"implemented\"\n",
+        "acceptance_tests = [\"t_3\"]\n",
+        "evidence = [\"e_3\"]\n",
+    ));
+    for idx in 4..=47 {
+        trace_toml.push_str(&format!(
+            "[[requirement]]\nid = \"REQ-R55-{idx:03}\"\ncomponent = \"uccd\"\nrelease = \"1.2.0\"\nstatus = \"implemented\"\nacceptance_tests = [\"t_{idx}\"]\nevidence = [\"e_{idx}\"]\n"
+        ));
+    }
+    fs::write(
+        root.join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml"),
+        trace_toml,
+    )
+    .unwrap();
+
+    // R4-55-P2-1 + R4-55-P3-1 in tools/clippy.toml:
+    // valid multiline/escaped `path = """std::collections::HashMap"""` passes,
+    // while escaped-quote unterminated `"std::collections::HashSet\"` is rejected.
+    fs::create_dir_all(root.join("tools/sample-tool/src")).unwrap();
+    fs::write(
+        root.join("tools/sample-tool/src/lib.rs"),
+        "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\npub fn ok() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/sample-tool/Cargo.toml"),
+        "[package]\nname = \"sample-tool\"\nversion = \"1.2.0\"\n[lints]\nworkspace = true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/Cargo.toml"),
+        "[workspace]\nmembers = [\"sample-tool\"]\n[workspace.lints.clippy]\ndisallowed_types = { level = \"\\u0064eny\", priority = 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/clippy.toml"),
+        concat!(
+            "[[disallowed-types]]\n",
+            "path = \"\"\"std::collections::HashMap\"\"\"\n",
+            "[[disallowed-types]]\n",
+            "path = \"std::collections::HashSet\\\"\n",
+        ),
+    )
+    .unwrap();
+
+    let rep = run_phase3_check(root);
+    assert!(
+        rep.requirements_traceability_present.passed,
+        "R4-55-P2-1: valid multiline/escaped v1.2.0 traceability entries must pass: {:?}",
+        rep.requirements_traceability_present.violations
+    );
+    assert!(
+        !rep.tools_workspace_hygiene.passed
+            && rep
+                .tools_workspace_hygiene
+                .violations
+                .iter()
+                .any(|v| v.contains("HashSet"))
+            && !rep
+                .tools_workspace_hygiene
+                .violations
+                .iter()
+                .any(|v| v.contains("disallowed_types")),
+        "R4-55-P2-1/P3-1: escaped level=deny must pass, escaped-quote unterminated HashSet must fail: {:?}",
         rep.tools_workspace_hygiene.violations
+    );
+
+    // Verify `run_wiring_check` catches the `open` v1.2.0 requirement with `release = """1.2.0"""`.
+    let wiring = run_wiring_check(root);
+    assert!(
+        wiring.traceability_v1_2_0.open >= 1,
+        "R4-55-P2-1: open v1.2.0 requirement with triple-quoted release must be counted: {:?}",
+        wiring.traceability_v1_2_0
     );
 }

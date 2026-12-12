@@ -84,17 +84,22 @@ MAX_QMP_BUF_BYTES = 1024 * 1024
 MAX_QMP_MESSAGES = 1000
 
 
-def _open_regular_file_nonblock(path: pathlib.Path, *, label: str = "file"):
+def _open_regular_file_nonblock(
+    path: pathlib.Path, *, label: str = "file", nofollow: bool = False
+):
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if nofollow and hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     fd = os.open(str(path), flags)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise RuntimeError(f"{label} {path} is not a regular file")
+        fh = os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
         raise
-    return os.fdopen(fd, "rb"), st
+    return fh, st
 
 
 def _escape_qemu_opt(value: str) -> str:
@@ -1199,21 +1204,23 @@ def _open_parent_dir_nofollow(parent: pathlib.Path) -> int:
             if not part or part == ".":
                 continue
             try:
-                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-            except FileNotFoundError:
                 try:
-                    os.mkdir(part, 0o755, dir_fd=cur_fd)
-                except FileExistsError:
-                    pass
-                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=cur_fd)
+                    except FileExistsError:
+                        pass
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise RuntimeError(
                         f"refusing to write report through symlink path component: {part}"
                     ) from exc
                 raise
-            os.close(cur_fd)
+            old_fd = cur_fd
             cur_fd = next_fd
+            os.close(old_fd)
         return cur_fd
     except BaseException:
         os.close(cur_fd)
@@ -1293,7 +1300,9 @@ def resolve_wmi_module_path(
         dep_file = root / "modules.dep"
         if _contained_file(dep_file, root_real):
             try:
-                dep_raw = _read_file_bytes_bounded(dep_file, MAX_MODULES_DEP_BYTES, label="modules.dep")
+                dep_raw = _read_file_bytes_bounded(
+                    dep_file, MAX_MODULES_DEP_BYTES, label="modules.dep", nofollow=True
+                )
                 for line in dep_raw.decode("utf-8", errors="ignore").splitlines():
                     mod_rel = line.split(":", 1)[0].strip()
                     mod_posix = pathlib.PurePosixPath(mod_rel)
@@ -1328,8 +1337,10 @@ MAX_MODULES_DEP_BYTES = 16 * 1024 * 1024
 MAX_KERNEL_MODULE_BYTES = 32 * 1024 * 1024
 
 
-def _read_file_bytes_bounded(path: pathlib.Path, max_bytes: int, *, label: str) -> bytes:
-    fh, st = _open_regular_file_nonblock(path, label=label)
+def _read_file_bytes_bounded(
+    path: pathlib.Path, max_bytes: int, *, label: str, nofollow: bool = False
+) -> bytes:
+    fh, st = _open_regular_file_nonblock(path, label=label, nofollow=nofollow)
     with fh:
         if st.st_size > max_bytes:
             raise RuntimeError(f"{label} {path} exceeds {max_bytes}-byte safety bound")
@@ -1458,7 +1469,9 @@ def _decompress_cmd_bounded(
 def decompress_kernel_module(mod_path: pathlib.Path) -> bytes:
     """Read and decompress a kernel module (.zst, .xz, .gz, or raw .ko) with size bounds."""
     # Read compressed/raw input once with O_NONBLOCK + S_ISREG + size bound to avoid TOCTOU.
-    raw = _read_file_bytes_bounded(mod_path, MAX_KERNEL_MODULE_BYTES, label="kernel module")
+    raw = _read_file_bytes_bounded(
+        mod_path, MAX_KERNEL_MODULE_BYTES, label="kernel module", nofollow=True
+    )
     if mod_path.suffix == ".zst":
         return _decompress_cmd_bounded(["zstd", "-dc"], mod_path, input_bytes=raw)
     if mod_path.suffix == ".xz":

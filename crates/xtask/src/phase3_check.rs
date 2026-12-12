@@ -21,9 +21,9 @@ use serde::Serialize;
 use crate::arch_check::{
     self, check_dir_not_symlink, check_file_not_symlink, check_path_no_symlinks,
     collect_all_rs_files, combine_multiline_toml_statements, expand_workspace_member_pattern,
-    load_workspace_inventory, parse_toml_string_field, preprocess_rust_source,
-    run_semantic_clippy_check, run_semantic_clippy_check_with_preloaded_inventory,
-    split_once_outside_quotes, split_toml_key_segments, WorkspaceInventory,
+    load_workspace_inventory, preprocess_rust_source, run_semantic_clippy_check,
+    run_semantic_clippy_check_with_preloaded_inventory, split_once_outside_quotes,
+    split_toml_key_segments, WorkspaceInventory,
 };
 
 const MAX_DAEMON_CORE_NON_TEST_LOC: usize = 800;
@@ -1893,9 +1893,9 @@ fn parse_traceability_v1_2_0(content: &str) -> TraceabilityReleaseSummary {
         if !in_req || in_requirement_subtable {
             continue;
         }
-        if let Some(v) = parse_toml_string_field(&stmt, "release") {
+        if let Some(v) = parse_toml_string_field_full(&stmt, "release") {
             cur_release = Some(v);
-        } else if let Some(v) = parse_toml_string_field(&stmt, "status") {
+        } else if let Some(v) = parse_toml_string_field_full(&stmt, "status") {
             cur_status = Some(v);
         }
     }
@@ -2685,7 +2685,7 @@ fn toml_lint_value_is_deny(rhs: &str) -> bool {
         return split_toml_top_level_commas(inline_body)
             .into_iter()
             .any(|field| {
-                parse_toml_string_field(field.trim(), "level")
+                parse_toml_string_field_full(field.trim(), "level")
                     .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid"))
             });
     }
@@ -3627,6 +3627,9 @@ fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
 
 fn parse_toml_string_literal(raw: &str) -> Option<String> {
     let val = raw.trim();
+    if val.is_empty() || skip_toml_string(val.as_bytes(), 0) != Some(val.len()) {
+        return None;
+    }
     if val.starts_with("\"\"\"") {
         let mut inner = val
             .strip_prefix("\"\"\"")
@@ -3655,6 +3658,16 @@ fn parse_toml_string_literal(raw: &str) -> Option<String> {
         val.strip_prefix('\'')
             .and_then(|s| s.strip_suffix('\''))
             .map(ToString::to_string)
+    }
+}
+
+fn parse_toml_string_field_full(stmt: &str, key: &str) -> Option<String> {
+    let (lhs, val) = split_once_outside_quotes(stmt, '=')?;
+    let segs = split_toml_key_segments(lhs);
+    if segs.len() == 1 && segs[0] == key {
+        parse_toml_string_literal(val)
+    } else {
+        None
     }
 }
 
@@ -3701,7 +3714,7 @@ fn parse_disallowed_type_paths(raw: &str) -> Vec<String> {
             paths.push(s);
         } else if let Some(table_body) = item.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
             for kv in split_toml_top_level_commas(table_body) {
-                if let Some(path_val) = parse_toml_string_field(kv.trim(), "path") {
+                if let Some(path_val) = parse_toml_string_field_full(kv.trim(), "path") {
                     paths.push(path_val);
                 }
             }
@@ -3746,7 +3759,7 @@ fn check_tools_clippy_toml(tools_dir: &Path, violations: &mut Vec<String>) {
             continue;
         }
         if in_disallowed_types_array {
-            if let Some(item) = parse_toml_string_field(&stmt, "path") {
+            if let Some(item) = parse_toml_string_field_full(&stmt, "path") {
                 if item == "std::collections::HashMap" {
                     has_hashmap = true;
                 }
@@ -4671,11 +4684,11 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
         let Some(entry) = current.as_mut() else {
             continue;
         };
-        if let Some(v) = parse_toml_string_field(&stmt, "id") {
+        if let Some(v) = parse_toml_string_field_full(&stmt, "id") {
             entry.id = Some(v);
-        } else if let Some(v) = parse_toml_string_field(&stmt, "component") {
+        } else if let Some(v) = parse_toml_string_field_full(&stmt, "component") {
             entry.component = Some(v);
-        } else if let Some(v) = parse_toml_string_field(&stmt, "release") {
+        } else if let Some(v) = parse_toml_string_field_full(&stmt, "release") {
             entry.release = Some(v);
         } else if let Some((lhs, val)) = split_once_outside_quotes(&stmt, '=') {
             let lhs_segs = split_toml_key_segments(lhs);

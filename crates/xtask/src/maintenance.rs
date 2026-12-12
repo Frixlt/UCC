@@ -3512,6 +3512,7 @@ impl<'a> JsonScanner<'a> {
                             .bytes
                             .get(self.pos + 1..self.pos + 5)
                             .and_then(|s| std::str::from_utf8(s).ok())
+                            .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
                             .ok_or("Invalid unicode escape in JSON string")?;
                         let code = u32::from_str_radix(hex, 16)
                             .map_err(|_| "Invalid hex unicode escape in JSON".to_string())?;
@@ -3523,6 +3524,7 @@ impl<'a> JsonScanner<'a> {
                                 .bytes
                                 .get(self.pos + 7..self.pos + 11)
                                 .and_then(|s| std::str::from_utf8(s).ok())
+                                .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
                                 .ok_or("Invalid unicode escape in JSON string")?;
                             let low = u32::from_str_radix(low_hex, 16)
                                 .map_err(|_| "Invalid hex unicode escape in JSON".to_string())?;

@@ -1067,41 +1067,84 @@ class CausalVmRestoreTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             sock_path = pathlib.Path(td) / "qmp.sock"
-            unix_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            unix_srv.bind(str(sock_path))
-            unix_srv.listen(1)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unix_srv:
+                unix_srv.bind(str(sock_path))
+                unix_srv.listen(1)
 
-            def _server():
-                conn, _ = unix_srv.accept()
-                try:
-                    conn.sendall(b'{"QMP": {"version": {}}}\n')
-                    _ = conn.recv(4096)
-                    conn.sendall(b'{"return": {}}\n')
-                    # Send unterminated trailing frame without newline and close
-                    conn.sendall(b'{"event": "SUSPEND"')
-                finally:
-                    conn.close()
-                    unix_srv.close()
+                def _server():
+                    conn, _ = unix_srv.accept()
+                    with conn:
+                        conn.sendall(b'{"QMP": {"version": {}}}\n')
+                        _ = conn.recv(4096)
+                        conn.sendall(b'{"return": {}}\n')
+                        # Send unterminated trailing frame without newline and close
+                        conn.sendall(b'{"event": "SUSPEND"')
 
-            t = threading.Thread(target=_server, daemon=True)
-            t.start()
-            stop_ev = threading.Event()
-            qmp_state = {
-                "connected": False,
-                "suspended": False,
-                "wakeup_sent": False,
-                "error": None,
-            }
-            RUNNER.qmp_suspend_wakeup_watcher(
-                qmp_sock=sock_path,
-                stop_ev=stop_ev,
-                qmp_state=qmp_state,
-                state_lock=threading.Lock(),
-                connect_timeout_s=2.0,
-            )
-            t.join(timeout=2.0)
+                t = threading.Thread(target=_server, daemon=True)
+                t.start()
+                stop_ev = threading.Event()
+                qmp_state = {
+                    "connected": False,
+                    "suspended": False,
+                    "wakeup_sent": False,
+                    "error": None,
+                }
+                RUNNER.qmp_suspend_wakeup_watcher(
+                    qmp_sock=sock_path,
+                    stop_ev=stop_ev,
+                    qmp_state=qmp_state,
+                    state_lock=threading.Lock(),
+                    connect_timeout_s=2.0,
+                )
+                t.join(timeout=2.0)
             self.assertIsNotNone(qmp_state["error"])
             self.assertIn("unterminated", qmp_state["error"].lower())
+
+    def test_open_parent_dir_nofollow_nested_mkdir_and_symlink_race(self):
+        """R8-55-P3-1 / R9-55-P3-1 / R9-55-P3-2 / R9-55-P3-3 coverage."""
+        import os
+        import unittest.mock
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            # 1. Nested missing directories are created via dir_fd
+            nested_report = base / "a" / "b" / "report.json"
+            RUNNER._write_report_atomic(nested_report, '{"nested": true}')
+            self.assertEqual(nested_report.read_text(encoding="utf-8"), '{"nested": true}')
+
+            # 2. Direct O_NOFOLLOW rejection on symlink component
+            outside = base / "outside"
+            outside.mkdir()
+            link_dir = base / "link_dir"
+            link_dir.symlink_to(outside)
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                RUNNER._open_parent_dir_nofollow(link_dir)
+
+            # 3. Race between FileNotFoundError and os.mkdir where another actor plants a symlink
+            real_mkdir = os.mkdir
+
+            def _raced_mkdir(path, mode=0o777, *, dir_fd=None):
+                if path == "race_dir":
+                    os.symlink(str(outside), "race_dir", dir_fd=dir_fd)
+                    raise FileExistsError()
+                return real_mkdir(path, mode, dir_fd=dir_fd)
+
+            with unittest.mock.patch.object(RUNNER.os, "mkdir", side_effect=_raced_mkdir):
+                with self.assertRaisesRegex(RuntimeError, "symlink"):
+                    RUNNER._open_parent_dir_nofollow(base / "race_dir")
+
+            # 4. Invalid report filenames are rejected
+            for bad in (pathlib.Path("/"), pathlib.Path("."), pathlib.Path("..")):
+                with self.assertRaises(RuntimeError):
+                    RUNNER._write_report_atomic(bad, "{}")
+
+            # 5. Direct O_NOFOLLOW in decompress_kernel_module rejects symlinked module
+            real_mod = outside / "wmi.ko"
+            real_mod.write_bytes(b"ELF")
+            sym_mod = base / "wmi.ko"
+            sym_mod.symlink_to(real_mod)
+            with self.assertRaises(OSError):
+                RUNNER.decompress_kernel_module(sym_mod)
 
 
 if __name__ == "__main__":

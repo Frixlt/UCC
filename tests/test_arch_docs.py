@@ -8426,5 +8426,32 @@ class TestBoundedAndNofollowIo(unittest.TestCase):
                 self.assertEqual(fifo_sha_ctx.exception.errno, errno.EINVAL)
 
 
+    def test_round55_check_repo_consistency_rejects_dangling_symlink(self) -> None:
+        """R6-55-P3-1: dangling symlink at README.md must fail closed in check_repo_consistency."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            for rel in (
+                check_arch_docs.PLAN_REL,
+                check_arch_docs.M16_REL,
+                check_arch_docs.MIGRATION_REL,
+                check_arch_docs.AGENTS_REL,
+                check_arch_docs.TRACEABILITY_REL,
+                "docs/architecture/ARCHITECTURE_CONTRACTS.md",
+                "docs/architecture/FINAL_ROADMAP.md",
+                "docs/architecture/CONSISTENCY_AUDIT_REGISTRY.md",
+                "docs/architecture/TARGET_ARCHITECTURE.md",
+                "docs/architecture/FEASIBILITY_AND_PROOF_MATRIX.md",
+                "docs/architecture/TECHNOLOGY_DECISIONS.md",
+            ):
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# stub\n", encoding="utf-8")
+            (repo / "README.md").symlink_to(repo / "nonexistent_target.md")
+            errors = check_arch_docs.check_repo_consistency(repo)
+            self.assertTrue(
+                any("README.md" in e and ("symlink" in e.lower() or "unable to read" in e.lower() or "eloop" in e.lower() or "too many levels" in e.lower()) for e in errors),
+                f"expected dangling symlink error for README.md, got: {errors}",
+            )
+
 if __name__ == "__main__":
     unittest.main()
