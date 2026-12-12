@@ -4918,7 +4918,7 @@ impl LiveUccdBackend {
                             || self.read_rw(&self.temp_profile_name).is_some()
                             || pre_snap.desired.active_profile_id
                                 != pre_snap.desired.base_profile_id;
-                    if base_changed && has_active_override {
+                    if base_changed && has_active_override && !self.is_tx_journal_blocked() {
                         self.facade.state_store().commit_transition(|st| {
                             st.desired.base_profile_id = next_base.clone();
                             if let Some(live_lease) = self.facade.active_temp_profile_lease_target()

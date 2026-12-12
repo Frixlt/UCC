@@ -2870,9 +2870,14 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     const quint64 wcAutoGen = ++m_wcAutoControlReadGen;
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
       [this, loadGen, wcAutoGen]( std::optional< QVariant > value ) {
-        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value )
+        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value
+             || !m_profileManager || m_currentLoadedProfile != m_profileManager->activeProfileId() )
           return;
-        const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
+        const auto runtimeObj = QJsonDocument::fromJson( value->toString().toUtf8() ).object();
+        const QString runtimeId = runtimeObj["id"].toString();
+        if ( !runtimeId.isEmpty() && runtimeId != m_currentLoadedProfile )
+          return;
+        const auto runtimeFan = runtimeObj["fan"].toObject();
         if ( runtimeFan.contains( "autoControlWC" ) )
         {
           const bool autoControl = runtimeFan["autoControlWC"].toBool( true );
@@ -3546,9 +3551,14 @@ void MainWindow::applyWaterCoolerSupported( bool supported )
     const quint64 wcAutoGen = ++m_wcAutoControlReadGen;
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
       [this, loadGen, wcAutoGen]( std::optional< QVariant > value ) {
-        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value )
+        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value
+             || !m_profileManager || m_currentLoadedProfile != m_profileManager->activeProfileId() )
           return;
-        const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
+        const auto runtimeObj = QJsonDocument::fromJson( value->toString().toUtf8() ).object();
+        const QString runtimeId = runtimeObj["id"].toString();
+        if ( !runtimeId.isEmpty() && runtimeId != m_currentLoadedProfile )
+          return;
+        const auto runtimeFan = runtimeObj["fan"].toObject();
         if ( runtimeFan.contains( "autoControlWC" ) )
         {
           const bool autoControl = runtimeFan["autoControlWC"].toBool( true );

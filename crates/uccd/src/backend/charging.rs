@@ -2469,35 +2469,103 @@ impl LiveUccdBackend {
                     } else {
                         self.write_charging_u8_checked(&start_path, start, false)
                     };
+                    let rollback_pair_respecting_seq =
+                        |check_unchanged_first: bool,
+                         reason: &'static str|
+                         -> (Option<&'static str>, Option<&'static str>) {
+                            let start_sup =
+                                start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
+                            let end_sup = end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
+                            if start_sup && end_sup {
+                                return (None, None);
+                            }
+                            if start_sup != end_sup {
+                                let (rb_path, rb_val, peer_ok) = if !start_sup {
+                                    let cur_end = self
+                                        .sysfs
+                                        .read(&end_path)
+                                        .ok()
+                                        .and_then(|v| v.trim().parse::<u8>().ok());
+                                    (
+                                        &start_path,
+                                        prev_start,
+                                        cur_end.is_some_and(|ce| prev_start < ce),
+                                    )
+                                } else {
+                                    let cur_start = self
+                                        .sysfs
+                                        .read(&start_path)
+                                        .ok()
+                                        .and_then(|v| v.trim().parse::<u8>().ok());
+                                    (
+                                        &end_path,
+                                        prev_end,
+                                        cur_start.is_some_and(|cs| cs < prev_end),
+                                    )
+                                };
+                                let already_at_prev = self
+                                    .sysfs
+                                    .read(rb_path)
+                                    .ok()
+                                    .and_then(|v| v.trim().parse::<u8>().ok())
+                                    == Some(rb_val);
+                                let restored = already_at_prev
+                                    || (peer_ok
+                                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                        && self.write_charging_u8_checked(rb_path, rb_val, true)
+                                        && self
+                                            .sysfs
+                                            .read(rb_path)
+                                            .ok()
+                                            .and_then(|v| v.trim().parse::<u8>().ok())
+                                            == Some(rb_val));
+                                return if restored
+                                    || self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                    || self.cooler_suspending.load(Ordering::SeqCst)
+                                {
+                                    (None, None)
+                                } else {
+                                    (None, Some(reason))
+                                };
+                            }
+                            let unchanged = check_unchanged_first
+                                && self
+                                    .sysfs
+                                    .read(&start_path)
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<u8>().ok())
+                                    == Some(prev_start)
+                                && self
+                                    .sysfs
+                                    .read(&end_path)
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<u8>().ok())
+                                    == Some(prev_end);
+                            let restored = unchanged
+                                || self.restore_charge_pair_hardware(
+                                    &start_path,
+                                    &end_path,
+                                    prev_start,
+                                    prev_end,
+                                    !raise_end_first,
+                                    true,
+                                );
+                            if restored {
+                                (Some(reason), None)
+                            } else {
+                                (None, Some(reason))
+                            }
+                        };
                     if !first_ok {
-                        // W-R3 P2-2 / W3-R3 P2-1: Only mark degraded if hardware is not already at prev_start/prev_end,
-                        // and restore via paired helper so live start/end ordering cannot trigger EINVAL.
-                        let unchanged = self
-                            .sysfs
-                            .read(&start_path)
-                            .ok()
-                            .and_then(|s| s.trim().parse::<u8>().ok())
-                            == Some(prev_start)
-                            && self
-                                .sysfs
-                                .read(&end_path)
-                                .ok()
-                                .and_then(|s| s.trim().parse::<u8>().ok())
-                                == Some(prev_end);
-                        let restored = unchanged
-                            || self.restore_charge_pair_hardware(
-                                &start_path,
-                                &end_path,
-                                prev_start,
-                                prev_end,
-                                !raise_end_first,
-                                true,
-                            );
-                        if restored {
-                            clean_rollback = Some("first charge threshold write failed");
-                        } else {
-                            degraded_rollback = Some("first charge threshold write failed");
-                        }
+                        // W-R3 P2-2 / W3-R3 P2-1 / R17-R4-01: Respect superseding charging_op_seq
+                        // updates before rolling back hardware, and only mark degraded if restore fails.
+                        let (clean, degraded) = rollback_pair_respecting_seq(
+                            true,
+                            "first charge threshold write failed",
+                        );
+                        clean_rollback = clean;
+                        degraded_rollback = degraded;
                         Err(ActionError::retryable(
                             ActionErrorCode::HardwareUnavailable,
                             "first charge threshold write failed",
@@ -2509,19 +2577,12 @@ impl LiveUccdBackend {
                             self.write_charging_u8_checked(&end_path, end, false)
                         };
                         if !second_ok {
-                            let restored = self.restore_charge_pair_hardware(
-                                &start_path,
-                                &end_path,
-                                prev_start,
-                                prev_end,
-                                !raise_end_first,
-                                true,
+                            let (clean, degraded) = rollback_pair_respecting_seq(
+                                false,
+                                "second charge threshold write failed",
                             );
-                            if restored {
-                                clean_rollback = Some("second charge threshold write failed");
-                            } else {
-                                degraded_rollback = Some("second charge threshold write failed");
-                            }
+                            clean_rollback = clean;
+                            degraded_rollback = degraded;
                             Err(ActionError::retryable(
                                 ActionErrorCode::HardwareUnavailable,
                                 "second charge threshold write failed",
@@ -2684,21 +2745,12 @@ impl LiveUccdBackend {
                                     "charge threshold pair superseded by newer update",
                                 ))
                             } else if !persisted {
-                                let restored = self.restore_charge_pair_hardware(
-                                    &start_path,
-                                    &end_path,
-                                    prev_start,
-                                    prev_end,
-                                    !raise_end_first,
-                                    true,
+                                let (clean, degraded) = rollback_pair_respecting_seq(
+                                    false,
+                                    "failed to persist charge threshold pair",
                                 );
-                                if restored {
-                                    clean_rollback =
-                                        Some("failed to persist charge threshold pair");
-                                } else {
-                                    degraded_rollback =
-                                        Some("failed to persist charge threshold pair");
-                                }
+                                clean_rollback = clean;
+                                degraded_rollback = degraded;
                                 Err(ActionError::retryable(
                                     ActionErrorCode::HardwareUnavailable,
                                     "failed to persist charge threshold pair",
