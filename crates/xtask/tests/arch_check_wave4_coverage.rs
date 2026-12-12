@@ -1641,7 +1641,7 @@ pub fn cfg_test_if_let_struct_pat_and_range() {
         let _ = Instant::now();
     }
     #[cfg(test)]
-    for _ in 0..{ 10 } {
+    for _ in 0..({ 10 }) {
         let _ = Instant::now();
     }
 }
@@ -1766,11 +1766,11 @@ fn round53_clock_hygiene_and_safety_contract_regressions() {
 struct RealClock;
 impl RealClock { fn now(&self) {} }
 
-// R2-53-P1-1: #[cfg(test)] for _ in 0.. { ... } and match .. { ... } must NOT bleed into prod
+// R2-53-P1-1 / R8-54-P2-1: valid Rust `0..({ 10 })` and `0.. { ... }` / `match .. { ... }`
 #[cfg(test)]
 pub fn r53_range_open_test() {
     #[cfg(test)]
-    for _ in 0.. {
+    for _ in 0..({ 10 }) {
         let _ = Instant::now();
         break;
     }
@@ -1800,18 +1800,22 @@ pub fn r53_unicode_if_cond(α: bool) {
     let _ = Instant::now(); // MUST be caught (line 36)
 }
 
-// R2-53-P1-3: comparison `>` after turbofish `foo::<u32>() > { ... }` in if header
+// R2-53-P1-3 / R8-54-P1-1: `#[cfg(test)]` + comparison `>` after turbofish exercises header end
 pub fn r53_gt_after_turbofish(a: u32) {
+    #[cfg(test)]
     if foo::<u32>() > { a } {
-        let _ = Instant::now(); // MUST be caught (line 42)
+        let _ = Instant::now();
     }
+    let _ = Instant::now(); // MUST be caught (line 44)
 }
 
-// R2-53-P1-4: nested `if let RealClock {} = ...` struct pattern in outer `if` header
+// R2-53-P1-4 / R8-54-P1-1: `#[cfg(test)]` + nested `if let RealClock {} = ...` exercises header end
 pub fn r53_nested_if_let_struct_pat(cond: bool) {
+    #[cfg(test)]
     if if let RealClock {} = RealClock { cond } else { false } {
-        let _ = Instant::now(); // MUST be caught (line 49)
+        let _ = Instant::now();
     }
+    let _ = Instant::now(); // MUST be caught (line 53)
 }
 
 // R2-53-P1-5: struct pattern in `let` and `for` binding RealClock
@@ -1839,7 +1843,7 @@ pub fn r53_for_match_iter(flag: bool) {
     assert!(rep.error.is_none(), "unexpected error: {:?}", rep.error);
     assert!(!rep.passed, "expected Round 53 clock hygiene violations");
 
-    for line in [20usize, 27, 36, 42, 49] {
+    for line in [20usize, 27, 36, 45, 54] {
         assert!(
             rep.violations
                 .iter()
@@ -1855,6 +1859,26 @@ pub fn r53_for_match_iter(flag: bool) {
             rep.violations
         );
     }
+    // R8-54-P2-1: assert exact violation count (5 Instant::now() + 3 .now() + 6 RealClock mentions = 14)
+    // and that none of the #[cfg(test)]-guarded Instant::now() lines were flagged.
+    let instant_now_lines: Vec<usize> = rep
+        .violations
+        .iter()
+        .filter(|v| v.snippet.contains("Instant::now()"))
+        .map(|v| v.line)
+        .collect();
+    assert_eq!(
+        instant_now_lines,
+        vec![20, 27, 36, 45, 54],
+        "unexpected Instant::now() lines (cfg(test) FP?): {:?}",
+        rep.violations
+    );
+    assert_eq!(
+        rep.violations.len(),
+        14,
+        "expected exactly 14 prod violations (no #[cfg(test)] false positives), got: {:?}",
+        rep.violations
+    );
 
     // R3-53-P1-1..P1-4 & R3-53-P2-1..P2-2: safety contract citations
     let sc_tmp = TempDir::new().expect("tempdir");
@@ -1916,6 +1940,209 @@ pub fn r53_sc_checks(
         sc_rep.violations.len(),
         6,
         "expected exactly 6 Round 53 citation violations (no FPs for R3-53-P2-1/P2-2), got: {:?}",
+        sc_rep.violations
+    );
+}
+
+#[test]
+fn round54_clock_and_safety_contract_regressions() {
+    let tmp = TempDir::new().expect("tempdir");
+    for dir in [
+        "crates/ucc-core/src",
+        "crates/ucc-contracts/src",
+        "crates/ucc-hardware/src",
+        "crates/ucc-daemon-core/src",
+        "crates/uccd/src",
+        "crates/ucc-dbus/src",
+        "crates/ucc-lighting/src",
+    ] {
+        std::fs::create_dir_all(tmp.path().join(dir)).expect("mkdir");
+    }
+    write_file(
+        tmp.path(),
+        "crates/ucc-daemon-core/src/round54_clock.rs",
+        r#"use std::time::Instant;
+struct RealClock;
+impl RealClock { fn now(&self) {} }
+struct FakeClock;
+impl FakeClock { fn now(&self) {} }
+struct Caller;
+impl Caller { fn call(&self, _x: usize) -> [RealClock; 1] { [RealClock] } }
+
+// R2-54-P1-1: #[cfg(test)] for _ in 0.. { ... } followed immediately by `{ prod }`
+pub fn r54_range_open_followed_by_block() {
+    #[cfg(test)]
+    for _ in 0.. {
+        let _ = Instant::now();
+        break;
+    }
+    {
+        let _ = Instant::now(); // MUST be caught (line 17)
+    }
+}
+
+// R2-54-P1-2: HRTB `for<'a>` inside `#[cfg(test)] if` header must NOT eat prod block
+pub fn r54_hrtb_in_if_header(f: fn(&u8) -> bool) {
+    #[cfg(test)]
+    if (f as for<'a> fn(&'a u8) -> bool)(&1) {
+        let _ = Instant::now();
+    }
+    let _ = Instant::now(); // MUST be caught (line 27)
+}
+
+// R2-54-P1-3: non-ASCII prefix `αif` / `αloop` in `if` header must NOT treat `{` as inner block
+pub fn r54_unicode_prefix_kw(αif: bool, αloop: bool) {
+    let c_unicode = if αif { RealClock } else { FakeClock };
+    let _ = c_unicode.now(); // MUST be caught (line 33)
+    let c_unicode2 = if αloop { RealClock } else { FakeClock };
+    let _ = c_unicode2.now(); // MUST be caught (line 35)
+}
+
+// R2-54-P1-4 & P1-5: match arm with `if check(&{ 1 }) { ... }` and `Caller {}` call
+pub fn r54_match_arms(flag: bool, x: i32) {
+    let c_arm_if = match x {
+        1 => if check(&{ 1 }) { FakeClock } else { FakeClock },
+        2 => RealClock,
+        _ => FakeClock,
+    };
+    let _ = c_arm_if.now(); // MUST be caught (line 45)
+    for c_for_arm in match flag {
+        true => if check(&{ 1 }) { [FakeClock] } else { [FakeClock] },
+        false => [RealClock],
+    } {
+        let _ = c_for_arm.now(); // MUST be caught (line 50)
+    }
+    match RealClock {
+        _ if false => Caller {}.call(1),
+        c_after_struct_call => {
+            let _ = c_after_struct_call.now(); // MUST be caught (line 55)
+        }
+    }
+}
+
+// R2-54-P2-2: `if check(&{ RealClock }) { FakeClock } else { FakeClock }` must NOT be flagged
+pub fn r54_if_cond_block_no_fp() {
+    let safe_clk = if check(&{ RealClock }) { FakeClock } else { FakeClock };
+    let _ = safe_clk.now(); // MUST NOT be flagged
+}
+"#,
+    );
+    let rep = check_clock_hygiene(tmp.path());
+    assert!(rep.error.is_none(), "unexpected error: {:?}", rep.error);
+    assert!(!rep.passed, "expected Round 54 clock hygiene violations");
+
+    for line in [17usize, 27] {
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.line == line && v.snippet.contains("Instant::now()")),
+            "missing Instant::now() violation on line {line}, got: {:?}",
+            rep.violations
+        );
+    }
+    for expected in [
+        "c_unicode.now()",
+        "c_unicode2.now()",
+        "c_arm_if.now()",
+        "c_for_arm.now()",
+        "c_after_struct_call.now()",
+    ] {
+        assert!(
+            rep.violations.iter().any(|v| v.snippet.contains(expected)),
+            "missing violation `{expected}`, got: {:?}",
+            rep.violations
+        );
+    }
+    assert!(
+        !rep.violations
+            .iter()
+            .any(|v| v.snippet.contains("safe_clk.now()")),
+        "R2-54-P2-2 false positive on safe_clk.now(): {:?}",
+        rep.violations
+    );
+    let instant_now_lines: Vec<usize> = rep
+        .violations
+        .iter()
+        .filter(|v| v.snippet.contains("Instant::now()"))
+        .map(|v| v.line)
+        .collect();
+    assert_eq!(
+        instant_now_lines,
+        vec![17, 27],
+        "expected Instant::now() ONLY on prod lines 17 and 27: {:?}",
+        rep.violations
+    );
+
+    // R3-54-P1-1..P1-3, P2-1, P2-2: safety contract citations
+    let sc_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        sc_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"
+pub enum SafetySource { Manual }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: String }
+struct Caller;
+
+pub fn r54_sc_checks(
+    mut inv: SafetyInvariant,
+    mut inv2: SafetyInvariant,
+    citation: String,
+    a: i32,
+    b: i32,
+) -> String {
+    // R3-54-P1-1: match arm with `if check(&{ 1 }) { ... }` then next arm pattern MUST NOT FP
+    match inv {
+        _ if a == 0 => if check(&{ 1 }) { () } else { () },
+        SafetyInvariant { citation, .. } => { let _ = citation; }
+    }
+    // R3-54-P1-1: match arm with `Caller {}` call then next arm pattern MUST NOT FP
+    match inv {
+        _ if a == 1 => Caller {}.do_it(1),
+        SafetyInvariant { citation, .. } => { let _ = citation; }
+    }
+    // R3-54-P1-2: `.citation.clone_from(...)` MUST be caught
+    inv.citation.clone_from(&citation);
+    // R3-54-P1-3: `(if a == b { inv } else { inv2 }.citation).truncate(4)` MUST be caught
+    (if a == b { inv } else { inv2 }.citation).truncate(4);
+    // R3-54-P1-3: `&mut if a == b { inv } else { inv2 }.citation` MUST be caught
+    let _m = &mut if a == b { inv } else { inv2 }.citation;
+    // R3-54-P2-1: block `{ citation }` and closure `|SafetyInvariant { citation }: SafetyInvariant|` MUST NOT FP
+    let _f = |SafetyInvariant { citation }: SafetyInvariant| citation;
+    // R3-54-P2-2: `foo::<[u8; 4]>(inv.citation).truncate(4)` MUST NOT FP (call paren, not place expr)
+    foo::<[u8; 4]>(inv.citation).truncate(4);
+    { citation }
+}
+"#,
+    );
+    let sc_rep = check_safety_contract_citations(sc_tmp.path());
+    assert!(
+        sc_rep.error.is_none(),
+        "unexpected sc error: {:?}",
+        sc_rep.error
+    );
+    assert!(
+        !sc_rep.passed,
+        "expected Round 54 safety contract violations"
+    );
+    assert!(
+        sc_rep.violations.iter().any(|v| v.contains("clone_from")),
+        "R3-54-P1-2: missing clone_from violation: {:?}",
+        sc_rep.violations
+    );
+    assert!(
+        sc_rep.violations.iter().any(|v| v.contains("truncate")),
+        "R3-54-P1-3: missing parenthesized if-receiver truncate violation: {:?}",
+        sc_rep.violations
+    );
+    assert!(
+        sc_rep.violations.iter().any(|v| v.contains("&mut")),
+        "R3-54-P1-3: missing &mut if-receiver violation: {:?}",
+        sc_rep.violations
+    );
+    assert_eq!(
+        sc_rep.violations.len(),
+        3,
+        "expected exactly 3 safety contract violations (no FPs from R3-54-P1-1/P2-1/P2-2), got: {:?}",
         sc_rep.violations
     );
 }

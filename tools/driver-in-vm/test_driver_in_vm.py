@@ -1056,7 +1056,7 @@ class CausalVmRestoreTests(unittest.TestCase):
             link_dir.symlink_to(outside)
             target = link_dir / "nested" / "report.json"
             with self.assertRaises(RuntimeError) as ctx:
-                RUNNER._write_report_atomic(target, {"ok": True})
+                RUNNER._write_report_atomic(target, '{"ok": true}')
             self.assertIn("symlink", str(ctx.exception).lower())
             self.assertFalse((outside / "nested").exists())
 

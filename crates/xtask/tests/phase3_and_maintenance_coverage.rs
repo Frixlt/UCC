@@ -2379,15 +2379,20 @@ pub type HiddenTargetLock = std::sync::Mutex<u32>;
     fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
 
     let rep = run_phase3_check(root);
-    // R4-52-P1-1: huge_prod.rs is NOT cfg(test) and must trigger daemon_core_file_loc_limit
+    // R4-52-P1-1 / R8-54-P1-2: both huge_prod.rs and huge_prod2.rs are NOT cfg(test) and must trigger LOC limit
     assert!(
         !rep.daemon_core_file_loc_limit.passed
             && rep
                 .daemon_core_file_loc_limit
                 .violations
                 .iter()
-                .any(|v| v.contains("huge_prod.rs")),
-        "prod mod after #[cfg(test)] foo!(mod inner;); must NOT be excluded: {:?}",
+                .any(|v| v.contains("huge_prod.rs"))
+            && rep
+                .daemon_core_file_loc_limit
+                .violations
+                .iter()
+                .any(|v| v.contains("huge_prod2.rs")),
+        "prod mods after #[cfg(test)] foo!(...) / foo![...] must NOT be excluded: {:?}",
         rep.daemon_core_file_loc_limit
     );
     // R4-52-P2-1 & R4-52-P2-2: no panic on unclosed headers, and both ml_dq and ml_sq aliases caught
@@ -2458,9 +2463,9 @@ fn round53_phase3_inner_cfg_test_in_macro_and_toml10_strings() {
         root.join("tools/clippy.toml"),
         concat!(
             "disallowed-types = [\n",
-            "  { path = \"std::collections::\\u0048ashMap\", reason = \"\"\"use BTreeMap \"\"\"\" },\n",
-            "  '''std::collections::HashSet''',\n",
-            "  \"\"\"std::collections::hash_map::\\U00000052andomState\"\"\",\n",
+            "  { path = \"std::collections::\\u0048ashMap\", reason = \"\"\"use BTreeMap \"\"\"\"\" },\n",
+            "  { path = '''std::collections::HashSet''', reason = '''use BTreeSet '''' },\n",
+            "  { path = \"\"\"std::collections::hash_map::\\U00000052andomState\"\"\", reason = '''no rand ''''' },\n",
             "  \"\"\"std::collections::hash_map::DefaultHasher\"\"\",\n",
             "]\n",
         ),
@@ -2502,5 +2507,139 @@ fn round53_phase3_inner_cfg_test_in_macro_and_toml10_strings() {
         rep.requirements_traceability_present.passed,
         "R4-53-P1-4/P3-1: multiline strings in traceability arrays must pass: {:?}",
         rep.requirements_traceability_present.violations
+    );
+}
+
+#[test]
+fn round54_phase3_brace_macro_cfg_test_and_toml_edge_cases() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // R4-54-P2-1: `#[cfg(test)]` inside `{}`-macro and `macro_rules!` must NOT exclude prod modules
+    fs::create_dir_all(root.join("crates/ucc-daemon-core/src")).unwrap();
+    fs::create_dir_all(root.join("crates/uccd/src")).unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/src/lib.rs"),
+        r#"
+macro_rules! gen_tests {
+    () => {
+        #[cfg(test)]
+        mod huge_from_macro_rules;
+    };
+}
+foo! {
+    #[cfg(test)]
+    mod huge_from_brace_macro;
+}
+mod huge_from_macro_rules;
+mod huge_from_brace_macro;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/src/huge_from_macro_rules.rs"),
+        "pub fn prod_a() {}\n".repeat(805),
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/ucc-daemon-core/src/huge_from_brace_macro.rs"),
+        "pub fn prod_b() {}\n".repeat(805),
+    )
+    .unwrap();
+
+    // R8-54-P2-2: non-tautological check that opening-line trailing spaces in multiline TOML
+    // strings are preserved (triggering the trailing-whitespace violation on `id`).
+    fs::create_dir_all(root.join("docs/architecture")).unwrap();
+    let mut trace_toml = String::from(concat!(
+        "[[requirement]]\n",
+        "id = \"\"\"REQ-R54-WS   \n\"\"\"\n",
+        "component = \"uccd\"\n",
+        "release = \"1.2.0\"\n",
+        "acceptance_tests = [\"t_1\"]\n",
+        "evidence = [\"e_1\"]\n",
+    ));
+    for idx in 2..=47 {
+        trace_toml.push_str(&format!(
+            "[[requirement]]\nid = \"REQ-R54-{idx:03}\"\ncomponent = \"uccd\"\nrelease = \"1.2.0\"\nacceptance_tests = [\"t_{idx}\"]\nevidence = [\"e_{idx}\"]\n"
+        ));
+    }
+    fs::write(
+        root.join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml"),
+        trace_toml,
+    )
+    .unwrap();
+
+    // R4-54-P3-1 & R4-54-P3-2 in tools/clippy.toml:
+    // `\u+048` must NOT decode as `H` (so HashMap is NOT recognized as banned),
+    // and unterminated `"""std::collections::HashSet"` must NOT parse as valid string.
+    fs::create_dir_all(root.join("tools/sample-tool/src")).unwrap();
+    fs::write(
+        root.join("tools/sample-tool/src/lib.rs"),
+        "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\npub fn ok() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/sample-tool/Cargo.toml"),
+        "[package]\nname = \"sample-tool\"\nversion = \"1.2.0\"\n[lints]\nworkspace = true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/Cargo.toml"),
+        "[workspace]\nmembers = [\"sample-tool\"]\n[workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/clippy.toml"),
+        concat!(
+            "disallowed-types = [\n",
+            "  \"std::collections::\\u+048ashMap\",\n",
+            "  \"\"\"std::collections::HashSet\",\n",
+            "  \"std::collections::hash_map::RandomState\",\n",
+            "  \"std::collections::hash_map::DefaultHasher\",\n",
+            "]\n",
+        ),
+    )
+    .unwrap();
+
+    let rep = run_phase3_check(root);
+    assert!(
+        !rep.daemon_core_file_loc_limit.passed
+            && rep
+                .daemon_core_file_loc_limit
+                .violations
+                .iter()
+                .any(|v| v.contains("huge_from_macro_rules.rs"))
+            && rep
+                .daemon_core_file_loc_limit
+                .violations
+                .iter()
+                .any(|v| v.contains("huge_from_brace_macro.rs")),
+        "R4-54-P2-1: macro_rules! and brace-macro #[cfg(test)] must NOT exclude prod mods: {:?}",
+        rep.daemon_core_file_loc_limit.violations
+    );
+    assert!(
+        !rep.requirements_traceability_present.passed
+            && rep
+                .requirements_traceability_present
+                .violations
+                .iter()
+                .any(|v| v.contains("leading or trailing whitespace")),
+        "R8-54-P2-2: opening-line trailing spaces in multiline TOML string must be preserved and flagged: {:?}",
+        rep.requirements_traceability_present.violations
+    );
+    assert!(
+        !rep.tools_workspace_hygiene.passed
+            && rep
+                .tools_workspace_hygiene
+                .violations
+                .iter()
+                .any(|v| v.contains("HashMap"))
+            && rep
+                .tools_workspace_hygiene
+                .violations
+                .iter()
+                .any(|v| v.contains("HashSet")),
+        "R4-54-P3-1/P3-2: signed \\u+048 escape and unterminated triple-quote must be rejected: {:?}",
+        rep.tools_workspace_hygiene.violations
     );
 }

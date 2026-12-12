@@ -2716,6 +2716,13 @@ fn skip_nix_interpolation(bytes: &[u8], start_after_open: usize, depth: usize) -
             i = skip_nix_double_quoted(bytes, i, depth + 1);
             continue;
         }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            i += 1;
+            while i < len && is_nix_ident_char(bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
         if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
             i = skip_nix_indented_string(bytes, i, depth + 1);
             continue;
@@ -4893,5 +4900,27 @@ mod tests {
         let rewritten = rewrite_manifest_version(ManifestKind::PackageNix, nix, "1.2.1").unwrap();
         assert!(rewritten.contains("version ? \"1.2.1\","));
         assert!(rewritten.contains("9.9.9") && rewritten.contains("8.8.8"));
+
+        // R1-54-P2-1: Nix identifiers containing `''` inside `${...}` must not start an indented string.
+        let nix_ident_quotes = concat!(
+            "{\n",
+            "  foo'' ? \"a\",\n",
+            "  desc ? \"prefix ${foo''}\",\n",
+            "  notes ? ''\n",
+            "    }\"\n",
+            "    version ? \"9.9.9\"\n",
+            "  '',\n",
+            "  version ? \"1.2.0\",\n",
+            "}:\n",
+            "stdenv.mkDerivation { pname = \"ucc\"; inherit version; }\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::PackageNix, nix_ident_quotes).unwrap(),
+            "1.2.0"
+        );
+        let rewritten2 =
+            rewrite_manifest_version(ManifestKind::PackageNix, nix_ident_quotes, "2.1.0").unwrap();
+        assert!(rewritten2.contains("version ? \"9.9.9\""));
+        assert!(rewritten2.contains("version ? \"2.1.0\","));
     }
 }

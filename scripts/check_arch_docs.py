@@ -4390,10 +4390,31 @@ def check_firmware_leak_guard(
     return errors
 
 
-def _read_utf8_text(path: Path, rel: str, errors: list[str]) -> str | None:
-    """Read a UTF-8 text file, appending a diagnostic error and returning None on failure."""
+def _is_regular_repo_file(path: Path, repo_root: Path) -> bool:
+    """Return True iff `path` is a regular file under `repo_root` with no symlink components."""
     try:
-        return _read_text_bounded(path)
+        fd = _open_file_nofollow(path, root=repo_root, disallow_symlink=True)
+    except OSError:
+        return False
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _read_utf8_text(
+    path: Path,
+    rel: str,
+    errors: list[str],
+    *,
+    repo_root: Path | None = None,
+) -> str | None:
+    """Read a UTF-8 text file without following symlinks, appending a diagnostic error on failure."""
+    try:
+        return _read_text_bounded(path, disallow_symlink=True, root=repo_root)
     except (OSError, UnicodeDecodeError) as exc:
         errors.append(f"Failed to read UTF-8 text `{rel}`: {exc}")
         return None
@@ -4426,14 +4447,14 @@ def check_repo_consistency(
         return ["`target_release` is only valid when `mode` is `rc-gate` or `release-gate`."]
 
     # 0. Mandatory architecture & migration files MUST exist
-    missing_files = [rel for rel in MANDATORY_FILES if not (repo_root / rel).is_file()]
+    missing_files = [rel for rel in MANDATORY_FILES if not _is_regular_repo_file(repo_root / rel, repo_root)]
     if missing_files:
         for rel in missing_files:
             errors.append(f"Missing mandatory architecture/migration document: {rel}")
         return errors
 
     plan_path = repo_root / PLAN_REL
-    plan_text = _read_utf8_text(plan_path, PLAN_REL, errors)
+    plan_text = _read_utf8_text(plan_path, PLAN_REL, errors, repo_root=repo_root)
     if plan_text is not None:
         errors.extend(check_dod_arithmetic(plan_text))
     v11_architecture_docs = (
@@ -4445,10 +4466,10 @@ def check_repo_consistency(
     v11_texts: dict[str, str] = {}
     for extra_rel in v11_architecture_docs:
         extra_path = repo_root / extra_rel
-        if not extra_path.is_file():
+        if not _is_regular_repo_file(extra_path, repo_root):
             errors.append(f"Missing required v1.1 architecture doc: `{extra_rel}`.")
         else:
-            extra_text = _read_utf8_text(extra_path, extra_rel, errors)
+            extra_text = _read_utf8_text(extra_path, extra_rel, errors, repo_root=repo_root)
             if extra_text is not None:
                 v11_texts[extra_rel] = extra_text
                 for phrase in FORBIDDEN_CONTRADICTION_PHRASES:
@@ -4484,8 +4505,8 @@ def check_repo_consistency(
             errors.extend(check_transition_closure(plan_text, variants))
 
     # 2. Parse authoritative contracts (C01..C13) & roadmap gates (G-*)
-    contracts_text = _read_utf8_text(repo_root / CONTRACTS_REL, CONTRACTS_REL, errors)
-    roadmap_text = _read_utf8_text(repo_root / ROADMAP_REL, ROADMAP_REL, errors)
+    contracts_text = _read_utf8_text(repo_root / CONTRACTS_REL, CONTRACTS_REL, errors, repo_root=repo_root)
+    roadmap_text = _read_utf8_text(repo_root / ROADMAP_REL, ROADMAP_REL, errors, repo_root=repo_root)
     valid_contracts: set[str] = set()
     valid_gates: set[str] = set()
     if contracts_text is not None:
@@ -4509,7 +4530,7 @@ def check_repo_consistency(
 
     # 3. Validate REQUIREMENTS_TRACEABILITY.toml graph
     toml_data: dict | None = None
-    traceability_text = _read_utf8_text(repo_root / TRACEABILITY_REL, TRACEABILITY_REL, errors)
+    traceability_text = _read_utf8_text(repo_root / TRACEABILITY_REL, TRACEABILITY_REL, errors, repo_root=repo_root)
     if traceability_text is not None:
         try:
             toml_data = tomllib.loads(traceability_text)
@@ -4646,7 +4667,7 @@ def check_repo_consistency(
                                 )
 
     # 4. Verify all gate IDs referenced in Master Plan, Migration Plan & v1.1 ADRs/Feasibility exist in FINAL_ROADMAP.md
-    migration_text = _read_utf8_text(repo_root / MIGRATION_REL, MIGRATION_REL, errors)
+    migration_text = _read_utf8_text(repo_root / MIGRATION_REL, MIGRATION_REL, errors, repo_root=repo_root)
     if roadmap_text is not None:
         if plan_text is not None:
             errors.extend(_check_gate_references_text(plan_text, valid_gates, PLAN_REL))
@@ -4662,7 +4683,7 @@ def check_repo_consistency(
         errors.append(f"Missing {dbus_rel} required for live D-Bus parity check.")
     else:
         dbus = None
-        dbus_text = _read_utf8_text(dbus_path, dbus_rel, errors)
+        dbus_text = _read_utf8_text(dbus_path, dbus_rel, errors, repo_root=repo_root)
         if dbus_text is not None:
             try:
                 dbus = badge_stats.parse_dbus_interface(dbus_text)
@@ -4674,7 +4695,7 @@ def check_repo_consistency(
             if plan_text is not None and re.search(rf"(?<!\d){re.escape(expected_dbus)}", plan_text) is None:
                 errors.append(f"Master Plan missing exact live D-Bus count `{expected_dbus}`.")
 
-            m16_text = _read_utf8_text(repo_root / M16_REL, M16_REL, errors)
+            m16_text = _read_utf8_text(repo_root / M16_REL, M16_REL, errors, repo_root=repo_root)
             expected_m16_dbus = f"{dbus.methods} D-Bus/IPC методов и {dbus.signals} сигналов"
             if m16_text is not None and re.search(rf"(?<!\d){re.escape(expected_m16_dbus)}", m16_text) is None:
                 errors.append(f"{M16_REL} out of sync with live D-Bus count ({dbus.methods}/{dbus.signals}).")
@@ -4690,7 +4711,7 @@ def check_repo_consistency(
         errors.append(f"Missing {XTASK_MAIN_REL} required for VERSIONED_MANIFESTS parity check.")
     else:
         manifest_count = None
-        xtask_text = _read_utf8_text(xtask_path, XTASK_MAIN_REL, errors)
+        xtask_text = _read_utf8_text(xtask_path, XTASK_MAIN_REL, errors, repo_root=repo_root)
         if xtask_text is not None:
             try:
                 manifest_count = parse_versioned_manifests_count(xtask_text)
@@ -4699,7 +4720,7 @@ def check_repo_consistency(
 
         if manifest_count is not None:
             agents_read_attempted = True
-            agents_text = _read_utf8_text(repo_root / AGENTS_REL, AGENTS_REL, errors)
+            agents_text = _read_utf8_text(repo_root / AGENTS_REL, AGENTS_REL, errors, repo_root=repo_root)
             expected_agents = f"syncs all {manifest_count} manifests"
             if agents_text is not None and expected_agents not in agents_text:
                 errors.append(
@@ -4745,7 +4766,7 @@ def check_repo_consistency(
             path = repo_root / rel
             if not path.is_file():
                 continue
-            scan_text = _read_utf8_text(path, rel, errors)
+            scan_text = _read_utf8_text(path, rel, errors, repo_root=repo_root)
         if scan_text is not None and OLD_PLAN_NAME in scan_text:
             errors.append(f"Stale reference to `{OLD_PLAN_NAME}` in {Path(rel)}")
 

@@ -1533,12 +1533,12 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                 continue;
             }
         }
-        let had_dash = is_yaml_compact_seq_start(trimmed_start);
-        let without_dash_start = if had_dash {
-            trimmed_start[1..].trim_start()
-        } else {
-            trimmed_start
-        };
+        let mut without_dash_start = trimmed_start;
+        let mut had_dash = false;
+        while is_yaml_compact_seq_start(without_dash_start) {
+            had_dash = true;
+            without_dash_start = without_dash_start[1..].trim_start();
+        }
         let key_col = line.len() - without_dash_start.len();
         let without_dash = strip_yaml_comment(without_dash_start).trim_end();
         let anchored = strip_yaml_anchor(without_dash);
@@ -1617,9 +1617,44 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
 }
 
 fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
+    fn update_yaml_flow_depth(line: &str, depth: &mut usize, quote: &mut Option<u8>) {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = *quote {
+                if q == b'"' && b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if q == b'\'' && b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    *quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                break;
+            }
+            if b == b'"' || b == b'\'' {
+                *quote = Some(b);
+            } else if b == b'[' || b == b'{' {
+                *depth += 1;
+            } else if b == b']' || b == b'}' {
+                *depth = depth.saturating_sub(1);
+            }
+            i += 1;
+        }
+    }
     let mut run_indent: Option<usize> = None;
     let mut run_awaiting_val = false;
     let mut run_is_block_scalar = false;
+    let mut run_flow_depth: usize = 0;
+    let mut run_flow_quote: Option<u8> = None;
     let mut run_quote: Option<u8> = None;
     let mut scalar_indent: Option<usize> = None;
     let mut pending_parent_col: Option<usize> = None;
@@ -1689,6 +1724,20 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             continue;
         }
         if let Some(ri) = run_indent {
+            if run_flow_depth > 0 {
+                run_buf.push_str(line);
+                run_buf.push('\n');
+                update_yaml_flow_depth(line, &mut run_flow_depth, &mut run_flow_quote);
+                if run_flow_depth == 0 {
+                    assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
+                    run_buf.clear();
+                    run_indent = None;
+                    run_awaiting_val = false;
+                    run_is_block_scalar = false;
+                    run_flow_quote = None;
+                }
+                continue;
+            }
             if run_awaiting_val && trimmed.starts_with('#') {
                 continue;
             }
@@ -1708,6 +1757,23 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                     run_awaiting_val = false;
                     if body_clean.starts_with('|') || body_clean.starts_with('>') {
                         run_is_block_scalar = true;
+                        continue;
+                    } else if body_clean.starts_with('[') || body_clean.starts_with('{') {
+                        run_buf.push_str(body_clean);
+                        run_buf.push('\n');
+                        run_flow_depth = 0;
+                        run_flow_quote = None;
+                        update_yaml_flow_depth(
+                            body_clean,
+                            &mut run_flow_depth,
+                            &mut run_flow_quote,
+                        );
+                        if run_flow_depth == 0 {
+                            assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
+                            run_buf.clear();
+                            run_indent = None;
+                            run_flow_quote = None;
+                        }
                         continue;
                     } else if let Some(q) = unclosed_yaml_scalar_quote(body_clean) {
                         run_quote = Some(q);
@@ -1803,6 +1869,24 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                         run_is_block_scalar = true;
                         run_start_line = idx + 1;
                         run_buf.clear();
+                    } else if v_clean.starts_with('[') || v_clean.starts_with('{') {
+                        run_start_line = idx + 1;
+                        run_buf.clear();
+                        run_buf.push_str(v_clean);
+                        run_buf.push('\n');
+                        run_flow_depth = 0;
+                        run_flow_quote = None;
+                        update_yaml_flow_depth(v_clean, &mut run_flow_depth, &mut run_flow_quote);
+                        if run_flow_depth == 0 {
+                            assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
+                            run_buf.clear();
+                            run_indent = None;
+                            run_flow_quote = None;
+                        } else {
+                            run_indent = Some(exp_col);
+                            run_awaiting_val = false;
+                            run_is_block_scalar = false;
+                        }
                     } else {
                         run_indent = Some(exp_col);
                         run_awaiting_val = false;
@@ -1850,12 +1934,12 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 continue;
             }
         }
-        let had_dash = is_yaml_compact_seq_start(trimmed);
-        let without_dash_start = if had_dash {
-            trimmed[1..].trim_start()
-        } else {
-            trimmed
-        };
+        let mut without_dash_start = trimmed;
+        let mut had_dash = false;
+        while is_yaml_compact_seq_start(without_dash_start) {
+            had_dash = true;
+            without_dash_start = without_dash_start[1..].trim_start();
+        }
         let run_col = line.len() - without_dash_start.len();
         let without_dash_clean = strip_yaml_comment(without_dash_start).trim_end();
         let anchored = strip_yaml_anchor(without_dash_clean);
@@ -1910,6 +1994,24 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 run_is_block_scalar = true;
                 run_start_line = idx + 1;
                 run_buf.clear();
+            } else if v_clean.starts_with('[') || v_clean.starts_with('{') {
+                run_start_line = idx + 1;
+                run_buf.clear();
+                run_buf.push_str(v_clean);
+                run_buf.push('\n');
+                run_flow_depth = 0;
+                run_flow_quote = None;
+                update_yaml_flow_depth(v_clean, &mut run_flow_depth, &mut run_flow_quote);
+                if run_flow_depth == 0 {
+                    assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
+                    run_buf.clear();
+                    run_indent = None;
+                    run_flow_quote = None;
+                } else {
+                    run_indent = Some(run_col);
+                    run_awaiting_val = false;
+                    run_is_block_scalar = false;
+                }
             } else {
                 run_indent = Some(run_col);
                 run_awaiting_val = false;
@@ -4056,5 +4158,76 @@ fn round53_flow_colon_before_flow_punct_and_invalid_uses_prefix() {
             flow_scanner.flush_run("r53-compact-flow-run.yml");
         }),
         "compact flow `run:[...]` without space after colon must be scanned for secrets",
+    );
+}
+
+#[test]
+fn round54_nested_compact_seq_multiline_flow_run_and_action_name_chars() {
+    // R7-54-P3-1: nested compact sequences `- - uses:` / `- - { ... }` / `- - run:`
+    assert_uses_pin_panics(
+        || {
+            assert_workflow_uses_pinned(
+                "r54-nested-dash-uses",
+                "steps:\n  - - uses: actions/checkout@v4\n",
+            )
+        },
+        "nested compact seq `- - uses:` must fail closed",
+    );
+    assert_uses_pin_panics(
+        || {
+            assert_workflow_uses_pinned(
+                "r54-nested-dash-flow",
+                "steps:\n  - - { uses: actions/checkout@v4 }\n",
+            )
+        },
+        "nested compact seq `- - { uses: ... }` must fail closed",
+    );
+    assert_run_secret_panics(
+        || {
+            assert_workflow_run_no_secrets(
+                "r54-nested-dash-run",
+                "steps:\n  - - run: echo ${{ secrets.API_TOKEN }}\n",
+            )
+        },
+        "nested compact seq `- - run:` must catch secrets",
+    );
+
+    // R7-54-P3-2: block-context `run:` with multi-line flow container and dedented continuation
+    let dedented_flow_run = "steps:\n  - run: [echo hi,\n  '${{ secrets.API_TOKEN }}']\n";
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r54-dedented-flow-run", dedented_flow_run),
+        "dedented continuation in block-context flow run must catch secrets",
+    );
+
+    // R8-54-P2-3: verify exact panic reason on valid @40-hex suffix with forbidden action-name chars
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let bad_space_action = format!("steps:\n  - uses: \"a b@{sha}\"\n");
+    let err = std::panic::catch_unwind(|| {
+        assert_workflow_uses_pinned("r54-bad-action-space", &bad_space_action)
+    })
+    .expect_err("space in action name with valid @40-hex must panic");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("invalid action name in uses entry"),
+        "expected invalid action name panic, got: {msg}"
+    );
+
+    let bad_brace_action = format!("steps:\n  - uses: {{a}}@{sha}\n");
+    let err2 = std::panic::catch_unwind(|| {
+        assert_workflow_uses_pinned("r54-bad-action-brace", &bad_brace_action)
+    })
+    .expect_err("flow-container prefix with valid @40-hex must panic");
+    let msg2 = err2
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err2.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg2.contains("YAML flow container"),
+        "expected YAML flow container panic, got: {msg2}"
     );
 }

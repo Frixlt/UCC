@@ -2581,12 +2581,19 @@ fn find_header_expr_end(
         let b = bytes[cur];
         if pd == 0 && kd == 0 && bd == 0 && ad == 0 && is_ident_start(b) {
             let is_raw = is_raw_ident_prefix(code, cur);
+            let left_ok = is_ident_boundary_left(code, cur);
             if let Some((ident, end)) = read_ident(bytes, cur) {
-                if !is_raw && is_ident_boundary_right(code, end) {
+                if !is_raw && left_ok && is_ident_boundary_right(code, end) {
                     if matches!(ident, "if" | "while" | "match" | "for") {
-                        expect_expr_blocks += 1;
-                        if ident == "for" {
-                            in_pat = true;
+                        let is_hrtb = ident == "for" && {
+                            let after = skip_ws(bytes, end);
+                            after < len && bytes[after] == b'<'
+                        };
+                        if !is_hrtb {
+                            expect_expr_blocks += 1;
+                            if ident == "for" {
+                                in_pat = true;
+                            }
                         }
                     } else if ident == "let" {
                         in_pat = true;
@@ -2618,7 +2625,11 @@ fn find_header_expr_end(
             b'[' => kd += 1,
             b']' => kd = kd.saturating_sub(1),
             b'<' if pd == 0 && kd == 0 && bd == 0 => {
-                if ad > 0 || code[start..cur].trim_end().ends_with("::") {
+                let before_lt = code[start..cur].trim_end();
+                let after_hrtb_for = before_lt.ends_with("for")
+                    && is_ident_boundary_left(before_lt, before_lt.len() - 3)
+                    && !is_raw_ident_prefix(before_lt, before_lt.len() - 3);
+                if ad > 0 || before_lt.ends_with("::") || after_hrtb_for {
                     ad += 1;
                 }
             }
@@ -2662,6 +2673,7 @@ fn find_header_expr_end(
                         }
                         let word = &prefix[wstart..];
                         !is_raw_ident_prefix(prefix, wstart)
+                            && is_ident_boundary_left(prefix, wstart)
                             && matches!(
                                 word,
                                 "if" | "while"
@@ -2723,6 +2735,192 @@ fn find_header_expr_end(
         cur += 1;
     }
     (cur, false)
+}
+
+/// Finds the matching closing `}` for an opening `{` at `open_brace`.
+fn find_matching_close_brace(bytes: &[u8], open_brace: usize) -> Option<usize> {
+    if open_brace >= bytes.len() || bytes[open_brace] != b'{' {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate().skip(open_brace) {
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Scans a Rust `match` arm body starting immediately after `=>` (`expr_start`) and returns
+/// `(expr_end, next_arm_start)`.
+///
+/// Follows Rust's `MatchArm` grammar:
+/// - `ExprWithBlock` (`{ ... }`, `if ... { ... } (else ...)?`, `match ... { ... }`,
+///   `while ... { ... }`, `for ... { ... }`, `loop { ... }`, `unsafe/async/const/try { ... }`)
+///   uses `find_header_expr_end` to skip inner `{ ... }` blocks in headers and terminates
+///   after its closing `}` (plus optional `,`) unless continued by a postfix/binary operator.
+/// - `ExprWithoutBlock` (e.g. `Caller {}(...)`, `Sink {}`, `foo(a, b)`) terminates only at a
+///   top-level `,` or the enclosing match's closing `}`.
+fn find_match_arm_body_end(body: &str, expr_start: usize) -> (usize, usize) {
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut cur = skip_ws(bytes, expr_start);
+    if cur >= len {
+        return (len, len);
+    }
+
+    // Optional loop/block label `'label:`.
+    let mut scan = cur;
+    if bytes[scan] == b'\'' {
+        let mut ls = scan + 1;
+        while ls < len && is_ident_continue(bytes[ls]) {
+            ls += 1;
+        }
+        let after_lbl = skip_ws(bytes, ls);
+        if after_lbl < len && bytes[after_lbl] == b':' {
+            scan = skip_ws(bytes, after_lbl + 1);
+        }
+    }
+
+    // Check if the arm expression begins with an `ExprWithBlock`.
+    let mut block_close: Option<usize> = None;
+    let mut started_with_if = false;
+    if scan < len && bytes[scan] == b'{' {
+        block_close = find_matching_close_brace(bytes, scan);
+    } else if scan < len && is_ident_start(bytes[scan]) && !is_raw_ident_prefix(body, scan) {
+        if let Some((kw, kw_end)) = read_ident(bytes, scan) {
+            if is_ident_boundary_right(body, kw_end) {
+                if matches!(kw, "if" | "while" | "for" | "match") {
+                    let is_hrtb = kw == "for" && {
+                        let after = skip_ws(bytes, kw_end);
+                        after < len && bytes[after] == b'<'
+                    };
+                    if !is_hrtb {
+                        started_with_if = kw == "if";
+                        let (open_pos, found_brace) =
+                            find_header_expr_end(body, kw_end, false, false);
+                        if found_brace {
+                            block_close = find_matching_close_brace(bytes, open_pos);
+                        }
+                    }
+                } else if matches!(kw, "unsafe" | "async" | "const" | "try" | "loop") {
+                    let mut next = skip_ws(bytes, kw_end);
+                    if kw == "async" && next < len && is_ident_start(bytes[next]) {
+                        if let Some((w2, w2_end)) = read_ident(bytes, next) {
+                            if w2 == "move"
+                                && !is_raw_ident_prefix(body, next)
+                                && is_ident_boundary_right(body, w2_end)
+                            {
+                                next = skip_ws(bytes, w2_end);
+                            }
+                        }
+                    }
+                    if next < len && bytes[next] == b'{' {
+                        block_close = find_matching_close_brace(bytes, next);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(mut close) = block_close {
+        // Consume `else if ... { ... }` and `else { ... }` chains for `if` arms.
+        if started_with_if {
+            loop {
+                let nxt = skip_ws(bytes, close + 1);
+                if nxt >= len || !is_ident_start(bytes[nxt]) || is_raw_ident_prefix(body, nxt) {
+                    break;
+                }
+                let Some((w, w_end)) = read_ident(bytes, nxt) else {
+                    break;
+                };
+                if w != "else" || !is_ident_boundary_right(body, w_end) {
+                    break;
+                }
+                let after_else = skip_ws(bytes, w_end);
+                if after_else < len && bytes[after_else] == b'{' {
+                    if let Some(ec) = find_matching_close_brace(bytes, after_else) {
+                        close = ec;
+                    }
+                    break;
+                } else if after_else < len
+                    && is_ident_start(bytes[after_else])
+                    && !is_raw_ident_prefix(body, after_else)
+                {
+                    if let Some((w2, w2_end)) = read_ident(bytes, after_else) {
+                        if w2 == "if" && is_ident_boundary_right(body, w2_end) {
+                            let (open_pos, found_brace) =
+                                find_header_expr_end(body, w2_end, false, false);
+                            if found_brace {
+                                if let Some(ec) = find_matching_close_brace(bytes, open_pos) {
+                                    close = ec;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let nxt = skip_ws(bytes, close + 1);
+        let continues = nxt < len
+            && (matches!(
+                bytes[nxt],
+                b'.' | b'?' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'=' | b'!' | b'<' | b'>'
+            ) || (bytes[nxt] == b'&' && bytes.get(nxt + 1) == Some(&b'&'))
+                || (bytes[nxt] == b'|' && bytes.get(nxt + 1) == Some(&b'|'))
+                || read_ident(bytes, nxt).is_some_and(|(w, w_end)| {
+                    !is_raw_ident_prefix(body, nxt)
+                        && w == "as"
+                        && is_ident_boundary_right(body, w_end)
+                }));
+        if !continues {
+            let expr_end = close + 1;
+            let next_arm = if nxt < len && bytes[nxt] == b',' {
+                nxt + 1
+            } else {
+                nxt
+            };
+            return (expr_end, next_arm);
+        }
+        cur = nxt;
+    }
+
+    // Non-block expression (or block expression continued by postfix/binary operator):
+    // scan until top-level `,` or unmatched closing `}`.
+    let mut pd = 0usize;
+    let mut kd = 0usize;
+    let mut bd = 0usize;
+    while cur < len {
+        match bytes[cur] {
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b'[' => kd += 1,
+            b']' => kd = kd.saturating_sub(1),
+            b'{' => bd += 1,
+            b'}' => {
+                if pd == 0 && kd == 0 && bd == 0 {
+                    return (cur, cur);
+                }
+                bd = bd.saturating_sub(1);
+            }
+            b',' if pd == 0 && kd == 0 && bd == 0 => {
+                return (cur, cur + 1);
+            }
+            _ => {}
+        }
+        cur += 1;
+    }
+    (len, len)
 }
 
 fn split_top_level_or_patterns(s: &str) -> Vec<&str> {
@@ -3200,72 +3398,8 @@ fn bind_for_iter_expr(
                         break;
                     };
                     let expr_start = ar + 2;
-                    cur = expr_start;
-                    let mut epd = 0usize;
-                    let mut ekd = 0usize;
-                    let mut ebd = 0usize;
-                    let mut expr_end = bb.len();
-                    let mut saw_top_block = false;
-                    while cur < bb.len() {
-                        let b = bb[cur];
-                        match b {
-                            b'(' => epd += 1,
-                            b')' => epd = epd.saturating_sub(1),
-                            b'[' => ekd += 1,
-                            b']' => ekd = ekd.saturating_sub(1),
-                            b'{' => {
-                                if epd == 0 && ekd == 0 && ebd == 0 {
-                                    let pfx = body[expr_start..cur].trim();
-                                    let starts_block = pfx.is_empty()
-                                        || read_ident(pfx.as_bytes(), 0).is_some_and(|(w, _)| {
-                                            matches!(
-                                                w,
-                                                "if" | "while"
-                                                    | "for"
-                                                    | "loop"
-                                                    | "match"
-                                                    | "unsafe"
-                                                    | "async"
-                                                    | "const"
-                                                    | "try"
-                                            )
-                                        });
-                                    if starts_block {
-                                        saw_top_block = true;
-                                    }
-                                }
-                                ebd += 1;
-                            }
-                            b'}' => {
-                                ebd = ebd.saturating_sub(1);
-                                if epd == 0 && ekd == 0 && ebd == 0 && saw_top_block {
-                                    let mut nxt = cur + 1;
-                                    while nxt < bb.len() && bb[nxt].is_ascii_whitespace() {
-                                        nxt += 1;
-                                    }
-                                    let continues = nxt < bb.len()
-                                        && (matches!(bb[nxt], b'.' | b'?')
-                                            || read_ident(bb, nxt)
-                                                .is_some_and(|(w, _)| matches!(w, "else" | "as")));
-                                    if !continues {
-                                        expr_end = cur + 1;
-                                        cur += 1;
-                                        if nxt < bb.len() && bb[nxt] == b',' {
-                                            cur = nxt + 1;
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                            b',' if epd == 0 && ekd == 0 && ebd == 0 => {
-                                expr_end = cur;
-                                cur += 1;
-                                break;
-                            }
-                            _ => {}
-                        }
-                        cur += 1;
-                    }
+                    let (expr_end, next_arm) = find_match_arm_body_end(body, expr_start);
+                    cur = next_arm;
                     let arm_expr = body[expr_start..expr_end].trim();
                     if !arm_expr.is_empty() {
                         matched_arm = true;
@@ -3623,33 +3757,61 @@ fn rhs_resolves_to_real_clock(
         }
     }
 
-    // Handle `if ... { ... } else { ... }` branch expressions.
+    // Handle `if ... { ... } else if ... { ... } else { ... }` branch expressions,
+    // skipping condition expressions via `find_header_expr_end` so `{ RealClock }` in a condition
+    // does not trigger a false positive.
     if rhs.starts_with("if") && rhs.len() > 2 && is_ident_boundary_right(rhs, 2) {
-        let mut cursor = 0usize;
         let rb = rhs.as_bytes();
-        while let Some(rel) = rhs[cursor..].find('{') {
-            let open = cursor + rel;
-            let mut depth = 0usize;
-            let mut close = None;
-            for (idx, &b) in rb.iter().enumerate().skip(open) {
-                if b == b'{' {
-                    depth += 1;
-                } else if b == b'}' {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        close = Some(idx);
-                        break;
+        let mut cursor = 2usize;
+        loop {
+            let (open, found_brace) = find_header_expr_end(rhs, cursor, false, false);
+            if !found_brace {
+                break;
+            }
+            let Some(c) = find_matching_close_brace(rb, open) else {
+                break;
+            };
+            let branch = &rhs[open..=c];
+            if let Some(br_ref_depth) =
+                rhs_resolves_to_real_clock(branch, real_clock_names, vars, ref_depths)
+            {
+                return Some((ref_depth + br_ref_depth as isize).max(0) as usize);
+            }
+            let after_branch = skip_ws(rb, c + 1);
+            if after_branch >= rb.len()
+                || !is_ident_start(rb[after_branch])
+                || is_raw_ident_prefix(rhs, after_branch)
+            {
+                break;
+            }
+            let Some((w, w_end)) = read_ident(rb, after_branch) else {
+                break;
+            };
+            if w != "else" || !is_ident_boundary_right(rhs, w_end) {
+                break;
+            }
+            let after_else = skip_ws(rb, w_end);
+            if after_else < rb.len() && rb[after_else] == b'{' {
+                if let Some(ec) = find_matching_close_brace(rb, after_else) {
+                    let branch = &rhs[after_else..=ec];
+                    if let Some(br_ref_depth) =
+                        rhs_resolves_to_real_clock(branch, real_clock_names, vars, ref_depths)
+                    {
+                        return Some((ref_depth + br_ref_depth as isize).max(0) as usize);
                     }
                 }
-            }
-            if let Some(c) = close {
-                let branch = &rhs[open..=c];
-                if let Some(br_ref_depth) =
-                    rhs_resolves_to_real_clock(branch, real_clock_names, vars, ref_depths)
-                {
-                    return Some((ref_depth + br_ref_depth as isize).max(0) as usize);
+                break;
+            } else if after_else < rb.len()
+                && is_ident_start(rb[after_else])
+                && !is_raw_ident_prefix(rhs, after_else)
+            {
+                if let Some((w2, w2_end)) = read_ident(rb, after_else) {
+                    if w2 == "if" && is_ident_boundary_right(rhs, w2_end) {
+                        cursor = w2_end;
+                        continue;
+                    }
                 }
-                cursor = c + 1;
+                break;
             } else {
                 break;
             }
@@ -3672,19 +3834,24 @@ fn rhs_resolves_to_real_clock(
                 let mut apd = 0usize;
                 let mut abd = 0usize;
                 let mut akd = 0usize;
-                let mut arm_expr_start: Option<usize> = None;
                 while bi < bb.len() {
                     let b = bb[bi];
-                    if arm_expr_start.is_none()
-                        && apd == 0
+                    if apd == 0
                         && abd == 0
                         && akd == 0
                         && b == b'='
                         && bi + 1 < bb.len()
                         && bb[bi + 1] == b'>'
                     {
-                        arm_expr_start = Some(bi + 2);
-                        bi += 2;
+                        let expr_start = bi + 2;
+                        let (expr_end, next_arm) = find_match_arm_body_end(body, expr_start);
+                        let arm_expr = body[expr_start..expr_end].trim();
+                        if let Some(arm_ref) =
+                            rhs_resolves_to_real_clock(arm_expr, real_clock_names, vars, ref_depths)
+                        {
+                            return Some((ref_depth + arm_ref as isize).max(0) as usize);
+                        }
+                        bi = next_arm;
                         continue;
                     }
                     match b {
@@ -3693,47 +3860,10 @@ fn rhs_resolves_to_real_clock(
                         b'[' => akd += 1,
                         b']' => akd = akd.saturating_sub(1),
                         b'{' => abd += 1,
-                        b'}' => {
-                            abd = abd.saturating_sub(1);
-                            if let Some(es) = arm_expr_start {
-                                if apd == 0 && abd == 0 && akd == 0 {
-                                    let arm_expr = body[es..=bi].trim();
-                                    if let Some(arm_ref) = rhs_resolves_to_real_clock(
-                                        arm_expr,
-                                        real_clock_names,
-                                        vars,
-                                        ref_depths,
-                                    ) {
-                                        return Some((ref_depth + arm_ref as isize).max(0) as usize);
-                                    }
-                                    arm_expr_start = None;
-                                }
-                            }
-                        }
-                        b',' if apd == 0 && abd == 0 && akd == 0 => {
-                            if let Some(es) = arm_expr_start.take() {
-                                let arm_expr = body[es..bi].trim();
-                                if let Some(arm_ref) = rhs_resolves_to_real_clock(
-                                    arm_expr,
-                                    real_clock_names,
-                                    vars,
-                                    ref_depths,
-                                ) {
-                                    return Some((ref_depth + arm_ref as isize).max(0) as usize);
-                                }
-                            }
-                        }
+                        b'}' => abd = abd.saturating_sub(1),
                         _ => {}
                     }
                     bi += 1;
-                }
-                if let Some(es) = arm_expr_start {
-                    let arm_expr = body[es..].trim();
-                    if let Some(arm_ref) =
-                        rhs_resolves_to_real_clock(arm_expr, real_clock_names, vars, ref_depths)
-                    {
-                        return Some((ref_depth + arm_ref as isize).max(0) as usize);
-                    }
                 }
             }
         }
@@ -4282,8 +4412,10 @@ fn collect_real_clock_bindings(
                             &mut ref_depths,
                         );
                     }
-                    in_arm_body = true;
-                    bi += 2;
+                    let (_, next_arm) = find_match_arm_body_end(body, bi + 2);
+                    in_arm_body = false;
+                    arm_start = next_arm;
+                    bi = next_arm;
                     continue;
                 }
                 match b {
@@ -4292,17 +4424,7 @@ fn collect_real_clock_bindings(
                     b'[' => akd += 1,
                     b']' => akd = akd.saturating_sub(1),
                     b'{' => abd += 1,
-                    b'}' => {
-                        abd = abd.saturating_sub(1);
-                        if in_arm_body && apd == 0 && abd == 0 && akd == 0 {
-                            in_arm_body = false;
-                            arm_start = bi + 1;
-                        }
-                    }
-                    b',' if apd == 0 && abd == 0 && akd == 0 => {
-                        in_arm_body = false;
-                        arm_start = bi + 1;
-                    }
+                    b'}' => abd = abd.saturating_sub(1),
                     _ => {}
                 }
                 bi += 1;
@@ -9843,130 +9965,6 @@ fn has_matching_closure_pipe_params(bytes: &[u8], pipe_pos: usize) -> bool {
     false
 }
 
-/// Returns `true` when the `{` immediately following a `..` range token in a
-/// `#[cfg(test)]` conditional/loop header (`for _ in 0..{ 10 } { ... }`) is an
-/// inner block expression (the range end bound) rather than the `for`/`match` body
-/// (`for _ in 0.. { ... }`, `match .. { ... }`).
-fn range_brace_is_inner_expr_block(content: &str, open_brace: usize) -> bool {
-    let bytes = content.as_bytes();
-    let len = bytes.len();
-    if open_brace >= len || bytes[open_brace] != b'{' {
-        return false;
-    }
-    let mut i = open_brace;
-    let mut depth = 0usize;
-    while i < len {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut cdepth = 1usize;
-            while i < len && cdepth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                    cdepth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                    cdepth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b == b'{' {
-            depth += 1;
-        } else if b == b'}' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                i += 1;
-                break;
-            }
-        }
-        i += 1;
-    }
-    if depth != 0 {
-        return false;
-    }
-    // Skip whitespace and comments after the matching `}`.
-    while i < len {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-        } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut cdepth = 1usize;
-            while i < len && cdepth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                    cdepth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                    cdepth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-        } else {
-            break;
-        }
-    }
-    if i >= len {
-        return false;
-    }
-    let next = bytes[i];
-    if matches!(
-        next,
-        b'{' | b'.'
-            | b'?'
-            | b'+'
-            | b'-'
-            | b'*'
-            | b'/'
-            | b'%'
-            | b'&'
-            | b'|'
-            | b'^'
-            | b'<'
-            | b'>'
-            | b'='
-    ) {
-        return true;
-    }
-    if is_ident_start(next) {
-        if let Some((w, w_end)) = read_ident(bytes, i) {
-            return !is_raw_ident_prefix(content, i)
-                && w == "as"
-                && is_ident_boundary_right(content, w_end);
-        }
-    }
-    false
-}
-
 fn preprocess_rust_source_impl(
     content: &str,
     strip_cfg_test: bool,
@@ -10005,7 +10003,6 @@ fn preprocess_rust_source_impl(
     enum PendingCondExpr {
         None,
         ExpectExpr,
-        AfterRange,
     }
     let mut pending_cond_expect_expr = PendingCondExpr::None;
     let mut pending_cond_in_pat = false;
@@ -10649,7 +10646,12 @@ fn preprocess_rust_source_impl(
                             pending_item_kw = PendingItemKw::Other;
                         }
                     } else if pending_is_cond_header {
-                        if !is_raw && matches!(kw, "if" | "while" | "match" | "for") {
+                        let is_hrtb_for = !is_raw && kw == "for" && {
+                            let after = skip_ws(bytes, kw_end);
+                            after < len && bytes[after] == b'<'
+                        };
+                        if !is_raw && matches!(kw, "if" | "while" | "match" | "for") && !is_hrtb_for
+                        {
                             pending_cond_nested_blocks += 1;
                             pending_cond_expect_expr = if kw != "for" {
                                 PendingCondExpr::ExpectExpr
@@ -10699,18 +10701,19 @@ fn preprocess_rust_source_impl(
                 && !b.is_ascii_whitespace()
                 && !matches!(b, b'{' | b'}' | b'(' | b')' | b'[' | b']')
             {
-                if b == b'='
+                if b == b'=' && i > 0 && bytes[i - 1] == b'.' {
+                    // `..=` range-inclusive operator in NO_STRUCT_LITERAL header position:
+                    // bare `{` after `..=` is never a range upper bound in Rust.
+                    pending_cond_expect_expr = PendingCondExpr::None;
+                } else if b == b'='
                     && !(i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>'))
                     && !(i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>'))
                 {
                     pending_cond_in_pat = false;
                     pending_cond_expect_expr = PendingCondExpr::ExpectExpr;
                 } else if b == b'.' && i + 1 < len && bytes[i + 1] == b'.' {
-                    if i + 2 < len && bytes[i + 2] == b'=' {
-                        pending_cond_expect_expr = PendingCondExpr::ExpectExpr;
-                    } else {
-                        pending_cond_expect_expr = PendingCondExpr::AfterRange;
-                    }
+                    // `..` / `..=` range operator in NO_STRUCT_LITERAL header position.
+                    pending_cond_expect_expr = PendingCondExpr::None;
                 } else if matches!(
                     b,
                     b'=' | b'&'
@@ -10773,9 +10776,6 @@ fn preprocess_rust_source_impl(
                         } else if pending_cond_expect_expr == PendingCondExpr::ExpectExpr {
                             pending_cond_expect_expr = PendingCondExpr::None;
                             true
-                        } else if pending_cond_expect_expr == PendingCondExpr::AfterRange {
-                            pending_cond_expect_expr = PendingCondExpr::None;
-                            range_brace_is_inner_expr_block(content, i)
                         } else if pending_cond_nested_blocks > 0 {
                             pending_cond_nested_blocks -= 1;
                             true
@@ -12770,6 +12770,9 @@ fn skip_turbofish_backward(
             b'<' if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 => {
                 angle_depth -= 1;
             }
+            b';' if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 => {
+                return None;
+            }
             _ => {}
         }
     }
@@ -12822,7 +12825,88 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
 
     let mut just_skipped_colons = false;
     let mut just_skipped_delim = false;
+    let mut just_skipped_brace = false;
     loop {
+        if just_skipped_brace {
+            just_skipped_brace = false;
+            // If the `{ ... }` we just skipped is the body of an `if`/`match`/`while`/`for`
+            // expression, jump backward over its header (which may contain `==`, `+`, etc.)
+            // directly to the `if`/`match`/`while`/`for` keyword.
+            let mut scan = pos;
+            let mut pd = 0usize;
+            let mut kd = 0usize;
+            let mut bd = 0usize;
+            let mut jumped = false;
+            while scan > 0 {
+                let b = bytes[scan - 1];
+                match b {
+                    b')' => {
+                        pd += 1;
+                        scan -= 1;
+                    }
+                    b'(' => {
+                        if pd == 0 {
+                            break;
+                        }
+                        pd -= 1;
+                        scan -= 1;
+                    }
+                    b']' => {
+                        kd += 1;
+                        scan -= 1;
+                    }
+                    b'[' => {
+                        if kd == 0 {
+                            break;
+                        }
+                        kd -= 1;
+                        scan -= 1;
+                    }
+                    b'}' => {
+                        bd += 1;
+                        scan -= 1;
+                    }
+                    b'{' => {
+                        if bd == 0 {
+                            break;
+                        }
+                        bd -= 1;
+                        scan -= 1;
+                    }
+                    b';' if pd == 0 && kd == 0 && bd == 0 => break,
+                    _ if pd == 0 && kd == 0 && bd == 0 && is_ident_continue(b) => {
+                        let end = scan;
+                        while scan > 0 && is_ident_continue(bytes[scan - 1]) {
+                            scan -= 1;
+                        }
+                        let w = &prod_masked[scan..end];
+                        if !is_raw_ident_prefix(prod_masked, scan)
+                            && is_ident_boundary_left(prod_masked, scan)
+                        {
+                            if matches!(w, "if" | "match" | "while" | "for") {
+                                let (hdr_end, found_brace) =
+                                    find_header_expr_end(prod_masked, end, false, false);
+                                if found_brace && hdr_end == pos {
+                                    pos = scan;
+                                    jumped = true;
+                                    break;
+                                }
+                            } else if matches!(w, "mut" | "raw" | "else") {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        scan -= 1;
+                    }
+                }
+            }
+            if jumped {
+                just_skipped_colons = false;
+                just_skipped_delim = false;
+                continue;
+            }
+        }
         while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
             pos -= 1;
         }
@@ -12848,6 +12932,7 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
             }
             just_skipped_colons = false;
             just_skipped_delim = true;
+            just_skipped_brace = prev == b'}';
         } else if matches!(prev, b'.' | b'*' | b'?') || (prev == b'!' && just_skipped_delim) {
             pos -= 1;
             just_skipped_colons = false;
@@ -13175,6 +13260,148 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
         return false;
     };
 
+    // Verify `brace_pos` is preceded by a struct/enum type path (ident or generic `>`),
+    // not a block expression (`= { citation }`, `=> { citation }`, `if cond { citation }`,
+    // `fn foo() -> T { citation }`, `where ... { citation }`).
+    {
+        let mut prev = brace_pos;
+        while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+            prev -= 1;
+        }
+        let looks_like_struct_brace = if prev == 0 {
+            false
+        } else {
+            let pb = bytes[prev - 1];
+            if pb == b'>' {
+                !(prev >= 2 && (bytes[prev - 2] == b'=' || bytes[prev - 2] == b'-'))
+            } else if is_ident_continue(pb) {
+                let mut ws = prev;
+                while ws > 0 && is_ident_continue(bytes[ws - 1]) {
+                    ws -= 1;
+                }
+                let w = &prod_masked[ws..prev];
+                is_raw_ident_prefix(prod_masked, ws)
+                    || !is_ident_boundary_left(prod_masked, ws)
+                    || !matches!(
+                        w,
+                        "if" | "else"
+                            | "match"
+                            | "loop"
+                            | "while"
+                            | "for"
+                            | "unsafe"
+                            | "async"
+                            | "const"
+                            | "try"
+                            | "fn"
+                            | "impl"
+                            | "trait"
+                            | "mod"
+                            | "struct"
+                            | "enum"
+                            | "union"
+                            | "where"
+                            | "in"
+                            | "return"
+                            | "break"
+                            | "yield"
+                            | "move"
+                    )
+            } else {
+                false
+            }
+        };
+        if !looks_like_struct_brace {
+            return false;
+        }
+        // Reject control-flow / item body braces (`if cond { ... }`, `fn f() -> T { ... }`,
+        // `where T: A, U: B { ... }`) without mistaking a prior comma-separated argument like
+        // `call(f as fn(), SafetyInvariant { citation })` for a `fn` header.
+        {
+            let mut h = brace_pos;
+            let mut hp = 0usize;
+            let mut hk = 0usize;
+            let mut ha = 0usize;
+            let mut crossed_comma = false;
+            while h > 0 {
+                let hb = bytes[h - 1];
+                if hb == b')' {
+                    hp += 1;
+                    h -= 1;
+                } else if hb == b'(' {
+                    if hp == 0 {
+                        break;
+                    }
+                    hp -= 1;
+                    h -= 1;
+                } else if hb == b']' {
+                    hk += 1;
+                    h -= 1;
+                } else if hb == b'[' {
+                    if hk == 0 {
+                        break;
+                    }
+                    hk -= 1;
+                    h -= 1;
+                } else if hb == b'>' {
+                    if h >= 2 && bytes[h - 2] == b'-' {
+                        h -= 2;
+                    } else if h >= 2 && bytes[h - 2] == b'=' {
+                        if hp == 0 && hk == 0 && ha == 0 {
+                            break;
+                        }
+                        h -= 2;
+                    } else {
+                        ha += 1;
+                        h -= 1;
+                    }
+                } else if hb == b'<' {
+                    ha = ha.saturating_sub(1);
+                    h -= 1;
+                } else if hp == 0 && hk == 0 && ha == 0 {
+                    if matches!(hb, b';' | b'{' | b'}' | b'=') {
+                        break;
+                    }
+                    if hb == b',' {
+                        crossed_comma = true;
+                        h -= 1;
+                        continue;
+                    }
+                    if is_ident_continue(hb) {
+                        let hend = h;
+                        while h > 0 && is_ident_continue(bytes[h - 1]) {
+                            h -= 1;
+                        }
+                        let hw = &prod_masked[h..hend];
+                        if !is_raw_ident_prefix(prod_masked, h)
+                            && is_ident_boundary_left(prod_masked, h)
+                        {
+                            if hw == "where" {
+                                return false;
+                            }
+                            if !crossed_comma {
+                                if matches!(hw, "if" | "while" | "for" | "match" | "impl" | "trait")
+                                {
+                                    return false;
+                                }
+                                if hw == "fn" {
+                                    let after_fn = skip_ws(bytes, hend);
+                                    if after_fn < bytes.len() && is_ident_start(bytes[after_fn]) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        h -= 1;
+                    }
+                } else {
+                    h -= 1;
+                }
+            }
+        }
+    }
+
     // Walk outward through any enclosing struct-pattern braces (`Outer { inner: SafetyInvariant { .. } }`)
     // to check whether this struct `{ ... }` sits in a `let`/`if let`/`while let`/`for`/`fn` pattern
     // or a `match` arm pattern.
@@ -13235,6 +13462,100 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                     if matches!(b, b';' | b'{' | b'}' | b'=') {
                         break;
                     }
+                    // Recognize closure parameter lists `|SafetyInvariant { citation }: ...|`.
+                    if b == b'|'
+                        && !(scan >= 2 && bytes[scan - 2] == b'|')
+                        && !(scan < bytes.len() && bytes[scan] == b'|')
+                    {
+                        // Verify the token before `|` can start a closure expression (not bitwise OR).
+                        let mut before_pipe = scan - 1;
+                        while before_pipe > 0 && bytes[before_pipe - 1].is_ascii_whitespace() {
+                            before_pipe -= 1;
+                        }
+                        let can_start_closure = if before_pipe == 0 {
+                            true
+                        } else {
+                            let bp = bytes[before_pipe - 1];
+                            if matches!(
+                                bp,
+                                b'(' | b'[' | b'{' | b',' | b';' | b'=' | b':' | b'&' | b'!'
+                            ) || (bp == b'>'
+                                && before_pipe >= 2
+                                && bytes[before_pipe - 2] == b'=')
+                            {
+                                true
+                            } else if is_ident_continue(bp) {
+                                let mut ws = before_pipe;
+                                while ws > 0 && is_ident_continue(bytes[ws - 1]) {
+                                    ws -= 1;
+                                }
+                                let w = &prod_masked[ws..before_pipe];
+                                !is_raw_ident_prefix(prod_masked, ws)
+                                    && matches!(
+                                        w,
+                                        "move" | "return" | "in" | "break" | "yield" | "async"
+                                    )
+                            } else {
+                                false
+                            }
+                        };
+                        if can_start_closure {
+                            // Confirm a matching closing `|` exists after `cur_brace`'s `}`.
+                            if let Some(cb) = find_matching_close_brace(bytes, cur_brace) {
+                                let mut fwd = cb + 1;
+                                let mut fpd = 0usize;
+                                let mut fkd = 0usize;
+                                let mut fbd = 0usize;
+                                let mut fad = 0usize;
+                                while fwd < bytes.len() {
+                                    match bytes[fwd] {
+                                        b'(' => fpd += 1,
+                                        b')' => {
+                                            if fpd == 0 {
+                                                break;
+                                            }
+                                            fpd -= 1;
+                                        }
+                                        b'[' => fkd += 1,
+                                        b']' => {
+                                            if fkd == 0 {
+                                                break;
+                                            }
+                                            fkd -= 1;
+                                        }
+                                        b'{' => fbd += 1,
+                                        b'}' => {
+                                            if fbd == 0 {
+                                                break;
+                                            }
+                                            fbd -= 1;
+                                        }
+                                        b'<' if fpd == 0 && fkd == 0 && fbd == 0 => fad += 1,
+                                        b'>' if fpd == 0 && fkd == 0 && fbd == 0 => {
+                                            if fwd > 0 && bytes[fwd - 1] == b'=' {
+                                                break;
+                                            }
+                                            if fwd == 0 || bytes[fwd - 1] != b'-' {
+                                                fad = fad.saturating_sub(1);
+                                            }
+                                        }
+                                        b';' if fpd == 0 && fkd == 0 && fbd == 0 && fad == 0 => {
+                                            break;
+                                        }
+                                        b'|' if fpd == 0 && fkd == 0 && fbd == 0 && fad == 0 => {
+                                            if !(fwd + 1 < bytes.len() && bytes[fwd + 1] == b'|') {
+                                                return false;
+                                            }
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                    fwd += 1;
+                                }
+                            }
+                        }
+                        break;
+                    }
                     if is_ident_continue(b) {
                         let end = scan;
                         while scan > 0 && is_ident_continue(bytes[scan - 1]) {
@@ -13271,39 +13592,34 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
             break;
         };
         if header_has_keyword(prod_masked, outer_brace, "match") {
-            #[derive(Clone, Copy, PartialEq, Eq)]
-            enum MatchArmPart {
-                Pattern,
-                Guard,
-                Body,
-            }
             let mut scan = outer_brace + 1;
             let mut p_depth = 0usize;
             let mut b_depth = 0usize;
             let mut c_depth = 0usize;
-            let mut top_brace_is_block = false;
-            let mut arm_body_start = outer_brace + 1;
-            let mut part = MatchArmPart::Pattern;
+            let mut in_guard = false;
+            let mut cur_brace_in_body = false;
             while scan < cur_brace {
                 let b = bytes[scan];
                 if p_depth == 0 && b_depth == 0 && c_depth == 0 {
                     if b == b'=' && scan + 1 < cur_brace && bytes[scan + 1] == b'>' {
-                        part = MatchArmPart::Body;
-                        arm_body_start = scan + 2;
-                        scan += 2;
+                        let (arm_end, next_arm) = find_match_arm_body_end(prod_masked, scan + 2);
+                        if cur_brace < arm_end {
+                            cur_brace_in_body = true;
+                            break;
+                        }
+                        in_guard = false;
+                        scan = next_arm.max(scan + 2);
                         continue;
                     }
-                    if b == b',' && part == MatchArmPart::Body {
-                        part = MatchArmPart::Pattern;
-                        scan += 1;
-                        continue;
-                    }
-                    if part == MatchArmPart::Pattern && is_ident_start(b) {
+                    if !in_guard && is_ident_start(b) {
                         let is_raw = is_raw_ident_prefix(prod_masked, scan);
                         if let Some((ident, end)) = read_ident(bytes, scan) {
-                            if !is_raw && ident == "if" && is_ident_boundary_right(prod_masked, end)
+                            if !is_raw
+                                && is_ident_boundary_left(prod_masked, scan)
+                                && ident == "if"
+                                && is_ident_boundary_right(prod_masked, end)
                             {
-                                part = MatchArmPart::Guard;
+                                in_guard = true;
                             }
                             scan = end;
                             continue;
@@ -13315,121 +13631,13 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                     b')' => p_depth = p_depth.saturating_sub(1),
                     b'[' => b_depth += 1,
                     b']' => b_depth = b_depth.saturating_sub(1),
-                    b'{' => {
-                        if p_depth == 0
-                            && b_depth == 0
-                            && c_depth == 0
-                            && part == MatchArmPart::Body
-                        {
-                            // Determine if this `{` starts a block expression (`{ ... }`, `if cond { ... }`,
-                            // `unsafe { ... }`, etc.) vs a struct literal (`Sink {}`).
-                            let body_prefix = prod_masked[arm_body_start..scan].trim();
-                            let body_starts_with_block_kw = body_prefix.is_empty()
-                                || read_ident(body_prefix.as_bytes(), 0).is_some_and(
-                                    |(w, w_end)| {
-                                        !is_raw_ident_prefix(body_prefix, 0)
-                                            && is_ident_boundary_right(body_prefix, w_end)
-                                            && matches!(
-                                                w,
-                                                "if" | "match"
-                                                    | "loop"
-                                                    | "while"
-                                                    | "for"
-                                                    | "unsafe"
-                                                    | "async"
-                                                    | "const"
-                                                    | "try"
-                                            )
-                                    },
-                                );
-                            if body_starts_with_block_kw {
-                                top_brace_is_block = true;
-                            } else {
-                                let mut prev = scan;
-                                while prev > outer_brace + 1
-                                    && bytes[prev - 1].is_ascii_whitespace()
-                                {
-                                    prev -= 1;
-                                }
-                                top_brace_is_block = if prev <= outer_brace + 1 {
-                                    true
-                                } else {
-                                    let pb = bytes[prev - 1];
-                                    if pb == b'>' {
-                                        prev >= 2 && bytes[prev - 2] == b'='
-                                    } else if is_ident_continue(pb) {
-                                        let mut ws = prev;
-                                        while ws > outer_brace + 1
-                                            && is_ident_continue(bytes[ws - 1])
-                                        {
-                                            ws -= 1;
-                                        }
-                                        let w = &prod_masked[ws..prev];
-                                        !is_raw_ident_prefix(prod_masked, ws)
-                                            && matches!(
-                                                w,
-                                                "if" | "else"
-                                                    | "match"
-                                                    | "loop"
-                                                    | "while"
-                                                    | "for"
-                                                    | "unsafe"
-                                                    | "async"
-                                                    | "const"
-                                                    | "try"
-                                            )
-                                    } else {
-                                        true
-                                    }
-                                };
-                            }
-                        }
-                        c_depth += 1;
-                    }
-                    b'}' => {
-                        c_depth = c_depth.saturating_sub(1);
-                        if p_depth == 0
-                            && b_depth == 0
-                            && c_depth == 0
-                            && part == MatchArmPart::Body
-                        {
-                            let next = skip_ws(bytes, scan + 1);
-                            let continues_expr = next < cur_brace
-                                && (matches!(
-                                    bytes[next],
-                                    b'.' | b'?'
-                                        | b'+'
-                                        | b'-'
-                                        | b'*'
-                                        | b'/'
-                                        | b'%'
-                                        | b'^'
-                                        | b'='
-                                        | b'!'
-                                        | b'<'
-                                        | b'>'
-                                ) || (bytes[next] == b'[' && !top_brace_is_block)
-                                    || (bytes[next] == b'&'
-                                        && (!top_brace_is_block
-                                            || bytes.get(next + 1) == Some(&b'&')))
-                                    || (bytes[next] == b'|'
-                                        && (!top_brace_is_block
-                                            || bytes.get(next + 1) == Some(&b'|')))
-                                    || read_ident(bytes, next).is_some_and(|(w, w_end)| {
-                                        !is_raw_ident_prefix(prod_masked, next)
-                                            && matches!(w, "else" | "as")
-                                            && is_ident_boundary_right(prod_masked, w_end)
-                                    }));
-                            if !continues_expr {
-                                part = MatchArmPart::Pattern;
-                            }
-                        }
-                    }
+                    b'{' => c_depth += 1,
+                    b'}' => c_depth = c_depth.saturating_sub(1),
                     _ => {}
                 }
                 scan += 1;
             }
-            if part == MatchArmPart::Pattern {
+            if !cur_brace_in_body && !in_guard {
                 return false;
             }
             break;
@@ -13879,31 +14087,8 @@ fn scan_safety_contract_source_preprocessed(
                         true
                     } else if prev_b == b'>' {
                         // Only treat `>` as a call target when it closes a `::<...>` turbofish
-                        // (not `=>` match arrows or comparison `>` / shift `>>`).
-                        if pre >= 2 && mbytes[pre - 2] == b'=' {
-                            false
-                        } else {
-                            let mut scan_gt = pre - 1;
-                            let mut ad = 1usize;
-                            let mut open_lt = None;
-                            while scan_gt > 0 {
-                                scan_gt -= 1;
-                                if mbytes[scan_gt] == b'>' {
-                                    if scan_gt == 0 || mbytes[scan_gt - 1] != b'-' {
-                                        ad += 1;
-                                    }
-                                } else if mbytes[scan_gt] == b'<' {
-                                    ad -= 1;
-                                    if ad == 0 {
-                                        open_lt = Some(scan_gt);
-                                        break;
-                                    }
-                                } else if matches!(mbytes[scan_gt], b';' | b'{' | b'}') {
-                                    break;
-                                }
-                            }
-                            open_lt.is_some_and(|lt| prod_masked[..lt].trim_end().ends_with("::"))
-                        }
+                        // (including array lengths `::<[u8; 4]>` and const blocks `::<{ 1 + 2 }>`).
+                        skip_turbofish_backward(mbytes, pre, true).is_some()
                     } else if is_ident_continue(prev_b) {
                         let mut ws = pre;
                         while ws > 0 && is_ident_continue(mbytes[ws - 1]) {
@@ -13945,7 +14130,38 @@ fn scan_safety_contract_source_preprocessed(
                 let mut inner_bd = 0usize;
                 let mut inner_ad = 0usize;
                 let mut is_place_expr = true;
-                for (idx, &ib) in inner_bytes.iter().enumerate() {
+                let mut idx = 0usize;
+                while idx < inner_bytes.len() {
+                    let ib = inner_bytes[idx];
+                    if inner_pd == 0
+                        && inner_kd == 0
+                        && inner_bd == 0
+                        && inner_ad == 0
+                        && is_ident_start(ib)
+                        && is_ident_boundary_left(inner_str, idx)
+                        && !is_raw_ident_prefix(inner_str, idx)
+                    {
+                        if let Some((kw, kw_end)) = read_ident(inner_bytes, idx) {
+                            if is_ident_boundary_right(inner_str, kw_end)
+                                && matches!(kw, "if" | "while" | "match" | "for")
+                            {
+                                let is_hrtb = kw == "for" && {
+                                    let after = skip_ws(inner_bytes, kw_end);
+                                    after < inner_bytes.len() && inner_bytes[after] == b'<'
+                                };
+                                if !is_hrtb {
+                                    let (hdr_end, found_brace) =
+                                        find_header_expr_end(inner_str, kw_end, false, false);
+                                    if found_brace {
+                                        idx = hdr_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                            idx = kw_end;
+                            continue;
+                        }
+                    }
                     match ib {
                         b'(' => inner_pd += 1,
                         b')' => inner_pd = inner_pd.saturating_sub(1),
@@ -14005,6 +14221,7 @@ fn scan_safety_contract_source_preprocessed(
                         }
                         _ => {}
                     }
+                    idx += 1;
                 }
                 if inner_ad != 0 {
                     is_place_expr = false;
@@ -14041,6 +14258,7 @@ fn scan_safety_contract_source_preprocessed(
                         | "borrow_mut"
                         | "deref_mut"
                         | "as_mut"
+                        | "clone_from"
                 ) {
                     citation_count += 1;
                     violations.push(format!(

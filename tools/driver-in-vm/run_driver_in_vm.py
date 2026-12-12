@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import gzip
 import io
 import secrets
@@ -1182,39 +1183,84 @@ def _assert_no_symlink_components(path: pathlib.Path) -> None:
                 raise RuntimeError(f"refusing to write report through symlink path component: {cur}")
 
 
+def _open_parent_dir_nofollow(parent: pathlib.Path) -> int:
+    abs_parent = pathlib.Path(os.path.abspath(str(parent)))
+    parts = abs_parent.parts
+    if not parts:
+        raise RuntimeError(f"invalid report parent directory: {parent}")
+    dir_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        dir_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        dir_flags |= os.O_NOFOLLOW
+    cur_fd = os.open(parts[0], dir_flags)
+    try:
+        for part in parts[1:]:
+            if not part or part == ".":
+                continue
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise RuntimeError(
+                        f"refusing to write report through symlink path component: {part}"
+                    ) from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
 def _write_report_atomic(out_path: pathlib.Path, text: str) -> None:
     _assert_no_symlink_components(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    _assert_no_symlink_components(out_path)
-    if out_path.is_symlink():
-        raise RuntimeError(f"refusing to overwrite symlink report path: {out_path}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    tmp_path = None
-    fd = -1
-    for _ in range(32):
-        candidate = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
-        try:
-            fd = os.open(candidate, flags, 0o600)
-            tmp_path = candidate
-            break
-        except FileExistsError:
-            continue
-    if tmp_path is None or fd < 0:
-        raise RuntimeError("exhausted temporary report filename attempts")
+    if not out_path.name or out_path.name in (".", ".."):
+        raise RuntimeError(f"invalid report filename: {out_path}")
+    parent_fd = _open_parent_dir_nofollow(out_path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, out_path)
-    except BaseException:
         try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
+            st = os.lstat(out_path.name, dir_fd=parent_fd)
+            if stat.S_ISLNK(st.st_mode):
+                raise RuntimeError(f"refusing to overwrite symlink report path: {out_path}")
+        except FileNotFoundError:
             pass
-        raise
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        tmp_name = None
+        fd = -1
+        for _ in range(32):
+            candidate = f".{out_path.name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+            try:
+                fd = os.open(candidate, flags, 0o600, dir_fd=parent_fd)
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if tmp_name is None or fd < 0:
+            raise RuntimeError("exhausted temporary report filename attempts")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, out_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(parent_fd)
 
 
 def resolve_wmi_module_path(

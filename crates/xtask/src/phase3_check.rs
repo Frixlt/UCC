@@ -2181,7 +2181,13 @@ fn collect_cfg_test_out_of_line_mod_targets(
                 }
             } else if after_hash < len && bytes[after_hash] == b'[' {
                 if let Some(close) = find_matching_bracket(bytes, after_hash) {
-                    if paren_depth == 0 && bracket_depth == 0 {
+                    let in_mod_item_scope = paren_depth == 0
+                        && bracket_depth == 0
+                        && (brace_depth == 0
+                            || inline_mod_stack
+                                .last()
+                                .is_some_and(|&(d, _, _, _)| brace_depth == d + 1));
+                    if in_mod_item_scope {
                         let attr_body = &comment_stripped[after_hash + 1..close];
                         if arch_check::is_cfg_test_attribute(attr_body.trim()) {
                             pending_cfg_test = true;
@@ -2280,7 +2286,13 @@ fn collect_cfg_test_out_of_line_mod_targets(
                     i = end;
                     continue;
                 }
-                if paren_depth == 0 && bracket_depth == 0 && !is_raw && ident == "mod" {
+                let in_mod_item_scope = paren_depth == 0
+                    && bracket_depth == 0
+                    && (brace_depth == 0
+                        || inline_mod_stack
+                            .last()
+                            .is_some_and(|&(d, _, _, _)| brace_depth == d + 1));
+                if in_mod_item_scope && !is_raw && ident == "mod" {
                     let p_name = skip_ws(bytes, end);
                     if let Some((mod_name, after_name)) = read_rust_ident(bytes, p_name) {
                         let p_after = skip_ws(bytes, after_name);
@@ -3173,6 +3185,7 @@ fn decode_toml_basic_escapes(inner: &str, multiline: bool) -> String {
                 b'u' if i + 6 <= bytes.len() => {
                     if let Some(ch) = inner
                         .get(i + 2..i + 6)
+                        .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
                         .and_then(|hex| u32::from_str_radix(hex, 16).ok())
                         .and_then(char::from_u32)
                     {
@@ -3186,6 +3199,7 @@ fn decode_toml_basic_escapes(inner: &str, multiline: bool) -> String {
                 b'U' if i + 10 <= bytes.len() => {
                     if let Some(ch) = inner
                         .get(i + 2..i + 10)
+                        .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
                         .and_then(|hex| u32::from_str_radix(hex, 16).ok())
                         .and_then(char::from_u32)
                     {
@@ -3613,10 +3627,10 @@ fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
 
 fn parse_toml_string_literal(raw: &str) -> Option<String> {
     let val = raw.trim();
-    if let Some(mut inner) = val
-        .strip_prefix("\"\"\"")
-        .and_then(|s| s.strip_suffix("\"\"\""))
-    {
+    if val.starts_with("\"\"\"") {
+        let mut inner = val
+            .strip_prefix("\"\"\"")
+            .and_then(|s| s.strip_suffix("\"\"\""))?;
         if let Some(rest) = inner.strip_prefix("\r\n") {
             inner = rest;
         } else if let Some(rest) = inner.strip_prefix('\n') {
@@ -3624,7 +3638,10 @@ fn parse_toml_string_literal(raw: &str) -> Option<String> {
         }
         return Some(decode_toml_basic_escapes(inner, true));
     }
-    if let Some(mut inner) = val.strip_prefix("'''").and_then(|s| s.strip_suffix("'''")) {
+    if val.starts_with("'''") {
+        let mut inner = val
+            .strip_prefix("'''")
+            .and_then(|s| s.strip_suffix("'''"))?;
         if let Some(rest) = inner.strip_prefix("\r\n") {
             inner = rest;
         } else if let Some(rest) = inner.strip_prefix('\n') {
