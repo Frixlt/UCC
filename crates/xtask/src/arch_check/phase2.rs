@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! `syn`-based Phase 2 kernel validation gates (`VALIDATION_GEN_ZERO_DIFF` and
+//! `KERNEL_VALIDATION_SAFETY_BOUNDS`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use syn::visit::{self, Visit};
+use syn::{
+    Attribute, Expr, ExprStruct, FnArg, Item, ItemConst, ItemFn, ItemMod, Lit, Pat, Stmt, UseTree,
+};
+
+use super::rust_ast::{has_cfg_test_attr, item_attrs};
+use super::{
+    check_existing_ancestors_no_symlinks, check_path_no_symlinks, Phase2GateReport,
+    KERNEL_VALIDATION_REL_PATH, SAFETY_CONTRACT_SRC_REL_PATH, SPEC_GEN_MANIFEST_REL_PATH,
+    VALIDATION_GEN_REL_PATH,
+};
+
+/// Upper/lower safety bounds verified against `kernel/uwcc-rs/src/validation.rs`
+/// and `validation_gen.rs` (Contract C13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelSafetyBounds {
+    pub max_smrw_len: u64,
+    pub max_smrw_table_limit: u64,
+    pub max_pwup_level: u64,
+    pub max_pwbt_eighth_watts: u64,
+    pub max_pwdb_eighth_watts: u64,
+    pub max_fan_duty_raw: u64,
+    pub min_deadman_ms: u64,
+    pub max_deadman_ms: u64,
+    pub max_deadman_gen_jump: u64,
+    pub min_ec_read_addr: u64,
+    pub max_ec_read_addr: u64,
+}
+
+impl Default for KernelSafetyBounds {
+    fn default() -> Self {
+        Self {
+            max_smrw_len: 128,
+            max_smrw_table_limit: 512,
+            max_pwup_level: 100,
+            max_pwbt_eighth_watts: 1600,
+            max_pwdb_eighth_watts: 1600,
+            max_fan_duty_raw: 200,
+            min_deadman_ms: 500,
+            max_deadman_ms: 30_000,
+            max_deadman_gen_jump: 16,
+            min_ec_read_addr: 0x0400,
+            max_ec_read_addr: 0x0FFF,
+        }
+    }
+}
+
+/// Compares expected vs actual `validation_gen.rs` bytes, returning a concise diff message.
+pub fn compare_validation_gen_bytes(expected: &[u8], actual: &[u8]) -> Result<(), String> {
+    if expected == actual {
+        return Ok(());
+    }
+    let exp = String::from_utf8_lossy(expected);
+    let act = String::from_utf8_lossy(actual);
+    for (idx, (el, al)) in exp.lines().zip(act.lines()).enumerate() {
+        if el != al {
+            return Err(format!(
+                "validation_gen.rs drifted at line {}: expected `{el}`, found `{al}`",
+                idx + 1
+            ));
+        }
+    }
+    Err(format!(
+        "validation_gen.rs length drifted: expected {} bytes, found {} bytes",
+        expected.len(),
+        actual.len()
+    ))
+}
+
+/// Gate 3: Runs `ucc-spec-gen --check` to verify `validation_gen.rs` has zero drift.
+pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
+    const RULE: &str = "VALIDATION_GEN_ZERO_DIFF";
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+
+    let mut missing = Vec::new();
+    for rel in [
+        SPEC_GEN_MANIFEST_REL_PATH,
+        VALIDATION_GEN_REL_PATH,
+        "tools/Cargo.toml",
+        "tools/Cargo.lock",
+    ] {
+        match check_path_no_symlinks(&root, rel) {
+            Ok(Some(m)) if m.is_file() => {}
+            Ok(_) => missing.push(format!("Missing {rel}")),
+            Err(e) => missing.push(format!("{rel}: {e}")),
+        }
+    }
+    if !missing.is_empty() {
+        return Phase2GateReport::err(RULE, missing.join("; "));
+    }
+
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        Some(raw) => {
+            let p = std::path::PathBuf::from(raw);
+            if p.is_relative() {
+                match std::env::current_dir() {
+                    Ok(cwd) => cwd.join(p),
+                    Err(e) => {
+                        return Phase2GateReport::err(
+                            RULE,
+                            format!("Failed resolving CARGO_TARGET_DIR: {e}"),
+                        )
+                    }
+                }
+            } else {
+                p
+            }
+        }
+        None => root.join("target"),
+    };
+    if let Err(e) = check_existing_ancestors_no_symlinks(&target_dir, "target_dir") {
+        return Phase2GateReport::err(RULE, e);
+    }
+
+    let out = std::process::Command::new(&cargo)
+        .args(["run", "--quiet", "--locked", "--offline", "--target-dir"])
+        .arg(&target_dir)
+        .arg("--manifest-path")
+        .arg(root.join("tools/Cargo.toml"))
+        .args(["-p", "ucc-spec-gen", "--", "--check", "--repo-root"])
+        .arg(&root)
+        .current_dir(&root)
+        .output();
+
+    match out {
+        Ok(o) if o.status.success() => Phase2GateReport::from_violations(RULE, Vec::new()),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            Phase2GateReport::from_violations(
+                RULE,
+                vec![format!(
+                    "ucc-spec-gen --check failed (exit {:?}): {detail}",
+                    o.status.code()
+                )],
+            )
+        }
+        Err(e) => Phase2GateReport::err(
+            RULE,
+            format!("Failed spawning cargo run -p ucc-spec-gen: {e}"),
+        ),
+    }
+}
+
+/// Gate 4: Cross-checks `validation.rs` and `validation_gen.rs` against `KernelSafetyBounds`
+/// tightened by `tools/ucc-safety-contract`.
+pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
+    const RULE: &str = "KERNEL_VALIDATION_SAFETY_BOUNDS";
+    let read_checked = |rel: &str| -> Result<String, String> {
+        match check_path_no_symlinks(repo_root, rel)? {
+            Some(m) if m.is_file() => {}
+            _ => return Err(format!("Failed reading {rel}: file missing")),
+        }
+        crate::read_regular_to_string_nofollow(&repo_root.join(rel))
+            .map_err(|e| format!("Failed reading {rel}: {e}"))
+    };
+    let content = match read_checked(KERNEL_VALIDATION_REL_PATH) {
+        Ok(c) => c,
+        Err(e) => return Phase2GateReport::err(RULE, e),
+    };
+    let gen_content = match read_checked(VALIDATION_GEN_REL_PATH) {
+        Ok(c) => c,
+        Err(e) => return Phase2GateReport::err(RULE, e),
+    };
+
+    let rs_files = match super::safety_contract::collect_contract_rs_files(repo_root) {
+        Ok(f) => f,
+        Err(e) => return Phase2GateReport::err(RULE, e),
+    };
+
+    let mut bounds = KernelSafetyBounds::default();
+    let (mut saw_min, mut saw_max) = (false, false);
+    for path in &rs_files {
+        let csrc = match crate::read_regular_to_string_nofollow(path) {
+            Ok(s) => s,
+            Err(e) => {
+                return Phase2GateReport::err(
+                    RULE,
+                    format!("Failed reading {}: {e}", path.display()),
+                )
+            }
+        };
+        if let Ok(file) = syn::parse_file(&csrc) {
+            let mut v = ContractBoundsVisitor::default();
+            v.visit_file(&file);
+            for (name, val) in v.consts {
+                match name.as_str() {
+                    "MAX_PWUP_LEVEL" => bounds.max_pwup_level = bounds.max_pwup_level.min(val),
+                    "MAX_PWBT_EIGHTH_WATTS" => {
+                        bounds.max_pwbt_eighth_watts = bounds.max_pwbt_eighth_watts.min(val)
+                    }
+                    "MAX_PWDB_EIGHTH_WATTS" => {
+                        bounds.max_pwdb_eighth_watts = bounds.max_pwdb_eighth_watts.min(val)
+                    }
+                    "MAX_FAN_DUTY_RAW" => {
+                        bounds.max_fan_duty_raw = bounds.max_fan_duty_raw.min(val)
+                    }
+                    "MAX_DEADMAN_MS" => {
+                        bounds.max_deadman_ms = bounds.max_deadman_ms.min(val);
+                        saw_max = true;
+                    }
+                    "MIN_DEADMAN_MS" => {
+                        bounds.min_deadman_ms = bounds.min_deadman_ms.max(val);
+                        saw_min = true;
+                    }
+                    _ => {}
+                }
+            }
+            for val in v.deadman_max_fields {
+                bounds.max_deadman_ms = bounds.max_deadman_ms.min(val);
+                saw_max = true;
+            }
+            for val in v.deadman_min_fields {
+                bounds.min_deadman_ms = bounds.min_deadman_ms.max(val);
+                saw_min = true;
+            }
+        }
+    }
+
+    let mut violations = Vec::new();
+    if !saw_min {
+        violations.push(format!(
+            "{SAFETY_CONTRACT_SRC_REL_PATH}: missing `deadman_min_ms`/`MIN_DEADMAN_MS`"
+        ));
+    }
+    if !saw_max {
+        violations.push(format!(
+            "{SAFETY_CONTRACT_SRC_REL_PATH}: missing `deadman_max_ms`/`MAX_DEADMAN_MS`"
+        ));
+    }
+    let (gen_v, gen_vals) = validate_kernel_validation_source(
+        VALIDATION_GEN_REL_PATH,
+        "ec_write_clear_mask_gen",
+        &gen_content,
+        bounds,
+        None,
+    );
+    violations.extend(gen_v);
+    let (val_v, _) = validate_kernel_validation_source(
+        KERNEL_VALIDATION_REL_PATH,
+        "ec_write_clear_mask",
+        &content,
+        bounds,
+        Some(&gen_vals),
+    );
+    violations.extend(val_v);
+    Phase2GateReport::from_violations(RULE, violations)
+}
+
+/// Validates `kernel/uwcc-rs/src/validation.rs` source against `bounds`.
+pub fn validate_kernel_validation_content(
+    content: &str,
+    bounds: KernelSafetyBounds,
+) -> Vec<String> {
+    validate_kernel_validation_source(
+        KERNEL_VALIDATION_REL_PATH,
+        "ec_write_clear_mask",
+        content,
+        bounds,
+        None,
+    )
+    .0
+}
+
+fn eval_u64_lit(expr: &Expr) -> Option<u64> {
+    match expr {
+        Expr::Lit(el) => match &el.lit {
+            Lit::Int(li) => li.base10_parse::<u64>().ok(),
+            _ => None,
+        },
+        Expr::Paren(p) => eval_u64_lit(&p.expr),
+        Expr::Group(g) => eval_u64_lit(&g.expr),
+        Expr::Cast(c) => eval_u64_lit(&c.expr),
+        Expr::Binary(b) => {
+            let l = eval_u64_lit(&b.left)?;
+            let r = eval_u64_lit(&b.right)?;
+            match b.op {
+                syn::BinOp::Add(_) => l.checked_add(r),
+                syn::BinOp::Sub(_) => l.checked_sub(r),
+                syn::BinOp::Mul(_) => l.checked_mul(r),
+                syn::BinOp::Div(_) => l.checked_div(r),
+                syn::BinOp::BitOr(_) => Some(l | r),
+                syn::BinOp::BitAnd(_) => Some(l & r),
+                syn::BinOp::Shl(_) => u32::try_from(r).ok().and_then(|s| l.checked_shl(s)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct ContractBoundsVisitor {
+    consts: Vec<(String, u64)>,
+    deadman_min_fields: Vec<u64>,
+    deadman_max_fields: Vec<u64>,
+}
+
+impl<'ast> Visit<'ast> for ContractBoundsVisitor {
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        if !has_cfg_test_attr(&item.attrs) {
+            visit::visit_item_mod(self, item);
+        }
+    }
+    fn visit_item_const(&mut self, item: &'ast ItemConst) {
+        if !has_cfg_test_attr(&item.attrs) {
+            if let Some(v) = eval_u64_lit(&item.expr) {
+                self.consts.push((item.ident.to_string(), v));
+            }
+        }
+    }
+    fn visit_expr_struct(&mut self, es: &'ast ExprStruct) {
+        for f in &es.fields {
+            if let syn::Member::Named(id) = &f.member {
+                if let Some(v) = eval_u64_lit(&f.expr) {
+                    if id == "deadman_min_ms" {
+                        self.deadman_min_fields.push(v);
+                    } else if id == "deadman_max_ms" {
+                        self.deadman_max_fields.push(v);
+                    }
+                }
+            }
+        }
+        visit::visit_expr_struct(self, es);
+    }
+}
+
+struct ValidationHygieneVisitor<'a> {
+    rel: &'a str,
+    violations: &'a mut Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for ValidationHygieneVisitor<'_> {
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        if !has_cfg_test_attr(&item.attrs) {
+            visit::visit_item_mod(self, item);
+        }
+    }
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        if attr
+            .path()
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "path")
+        {
+            self.violations
+                .push(format!("{}: forbidden `#[path]` attribute", self.rel));
+        }
+        visit::visit_attribute(self, attr);
+    }
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "include")
+        {
+            self.violations
+                .push(format!("{}: forbidden `include!` macro", self.rel));
+        }
+        visit::visit_macro(self, mac);
+    }
+}
+
+fn validate_kernel_validation_source(
+    rel_path: &str,
+    clear_mask_fn: &str,
+    content: &str,
+    bounds: KernelSafetyBounds,
+    gen_vals: Option<&BTreeMap<String, u64>>,
+) -> (Vec<String>, BTreeMap<String, u64>) {
+    let mut violations = Vec::new();
+    let mut extracted = BTreeMap::new();
+    let Ok(file) = syn::parse_file(content) else {
+        violations.push(format!("{rel_path}: failed parsing Rust AST with syn"));
+        return (violations, extracted);
+    };
+
+    let allow_ssot = rel_path == KERNEL_VALIDATION_REL_PATH;
+    let mut gen_reexports = BTreeSet::new();
+    let mut top_consts: BTreeMap<String, Result<u64, String>> = BTreeMap::new();
+    let mut clear_mask_fns: Vec<&ItemFn> = Vec::new();
+
+    ValidationHygieneVisitor {
+        rel: rel_path,
+        violations: &mut violations,
+    }
+    .visit_file(&file);
+
+    for item in &file.items {
+        if has_cfg_test_attr(item_attrs(item)) {
+            continue;
+        }
+        match item {
+            Item::Mod(m) if m.content.is_none() => {
+                violations.push(format!(
+                    "{rel_path}: external `mod {};` is forbidden",
+                    m.ident
+                ));
+            }
+            Item::Macro(m) if m.mac.path.is_ident("macro_rules") => {
+                violations.push(format!("{rel_path}: `macro_rules!` is forbidden"));
+            }
+            Item::Use(u) if allow_ssot => {
+                collect_validation_gen_reexports(&u.tree, &mut Vec::new(), &mut gen_reexports);
+            }
+            Item::Const(c) => {
+                let name = c.ident.to_string();
+                let entry = eval_u64_lit(&c.expr)
+                    .ok_or_else(|| format!("non-literal safety constant `{name}`"));
+                if top_consts.contains_key(&name) {
+                    top_consts.insert(
+                        name.clone(),
+                        Err(format!("duplicate safety constant `{name}`")),
+                    );
+                } else {
+                    top_consts.insert(name, entry);
+                }
+            }
+            Item::Fn(f) if f.sig.ident == clear_mask_fn => clear_mask_fns.push(f),
+            _ => {}
+        }
+    }
+
+    let bound_checks = [
+        ("UWCC_SMRW_MAX_LEN", None, Some(bounds.max_smrw_len)),
+        (
+            "UWCC_SMRW_TABLE_LIMIT",
+            None,
+            Some(bounds.max_smrw_table_limit),
+        ),
+        ("UWCC_PWUP_MAX_LEVEL", None, Some(bounds.max_pwup_level)),
+        (
+            "UWCC_PWBT_MAX_WATTS",
+            None,
+            Some(bounds.max_pwbt_eighth_watts),
+        ),
+        (
+            "UWCC_PWDB_MAX_WATTS",
+            None,
+            Some(bounds.max_pwdb_eighth_watts),
+        ),
+        ("UWCC_FAN_DUTY_MAX_RAW", None, Some(bounds.max_fan_duty_raw)),
+        ("UWCC_DEADMAN_MIN_MS", Some(bounds.min_deadman_ms), None),
+        ("UWCC_DEADMAN_MAX_MS", None, Some(bounds.max_deadman_ms)),
+        (
+            "UWCC_DEADMAN_MAX_GEN_JUMP",
+            Some(1),
+            Some(bounds.max_deadman_gen_jump),
+        ),
+        ("EC_READ_ADDR_MIN", Some(bounds.min_ec_read_addr), None),
+        ("EC_READ_ADDR_MAX", None, Some(bounds.max_ec_read_addr)),
+        ("UWCC_MUX_MODE_MIN", Some(1), None),
+        ("UWCC_MUX_MODE_MAX", None, Some(4)),
+    ];
+    for (name, min_allowed, max_allowed) in bound_checks {
+        match top_consts.get(name) {
+            Some(Ok(actual)) => {
+                let actual = *actual;
+                extracted.insert(name.to_string(), actual);
+                if allow_ssot && gen_reexports.contains(name) {
+                    violations.push(format!("{rel_path}: duplicate safety constant `{name}`"));
+                }
+                if let Some(min_v) = min_allowed {
+                    if actual < min_v {
+                        violations.push(format!(
+                            "{rel_path}: `{name}` relaxed to {actual} (min {min_v})"
+                        ));
+                    }
+                }
+                if let Some(max_v) = max_allowed {
+                    if actual > max_v {
+                        violations.push(format!(
+                            "{rel_path}: `{name}` relaxed to {actual} (max {max_v})"
+                        ));
+                    }
+                }
+            }
+            Some(Err(e)) => violations.push(format!("{rel_path}: {e}")),
+            None if !(allow_ssot && gen_reexports.contains(name)) => {
+                violations.push(format!(
+                    "{rel_path}: missing required safety constant `{name}`"
+                ));
+            }
+            None => {}
+        }
+    }
+
+    if let Some(Ok(default_ms)) = top_consts.get("UWCC_DEADMAN_DEFAULT_MS") {
+        extracted.insert("UWCC_DEADMAN_DEFAULT_MS".to_string(), *default_ms);
+        let eff = |n: &str, fb: u64| {
+            extracted.get(n).copied().or_else(|| {
+                (allow_ssot && gen_reexports.contains(n))
+                    .then(|| gen_vals.and_then(|v| v.get(n).copied()).unwrap_or(fb))
+            })
+        };
+        if let (Some(lo), Some(hi)) = (
+            eff("UWCC_DEADMAN_MIN_MS", bounds.min_deadman_ms),
+            eff("UWCC_DEADMAN_MAX_MS", bounds.max_deadman_ms),
+        ) {
+            if *default_ms < lo || *default_ms > hi {
+                violations.push(format!(
+                    "{rel_path}: `UWCC_DEADMAN_DEFAULT_MS` ({default_ms}) outside [{lo}..={hi}]"
+                ));
+            }
+        }
+    } else if let Some(Err(e)) = top_consts.get("UWCC_DEADMAN_DEFAULT_MS") {
+        violations.push(format!("{rel_path}: {e}"));
+    } else if !(allow_ssot && gen_reexports.contains("UWCC_DEADMAN_DEFAULT_MS")) {
+        violations.push(format!(
+            "{rel_path}: missing required safety constant `UWCC_DEADMAN_DEFAULT_MS`"
+        ));
+    }
+
+    match clear_mask_fns.len() {
+        0 => violations.push(format!(
+            "{rel_path}: missing required `{clear_mask_fn}` function"
+        )),
+        1 => validate_ec_write_clear_mask_fn(
+            rel_path,
+            clear_mask_fn,
+            clear_mask_fns[0],
+            allow_ssot,
+            &mut violations,
+        ),
+        _ => violations.push(format!(
+            "{rel_path}: duplicate `{clear_mask_fn}` definitions"
+        )),
+    }
+    (violations, extracted)
+}
+
+fn collect_validation_gen_reexports(
+    tree: &UseTree,
+    prefix: &mut Vec<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match tree {
+        UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            collect_validation_gen_reexports(&p.tree, prefix, out);
+            prefix.pop();
+        }
+        UseTree::Group(g) => g
+            .items
+            .iter()
+            .for_each(|i| collect_validation_gen_reexports(i, prefix, out)),
+        UseTree::Name(n) if prefix.iter().any(|s| s == "validation_gen") => {
+            out.insert(n.ident.to_string());
+        }
+        UseTree::Rename(r) if prefix.iter().any(|s| s == "validation_gen") => {
+            out.insert(r.rename.to_string());
+        }
+        _ => {}
+    }
+}
+
+fn validate_ec_write_clear_mask_fn(
+    rel_path: &str,
+    fn_name: &str,
+    func: &ItemFn,
+    allow_ssot: bool,
+    violations: &mut Vec<String>,
+) {
+    let param_name = func.sig.inputs.first().and_then(|arg| match arg {
+        FnArg::Typed(pt) => match &*pt.pat {
+            Pat::Ident(pi) => Some(pi.ident.to_string()),
+            _ => None,
+        },
+        _ => None,
+    });
+    let stmts: Vec<&Stmt> = func.block.stmts.iter().collect();
+    if stmts.len() != 1 {
+        violations.push(format!(
+            "{rel_path}: `{fn_name}` must contain a single match or delegation expression"
+        ));
+        return;
+    }
+    let expr = match stmts[0] {
+        Stmt::Expr(e, _) => e,
+        _ => {
+            violations.push(format!(
+                "{rel_path}: `{fn_name}` body must be an expression"
+            ));
+            return;
+        }
+    };
+    if allow_ssot {
+        if let Expr::Call(call) = expr {
+            if let Expr::Path(fp) = &*call.func {
+                let segs: Vec<String> = fp
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                if segs.ends_with(&[
+                    "validation_gen".to_string(),
+                    "ec_write_clear_mask_gen".to_string(),
+                ]) && call.args.len() == 1
+                {
+                    if let (Some(p), Expr::Path(ap)) = (&param_name, &call.args[0]) {
+                        if ap.path.is_ident(p) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Expr::Match(em) = expr else {
+        violations.push(format!(
+            "{rel_path}: `{fn_name}` must be a `match` on register address"
+        ));
+        return;
+    };
+    let mut found_07c5 = false;
+    let mut found_07b9 = false;
+    for arm in &em.arms {
+        if arm.guard.is_some() {
+            violations.push(format!(
+                "{rel_path}: `{fn_name}` match arms must not use guards"
+            ));
+            continue;
+        }
+        let mut vals = Vec::new();
+        if collect_pat_u64s(&arm.pat, &mut vals) {
+            let mask = eval_u64_lit(&arm.body);
+            for v in vals {
+                if v == 0x07C5 && mask == Some(0x10) {
+                    found_07c5 = true;
+                } else if v == 0x07B9 && mask == Some(0x80) {
+                    found_07b9 = true;
+                }
+            }
+        }
+    }
+    if !found_07c5 {
+        violations.push(format!(
+            "{rel_path}: `{fn_name}` missing required `0x07C5 => 0x10` mapping"
+        ));
+    }
+    if !found_07b9 {
+        violations.push(format!(
+            "{rel_path}: `{fn_name}` missing required `0x07B9 => 0x80` mapping"
+        ));
+    }
+}
+
+fn collect_pat_u64s(pat: &Pat, out: &mut Vec<u64>) -> bool {
+    match pat {
+        Pat::Lit(pl) => match &pl.lit {
+            Lit::Int(li) => li.base10_parse::<u64>().ok().map(|v| out.push(v)).is_some(),
+            _ => false,
+        },
+        Pat::Or(po) => po.cases.iter().all(|c| collect_pat_u64s(c, out)),
+        Pat::Paren(pp) => collect_pat_u64s(&pp.pat, out),
+        _ => false,
+    }
+}

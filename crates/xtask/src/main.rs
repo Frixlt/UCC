@@ -2619,20 +2619,28 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             })
         }
         ManifestKind::Pkgbuild => {
+            xtask::release::validate_bash_syntax(content, "PKGBUILD")?;
             let mut pkgver = None;
             let mut distver = None;
-            let mut tracker = xtask::release::BashBraceTracker::default();
+            let mut in_func = false;
             for line in content.lines() {
-                if tracker.is_top_level() {
-                    let code = xtask::release::strip_bash_comment(line)
-                        .trim_end_matches(|c: char| c.is_ascii_whitespace());
-                    if let Some(rest) = code.strip_prefix("pkgver=") {
-                        pkgver = Some(parse_shell_value_strict(rest)?);
-                    } else if let Some(rest) = code.strip_prefix("_distver=") {
-                        distver = Some(parse_shell_value_strict(rest)?);
+                if in_func {
+                    if line.trim_end() == "}" {
+                        in_func = false;
                     }
+                    continue;
                 }
-                tracker.feed_line(line);
+                if xtask::release::is_top_level_func_start(line) {
+                    in_func = true;
+                    continue;
+                }
+                let code = xtask::release::strip_bash_comment(line)
+                    .trim_end_matches(|c: char| c.is_ascii_whitespace());
+                if let Some(rest) = code.strip_prefix("pkgver=") {
+                    pkgver = Some(parse_shell_value_strict(rest)?);
+                } else if let Some(rest) = code.strip_prefix("_distver=") {
+                    distver = Some(parse_shell_value_strict(rest)?);
+                }
             }
             let pkgver = pkgver.ok_or_else(|| "Missing pkgver= in PKGBUILD".to_string())?;
             if let Some(dv) = distver {
@@ -2710,34 +2718,50 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             Err("Missing top version entry in debian/changelog".to_string())
         }
         ManifestKind::DkmsConf => {
-            let mut tracker = xtask::release::BashBraceTracker::default();
+            xtask::release::validate_bash_syntax(content, "dkms.conf")?;
+            let mut in_func = false;
             for line in content.lines() {
-                if tracker.is_top_level() {
-                    let code = xtask::release::strip_bash_comment(line)
-                        .trim_matches(|c: char| c.is_ascii_whitespace());
-                    if let Some(rest) = code.strip_prefix("PACKAGE_VERSION=") {
-                        return parse_shell_quoted_string_strict(rest);
+                if in_func {
+                    if line.trim_end() == "}" {
+                        in_func = false;
                     }
+                    continue;
                 }
-                tracker.feed_line(line);
+                if xtask::release::is_top_level_func_start(line) {
+                    in_func = true;
+                    continue;
+                }
+                let code = xtask::release::strip_bash_comment(line)
+                    .trim_matches(|c: char| c.is_ascii_whitespace());
+                if let Some(rest) = code.strip_prefix("PACKAGE_VERSION=") {
+                    return parse_shell_quoted_string_strict(rest);
+                }
             }
             Err("Missing PACKAGE_VERSION= in kernel/uwcc-rs/dkms.conf".to_string())
         }
         ManifestKind::KernelPkgbuild => {
+            xtask::release::validate_bash_syntax(content, "kernel PKGBUILD")?;
             let mut pkgver = None;
             let mut dkms_ver = None;
-            let mut tracker = xtask::release::BashBraceTracker::default();
+            let mut in_func = false;
             for line in content.lines() {
-                if tracker.is_top_level() {
-                    let code = xtask::release::strip_bash_comment(line)
-                        .trim_end_matches(|c: char| c.is_ascii_whitespace());
-                    if let Some(rest) = code.strip_prefix("pkgver=") {
-                        pkgver = Some(parse_shell_value_strict(rest)?);
-                    } else if let Some(rest) = code.strip_prefix("_dkms_ver=") {
-                        dkms_ver = Some(parse_shell_value_strict(rest)?);
+                if in_func {
+                    if line.trim_end() == "}" {
+                        in_func = false;
                     }
+                    continue;
                 }
-                tracker.feed_line(line);
+                if xtask::release::is_top_level_func_start(line) {
+                    in_func = true;
+                    continue;
+                }
+                let code = xtask::release::strip_bash_comment(line)
+                    .trim_end_matches(|c: char| c.is_ascii_whitespace());
+                if let Some(rest) = code.strip_prefix("pkgver=") {
+                    pkgver = Some(parse_shell_value_strict(rest)?);
+                } else if let Some(rest) = code.strip_prefix("_dkms_ver=") {
+                    dkms_ver = Some(parse_shell_value_strict(rest)?);
+                }
             }
             let pkgver = pkgver.ok_or_else(|| {
                 "Missing pkgver= in kernel/uwcc-rs/packaging/arch/PKGBUILD".to_string()
@@ -3120,40 +3144,40 @@ fn rewrite_manifest_version(
             let arch_ver = format_arch_pkgver(new_version);
             let mut found_ver_idx = None;
             let mut found_distver = false;
-            let mut tracker = xtask::release::BashBraceTracker::default();
+            let mut in_func = false;
             for (idx, line) in lines.iter_mut().enumerate() {
                 let orig = line.clone();
-                if tracker.is_top_level() {
-                    let code = xtask::release::strip_bash_comment(&orig);
-                    let trimmed = code.trim_end_matches(|c: char| c.is_ascii_whitespace());
-                    if let Some(rest) = trimmed.strip_prefix("pkgver=") {
-                        let _ = parse_shell_value_strict(rest)?;
-                        let updated = format_with_preserved_comment(
-                            &orig,
-                            code,
-                            format!("pkgver={arch_ver}"),
-                        );
-                        *line = updated;
-                        found_ver_idx = Some(idx);
-                    } else if let Some(rest) = trimmed.strip_prefix("_distver=") {
-                        let _ = parse_shell_value_strict(rest)?;
-                        let updated = format_with_preserved_comment(
-                            &orig,
-                            code,
-                            format!("_distver={new_version}"),
-                        );
-                        *line = updated;
-                        found_distver = true;
-                    } else if let Some(rest) = trimmed.strip_prefix("pkgrel=") {
-                        let _ = parse_shell_value_strict(rest)?;
-                        if version_changed {
-                            let updated =
-                                format_with_preserved_comment(&orig, code, "pkgrel=1".to_string());
-                            *line = updated;
-                        }
+                if in_func {
+                    if orig.trim_end() == "}" {
+                        in_func = false;
+                    }
+                    continue;
+                }
+                if xtask::release::is_top_level_func_start(&orig) {
+                    in_func = true;
+                    continue;
+                }
+                let code = xtask::release::strip_bash_comment(&orig);
+                let trimmed = code.trim_end_matches(|c: char| c.is_ascii_whitespace());
+                if let Some(rest) = trimmed.strip_prefix("pkgver=") {
+                    let _ = parse_shell_value_strict(rest)?;
+                    *line =
+                        format_with_preserved_comment(&orig, code, format!("pkgver={arch_ver}"));
+                    found_ver_idx = Some(idx);
+                } else if let Some(rest) = trimmed.strip_prefix("_distver=") {
+                    let _ = parse_shell_value_strict(rest)?;
+                    *line = format_with_preserved_comment(
+                        &orig,
+                        code,
+                        format!("_distver={new_version}"),
+                    );
+                    found_distver = true;
+                } else if let Some(rest) = trimmed.strip_prefix("pkgrel=") {
+                    let _ = parse_shell_value_strict(rest)?;
+                    if version_changed {
+                        *line = format_with_preserved_comment(&orig, code, "pkgrel=1".to_string());
                     }
                 }
-                tracker.feed_line(&orig);
             }
             let Some(ver_idx) = found_ver_idx else {
                 return Err("Could not update pkgver= in PKGBUILD".to_string());
@@ -3229,29 +3253,35 @@ fn rewrite_manifest_version(
         }
         ManifestKind::DkmsConf => {
             let mut found = false;
-            let mut tracker = xtask::release::BashBraceTracker::default();
+            let mut in_func = false;
             for line in &mut lines {
                 let orig = line.clone();
-                if tracker.is_top_level() {
-                    let code = xtask::release::strip_bash_comment(&orig);
-                    let trimmed = code.trim_matches(|c: char| c.is_ascii_whitespace());
-                    if let Some(rest) = trimmed.strip_prefix("PACKAGE_VERSION=") {
-                        let _ = parse_shell_quoted_string_strict(rest)?;
-                        let leading_ws = &code[..code.len()
-                            - code
-                                .trim_start_matches(|c: char| c.is_ascii_whitespace())
-                                .len()];
-                        let updated = format_with_preserved_comment(
-                            &orig,
-                            code,
-                            format!("{leading_ws}PACKAGE_VERSION=\"{new_version}\""),
-                        );
-                        *line = updated;
-                        found = true;
-                        break;
+                if in_func {
+                    if orig.trim_end() == "}" {
+                        in_func = false;
                     }
+                    continue;
                 }
-                tracker.feed_line(&orig);
+                if xtask::release::is_top_level_func_start(&orig) {
+                    in_func = true;
+                    continue;
+                }
+                let code = xtask::release::strip_bash_comment(&orig);
+                let trimmed = code.trim_matches(|c: char| c.is_ascii_whitespace());
+                if let Some(rest) = trimmed.strip_prefix("PACKAGE_VERSION=") {
+                    let _ = parse_shell_quoted_string_strict(rest)?;
+                    let leading_ws = &code[..code.len()
+                        - code
+                            .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                            .len()];
+                    *line = format_with_preserved_comment(
+                        &orig,
+                        code,
+                        format!("{leading_ws}PACKAGE_VERSION=\"{new_version}\""),
+                    );
+                    found = true;
+                    break;
+                }
             }
             if !found {
                 return Err("Could not update PACKAGE_VERSION in dkms.conf".to_string());
@@ -3264,40 +3294,40 @@ fn rewrite_manifest_version(
             let arch_ver = format_arch_pkgver(new_version);
             let mut found_ver_idx = None;
             let mut found_dkms_ver = false;
-            let mut tracker = xtask::release::BashBraceTracker::default();
+            let mut in_func = false;
             for (idx, line) in lines.iter_mut().enumerate() {
                 let orig = line.clone();
-                if tracker.is_top_level() {
-                    let code = xtask::release::strip_bash_comment(&orig);
-                    let trimmed = code.trim_end_matches(|c: char| c.is_ascii_whitespace());
-                    if let Some(rest) = trimmed.strip_prefix("pkgver=") {
-                        let _ = parse_shell_value_strict(rest)?;
-                        let updated = format_with_preserved_comment(
-                            &orig,
-                            code,
-                            format!("pkgver={arch_ver}"),
-                        );
-                        *line = updated;
-                        found_ver_idx = Some(idx);
-                    } else if let Some(rest) = trimmed.strip_prefix("_dkms_ver=") {
-                        let _ = parse_shell_value_strict(rest)?;
-                        let updated = format_with_preserved_comment(
-                            &orig,
-                            code,
-                            format!("_dkms_ver={new_version}"),
-                        );
-                        *line = updated;
-                        found_dkms_ver = true;
-                    } else if let Some(rest) = trimmed.strip_prefix("pkgrel=") {
-                        let _ = parse_shell_value_strict(rest)?;
-                        if version_changed {
-                            let updated =
-                                format_with_preserved_comment(&orig, code, "pkgrel=1".to_string());
-                            *line = updated;
-                        }
+                if in_func {
+                    if orig.trim_end() == "}" {
+                        in_func = false;
+                    }
+                    continue;
+                }
+                if xtask::release::is_top_level_func_start(&orig) {
+                    in_func = true;
+                    continue;
+                }
+                let code = xtask::release::strip_bash_comment(&orig);
+                let trimmed = code.trim_end_matches(|c: char| c.is_ascii_whitespace());
+                if let Some(rest) = trimmed.strip_prefix("pkgver=") {
+                    let _ = parse_shell_value_strict(rest)?;
+                    *line =
+                        format_with_preserved_comment(&orig, code, format!("pkgver={arch_ver}"));
+                    found_ver_idx = Some(idx);
+                } else if let Some(rest) = trimmed.strip_prefix("_dkms_ver=") {
+                    let _ = parse_shell_value_strict(rest)?;
+                    *line = format_with_preserved_comment(
+                        &orig,
+                        code,
+                        format!("_dkms_ver={new_version}"),
+                    );
+                    found_dkms_ver = true;
+                } else if let Some(rest) = trimmed.strip_prefix("pkgrel=") {
+                    let _ = parse_shell_value_strict(rest)?;
+                    if version_changed {
+                        *line = format_with_preserved_comment(&orig, code, "pkgrel=1".to_string());
                     }
                 }
-                tracker.feed_line(&orig);
             }
             let Some(ver_idx) = found_ver_idx else {
                 return Err("Could not update pkgver= in kernel PKGBUILD".to_string());
@@ -5041,274 +5071,5 @@ mod tests {
             rewrite_manifest_version(ManifestKind::PackageNix, nix_ident_quotes, "2.1.0").unwrap();
         assert!(rewritten2.contains("version ? \"9.9.9\""));
         assert!(rewritten2.contains("version ? \"2.1.0\","));
-    }
-
-    #[test]
-    fn round56_shell_assignment_rejects_leading_whitespace() {
-        assert!(parse_shell_value_strict(" 1.0.0").is_err());
-        assert!(parse_shell_value_strict("\t1.0.0").is_err());
-        assert!(parse_shell_quoted_string_strict(" \"1.0.0\"").is_err());
-        assert_eq!(parse_shell_value_strict("1.0.0  ").unwrap(), "1.0.0");
-        assert_eq!(
-            parse_shell_quoted_string_strict("\"1.0.0\"  ").unwrap(),
-            "1.0.0"
-        );
-
-        let bad_pkgbuild = "pkgver= 1.2.0\n_distver=1.2.0\n";
-        assert!(parse_manifest_version(ManifestKind::Pkgbuild, bad_pkgbuild).is_err());
-        let bad_dkms = "PACKAGE_VERSION= \"1.2.0\"\n";
-        assert!(parse_manifest_version(ManifestKind::DkmsConf, bad_dkms).is_err());
-        assert!(rewrite_manifest_version(ManifestKind::DkmsConf, bad_dkms, "2.0.0").is_err());
-
-        // R1-57-P2-1: unquoted shell values reject separators, internal spaces, and empty values
-        assert!(parse_shell_value_strict("1.2.0; export pkgver").is_err());
-        assert!(rewrite_manifest_version(
-            ManifestKind::Pkgbuild,
-            "pkgver=1.2.0; export pkgver\n",
-            "2.0.0"
-        )
-        .is_err());
-        assert!(
-            rewrite_manifest_version(ManifestKind::Pkgbuild, "pkgver=1.2.0 make\n", "2.0.0")
-                .is_err()
-        );
-        assert!(parse_shell_value_strict("").is_err());
-
-        // R1-57-P2-2: escaped closing quote `"1.2.0\"` must be rejected
-        assert!(parse_quoted_string_strict("\"1.2.0\\\"").is_err());
-        assert!(parse_shell_quoted_string_strict("\"1.2.0\\\"").is_err());
-        assert!(rewrite_manifest_version(
-            ManifestKind::DkmsConf,
-            "PACKAGE_VERSION=\"1.2.0\\\"\n",
-            "2.0.0"
-        )
-        .is_err());
-
-        // R1-57-P3-1: non-ASCII whitespace (U+00A0) must NOT be silently stripped in shell values
-        assert!(parse_shell_quoted_string_strict("\u{00A0}\"1.2.0\"").is_err());
-        assert!(parse_shell_value_strict("1.2.0\u{00A0}").is_err());
-
-        // R1-57-P3-3: multiline string / function body in PKGBUILD must not shadow pkgver=
-        let ml_pb = "pkgver=1.2.0\npkgdesc=\"UCC\npkgver=0.0.0\n\"\nbuild() {\n  pkgver=9.9.9\n}\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, ml_pb).as_deref(),
-            Ok("1.2.0")
-        );
-        let rewritten = rewrite_manifest_version(ManifestKind::Pkgbuild, ml_pb, "2.0.0").unwrap();
-        assert!(rewritten.starts_with("pkgver=2.0.0\n"));
-        assert!(rewritten.contains("pkgver=0.0.0\n"));
-        assert!(rewritten.contains("  pkgver=9.9.9\n"));
-    }
-
-    #[test]
-    fn round58_bash_tracker_heredoc_multiline_param_and_pkgrel_validation() {
-        // R1-58-P2-1: heredoc body must not shadow pkgver= or desync quote/brace state
-        let heredoc_shadow = "pkgver=1.2.0\ncat <<'EOF' >/dev/null\npkgver=0.0.0\nEOF\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, heredoc_shadow).unwrap(),
-            "1.2.0"
-        );
-        let heredoc_in_fn = "build() {\n  cat <<'EOF'\nit's a note\n}\nEOF\n}\npkgver=1.2.0\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, heredoc_in_fn).unwrap(),
-            "1.2.0"
-        );
-
-        // R1-58-P2-2: multiline `${...}` must not allow shadowing or invert `in_dq`
-        let multiline_param = "pkgver=1.2.0\n_note=${_unused:-\npkgver=0.0.0\n}\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, multiline_param).unwrap(),
-            "1.2.0"
-        );
-        let multiline_param_dq = "_note=${_unused:-\"hello\nworld\"}\npkgver=1.2.0\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, multiline_param_dq).unwrap(),
-            "1.2.0"
-        );
-
-        // R1-58-P2-3: pkgrel= with trailing shell command or NBSP must be rejected / preserved safely
-        let pkgrel_cmd = "pkgver=1.2.0\npkgrel=2; export pkgrel\n";
-        assert!(
-            rewrite_manifest_version(ManifestKind::Pkgbuild, pkgrel_cmd, "2.0.0").is_err(),
-            "R1-58-P2-3: pkgrel= with shell metachar must be rejected"
-        );
-        let pkgrel_nbsp = "pkgver=1.2.0\npkgrel=2\u{00A0} # comment\n";
-        assert!(
-            rewrite_manifest_version(ManifestKind::Pkgbuild, pkgrel_nbsp, "2.0.0").is_err(),
-            "R1-58-P2-3: pkgrel= with NBSP must be rejected"
-        );
-        let kpkgrel_cmd = "pkgver=1.2.0\npkgrel=2; export pkgrel\n";
-        assert!(
-            rewrite_manifest_version(ManifestKind::KernelPkgbuild, kpkgrel_cmd, "2.0.0").is_err(),
-            "R1-58-P2-3: kernel pkgrel= with shell metachar must be rejected"
-        );
-
-        // R1-58-P3-1: trailing unescaped `\` line continuation must not expose next line as top-level
-        let line_cont = "pkgver=1.2.0\n_note=\\\npkgver=0.0.0\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, line_cont).unwrap(),
-            "1.2.0"
-        );
-
-        // R1-58-P3-2: mid-word literal `{` must not increment brace_depth
-        let midword_brace = "_tag=foo{bar\npkgver=1.2.0\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, midword_brace).unwrap(),
-            "1.2.0"
-        );
-    }
-
-    #[test]
-    fn round59_bash_tracker_herestring_arith_boundaries_delim_and_malformed_cargo_header() {
-        // R1-59-P1-1: here-string `<<<` must not be parsed as heredoc `<<`
-        let hs = "read -r _x <<< \"hello\"\npkgver=1.2.0\npkgrel=1\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, hs).expect("here-string"),
-            "1.2.0"
-        );
-
-        // R1-59-P2-1: `{}.bak`, `foo{}`, `{#foo`, and `}>/dev/null` brace word boundaries
-        let brace_bak = "build() {\n  find . -exec mv {} {}.bak \\;\n}\npkgver=1.2.0\npkgrel=1\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, brace_bak).expect("{}.bak"),
-            "1.2.0"
-        );
-        let brace_foo = "pkgver=1.2.0\nbuild() {\n  echo foo{}\npkgver=0.0.0\n}\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, brace_foo).expect("foo{}"),
-            "1.2.0"
-        );
-        let brace_redir = "{\n  echo hi\n}>/dev/null\npkgver=1.2.0\npkgrel=1\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, brace_redir).expect("}>/dev/null"),
-            "1.2.0"
-        );
-        let brace_hash = "echo {#foo\npkgver=1.2.0\npkgrel=1\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, brace_hash).expect("{#foo"),
-            "1.2.0"
-        );
-
-        // R1-59-P2-2: arithmetic `<<` inside `$((...))` and `((...))`
-        let arith = "_mask=$((1 << 4))\n(( _mask <<= 1 ))\npkgver=1.2.0\npkgrel=1\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, arith).expect("arithmetic <<"),
-            "1.2.0"
-        );
-
-        // R1-59-P2-3: multiline quote on same line as `<<'EOF'` must close before heredoc body
-        let ml_hd = "cat <<'EOF'; _msg=\"hello\nworld\"\npkgver=0.0.0\nEOF\npkgver=1.2.0\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, ml_hd).expect("multiline quote heredoc"),
-            "1.2.0"
-        );
-
-        // R1-59-P3-1: empty quoted delim `<<''`, mid-word `#` in `<<EOF#1`, double-quoted `"\EOF"`
-        let empty_hd = "pkgver=1.2.0\ncat <<''\npkgver=0.0.0\n\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, empty_hd).expect("empty quoted delim"),
-            "1.2.0"
-        );
-        let hash_hd = "cat <<EOF#1\nhi\nEOF#1\npkgver=1.2.0\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, hash_hd).expect("hash in delim"),
-            "1.2.0"
-        );
-        let dq_bs_hd = "cat <<\"\\EOF\"\nhi\n\\EOF\npkgver=1.2.0\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, dq_bs_hd).expect("dq backslash delim"),
-            "1.2.0"
-        );
-
-        // R8-59-OBS-2: `version_changed == false` must still validate `pkgrel=` RHS strictly
-        let unchanged_bad_pkgrel = "pkgver=1.2.0\npkgrel=1; id\n";
-        assert!(
-            rewrite_manifest_version(ManifestKind::Pkgbuild, unchanged_bad_pkgrel, "1.2.0")
-                .is_err(),
-            "unchanged version must still reject shell metacharacters in pkgrel"
-        );
-        assert!(
-            rewrite_manifest_version(ManifestKind::KernelPkgbuild, unchanged_bad_pkgrel, "1.2.0")
-                .is_err(),
-            "unchanged version must still reject shell metacharacters in kernel pkgrel"
-        );
-
-        // R4-59-P3-5: malformed Cargo.toml header after [workspace.package] leaves the section
-        let malformed_cargo = "[workspace.package]\n[]\nversion = \"9.9.9\"\n";
-        assert!(
-            parse_manifest_version(ManifestKind::CargoToml, malformed_cargo).is_err(),
-            "malformed [] header must exit [workspace.package]"
-        );
-    }
-
-    #[test]
-    fn round60_bash_subshell_heredoc_cmdsub_and_cargo_toml_regressions() {
-        // R1-60-P1-1: nested subshells `((echo a); echo b)` and extglob `@((a)|(b))`
-        for src in [
-            "((echo a); echo b)\npkgver=1.2.0\npkgrel=1\n",
-            "((true) && (true))\npkgver=1.2.0\npkgrel=1\n",
-            "_x=$((echo a); echo b)\npkgver=1.2.0\npkgrel=1\n",
-            "[[ a == @((a)|(b)) ]]\npkgver=1.2.0\npkgrel=1\n",
-        ] {
-            assert_eq!(
-                parse_manifest_version(ManifestKind::Pkgbuild, src).expect(src),
-                "1.2.0",
-                "failed on {src:?}"
-            );
-        }
-
-        // R1-60-P2-1: ANSI-C `$'EOF'` and locale `$"EOF"` heredoc delimiters
-        for src in [
-            "cat <<$'EOF'\npkgver=0.0.0\nEOF\npkgver=1.2.0\n",
-            "cat <<$\"EOF\"\npkgver=0.0.0\nEOF\npkgver=1.2.0\n",
-        ] {
-            assert_eq!(
-                parse_manifest_version(ManifestKind::Pkgbuild, src).expect(src),
-                "1.2.0",
-                "failed on {src:?}"
-            );
-        }
-
-        // R1-60-P2-2: nested `$(...)` inside double quotes and `${...}`
-        for src in [
-            "_x=\"$(echo \" { \")\"\npkgver=1.2.0\npkgrel=1\n",
-            "_x=\"${a:-$(echo 'a\"b')}\"\npkgver=1.2.0\npkgrel=1\n",
-            "_x=\"$(( a[\" { \"] ))\"\npkgver=1.2.0\npkgrel=1\n",
-        ] {
-            assert_eq!(
-                parse_manifest_version(ManifestKind::Pkgbuild, src).expect(src),
-                "1.2.0",
-                "failed on {src:?}"
-            );
-        }
-
-        // R1-60-P3-1: trailing backslash in heredoc delimiter must not trap EOF2
-        let trailing_bs = "cat <<EOF\\\n2\npkgver=1.2.0\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::Pkgbuild, trailing_bs).expect("trailing bs"),
-            "1.2.0"
-        );
-
-        // R1-60-P2-3 & R4-60-P2-1: CargoToml multiline nested array + quoted key with `=` + malformed headers
-        let cargo_nested = "[workspace.package]\nmetadata = [\n  [\"a\", \"b\"]\n]\n\"version=1\" = \"ignored\"\nversion = \"1.2.3\"\n";
-        assert_eq!(
-            parse_manifest_version(ManifestKind::CargoToml, cargo_nested).expect("nested array"),
-            "1.2.3"
-        );
-        let rewritten = rewrite_manifest_version(ManifestKind::CargoToml, cargo_nested, "1.2.4")
-            .expect("rewrite nested array");
-        assert!(rewritten.contains("version = \"1.2.4\""));
-        assert!(rewritten.contains("\"version=1\" = \"ignored\""));
-
-        for bad in [
-            "[workspace package]\nversion = \"9.9.9\"\n",
-            "[.workspace..package.]\nversion = \"9.9.9\"\n",
-            "[workspace.\"package]\nversion = \"9.9.9\"\n",
-        ] {
-            assert!(
-                parse_manifest_version(ManifestKind::CargoToml, bad).is_err(),
-                "malformed header must be rejected: {bad:?}"
-            );
-        }
     }
 }

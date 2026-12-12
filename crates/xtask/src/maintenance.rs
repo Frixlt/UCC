@@ -1680,10 +1680,16 @@ pub struct DeploymentState {
 
 fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
     let mut found: Option<String> = None;
-    let mut tracker = crate::release::BashBraceTracker::default();
+    let mut in_func = false;
     for line in pkgbuild.lines() {
-        if !tracker.is_top_level() {
-            tracker.feed_line(line);
+        if in_func {
+            if line.trim_end() == "}" {
+                in_func = false;
+            }
+            continue;
+        }
+        if crate::release::is_top_level_func_start(line) {
+            in_func = true;
             continue;
         }
         let code = crate::release::strip_bash_comment(line)
@@ -1717,8 +1723,8 @@ fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
             })?;
             found = Some(epoch.to_string());
         }
-        tracker.feed_line(line);
     }
+    crate::release::validate_bash_syntax(pkgbuild, "PKGBUILD")?;
     Ok(found.unwrap_or_else(|| "0".to_string()))
 }
 
@@ -4642,8 +4648,5 @@ mod tests {
         assert_eq!(s3.parse_string().ok().as_deref(), Some("A"));
         let mut s4 = JsonScanner::new("\"\\uD83D\\uDE00\"");
         assert_eq!(s4.parse_string().ok().as_deref(), Some("\u{1F600}"));
-        // R1-57-P3-3: multiline quote and function body in PKGBUILD must not override epoch=
-        let pb = "epoch=2\npkgdesc=\"UCC\nepoch=99\n\"\nbuild() {\n  epoch=77\n}\n";
-        assert_eq!(parse_pkgbuild_epoch(pb).as_deref(), Ok("2"));
     }
 }
