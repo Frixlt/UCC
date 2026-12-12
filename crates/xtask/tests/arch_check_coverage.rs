@@ -360,3 +360,17 @@ fn kernel_validation_rejects_relaxed_bounds_inverted_ranges_and_shadowing_arm() 
         "{errs:?}"
     );
 }
+
+#[test]
+fn toml_key_path_trims_unquoted_whitespace_around_quoted_segments() {
+    assert_eq!(
+        xtask::split_toml_key_path(r#"workspace . "package""#),
+        vec!["workspace", "package"]
+    );
+    assert_eq!(xtask::split_toml_key_path(r#" "name" "#), vec!["name"]);
+    assert_eq!(
+        xtask::split_toml_key_path(r#" " keep spaces " . key "#),
+        vec![" keep spaces ", "key"]
+    );
+    assert!(xtask::split_toml_key_path(".workspace..package.").is_empty());
+}

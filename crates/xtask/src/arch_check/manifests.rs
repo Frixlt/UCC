@@ -632,7 +632,7 @@ pub(crate) fn split_toml_key_segments(key_path: &str) -> Vec<String> {
             segs.push(seg);
             cur.clear();
             saw_q = false;
-        } else if !saw_q || !ch.is_whitespace() {
+        } else if !ch.is_whitespace() || (!saw_q && !cur.is_empty()) {
             cur.push(ch);
         }
     }
