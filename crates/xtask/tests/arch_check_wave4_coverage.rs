@@ -384,7 +384,14 @@ fn sim_deps_and_baseline_toml_escapes_globs_and_fs_errors() {
     write_file(tmp.path(), "specs", "not a directory\n");
     let base_report = run_baseline_check(tmp.path());
     assert!(!base_report.passed);
-    assert!(!base_report.errors.is_empty());
+    assert!(
+        base_report
+            .errors
+            .iter()
+            .any(|e| e.contains("specs") || e.contains("perf_baseline")),
+        "expected specs/perf_baseline error, got: {:?}",
+        base_report.errors
+    );
 
     // 3. Symlinked `tools/Cargo.toml` rejected by `discover_tools_package_names`.
     #[cfg(unix)]

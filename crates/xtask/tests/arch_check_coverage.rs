@@ -1805,7 +1805,10 @@ fn r2_f1_f2_f3_rejects_fifo_build_rs_non_utf8_preload_collision_and_glob_entry()
         "[workspace]\nmembers = [\"crates/**\"]\n",
     );
     std::fs::create_dir_all(sroot.join("tools/crates")).expect("mkdir crates");
-    std::os::unix::fs::symlink("/tmp", sroot.join("tools/crates/target")).expect("symlink target");
+    let real_target = sroot.join("real_target");
+    std::fs::create_dir_all(&real_target).expect("mkdir real_target");
+    std::os::unix::fs::symlink(&real_target, sroot.join("tools/crates/target"))
+        .expect("symlink target");
     write_file(sroot, "Cargo.lock", "version = 4\n");
     let sym_res = check_no_sim_deps_in_prod_lock(sroot);
     assert!(

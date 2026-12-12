@@ -1191,11 +1191,39 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
 
         let sym_manifest_bundle = tmp.path().join("bundle-sym-manifest");
         fs::create_dir_all(&sym_manifest_bundle).unwrap();
-        symlink(&outside_caps, sym_manifest_bundle.join("deployment.json")).unwrap();
+        fs::write(sym_manifest_bundle.join(pkg_name), pkg_bytes).unwrap();
+        fs::write(sym_manifest_bundle.join("capabilities.json"), b"{}").unwrap();
+        let outside_manifest = tmp.path().join("outside-deployment.json");
+        fs::write(
+            &outside_manifest,
+            serde_json::to_string_pretty(&json!({
+                "package": pkg_name,
+                "packageSha256": xtask::sha256_hex(pkg_bytes),
+                "capabilitiesSha256": xtask::sha256_hex(b"{}"),
+                "inputs": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        symlink(
+            &outside_manifest,
+            sym_manifest_bundle.join("deployment.json"),
+        )
+        .unwrap();
         let sym_manifest_runner = RecordingRunner::default();
         let sym_manifest_mgr =
             DeploymentManager::new(&sym_manifest_bundle, &sym_root, &sym_manifest_runner);
-        assert!(sym_manifest_mgr.verify_bundle().is_err());
+        let err = sym_manifest_mgr
+            .verify_bundle()
+            .expect_err("symlinked deployment.json must be rejected");
+        assert!(
+            err.contains("deployment.json")
+                && (err.to_ascii_lowercase().contains("symlink")
+                    || err.to_ascii_lowercase().contains("symbolic link")
+                    || err.to_ascii_lowercase().contains("regular")
+                    || err.to_ascii_lowercase().contains("loop")),
+            "expected symlink/non-regular rejection for deployment.json, got: {err}"
+        );
     }
 }
 
@@ -1915,7 +1943,12 @@ fn prepare_deployment_cleans_up_new_output_dir_on_failure_and_preserves_existing
         output_dir: cmake_fail_dir.clone(),
         ..base_args.clone()
     };
-    assert!(prepare_deployment(&cmake_args, &repo_root, &cmake_fail_runner, true).is_err());
+    let cmake_err = prepare_deployment(&cmake_args, &repo_root, &cmake_fail_runner, true)
+        .expect_err("prepare_deployment must fail when cmake fails");
+    assert!(
+        cmake_err.contains("cmake install failed"),
+        "expected cmake failure, got: {cmake_err}"
+    );
     assert!(
         !cmake_fail_dir.exists(),
         "newly created output_dir must be removed when cmake fails"
@@ -1971,7 +2004,13 @@ fn prepare_deployment_cleans_up_new_output_dir_on_failure_and_preserves_existing
         output_dir: existing_dir.clone(),
         ..base_args
     };
-    assert!(prepare_deployment(&existing_args, &repo_root, &cmake_fail_runner, true).is_err());
+    let existing_err = prepare_deployment(&existing_args, &repo_root, &cmake_fail_runner, true)
+        .expect_err("prepare_deployment must fail closed on pre-existing output_dir");
+    assert!(
+        existing_err.contains("Failed creating private bundle dir")
+            && existing_err.to_ascii_lowercase().contains("file exists"),
+        "expected pre-existing output_dir refusal, got: {existing_err}"
+    );
     assert!(
         existing_dir.is_dir(),
         "pre-existing output_dir must be preserved"

@@ -1,6 +1,6 @@
 .PHONY: all dist clean distclean print-name help build check-gui-ldd rpm srpm deb arch nix
 
-define _NL
+override define _NL
 
 
 endef
@@ -38,26 +38,26 @@ endif
 ifneq ($(findstring $(_NL),$(value VERSION)),)
   $(error Invalid VERSION: must not contain newlines)
 endif
-ifneq ($(shell printf '%s' '$(subst ','\'',$(value VERSION))' | LC_ALL=C awk 'BEGIN{ok=0} NR==1 && /^[0-9A-Za-z][0-9A-Za-z._+-]*$$/{ok=1} NR>1{ok=0} END{if(ok) printf "ok"}'),ok)
+ifneq ($(shell printf '%sX' '$(subst ','\'',$(value VERSION))' | LC_ALL=C awk 'BEGIN{ok=0} NR==1 && /^[0-9A-Za-z][0-9A-Za-z._+-]*X$$/{ok=1} NR>1{ok=0} END{if(ok) printf "ok"}'),ok)
   $(error Invalid VERSION '$(value VERSION)': must match ^[0-9A-Za-z][0-9A-Za-z._+-]*$$)
 endif
 
 # Get git hash for archive naming
-GITHASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+override GITHASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
 # Release timestamp: 0.YYYYMMDD.HHMM
-RELEASE_TS := 0.$(shell date +%Y%m%d.%H%M)
+override RELEASE_TS := 0.$(shell date +%Y%m%d.%H%M)
 
 # RPM and Debian prerelease versions use tilde (~) so 1.0.0~rc1 < 1.0.0
-RPM_VERSION := $(shell printf '%s' '$(subst ','\'',$(VERSION))' | sed -E 's/-/~/; s/-/./g')
-DEB_VERSION := $(RPM_VERSION)
+override RPM_VERSION := $(shell printf '%s' '$(subst ','\'',$(VERSION))' | sed -E 's/-/~/; s/-/./g')
+override DEB_VERSION := $(RPM_VERSION)
 
 # Canonical release archive name matching PKGBUILD and ucc.spec: ucc-<version>.tar.gz
-DISTNAME := ucc-$(VERSION)
-ARCHIVE := $(DISTNAME).tar.gz
+override DISTNAME := ucc-$(VERSION)
+override ARCHIVE := $(DISTNAME).tar.gz
 
 # Temporary directory used when creating the dist tarball
-DIST_TMPDIR := dist/$(DISTNAME)-tmp
+override DIST_TMPDIR := dist/$(DISTNAME)-tmp
 
 help:
 	@echo "Uniwill Control Center - Build and Package Targets"

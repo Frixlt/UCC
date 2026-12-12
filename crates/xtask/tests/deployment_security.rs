@@ -544,7 +544,8 @@ impl FlowRunScanner {
 
     fn flush_run(&mut self, wf_name: &str) {
         if self.in_run {
-            assert_no_secrets_in_run_expressions(wf_name, &self.run_buf, self.run_start_line);
+            let decoded = decode_yaml_quoted_scalar(&self.run_buf);
+            assert_no_secrets_in_run_expressions(wf_name, &decoded, self.run_start_line);
             self.run_buf.clear();
             self.in_run = false;
         }
@@ -748,6 +749,123 @@ fn unclosed_yaml_scalar_quote(val_trimmed: &str) -> Option<u8> {
     }
 }
 
+fn decode_yaml_quoted_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(after_sq) = trimmed.strip_prefix('\'') {
+        let inner = after_sq.strip_suffix('\'').unwrap_or(after_sq);
+        return inner.replace("''", "'");
+    }
+    if let Some(after_dq) = trimmed.strip_prefix('"') {
+        let inner = if let Some(without_last) = after_dq.strip_suffix('"') {
+            let trailing_bs = without_last
+                .bytes()
+                .rev()
+                .take_while(|&b| b == b'\\')
+                .count();
+            if trailing_bs % 2 == 0 {
+                without_last
+            } else {
+                after_dq
+            }
+        } else {
+            after_dq
+        };
+        let bytes = inner.as_bytes();
+        let mut out = String::with_capacity(inner.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'\n' => {
+                        i += 2;
+                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    b'\r' => {
+                        i += 2;
+                        if i < bytes.len() && bytes[i] == b'\n' {
+                            i += 1;
+                        }
+                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        i += 2;
+                        continue;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        i += 2;
+                        continue;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        i += 2;
+                        continue;
+                    }
+                    b'0' => {
+                        out.push('\0');
+                        i += 2;
+                        continue;
+                    }
+                    b'\\' | b'"' | b'/' | b' ' => {
+                        out.push(bytes[i + 1] as char);
+                        i += 2;
+                        continue;
+                    }
+                    b'x' if i + 4 <= bytes.len() => {
+                        if let Ok(hex_s) = std::str::from_utf8(&bytes[i + 2..i + 4]) {
+                            if let Ok(v) = u8::from_str_radix(hex_s, 16) {
+                                out.push(v as char);
+                                i += 4;
+                                continue;
+                            }
+                        }
+                    }
+                    b'u' if i + 6 <= bytes.len() => {
+                        if let Ok(hex_s) = std::str::from_utf8(&bytes[i + 2..i + 6]) {
+                            if let Some(ch) =
+                                u32::from_str_radix(hex_s, 16).ok().and_then(char::from_u32)
+                            {
+                                out.push(ch);
+                                i += 6;
+                                continue;
+                            }
+                        }
+                    }
+                    b'U' if i + 10 <= bytes.len() => {
+                        if let Ok(hex_s) = std::str::from_utf8(&bytes[i + 2..i + 10]) {
+                            if let Some(ch) =
+                                u32::from_str_radix(hex_s, 16).ok().and_then(char::from_u32)
+                            {
+                                out.push(ch);
+                                i += 10;
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {
+                        let ch = inner[i + 1..].chars().next().unwrap();
+                        out.push(ch);
+                        i += 1 + ch.len_utf8();
+                        continue;
+                    }
+                }
+            }
+            let ch = inner[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        return out;
+    }
+    raw.to_string()
+}
+
 fn assert_pinned_uses_value(wf_label: &str, line_num: usize, raw_val: &str, context_line: &str) {
     let v_clean = strip_yaml_anchor(raw_val).trim();
     assert!(
@@ -755,10 +873,12 @@ fn assert_pinned_uses_value(wf_label: &str, line_num: usize, raw_val: &str, cont
         "{wf_label}:{line_num} uses entry must not use a YAML block scalar: {context_line}"
     );
     let trimmed_val = v_clean.trim();
-    let spec = if trimmed_val.len() >= 2
-        && ((trimmed_val.starts_with('"') && trimmed_val.ends_with('"'))
-            || (trimmed_val.starts_with('\'') && trimmed_val.ends_with('\'')))
-    {
+    let spec = if trimmed_val.starts_with('"') || trimmed_val.starts_with('\'') {
+        let q = trimmed_val.as_bytes()[0] as char;
+        assert!(
+            trimmed_val.len() >= 2 && trimmed_val.ends_with(q),
+            "{wf_label}:{line_num} unclosed quoted uses entry: {context_line}"
+        );
         &trimmed_val[1..trimmed_val.len() - 1]
     } else {
         trimmed_val.split_whitespace().next().unwrap_or("")
@@ -1030,6 +1150,9 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
         let stripped_closing = anchored
             .trim_end_matches(|c: char| c == '}' || c == ']' || c == ',' || c.is_whitespace());
         let Some((raw_k, raw_v)) = yaml_key_value_split(stripped_closing) else {
+            if let Some(q) = unclosed_yaml_scalar_quote(anchored) {
+                non_uses_quote = Some(q);
+            }
             continue;
         };
         let k_unquoted = strip_yaml_anchor(raw_k)
@@ -1049,6 +1172,7 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
 
 fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
     let mut run_indent: Option<usize> = None;
+    let mut run_awaiting_val = false;
     let mut run_quote: Option<u8> = None;
     let mut scalar_indent: Option<usize> = None;
     let mut non_run_quote: Option<u8> = None;
@@ -1063,7 +1187,8 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             run_buf.push('\n');
             run_quote = advance_yaml_quote_state(line, Some(rq));
             if run_quote.is_none() {
-                assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
+                let decoded = decode_yaml_quoted_scalar(&run_buf);
+                assert_no_secrets_in_run_expressions(wf_name, &decoded, run_start_line);
                 run_buf.clear();
             }
             continue;
@@ -1073,7 +1198,27 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
                 run_buf.clear();
                 run_indent = None;
+                run_awaiting_val = false;
             } else {
+                if run_awaiting_val && !trimmed.is_empty() {
+                    run_awaiting_val = false;
+                    let body_clean =
+                        strip_yaml_anchor(strip_yaml_comment(trimmed).trim_end()).trim();
+                    if let Some(q) = unclosed_yaml_scalar_quote(body_clean) {
+                        run_quote = Some(q);
+                        run_indent = None;
+                        run_buf.clear();
+                        run_buf.push_str(trimmed);
+                        run_buf.push('\n');
+                        continue;
+                    } else if body_clean.starts_with('"') || body_clean.starts_with('\'') {
+                        let decoded = decode_yaml_quoted_scalar(body_clean);
+                        assert_no_secrets_in_run_expressions(wf_name, &decoded, run_start_line);
+                        run_buf.clear();
+                        run_indent = None;
+                        continue;
+                    }
+                }
                 run_buf.push_str(line);
                 run_buf.push('\n');
                 continue;
@@ -1128,12 +1273,19 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 run_quote = Some(q);
                 run_start_line = idx + 1;
                 run_buf.clear();
-                run_buf.push_str(line);
+                run_buf.push_str(v_clean);
                 run_buf.push('\n');
             } else if v_clean.starts_with('"') || v_clean.starts_with('\'') {
-                assert_no_secrets_in_run_expressions(wf_name, line, idx + 1);
+                let decoded = decode_yaml_quoted_scalar(v_clean);
+                assert_no_secrets_in_run_expressions(wf_name, &decoded, idx + 1);
+            } else if v_clean.is_empty() {
+                run_indent = Some(run_col);
+                run_awaiting_val = true;
+                run_start_line = idx + 1;
+                run_buf.clear();
             } else {
                 run_indent = Some(run_col);
+                run_awaiting_val = false;
                 run_start_line = idx + 1;
                 run_buf.clear();
                 run_buf.push_str(line);
@@ -1148,10 +1300,15 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             if let Some(q) = unclosed_yaml_scalar_quote(vt) {
                 non_run_quote = Some(q);
             }
+        } else if let Some(q) = unclosed_yaml_scalar_quote(anchored) {
+            non_run_quote = Some(q);
         }
     }
     flow.flush_run(wf_name);
-    if run_indent.is_some() || run_quote.is_some() {
+    if run_quote.is_some() {
+        let decoded = decode_yaml_quoted_scalar(&run_buf);
+        assert_no_secrets_in_run_expressions(wf_name, &decoded, run_start_line);
+    } else if run_indent.is_some() {
         assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
     }
 }
@@ -2454,4 +2611,52 @@ fn round37_workflow_scanners_multiline_quotes_flow_uses_and_github_token() {
     assert_workflow_uses_pinned("test.yml", benign_uses);
     let benign_run = "    - name: \"Document how\n  run: echo ${{ secrets.TOKEN }} works\"\n";
     assert_workflow_run_no_secrets("test.yml", benign_run);
+}
+
+#[test]
+fn round38_yaml_quoted_run_decoding_next_line_scalars_and_unclosed_uses() {
+    // R7-P1-1: next-line quoted run scalar with dedented continuation containing secrets.
+    let next_line_run = "steps:\n  - run:\n      \"echo\n${{ secrets.API_TOKEN }}\"\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("t.yml", next_line_run))
+            .is_err(),
+        "next-line quoted run scalar with dedented secret must fail"
+    );
+
+    // R7-P1-2: YAML single-quoted '' escape and double-quoted \u0073 / line-continuation escapes.
+    let sq_escaped = "steps:\n  - run: 'echo ${{ github[''token''] }}'\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("t.yml", sq_escaped)).is_err(),
+        "single-quoted github[''token''] must be decoded and rejected"
+    );
+    let dq_unicode = "steps:\n  - run: \"echo ${{ \\u0073ecrets.API_TOKEN }}\"\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("t.yml", dq_unicode)).is_err(),
+        "double-quoted \\u0073ecrets must be decoded and rejected"
+    );
+    let dq_cont = "steps:\n  - run: \"echo ${{ sec\\\n      rets.API_TOKEN }}\"\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_run_no_secrets("t.yml", dq_cont)).is_err(),
+        "double-quoted line-continuation sec\\<nl>rets must be decoded and rejected"
+    );
+
+    // R7-P2-1: next-line quoted non-target scalar must not cause false positives.
+    let safe_next_line = concat!(
+        "steps:\n",
+        "  - name:\n",
+        "      \"Document how\n",
+        "      uses: foo/bar\n",
+        "      run: echo ${{ secrets.FAKE }}\"\n",
+        "    uses: actions/checkout@0123456789abcdef0123456789abcdef01234567\n",
+    );
+    assert_workflow_uses_pinned("t.yml", safe_next_line);
+    assert_workflow_run_no_secrets("t.yml", safe_next_line);
+
+    // R7-P3-1: unclosed quote on uses entry must fail closed even if first token ends with @40-hex.
+    let unclosed_uses =
+        "steps:\n  - uses: \"actions/checkout@0123456789abcdef0123456789abcdef01234567\n";
+    assert!(
+        std::panic::catch_unwind(|| assert_workflow_uses_pinned("t.yml", unclosed_uses)).is_err(),
+        "unclosed quoted uses entry must fail closed"
+    );
 }

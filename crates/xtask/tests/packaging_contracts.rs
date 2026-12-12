@@ -3074,6 +3074,8 @@ fn root_makefile_version_normalization_and_injection_guards() {
 
     let print_name = std::process::Command::new("make")
         .args(["-s", "print-name"])
+        .env_remove("VERSION")
+        .env_remove("_NL")
         .current_dir(&root)
         .output()
         .expect("invoke make -s print-name");
@@ -3098,6 +3100,8 @@ fn root_makefile_version_normalization_and_injection_guards() {
             "VERSION=1.2.0-rc1-2",
             "print-rpm-deb",
         ])
+        .env_remove("VERSION")
+        .env_remove("_NL")
         .current_dir(&root)
         .output()
         .expect("invoke make RPM_VERSION/DEB_VERSION normalization check");
@@ -3119,12 +3123,17 @@ fn root_makefile_version_normalization_and_injection_guards() {
     let cli_payloads = [
         format!("VERSION=1.0.0$(shell touch {canary_str})"),
         format!("VERSION=1.0.0\n$(shell touch {canary_str})"),
+        "VERSION=1.0.0\n".to_string(),
+        "VERSION=1.0.0\nfoo".to_string(),
         format!("VERSION=1.0.0'$(touch {canary_str})'"),
+        format!("VERSION=1.0.0';touch {canary_str};'"),
         format!("VERSION=1.0.0;touch {canary_str}"),
     ];
     for payload in &cli_payloads {
         let out = std::process::Command::new("make")
             .args(["-s", "print-name", payload])
+            .env_remove("VERSION")
+            .env_remove("_NL")
             .current_dir(&root)
             .output()
             .expect("invoke make with malicious CLI VERSION");
@@ -3141,6 +3150,7 @@ fn root_makefile_version_normalization_and_injection_guards() {
     let env_payload = format!("1.0.0$(shell touch {canary_str})");
     let env_out = std::process::Command::new("make")
         .args(["-s", "-e", "print-name"])
+        .env_remove("_NL")
         .env("VERSION", &env_payload)
         .current_dir(&root)
         .output()
@@ -3153,4 +3163,37 @@ fn root_makefile_version_normalization_and_injection_guards() {
         !canary.exists(),
         "Makefile must not execute commands for malicious env VERSION under make -e"
     );
+
+    // `_NL=""` under `make -e` must NOT bypass trailing-newline rejection.
+    let nl_bypass_out = std::process::Command::new("make")
+        .args(["-s", "-e", "print-name"])
+        .env("_NL", "")
+        .env("VERSION", "1.0.0\n")
+        .current_dir(&root)
+        .output()
+        .expect("invoke make -e with _NL='' and trailing newline VERSION");
+    assert!(
+        !nl_bypass_out.status.success(),
+        "Makefile must reject trailing-newline VERSION even with _NL='' under make -e"
+    );
+
+    // Derived internal variables must use `override` so `make -e` cannot inject commands.
+    for derived_var in ["DISTNAME", "RPM_VERSION"] {
+        let derived_out = std::process::Command::new("make")
+            .args(["-s", "-e", "print-name"])
+            .env_remove("VERSION")
+            .env_remove("_NL")
+            .env(derived_var, format!("$(shell touch {canary_str})"))
+            .current_dir(&root)
+            .output()
+            .expect("invoke make -e with malicious derived var");
+        assert!(
+            derived_out.status.success(),
+            "make -e with overridden derived var `{derived_var}` should ignore env and succeed"
+        );
+        assert!(
+            !canary.exists(),
+            "Makefile must not execute env `{derived_var}` payload under make -e"
+        );
+    }
 }

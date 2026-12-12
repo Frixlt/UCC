@@ -954,7 +954,7 @@ fn maintenance_desktop_transition_activate_save_failure_removes_override_and_rol
         }
         Ok(CmdOutput::ok(""))
     });
-    let dt_q = DesktopTransition::new(&state, &home, &ok_runner);
+    let dt_q = DesktopTransition::new(&state, &home, &ok_runner).without_user_unit_dir();
     dt_q.quiesce(&source).expect("quiesce should succeed");
 
     if !require_non_root_or_skip("DesktopTransition::activate read-only state dir") {
@@ -964,11 +964,25 @@ fn maintenance_desktop_transition_activate_save_failure_removes_override_and_rol
     fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
     let _guard = ChmodGuard::new(state.clone(), 0o755);
 
-    let dt_a = DesktopTransition::new(&state, &home, &ok_runner);
+    let dt_a = DesktopTransition::new(&state, &home, &ok_runner).without_user_unit_dir();
     let err = dt_a.activate(&prefs).unwrap_err();
-    assert!(!err.is_empty());
+    assert!(
+        err.contains("state.json")
+            || err.to_ascii_lowercase().contains("permission")
+            || err.contains("read-only"),
+        "expected state.json permission failure, got: {err}"
+    );
     // Override created during activate must be cleaned up on rollback.
     assert!(!autostart.join("control-center.desktop").exists());
+    // Rollback must stop the newly started user units.
+    assert!(
+        ok_runner
+            .recorded_calls()
+            .iter()
+            .any(|(prog, args)| prog == "systemctl" && args.iter().any(|a| a == "stop")),
+        "expected rollback systemctl stop calls, got: {:?}",
+        ok_runner.recorded_calls()
+    );
 }
 
 #[test]

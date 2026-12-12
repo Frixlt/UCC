@@ -62,7 +62,7 @@
 | `ucc-cli` | Биб. + Бин. | `ucc-cli`, генерация автодополнений shell и man-страницы |
 | `ucc-desktop` | Биб. + Бин. | Настольные утилиты и `ucc-desktop-tray` |
 | `ucc-session-agent` | Биб. + Бин. | Интеграция с сессией и `ucc-session-agent` |
-| `xtask` | Автоматизация | Сборка, установка runtime, проверка версий, `O_NOFOLLOW | O_NONBLOCK` staging развёртывания и релизные задачи (`install-runtime`, `check-versions`, `parser-check`, `arch-check`, `baseline-check`, `phase2-check`, `phase3-check`, `release`, `dist`, `dist-cli`, `build-fixtures`, `capture-gallery`) |
+| `xtask` | Автоматизация | Сборка, установка runtime, проверка версий, `O_NOFOLLOW | O_NONBLOCK` staging развёртывания и релизные задачи (`install-runtime`, `check-versions`, `parser-check`, `arch-check`, `baseline-check`, `phase2-check`, `phase3-check`, `wiring-check`, `semantic-check`, `release`, `dist`, `dist-cli`, `build-fixtures`, `capture-gallery`) |
 
 ---
 

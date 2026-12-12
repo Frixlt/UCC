@@ -1941,7 +1941,9 @@ fn parse_path_attr_value(attr_body: &str) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_cfg_test_out_of_line_mod_targets(
+    uccd_src: &Path,
     parent_file: &Path,
     comment_stripped: &str,
     force_all_mods_test: bool,
@@ -1952,7 +1954,9 @@ fn collect_cfg_test_out_of_line_mod_targets(
 ) -> bool {
     let mut changed = false;
     let parent_dir = parent_file.parent().unwrap_or_else(|| Path::new(""));
-    let file_base_dir = if loaded_via_path_attr {
+    let bin_dir = normalize_lexical_path(&uccd_src.join("bin"));
+    let is_bin_crate_root = normalize_lexical_path(parent_dir) == bin_dir;
+    let file_base_dir = if loaded_via_path_attr || is_bin_crate_root {
         parent_dir.to_path_buf()
     } else {
         match parent_file.file_name().and_then(|s| s.to_str()) {
@@ -2177,6 +2181,7 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
                 is_excluded_test_mod_path(norm_path, &excluded_files, &excluded_dirs);
             let via_path_attr = path_loaded_files.contains(norm_path);
             changed |= collect_cfg_test_out_of_line_mod_targets(
+                &uccd_src,
                 norm_path,
                 stripped,
                 already_excluded,
@@ -7136,6 +7141,30 @@ workspace = true
         assert!(
             !violations.is_empty(),
             "newtype struct with default type param and ->/{{}} in generics must be flagged"
+        );
+    }
+
+    #[test]
+    fn round38_cfg_test_out_of_line_mod_in_bin_crate_root_resolves_sibling() {
+        let uccd_src = Path::new("/repo/crates/uccd/src");
+        let bin_file = uccd_src.join("bin/helper.rs");
+        let mut excluded_files = BTreeSet::new();
+        let mut excluded_dirs = BTreeSet::new();
+        let mut path_loaded = BTreeSet::new();
+        let changed = collect_cfg_test_out_of_line_mod_targets(
+            uccd_src,
+            &bin_file,
+            "#[cfg(test)] mod test_mod;",
+            false,
+            false,
+            &mut excluded_files,
+            &mut excluded_dirs,
+            &mut path_loaded,
+        );
+        assert!(changed);
+        assert!(
+            excluded_files.contains(&uccd_src.join("bin/test_mod.rs")),
+            "bin crate root must resolve sibling bin/test_mod.rs, got: {excluded_files:?}"
         );
     }
 }
