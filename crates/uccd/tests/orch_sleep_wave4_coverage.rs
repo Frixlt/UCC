@@ -1283,7 +1283,7 @@ fn ucc_sleep_end_to_end_prepare_resume_dbus_targets_and_snapshot_matrix() {
     if !ns_probe {
         assert!(
             !common::require_userns_tests(),
-            "unprivileged user/mount namespace probe failed (required under CI/GITHUB_ACTIONS unless UCC_ALLOW_SKIP_USERNS_TESTS=1, or under UCC_REQUIRE_USERNS_TESTS=1)"
+            "unprivileged user/mount namespace probe failed (required when UCC_REQUIRE_USERNS_TESTS=1 unless UCC_ALLOW_SKIP_USERNS_TESTS=1)"
         );
         eprintln!(
             "skipping ucc-sleep namespace e2e test: unprivileged user/mount namespace unavailable"
