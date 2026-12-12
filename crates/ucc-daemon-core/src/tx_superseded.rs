@@ -253,18 +253,18 @@ impl ProfileTxEngine {
         let has_superseded = entries.iter().any(|e| e.state == WriteState::Superseded);
         let has_uncompensated_superseded =
             has_superseded && !entries.iter().any(|e| e.state == WriteState::Compensated);
-        let any_mutated = has_uncompensated_superseded
-            || entries.iter().any(|e| {
-                matches!(
-                    e.state,
-                    WriteState::ConfirmedApplied
-                        | WriteState::OutcomeUnknown
-                        | WriteState::CompensationPending
-                        | WriteState::CompensationFailed
-                        | WriteState::CompensationConflict
-                        | WriteState::CompensationUnknown
-                )
-            });
+        let any_direct_mutated = entries.iter().any(|e| {
+            matches!(
+                e.state,
+                WriteState::ConfirmedApplied
+                    | WriteState::OutcomeUnknown
+                    | WriteState::CompensationPending
+                    | WriteState::CompensationFailed
+                    | WriteState::CompensationConflict
+                    | WriteState::CompensationUnknown
+            )
+        });
+        let any_mutated = has_uncompensated_superseded || any_direct_mutated;
         let mut cancel_batch: Vec<JournalEntry> = Vec::new();
         let mut cancel_indices: Vec<usize> = Vec::new();
         for (idx, entry) in entries.iter().enumerate() {
@@ -297,8 +297,14 @@ impl ProfileTxEngine {
         };
         if !entries.is_empty() && !journal_write_degraded {
             let barrier_state = match outcome {
+                TxOutcome::RolledBack | TxOutcome::PartiallyApplied
+                    if has_superseded && !any_direct_mutated =>
+                {
+                    WriteState::Superseded
+                }
                 TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
-                _ => WriteState::OutcomeUnknown,
+                TxOutcome::Unknown => WriteState::OutcomeUnknown,
+                _ => WriteState::CompensationFailed,
             };
             if self
                 .journal
@@ -320,7 +326,7 @@ impl ProfileTxEngine {
                 &entries,
                 !entries.is_empty(),
                 journal_write_degraded,
-                true,
+                outcome == TxOutcome::Unknown,
                 |idx| entries[idx].state == WriteState::Superseded,
             );
         }

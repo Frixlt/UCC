@@ -557,11 +557,12 @@ impl ActionExecutor {
                         None,
                     );
                 }
-                let _ = self.state_store.commit_transition(|st| {
+                let (rev, _) = self.state_store.commit_transition(|st| {
                     if *st.transition_status != crate::state::TransitionStatus::Unknown {
                         *st.transition_status = crate::state::TransitionStatus::PartialDegraded;
                     }
                 });
+                self.event_bus.notify_stream(rev);
                 drop(_profile_io);
                 let _ = self.reconcile_temp_fan_after_profile_switch(
                     pre_switch_applied_fan_key,

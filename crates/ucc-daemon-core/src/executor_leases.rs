@@ -97,11 +97,12 @@ impl ActionExecutor {
             if let Err(err) = io_res {
                 if self.is_outcome_unknown(&err, prev_unknown) {
                     if let Some(base) = base_to_preserve {
-                        let _ = self.state_store.commit_transition(|st| {
+                        let (rev, _) = self.state_store.commit_transition(|st| {
                             if st.desired.base_profile_id.is_empty() {
                                 st.desired.base_profile_id = base;
                             }
                         });
+                        self.event_bus.notify_stream(rev);
                     }
                     return ActionOutcome::OutcomeUnknown {
                         correlation_id: ctx.correlation_id,

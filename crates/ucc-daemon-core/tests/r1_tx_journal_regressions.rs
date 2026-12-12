@@ -718,3 +718,119 @@ fn r3_f1_reconcile_cancelled_with_outcome_unknown_preserves_unknown_outcome_and_
         "unknown_outcome_epoch must advance on cancelled OutcomeUnknown"
     );
 }
+
+// ============================================================================
+// R4-F1: reconcile_cancelled after StaleRev compensation must NOT insert an
+// unremovable __tx_barrier_unclosed__ sentinel or write OutcomeUnknown barrier.
+// ============================================================================
+#[test]
+fn r4_f1_reconcile_cancelled_with_superseded_does_not_wedge_barrier_sentinel_or_restart_recovery() {
+    struct StaleRevThenCancelStep {
+        key: &'static str,
+        engine_slot: Arc<std::sync::Mutex<Option<Arc<ProfileTxEngine>>>>,
+    }
+    impl TxStep for StaleRevThenCancelStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new(self.key)
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn planned_target(&self) -> ResourceValue {
+            ResourceValue::U64(2)
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(1))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(2),
+            })
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            if let Some(eng) = self.engine_slot.lock().unwrap().as_ref() {
+                eng.set_p0_latch(true);
+            }
+            CasOutcome::StaleRev { actual_rev: 11 }
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _baseline: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let jpath = dir.path().join("r4_f1_cancel_superseded.jsonl");
+    let store = running_store();
+    let journal = Arc::new(TxJournal::new(&jpath));
+    let engine = Arc::new(ProfileTxEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&journal),
+    ));
+    let engine_slot = Arc::new(std::sync::Mutex::new(Some(Arc::clone(&engine))));
+
+    // Step 0 applies and compensates with StaleRev (setting p0_latch); Step 1 fails apply
+    // (ConfirmedNotApplied) -> compensation triggers reconcile_cancelled with
+    // [Superseded, ConfirmedNotApplied].
+    let rep = engine.execute(
+        make_req(
+            "p_r4_f1",
+            1,
+            vec![
+                Box::new(StaleRevThenCancelStep {
+                    key: "ec.r4_f1_step0",
+                    engine_slot: Arc::clone(&engine_slot),
+                }),
+                Box::new(MockStep::new(
+                    "ec.r4_f1_step1",
+                    ApplyMode::ErrApply,
+                    CompMode::Swapped,
+                )),
+            ],
+        ),
+        || PersistOutcome::Durable,
+    );
+
+    assert_eq!(rep.entries[0].state, WriteState::Superseded);
+    assert_eq!(rep.entries[1].state, WriteState::ConfirmedNotApplied);
+    assert_eq!(rep.outcome, TxOutcome::PartiallyApplied);
+
+    // Simulate restart journal replay: must NOT classify as unresolved or Unknown.
+    let replay = journal.replay_and_recover().expect("replay");
+    assert!(
+        replay.unresolved_tx_ids.is_empty(),
+        "Superseded barrier must not produce unresolved tx on restart: {replay:?}"
+    );
+    assert!(
+        replay.unresolved_prior_boot_tx_ids.is_empty()
+            && replay.unresolved_current_boot_tx_ids.is_empty(),
+        "restart recovery must not leave unresolved boot tx ids: {replay:?}"
+    );
+
+    // Clear p0_latch and run a subsequent durable commit on an unrelated resource:
+    // proves no unremovable __tx_barrier_unclosed__ sentinel was inserted in memory.
+    engine.set_p0_latch(false);
+    let rep_next = engine.execute(
+        make_req(
+            "p_r4_f1_next",
+            2,
+            vec![Box::new(MockStep::ok("ec.r4_f1_step2"))],
+        ),
+        || PersistOutcome::Durable,
+    );
+    assert_eq!(rep_next.outcome, TxOutcome::Committed);
+    assert!(!rep_next.mode_reapply_pending);
+    assert!(!rep_next.durability_unknown);
+    assert_eq!(store.load().transition_status, TransitionStatus::Converged);
+}

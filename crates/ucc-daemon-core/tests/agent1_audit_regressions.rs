@@ -801,3 +801,67 @@ fn r2_f3_idempotency_persist_failure_notifies_stream_with_unknown_revision() {
     arbiter.shutdown_workers();
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+// ============================================================================
+// R4-F2 & R4-F3: set_hardware_diagnostics and unchanged-active set_base_profile_id
+// must notify EventBus stream with the new published_revision.
+// ============================================================================
+#[test]
+fn r4_f2_f3_hardware_diagnostics_and_unchanged_base_profile_notify_event_stream() {
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x42; 16],
+        1_000_000_000,
+        1_000_000_000,
+        0,
+    ));
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let bus = Arc::new(EventBus::new());
+    let exec = ActionExecutor::new(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::clone(&bus),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+    );
+
+    let sub = bus.subscribe_stream();
+    let rev0 = store.load().published_revision;
+    assert_eq!(*sub.borrow(), 0);
+
+    // R4-F2: set_hardware_diagnostics advances published_revision and must wake stream subscribers.
+    exec.set_hardware_diagnostics(
+        ucc_contracts::OwnershipState::Claimed(1),
+        [(
+            ucc_daemon_core::HardwareDomain::Ec,
+            ucc_daemon_core::HardwareHealth::Healthy,
+        )],
+    );
+    let rev1 = store.load().published_revision;
+    assert!(
+        rev1 > rev0,
+        "set_hardware_diagnostics must advance revision"
+    );
+    assert_eq!(
+        *sub.borrow(),
+        rev1,
+        "EventBus stream must be notified with rev1 after set_hardware_diagnostics"
+    );
+
+    // R4-F3: set_base_profile_id when active_profile_id does not change (e.g. same id)
+    // still advances published_revision and must wake stream subscribers.
+    let current_base = store.load().desired.base_profile_id.clone();
+    exec.set_base_profile_id(current_base);
+    let rev2 = store.load().published_revision;
+    assert!(rev2 > rev1, "set_base_profile_id must advance revision");
+    assert_eq!(
+        *sub.borrow(),
+        rev2,
+        "EventBus stream must be notified with rev2 after unchanged-active set_base_profile_id"
+    );
+
+    arbiter.shutdown_workers();
+}

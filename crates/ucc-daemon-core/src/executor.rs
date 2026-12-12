@@ -238,6 +238,8 @@ impl ActionExecutor {
         });
         if active_changed {
             self.publish_profile_applied(base_id, rev);
+        } else {
+            self.event_bus.notify_stream(rev);
         }
     }
 
@@ -250,7 +252,7 @@ impl ActionExecutor {
         domain_health: impl IntoIterator<Item = (HardwareDomain, HardwareHealth)>,
     ) {
         let updates: Vec<(HardwareDomain, HardwareHealth)> = domain_health.into_iter().collect();
-        self.state_store.commit_transition(|st| {
+        let (rev, _) = self.state_store.commit_transition(|st| {
             st.observed.ownership = ownership;
             for (domain, health) in updates {
                 st.observed
@@ -258,6 +260,7 @@ impl ActionExecutor {
                     .insert(std::borrow::Cow::Borrowed(domain.as_str()), health);
             }
         });
+        self.event_bus.notify_stream(rev);
     }
 
     /// Lock-free builder for `GetCapabilitiesJSON() -> s`.

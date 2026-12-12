@@ -419,7 +419,9 @@ fn lightbar_animation_step_and_completion_brightness_restore_errors_and_logo_off
     ctrl.discover();
     ctrl.set_power_mode(LightbarPowerMode::Ac);
 
-    // Configure front lightbar with pulse animation + black idle color, and lid logo disabled at idle.
+    // Configure front lightbar with Rainbow (3000ms) + black idle color, and lid logo
+    // enabled with Flash (stays off) (1640ms, completes into OFF while front is still animating,
+    // setting logo_turn_off_handled == true on non-shared 048D:7001 hardware and forcing restore_br).
     ctrl.configure(&json!({
         "managed": true,
         "welcome_anim": false,
@@ -427,16 +429,24 @@ fn lightbar_animation_step_and_completion_brightness_restore_errors_and_logo_off
             "ac": {
                 "enabled": true,
                 "brightness_val": 180,
-                "mode": "Pulse (stays on)",
+                "mode": "Rainbow",
                 "color_mode": [0, 0, 0]
             }
         },
         "lid_logo": {
-            "enabled": false,
+            "enabled": true,
             "brightness": 100,
             "color": [0, 255, 0],
             "notify_enabled": true,
-            "welcome_anim": false
+            "welcome_anim": false,
+            "power_settings": {
+                "ac": {
+                    "enabled": true,
+                    "brightness_val": 100,
+                    "mode": "Flash (stays off)",
+                    "color_mode": [0, 255, 0]
+                }
+            }
         }
     }))
     .expect("configure");
@@ -446,23 +456,32 @@ fn lightbar_animation_step_and_completion_brightness_restore_errors_and_logo_off
         ucc_lighting::LightbarColorMode::Fixed(RgbColor::new(0, 0, 0))
     );
 
-    // Start notification animation on front (and lid_logo configured off at idle).
+    // Start notification animation on both front (Rainbow, 3000ms) and lid_logo (Flash, 1640ms).
     assert!(ctrl.trigger_notification().expect("trigger notify"));
     assert!(ctrl.is_animating());
 
-    // Fail brightness writes during frame step & completion.
+    // Fail brightness writes right before lid_logo finishes into OFF (1700ms >= 1640ms) while
+    // front (3000ms) is still mid-animation: logo_turn_off_handled == true clears
+    // last_written_brightness and hits frame-step restore_br.
     transport.fail_brightness.store(true, Ordering::SeqCst);
-    clock.advance(Duration::from_millis(100));
-    ctrl.tick_now();
+    clock.advance(Duration::from_millis(1700));
+    let step_err = ctrl
+        .advance_result(1700)
+        .expect_err("frame-step brightness restore failure must surface");
+    assert!(matches!(step_err, LightingError::WriteFailed(_)));
+    assert!(ctrl.is_animating(), "front animation must still be running");
 
-    // Advance past animation duration so both front and lid logo complete; lid logo idle is off
-    // (!logo_on) and !shared_zone_logo exercises the split-zone completion restore path.
-    clock.advance(Duration::from_millis(2500));
-    ctrl.tick_now();
+    // Advance past front animation duration (3500ms >= 3000ms): last_written_brightness is still
+    // None so black-idle completion hits restore_br and surfaces WriteFailed.
+    clock.advance(Duration::from_millis(1800));
+    let complete_black_err = ctrl
+        .advance_result(3500)
+        .expect_err("black-idle completion brightness restore failure must surface");
+    assert!(matches!(complete_black_err, LightingError::WriteFailed(_)));
     assert!(!ctrl.is_animating());
 
-    // Non-black idle color completion with brightness restore error.
-    // Advance past notification cooldown before re-triggering.
+    // Non-black idle color completion with brightness restore error: again start lid_logo with
+    // Flash so completion turns lid logo OFF and requires restoring front brightness.
     transport.fail_brightness.store(false, Ordering::SeqCst);
     clock.advance(Duration::from_secs(10));
     ctrl.configure(&json!({
@@ -475,6 +494,21 @@ fn lightbar_animation_step_and_completion_brightness_restore_errors_and_logo_off
                 "mode": "Pulse (stays on)",
                 "color_mode": [0x11, 0x22, 0x33]
             }
+        },
+        "lid_logo": {
+            "enabled": true,
+            "brightness": 100,
+            "color": [0, 255, 0],
+            "notify_enabled": true,
+            "welcome_anim": false,
+            "power_settings": {
+                "ac": {
+                    "enabled": true,
+                    "brightness_val": 100,
+                    "mode": "Flash (stays off)",
+                    "color_mode": [0, 255, 0]
+                }
+            }
         }
     }))
     .expect("set non-black color");
@@ -485,7 +519,10 @@ fn lightbar_animation_step_and_completion_brightness_restore_errors_and_logo_off
     assert!(ctrl.trigger_notification().expect("trigger notify 2"));
     transport.fail_brightness.store(true, Ordering::SeqCst);
     clock.advance(Duration::from_millis(2500));
-    ctrl.tick_now();
+    let complete_color_err = ctrl
+        .advance_result(2500)
+        .expect_err("non-black completion brightness restore failure must surface");
+    assert!(matches!(complete_color_err, LightingError::WriteFailed(_)));
     assert!(!ctrl.is_animating());
 }
 

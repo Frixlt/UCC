@@ -5,7 +5,7 @@
 //! using `MockLightingTransport`, `MockHidTransport`, and `MockSysfs` (zero host I/O).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -53,6 +53,8 @@ struct ScriptedLightbarTransport {
     shared_zone_logo: AtomicBool,
     fail_brightness: AtomicBool,
     fail_lid_logo: AtomicBool,
+    fail_lid_logo_after: AtomicUsize,
+    lid_logo_calls: AtomicUsize,
     kbd_color: Mutex<RgbColor>,
     ops: Mutex<Vec<LightingOp>>,
 }
@@ -63,6 +65,8 @@ impl ScriptedLightbarTransport {
             shared_zone_logo: AtomicBool::new(shared_zone_logo),
             fail_brightness: AtomicBool::new(false),
             fail_lid_logo: AtomicBool::new(false),
+            fail_lid_logo_after: AtomicUsize::new(usize::MAX),
+            lid_logo_calls: AtomicUsize::new(0),
             kbd_color: Mutex::new(RgbColor::new(10, 20, 30)),
             ops: Mutex::new(Vec::new()),
         }
@@ -140,7 +144,10 @@ impl LightingTransport for ScriptedLightbarTransport {
         _rgb: RgbColor,
         _brightness: u8,
     ) -> Result<(), LightingError> {
-        if self.fail_lid_logo.load(Ordering::SeqCst) {
+        let call_idx = self.lid_logo_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_lid_logo.load(Ordering::SeqCst)
+            || call_idx >= self.fail_lid_logo_after.load(Ordering::SeqCst)
+        {
             return Err(LightingError::WriteFailed("injected lid logo err".into()));
         }
         Ok(())
@@ -514,17 +521,17 @@ fn lightbar_advance_animation_non_shared_logo_completion_and_restore_brightness_
 }
 
 #[test]
-fn lightbar_welcome_lid_logo_failure_restores_zero_brightness_front_idle() {
+fn lightbar_welcome_lid_logo_failure_restores_front_idle_after_front_welcome_starts() {
     let transport = Arc::new(ScriptedLightbarTransport::new(false));
     let clock = Arc::new(FakeClock::new());
     let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
     ctrl.discover();
     ctrl.set_power_mode(LightbarPowerMode::Ac);
 
-    // First configure() with welcome_anim=true and front brightness_val=0 while lid logo fails:
-    // front welcome starts (front_started = true), then lid logo welcome fails ->
-    // restore_front_idle_hardware() executes write_brightness_result(0) (hits lines 869 & 1090).
-    transport.fail_lid_logo.store(true, Ordering::SeqCst);
+    // Allow apply_idle_result()'s initial lid_logo write (call_idx 0) to succeed, then fail
+    // start_lid_logo_animation() (call_idx 1) AFTER front welcome animation has actually started:
+    // restore_front_idle_hardware() must disarm animation and restore front idle color + brightness.
+    transport.fail_lid_logo_after.store(1, Ordering::SeqCst);
     let err = ctrl
         .configure(&json!({
             "managed": true,
@@ -532,7 +539,7 @@ fn lightbar_welcome_lid_logo_failure_restores_zero_brightness_front_idle() {
             "power_settings": {
                 "ac": {
                     "enabled": true,
-                    "brightness_val": 0,
+                    "brightness_val": 180,
                     "mode": "Pulse (stays on)",
                     "color_mode": [0, 200, 255]
                 }
@@ -547,11 +554,27 @@ fn lightbar_welcome_lid_logo_failure_restores_zero_brightness_front_idle() {
         .expect_err("welcome lid logo failure must propagate");
     assert!(matches!(err, LightingError::WriteFailed(_)));
     assert!(
-        transport
-            .recorded_ops()
-            .iter()
-            .any(|op| matches!(op, LightingOp::WriteLightbarBrightness(0))),
-        "restore_front_idle_hardware must write brightness 0 when front brightness_val == 0"
+        !ctrl.is_animating(),
+        "front animation must be disarmed when lid logo welcome fails"
+    );
+    assert_eq!(
+        transport.lid_logo_calls.load(Ordering::SeqCst),
+        2,
+        "must complete idle lid_logo write (1) and fail on welcome lid_logo start (2)"
+    );
+    let ops = transport.recorded_ops();
+    let brightness_writes = ops
+        .iter()
+        .filter(|op| matches!(op, LightingOp::WriteLightbarBrightness(180)))
+        .count();
+    assert!(
+        brightness_writes >= 2,
+        "restore_front_idle_hardware must re-write front idle brightness after welcome failure: {ops:?}"
+    );
+    assert_eq!(
+        ops.last(),
+        Some(&LightingOp::WriteLightbarColor(RgbColor::new(0, 200, 255))),
+        "restore_front_idle_hardware must restore front idle RGB color last: {ops:?}"
     );
 }
 
