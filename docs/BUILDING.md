@@ -264,7 +264,7 @@ sudo pacman -U ./dist/arch/ucc-rusted-*.pkg.tar.zst
 For tagged release tarball builds (without `UCC_SOURCE_DIR`), `PKGBUILD` downloads `ucc-$_distver.tar.gz` and verifies it against `_release_sha256` (populated by `cargo xtask release <ver> --tarball <path>` or overridden via `UCC_TARBALL_SHA256`).
 
 - `prepare()` runs `cargo fetch --locked --target "$(rustc --print host-tuple)"`.
-- `build()` sets `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` (with `unset RUSTFLAGS`), compiles Rust binaries into `$srcdir/rust`, and configures CMake with `-DCMAKE_BUILD_TYPE=Release -DBUILD_GUI=ON -DBUILD_CLI=OFF -DBUILD_DESKTOP_TRAY=OFF -DBUILD_SESSION_AGENT=OFF -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_TESTS=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`.
+- `build()` sets `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` (with `unset RUSTFLAGS`), compiles Rust binaries into `$srcdir/rust`, and configures CMake with `-DCMAKE_BUILD_TYPE=None -DBUILD_GUI=ON -DBUILD_CLI=OFF -DBUILD_DESKTOP_TRAY=OFF -DBUILD_SESSION_AGENT=OFF -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_TESTS=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`.
 - `check()` runs `dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust"` and `bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"`.
 - `package()` runs `cmake --install`, `xtask install-runtime "$pkgdir/usr" "$srcdir/rust/release"`, creates `/etc/ucc`, and installs `COPYING`.
 
@@ -280,7 +280,7 @@ Package: `ucc` (`epoch 1`, prereleases use tilde `~` such as `1:1.0.0~rc2` so th
 make deb
 ```
 
-`debian/rules` sets `DEB_BUILD_MAINT_OPTIONS=hardening=+all` and `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` (with `unset RUSTFLAGS`), runs `dh $@ -Scmake+ninja` with `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_GUI=ON -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_CLI=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`, builds Rust binaries into `target/deb` (enabling `--offline` automatically when `vendor/` is present and honoring `parallel=N` in `DEB_BUILD_OPTIONS`), installs them via `xtask install-runtime debian/tmp/usr target/deb/release`, and registers `uccd.service`, `uccd-sleep.service` (`--no-start`), and user systemd units (`--no-enable --no-start`).
+`debian/rules` sets `DEB_BUILD_MAINT_OPTIONS=hardening=+all` and `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` (with `unset RUSTFLAGS`), runs `dh $@ -Scmake+ninja` (keeping `dh_auto_configure`'s default `-DCMAKE_BUILD_TYPE=None`) with `-DBUILD_GUI=ON -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_CLI=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`, builds Rust binaries into `target/deb` (enabling `--offline` automatically when `vendor/` is present and honoring `parallel=N` in `DEB_BUILD_OPTIONS`), installs them via `xtask install-runtime debian/tmp/usr target/deb/release`, and registers `uccd.service`, `uccd-sleep.service` (`--no-start`), and user systemd units (`--no-enable --no-start`).
 
 ### Fedora / RPM (`ucc.spec`)
 
@@ -291,7 +291,7 @@ make rpm    # outputs: dist/rpmbuild/RPMS/ and dist/rpmbuild/SRPMS/
 make srpm   # SRPM only
 ```
 
-`ucc.spec` enables `%global _hardened_build 1`, sets `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` (with `unset RUSTFLAGS`), automatically passes `--offline` when `vendor/` is present, compiles Rust binaries into `target/rpm`, configures CMake with `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_RPATH="" -DBUILD_GUI=ON -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_CLI=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`, installs Rust binaries and CLI assets via `xtask install-runtime "%{buildroot}%{_prefix}" target/rpm/release`, and installs user systemd units (`ucc-desktop-tray.service`, `ucc-session-agent.service`) plus the `uccd-pre-sleep.service` symlink.
+`ucc.spec` enables `%global _hardened_build 1`, sets `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` (with `unset RUSTFLAGS`), automatically passes `--offline` when `vendor/` is present, compiles Rust binaries into `target/rpm`, configures CMake with `-DCMAKE_BUILD_TYPE=None -DCMAKE_INSTALL_RPATH="" -DBUILD_GUI=ON -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_CLI=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`, installs Rust binaries and CLI assets via `xtask install-runtime "%{buildroot}%{_prefix}" target/rpm/release`, and installs user systemd units (`ucc-desktop-tray.service`, `ucc-session-agent.service`) plus the `uccd-pre-sleep.service` symlink.
 
 ### Nix / NixOS (`flake.nix`, `package.nix`, `nix/nixos-module.nix`)
 
@@ -306,7 +306,7 @@ nix fmt                          # formats Nix files via treefmt-nix
 nix develop                      # devShell with ucc inputs + cmake, pkg-config, deadnix, nixfmt, statix, treefmt
 ```
 
-`package.nix` imports `Cargo.lock` via `rustPlatform.importCargoLock`, patches NixOS store/system executable paths (`systemdMinimal`, `iw`, `/run/current-system/sw/bin/nvidia-smi`) into the Rust daemon/hardware allowlists in `postPatch`, builds the Qt6 GUI with `-DUCC_AUTOSTART_DIR=etc/xdg/autostart`, compiles the workspace binaries with `cargo build --workspace --exclude xtask --bins --release --locked --offline`, installs all 7 Rust binaries directly (generating `ucc-cli.1` and shell completions via `ucc-cli` when host-executable), wraps `ucc-gui` (`wrapQtApp`) and `ucc-session-agent` (`wrapProgram` with `dbus` on `PATH`) while keeping `$out/bin/uccd` unwrapped so `/proc/<pid>/comm` remains `"uccd"`, and patches `/usr/bin/*` and `/usr/lib/ucc/*` paths in system, user, and D-Bus unit files to `$out/...`.
+`package.nix` imports `Cargo.lock` via `rustPlatform.importCargoLock`, patches NixOS store/system paths (`${systemdMinimal}/bin/systemctl`, `${iw}/bin/iw`, `/run/current-system/sw/bin`, `/run/current-system/sw/bin/modinfo`, and `run/current-system/sw/share/ucc/installed_version`) into the Rust daemon/hardware sources in `postPatch`, builds the Qt6 GUI with `-DUCC_AUTOSTART_DIR=etc/xdg/autostart`, compiles the workspace binaries with `cargo build --workspace --exclude xtask --bins --release --locked --offline`, installs all 7 Rust binaries directly (generating `ucc-cli.1` and shell completions via `ucc-cli` when host-executable), wraps `ucc-gui` (`wrapQtApp`) and `ucc-session-agent` (`wrapProgram` with `dbus` on `PATH`) while keeping `$out/bin/uccd` unwrapped so `/proc/<pid>/comm` remains `"uccd"`, and patches `/usr/bin/*` and `/usr/lib/ucc/*` paths in system, user, and D-Bus unit files to `$out/...`.
 
 Using the NixOS module in a system `flake.nix`:
 

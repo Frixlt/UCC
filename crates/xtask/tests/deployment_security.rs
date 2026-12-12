@@ -34,7 +34,17 @@ fn filter_slash_comment_lines(text: &str) -> String {
 }
 
 fn skip_yaml_anchor_bytes(bytes: &[u8], mut i: usize) -> usize {
-    // Assumes bytes[i] == b'&'
+    // Assumes bytes[i] is b'&' (anchor) or b'!' (tag, including `!<...>` verbatim tags).
+    if i + 1 < bytes.len() && bytes[i] == b'!' && bytes[i + 1] == b'<' {
+        i += 2;
+        while i < bytes.len() && bytes[i] != b'>' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'>' {
+            i += 1;
+        }
+        return i;
+    }
     i += 1;
     while i < bytes.len()
         && !bytes[i].is_ascii_whitespace()
@@ -85,7 +95,7 @@ fn split_yaml_flow_pairs(s: &str) -> Vec<&str> {
                     continue;
                 }
             }
-            if at_scalar_start && b == b'&' {
+            if at_scalar_start && (b == b'&' || b == b'!') {
                 i = skip_yaml_anchor_bytes(bytes, i);
                 just_closed_quote = false;
                 continue;
@@ -461,15 +471,16 @@ fn yaml_flow_brace_delta(s: &str) -> isize {
     delta
 }
 
-fn strip_yaml_anchor(s: &str) -> &str {
-    let trimmed = s.trim_start();
-    if let Some(rest) = trimmed.strip_prefix('&') {
-        let after_name = rest.trim_start_matches(|c: char| {
-            !c.is_whitespace() && !matches!(c, '{' | '}' | '[' | ']' | ',')
-        });
-        after_name.trim_start()
-    } else {
-        trimmed
+fn strip_yaml_anchor(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let bytes = s.as_bytes();
+        if matches!(bytes.first(), Some(b'&' | b'!')) {
+            let next = skip_yaml_anchor_bytes(bytes, 0);
+            s = &s[next..];
+        } else {
+            return s;
+        }
     }
 }
 
@@ -539,7 +550,7 @@ impl FlowRunScanner {
     }
 
     fn is_active(&self) -> bool {
-        self.depth > 0
+        self.depth > 0 || self.quote.is_some() || self.in_run
     }
 
     fn flush_run(&mut self, wf_name: &str) {
@@ -610,7 +621,7 @@ impl FlowRunScanner {
                     continue;
                 }
             }
-            if self.at_scalar_start && b == b'&' {
+            if self.at_scalar_start && (b == b'&' || b == b'!') {
                 let next_i = skip_yaml_anchor_bytes(bytes, i);
                 if self.in_run {
                     self.run_buf.push_str(&raw_line[i..next_i]);
@@ -997,7 +1008,7 @@ impl FlowUsesScanner {
                     continue;
                 }
             }
-            if self.at_scalar_start && b == b'&' {
+            if self.at_scalar_start && (b == b'&' || b == b'!') {
                 let next_i = skip_yaml_anchor_bytes(bytes, i);
                 if self.in_uses {
                     self.uses_buf.push_str(&raw_line[i..next_i]);
@@ -1438,6 +1449,9 @@ fn gh_expr_references_secrets(expr: &str) -> bool {
                         while next < bytes.len() && bytes[next].is_ascii_whitespace() {
                             next += 1;
                         }
+                        if next < bytes.len() && bytes[next] == b'*' {
+                            return true;
+                        }
                         let prop_start = next;
                         while next < bytes.len()
                             && (bytes[next].is_ascii_alphanumeric()
@@ -1453,6 +1467,9 @@ fn gh_expr_references_secrets(expr: &str) -> bool {
                         next += 1;
                         while next < bytes.len() && bytes[next].is_ascii_whitespace() {
                             next += 1;
+                        }
+                        if next < bytes.len() && bytes[next] == b'*' {
+                            return true;
                         }
                         if next < bytes.len() && bytes[next] == b'\'' {
                             next += 1;
@@ -1485,6 +1502,9 @@ fn gh_expr_references_secrets(expr: &str) -> bool {
                                 }
                             }
                         }
+                    } else {
+                        // Whole-object `github` reference (e.g. `toJSON(github)`) exposes `github.token`.
+                        return true;
                     }
                 }
             }
@@ -2697,5 +2717,42 @@ fn round39_yaml_anchored_run_comments_and_escaped_keys() {
     ] {
         let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r39-key-run", wf));
         assert!(res.is_err(), "escaped run key must be rejected: {wf}");
+    }
+}
+
+#[test]
+fn round40_github_whole_context_and_yaml_node_tags() {
+    // R7-P2-1: Whole-object `github` serialization and wildcard dereferencing
+    for wf in [
+        "steps:\n  - run: echo '${{ toJSON(github) }}'\n",
+        "steps:\n  - run: echo '${{ join(github.*, \" \") }}'\n",
+        "steps:\n  - run: echo '${{ join(github[*], \" \") }}'\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r40-github", wf));
+        assert!(res.is_err(), "whole-object github must be rejected: {wf}");
+    }
+    // Benign property access on `github` must still pass
+    assert_workflow_run_no_secrets(
+        "r40-github-ok",
+        "steps:\n  - run: echo '${{ github.sha }}'\n",
+    );
+
+    // R7-P2-2: YAML node tags (`!!str`, `!!map`, `!<...>`, combined with `&anchor`)
+    for wf in [
+        "steps:\n  - !!str uses: actions/checkout@v4\n",
+        "steps:\n  - !!map { uses: actions/checkout@v4 }\n",
+        "steps:\n  - !<tag:yaml.org,2002:str> uses: &a !!str actions/checkout@v4\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r40-tag-uses", wf));
+        assert!(res.is_err(), "tagged unpinned uses must be rejected: {wf}");
+    }
+    for wf in [
+        "steps:\n  - !!str run: echo ${{ secrets.API_TOKEN }}\n",
+        "steps:\n  - run: !!str \"echo ${{ \\u0073ecrets.API_TOKEN }}\"\n",
+        "steps:\n  - { !!str run: echo ${{ secrets.API_TOKEN }} }\n",
+        "steps:\n  - &a !<tag:yaml.org,2002:str> run: &b !!str \"echo ${{ \\u0073ecrets.API_TOKEN }}\"\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r40-tag-run", wf));
+        assert!(res.is_err(), "tagged secret run must be rejected: {wf}");
     }
 }

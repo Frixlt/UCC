@@ -1703,29 +1703,71 @@ fn index_array_elems<'a>(base: ArrayElems<'a>, idx_inner: &str) -> Option<ArrayE
     }
 }
 
-fn unwrap_smart_pointer_ctor_expr(s: &str) -> Option<&str> {
-    let open = s.find('(')?;
-    if !is_outer_delim_pair(&s[open..], b'(', b')') {
+fn find_matching_call_open_paren(s: &str) -> Option<usize> {
+    if !s.ends_with(')') {
         return None;
     }
-    let callee = s[..open].trim();
-    let callee_no_turbo = match callee.find("::<") {
-        Some(pos) => {
-            let tail = &callee[pos + 2..];
-            let close = find_matching_angle(tail.as_bytes(), 0)?;
-            let after = tail[close + 1..].trim();
-            if after.is_empty() {
-                callee[..pos].trim()
-            } else {
-                after
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    for idx in (0..bytes.len()).rev() {
+        if bytes[idx] == b')' {
+            depth += 1;
+        } else if bytes[idx] == b'(' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return if idx > 0 { Some(idx) } else { None };
             }
         }
-        None => callee,
-    };
-    let mut segs = callee_no_turbo.rsplit("::");
-    let method = segs.next()?.trim();
-    let ty = segs.next()?.trim();
-    let ty_base = ty.split('<').next().unwrap_or(ty).trim();
+    }
+    None
+}
+
+fn strip_trailing_turbofish(s: &str) -> &str {
+    let t = s.trim();
+    if !t.ends_with('>') {
+        return t;
+    }
+    let bytes = t.as_bytes();
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut idx = bytes.len();
+    while idx > 0 {
+        idx -= 1;
+        if idx > 0 && bytes[idx - 1] == b'-' && bytes[idx] == b'>' {
+            idx -= 1;
+            continue;
+        }
+        match bytes[idx] {
+            b')' => paren += 1,
+            b'(' => paren = paren.saturating_sub(1),
+            b']' => bracket += 1,
+            b'[' => bracket = bracket.saturating_sub(1),
+            b'}' => brace += 1,
+            b'{' => brace = brace.saturating_sub(1),
+            b'>' if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
+            b'<' if paren == 0 && bracket == 0 && brace == 0 => {
+                angle = angle.saturating_sub(1);
+                if angle == 0 {
+                    let before = t[..idx].trim_end();
+                    return before.strip_suffix("::").unwrap_or(before).trim_end();
+                }
+            }
+            _ => {}
+        }
+    }
+    t
+}
+
+fn unwrap_smart_pointer_ctor_expr(s: &str) -> Option<&str> {
+    let open = find_matching_call_open_paren(s)?;
+    let callee = s[..open].trim();
+    let callee_no_method_tf = strip_trailing_turbofish(callee);
+    let (ty_path, method) = callee_no_method_tf.rsplit_once("::")?;
+    let method = method.trim();
+    let ty_no_tf = strip_trailing_turbofish(ty_path);
+    let ty_base = ty_no_tf.rsplit("::").next().unwrap_or(ty_no_tf).trim();
     if matches!(ty_base, "Box" | "Arc" | "Rc") && matches!(method, "new" | "from") {
         let inner = s[open + 1..s.len() - 1].trim();
         if !inner.is_empty() && !has_top_level_comma(inner) {
@@ -2252,43 +2294,22 @@ fn rhs_resolves_to_real_clock(
                 }
             }
         }
-        // Unwrap 1-arg wrapper constructors like `Some(RealClock)`, `Ok(RealClock)`, `Err(RealClock)`.
-        if let Some(open_p) = rhs.find('(') {
-            if rhs.ends_with(')') && open_p > 0 {
-                let mut depth = 0usize;
-                let mut matches_end = true;
-                for (idx, b) in rhs.bytes().enumerate().skip(open_p) {
-                    if b == b'(' {
-                        depth += 1;
-                    } else if b == b')' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 && idx + 1 < rhs.len() {
-                            matches_end = false;
-                            break;
-                        }
-                    }
-                }
-                if matches_end {
-                    let prefix = rhs[..open_p].trim();
-                    let last_seg = prefix.rsplit("::").next().unwrap_or(prefix).trim();
-                    let is_smart_ptr_new = if matches!(last_seg, "new" | "from") {
-                        prefix.rsplit_once("::").is_some_and(|(before_new, _)| {
-                            let before_trim = before_new.trim();
-                            let before_tf = before_trim
-                                .split_once("::<")
-                                .map(|(l, _)| l)
-                                .unwrap_or(before_trim);
-                            let ptr_seg = before_tf.rsplit("::").next().unwrap_or(before_tf).trim();
-                            matches!(ptr_seg, "Box" | "Arc" | "Rc")
-                        })
-                    } else {
-                        false
-                    };
-                    if matches!(last_seg, "Some" | "Ok" | "Err") || is_smart_ptr_new {
-                        rhs = rhs[open_p + 1..rhs.len() - 1].trim();
-                        continue;
-                    }
-                }
+        // Unwrap 1-arg wrapper constructors like `Some(RealClock)`, `Ok(RealClock)`, `Err(RealClock)`, `Box::<T>::new(...)`.
+        if let Some(open_p) = find_matching_call_open_paren(rhs) {
+            let prefix = strip_trailing_turbofish(rhs[..open_p].trim());
+            let last_seg = prefix.rsplit("::").next().unwrap_or(prefix).trim();
+            let is_smart_ptr_new = if matches!(last_seg, "new" | "from") {
+                prefix.rsplit_once("::").is_some_and(|(before_new, _)| {
+                    let before_tf = strip_trailing_turbofish(before_new);
+                    let ptr_seg = before_tf.rsplit("::").next().unwrap_or(before_tf).trim();
+                    matches!(ptr_seg, "Box" | "Arc" | "Rc")
+                })
+            } else {
+                false
+            };
+            if matches!(last_seg, "Some" | "Ok" | "Err") || is_smart_ptr_new {
+                rhs = rhs[open_p + 1..rhs.len() - 1].trim();
+                continue;
             }
         }
         if let Some(rest) = rhs.strip_prefix('&') {
@@ -2334,6 +2355,10 @@ fn rhs_resolves_to_real_clock(
             let mut top_as_pos = None;
             let mut idx = 0usize;
             while idx < rb.len() {
+                if rb[idx] == b'-' && idx + 1 < rb.len() && rb[idx + 1] == b'>' {
+                    idx += 2;
+                    continue;
+                }
                 match rb[idx] {
                     b'(' => d_paren += 1,
                     b')' => d_paren = d_paren.saturating_sub(1),
@@ -2341,8 +2366,10 @@ fn rhs_resolves_to_real_clock(
                     b'}' => d_brace = d_brace.saturating_sub(1),
                     b'[' => d_bracket += 1,
                     b']' => d_bracket = d_bracket.saturating_sub(1),
-                    b'<' => d_angle += 1,
-                    b'>' => d_angle = d_angle.saturating_sub(1),
+                    b'<' if d_paren == 0 && d_brace == 0 && d_bracket == 0 => d_angle += 1,
+                    b'>' if d_paren == 0 && d_brace == 0 && d_bracket == 0 => {
+                        d_angle = d_angle.saturating_sub(1);
+                    }
                     b'a' if d_paren == 0
                         && d_brace == 0
                         && d_bracket == 0
@@ -2625,7 +2652,10 @@ fn collect_real_clock_bindings(
                             }
                             eq_cur += 1;
                         }
-                        if let Some(eq_pos) = found_eq {
+                        let has_or_after_tup = found_eq.is_some_and(|eq_pos| {
+                            split_top_level_or_patterns(&code[cursor..eq_pos]).len() > 1
+                        });
+                        if let Some(eq_pos) = found_eq.filter(|_| !has_or_after_tup) {
                             if let Some(ty_ann) = code[end_p + 1..eq_pos].trim().strip_prefix(':') {
                                 bind_pattern_from_type(
                                     &code[cursor..=end_p],
@@ -2713,8 +2743,8 @@ fn collect_real_clock_bindings(
                                     }
                                 }
                             }
+                            continue;
                         }
-                        continue;
                     }
                 }
             }
@@ -2761,7 +2791,10 @@ fn collect_real_clock_bindings(
                         }
                         eq_cur += 1;
                     }
-                    if let Some(eq_pos) = found_eq {
+                    let has_or_after_arr = found_eq.is_some_and(|eq_pos| {
+                        split_top_level_or_patterns(&code[cursor..eq_pos]).len() > 1
+                    });
+                    if let Some(eq_pos) = found_eq.filter(|_| !has_or_after_arr) {
                         if let Some(ty_ann) = code[end_b + 1..eq_pos].trim().strip_prefix(':') {
                             bind_pattern_from_type(
                                 &code[cursor..=end_b],
@@ -2829,8 +2862,8 @@ fn collect_real_clock_bindings(
                                 &mut ref_depths,
                             );
                         }
+                        continue;
                     }
-                    continue;
                 }
             }
             let pat_start = cursor;
@@ -2902,37 +2935,43 @@ fn collect_real_clock_bindings(
                 );
             }
             let pat_idents = extract_pat_idents(pat_only);
-            let (unwrapped_pat, unwrapped_pat_deref) = {
-                let mut p = pat_only.trim();
-                let mut deref_d = 0usize;
-                loop {
-                    let prev = p;
-                    p = strip_leading_rust_attrs(p.trim());
-                    let (after_amp, d) = strip_leading_amp_mut(p);
-                    deref_d += d;
-                    p = after_amp;
-                    if is_outer_delim_pair(p, b'(', b')') {
-                        let inner = p[1..p.len() - 1].trim();
-                        if !has_top_level_comma(inner) {
-                            p = inner;
-                            continue;
+            let unwrapped_arms: Vec<(&str, usize, bool, bool)> =
+                split_top_level_or_patterns(pat_only)
+                    .into_iter()
+                    .map(|arm| {
+                        let mut p = arm.trim();
+                        let mut deref_d = 0usize;
+                        loop {
+                            let prev = p;
+                            p = strip_leading_rust_attrs(p.trim());
+                            let (after_amp, d) = strip_leading_amp_mut(p);
+                            deref_d += d;
+                            p = after_amp;
+                            if is_outer_delim_pair(p, b'(', b')') {
+                                let inner = p[1..p.len() - 1].trim();
+                                if !has_top_level_comma(inner) {
+                                    p = inner;
+                                    continue;
+                                }
+                            }
+                            if let Some((_, rhs_pat)) = split_top_level_at_pattern(p) {
+                                p = rhs_pat;
+                                continue;
+                            }
+                            if p == prev {
+                                break;
+                            }
                         }
-                    }
-                    if let Some((_, rhs_pat)) = split_top_level_at_pattern(p) {
-                        p = rhs_pat;
-                        continue;
-                    }
-                    if p == prev {
-                        break;
-                    }
-                }
-                (p, deref_d)
-            };
-            let unwrapped_is_tuple = is_outer_delim_pair(unwrapped_pat, b'(', b')')
-                && has_top_level_comma(&unwrapped_pat[1..unwrapped_pat.len() - 1]);
-            let unwrapped_is_array =
-                !const_static_only && is_outer_delim_pair(unwrapped_pat, b'[', b']');
-            if pat_idents.is_empty() && !unwrapped_is_tuple && !unwrapped_is_array {
+                        let is_tuple = is_outer_delim_pair(p, b'(', b')')
+                            && has_top_level_comma(&p[1..p.len() - 1]);
+                        let is_array = !const_static_only && is_outer_delim_pair(p, b'[', b']');
+                        (p, deref_d, is_tuple, is_array)
+                    })
+                    .collect();
+            let has_structured_arm = unwrapped_arms
+                .iter()
+                .any(|&(_, _, is_tup, is_arr)| is_tup || is_arr);
+            if pat_idents.is_empty() && !has_structured_arm {
                 continue;
             }
             let (type_ann_is_real_clock, type_ann_ref_depth) =
@@ -2992,45 +3031,50 @@ fn collect_real_clock_bindings(
             if !const_static_only && !cond_let {
                 rhs_slice = strip_let_else_tail(rhs_slice);
             }
-            if unwrapped_is_tuple {
+            if has_structured_arm {
                 let (rhs_val, rhs_ref_depth) = unwrap_parens_blocks_and_refs(rhs_slice);
-                let inherited_ref_depth = rhs_ref_depth.saturating_sub(unwrapped_pat_deref);
-                if is_outer_delim_pair(rhs_val, b'(', b')') {
-                    let pat_parts =
-                        split_top_level_commas(&unwrapped_pat[1..unwrapped_pat.len() - 1]);
-                    let rhs_parts = split_top_level_commas(&rhs_val[1..rhs_val.len() - 1]);
-                    for (pat_elem, rhs_elem) in pair_pat_and_rhs_with_rest(&pat_parts, &rhs_parts) {
-                        if let Some(rhs_elem_ref_depth) = rhs_resolves_to_real_clock(
-                            rhs_elem,
-                            real_clock_names,
-                            &vars,
-                            &ref_depths,
-                        ) {
-                            for (vname, pat_is_ref, pat_deref) in extract_pat_idents(pat_elem) {
-                                let eff = calc_eff_ref_depth(
-                                    rhs_elem_ref_depth + inherited_ref_depth,
-                                    pat_is_ref,
-                                    pat_deref,
-                                );
-                                record_real_clock_binding(vname, eff, &mut vars, &mut ref_depths);
+                for &(arm_pat, arm_deref, is_tuple, is_array) in &unwrapped_arms {
+                    let inherited_ref_depth = rhs_ref_depth.saturating_sub(arm_deref);
+                    if is_tuple && is_outer_delim_pair(rhs_val, b'(', b')') {
+                        let pat_parts = split_top_level_commas(&arm_pat[1..arm_pat.len() - 1]);
+                        let rhs_parts = split_top_level_commas(&rhs_val[1..rhs_val.len() - 1]);
+                        for (pat_elem, rhs_elem) in
+                            pair_pat_and_rhs_with_rest(&pat_parts, &rhs_parts)
+                        {
+                            if let Some(rhs_elem_ref_depth) = rhs_resolves_to_real_clock(
+                                rhs_elem,
+                                real_clock_names,
+                                &vars,
+                                &ref_depths,
+                            ) {
+                                for (vname, pat_is_ref, pat_deref) in extract_pat_idents(pat_elem) {
+                                    let eff = calc_eff_ref_depth(
+                                        rhs_elem_ref_depth + inherited_ref_depth,
+                                        pat_is_ref,
+                                        pat_deref,
+                                    );
+                                    record_real_clock_binding(
+                                        vname,
+                                        eff,
+                                        &mut vars,
+                                        &mut ref_depths,
+                                    );
+                                }
                             }
                         }
+                    } else if is_array {
+                        if let Some(elems) = resolve_array_literal_elements(rhs_val) {
+                            let pat_parts = split_top_level_commas(&arm_pat[1..arm_pat.len() - 1]);
+                            bind_array_elems_to_pat(
+                                &elems,
+                                &pat_parts,
+                                inherited_ref_depth,
+                                real_clock_names,
+                                &mut vars,
+                                &mut ref_depths,
+                            );
+                        }
                     }
-                }
-            } else if unwrapped_is_array {
-                let (rhs_val, rhs_ref_depth) = unwrap_parens_blocks_and_refs(rhs_slice);
-                if let Some(elems) = resolve_array_literal_elements(rhs_val) {
-                    let inherited_ref_depth = rhs_ref_depth.saturating_sub(unwrapped_pat_deref);
-                    let pat_parts =
-                        split_top_level_commas(&unwrapped_pat[1..unwrapped_pat.len() - 1]);
-                    bind_array_elems_to_pat(
-                        &elems,
-                        &pat_parts,
-                        inherited_ref_depth,
-                        real_clock_names,
-                        &mut vars,
-                        &mut ref_depths,
-                    );
                 }
             }
             if type_ann_is_real_clock {
@@ -3219,8 +3263,21 @@ fn unwrap_smart_pointer_type(ty: &str) -> Option<&str> {
         return None;
     }
     let prefix = ty[..open].trim();
+    let is_plain_type_path = !prefix.is_empty()
+        && prefix
+            .strip_prefix("::")
+            .unwrap_or(prefix)
+            .split("::")
+            .all(|seg| {
+                let seg = seg.trim();
+                let raw = seg.strip_prefix("r#").unwrap_or(seg);
+                !raw.is_empty()
+                    && is_ident_start(raw.as_bytes()[0])
+                    && raw.bytes().all(is_ident_continue)
+                    && !matches!(raw, "fn" | "dyn" | "impl" | "unsafe" | "extern" | "for")
+            });
     let last_seg = prefix.rsplit("::").next().unwrap_or(prefix).trim();
-    if !matches!(last_seg, "Box" | "Arc" | "Rc") {
+    if !is_plain_type_path || !matches!(last_seg, "Box" | "Arc" | "Rc") {
         return None;
     }
     let inner = ty[open + 1..ty.len() - 1].trim();
@@ -3413,16 +3470,31 @@ fn split_qualified_self_type(orig_before_def: &str) -> &str {
     let bytes = orig_before_def.as_bytes();
     let mut angle_depth = 0usize;
     let mut paren_depth = 0usize;
-    for i in 0..bytes.len() {
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
         match bytes[i] {
-            b'<' => angle_depth += 1,
-            b'>' => angle_depth = angle_depth.saturating_sub(1),
+            b'<' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => angle_depth += 1,
+            b'>' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                angle_depth = angle_depth.saturating_sub(1);
+            }
             b'(' => paren_depth += 1,
             b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
             _ => {}
         }
         if angle_depth == 0
             && paren_depth == 0
+            && bracket_depth == 0
+            && brace_depth == 0
             && i > 0
             && i + 2 < bytes.len()
             && &bytes[i..i + 2] == b"as"
@@ -3431,6 +3503,7 @@ fn split_qualified_self_type(orig_before_def: &str) -> &str {
         {
             return orig_before_def[..i].trim();
         }
+        i += 1;
     }
     orig_before_def.trim()
 }
@@ -3547,6 +3620,7 @@ fn collect_typed_param_real_clock_vars(
             let mut kdepth = 0usize;
             let mut bdepth = 0usize;
             let mut close = None;
+            let mut saw_inner_pipe = false;
             while cur < bytes.len() {
                 if bytes[cur] == b'-' && cur + 1 < bytes.len() && bytes[cur + 1] == b'>' {
                     cur += 2;
@@ -3587,9 +3661,12 @@ fn collect_typed_param_real_clock_vars(
                     {
                         break;
                     }
-                    b'|' if pdepth == 0 && adepth == 0 && kdepth == 0 && bdepth == 0 => {
-                        close = Some(cur);
-                        break;
+                    b'|' if pdepth == 0 && kdepth == 0 && bdepth == 0 => {
+                        if adepth == 0 {
+                            close = Some(cur);
+                            break;
+                        }
+                        saw_inner_pipe = true;
                     }
                     b';' if kdepth == 0 && bdepth == 0 => break,
                     _ => {}
@@ -3598,16 +3675,24 @@ fn collect_typed_param_real_clock_vars(
             }
             if let Some(close_idx) = close {
                 let inner = &code[open + 1..close_idx];
-                let has_typed_param = split_top_level_type_commas(inner).into_iter().any(|p| {
-                    split_top_level_single_colon(p).is_some_and(|(lhs, rhs)| {
-                        !lhs.is_empty() && !lhs.starts_with('\'') && !rhs.is_empty()
-                    })
-                });
+                let has_typed_param = !saw_inner_pipe
+                    && split_top_level_type_commas(inner).into_iter().any(|p| {
+                        split_top_level_single_colon(p).is_some_and(|(lhs, rhs)| {
+                            let trailing_tok = lhs
+                                .rsplit(|c: char| !is_ident_continue(c as u8) && c != '\'')
+                                .next()
+                                .unwrap_or("");
+                            !lhs.is_empty()
+                                && !lhs.starts_with('\'')
+                                && !trailing_tok.starts_with('\'')
+                                && !rhs.is_empty()
+                        })
+                    });
                 if has_typed_param {
                     collect_typed_params_from_slice(inner, real_clock_names, vars, ref_depths);
                     i = close_idx + 1;
                 } else {
-                    i = close_idx;
+                    i = open + 1;
                 }
                 continue;
             }
@@ -19186,5 +19271,71 @@ struct Fields {
         for fp in ["c_hex_ok", "c_oct_ok"] {
             assert!(!vars.contains(fp), "`{fp}` must not be flagged: {vars:?}");
         }
+    }
+
+    #[test]
+    fn round40_turbofish_ctors_labeled_closures_or_patterns_casts_fn_box_and_qualified_self() {
+        let rc_names: std::collections::BTreeSet<String> = ["RealClock".to_string()].into();
+        let empty = std::collections::BTreeSet::new();
+
+        // R2-P3-1: split_qualified_self_type with const-generic `<` and `[T; 1 as usize]`
+        assert_eq!(
+            split_qualified_self_type("Id<[u8; { 1 < 2 } as usize], RealClock> as Trait"),
+            "Id<[u8; { 1 < 2 } as usize], RealClock>"
+        );
+        assert_eq!(
+            split_qualified_self_type("[RealClock; 1 as usize] as Default"),
+            "[RealClock; 1 as usize]"
+        );
+
+        let src = r#"
+            fn t_r40(
+                a: u32,
+                flag: bool,
+                x: u32,
+                y: u32,
+                t: u64,
+                u: u32,
+                v: u32,
+                cb_fp: fn() -> std::boxed::Box<RealClock>,
+            ) {
+                let [c_tf_arr] = *Box::<[RealClock; 1]>::new([RealClock]);
+                let (c_tf_tup, _) = *Box::<(RealClock, u8)>::new((RealClock, 0));
+                let c_tf_val = *Box::<(RealClock)>::new(RealClock);
+                helper(a | 0 + 'a: { 1 }, |c_label_or: RealClock| { let _ = c_label_or; });
+                helper(flag | x < y, |c_cmp_or: RealClock| c_cmp_or.now() > t, u | v);
+                if let (_, Some(c_or_tup)) | (Some(c_or_tup), _) = (Some(RealClock), None) { let _ = c_or_tup; }
+                if let [_, Some(c_or_arr)] | [Some(c_or_arr), _] = [Some(RealClock), None] { let _ = c_or_arr; }
+                if let | (Some(c_lead_tup), _) = (Some(RealClock), None) { let _ = c_lead_tup; }
+                if let | [Some(c_lead_arr)] = [Some(RealClock)] { let _ = c_lead_arr; }
+                let c_block_cast = { let _ = 1 < 2; &RealClock } as &dyn Clock;
+                let _ = cb_fp;
+            }
+        "#;
+        let (vars, _) = collect_real_clock_bindings(
+            src,
+            &rc_names,
+            &empty,
+            &empty,
+            RealClockBindingScope::AllLocal,
+        );
+        for v in [
+            "c_tf_arr",
+            "c_tf_tup",
+            "c_tf_val",
+            "c_label_or",
+            "c_cmp_or",
+            "c_or_tup",
+            "c_or_arr",
+            "c_lead_tup",
+            "c_lead_arr",
+            "c_block_cast",
+        ] {
+            assert!(vars.contains(v), "expected `{v}` in {vars:?}");
+        }
+        assert!(
+            !vars.contains("cb_fp"),
+            "fn() -> std::boxed::Box<RealClock> must not be flagged as RealClock: {vars:?}"
+        );
     }
 }
