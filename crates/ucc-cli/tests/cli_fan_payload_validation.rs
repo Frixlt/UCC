@@ -3,13 +3,17 @@
 //! Regression tests for V2-P2-17 in `ucc-cli`:
 //! - `FanAction::Set` uses `is_empty_fan_profile_payload()` consistently with `FanAction::Get`.
 
+#[cfg(unix)]
 mod common;
 
+#[cfg(unix)]
 use common::{connect_on_bus, run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon};
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use ucc_cli::commands::fan::is_empty_fan_profile_payload;
+#[cfg(unix)]
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend};
 
 #[test]
@@ -54,11 +58,13 @@ fn v2_p2_17_fan_set_uses_is_empty_fan_profile_payload() {
     );
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 struct FanPayloadMockBackend {
     applied: Mutex<Vec<String>>,
 }
 
+#[cfg(unix)]
 impl UccdBackend for FanPayloadMockBackend {
     fn get_fan_profile(&self, name: &str) -> String {
         match name {
@@ -84,6 +90,7 @@ impl UccdBackend for FanPayloadMockBackend {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r5_5_fan_set_behavioral_rejects_empty_and_empty_curve_profiles() {
     let daemon = PrivateDbusDaemon::spawn();

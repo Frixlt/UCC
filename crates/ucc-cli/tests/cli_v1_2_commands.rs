@@ -6,14 +6,18 @@
 //! - `ucc-cli export` / `ucc-cli import` (Linux & Windows 11 portable round-trip)
 //! - `ucc-cli reset --safe`
 
+#[cfg(unix)]
 mod common;
 
 use clap::Parser;
+#[cfg(unix)]
 use common::{connect_on_bus, run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ucc_cli::cli::{parse_duration_arg, Cli, Commands, ProfileAction};
 use ucc_cli::run_cli;
+#[cfg(unix)]
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend};
 
 struct TempDirGuard {
@@ -532,12 +536,14 @@ async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal(
     );
 }
 
+#[cfg(unix)]
 struct TempProfileMockBackend {
     active_profile_id: Mutex<String>,
     active_profile_calls: Mutex<Vec<String>>,
     temp_profile_calls: Mutex<Vec<String>>,
 }
 
+#[cfg(unix)]
 impl TempProfileMockBackend {
     fn new(initial_active_id: &str) -> Self {
         Self {
@@ -548,6 +554,7 @@ impl TempProfileMockBackend {
     }
 }
 
+#[cfg(unix)]
 impl UccdBackend for TempProfileMockBackend {
     fn get_active_profile_json(&self) -> String {
         let id = self.active_profile_id.lock().unwrap().clone();
@@ -571,6 +578,7 @@ impl UccdBackend for TempProfileMockBackend {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_map() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -683,12 +691,14 @@ async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_m
     }
 }
 
+#[cfg(unix)]
 struct M16LeaseMockBackend {
     actions: Mutex<Vec<ucc_contracts::ActionRequest>>,
     legacy_temp_calls: Mutex<Vec<String>>,
     expire_before_release: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(unix)]
 impl M16LeaseMockBackend {
     fn new() -> Self {
         Self {
@@ -699,6 +709,7 @@ impl M16LeaseMockBackend {
     }
 }
 
+#[cfg(unix)]
 impl UccdBackend for M16LeaseMockBackend {
     fn get_active_profile_json(&self) -> String {
         serde_json::json!({ "id": "office", "name": "Office" }).to_string()
@@ -766,6 +777,7 @@ impl UccdBackend for M16LeaseMockBackend {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r6_2_profile_set_for_and_run_use_m16_session_bound_lease() {
     let daemon = PrivateDbusDaemon::spawn();

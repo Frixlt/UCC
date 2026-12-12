@@ -3987,17 +3987,21 @@ QString MainWindow::buildProfileJSON() const
     : QJsonObject();
   const QJsonObject existingCpu = existingObj.value( "cpu" ).toObject();
 
+  auto stripLegacyChargingKeys = []( QJsonObject &obj ) {
+    for ( const char *legacyKey : {
+              "chargingProfile",
+              "chargeType",
+              "chargingPriority",
+              "chargeStartThreshold",
+              "chargeEndThreshold",
+              "charging" } )
+    {
+      obj.remove( QString::fromLatin1( legacyKey ) );
+    }
+  };
   QJsonObject profileObj = existingObj;
   // Charging lives outside per-profile JSON (global battery settings); strip legacy keys on save.
-  for ( const char *legacyKey : {
-            "chargingProfile",
-            "chargeType",
-            "chargingPriority",
-            "chargeStartThreshold",
-            "chargeEndThreshold" } )
-  {
-    profileObj.remove( QString::fromLatin1( legacyKey ) );
-  }
+  stripLegacyChargingKeys( profileObj );
   profileObj["id"]          = profileId;
   profileObj["name"]        = profileName;
   profileObj["description"] = m_descriptionEdit->toPlainText();
@@ -4189,6 +4193,10 @@ QString MainWindow::buildProfileJSON() const
   QJsonObject keyboardObj = existingObj.value( QStringLiteral( "keyboard" ) ).toObject();
   if ( m_keyboardBrightnessSlider )
     keyboardObj["brightness"] = m_keyboardBrightnessSlider->value();
+  if ( keyboardProfileId.isEmpty() )
+    keyboardObj.remove( QStringLiteral( "keyboardProfileId" ) );
+  else
+    keyboardObj[QStringLiteral( "keyboardProfileId" )] = keyboardProfileId;
   profileObj["keyboard"]               = keyboardObj;
   profileObj["selectedKeyboardProfile"] = keyboardProfileId;
 
@@ -4377,6 +4385,16 @@ void MainWindow::onCopyProfileClicked()
   }
 
   QJsonObject obj = *objOpt;
+  for ( const char *legacyKey : {
+            "chargingProfile",
+            "chargeType",
+            "chargingPriority",
+            "chargeStartThreshold",
+            "chargeEndThreshold",
+            "charging" } )
+  {
+    obj.remove( QString::fromLatin1( legacyKey ) );
+  }
 
   // Generate a new unique ID for the copied profile
   const QString newId = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -4505,6 +4523,16 @@ void MainWindow::onProfileComboRenamed()
   }
 
   QJsonObject obj = *objOpt;
+  for ( const char *legacyKey : {
+            "chargingProfile",
+            "chargeType",
+            "chargingPriority",
+            "chargeStartThreshold",
+            "chargeEndThreshold",
+            "charging" } )
+  {
+    obj.remove( QString::fromLatin1( legacyKey ) );
+  }
   obj["name"] = newName;
 
   const quint64 saveGen = m_saveOp.begin();
