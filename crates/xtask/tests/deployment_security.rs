@@ -882,17 +882,17 @@ fn assert_pinned_uses_value(wf_label: &str, line_num: usize, raw_val: &str, cont
         "{wf_label}:{line_num} uses entry must not use a YAML block scalar: {context_line}"
     );
     let trimmed_val = v_clean.trim();
-    let spec = if trimmed_val.starts_with('"') || trimmed_val.starts_with('\'') {
+    let spec_owned = if trimmed_val.starts_with('"') || trimmed_val.starts_with('\'') {
         let q = trimmed_val.as_bytes()[0] as char;
         assert!(
             trimmed_val.len() >= 2 && trimmed_val.ends_with(q),
             "{wf_label}:{line_num} unclosed quoted uses entry: {context_line}"
         );
-        &trimmed_val[1..trimmed_val.len() - 1]
+        decode_yaml_quoted_scalar(trimmed_val)
     } else {
-        trimmed_val.split_whitespace().next().unwrap_or("")
-    }
-    .trim();
+        trimmed_val.to_string()
+    };
+    let spec = spec_owned.trim();
     let Some((_, rev)) = spec.split_once('@') else {
         panic!("{wf_label}:{line_num} uses entry missing '@<sha>': {context_line}");
     };
@@ -1154,9 +1154,7 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
             flow.feed_line(wf_label, without_dash_start, idx + 1);
             continue;
         }
-        let stripped_closing = anchored
-            .trim_end_matches(|c: char| c == '}' || c == ']' || c == ',' || c.is_whitespace());
-        let Some((raw_k, raw_v)) = yaml_key_value_split(stripped_closing) else {
+        let Some((raw_k, raw_v)) = yaml_key_value_split(anchored) else {
             if let Some(q) = unclosed_yaml_scalar_quote(anchored) {
                 non_uses_quote = Some(q);
             }
@@ -2825,5 +2823,39 @@ fn round40_github_whole_context_and_yaml_node_tags() {
     ] {
         let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r40-tag-run", wf));
         assert!(res.is_err(), "tagged secret run must be rejected: {wf}");
+    }
+}
+
+#[test]
+fn round42_uses_quoted_escape_and_block_trailing_delims_rejected() {
+    // R7-P2-1: YAML escape sequences inside double-quoted `uses:` values must be decoded
+    // before `@<sha>` validation (block and flow forms).
+    for wf in [
+        "steps:\n  - uses: \"actions/checkout\\u0040v4@0123456789abcdef0123456789abcdef01234567\"\n",
+        "steps:\n  - uses: \"actions/checkout\\x40v4@0123456789abcdef0123456789abcdef01234567\"\n",
+        "steps:\n  - uses: \"actions/checkout\\U00000040v4@0123456789abcdef0123456789abcdef01234567\"\n",
+        "steps:\n  - { uses: \"actions/checkout\\u0040v4@0123456789abcdef0123456789abcdef01234567\" }\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r42-escaped-uses", wf));
+        assert!(res.is_err(), "escaped mutable uses ref must be rejected: {wf}");
+    }
+    // Valid double-quoted pinned `uses:` still passes
+    assert_workflow_uses_pinned(
+        "r42-quoted-ok",
+        "steps:\n  - uses: \"actions/checkout@0123456789abcdef0123456789abcdef01234567\"\n",
+    );
+
+    // R7-P2-2: Block-style `uses:` must not strip trailing `,`, `}`, or `]`
+    for wf in [
+        "steps:\n  - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567,\n",
+        "steps:\n  - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567}\n",
+        "steps:\n  - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567]\n",
+        "steps:\n  - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567 trailing\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r42-block-delim", wf));
+        assert!(
+            res.is_err(),
+            "block uses with trailing char/token must be rejected: {wf}"
+        );
     }
 }
