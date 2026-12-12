@@ -712,6 +712,49 @@ fn w16_07_08_10_lightbar_probe_retry_pending_front_off_and_keyboard_changed_erro
 
 #[test]
 fn w16_09_keyboard_restore_hardware_state_uses_current_states_brightness_fallback() {
+    struct NoBrightnessReadbackTransport(Arc<MockLightingTransport>);
+    impl ucc_lighting::LightingTransport for NoBrightnessReadbackTransport {
+        fn detect_keyboard(&self) -> Result<Option<KeyboardCapabilities>, LightingError> {
+            self.0.detect_keyboard()
+        }
+        fn set_keyboard_buffer_input(&self, enabled: bool) -> Result<(), LightingError> {
+            self.0.set_keyboard_buffer_input(enabled)
+        }
+        fn write_keyboard_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+            self.0.write_keyboard_brightness(brightness)
+        }
+        fn write_keyboard_zones(&self, colors: &[RgbColor]) -> Result<(), LightingError> {
+            self.0.write_keyboard_zones(colors)
+        }
+        fn read_keyboard_brightness(&self) -> Result<Option<u32>, LightingError> {
+            // Force fallback to self.current_states.first().map(|s| s.brightness as u32)
+            Ok(None)
+        }
+        fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+            self.0.read_keyboard_colors()
+        }
+        fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+            self.0.detect_lightbar()
+        }
+        fn write_lightbar_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+            self.0.write_lightbar_brightness(brightness)
+        }
+        fn write_lightbar_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
+            self.0.write_lightbar_color(rgb)
+        }
+        fn has_lid_logo(&self) -> Result<bool, LightingError> {
+            self.0.has_lid_logo()
+        }
+        fn write_lid_logo(
+            &self,
+            enabled: bool,
+            rgb: RgbColor,
+            brightness: u8,
+        ) -> Result<(), LightingError> {
+            self.0.write_lid_logo(enabled, rgb, brightness)
+        }
+    }
+
     let mock = Arc::new(MockLightingTransport::new());
     mock.set_keyboard_caps(Some(KeyboardCapabilities {
         zones: 2,
@@ -721,7 +764,8 @@ fn w16_09_keyboard_restore_hardware_state_uses_current_states_brightness_fallbac
         max_blue: 255,
         led_ids: vec![0, 1],
     }));
-    let mut kbd = KeyboardBacklightController::new(Arc::clone(&mock) as _);
+    let transport = Arc::new(NoBrightnessReadbackTransport(Arc::clone(&mock)));
+    let mut kbd = KeyboardBacklightController::new(transport as _);
     kbd.init().expect("init");
     kbd.apply_states(&[
         KeyboardBacklightState {
@@ -739,29 +783,21 @@ fn w16_09_keyboard_restore_hardware_state_uses_current_states_brightness_fallbac
     ])
     .expect("apply initial");
 
-    // Simulate failed zone write on subsequent apply_states so restore_hardware_state runs.
+    // Invoke restore_hardware_state() directly while zone write fails and read_keyboard_brightness
+    // returns Ok(None), proving restore_hardware_state falls back to current_states brightness 180.
     mock.clear_ops();
     mock.set_fail_on_keyboard_zones(true);
-    let err = kbd.apply_states(&[
-        KeyboardBacklightState {
-            brightness: 90,
-            red: 1,
-            green: 2,
-            blue: 3,
-        },
-        KeyboardBacklightState {
-            brightness: 90,
-            red: 4,
-            green: 5,
-            blue: 6,
-        },
-    ]);
+    let err = kbd.restore_hardware_state(&ucc_lighting::KeyboardHardwareSnapshot {
+        brightness: Some(90),
+        colors: vec![RgbColor::new(1, 2, 3), RgbColor::new(4, 5, 6)],
+        states: vec![],
+    });
     assert!(err.is_err());
+    let ops = mock.ops();
     assert!(
-        mock.ops()
-            .contains(&LightingOp::WriteKeyboardBrightness(180)),
-        "rollback must restore previous brightness 180, got {:?}",
-        mock.ops()
+        ops.contains(&LightingOp::WriteKeyboardBrightness(90))
+            && ops.contains(&LightingOp::WriteKeyboardBrightness(180)),
+        "restore_hardware_state must write snapshot brightness 90 then roll back to current_states fallback 180, got {ops:?}"
     );
 }
 

@@ -780,20 +780,64 @@ fn r4_f1_reconcile_cancelled_with_superseded_does_not_wedge_barrier_sentinel_or_
     ));
     let engine_slot = Arc::new(std::sync::Mutex::new(Some(Arc::clone(&engine))));
 
-    // Step 0 applies and compensates with StaleRev (setting p0_latch); Step 1 fails apply
-    // (ConfirmedNotApplied) -> compensation triggers reconcile_cancelled with
-    // [Superseded, ConfirmedNotApplied].
+    struct SkippedStep {
+        key: &'static str,
+    }
+    impl TxStep for SkippedStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new(self.key)
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn planned_target(&self) -> ResourceValue {
+            ResourceValue::U64(0)
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(0))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::SkippedUnsupported)
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _baseline: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    // Step 0 is SkippedUnsupported (ConfirmedNotApplied); Step 1 applies and compensates with
+    // StaleRev (setting p0_latch); Step 2 fails apply (ConfirmedNotApplied).
+    // Reverse compensation visits idx=2 (skip), idx=1 (StaleRev -> sets p0_latch), then idx=0
+    // where is_cancelled() triggers reconcile_cancelled with
+    // [ConfirmedNotApplied, Superseded, ConfirmedNotApplied].
     let rep = engine.execute(
         make_req(
             "p_r4_f1",
             1,
             vec![
+                Box::new(SkippedStep {
+                    key: "ec.r4_f1_step0_skipped",
+                }),
                 Box::new(StaleRevThenCancelStep {
-                    key: "ec.r4_f1_step0",
+                    key: "ec.r4_f1_step1_stale",
                     engine_slot: Arc::clone(&engine_slot),
                 }),
                 Box::new(MockStep::new(
-                    "ec.r4_f1_step1",
+                    "ec.r4_f1_step2_fail",
                     ApplyMode::ErrApply,
                     CompMode::Swapped,
                 )),
@@ -802,8 +846,14 @@ fn r4_f1_reconcile_cancelled_with_superseded_does_not_wedge_barrier_sentinel_or_
         || PersistOutcome::Durable,
     );
 
-    assert_eq!(rep.entries[0].state, WriteState::Superseded);
-    assert_eq!(rep.entries[1].state, WriteState::ConfirmedNotApplied);
+    assert!(
+        rep.detail.contains("cancelled mid-transaction"),
+        "expected reconcile_cancelled path, got detail={:?}",
+        rep.detail
+    );
+    assert_eq!(rep.entries[0].state, WriteState::ConfirmedNotApplied);
+    assert_eq!(rep.entries[1].state, WriteState::Superseded);
+    assert_eq!(rep.entries[2].state, WriteState::ConfirmedNotApplied);
     assert_eq!(rep.outcome, TxOutcome::PartiallyApplied);
 
     // Simulate restart journal replay: must NOT classify as unresolved or Unknown.
