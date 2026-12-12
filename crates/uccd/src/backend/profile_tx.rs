@@ -623,29 +623,63 @@ impl LiveUccdBackend {
         // State-map / profile-catalog updates persist in software and update desired base_profile_id
         // without touching hardware; direct non-persisting legacy applies are rejected.
         if !is_lease_apply {
-            if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+            if let Some(del_id) = delete_profile_id {
+                let del_name = self
+                    .read_rw(&self.settings)
+                    .profiles
+                    .get(del_id)
+                    .map(|p| p.name.clone());
+                if self
+                    .facade
+                    .has_active_safety_temp_profile_lease_for(del_id, del_name.as_deref())
+                {
+                    return ApplyOutcome::Failed;
+                }
+            }
+            if let Some((lease_target, lease_priority)) =
+                self.facade.active_temp_profile_lease_target_with_priority()
+            {
+                let is_safety_lease = lease_priority == ucc_contracts::LeasePriority::Safety;
                 let resolved_lease_id = self.resolve_temp_profile_alias(&lease_target);
-                let updating_same_leased_profile =
-                    persist_profile_update.is_some() && committed_profile.id == resolved_lease_id;
-                let deleting_leased_profile = delete_profile_id == Some(resolved_lease_id.as_str());
+                let updating_same_leased_profile = !is_safety_lease
+                    && persist_profile_update.is_some()
+                    && committed_profile.id == resolved_lease_id;
+                let deleting_leased_profile =
+                    !is_safety_lease && delete_profile_id == Some(resolved_lease_id.as_str());
                 if !updating_same_leased_profile && !deleting_leased_profile {
                     if persist_state_updates.is_some()
                         || persist_profile_update.is_some()
                         || delete_profile_id.is_some()
                     {
                         let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                        if let Some(del_id) = delete_profile_id {
+                            let del_name = self
+                                .read_rw(&self.settings)
+                                .profiles
+                                .get(del_id)
+                                .map(|p| p.name.clone());
+                            if self.facade.has_active_safety_temp_profile_lease_for(
+                                del_id,
+                                del_name.as_deref(),
+                            ) {
+                                return ApplyOutcome::Failed;
+                            }
+                        }
                         // R5-R3-03: Re-verify active TempProfile lease under hw_reconcile_lock
                         // before committing the software-only fast-path.
                         let lease_still_defers = self
                             .facade
-                            .active_temp_profile_lease_target()
-                            .is_some_and(|live_lease_target| {
+                            .active_temp_profile_lease_target_with_priority()
+                            .is_some_and(|(live_lease_target, live_priority)| {
+                                let live_is_safety =
+                                    live_priority == ucc_contracts::LeasePriority::Safety;
                                 let live_resolved_id =
                                     self.resolve_temp_profile_alias(&live_lease_target);
-                                let live_updating_same = persist_profile_update.is_some()
+                                let live_updating_same = !live_is_safety
+                                    && persist_profile_update.is_some()
                                     && committed_profile.id == live_resolved_id;
-                                let live_deleting_leased =
-                                    delete_profile_id == Some(live_resolved_id.as_str());
+                                let live_deleting_leased = !live_is_safety
+                                    && delete_profile_id == Some(live_resolved_id.as_str());
                                 !live_updating_same && !live_deleting_leased
                             });
                         if lease_still_defers {
@@ -828,12 +862,30 @@ impl LiveUccdBackend {
                         ..
                     }
                 ) {
-                    if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+                    if let Some(del_id) = delete_profile_id {
+                        let del_name = self
+                            .read_rw(&self.settings)
+                            .profiles
+                            .get(del_id)
+                            .map(|p| p.name.clone());
+                        if self
+                            .facade
+                            .has_active_safety_temp_profile_lease_for(del_id, del_name.as_deref())
+                        {
+                            return ApplyOutcome::Failed;
+                        }
+                    }
+                    if let Some((lease_target, lease_priority)) =
+                        self.facade.active_temp_profile_lease_target_with_priority()
+                    {
+                        let is_safety_lease =
+                            lease_priority == ucc_contracts::LeasePriority::Safety;
                         let resolved_lease_id = self.resolve_temp_profile_alias(&lease_target);
-                        let updating_same_leased_profile = persist_profile_update.is_some()
+                        let updating_same_leased_profile = !is_safety_lease
+                            && persist_profile_update.is_some()
                             && committed_profile.id == resolved_lease_id;
-                        let deleting_leased_profile =
-                            delete_profile_id == Some(resolved_lease_id.as_str());
+                        let deleting_leased_profile = !is_safety_lease
+                            && delete_profile_id == Some(resolved_lease_id.as_str());
                         if !updating_same_leased_profile && !deleting_leased_profile {
                             return ApplyOutcome::StaleRevision;
                         }
@@ -3106,12 +3158,46 @@ impl LiveUccdBackend {
             }
 
             if !is_lease_apply {
-                if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+                if let Some(del_id) = delete_profile_id {
+                    let del_name = self
+                        .read_rw(&self.settings)
+                        .profiles
+                        .get(del_id)
+                        .map(|p| p.name.clone());
+                    if self
+                        .facade
+                        .has_active_safety_temp_profile_lease_for(del_id, del_name.as_deref())
+                    {
+                        warn!(
+                            profile_id = %del_id,
+                            "Rolling back profile delete tx: Safety TempProfile lease targets profile"
+                        );
+                        drop(cfg_mgr_guard);
+                        if let Some(aborted) = self.check_phase3_abort_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        ) {
+                            return aborted;
+                        }
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
+                        return ApplyOutcome::Failed;
+                    }
+                }
+                if let Some((lease_target, lease_priority)) =
+                    self.facade.active_temp_profile_lease_target_with_priority()
+                {
+                    let is_safety_lease = lease_priority == ucc_contracts::LeasePriority::Safety;
                     let resolved_lease_id = self.resolve_temp_profile_alias(&lease_target);
-                    let updating_same_leased_profile = persist_profile_update.is_some()
+                    let updating_same_leased_profile = !is_safety_lease
+                        && persist_profile_update.is_some()
                         && committed_profile.id == resolved_lease_id;
                     let deleting_leased_profile =
-                        delete_profile_id == Some(resolved_lease_id.as_str());
+                        !is_safety_lease && delete_profile_id == Some(resolved_lease_id.as_str());
                     if !updating_same_leased_profile && !deleting_leased_profile {
                         warn!(
                             profile_id = %committed_profile.id,
@@ -4558,7 +4644,13 @@ impl LiveUccdBackend {
             return false;
         }
         let prof = match serde_json::from_str::<UccProfile>(profile_json) {
-            Ok(p) => p,
+            Ok(mut p) => {
+                if !require_existing && p.id.trim().is_empty() {
+                    let seq = self.next_custom_profile_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.id = format!("custom_{}_{}", unix_ms(), seq);
+                }
+                p
+            }
             Err(_) if !require_existing => {
                 let Ok(mut val) = serde_json::from_str::<serde_json::Value>(profile_json) else {
                     return false;
@@ -4792,6 +4884,19 @@ impl LiveUccdBackend {
             }
             if self.read_rw(&self.active_profile).id == profile_id {
                 continue;
+            }
+            {
+                let stored_name = self
+                    .read_rw(&self.settings)
+                    .profiles
+                    .get(profile_id)
+                    .map(|p| p.name.clone());
+                if self
+                    .facade
+                    .has_active_safety_temp_profile_lease_for(profile_id, stored_name.as_deref())
+                {
+                    return (false, false);
+                }
             }
             let mut base_changed = false;
             let removed_name = self.update_settings_with_commit(
