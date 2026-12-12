@@ -224,7 +224,15 @@ fn lib_unique_temp_path_and_atomic_write_error_paths() {
 
         // atomic_symlink fails when parent is a regular file.
         let bad_link = blocker_file.join("sym");
-        assert!(atomic_symlink("dest", &bad_link).is_err());
+        let err = atomic_symlink("dest", &bad_link)
+            .expect_err("atomic_symlink must fail when parent is a regular file");
+        assert!(
+            err.kind() == io::ErrorKind::AlreadyExists
+                || err.kind() == io::ErrorKind::NotADirectory
+                || err.raw_os_error() == Some(libc::EEXIST)
+                || err.raw_os_error() == Some(libc::ENOTDIR),
+            "unexpected atomic_symlink parent-is-file error: {err}"
+        );
     }
 }
 
@@ -1394,13 +1402,27 @@ fn xtask_cli_help_unknown_and_asset_generation_in_tempdir() {
     assert!(fs::read_dir(&man_dir).unwrap().next().is_some());
 
     // Positional arg validation errors for install-runtime, dist-cli, and fixtures.
-    for args in [
-        vec!["install-runtime"],
-        vec!["dist-cli", "unexpected"],
-        vec!["fixtures", "unexpected"],
+    for (args, expected_err) in [
+        (
+            vec!["install-runtime"],
+            "install-runtime requires at least 2 argument(s)",
+        ),
+        (
+            vec!["dist-cli", "unexpected"],
+            "dist-cli received unexpected trailing argument",
+        ),
+        (
+            vec!["fixtures", "unexpected"],
+            "fixtures received unexpected trailing argument",
+        ),
     ] {
         let out = Command::new(xtask_bin()).args(&args).output().unwrap();
         assert!(!out.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "expected `{expected_err}` in stderr for {args:?}, got: {stderr}"
+        );
     }
 }
 
@@ -1488,9 +1510,20 @@ fn xtask_cli_maintenance_and_capture_gallery_arg_validation() {
     let d = tmp.path().to_str().unwrap();
 
     // Missing/unknown maintenance subcommand.
-    for args in [vec!["maintenance"], vec!["maintenance", "bogus"]] {
+    for (args, expected_err) in [
+        (vec!["maintenance"], "Usage:"),
+        (
+            vec!["maintenance", "bogus"],
+            "Unknown maintenance subcommand",
+        ),
+    ] {
         let out = Command::new(xtask_bin()).args(&args).output().unwrap();
         assert!(!out.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "expected `{expected_err}` in stderr for {args:?}, got: {stderr}"
+        );
     }
 
     // prepare-deployment duplicate flags and extra positional after `--`.
@@ -1765,12 +1798,17 @@ fn xtask_cli_phase3_wiring_and_semantic_inventory_checks() {
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(json["status"].is_string());
 
-    // wiring-check unknown flag -> exit non-zero.
+    // wiring-check unknown flag -> exit non-zero with diagnostic.
     let out = Command::new(xtask_bin())
         .args(["wiring-check", "--unknown-flag"])
         .output()
         .unwrap();
     assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Unknown") && stderr.contains("--unknown-flag"),
+        "expected unknown-flag diagnostic in stderr, got: {stderr}"
+    );
 
     // semantic-check --inventory-only -> exit 0 and JSON with inventory_only=true.
     let out = Command::new(xtask_bin())

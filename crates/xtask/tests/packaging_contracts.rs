@@ -3159,6 +3159,11 @@ fn root_makefile_version_normalization_and_injection_guards() {
             !out.status.success(),
             "Makefile must reject malicious CLI payload `{payload}`"
         );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Invalid VERSION"),
+            "expected `Invalid VERSION` diagnostic for CLI payload `{payload}`, got: {stderr}"
+        );
         assert!(
             !canary.exists(),
             "Makefile must not execute commands for CLI payload `{payload}`"
@@ -3177,6 +3182,11 @@ fn root_makefile_version_normalization_and_injection_guards() {
         !env_out.status.success(),
         "Makefile must reject malicious env VERSION under make -e"
     );
+    let env_stderr = String::from_utf8_lossy(&env_out.stderr);
+    assert!(
+        env_stderr.contains("Invalid VERSION"),
+        "expected `Invalid VERSION` diagnostic for env VERSION, got: {env_stderr}"
+    );
     assert!(
         !canary.exists(),
         "Makefile must not execute commands for malicious env VERSION under make -e"
@@ -3193,6 +3203,11 @@ fn root_makefile_version_normalization_and_injection_guards() {
     assert!(
         !nl_bypass_out.status.success(),
         "Makefile must reject trailing-newline VERSION even with _NL='' under make -e"
+    );
+    let nl_stderr = String::from_utf8_lossy(&nl_bypass_out.stderr);
+    assert!(
+        nl_stderr.contains("Invalid VERSION"),
+        "expected `Invalid VERSION` diagnostic for trailing-newline VERSION, got: {nl_stderr}"
     );
 
     // All 7 derived internal variables must use `override` so `make -e` cannot inject commands.

@@ -755,13 +755,29 @@ pub const INV: SafetyInvariant = SafetyInvariant {
 
     let bad_iso = check_safety_contract_isolation(bad_tmp.path());
     assert!(
+        bad_iso.error.is_none(),
+        "isolation gate should report a structured violation, not an error: {bad_iso:?}"
+    );
+    assert!(
         !bad_iso.passed,
         "`include!(\"evil.rs\")` must be rejected by isolation gate: {bad_iso:?}"
     );
+    assert!(
+        bad_iso.violations.iter().any(|v| v.contains("include!")),
+        "expected `include!` violation in isolation gate: {bad_iso:?}"
+    );
     let bad_cit = check_safety_contract_citations(bad_tmp.path());
+    assert!(
+        bad_cit.error.is_none(),
+        "citations gate should report a structured violation, not an error: {bad_cit:?}"
+    );
     assert!(
         !bad_cit.passed,
         "`include!(\"evil.rs\")` must be rejected by citations gate: {bad_cit:?}"
+    );
+    assert!(
+        bad_cit.violations.iter().any(|v| v.contains("include!")),
+        "expected `include!` violation in citations gate: {bad_cit:?}"
     );
 }
 

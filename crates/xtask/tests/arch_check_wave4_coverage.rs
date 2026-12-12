@@ -1060,6 +1060,9 @@ fn round47_clock_hygiene_and_multiline_toml_workspace_members() {
 
     // R2-47-P2-1..5 & R2-47-P3-1..2: clock hygiene bypasses & non-FP cases
     let tmp = TempDir::new().expect("tempdir");
+    for rel in CLOCK_HYGIENE_TARGETS {
+        fs::create_dir_all(tmp.path().join(rel)).expect("create clock hygiene target dir");
+    }
     write_file(
         tmp.path(),
         "crates/ucc-core/src/lib.rs",
@@ -1091,22 +1094,41 @@ pub fn bypasses() {
     let Some(c_le) = Some(αif) else { return; };
     let _ = c_le.now();
 }
-pub fn clean_turbofish_call() {
+pub fn clean_turbofish_call(c: &RealClock) {
     // R2-47-P2-1 (FP guard): turbofish const generic `>` inside `{}` is still a call, not tuple
-    let _ = helper::<{ 2 > 1 }>(1, 2).0.now();
+    let _ = helper::<{ 2 > 1 }>(c, 2).0.now();
 }
 "#,
     );
     let report = check_clock_hygiene(tmp.path());
-    assert!(!report.passed, "expected clock hygiene violations");
-    let lines: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
     assert!(
-        lines.len() >= 10,
-        "expected all 10 Round 47 bypasses to be caught (got {}): {:?}",
-        lines.len(),
-        report.violations
+        report.error.is_none(),
+        "unexpected clock hygiene error: {:?}",
+        report.error
     );
-    // Verify clean_turbofish_call did NOT trigger a false positive
+    assert!(!report.passed, "expected clock hygiene violations");
+    for expected_snippet in [
+        "deadline > (RealClock, 0).0.now()",
+        "!(RealClock, 0).0.now()",
+        "<Box<_> as From<_>>::from((RealClock, 0)).0.now()",
+        "<Box<(RealClock, i32)>>::new((RealClock, 0)).0.now()",
+        "std::pin::Pin::from(Box::new((RealClock, 0))).0.now()",
+        "<std::time::Instant>::now()",
+        "break 'r#blk (RealClock, 0).0.now()",
+        "mutα.now()",
+        "αif.now()",
+        "c_le.now()",
+    ] {
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.snippet.contains(expected_snippet)),
+            "missing Round 47 violation for `{expected_snippet}`: {:?}",
+            report.violations
+        );
+    }
+    // Verify clean_turbofish_call did NOT trigger a false positive even with RealClock arg
     assert!(
         !report
             .violations
@@ -1147,4 +1169,67 @@ pub fn clean_turbofish_call() {
         "expected secret-tool violation, got: {:?}",
         sim_report
     );
+}
+
+#[test]
+fn round48_clock_hygiene_ws_free_keywords_const_generics_unicode_and_r_in() {
+    let tmp = TempDir::new().expect("tempdir");
+    for rel in CLOCK_HYGIENE_TARGETS {
+        fs::create_dir_all(tmp.path().join(rel)).expect("create clock hygiene target dir");
+    }
+    write_file(
+        tmp.path(),
+        "crates/ucc-core/src/lib.rs",
+        r#"
+use ucc_contracts::RealClock;
+pub fn r48_bypasses() {
+    // R2-48-P2-1: whitespace-free let/match/for before `(`
+    let(a, _) = (RealClock, 0);
+    let _ = a.now();
+    let _ = match(RealClock) { b => b.now() };
+    for(c)in [RealClock] { let _ = c.now(); }
+    // R2-48-P2-2: const generic `<` inside Box::<...>::new
+    let _ = Box::<{ 1 < 2 }>::new((RealClock, 0)).0.now();
+    // R2-48-P2-3: whitespace-free `else{` in let-else
+    let Some(d) = Some(RealClock) else{ return; };
+    let _ = d.now();
+    // R2-48-P2-4: let-chain `&&` after Unicode identifier
+    if let Some(α) = Some(RealClock) && let Some(e) = Some(α) {
+        let _ = e.now();
+    }
+    // R2-48-P3-1: `for r#in in ...`
+    for r#in in [RealClock] {
+        let _ = r#in.now();
+    }
+    // R2-48-P3-2: raw keyword identifier before Instant::now()
+    let _ = r#as(std::time::Instant::now());
+}
+"#,
+    );
+    let report = check_clock_hygiene(tmp.path());
+    assert!(
+        report.error.is_none(),
+        "unexpected clock hygiene error: {:?}",
+        report.error
+    );
+    assert!(!report.passed, "expected Round 48 clock hygiene violations");
+    for expected_snippet in [
+        "a.now()",
+        "b.now()",
+        "c.now()",
+        "Box::<{ 1 < 2 }>::new((RealClock, 0)).0.now()",
+        "d.now()",
+        "e.now()",
+        "r#in.now()",
+        "r#as(std::time::Instant::now())",
+    ] {
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.snippet.contains(expected_snippet)),
+            "missing Round 48 violation for `{expected_snippet}`: {:?}",
+            report.violations
+        );
+    }
 }

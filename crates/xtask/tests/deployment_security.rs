@@ -1246,14 +1246,10 @@ impl ExplicitKeyState {
     }
 }
 
-fn is_yaml_doc_marker_or_directive(trimmed: &str) -> bool {
-    if trimmed.starts_with('%') {
-        return true;
-    }
+fn is_yaml_doc_marker(trimmed: &str) -> bool {
     for marker in ["---", "..."] {
         if let Some(rest) = trimmed.strip_prefix(marker) {
-            if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() || rest.starts_with('#')
-            {
+            if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
                 return true;
             }
         }
@@ -1261,8 +1257,17 @@ fn is_yaml_doc_marker_or_directive(trimmed: &str) -> bool {
     false
 }
 
+fn is_yaml_directive(trimmed: &str) -> bool {
+    trimmed.starts_with('%')
+}
+
 fn is_yaml_compact_seq_start(s: &str) -> bool {
     s.strip_prefix('-')
+        .is_some_and(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
+}
+
+fn is_yaml_explicit_key_start(s: &str) -> bool {
+    s.strip_prefix('?')
         .is_some_and(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
 }
 
@@ -1275,7 +1280,16 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
     for (idx, line) in content.lines().enumerate() {
         let mut trimmed_start = line.trim_start();
         let mut indent = line.len() - trimmed_start.len();
-        if indent == 0 && is_yaml_doc_marker_or_directive(trimmed_start) {
+        let uses_doc_marker = indent == 0 && is_yaml_doc_marker(trimmed_start);
+        let uses_directive = indent == 0
+            && is_yaml_directive(trimmed_start)
+            && !flow.is_active()
+            && non_uses_quote.is_none()
+            && scalar_indent.is_none()
+            && !pending_explicit_key
+                .as_ref()
+                .is_some_and(|(s, _)| s.is_quoted_open());
+        if uses_doc_marker || uses_directive {
             if flow.is_active() {
                 flow.flush_uses(wf_label);
                 flow = FlowUsesScanner::new();
@@ -1363,13 +1377,14 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                     pending_parent_col = Some(exp_col);
                     continue;
                 } else if !is_yaml_compact_seq_start(v_clean)
+                    && !is_yaml_explicit_key_start(v_clean)
                     && yaml_key_value_split(v_clean).is_none()
                 {
                     pending_parent_col = None;
                     scalar_indent = Some(exp_col);
                     continue;
                 } else {
-                    // Compact block sequence or mapping on the `:` line (e.g. `: - uses: ...`)
+                    // Compact block sequence or mapping on the `:` line (e.g. `: - uses: ...` or `: ? uses`)
                     pending_parent_col = None;
                     trimmed_start = after_colon;
                     trimmed = trimmed_start.trim();
@@ -1474,7 +1489,18 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
     for (idx, line) in wf_raw.lines().enumerate() {
         let mut trimmed = line.trim_start();
         let mut indent = line.len() - trimmed.len();
-        if indent == 0 && is_yaml_doc_marker_or_directive(trimmed) {
+        let run_doc_marker = indent == 0 && is_yaml_doc_marker(trimmed);
+        let run_directive = indent == 0
+            && is_yaml_directive(trimmed)
+            && !flow.is_active()
+            && run_quote.is_none()
+            && run_indent.is_none()
+            && non_run_quote.is_none()
+            && scalar_indent.is_none()
+            && !pending_explicit_key
+                .as_ref()
+                .is_some_and(|(s, _)| s.is_quoted_open());
+        if run_doc_marker || run_directive {
             if run_quote.is_some() {
                 let decoded = decode_yaml_quoted_scalar(&run_buf);
                 assert_no_secrets_in_run_expressions(wf_name, &decoded, run_start_line);
@@ -1638,13 +1664,14 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                     pending_parent_col = Some(exp_col);
                     continue;
                 } else if !is_yaml_compact_seq_start(v_clean)
+                    && !is_yaml_explicit_key_start(v_clean)
                     && yaml_key_value_split(v_clean).is_none()
                 {
                     pending_parent_col = None;
                     scalar_indent = Some(exp_col);
                     continue;
                 } else {
-                    // Compact block sequence or mapping on the `:` line (e.g. `: - run: ...`)
+                    // Compact block sequence or mapping on the `:` line (e.g. `: - run: ...` or `: ? run`)
                     pending_parent_col = None;
                     trimmed = after_colon;
                     indent = line.len() - trimmed.len();
@@ -3596,5 +3623,72 @@ fn round47_yaml_doc_markers_explicit_dash_scalars_and_dedented_nextline_plain() 
             std::panic::catch_unwind(|| assert_workflow_run_no_secrets(label, wf)).is_err(),
             "{label}: secret in run must be caught"
         );
+    }
+}
+
+#[test]
+fn round48_yaml_col0_percent_and_nested_explicit_key_regression() {
+    // R7-48-P1-1: column-0 `%` inside multiline quoted/flow/run scalars must NOT reset scanner state,
+    // and `---#` / `...#` without whitespace are NOT YAML document markers.
+    for (label, wf) in [
+        (
+            "r48-percent-in-flow-uses",
+            "steps:\n  - { k: \"hello\n%not_a_directive\",\n    uses: actions/checkout@v4\n  }\n",
+        ),
+        (
+            "r48-percent-in-quoted-scalar-uses",
+            "steps:\n  - name: \"\n%not_a_directive\n    \"\n    uses: actions/checkout@v4\n",
+        ),
+        (
+            "r48-dash-hash-not-doc-marker-uses",
+            "steps:\n  - name: \"\n---#not_marker\n    uses: actions/checkout@v4\n    \"\n",
+        ),
+        // R7-48-P2-1: nested explicit key `: ? uses`
+        (
+            "r48-nested-explicit-key-uses",
+            "steps:\n  - ? step\n    : ? uses\n      : actions/checkout@v4\n",
+        ),
+    ] {
+        let should_fail = label != "r48-dash-hash-not-doc-marker-uses";
+        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned(label, wf));
+        if should_fail {
+            assert!(res.is_err(), "{label}: unpinned uses must be caught");
+        } else {
+            assert!(
+                res.is_ok(),
+                "{label}: `---#` inside quoted scalar must NOT terminate quote and cause FP"
+            );
+        }
+    }
+
+    for (label, wf) in [
+        (
+            "r48-percent-in-quoted-run",
+            "steps:\n  - run: \"\n%not_a_directive\n    echo ${{ secrets.API_TOKEN }}\"\n",
+        ),
+        (
+            "r48-percent-in-flow-run",
+            "steps:\n  - { k: \"hello\n%not_a_directive\",\n    run: echo ${{ secrets.API_TOKEN }}\n  }\n",
+        ),
+        (
+            "r48-dash-hash-in-quoted-non-run",
+            "steps:\n  - name: \"\n---#not_marker\n    run: echo ${{ secrets.API_TOKEN }}\n    \"\n",
+        ),
+        // R7-48-P2-1: nested explicit key `: ? run`
+        (
+            "r48-nested-explicit-key-run",
+            "steps:\n  - ? step\n    : ? run\n      : echo ${{ secrets.API_TOKEN }}\n",
+        ),
+    ] {
+        let should_fail = label != "r48-dash-hash-in-quoted-non-run";
+        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets(label, wf));
+        if should_fail {
+            assert!(res.is_err(), "{label}: secret in run must be caught");
+        } else {
+            assert!(
+                res.is_ok(),
+                "{label}: `---#` inside quoted non-run scalar must NOT terminate quote"
+            );
+        }
     }
 }

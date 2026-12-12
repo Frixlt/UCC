@@ -1150,7 +1150,7 @@ fn is_pub_before(code: &str, kw_pos: usize) -> bool {
     let prefix = code[..kw_pos].trim_end();
     if prefix.ends_with("pub") {
         let start = prefix.len() - 3;
-        return start == 0 || !is_ident_continue(prefix.as_bytes()[start - 1]);
+        return is_ident_boundary_left(prefix, start);
     }
     // Handle `pub(crate)`, `pub(super)`, `pub(in ...)` (excluding `pub(self)` / `pub(in self)`).
     if prefix.ends_with(')') {
@@ -1166,7 +1166,7 @@ fn is_pub_before(code: &str, kw_pos: usize) -> bool {
             let before_paren = prefix[..open].trim_end();
             if before_paren.ends_with("pub") {
                 let start = before_paren.len() - 3;
-                return start == 0 || !is_ident_continue(before_paren.as_bytes()[start - 1]);
+                return is_ident_boundary_left(before_paren, start);
             }
         }
     }
@@ -1251,7 +1251,7 @@ fn is_let_chain_and_and(code: &str, rhs_start: usize, rhs_end: usize) -> bool {
     let word_start = prefix
         .char_indices()
         .rev()
-        .find(|&(_, c)| !c.is_ascii_alphanumeric() && c != '_')
+        .find(|&(_, c)| !is_ident_continue_char(c))
         .map_or(0, |(i, c)| i + c.len_utf8());
     !matches!(
         &prefix[word_start..],
@@ -1879,27 +1879,61 @@ fn find_transparent_ctor_prefix_start(code: &str, open_idx: usize) -> Option<usi
     // Extract trailing identifier (optionally after `::` path segments or turbofish `::<...>`).
     let mut end = before.len();
     // Skip trailing turbofish `::<...>` if present
-    if before[..end].ends_with('>') {
+    if before[..end].ends_with('>')
+        && !before[..end].ends_with("->")
+        && !before[..end].ends_with("=>")
+    {
         let mut depth = 0usize;
-        let mut idx = end;
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut open_lt = None;
         let b_bytes = before.as_bytes();
         for (pos, ch) in before[..end].char_indices().rev() {
-            if ch == '>' {
-                if pos > 0 && b_bytes[pos - 1] == b'-' {
-                    continue;
+            match ch {
+                ')' => paren_depth += 1,
+                '(' => {
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    paren_depth -= 1;
                 }
-                depth += 1;
-            } else if ch == '<' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    idx = pos;
-                    break;
+                ']' => bracket_depth += 1,
+                '[' => {
+                    if bracket_depth == 0 {
+                        break;
+                    }
+                    bracket_depth -= 1;
                 }
+                '}' => brace_depth += 1,
+                '{' => {
+                    if brace_depth == 0 {
+                        break;
+                    }
+                    brace_depth -= 1;
+                }
+                ';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => break,
+                '>' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                    if pos > 0 && matches!(b_bytes[pos - 1], b'-' | b'=') {
+                        continue;
+                    }
+                    depth += 1;
+                }
+                '<' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        open_lt = Some(pos);
+                        break;
+                    }
+                }
+                _ => {}
             }
         }
-        let pre_tf = before[..idx].trim_end();
-        if let Some(stripped) = pre_tf.strip_suffix("::") {
-            end = stripped.trim_end().len();
+        if let Some(idx) = open_lt {
+            let pre_tf = before[..idx].trim_end();
+            if let Some(stripped) = pre_tf.strip_suffix("::") {
+                end = stripped.trim_end().len();
+            }
         }
     }
     let ident_start = before[..end]
@@ -1931,22 +1965,56 @@ fn find_transparent_ctor_prefix_start(code: &str, open_idx: usize) -> Option<usi
             // Skip turbofish on type segment (e.g. `Box::<(RealClock, i32)>::new`)
             // or UFCS qualified type (e.g. `<Box<_> as From<_>>::from`, `<Box<(RealClock, i32)>>::new`).
             let mut seg_scan = seg_end;
-            if before[..seg_scan].ends_with('>') {
+            if before[..seg_scan].ends_with('>')
+                && !before[..seg_scan].ends_with("->")
+                && !before[..seg_scan].ends_with("=>")
+            {
                 let mut depth = 0usize;
+                let mut paren_depth = 0usize;
+                let mut bracket_depth = 0usize;
+                let mut brace_depth = 0usize;
                 let mut lt_pos = None;
                 let b_bytes = before.as_bytes();
                 for (pos, ch) in before[..seg_scan].char_indices().rev() {
-                    if ch == '>' {
-                        if pos > 0 && matches!(b_bytes[pos - 1], b'-' | b'=') {
-                            continue;
+                    match ch {
+                        ')' => paren_depth += 1,
+                        '(' => {
+                            if paren_depth == 0 {
+                                break;
+                            }
+                            paren_depth -= 1;
                         }
-                        depth += 1;
-                    } else if ch == '<' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            lt_pos = Some(pos);
+                        ']' => bracket_depth += 1,
+                        '[' => {
+                            if bracket_depth == 0 {
+                                break;
+                            }
+                            bracket_depth -= 1;
+                        }
+                        '}' => brace_depth += 1,
+                        '{' => {
+                            if brace_depth == 0 {
+                                break;
+                            }
+                            brace_depth -= 1;
+                        }
+                        ';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
                             break;
                         }
+                        '>' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                            if pos > 0 && matches!(b_bytes[pos - 1], b'-' | b'=') {
+                                continue;
+                            }
+                            depth += 1;
+                        }
+                        '<' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                lt_pos = Some(pos);
+                                break;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(open_lt) = lt_pos {
@@ -3323,7 +3391,7 @@ fn is_conditional_let(code: &str, kw_pos: usize) -> bool {
     for kw in ["if", "while"] {
         if prefix.ends_with(kw) {
             let before = pb.len().saturating_sub(kw.len());
-            if before == 0 || !is_ident_continue(pb[before - 1]) {
+            if is_ident_boundary_left(prefix, before) {
                 return true;
             }
         }
@@ -3366,9 +3434,15 @@ fn collect_real_clock_bindings(
             let pos = scan + rel;
             let after_kw = pos + kw.len();
             scan = after_kw;
-            let left_ok =
-                is_ident_boundary_left(code, pos) && !(pos >= 2 && &bytes[pos - 2..pos] == b"r#");
-            let right_ok = after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace();
+            let left_ok = is_ident_boundary_left(code, pos)
+                && !(pos >= 2 && &bytes[pos - 2..pos] == b"r#")
+                && !(pos > 0 && bytes[pos - 1] == b'\'');
+            let right_ok = after_kw < bytes.len()
+                && if kw == "let" {
+                    is_ident_boundary_right(code, after_kw)
+                } else {
+                    bytes[after_kw].is_ascii_whitespace()
+                };
             if left_ok && right_ok {
                 if scope == RealClockBindingScope::PubConstStatic && !is_pub_before(code, pos) {
                     continue;
@@ -3387,8 +3461,10 @@ fn collect_real_clock_bindings(
             let pos = scan + rel;
             let after_kw = pos + 5;
             scan = after_kw;
-            let left_ok = is_ident_boundary_left(code, pos);
-            let right_ok = after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace();
+            let left_ok = is_ident_boundary_left(code, pos)
+                && !(pos >= 2 && &bytes[pos - 2..pos] == b"r#")
+                && !(pos > 0 && bytes[pos - 1] == b'\'');
+            let right_ok = after_kw < bytes.len() && is_ident_boundary_right(code, after_kw);
             if left_ok && right_ok {
                 match_sites.push(after_kw);
             }
@@ -3398,8 +3474,10 @@ fn collect_real_clock_bindings(
             let pos = fscan + rel;
             let after_kw = pos + 3;
             fscan = after_kw;
-            let left_ok = is_ident_boundary_left(code, pos);
-            let right_ok = after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace();
+            let left_ok = is_ident_boundary_left(code, pos)
+                && !(pos >= 2 && &bytes[pos - 2..pos] == b"r#")
+                && !(pos > 0 && bytes[pos - 1] == b'\'');
+            let right_ok = after_kw < bytes.len() && is_ident_boundary_right(code, after_kw);
             if left_ok && right_ok {
                 for_sites.push(after_kw);
             }
@@ -3980,6 +4058,7 @@ fn collect_real_clock_bindings(
                         && bd == 0
                         && cur + 2 <= bytes.len()
                         && bytes[cur + 1] == b'n'
+                        && !(cur >= 2 && &bytes[cur - 2..cur] == b"r#")
                         && is_ident_boundary_left(code, cur)
                         && is_ident_boundary_right(code, cur + 2) =>
                     {
@@ -6924,30 +7003,34 @@ fn scan_rust_source_for_instant_now_with_generics(
                                     let is_label = (kw_start > 0 && bytes[kw_start - 1] == b'\'')
                                         || (kw_start >= 3
                                             && &bytes[kw_start - 3..kw_start] == b"'r#");
+                                    let is_raw = !is_label
+                                        && kw_start >= 2
+                                        && &bytes[kw_start - 2..kw_start] == b"r#";
                                     is_label
-                                        || matches!(
-                                            &preprocessed[kw_start..before_lt],
-                                            "return"
-                                                | "break"
-                                                | "yield"
-                                                | "match"
-                                                | "if"
-                                                | "else"
-                                                | "while"
-                                                | "for"
-                                                | "in"
-                                                | "let"
-                                                | "mut"
-                                                | "ref"
-                                                | "move"
-                                                | "unsafe"
-                                                | "async"
-                                                | "const"
-                                                | "static"
-                                                | "where"
-                                                | "as"
-                                                | "box"
-                                        )
+                                        || (!is_raw
+                                            && matches!(
+                                                &preprocessed[kw_start..before_lt],
+                                                "return"
+                                                    | "break"
+                                                    | "yield"
+                                                    | "match"
+                                                    | "if"
+                                                    | "else"
+                                                    | "while"
+                                                    | "for"
+                                                    | "in"
+                                                    | "let"
+                                                    | "mut"
+                                                    | "ref"
+                                                    | "move"
+                                                    | "unsafe"
+                                                    | "async"
+                                                    | "const"
+                                                    | "static"
+                                                    | "where"
+                                                    | "as"
+                                                    | "box"
+                                            ))
                                 } else {
                                     !(before_lt >= 2
                                         && bytes[before_lt - 1] == b':'
@@ -7586,7 +7669,11 @@ pub(crate) fn expand_workspace_exclude_pattern(
     expand_workspace_member_pattern_inner(base, &collapsed, 0, false, out)
 }
 
-fn read_validated_glob_subdirs<F>(base: &Path, filter: F) -> Result<Vec<PathBuf>, String>
+fn read_validated_glob_subdirs<F>(
+    base: &Path,
+    skip_cargo_target_dir: bool,
+    filter: F,
+) -> Result<Vec<PathBuf>, String>
 where
     F: Fn(&str) -> bool,
 {
@@ -7615,7 +7702,8 @@ where
                 p.display()
             ));
         };
-        if is_dir && name != "target" && name != ".git" && filter(name) {
+        if is_dir && name != ".git" && !(skip_cargo_target_dir && name == "target") && filter(name)
+        {
             subdirs.push(p);
         }
     }
@@ -7671,7 +7759,8 @@ fn expand_workspace_member_pattern_inner(
     let rest = &segments[1..];
     if seg == "**" {
         expand_workspace_member_pattern_inner(base, rest, depth, require_manifest, out)?;
-        let subdirs = read_validated_glob_subdirs(base, |_| true)?;
+        let skip_target = depth == 0 || check_file_not_symlink(&base.join("Cargo.toml"))?;
+        let subdirs = read_validated_glob_subdirs(base, skip_target, |_| true)?;
         for subdir in subdirs {
             expand_workspace_member_pattern_inner(
                 &subdir,
@@ -7682,7 +7771,9 @@ fn expand_workspace_member_pattern_inner(
             )?;
         }
     } else if seg.contains('*') || seg.contains('?') || seg.contains('[') {
-        let subdirs = read_validated_glob_subdirs(base, |name| glob_segment_matches(seg, name))?;
+        let skip_target = depth == 0 || check_file_not_symlink(&base.join("Cargo.toml"))?;
+        let subdirs =
+            read_validated_glob_subdirs(base, skip_target, |name| glob_segment_matches(seg, name))?;
         for subdir in subdirs {
             expand_workspace_member_pattern_inner(&subdir, rest, depth + 1, require_manifest, out)?;
         }
@@ -10050,7 +10141,7 @@ fn preprocess_rust_source_impl(
                 && bracket_depth_code == pending_bracket
                 && angle_depth == pending_angle
                 && is_ident_start(b)
-                && !(i > 0 && is_ident_continue(bytes[i - 1]))
+                && !prev_char_is_ident_continue(content, i)
                 && !(i > 0 && bytes[i - 1] == b'\'')
                 && !(i > 0 && bytes[i - 1] == b'#')
             {
@@ -10185,7 +10276,7 @@ fn preprocess_rust_source_impl(
                         }
                         let next_is_else = la + 4 <= len
                             && &bytes[la..la + 4] == b"else"
-                            && (la + 4 == len || !is_ident_continue(bytes[la + 4]));
+                            && is_ident_boundary_right(content, la + 4);
                         if next_is_else {
                             pending_cfg_test = true;
                             pending_depth = brace_depth;
@@ -10979,7 +11070,7 @@ fn check_no_symlinks_and_collect_rs_files_inner(
                     "{rel}: symlinks are forbidden inside `tools/ucc-safety-contract`"
                 ));
             }
-            Ok(_) if skip_dir.is_some_and(|skip| path == skip) => {
+            Ok(meta) if meta.file_type().is_dir() && skip_dir.is_some_and(|skip| path == skip) => {
                 continue;
             }
             Ok(meta) if meta.file_type().is_dir() => {
@@ -13358,6 +13449,7 @@ fn check_validation_gen_zero_diff_with_program(
         SPEC_GEN_MANIFEST_REL_PATH,
         VALIDATION_GEN_REL_PATH,
         "tools/Cargo.toml",
+        "tools/Cargo.lock",
     ] {
         match check_path_no_symlinks(&canonical_root, rel) {
             Ok(Some(meta)) if meta.is_file() => {}
@@ -13375,10 +13467,74 @@ fn check_validation_gen_zero_diff_with_program(
     }
 
     let tools_manifest = canonical_root.join("tools/Cargo.toml");
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| canonical_root.join("target"));
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        Some(raw) => {
+            let p = std::path::PathBuf::from(raw);
+            if p.is_relative() {
+                match std::env::current_dir() {
+                    Ok(cwd) => cwd.join(p),
+                    Err(err) => {
+                        return Phase2GateReport {
+                            rule: "VALIDATION_GEN_ZERO_DIFF",
+                            passed: false,
+                            violations: Vec::new(),
+                            error: Some(format!(
+                                "Failed to resolve relative CARGO_TARGET_DIR against current_dir: {err}"
+                            )),
+                        };
+                    }
+                }
+            } else {
+                p
+            }
+        }
+        None => canonical_root.join("target"),
+    };
+    if let Err(err) = check_existing_ancestors_no_symlinks(&target_dir, "target_dir") {
+        return Phase2GateReport {
+            rule: "VALIDATION_GEN_ZERO_DIFF",
+            passed: false,
+            violations: Vec::new(),
+            error: Some(err),
+        };
+    }
+    match fs::symlink_metadata(&target_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Phase2GateReport {
+                rule: "VALIDATION_GEN_ZERO_DIFF",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "target_dir symlink is forbidden: {}",
+                    target_dir.display()
+                )),
+            };
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Phase2GateReport {
+                rule: "VALIDATION_GEN_ZERO_DIFF",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "target_dir is not a directory: {}",
+                    target_dir.display()
+                )),
+            };
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Phase2GateReport {
+                rule: "VALIDATION_GEN_ZERO_DIFF",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "symlink_metadata failed for target_dir {}: {e}",
+                    target_dir.display()
+                )),
+            };
+        }
+    }
     let output = std::process::Command::new(program)
         .arg("run")
         .arg("--quiet")
@@ -18439,6 +18595,7 @@ impl Clock for RealClock {
             "tools/Cargo.toml",
             "[workspace]\nmembers = []\n",
         );
+        write_file(tmp_drift.path(), "tools/Cargo.lock", "version = 3\n");
         write_file(
             tmp_drift.path(),
             SPEC_GEN_MANIFEST_REL_PATH,
@@ -18718,6 +18875,7 @@ pub fn construct(citation: &'static str) -> SafetyInvariant {
             "tools/Cargo.toml",
             "[workspace]\nmembers = [\"ucc-spec-gen\"]\n",
         );
+        write_file(tmp.path(), "tools/Cargo.lock", "version = 3\n");
         let report =
             check_validation_gen_zero_diff_with_program(tmp.path(), std::ffi::OsStr::new("true"));
         assert!(

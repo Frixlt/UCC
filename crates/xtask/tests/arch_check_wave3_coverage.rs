@@ -1271,6 +1271,23 @@ fn phase2_check_handles_empty_and_unreadable_safety_contract_preload() {
     let tmp_empty = TempDir::new().expect("tempdir");
     let report = run_phase2_check(tmp_empty.path());
     assert!(!report.passed);
+    assert!(
+        !report.safety_contract_isolation.passed
+            && report.safety_contract_isolation.error.is_some(),
+        "expected safety_contract_isolation error on empty repo: {:?}",
+        report.safety_contract_isolation
+    );
+    assert!(
+        !report.safety_contract_citations.passed
+            && report.safety_contract_citations.error.is_some(),
+        "expected safety_contract_citations error on empty repo: {:?}",
+        report.safety_contract_citations
+    );
+    assert!(
+        !report.kernel_validation_bounds.passed && report.kernel_validation_bounds.error.is_some(),
+        "expected kernel_validation_bounds error on empty repo: {:?}",
+        report.kernel_validation_bounds
+    );
 
     #[cfg(unix)]
     {

@@ -98,8 +98,12 @@ fn collect_tools_rs_files_inner(
                 continue;
             }
             collect_tools_rs_files_inner(tools_root, &path, depth + 1, out)?;
-        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
+        } else if meta.is_file() {
+            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        } else {
+            return Err(format!("non-regular file is forbidden: {}", path.display()));
         }
     }
     Ok(())
@@ -151,11 +155,13 @@ fn collect_tools_manifest_dirs_inner(
                 continue;
             }
             collect_tools_manifest_dirs_inner(tools_root, &path, depth + 1, out)?;
-        } else if meta.is_file()
-            && path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
-            && dir != tools_root
-        {
-            out.push(dir.to_path_buf());
+        } else if meta.is_file() {
+            if path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") && dir != tools_root
+            {
+                out.push(dir.to_path_buf());
+            }
+        } else {
+            return Err(format!("non-regular file is forbidden: {}", path.display()));
         }
     }
     Ok(())
@@ -3319,13 +3325,17 @@ fn collect_crate_root_targets_with_statements(
                 if meta.file_type().is_symlink() {
                     return Err(format!("symlink is forbidden: {}", path.display()));
                 }
-                if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                    targets.push(path);
+                if meta.is_file() {
+                    if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        targets.push(path);
+                    }
                 } else if meta.is_dir() {
                     let main_rs = path.join("main.rs");
                     if check_file_not_symlink(&main_rs)? {
                         targets.push(main_rs);
                     }
+                } else {
+                    return Err(format!("non-regular file is forbidden: {}", path.display()));
                 }
             }
             targets.sort();

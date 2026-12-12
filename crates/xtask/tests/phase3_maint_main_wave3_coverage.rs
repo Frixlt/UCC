@@ -1474,6 +1474,13 @@ fn xtask_cli_install_runtime_and_dist_metadata_with_gui_and_sbom_rollback() {
         !out.status.success(),
         "dist must fail when SBOM.json is a non-empty directory"
     );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("SBOM.json")
+            || stderr.contains("Is a directory")
+            || stderr.contains("Directory not empty"),
+        "expected SBOM directory error in stderr, got: {stderr}"
+    );
     assert!(
         !dist_rb_new
             .join("share/doc/ucc/RELEASE_MANIFEST.json")
@@ -1499,6 +1506,13 @@ fn xtask_cli_install_runtime_and_dist_metadata_with_gui_and_sbom_rollback() {
     assert!(
         !out.status.success(),
         "dist must fail when SBOM.json is a non-empty directory"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("SBOM.json")
+            || stderr.contains("Is a directory")
+            || stderr.contains("Directory not empty"),
+        "expected SBOM directory error in stderr, got: {stderr}"
     );
     assert_eq!(
         fs::read_to_string(&prev_manifest_path).unwrap(),
