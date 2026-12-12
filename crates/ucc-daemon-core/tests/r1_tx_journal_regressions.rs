@@ -623,3 +623,98 @@ fn r1_p2_all_stale_rev_reconciled_does_not_insert_permanent_barrier_sentinel() {
     assert!(!rep_next.durability_unknown);
     assert_eq!(store.load().transition_status, TransitionStatus::Converged);
 }
+
+#[test]
+fn r3_f1_reconcile_cancelled_with_outcome_unknown_preserves_unknown_outcome_and_epoch() {
+    struct ReadbackMismatchCancelStep {
+        key: &'static str,
+        engine_slot: Arc<std::sync::Mutex<Option<Arc<ProfileTxEngine>>>>,
+    }
+    impl TxStep for ReadbackMismatchCancelStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new(self.key)
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn planned_target(&self) -> ResourceValue {
+            ResourceValue::U64(42)
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(10))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            // Trigger p0_latch right as ReadbackMismatch hands off to run_compensation,
+            // so reconcile_cancelled observes an uncompensated WriteState::OutcomeUnknown entry.
+            if let Some(eng) = self.engine_slot.lock().unwrap().as_ref() {
+                eng.set_p0_latch(true);
+            }
+            Err(StepError::ReadbackMismatch {
+                expected: ResourceValue::U64(42),
+                observed: ResourceValue::U64(10),
+            })
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            panic!("reconcile_cancelled must halt before dispatching compensation");
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _baseline: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let jpath = dir.path().join("r3_f1_cancel_unknown.jsonl");
+    let store = running_store();
+    let epoch_before = store.load().unknown_outcome_epoch;
+    let journal = Arc::new(TxJournal::new(&jpath));
+    let engine = Arc::new(ProfileTxEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&journal),
+    ));
+    let engine_slot = Arc::new(std::sync::Mutex::new(Some(Arc::clone(&engine))));
+
+    let rep = engine.execute(
+        make_req(
+            "p_r3_f1",
+            1,
+            vec![Box::new(ReadbackMismatchCancelStep {
+                key: "ec.r3_f1_step",
+                engine_slot: Arc::clone(&engine_slot),
+            })],
+        ),
+        || PersistOutcome::Durable,
+    );
+
+    assert_eq!(rep.entries[0].state, WriteState::OutcomeUnknown);
+    assert_eq!(
+        rep.outcome,
+        TxOutcome::Unknown,
+        "uncompensated OutcomeUnknown cancelled by p0_latch must resolve to TxOutcome::Unknown"
+    );
+    assert_eq!(
+        ucc_core::execution::compute_tx_outcome(&rep.entries),
+        TxOutcome::Unknown
+    );
+    let snap = store.load();
+    assert_eq!(
+        snap.transition_status,
+        TransitionStatus::Unknown,
+        "StateStore must transition to Unknown (not PartialDegraded) on cancelled OutcomeUnknown"
+    );
+    assert!(
+        snap.unknown_outcome_epoch > epoch_before,
+        "unknown_outcome_epoch must advance on cancelled OutcomeUnknown"
+    );
+}

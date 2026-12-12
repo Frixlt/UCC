@@ -241,9 +241,15 @@ impl ProfileTxEngine {
         prior_unknown_domains: &[HardwareDomain],
     ) -> TxExecutionReport {
         let any_comp_unknown = !prior_unknown_domains.is_empty()
-            || entries
-                .iter()
-                .any(|e| e.state == WriteState::CompensationUnknown);
+            || entries.iter().any(|e| {
+                matches!(
+                    e.state,
+                    WriteState::Dispatched
+                        | WriteState::OutcomeUnknown
+                        | WriteState::CompensationPending
+                        | WriteState::CompensationUnknown
+                )
+            });
         let has_superseded = entries.iter().any(|e| e.state == WriteState::Superseded);
         let has_uncompensated_superseded =
             has_superseded && !entries.iter().any(|e| e.state == WriteState::Compensated);

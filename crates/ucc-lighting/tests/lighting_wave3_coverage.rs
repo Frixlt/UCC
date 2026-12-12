@@ -296,6 +296,8 @@ struct ScriptedLightbarTransport {
     fail_brightness: AtomicBool,
     fail_lid_logo: AtomicBool,
     brightness_calls: AtomicUsize,
+    brightness_writes: std::sync::Mutex<Vec<u32>>,
+    lid_logo_calls: AtomicUsize,
 }
 
 impl ScriptedLightbarTransport {
@@ -305,6 +307,8 @@ impl ScriptedLightbarTransport {
             fail_brightness: AtomicBool::new(false),
             fail_lid_logo: AtomicBool::new(false),
             brightness_calls: AtomicUsize::new(0),
+            brightness_writes: std::sync::Mutex::new(Vec::new()),
+            lid_logo_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -331,8 +335,9 @@ impl LightingTransport for ScriptedLightbarTransport {
             max_brightness: 255,
         }))
     }
-    fn write_lightbar_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+    fn write_lightbar_brightness(&self, brightness: u32) -> Result<(), LightingError> {
         self.brightness_calls.fetch_add(1, Ordering::SeqCst);
+        self.brightness_writes.lock().unwrap().push(brightness);
         if self.fail_brightness.load(Ordering::SeqCst) {
             return Err(LightingError::WriteFailed("injected brightness err".into()));
         }
@@ -353,6 +358,7 @@ impl LightingTransport for ScriptedLightbarTransport {
         _rgb: RgbColor,
         _brightness: u8,
     ) -> Result<(), LightingError> {
+        self.lid_logo_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_lid_logo.load(Ordering::SeqCst) {
             return Err(LightingError::WriteFailed("injected lid logo err".into()));
         }
@@ -368,20 +374,37 @@ fn lightbar_shutdown_brightness_error_and_deep_merge_patch() {
     ctrl.discover();
     ctrl.configure(&json!({
         "managed": true,
-        "ac": {
-            "enabled": true,
-            "brightnessVal": 200,
-            "mode": "pulse",
-            "color": "#112233"
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "brightness_val": 200,
+                "mode": "Pulse (stays on)",
+                "color_mode": [0x11, 0x22, 0x33]
+            }
         }
     }))
     .expect("configure lightbar");
 
-    // Patch nested object while keeping managed=true (hits deep merge branch).
-    ctrl.configure(&json!({ "managed": true, "ac": { "color": "#445566" } }))
-        .expect("patch ac color");
+    // Re-configure with updated AC color_mode while keeping managed=true.
+    ctrl.configure(&json!({
+        "managed": true,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "brightness_val": 200,
+                "mode": "Pulse (stays on)",
+                "color_mode": [0x44, 0x55, 0x66]
+            }
+        }
+    }))
+    .expect("update ac color");
+    assert_eq!(ctrl.settings().ac.brightness_val, 200);
+    assert_eq!(
+        ctrl.settings().ac.color_mode,
+        ucc_lighting::LightbarColorMode::Fixed(RgbColor::new(0x44, 0x55, 0x66))
+    );
 
-    // Force brightness failure on shutdown (hits line 952).
+    // Force brightness failure on shutdown.
     transport.fail_brightness.store(true, Ordering::SeqCst);
     let err = ctrl.shutdown().expect_err("shutdown brightness failure");
     assert!(matches!(err, LightingError::WriteFailed(_)));
@@ -399,53 +422,66 @@ fn lightbar_animation_step_and_completion_brightness_restore_errors_and_logo_off
     // Configure front lightbar with pulse animation + black idle color, and lid logo disabled at idle.
     ctrl.configure(&json!({
         "managed": true,
-        "welcomeAnim": false,
-        "ac": {
-            "enabled": true,
-            "brightnessVal": 180,
-            "mode": "pulse",
-            "color": "#000000"
+        "welcome_anim": false,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "brightness_val": 180,
+                "mode": "Pulse (stays on)",
+                "color_mode": [0, 0, 0]
+            }
         },
-        "lidLogo": {
+        "lid_logo": {
             "enabled": false,
             "brightness": 100,
-            "color": "#00ff00",
-            "notifyEnabled": true,
-            "welcomeAnim": false
+            "color": [0, 255, 0],
+            "notify_enabled": true,
+            "welcome_anim": false
         }
     }))
     .expect("configure");
+    assert!(ctrl.settings().lid_logo.is_some());
+    assert_eq!(
+        ctrl.settings().ac.color_mode,
+        ucc_lighting::LightbarColorMode::Fixed(RgbColor::new(0, 0, 0))
+    );
 
-    // Start notification animation on both front and lid logo.
+    // Start notification animation on front (and lid_logo configured off at idle).
     assert!(ctrl.trigger_notification().expect("trigger notify"));
     assert!(ctrl.is_animating());
 
-    // Fail brightness writes during frame step & completion (hits lines 1428-1431, 1485-1486, 1527).
+    // Fail brightness writes during frame step & completion.
     transport.fail_brightness.store(true, Ordering::SeqCst);
     clock.advance(Duration::from_millis(100));
     ctrl.tick_now();
 
     // Advance past animation duration so both front and lid logo complete; lid logo idle is off
-    // (!logo_on) and !shared_zone_logo hits line 1527.
+    // (!logo_on) and !shared_zone_logo exercises the split-zone completion restore path.
     clock.advance(Duration::from_millis(2500));
     ctrl.tick_now();
     assert!(!ctrl.is_animating());
 
-    // Non-black idle color completion with brightness restore error (lines 1441-1442).
+    // Non-black idle color completion with brightness restore error.
     // Advance past notification cooldown before re-triggering.
     transport.fail_brightness.store(false, Ordering::SeqCst);
     clock.advance(Duration::from_secs(10));
     ctrl.configure(&json!({
         "managed": true,
-        "welcomeAnim": false,
-        "ac": {
-            "enabled": true,
-            "brightnessVal": 180,
-            "mode": "pulse",
-            "color": "#112233"
+        "welcome_anim": false,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "brightness_val": 180,
+                "mode": "Pulse (stays on)",
+                "color_mode": [0x11, 0x22, 0x33]
+            }
         }
     }))
     .expect("set non-black color");
+    assert_eq!(
+        ctrl.settings().ac.color_mode,
+        ucc_lighting::LightbarColorMode::Fixed(RgbColor::new(0x11, 0x22, 0x33))
+    );
     assert!(ctrl.trigger_notification().expect("trigger notify 2"));
     transport.fail_brightness.store(true, Ordering::SeqCst);
     clock.advance(Duration::from_millis(2500));
@@ -454,7 +490,7 @@ fn lightbar_animation_step_and_completion_brightness_restore_errors_and_logo_off
 }
 
 #[test]
-fn lightbar_lid_logo_start_failure_restores_zero_brightness_front_idle() {
+fn lightbar_lid_logo_start_failure_restores_front_idle_and_disarms_animation() {
     let transport = Arc::new(ScriptedLightbarTransport::new(true));
     let clock = Arc::new(FakeClock::new());
     let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
@@ -463,26 +499,48 @@ fn lightbar_lid_logo_start_failure_restores_zero_brightness_front_idle() {
 
     ctrl.configure(&json!({
         "managed": true,
-        "welcomeAnim": false,
-        "ac": {
-            "enabled": false,
-            "brightnessVal": 0,
-            "mode": "pulse",
-            "color": "#112233"
+        "welcome_anim": false,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "brightness_val": 128,
+                "mode": "Pulse (stays on)",
+                "color_mode": [0x11, 0x22, 0x33]
+            }
         },
-        "lidLogo": {
+        "lid_logo": {
             "enabled": true,
             "brightness": 100,
-            "color": "#00ff00",
-            "notifyEnabled": true,
-            "welcomeAnim": false
+            "color": [0, 255, 0],
+            "notify_enabled": true,
+            "welcome_anim": false
         }
     }))
     .expect("configure");
+    assert_eq!(ctrl.settings().ac.brightness_val, 128);
+    assert!(ctrl.settings().lid_logo.is_some());
 
-    // Fail lid logo write on trigger so restore_front_idle_hardware runs with !prof.enabled (line 1090).
+    // Fail lid logo write on trigger so front animation rolls back via restore_front_idle_hardware().
+    transport.brightness_writes.lock().unwrap().clear();
+    let logo_calls_before = transport.lid_logo_calls.load(Ordering::SeqCst);
     transport.fail_lid_logo.store(true, Ordering::SeqCst);
-    let _ = ctrl.trigger_notification();
+    let err = ctrl
+        .trigger_notification()
+        .expect_err("lid logo start failure must surface WriteFailed");
+    assert!(matches!(err, LightingError::WriteFailed(_)));
+    assert!(
+        !ctrl.is_animating(),
+        "failed lid logo start must disarm front animation"
+    );
+    assert!(
+        transport.lid_logo_calls.load(Ordering::SeqCst) > logo_calls_before,
+        "trigger_notification must attempt write_lid_logo"
+    );
+    assert_eq!(
+        transport.brightness_writes.lock().unwrap().last().copied(),
+        Some(128),
+        "failed lid logo start must restore configured front idle brightness"
+    );
 }
 
 // ---------------------------------------------------------------------------
