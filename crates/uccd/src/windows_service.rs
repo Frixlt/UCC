@@ -331,6 +331,7 @@ impl PowerEventDispatcher {
                                 }
                                 worker_backend.reconcile_expired_temp_profile_leases();
                                 let _ = worker_backend.tick_fans_once();
+                                poll_windows_telemetry_tick(&worker_backend);
                             }
                         }
                     }));
@@ -820,6 +821,36 @@ pub fn run_named_pipe_server_lifecycle<T: NamedPipeTransport>(
     run_named_pipe_server_lifecycle_with_readiness(server, backend, || {})
 }
 
+/// Runs one periodic telemetry poll on Windows (matching the Unix `uccd-worker-tel`
+/// loop in `orchestrator.rs`), updating `latest_telemetry`, monitor `history`, lazy
+/// NVML attach / cTGP reapply, and facade thermal samples (`R15-R2-01`).
+fn poll_windows_telemetry_tick(backend: &LiveUccdBackend) {
+    if !backend.get_sensor_data_collection_status() {
+        return;
+    }
+    let snap = backend.poll_telemetry_once();
+    let cpu_temp = snap.cpu.temp_c;
+    let igpu_temp = snap
+        .igpu
+        .as_ref()
+        .and_then(|g| g.temp_c)
+        .filter(|t| t.is_finite());
+    let dgpu_temp = snap
+        .dgpu
+        .as_ref()
+        .and_then(|g| g.temp_c)
+        .filter(|t| t.is_finite());
+    let gpu_temp = match (igpu_temp, dgpu_temp) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if cpu_temp.is_some() || gpu_temp.is_some() {
+        backend.facade().record_thermal_sample(cpu_temp, gpu_temp);
+    }
+}
+
 struct PeriodicWorkerStopGuard {
     stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
     backend: Arc<LiveUccdBackend>,
@@ -895,6 +926,7 @@ fn spawn_periodic_worker(backend: Arc<LiveUccdBackend>) -> PeriodicWorkerStopGua
                             }
                             worker_backend.reconcile_expired_temp_profile_leases();
                             let _ = worker_backend.tick_fans_once();
+                            poll_windows_telemetry_tick(&worker_backend);
                         }
                     }
                 }));
