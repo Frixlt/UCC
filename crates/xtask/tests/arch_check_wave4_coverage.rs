@@ -585,14 +585,29 @@ fn safety_contract_isolation_manifest_and_fs_errors() {
         "package = { build = false, ",
     );
     let manifest_violations = check_safety_contract_manifest_content(manifest_cases);
+    let inline_dep_hits: Vec<_> = manifest_violations
+        .iter()
+        .filter(|v| v.contains("inline dependency table"))
+        .collect();
+    assert_eq!(
+        inline_dep_hits.len(),
+        2,
+        "expected exactly 2 inline dependency table violations: {:?}",
+        manifest_violations
+    );
     assert!(
-        manifest_violations
+        inline_dep_hits
             .iter()
-            .filter(|v| v.contains("inline dependency table"))
-            .count()
-            >= 2,
-        "expected both inline dependency table violations: {:?}",
-        manifest_violations
+            .any(|v| v.contains(":1:") && v.contains("dependencies = \"scalar\"")),
+        "missing line 1 scalar dependencies violation: {:?}",
+        inline_dep_hits
+    );
+    assert!(
+        inline_dep_hits
+            .iter()
+            .any(|v| v.contains(":4:") && v.contains("dependencies = { serde = \"1\" }")),
+        "missing line 4 inline table dependencies violation: {:?}",
+        inline_dep_hits
     );
 
     // 4. Symlinked `tools/ucc-safety-contract/src` hits `check_path_no_symlinks` Err branch.

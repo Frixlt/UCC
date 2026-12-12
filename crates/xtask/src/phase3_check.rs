@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use crate::arch_check::{
     self, check_dir_not_symlink, check_file_not_symlink, check_path_no_symlinks,
-    collect_all_rs_files, decode_toml_statements, expand_workspace_member_pattern,
+    collect_all_rs_files, combine_multiline_toml_statements, expand_workspace_member_pattern,
     load_workspace_inventory, parse_toml_string_field, preprocess_rust_source,
     run_semantic_clippy_check, run_semantic_clippy_check_with_preloaded_inventory,
     split_once_outside_quotes, split_toml_key_segments, WorkspaceInventory,
@@ -2255,7 +2255,8 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
     for (rel, cleaned) in &cleaned_files {
         if rel == "crates/uccd/src/main.rs" {
             let c = count_ident_occurrences(cleaned, "NamedPipeServer")
-                + count_ident_occurrences(cleaned, "run_windows_service");
+                + count_ident_occurrences(cleaned, "run_windows_service")
+                + count_ident_occurrences(cleaned, "run_windows_service_with_readiness");
             if c > 0 {
                 win_callers += c;
                 win_files.push(rel.clone());
@@ -2383,45 +2384,6 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
 #[cfg(test)]
 fn has_allow_disallowed_types(cleaned: &str) -> bool {
     scan_tools_hygiene_tokens(cleaned).1
-}
-
-/// Combines multi-line TOML array and inline-table (TOML 1.1) statements returned by `decode_toml_statements`.
-fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
-    let raw_stmts = decode_toml_statements(content);
-    let mut stmts: Vec<(usize, String)> = Vec::new();
-    let mut pending_line = 0usize;
-    let mut pending_buf = String::new();
-    let mut open_brackets = 0isize;
-    let mut open_braces = 0isize;
-
-    for (line_no, stmt) in raw_stmts {
-        if open_brackets > 0 || open_braces > 0 {
-            pending_buf.push(' ');
-            pending_buf.push_str(&stmt);
-            let (b_delta, brace_delta) = toml_delimiter_deltas_outside_strings(&stmt);
-            open_brackets += b_delta;
-            open_braces += brace_delta;
-            if open_brackets <= 0 && open_braces <= 0 {
-                stmts.push((pending_line, std::mem::take(&mut pending_buf)));
-                open_brackets = 0;
-                open_braces = 0;
-            }
-        } else {
-            let (b_delta, brace_delta) = toml_delimiter_deltas_outside_strings(&stmt);
-            if (b_delta > 0 || brace_delta > 0) && !(stmt.starts_with('[') && stmt.ends_with(']')) {
-                pending_line = line_no;
-                pending_buf = stmt;
-                open_brackets = b_delta;
-                open_braces = brace_delta;
-            } else {
-                stmts.push((line_no, stmt));
-            }
-        }
-    }
-    if !pending_buf.is_empty() {
-        stmts.push((pending_line, pending_buf));
-    }
-    stmts
 }
 
 fn strip_toml_int_underscores(digits: &str, radix: u32) -> Option<String> {
@@ -3915,59 +3877,6 @@ fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
     Some(items)
 }
 
-/// Counts net bracket (`[`/`]`) and brace (`{`/`}`) depths outside quoted strings.
-fn toml_delimiter_deltas_outside_strings(s: &str) -> (isize, isize) {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut bracket_delta = 0isize;
-    let mut brace_delta = 0isize;
-    while i < len {
-        match bytes[i] {
-            b'"' => {
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'\\' && i + 1 < len {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'\'' => {
-                i += 1;
-                while i < len && bytes[i] != b'\'' {
-                    i += 1;
-                }
-                if i < len {
-                    i += 1;
-                }
-            }
-            b'[' => {
-                bracket_delta += 1;
-                i += 1;
-            }
-            b']' => {
-                bracket_delta -= 1;
-                i += 1;
-            }
-            b'{' => {
-                brace_delta += 1;
-                i += 1;
-            }
-            b'}' => {
-                brace_delta -= 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    (bracket_delta, brace_delta)
-}
-
 #[derive(Default)]
 struct TraceabilityEntry {
     line: usize,
@@ -4254,6 +4163,7 @@ pub fn run_phase3_check(repo_root: &Path) -> Phase3CheckReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arch_check::decode_toml_statements;
     use tempfile::TempDir;
 
     #[test]

@@ -1248,6 +1248,7 @@ impl ExplicitKeyState {
 
 fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
     let mut scalar_indent: Option<usize> = None;
+    let mut plain_min_indent: Option<usize> = None;
     let mut non_uses_quote: Option<u8> = None;
     let mut pending_explicit_key: Option<(ExplicitKeyState, usize)> = None;
     let mut flow = FlowUsesScanner::new();
@@ -1261,6 +1262,13 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
         if let Some(si) = scalar_indent {
             if !trimmed_start.is_empty() && indent <= si {
                 scalar_indent = None;
+            } else {
+                continue;
+            }
+        }
+        if let Some(pmi) = plain_min_indent {
+            if !trimmed_start.is_empty() && indent < pmi {
+                plain_min_indent = None;
             } else {
                 continue;
             }
@@ -1311,6 +1319,9 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                     continue;
                 } else if after_colon.is_empty() {
                     continue;
+                } else if !v_clean.starts_with('-') && yaml_key_value_split(v_clean).is_none() {
+                    scalar_indent = Some(exp_col);
+                    continue;
                 } else {
                     // Compact block sequence or mapping on the `:` line (e.g. `: - uses: ...`)
                     trimmed_start = after_colon;
@@ -1322,12 +1333,17 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                 continue;
             } else if indent > exp_col {
                 pending_explicit_key = Some((exp_state, exp_col));
+                continue;
             }
         }
-        let without_dash_start = trimmed_start
+        let had_dash = trimmed_start
             .strip_prefix('-')
-            .map(str::trim_start)
-            .unwrap_or(trimmed_start);
+            .is_some_and(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace());
+        let without_dash_start = if had_dash {
+            trimmed_start[1..].trim_start()
+        } else {
+            trimmed_start
+        };
         let key_col = line.len() - without_dash_start.len();
         let without_dash = strip_yaml_comment(without_dash_start).trim_end();
         let anchored = strip_yaml_anchor(without_dash);
@@ -1352,6 +1368,15 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
         let Some((raw_k, raw_v)) = yaml_key_value_split(anchored) else {
             if let Some(q) = unclosed_yaml_scalar_quote(anchored) {
                 non_uses_quote = Some(q);
+            } else if !anchored.is_empty()
+                && !anchored.starts_with('"')
+                && !anchored.starts_with('\'')
+            {
+                if had_dash {
+                    scalar_indent = Some(indent);
+                } else {
+                    plain_min_indent = Some(indent);
+                }
             }
             continue;
         };
@@ -1363,6 +1388,8 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
             scalar_indent = Some(key_col);
         } else if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
             non_uses_quote = Some(q);
+        } else if !v_clean.is_empty() && !v_clean.starts_with('"') && !v_clean.starts_with('\'') {
+            scalar_indent = Some(key_col);
         }
     }
     flow.flush_uses(wf_label);
@@ -1373,6 +1400,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
     let mut run_awaiting_val = false;
     let mut run_quote: Option<u8> = None;
     let mut scalar_indent: Option<usize> = None;
+    let mut plain_min_indent: Option<usize> = None;
     let mut non_run_quote: Option<u8> = None;
     let mut run_buf = String::new();
     let mut run_start_line = 0usize;
@@ -1440,6 +1468,13 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 continue;
             }
         }
+        if let Some(pmi) = plain_min_indent {
+            if !trimmed.is_empty() && indent < pmi {
+                plain_min_indent = None;
+            } else {
+                continue;
+            }
+        }
         if flow.is_active() {
             flow.feed_line(wf_name, line, idx + 1);
             continue;
@@ -1502,6 +1537,9 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                     continue;
                 } else if after_colon.is_empty() {
                     continue;
+                } else if !v_clean.starts_with('-') && yaml_key_value_split(v_clean).is_none() {
+                    scalar_indent = Some(exp_col);
+                    continue;
                 } else {
                     // Compact block sequence or mapping on the `:` line (e.g. `: - run: ...`)
                     trimmed = after_colon;
@@ -1512,12 +1550,17 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 continue;
             } else if indent > exp_col {
                 pending_explicit_key = Some((exp_state, exp_col));
+                continue;
             }
         }
-        let without_dash_start = trimmed
+        let had_dash = trimmed
             .strip_prefix('-')
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
+            .is_some_and(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace());
+        let without_dash_start = if had_dash {
+            trimmed[1..].trim_start()
+        } else {
+            trimmed
+        };
         let run_col = line.len() - without_dash_start.len();
         let without_dash_clean = strip_yaml_comment(without_dash_start).trim_end();
         let anchored = strip_yaml_anchor(without_dash_clean);
@@ -1579,9 +1622,18 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             let vt = strip_yaml_anchor(v).trim();
             if let Some(q) = unclosed_yaml_scalar_quote(vt) {
                 non_run_quote = Some(q);
+            } else if !vt.is_empty() && !vt.starts_with('"') && !vt.starts_with('\'') {
+                scalar_indent = Some(run_col);
             }
         } else if let Some(q) = unclosed_yaml_scalar_quote(anchored) {
             non_run_quote = Some(q);
+        } else if !anchored.is_empty() && !anchored.starts_with('"') && !anchored.starts_with('\'')
+        {
+            if had_dash {
+                scalar_indent = Some(indent);
+            } else {
+                plain_min_indent = Some(indent);
+            }
         }
     }
     flow.flush_run(wf_name);
@@ -3281,4 +3333,65 @@ fn round45_yaml_explicit_quoted_key_precedence_dedent_and_trailing_comment() {
             .is_err(),
         "trailing comment after closing quote in explicit run key must be caught"
     );
+}
+
+#[test]
+fn round46_yaml_multiline_plain_scalar_and_explicit_plain_key_continuations() {
+    // R7-46-P2-1: multiline plain scalar continuation starting with quote/flow/explicit indicator
+    for (label, wf) in [
+        (
+            "r46-plain-quote-uses",
+            "steps:\n  - name: hello\n      \"world\n    uses: actions/checkout@v4\n",
+        ),
+        (
+            "r46-plain-flow-uses",
+            "steps:\n  - name: hello\n      {\"world\n    uses: actions/checkout@v4\n",
+        ),
+        (
+            "r46-plain-exp-uses",
+            "steps:\n  - name: hello\n      ? \"world\n    uses: actions/checkout@v4\n",
+        ),
+        (
+            "r46-nextline-plain-uses",
+            "steps:\n  - name:\n      hello\n      \"world\n    uses: actions/checkout@v4\n",
+        ),
+        // R7-46-P2-2: explicit plain key continuation starting with quote/flow indicator
+        (
+            "r46-exp-plain-quote-uses",
+            "steps:\n  - ? foo\n      \"bar\n    : 1\n    uses: actions/checkout@v4\n",
+        ),
+        (
+            "r46-exp-plain-flow-uses",
+            "steps:\n  - ? foo\n      {\"bar\n    : 1\n    uses: actions/checkout@v4\n",
+        ),
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| assert_workflow_uses_pinned(label, wf)).is_err(),
+            "{label}: unpinned uses after plain continuation must be caught"
+        );
+    }
+
+    for (label, wf) in [
+        (
+            "r46-plain-quote-run",
+            "steps:\n  - name: hello\n      'world\n    run: echo ${{ secrets.API_TOKEN }}\n",
+        ),
+        (
+            "r46-plain-flow-run",
+            "steps:\n  - name: hello\n      ['world\n    run: echo ${{ secrets.API_TOKEN }}\n",
+        ),
+        (
+            "r46-nextline-plain-run",
+            "steps:\n  - name:\n      hello\n      'world\n    run: echo ${{ secrets.API_TOKEN }}\n",
+        ),
+        (
+            "r46-exp-plain-quote-run",
+            "steps:\n  - ? foo\n      'bar\n    : 1\n    run: echo ${{ secrets.API_TOKEN }}\n",
+        ),
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| assert_workflow_run_no_secrets(label, wf)).is_err(),
+            "{label}: secret in run after plain continuation must be caught"
+        );
+    }
 }

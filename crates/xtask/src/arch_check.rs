@@ -1886,8 +1886,12 @@ fn find_transparent_ctor_prefix_start(code: &str, open_idx: usize) -> Option<usi
     if before[..end].ends_with('>') {
         let mut depth = 0usize;
         let mut idx = end;
+        let b_bytes = before.as_bytes();
         for (pos, ch) in before[..end].char_indices().rev() {
             if ch == '>' {
+                if pos > 0 && b_bytes[pos - 1] == b'-' {
+                    continue;
+                }
                 depth += 1;
             } else if ch == '<' {
                 depth = depth.saturating_sub(1);
@@ -1909,11 +1913,17 @@ fn find_transparent_ctor_prefix_start(code: &str, open_idx: usize) -> Option<usi
         .last()
         .map(|(i, _)| i)?;
     let last_ident = &before[ident_start..end];
-    if !matches!(last_ident, "new" | "Owned" | "Borrowed" | "new_unchecked") {
+    if !matches!(
+        last_ident,
+        "new" | "from" | "pin" | "Owned" | "Borrowed" | "new_unchecked"
+    ) {
         return None;
     }
-    // Walk backwards across `::` path segments (e.g. `std::boxed::Box::new`, `Cow::Owned`, `Owned`).
+    // Walk backwards across `::` path segments (e.g. `std::boxed::Box::new`, `Box::r#new`, `Cow::Owned`).
     let mut start = ident_start;
+    if start >= 2 && before[..start].ends_with("r#") && is_ident_boundary_left(before, start - 2) {
+        start -= 2;
+    }
     loop {
         let pre = before[..start].trim_end();
         if let Some(before_colons) = pre.strip_suffix("::") {
@@ -1926,8 +1936,12 @@ fn find_transparent_ctor_prefix_start(code: &str, open_idx: usize) -> Option<usi
             let mut seg_scan = seg_end;
             if before[..seg_scan].ends_with('>') {
                 let mut depth = 0usize;
+                let b_bytes = before.as_bytes();
                 for (pos, ch) in before[..seg_scan].char_indices().rev() {
                     if ch == '>' {
+                        if pos > 0 && b_bytes[pos - 1] == b'-' {
+                            continue;
+                        }
                         depth += 1;
                     } else if ch == '<' {
                         depth = depth.saturating_sub(1);
@@ -1944,12 +1958,18 @@ fn find_transparent_ctor_prefix_start(code: &str, open_idx: usize) -> Option<usi
                     seg_scan = pre_tf.len();
                 }
             }
-            if let Some((seg_start, _)) = before[..seg_scan]
+            if let Some((mut seg_start, _)) = before[..seg_scan]
                 .char_indices()
                 .rev()
                 .take_while(|&(_, c)| is_ident_continue_char(c))
                 .last()
             {
+                if seg_start >= 2
+                    && before[..seg_start].ends_with("r#")
+                    && is_ident_boundary_left(before, seg_start - 2)
+                {
+                    seg_start -= 2;
+                }
                 start = seg_start;
                 continue;
             }
@@ -1959,14 +1979,41 @@ fn find_transparent_ctor_prefix_start(code: &str, open_idx: usize) -> Option<usi
     Some(start)
 }
 
-fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize) -> Option<usize> {
+fn ends_with_turbofish_before_paren(before: &str) -> bool {
+    if !before.ends_with('>') || before.ends_with("=>") || before.ends_with("->") {
+        return false;
+    }
+    let b_bytes = before.as_bytes();
+    let mut depth = 0usize;
+    let mut open_lt = None;
+    for (pos, ch) in before.char_indices().rev() {
+        if ch == '>' {
+            if pos > 0 && matches!(b_bytes[pos - 1], b'-' | b'=') {
+                continue;
+            }
+            depth += 1;
+        } else if ch == '<' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                open_lt = Some(pos);
+                break;
+            }
+        }
+    }
+    let Some(lt_idx) = open_lt else {
+        return false;
+    };
+    before[..lt_idx].trim_end().ends_with("::")
+}
+
+fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize) -> Vec<usize> {
     let bytes = code.as_bytes();
     let mut scan = match_pos;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
     let mut checked = 0usize;
-    let mut best_proj_end: Option<usize> = None;
+    let mut proj_ends: Vec<usize> = Vec::new();
     let mut cur_start = match_pos;
     let mut cur_end = match_end;
 
@@ -1987,10 +2034,13 @@ fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize)
                         ctor_start
                     } else {
                         // Reject function/macro call parentheses, while allowing Rust expression
-                        // keywords (`return`, `break`, `match`, `if`, `while`, `in`, `yield`, etc.).
+                        // keywords (`return`, `break`, `match`, `if`, `while`, `in`, `yield`, etc.),
+                        // `match` fat arrows (`=>`), binary comparison `>`, and loop/block labels (`'blk`).
                         let is_call = if let Some(last_ch) = before.chars().next_back() {
-                            if matches!(last_ch, ')' | ']' | '>' | '!') {
+                            if matches!(last_ch, ')' | ']' | '!') {
                                 true
+                            } else if last_ch == '>' {
+                                ends_with_turbofish_before_paren(before)
                             } else if is_ident_continue_char(last_ch) {
                                 let kw_start = before
                                     .char_indices()
@@ -1999,26 +2049,30 @@ fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize)
                                     .last()
                                     .map(|(i, _)| i)
                                     .unwrap_or(before.len());
-                                let kw = &before[kw_start..];
-                                !matches!(
-                                    kw,
-                                    "return"
-                                        | "break"
-                                        | "match"
-                                        | "if"
-                                        | "while"
-                                        | "in"
-                                        | "yield"
-                                        | "else"
-                                        | "loop"
-                                        | "for"
-                                        | "as"
-                                        | "ref"
-                                        | "mut"
-                                        | "move"
-                                        | "unsafe"
-                                        | "async"
-                                )
+                                if kw_start > 0 && before.as_bytes()[kw_start - 1] == b'\'' {
+                                    false
+                                } else {
+                                    let kw = &before[kw_start..];
+                                    !matches!(
+                                        kw,
+                                        "return"
+                                            | "break"
+                                            | "match"
+                                            | "if"
+                                            | "while"
+                                            | "in"
+                                            | "yield"
+                                            | "else"
+                                            | "loop"
+                                            | "for"
+                                            | "as"
+                                            | "ref"
+                                            | "mut"
+                                            | "move"
+                                            | "unsafe"
+                                            | "async"
+                                    )
+                                }
                             } else {
                                 false
                             }
@@ -2083,12 +2137,13 @@ fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize)
                             expr_start + (elem.as_ptr() as usize - slice.as_ptr() as usize);
                         let elem_end = elem_start + elem.len();
                         if elem_start <= cur_start && cur_end <= elem_end {
-                            best_proj_end = Some(pe);
+                            proj_ends.push(pe);
                             cur_start = expr_start;
                             cur_end = pe;
                         } else {
-                            // An enclosing projected tuple discarded our expression.
-                            return None;
+                            // An enclosing projected tuple discarded our expression; preserve
+                            // any inner projection ends already recorded before the discard.
+                            break;
                         }
                     }
                 }
@@ -2107,7 +2162,7 @@ fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize)
             _ => {}
         }
     }
-    best_proj_end
+    proj_ends
 }
 
 fn unwrap_rhs_wrappers_and_refs(mut s: &str) -> (&str, usize) {
@@ -3209,7 +3264,8 @@ fn collect_real_clock_bindings(
             let pos = scan + rel;
             let after_kw = pos + kw.len();
             scan = after_kw;
-            let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+            let left_ok =
+                is_ident_boundary_left(code, pos) && !(pos >= 2 && &bytes[pos - 2..pos] == b"r#");
             let right_ok = after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace();
             if left_ok && right_ok {
                 if scope == RealClockBindingScope::PubConstStatic && !is_pub_before(code, pos) {
@@ -4239,7 +4295,8 @@ fn collect_typed_param_real_clock_vars(
         let pos = scan + rel;
         let after_fn = pos + 2;
         scan = after_fn;
-        let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+        let left_ok =
+            is_ident_boundary_left(code, pos) && !(pos >= 2 && &bytes[pos - 2..pos] == b"r#");
         let right_ok = after_fn < bytes.len() && bytes[after_fn].is_ascii_whitespace();
         if !left_ok || !right_ok {
             continue;
@@ -4801,12 +4858,10 @@ fn scan_rust_source_for_direct_real_clock(
             // `(sink.push(RealClock.now()), 0).1` are caught directly), then fall back to
             // inline tuple field projections (`(RealClock, 0).0.now()`, `((RealClock, 0).0, 1).0.now()`,
             // `Box::new((RealClock, 0)).0.now()`, `return (RealClock, 0).0.now()`).
-            let mut candidate_cursors = [Some(cursor), None];
-            if let Some(proj_end) = check_inline_tuple_projection(code, pos, end) {
-                candidate_cursors[1] = Some(proj_end);
-            }
+            let candidate_cursors =
+                std::iter::once(cursor).chain(check_inline_tuple_projection(code, pos, end));
             let mut recorded_for_match = false;
-            for mut cursor in candidate_cursors.into_iter().flatten() {
+            for mut cursor in candidate_cursors {
                 if recorded_for_match {
                     break;
                 }
@@ -6752,11 +6807,18 @@ fn scan_rust_source_for_instant_now_with_generics(
                                 }
                                 if before_lt == 0 {
                                     true
-                                } else if is_ident_continue(bytes[before_lt - 1]) {
-                                    let mut kw_start = before_lt;
-                                    while kw_start > 0 && is_ident_continue(bytes[kw_start - 1]) {
-                                        kw_start -= 1;
-                                    }
+                                } else if preprocessed[..before_lt]
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(is_ident_continue_char)
+                                {
+                                    let kw_start = preprocessed[..before_lt]
+                                        .char_indices()
+                                        .rev()
+                                        .take_while(|&(_, c)| is_ident_continue_char(c))
+                                        .last()
+                                        .map(|(i, _)| i)
+                                        .unwrap_or(before_lt);
                                     matches!(
                                         &preprocessed[kw_start..before_lt],
                                         "return"
@@ -7734,14 +7796,15 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
         let content = crate::read_regular_to_string_nofollow(&manifest_path)
             .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
         let mut section: Vec<String> = Vec::new();
-        for_each_toml_statement(&content, |_, stmt| {
+        for (_, stmt_owned) in combine_multiline_toml_statements(&content) {
+            let stmt = stmt_owned.as_str();
             if stmt.starts_with('[') && stmt.ends_with(']') {
                 if stmt.starts_with("[[") && stmt.ends_with("]]") {
                     section = vec!["[[".to_string()];
                 } else {
                     section = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
                 }
-                return true;
+                continue;
             }
             let pkg_name = if section.len() == 1 && section[0] == "package" {
                 parse_toml_string_field(stmt, "name")
@@ -7772,10 +7835,9 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
                 if !pkg_name.is_empty() {
                     names.push(pkg_name);
                 }
-                return false;
+                break;
             }
-            true
-        });
+        }
     }
     names.sort();
     names.dedup();
@@ -8828,6 +8890,98 @@ pub(crate) fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
         true
     });
     out
+}
+
+/// Counts net bracket (`[`/`]`) and brace (`{`/`}`) depths outside quoted strings.
+fn toml_delimiter_deltas_outside_strings(s: &str) -> (isize, isize) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut bracket_delta = 0isize;
+    let mut brace_delta = 0isize;
+    while i < len {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                i += 1;
+                while i < len && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            }
+            b'[' => {
+                bracket_delta += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_delta -= 1;
+                i += 1;
+            }
+            b'{' => {
+                brace_delta += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_delta -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (bracket_delta, brace_delta)
+}
+
+/// Combines multi-line TOML array and inline-table (TOML 1.1) statements returned by `decode_toml_statements`.
+pub(crate) fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
+    let raw_stmts = decode_toml_statements(content);
+    let mut stmts: Vec<(usize, String)> = Vec::new();
+    let mut pending_line = 0usize;
+    let mut pending_buf = String::new();
+    let mut open_brackets = 0isize;
+    let mut open_braces = 0isize;
+
+    for (line_no, stmt) in raw_stmts {
+        if open_brackets > 0 || open_braces > 0 {
+            pending_buf.push(' ');
+            pending_buf.push_str(&stmt);
+            let (b_delta, brace_delta) = toml_delimiter_deltas_outside_strings(&stmt);
+            open_brackets += b_delta;
+            open_braces += brace_delta;
+            if open_brackets <= 0 && open_braces <= 0 {
+                stmts.push((pending_line, std::mem::take(&mut pending_buf)));
+                open_brackets = 0;
+                open_braces = 0;
+            }
+        } else {
+            let (b_delta, brace_delta) = toml_delimiter_deltas_outside_strings(&stmt);
+            if (b_delta > 0 || brace_delta > 0) && !(stmt.starts_with('[') && stmt.ends_with(']')) {
+                pending_line = line_no;
+                pending_buf = stmt;
+                open_brackets = b_delta;
+                open_braces = brace_delta;
+            } else {
+                stmts.push((line_no, stmt));
+            }
+        }
+    }
+    if !pending_buf.is_empty() {
+        stmts.push((pending_line, pending_buf));
+    }
+    stmts
 }
 
 /// Lexes Rust source preserving line count and byte offsets:
@@ -11124,7 +11278,7 @@ fn check_tools_workspace_manifest_for_safety_contract(content: &str) -> Vec<Stri
     const ALLOWED_SAFETY_DEPS: &[&str] = &["serde", "serde_json", "thiserror"];
     let mut violations = Vec::new();
     let mut current_section_segs: Vec<String> = Vec::new();
-    for (line_no, line) in decode_toml_statements(content) {
+    for (line_no, line) in combine_multiline_toml_statements(content) {
         if line.starts_with('[') && line.ends_with(']') {
             let section = line[1..line.len() - 1]
                 .trim()
@@ -11192,7 +11346,7 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
     let mut current_section_segs: Vec<String> = Vec::new();
     let mut in_deps_section = false;
 
-    for (line_no, line) in decode_toml_statements(content) {
+    for (line_no, line) in combine_multiline_toml_statements(content) {
         if line.starts_with('[') && line.ends_with(']') {
             let section = line[1..line.len() - 1]
                 .trim()
@@ -13115,11 +13269,17 @@ fn check_validation_gen_zero_diff_with_program(
     }
 
     let tools_manifest = canonical_root.join("tools/Cargo.toml");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| canonical_root.join("target"));
     let output = std::process::Command::new(program)
         .arg("run")
         .arg("--quiet")
         .arg("--locked")
         .arg("--offline")
+        .arg("--target-dir")
+        .arg(&target_dir)
         .arg("--manifest-path")
         .arg(&tools_manifest)
         .arg("-p")
@@ -20637,6 +20797,96 @@ pub fn unicode_method_suffix(rc: RealClock) {
         assert!(
             ok_hits.is_empty(),
             "expected 0 false positives in ok.rs, got: {ok_hits:?}"
+        );
+    }
+
+    #[test]
+    fn round46_nested_tuple_now_arrows_labels_from_pin_raw_unicode_and_multiline_toml() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        for target in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(root.join(target)).expect("mkdir");
+        }
+        let bad_src = r#"
+use ucc_contracts::RealClock;
+pub fn nested_inner_now_kept(c: RealClock) {
+    let _ = ((c, 0).0.now(), 0).0;
+}
+pub fn nested_inner_now_discarded(c: RealClock) {
+    let _ = ((c, 0).0.now(), 0).1;
+}
+pub fn match_fat_arrow_and_gt(flag: bool, deadline: std::time::Instant) -> bool {
+    let _ = match flag {
+        true => (RealClock, 0).0.now(),
+        false => deadline,
+    };
+    deadline > (RealClock, 0).0.now()
+}
+pub fn from_pin_and_raw_ctor() {
+    let _ = Box::from((RealClock, 0)).0.now();
+    let _ = Box::pin((RealClock, 0)).0.now();
+    let _ = std::sync::Arc::from((RealClock, 0)).0.now();
+    let _ = Box::r#new((RealClock, 0)).0.now();
+}
+pub fn labeled_break_tuple() -> std::time::Instant {
+    'blk: {
+        break 'blk (RealClock, 0).0.now();
+    }
+}
+"#;
+        let ok_src = r#"
+struct Mock_α<T>(core::marker::PhantomData<T>);
+impl<T> Mock_α<T> { fn now() -> u64 { 0 } }
+pub fn unicode_generic_benign() -> u64 {
+    <Mock_α<std::time::Instant>>::now()
+}
+pub fn outer_discard_benign(mock: MockClock) {
+    let _ = ((RealClock, 0).0, mock).1.now();
+}
+"#;
+        fs::write(root.join("crates/ucc-hardware/src/bad.rs"), bad_src).expect("write bad");
+        fs::write(root.join("crates/ucc-hardware/src/ok.rs"), ok_src).expect("write ok");
+
+        let report = check_clock_hygiene(root);
+        assert!(!report.passed, "expected violations in bad.rs");
+        assert!(
+            report.error.is_none(),
+            "unexpected error: {:?}",
+            report.error
+        );
+        let bad_hits: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|v| v.file.ends_with("bad.rs"))
+            .collect();
+        let ok_hits: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|v| v.file.ends_with("ok.rs"))
+            .collect();
+        assert_eq!(
+            bad_hits.len(),
+            9,
+            "expected all 9 Round 46 bad.rs violations, got: {bad_hits:?}"
+        );
+        assert!(
+            ok_hits.is_empty(),
+            "expected 0 false positives in ok.rs, got: {ok_hits:?}"
+        );
+
+        // R3-46-P2-1: multiline TOML 1.1 inline table in tools/Cargo.toml & safety-contract manifest
+        let bad_ws_toml = "[workspace.dependencies]\nserde = {\n    path = \"ucc-spec-gen\"\n}\n";
+        let ws_hits = check_tools_workspace_manifest_for_safety_contract(bad_ws_toml);
+        assert_eq!(
+            ws_hits.len(),
+            1,
+            "multiline inline workspace dependency redirect must be caught, got: {ws_hits:?}"
+        );
+        let ok_sc_toml = "[package]\nname = \"ucc-safety-contract\"\n[dependencies]\nserde = {\n    workspace = true\n}\n";
+        let sc_hits = check_safety_contract_manifest_content(ok_sc_toml);
+        assert!(
+            sc_hits.is_empty(),
+            "valid multiline allowlisted workspace dep must not FP, got: {sc_hits:?}"
         );
     }
 }

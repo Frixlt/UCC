@@ -692,11 +692,23 @@ pub fn parse_import_offline_args(args: &[String]) -> Result<ImportOfflineArgs, S
     let mut tcc_archive = None;
     let mut brightness = None;
 
+    let require_non_empty = |raw: &str, label: &str| -> Result<PathBuf, String> {
+        if raw.is_empty() {
+            return Err(format!("{label} must not be empty"));
+        }
+        Ok(PathBuf::from(raw))
+    };
+
     let mut after_double_dash = false;
     let mut i = 0;
     while i < args.len() {
         if after_double_dash {
-            positional.push(PathBuf::from(&args[i]));
+            let label = if positional.is_empty() {
+                "<data-dir>"
+            } else {
+                "<output-dir>"
+            };
+            positional.push(require_non_empty(&args[i], label)?);
             i += 1;
             continue;
         }
@@ -709,36 +721,32 @@ pub fn parse_import_offline_args(args: &[String]) -> Result<ImportOfflineArgs, S
                     return Err("Duplicate --capabilities flag".to_string());
                 }
                 i += 1;
-                capabilities = Some(PathBuf::from(
-                    args.get(i).ok_or("--capabilities requires a path")?,
-                ));
+                let raw = args.get(i).ok_or("--capabilities requires a path")?;
+                capabilities = Some(require_non_empty(raw, "--capabilities")?);
             }
             "--settings" => {
                 if settings.is_some() {
                     return Err("Duplicate --settings flag".to_string());
                 }
                 i += 1;
-                settings = Some(PathBuf::from(
-                    args.get(i).ok_or("--settings requires a path")?,
-                ));
+                let raw = args.get(i).ok_or("--settings requires a path")?;
+                settings = Some(require_non_empty(raw, "--settings")?);
             }
             "--tcc-dir" => {
                 if tcc_dir.is_some() {
                     return Err("Duplicate --tcc-dir flag".to_string());
                 }
                 i += 1;
-                tcc_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--tcc-dir requires a path")?,
-                ));
+                let raw = args.get(i).ok_or("--tcc-dir requires a path")?;
+                tcc_dir = Some(require_non_empty(raw, "--tcc-dir")?);
             }
             "--tcc-archive" => {
                 if tcc_archive.is_some() {
                     return Err("Duplicate --tcc-archive flag".to_string());
                 }
                 i += 1;
-                tcc_archive = Some(PathBuf::from(
-                    args.get(i).ok_or("--tcc-archive requires a path")?,
-                ));
+                let raw = args.get(i).ok_or("--tcc-archive requires a path")?;
+                tcc_archive = Some(require_non_empty(raw, "--tcc-archive")?);
             }
             "--brightness" => {
                 if brightness.is_some() {
@@ -754,7 +762,14 @@ pub fn parse_import_offline_args(args: &[String]) -> Result<ImportOfflineArgs, S
             other if other.starts_with('-') => {
                 return Err(format!("Unknown import-offline flag: {other}"));
             }
-            other => positional.push(PathBuf::from(other)),
+            other => {
+                let label = if positional.is_empty() {
+                    "<data-dir>"
+                } else {
+                    "<output-dir>"
+                };
+                positional.push(require_non_empty(other, label)?);
+            }
         }
         i += 1;
     }
@@ -4556,5 +4571,36 @@ mod tests {
             err.contains("Invalid SBOM component purl"),
             "expected invalid purl error, got: {err}"
         );
+    }
+
+    #[test]
+    fn round46_parse_import_offline_args_rejects_empty_paths() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["", "out", "--capabilities", "caps.json"], "<data-dir>"),
+            (&["in", "", "--capabilities", "caps.json"], "<output-dir>"),
+            (&["--", "", "out"], "<data-dir>"),
+            (&["in", "out", "--capabilities", ""], "--capabilities"),
+            (
+                &["in", "out", "--capabilities", "c.json", "--settings", ""],
+                "--settings",
+            ),
+            (
+                &["in", "out", "--capabilities", "c.json", "--tcc-dir", ""],
+                "--tcc-dir",
+            ),
+            (
+                &["in", "out", "--capabilities", "c.json", "--tcc-archive", ""],
+                "--tcc-archive",
+            ),
+        ];
+        for (argv, expected_label) in cases {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            let err = parse_import_offline_args(&owned)
+                .expect_err(&format!("expected empty path error for {argv:?}"));
+            assert!(
+                err.contains(expected_label) && err.contains("must not be empty"),
+                "unexpected error for {argv:?}: {err}"
+            );
+        }
     }
 }
