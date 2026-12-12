@@ -1373,7 +1373,7 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
                     .is_some_and(bool_safety_switch_disabled)
                 || obj
                     .get("enableWaterCooler")
-                    .is_some_and(bool_safety_switch_disabled)
+                    .is_some_and(|v| !matches!(v, Value::Bool(true)))
                 || obj
                     .get("manualFanSpeed")
                     .is_some_and(manual_fan_speed_requires_manage_hardware)

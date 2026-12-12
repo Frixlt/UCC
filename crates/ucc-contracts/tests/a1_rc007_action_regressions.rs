@@ -459,34 +459,54 @@ fn r1_f1_enable_water_cooler_false_escalates_to_manage_hardware() {
         PrivilegeLevel::ManageHardware
     );
 
-    // Malformed non-boolean, non-null values fail closed to ManageHardware.
-    for bad in [json!("true"), json!("false"), json!(0), json!(1), json!({})] {
+    // Null (deserializes to false via deserialize_null_default in ucc-core) and malformed
+    // non-boolean values must fail closed to ManageHardware (R6-F1).
+    for bad in [
+        json!(null),
+        json!("true"),
+        json!("false"),
+        json!(0),
+        json!(1),
+        json!({}),
+    ] {
         assert!(
             fan_profile_requires_manage_hardware(&json!({"enableWaterCooler": bad}).to_string()),
-            "malformed enableWaterCooler={bad} must fail closed"
+            "enableWaterCooler={bad} must escalate to ManageHardware"
         );
-    }
-
-    // enableWaterCooler: true and null remain Control.
-    for safe in [json!(true), json!(null)] {
-        let safe_fan = json!({
-            "useControl": true,
-            "autoControlWC": true,
-            "enableWaterCooler": safe
-        });
-        assert!(
-            !fan_profile_requires_manage_hardware(&safe_fan.to_string()),
-            "enableWaterCooler={safe} must remain Control"
-        );
-        let safe_profile = json!({
-            "id": "wc-ok",
-            "name": "WC OK",
-            "fan": safe_fan
+        let bad_profile = json!({
+            "id": "wc-bad",
+            "name": "WC Bad",
+            "fan": {
+                "useControl": true,
+                "autoControlWC": true,
+                "enableWaterCooler": bad
+            }
         })
         .to_string();
         assert!(
-            !profile_requires_manage_hardware(&safe_profile),
-            "profile with enableWaterCooler={safe} must remain Control"
+            profile_requires_manage_hardware(&bad_profile),
+            "profile with enableWaterCooler={bad} must escalate to ManageHardware"
         );
     }
+
+    // Only explicit enableWaterCooler: true remains Control.
+    let safe_fan = json!({
+        "useControl": true,
+        "autoControlWC": true,
+        "enableWaterCooler": true
+    });
+    assert!(
+        !fan_profile_requires_manage_hardware(&safe_fan.to_string()),
+        "enableWaterCooler=true must remain Control"
+    );
+    let safe_profile = json!({
+        "id": "wc-ok",
+        "name": "WC OK",
+        "fan": safe_fan
+    })
+    .to_string();
+    assert!(
+        !profile_requires_manage_hardware(&safe_profile),
+        "profile with enableWaterCooler=true must remain Control"
+    );
 }
