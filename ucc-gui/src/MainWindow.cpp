@@ -4613,6 +4613,13 @@ void MainWindow::onProfileComboRenamed()
   }
   obj["name"] = newName;
 
+  {
+    const QSignalBlocker blocker( m_profileCombo );
+    m_profileCombo->setEditText( newName );
+    if ( auto *le = m_profileCombo->lineEdit() )
+      le->setModified( false );
+  }
+
   const quint64 saveGen = m_saveOp.begin();
   updateButtonStates();
 
@@ -4631,8 +4638,13 @@ void MainWindow::onProfileComboRenamed()
       }
       if ( m_profileCombo ) {
         int newIdx = m_profileCombo->findData( profileId );
-        if ( newIdx != -1 && m_profileCombo->currentData().toString() == profileId )
+        if ( newIdx != -1 && m_profileCombo->currentData().toString() == profileId ) {
+          const QSignalBlocker blocker( m_profileCombo );
           m_profileCombo->setCurrentIndex( newIdx );
+          m_profileCombo->setEditText( newName );
+          if ( auto *le = m_profileCombo->lineEdit() )
+            le->setModified( false );
+        }
       }
       statusBar()->showMessage( QString("Profile renamed from '%1' to '%2'").arg( oldName, newName ) );
     } );
