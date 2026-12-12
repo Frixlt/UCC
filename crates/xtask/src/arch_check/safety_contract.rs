@@ -19,6 +19,8 @@ use super::{
     SAFETY_CONTRACT_MANIFEST_REL_PATH, SAFETY_CONTRACT_SRC_REL_PATH,
 };
 
+const ALLOWED_SAFETY_CONTRACT_DEPS: &[&str] = &["serde", "serde_json", "thiserror"];
+
 pub(super) fn collect_contract_rs_files(
     repo_root: &Path,
 ) -> Result<Vec<std::path::PathBuf>, String> {
@@ -46,7 +48,10 @@ fn is_forbidden_dep(name: &str) -> bool {
         .any(|f| norm.eq_ignore_ascii_case(f))
 }
 
-/// Scans `tools/ucc-safety-contract/Cargo.toml` content for forbidden dependencies.
+fn is_allowed_safety_contract_dep(name: &str) -> bool {
+    ALLOWED_SAFETY_CONTRACT_DEPS.contains(&name.trim())
+}
+
 fn is_dep_section(s: &str) -> bool {
     matches!(
         s,
@@ -54,13 +59,71 @@ fn is_dep_section(s: &str) -> bool {
     )
 }
 
-/// Scans `tools/ucc-safety-contract/Cargo.toml` content for forbidden dependencies.
+fn extract_dep_from_segs(segs: &[String]) -> Option<(&str, &[String])> {
+    let idx = segs.iter().position(|s| is_dep_section(s))?;
+    let dep = segs.get(idx + 1)?.as_str();
+    Some((dep, &segs[idx + 2..]))
+}
+
+fn rhs_has_redirect_key(rhs: &str) -> bool {
+    let trimmed = rhs.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let inner = trimmed.trim_start_matches('{').trim_end_matches('}');
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut entries = Vec::new();
+    for (i, ch) in inner.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                entries.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&inner[start..]);
+    entries.into_iter().any(|entry| {
+        split_once_outside_quotes(entry, '=').is_some_and(|(k, _)| {
+            split_toml_key_segments(k)
+                .first()
+                .is_some_and(|seg| matches!(seg.as_str(), "path" | "git" | "package"))
+        })
+    })
+}
+
+/// Scans `tools/ucc-safety-contract/Cargo.toml` content for non-allowlisted or
+/// redirected dependencies, custom build scripts, and custom target paths.
 pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
-    let (mut violations, mut in_deps) = (Vec::new(), false);
+    let (mut violations, mut section_segs) = (Vec::new(), Vec::new());
     for (line_no, stmt) in combine_multiline_toml_statements(content) {
         if stmt.starts_with('[') && stmt.ends_with(']') {
-            let segs = split_toml_key_segments(stmt.trim_matches(|c| c == '[' || c == ']'));
-            if segs
+            section_segs = split_toml_key_segments(stmt.trim_matches(|c| c == '[' || c == ']'));
+            if section_segs
                 .first()
                 .is_some_and(|s| matches!(s.as_str(), "patch" | "replace"))
             {
@@ -68,20 +131,59 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
                     "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: forbidden `{stmt}` section"
                 ));
             }
-            in_deps = segs.iter().any(|s| is_dep_section(s));
-            if in_deps && segs.iter().any(|s| is_forbidden_dep(s)) {
-                violations.push(format!(
-                    "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: forbidden dependency table `{stmt}`"
-                ));
+            if let Some((dep, _)) = extract_dep_from_segs(&section_segs) {
+                if !is_allowed_safety_contract_dep(dep) {
+                    violations.push(format!(
+                        "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: non-allowlisted dependency `{dep}` in `{stmt}`"
+                    ));
+                }
             }
             continue;
         }
         if let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') {
-            let segs = split_toml_key_segments(lhs);
-            if in_deps || segs.iter().any(|s| is_dep_section(s)) {
-                if let Some(bad) = segs.iter().find(|s| is_forbidden_dep(s)) {
+            let mut full_segs = section_segs.clone();
+            full_segs.extend(split_toml_key_segments(lhs));
+            if full_segs
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "patch" | "replace"))
+            {
+                violations.push(format!(
+                    "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: forbidden patch/replace entry `{stmt}`"
+                ));
+                continue;
+            }
+            if full_segs.len() == 2 && full_segs[0] == "package" && full_segs[1] == "build" {
+                if rhs.trim() != "false" {
                     violations.push(format!(
-                        "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: forbidden dependency `{bad}`"
+                        "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: custom `package.build` script is forbidden (`{stmt}`)"
+                    ));
+                }
+                continue;
+            }
+            if full_segs.len() == 2
+                && matches!(
+                    full_segs[0].as_str(),
+                    "lib" | "bin" | "test" | "example" | "bench"
+                )
+                && full_segs[1] == "path"
+            {
+                violations.push(format!(
+                    "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: custom target `path` is forbidden (`{stmt}`)"
+                ));
+                continue;
+            }
+            if let Some((dep, rest)) = extract_dep_from_segs(&full_segs) {
+                if !is_allowed_safety_contract_dep(dep) {
+                    violations.push(format!(
+                        "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: non-allowlisted dependency `{dep}`"
+                    ));
+                }
+                let redirect_key = rest
+                    .first()
+                    .is_some_and(|k| matches!(k.as_str(), "path" | "git" | "package"));
+                if redirect_key || rhs_has_redirect_key(rhs) {
+                    violations.push(format!(
+                        "{SAFETY_CONTRACT_MANIFEST_REL_PATH}:{line_no}: dependency `{dep}` must not redirect via path/git/package"
                     ));
                 }
                 let rhs_low = rhs.to_ascii_lowercase();
@@ -100,11 +202,11 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
 }
 
 fn check_tools_workspace_manifest_for_safety_contract(content: &str) -> Vec<String> {
-    let (mut violations, mut in_ws_deps) = (Vec::new(), false);
+    let (mut violations, mut section_segs) = (Vec::new(), Vec::new());
     for (line_no, stmt) in combine_multiline_toml_statements(content) {
         if stmt.starts_with('[') && stmt.ends_with(']') {
-            let segs = split_toml_key_segments(stmt.trim_matches(|c| c == '[' || c == ']'));
-            if segs
+            section_segs = split_toml_key_segments(stmt.trim_matches(|c| c == '[' || c == ']'));
+            if section_segs
                 .first()
                 .is_some_and(|s| matches!(s.as_str(), "patch" | "replace"))
             {
@@ -112,24 +214,33 @@ fn check_tools_workspace_manifest_for_safety_contract(content: &str) -> Vec<Stri
                     "tools/Cargo.toml:{line_no}: forbidden `{stmt}` override affects safety-contract"
                 ));
             }
-            in_ws_deps = segs.len() >= 2 && segs[0] == "workspace" && segs[1] == "dependencies";
             continue;
         }
-        if in_ws_deps {
-            if let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') {
-                let segs = split_toml_key_segments(lhs);
-                let dep = segs.first().map(String::as_str).unwrap_or("");
-                if matches!(dep, "serde" | "serde_json" | "thiserror") {
-                    let rhs_low = rhs.to_ascii_lowercase();
-                    if (rhs_low.contains("path")
-                        || rhs_low.contains("git")
-                        || rhs_low.contains("package"))
-                        && rhs_low.contains('=')
-                    {
-                        violations.push(format!(
-                            "tools/Cargo.toml:{line_no}: workspace dependency `{dep}` must not redirect via path/git/package"
-                        ));
-                    }
+        if let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') {
+            let mut full_segs = section_segs.clone();
+            full_segs.extend(split_toml_key_segments(lhs));
+            if full_segs
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "patch" | "replace"))
+            {
+                violations.push(format!(
+                    "tools/Cargo.toml:{line_no}: forbidden `{stmt}` override affects safety-contract"
+                ));
+                continue;
+            }
+            if full_segs.len() >= 3
+                && full_segs[0] == "workspace"
+                && full_segs[1] == "dependencies"
+                && is_allowed_safety_contract_dep(&full_segs[2])
+            {
+                let dep = &full_segs[2];
+                let redirect_key = full_segs
+                    .get(3)
+                    .is_some_and(|k| matches!(k.as_str(), "path" | "git" | "package"));
+                if redirect_key || rhs_has_redirect_key(rhs) {
+                    violations.push(format!(
+                        "tools/Cargo.toml:{line_no}: workspace dependency `{dep}` must not redirect via path/git/package"
+                    ));
                 }
             }
         }
@@ -251,25 +362,27 @@ impl IsolationVisitor<'_> {
             }
             UseTree::Name(n) => {
                 prefix.push(n.ident.to_string());
-                self.check_segments(prefix, line);
+                self.check_segments(prefix, line, true);
                 prefix.pop();
             }
             UseTree::Rename(r) => {
                 prefix.push(r.ident.to_string());
-                self.check_segments(prefix, line);
+                self.check_segments(prefix, line, true);
                 prefix.pop();
             }
-            UseTree::Glob(_) => self.check_segments(prefix, line),
+            UseTree::Glob(_) => self.check_segments(prefix, line, true),
         }
     }
 
-    fn check_segments(&mut self, segs: &[String], line: usize) {
-        for s in segs {
-            if is_forbidden_dep(s) || s.eq_ignore_ascii_case("FirmwareDisassembly") {
-                self.violations.push(format!(
-                    "{}:{line}: forbidden safety-contract reference `{s}`",
-                    self.rel
-                ));
+    fn check_segments(&mut self, segs: &[String], line: usize, check_idents: bool) {
+        if check_idents {
+            for s in segs {
+                if is_forbidden_dep(s) || s.eq_ignore_ascii_case("FirmwareDisassembly") {
+                    self.violations.push(format!(
+                        "{}:{line}: forbidden safety-contract reference `{s}`",
+                        self.rel
+                    ));
+                }
             }
         }
         if segs.len() >= 2 && segs[0] == "std" && segs[1] == "fs" {
@@ -277,6 +390,47 @@ impl IsolationVisitor<'_> {
                 "{}:{line}: forbidden `std::fs` access in safety-contract source",
                 self.rel
             ));
+        }
+    }
+
+    fn scan_macro_tokens(&mut self, ts: proc_macro2::TokenStream) {
+        let tokens: Vec<proc_macro2::TokenTree> = ts.into_iter().collect();
+        for (i, tt) in tokens.iter().enumerate() {
+            match tt {
+                proc_macro2::TokenTree::Group(g) => self.scan_macro_tokens(g.stream()),
+                proc_macro2::TokenTree::Ident(id) => {
+                    let id_str = id.to_string();
+                    let line = id.span().start().line;
+                    if is_forbidden_dep(&id_str)
+                        || id_str.eq_ignore_ascii_case("FirmwareDisassembly")
+                    {
+                        self.violations.push(format!(
+                            "{}:{line}: forbidden safety-contract identifier `{id_str}` in macro",
+                            self.rel
+                        ));
+                    }
+                    if id_str == "std"
+                        && matches!(
+                            tokens.get(i + 1),
+                            Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                        )
+                        && matches!(
+                            tokens.get(i + 2),
+                            Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                        )
+                        && matches!(
+                            tokens.get(i + 3),
+                            Some(proc_macro2::TokenTree::Ident(next)) if next == "fs"
+                        )
+                    {
+                        self.violations.push(format!(
+                            "{}:{line}: forbidden `std::fs` access in macro",
+                            self.rel
+                        ));
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -339,12 +493,24 @@ impl<'ast> Visit<'ast> for IsolationVisitor<'_> {
                 mac.span().start().line
             ));
         }
+        self.scan_macro_tokens(mac.tokens.clone());
         visit::visit_macro(self, mac);
+    }
+
+    fn visit_ident(&mut self, id: &'ast proc_macro2::Ident) {
+        let id_str = id.to_string();
+        if is_forbidden_dep(&id_str) || id_str.eq_ignore_ascii_case("FirmwareDisassembly") {
+            self.violations.push(format!(
+                "{}:{}: forbidden safety-contract reference `{id_str}`",
+                self.rel,
+                id.span().start().line
+            ));
+        }
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
         let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-        self.check_segments(&segs, path.span().start().line);
+        self.check_segments(&segs, path.span().start().line, false);
         visit::visit_path(self, path);
     }
 }

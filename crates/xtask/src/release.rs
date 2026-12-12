@@ -169,9 +169,11 @@ pub fn validate_bash_syntax(content: &str, label: &str) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("Failed spawning `bash -n` for {label}: {e}")),
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(content.as_bytes());
-    }
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(content.as_bytes())
+    } else {
+        Ok(())
+    };
     let output = child
         .wait_with_output()
         .map_err(|e| format!("Failed waiting for `bash -n` on {label}: {e}"))?;
@@ -182,6 +184,7 @@ pub fn validate_bash_syntax(content: &str, label: &str) -> Result<(), String> {
             stderr.trim()
         ));
     }
+    write_res.map_err(|e| format!("Failed writing to `bash -n` stdin for {label}: {e}"))?;
     Ok(())
 }
 
@@ -214,7 +217,13 @@ pub fn strip_bash_comment(line: &str) -> &str {
         match b {
             b'\'' => in_sq = true,
             b'"' => in_dq = true,
-            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+            b'#' if i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\r' | b'(' | b')' | b';' | b'&' | b'|' | b'<' | b'>'
+                )
+                || (bytes[i - 1] == b'{' && (i < 2 || bytes[i - 2] != b'$')) =>
+            {
                 return &line[..i];
             }
             _ => {}
@@ -276,6 +285,60 @@ fn find_close_paren(s: &str) -> Option<usize> {
     None
 }
 
+/// Returns `true` if `slice` expands Bash variable `var` as `$var` or `${var...}` outside
+/// single-quoted strings and backslash escapes.
+fn bash_slice_expands_var(slice: &str, var: &str) -> bool {
+    let bytes = slice.as_bytes();
+    let var_bytes = var.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = !in_dq;
+            i += 1;
+            continue;
+        }
+        if !in_dq && b == b'\'' {
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if b == b'$' {
+            let after_dollar = &bytes[i + 1..];
+            if after_dollar.starts_with(var_bytes) {
+                let next = after_dollar.get(var_bytes.len()).copied();
+                if !next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                    return true;
+                }
+            } else if let Some(after_brace) = after_dollar.strip_prefix(b"{") {
+                if after_brace.starts_with(var_bytes)
+                    && matches!(
+                        after_brace.get(var_bytes.len()).copied(),
+                        Some(b'}' | b':' | b'-' | b'+' | b'?' | b'=')
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Rewrites the release tarball SHA-256 checksum inside `PKGBUILD` content.
 ///
 /// Supports our explicit top-level `_release_sha256='...'` variable (referenced by
@@ -313,18 +376,23 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             var_indices.push(idx);
         }
         if let Some(after_open) = trimmed.strip_prefix("sha256sums=(") {
-            in_sha_array = true;
-            if after_open.contains("$_release_sha256") || after_open.contains("${_release_sha256") {
+            let (slice, closed) = match find_close_paren(after_open) {
+                Some(close_pos) => (&after_open[..close_pos], true),
+                None => (after_open, false),
+            };
+            if bash_slice_expands_var(slice, "_release_sha256") {
                 sha_refs_var = true;
             }
-            if find_close_paren(after_open).is_some() {
-                in_sha_array = false;
-            }
+            in_sha_array = !closed;
         } else if in_sha_array {
-            if code.contains("$_release_sha256") || code.contains("${_release_sha256") {
+            let (slice, closed) = match find_close_paren(code) {
+                Some(close_pos) => (&code[..close_pos], true),
+                None => (code, false),
+            };
+            if bash_slice_expands_var(slice, "_release_sha256") {
                 sha_refs_var = true;
             }
-            if find_close_paren(code).is_some() {
+            if closed {
                 in_sha_array = false;
             }
         }
@@ -656,5 +724,39 @@ fi
 
         assert!(validate_bash_syntax("pkgver=1.2.0\n", "test").is_ok());
         assert!(validate_bash_syntax("if then fi\n", "test").is_err());
+    }
+
+    #[test]
+    fn strip_bash_comment_handles_word_delimiters_and_preserves_param_len() {
+        assert_eq!(strip_bash_comment("sha256sums=(# comment"), "sha256sums=(");
+        assert_eq!(strip_bash_comment("build() {# comment"), "build() {");
+        assert!(is_top_level_func_start("build() {# comment"));
+        assert_eq!(strip_bash_comment("echo ${#var} # tail"), "echo ${#var} ");
+        assert_eq!(strip_bash_comment("echo ${#var}"), "echo ${#var}");
+
+        let pk = "pkgver=1.2.0\nbuild() { # comment\n  _release_sha256='ignored'\n}\nsha256sums=(# comment\n 'SKIP'\n)\n";
+        let out = rewrite_pkgbuild_sha256(pk, SAMPLE_HASH_A).expect("comment after (");
+        assert!(out.contains(&format!(" '{SAMPLE_HASH_A}'\n")));
+        assert!(out.contains("sha256sums=(# comment\n"));
+    }
+
+    #[test]
+    fn rewrite_pkgbuild_pass1_requires_real_var_expansion_inside_sha256sums() {
+        // Single-quoted literal '$_release_sha256' does not expand the variable.
+        let pk_sq = "_release_sha256='SKIP'\nsha256sums=('$_release_sha256')\n";
+        assert!(rewrite_pkgbuild_sha256(pk_sq, SAMPLE_HASH_A).is_err());
+
+        // Longer variable name prefix "$_release_sha256_alt" is a different variable.
+        let pk_prefix = "_release_sha256='SKIP'\nsha256sums=(\"$_release_sha256_alt\")\n";
+        assert!(rewrite_pkgbuild_sha256(pk_prefix, SAMPLE_HASH_A).is_err());
+
+        // Expansion after closing `)` on the same line is outside sha256sums=(...).
+        let pk_after = "_release_sha256='SKIP'\nsha256sums=('SKIP'); echo \"$_release_sha256\"\n";
+        assert!(rewrite_pkgbuild_sha256(pk_after, SAMPLE_HASH_A).is_err());
+
+        // Real braced expansion inside sha256sums=(...) is accepted.
+        let pk_ok = "_release_sha256='SKIP'\nsha256sums=(\"${_release_sha256}\")\n";
+        let out = rewrite_pkgbuild_sha256(pk_ok, SAMPLE_HASH_A).expect("real braced expansion");
+        assert!(out.contains(&format!("_release_sha256='{SAMPLE_HASH_A}'")));
     }
 }

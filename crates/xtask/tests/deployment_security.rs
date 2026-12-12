@@ -2715,13 +2715,25 @@ fn r16_maintenance_prepare_deployment_uses_ucc_rusted_and_install_runtime() {
     );
 
     let maint_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/maintenance.rs");
-    let source = filter_slash_comment_lines(
-        &fs::read_to_string(&maint_path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", maint_path.display())),
-    );
+    let raw = fs::read_to_string(&maint_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", maint_path.display()));
+    // Exclude `#[cfg(test)]` items and inspect only the production `prepare_deployment` body
+    // so a substring inside unit tests or comments cannot produce a false PASS.
+    let prod_slice = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+    let fn_start = prod_slice
+        .find("pub fn prepare_deployment(")
+        .expect("R16: maintenance.rs must define `pub fn prepare_deployment` outside #[cfg(test)]");
+    let after_sig = &prod_slice[fn_start..];
+    let fn_end = after_sig[1..]
+        .find("\npub fn ")
+        .or_else(|| after_sig[1..].find("\nfn "))
+        .map(|idx| idx + 1)
+        .unwrap_or(after_sig.len());
+    let prepare_fn_source = filter_slash_comment_lines(&after_sig[..fn_end]);
     assert!(
-        source.contains("install-runtime") || source.contains("install_runtime"),
-        "R16: maintenance.rs deployment staging must invoke install-runtime for Rust binaries"
+        prepare_fn_source.contains("install-runtime")
+            || prepare_fn_source.contains("install_runtime"),
+        "R16: maintenance.rs prepare_deployment() must invoke install-runtime for Rust binaries"
     );
 }
 

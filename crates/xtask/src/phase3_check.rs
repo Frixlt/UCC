@@ -51,7 +51,9 @@ pub struct Phase3CheckReport {
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    collect_all_rs_files(dir, None, out)
+    collect_all_rs_files(dir, None, out)?;
+    out.sort();
+    Ok(())
 }
 
 const MAX_TOOLS_DIR_DEPTH: usize = 64;
@@ -426,6 +428,10 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
     let mut i = 0usize;
 
     while i < len {
+        if let Some(next) = skip_rust_string_or_char(bytes, i) {
+            i = next;
+            continue;
+        }
         if is_ident_start(bytes[i]) {
             let start = i;
             let Some((ident, end)) = read_ident(bytes, start) else {
@@ -450,6 +456,10 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                 let mut brace = 0usize;
                 let mut eq_pos = None;
                 while j < len {
+                    if let Some(next) = skip_rust_string_or_char(bytes, j) {
+                        j = next;
+                        continue;
+                    }
                     let b = bytes[j];
                     if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
                         j += 2;
@@ -488,6 +498,10 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                 let mut r_brace = 0usize;
                 let mut semi_pos = None;
                 while k < len {
+                    if let Some(next) = skip_rust_string_or_char(bytes, k) {
+                        k = next;
+                        continue;
+                    }
                     let b = bytes[k];
                     if b == b'-' && k + 1 < len && bytes[k + 1] == b'>' {
                         k += 2;
@@ -539,6 +553,10 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                     let mut g_bracket = 0usize;
                     let mut g_brace = 0usize;
                     while j < len {
+                        if let Some(next) = skip_rust_string_or_char(bytes, j) {
+                            j = next;
+                            continue;
+                        }
                         let b = bytes[j];
                         if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
                             j += 2;
@@ -579,6 +597,10 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                     let mut close_p = None;
                     let mut k = open_p;
                     while k < len {
+                        if let Some(next) = skip_rust_string_or_char(bytes, k) {
+                            k = next;
+                            continue;
+                        }
                         match bytes[k] {
                             b'(' => pd += 1,
                             b')' => {
@@ -622,6 +644,10 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                 let mut brace = 0usize;
                 let mut semi_pos = None;
                 while j < len {
+                    if let Some(next) = skip_rust_string_or_char(bytes, j) {
+                        j = next;
+                        continue;
+                    }
                     match bytes[j] {
                         b'{' => brace += 1,
                         b'}' => {
@@ -699,6 +725,10 @@ fn strip_leading_attributes(mut s: &str) -> &str {
                 let mut depth = 1usize;
                 j += 1;
                 while j < bytes.len() && depth > 0 {
+                    if let Some(next) = skip_rust_string_or_char(bytes, j) {
+                        j = next;
+                        continue;
+                    }
                     match bytes[j] {
                         b'[' => depth += 1,
                         b']' => depth -= 1,
@@ -729,6 +759,10 @@ fn split_top_level_fields(body: &str) -> Vec<&str> {
     let mut brace = 0usize;
 
     while i < len {
+        if let Some(next) = skip_rust_string_or_char(bytes, i) {
+            i = next;
+            continue;
+        }
         let b = bytes[i];
         if b == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
             i += 2;
@@ -790,6 +824,10 @@ fn find_field_colon(field: &str) -> Option<usize> {
     let mut brace = 0usize;
 
     while i < len {
+        if let Some(next) = skip_rust_string_or_char(bytes, i) {
+            i = next;
+            continue;
+        }
         let b = bytes[i];
         if b == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
             i += 2;
@@ -879,6 +917,10 @@ fn check_uccd_facade_struct_with_aliases(
     let mut i = 0usize;
     let mut body_spans: Vec<(usize, usize, usize, bool)> = Vec::new();
     while i < len {
+        if let Some(next) = skip_rust_string_or_char(bytes, i) {
+            i = next;
+            continue;
+        }
         if is_ident_start(bytes[i]) {
             let start = i;
             let Some((ident, end)) = read_ident(bytes, start) else {
@@ -907,6 +949,10 @@ fn check_uccd_facade_struct_with_aliases(
             let mut open_brace = None;
             let mut open_tuple_paren = None;
             while j < len {
+                if let Some(next) = skip_rust_string_or_char(bytes, j) {
+                    j = next;
+                    continue;
+                }
                 let b = bytes[j];
                 if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
                     j += 2;
@@ -956,6 +1002,10 @@ fn check_uccd_facade_struct_with_aliases(
                 let mut depth = 1usize;
                 let mut close_brace = None;
                 while k < len {
+                    if let Some(next) = skip_rust_string_or_char(bytes, k) {
+                        k = next;
+                        continue;
+                    }
                     match bytes[k] {
                         b'{' => depth += 1,
                         b'}' => {
@@ -978,6 +1028,10 @@ fn check_uccd_facade_struct_with_aliases(
                 let mut depth = 1usize;
                 let mut close_paren = None;
                 while k < len {
+                    if let Some(next) = skip_rust_string_or_char(bytes, k) {
+                        k = next;
+                        continue;
+                    }
                     match bytes[k] {
                         b'(' => depth += 1,
                         b')' => {
@@ -1542,6 +1596,10 @@ fn has_forbid_unsafe_code(cleaned: &str) -> bool {
         let mut j = after_bang + 1;
         let mut close = None;
         while j < len {
+            if let Some(next) = skip_rust_string_or_char(bytes, j) {
+                j = next;
+                continue;
+            }
             match bytes[j] {
                 b'[' => depth += 1,
                 b']' => {
@@ -1620,6 +1678,10 @@ fn scan_tools_hygiene_tokens(cleaned: &str) -> (bool, bool) {
     let mut attr_bracket_depth = 0usize;
 
     while i < len {
+        if let Some(next) = skip_rust_string_or_char(bytes, i) {
+            i = next;
+            continue;
+        }
         if attr_bracket_depth == 0 && bytes[i] == b'#' {
             let mut k = skip_ws(bytes, i + 1);
             if k < len && bytes[k] == b'!' {
@@ -1664,6 +1726,10 @@ fn scan_tools_hygiene_tokens(cleaned: &str) -> (bool, bool) {
                                 let mut k = p_open + 1;
                                 let mut close = len;
                                 while k < len {
+                                    if let Some(next) = skip_rust_string_or_char(bytes, k) {
+                                        k = next;
+                                        continue;
+                                    }
                                     match bytes[k] {
                                         b'(' => depth += 1,
                                         b')' => {
@@ -2737,7 +2803,7 @@ fn check_tools_workspace_cargo_toml(
     let mut clippy_style_prio: i64 = 0;
     let mut members = Vec::new();
     let mut has_root_package = false;
-    for (_, stmt) in combine_multiline_toml_statements(&content) {
+    for (line_no, stmt) in combine_multiline_toml_statements(&content) {
         if stmt.starts_with('[') && stmt.ends_with(']') {
             if stmt.starts_with("[[") && stmt.ends_with("]]") {
                 section_segs = vec!["[[".to_string()];
@@ -2795,9 +2861,15 @@ fn check_tools_workspace_cargo_toml(
             let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
             let rhs = rhs_owned.as_str();
             match seg_refs.as_slice() {
-                ["workspace", "members"] => {
-                    members = parse_toml_string_array(rhs).unwrap_or_default();
-                }
+                ["workspace", "members"] => match parse_toml_string_array(rhs) {
+                    Some(parsed) => members = parsed,
+                    None => {
+                        members.clear();
+                        violations.push(format!(
+                            "tools/Cargo.toml:{line_no}: [workspace] members must be a valid array of strings"
+                        ));
+                    }
+                },
                 ["workspace", "lints", "clippy"] => {
                     if let Some(inline_body) =
                         rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
@@ -7819,6 +7891,111 @@ workspace = true
         assert_eq!(
             tokenize_rust_wiring("αcontrollers::foo()"),
             vec!["αcontrollers", "::", "foo", "(", ")"]
+        );
+    }
+
+    #[test]
+    fn r8_01_char_and_byte_literals_do_not_break_facade_or_tools_scanners() {
+        let brace_src =
+            "pub struct UccdFacade { pad: [u8; b'}' as usize], lock: std::sync::Mutex<u8> }\n";
+        let brace_violations = check_uccd_facade_struct("facade.rs", brace_src).unwrap();
+        assert!(
+            brace_violations
+                .iter()
+                .any(|v| v.contains("forbidden business lock")),
+            "b'}}' inside UccdFacade field must not terminate struct scan early: {brace_violations:?}"
+        );
+
+        let tuple_src = "pub struct UccdFacade([u8; b')' as usize], std::sync::Mutex<u8>);\n";
+        let tuple_violations = check_uccd_facade_struct("facade.rs", tuple_src).unwrap();
+        assert!(
+            tuple_violations
+                .iter()
+                .any(|v| v.contains("forbidden business lock")),
+            "b')' inside tuple UccdFacade must not terminate struct scan early: {tuple_violations:?}"
+        );
+
+        let hygiene_non_attr = "#[clap(value_delimiter = '[')]\nfn f() { warn(warnings); }\n";
+        assert_eq!(
+            scan_tools_hygiene_tokens(&preprocess_rust_source(hygiene_non_attr, true, true)),
+            (false, false),
+            "'[' inside #[clap(...)] must not leak attr_bracket_depth into following code"
+        );
+
+        let hygiene_attr = "#[clap(value_delimiter = '[')]\n#[warn(warnings)]\nfn f() {}\n";
+        assert_eq!(
+            scan_tools_hygiene_tokens(&preprocess_rust_source(hygiene_attr, true, true)),
+            (false, true),
+            "#[warn(warnings)] after #[clap(value_delimiter = '[')] must still be flagged"
+        );
+
+        let hygiene_close =
+            "#[cfg_attr(all(), clap(value_delimiter = ']'), warn(warnings))]\nfn f() {}\n";
+        assert_eq!(
+            scan_tools_hygiene_tokens(&preprocess_rust_source(hygiene_close, true, true)),
+            (false, true),
+            "']' inside attribute must not prematurely close attr_bracket_depth"
+        );
+    }
+
+    #[test]
+    fn r8_02_tools_workspace_invalid_members_array_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"ok\", 123]\n\n[workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+        )
+        .unwrap();
+
+        let mut violations = Vec::new();
+        let (members, _) = check_tools_workspace_cargo_toml(&tools_dir, &mut violations);
+        assert!(members.is_empty(), "invalid members must yield empty list");
+        assert!(
+            violations.iter().any(|v| {
+                v == "tools/Cargo.toml:2: [workspace] members must be a valid array of strings"
+            }),
+            "expected fail-closed violation for invalid members array, got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn r8_03_collect_rs_files_is_deterministically_sorted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("crates/uccd/src/sub")).unwrap();
+        fs::write(
+            root.join("crates/uccd/src/z_facade.rs"),
+            "pub struct UccdFacade { lock: std::sync::Mutex<u8> }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/uccd/src/a_facade.rs"),
+            "pub struct UccdFacade { lock: std::sync::Mutex<u8> }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/uccd/src/sub/m_facade.rs"),
+            "pub struct UccdFacade { lock: std::sync::Mutex<u8> }\n",
+        )
+        .unwrap();
+
+        let mut files = Vec::new();
+        collect_rs_files(&root.join("crates/uccd/src"), &mut files).unwrap();
+        assert_eq!(files.len(), 3);
+        assert!(
+            files.windows(2).all(|w| w[0] < w[1]),
+            "collect_rs_files must return sorted paths, got: {files:?}"
+        );
+
+        let report = check_uccd_facade_complexity(root);
+        assert!(!report.passed);
+        assert_eq!(report.violations.len(), 3);
+        assert!(
+            report.violations.windows(2).all(|w| w[0] < w[1]),
+            "violations must be in deterministic sorted order, got: {:?}",
+            report.violations
         );
     }
 }

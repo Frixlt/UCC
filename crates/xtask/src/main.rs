@@ -1174,55 +1174,47 @@ fn parse_capture_gallery_args(
     })
 }
 
-struct LockPkg<'a> {
-    name: &'a str,
-    version: &'a str,
-    source: Option<&'a str>,
-    checksum: Option<&'a str>,
+struct LockPkg {
+    name: String,
+    version: String,
+    source: Option<String>,
+    checksum: Option<String>,
 }
 
-fn parse_cargo_lock_packages(lock_content: &str) -> Vec<LockPkg<'_>> {
-    fn extract_quoted<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-        line.strip_prefix(key)
-            .and_then(|rest| rest.trim().strip_prefix('"'))
-            .and_then(|rest| rest.strip_suffix('"'))
-    }
-
+fn parse_cargo_lock_packages(lock_content: &str) -> Vec<LockPkg> {
     let mut pkgs = Vec::new();
-    let mut current: Option<LockPkg<'_>> = None;
-    for raw in lock_content.lines() {
-        let line = raw.trim();
-        if line == "[[package]]" {
+    let mut current: Option<LockPkg> = None;
+    for (_, stmt) in xtask::combine_multiline_toml_statements(lock_content) {
+        if let Some((segs, is_arr)) = xtask::parse_toml_table_header(&stmt) {
             if let Some(pkg) = current.take() {
                 if !pkg.name.is_empty() && !pkg.version.is_empty() {
                     pkgs.push(pkg);
                 }
             }
-            current = Some(LockPkg {
-                name: "",
-                version: "",
-                source: None,
-                checksum: None,
-            });
-            continue;
-        }
-        if line.starts_with('[') {
-            if let Some(pkg) = current.take() {
-                if !pkg.name.is_empty() && !pkg.version.is_empty() {
-                    pkgs.push(pkg);
-                }
+            if is_arr && segs.len() == 1 && segs[0] == "package" {
+                current = Some(LockPkg {
+                    name: String::new(),
+                    version: String::new(),
+                    source: None,
+                    checksum: None,
+                });
             }
             continue;
         }
         if let Some(ref mut pkg) = current {
-            if let Some(v) = extract_quoted(line, "name = ") {
-                pkg.name = v;
-            } else if let Some(v) = extract_quoted(line, "version = ") {
-                pkg.version = v;
-            } else if let Some(v) = extract_quoted(line, "source = ") {
-                pkg.source = Some(v);
-            } else if let Some(v) = extract_quoted(line, "checksum = ") {
-                pkg.checksum = Some(v);
+            if let Some((lhs, rhs)) = xtask::split_once_eq_outside_quotes(&stmt) {
+                let segs = xtask::split_toml_key_path(lhs);
+                if segs.len() == 1 {
+                    if let Ok(val) = parse_quoted_string_strict(rhs) {
+                        match segs[0].as_str() {
+                            "name" => pkg.name = val,
+                            "version" => pkg.version = val,
+                            "source" => pkg.source = Some(val),
+                            "checksum" => pkg.checksum = Some(val),
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
     }
@@ -1278,83 +1270,13 @@ fn is_cmake_find_package_stop_keyword(tok: &str) -> bool {
     )
 }
 
-fn skip_cmake_comment(bytes: &[u8], start: usize) -> usize {
-    // Assumes `bytes[start] == b'#'`. Supports `#[[...]]` / `#[=[...]=]` bracket comments
-    // and `#...\n` line comments.
-    let len = bytes.len();
-    let mut i = start + 1;
-    if i < len && bytes[i] == b'[' {
-        let mut eq_count = 0usize;
-        let mut j = i + 1;
-        while j < len && bytes[j] == b'=' {
-            eq_count += 1;
-            j += 1;
-        }
-        if j < len && bytes[j] == b'[' {
-            let mut k = j + 1;
-            while k < len {
-                if bytes[k] == b']' {
-                    let mut m = k + 1;
-                    let mut matched_eq = 0usize;
-                    while m < len && matched_eq < eq_count && bytes[m] == b'=' {
-                        matched_eq += 1;
-                        m += 1;
-                    }
-                    if matched_eq == eq_count && m < len && bytes[m] == b']' {
-                        return m + 1;
-                    }
-                }
-                k += 1;
-            }
-            return len;
-        }
-    }
-    while i < len && bytes[i] != b'\n' {
-        i += 1;
-    }
-    i
-}
-
-fn try_scan_cmake_bracket_arg(bytes: &[u8], start: usize) -> Option<(usize, usize, usize, bool)> {
-    let len = bytes.len();
-    if start >= len || bytes[start] != b'[' {
-        return None;
-    }
-    let mut eq_count = 0usize;
-    let mut j = start + 1;
-    while j < len && bytes[j] == b'=' {
-        eq_count += 1;
-        j += 1;
-    }
-    if j >= len || bytes[j] != b'[' {
-        return None;
-    }
-    let inner_start = j + 1;
-    let mut k = inner_start;
-    while k < len {
-        if bytes[k] == b']' {
-            let mut m = k + 1;
-            let mut matched_eq = 0usize;
-            while m < len && matched_eq < eq_count && bytes[m] == b'=' {
-                matched_eq += 1;
-                m += 1;
-            }
-            if matched_eq == eq_count && m < len && bytes[m] == b']' {
-                return Some((inner_start, k, m + 1, true));
-            }
-        }
-        k += 1;
-    }
-    Some((inner_start, len, len, false))
-}
-
 fn skip_cmake_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
     let len = bytes.len();
     while i < len {
         if bytes[i].is_ascii_whitespace() {
             i += 1;
         } else if bytes[i] == b'#' {
-            i = skip_cmake_comment(bytes, i);
+            i = xtask::skip_cmake_comment(bytes, i);
         } else {
             break;
         }
@@ -1375,7 +1297,7 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
         }
         // Skip bracket arguments and quoted strings outside command names.
         if bytes[i] == b'[' {
-            if let Some((_, _, end, _)) = try_scan_cmake_bracket_arg(bytes, i) {
+            if let Some((_, _, end, _)) = xtask::try_scan_cmake_bracket_arg(bytes, i) {
                 i = end;
                 continue;
             }
@@ -1415,7 +1337,7 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
                     }
                     if bytes[pos] == b'[' {
                         if let Some((inner_start, inner_end, end, closed)) =
-                            try_scan_cmake_bracket_arg(bytes, pos)
+                            xtask::try_scan_cmake_bracket_arg(bytes, pos)
                         {
                             pos = end;
                             if !closed {
@@ -1558,31 +1480,27 @@ fn generate_sbom_json_with_contours(
 ) -> String {
     use std::collections::{BTreeMap, BTreeSet};
 
-    struct SbomCargoEntry<'a> {
-        pkg: LockPkg<'a>,
+    struct SbomCargoEntry {
+        pkg: LockPkg,
         scope: &'static str,
     }
 
-    type SbomPkgKey<'a> = (
-        &'a str,
-        &'a str,
-        Option<&'a str>,
-        Option<&'a str>,
-        &'static str,
-    );
-    let mut seen_exact: BTreeSet<SbomPkgKey<'_>> = BTreeSet::new();
-    let mut cargo_entries: Vec<SbomCargoEntry<'_>> = Vec::new();
-    let mut nv_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    type SbomPkgKey = (String, String, Option<String>, Option<String>, &'static str);
+    let mut seen_exact: BTreeSet<SbomPkgKey> = BTreeSet::new();
+    let mut cargo_entries: Vec<SbomCargoEntry> = Vec::new();
+    let mut nv_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
 
     for pkg in parse_cargo_lock_packages(root_lock_raw) {
         if seen_exact.insert((
-            pkg.name,
-            pkg.version,
-            pkg.source,
-            pkg.checksum,
+            pkg.name.clone(),
+            pkg.version.clone(),
+            pkg.source.clone(),
+            pkg.checksum.clone(),
             "rust-root-workspace",
         )) {
-            *nv_counts.entry((pkg.name, pkg.version)).or_insert(0) += 1;
+            *nv_counts
+                .entry((pkg.name.clone(), pkg.version.clone()))
+                .or_insert(0) += 1;
             cargo_entries.push(SbomCargoEntry {
                 pkg,
                 scope: "rust-root-workspace",
@@ -1595,13 +1513,15 @@ fn generate_sbom_json_with_contours(
         contours.push("tools-workspace");
         for pkg in parse_cargo_lock_packages(tools_raw) {
             if seen_exact.insert((
-                pkg.name,
-                pkg.version,
-                pkg.source,
-                pkg.checksum,
+                pkg.name.clone(),
+                pkg.version.clone(),
+                pkg.source.clone(),
+                pkg.checksum.clone(),
                 "tools-workspace",
             )) {
-                *nv_counts.entry((pkg.name, pkg.version)).or_insert(0) += 1;
+                *nv_counts
+                    .entry((pkg.name.clone(), pkg.version.clone()))
+                    .or_insert(0) += 1;
                 cargo_entries.push(SbomCargoEntry {
                     pkg,
                     scope: "tools-workspace",
@@ -1640,17 +1560,17 @@ fn generate_sbom_json_with_contours(
     for entry in &cargo_entries {
         let pkg = &entry.pkg;
         let mut purl = String::from("pkg:cargo/");
-        push_purl_percent_encoded(&mut purl, pkg.name);
+        push_purl_percent_encoded(&mut purl, &pkg.name);
         purl.push('@');
-        push_purl_percent_encoded(&mut purl, pkg.version);
+        push_purl_percent_encoded(&mut purl, &pkg.version);
         if nv_counts
-            .get(&(pkg.name, pkg.version))
+            .get(&(pkg.name.clone(), pkg.version.clone()))
             .copied()
             .unwrap_or(0)
             > 1
         {
             purl.push_str("?source=");
-            push_purl_percent_encoded(&mut purl, pkg.source.unwrap_or("path"));
+            push_purl_percent_encoded(&mut purl, pkg.source.as_deref().unwrap_or("path"));
             if entry.scope != "rust-root-workspace" {
                 purl.push_str("&scope=");
                 push_purl_percent_encoded(&mut purl, entry.scope);
@@ -1677,10 +1597,10 @@ fn generate_sbom_json_with_contours(
         obj.insert("name".to_string(), serde_json::json!(pkg.name));
         obj.insert("version".to_string(), serde_json::json!(pkg.version));
         obj.insert("purl".to_string(), serde_json::json!(purl));
-        if let Some(source) = pkg.source {
+        if let Some(ref source) = pkg.source {
             obj.insert("description".to_string(), serde_json::json!(source));
         }
-        if let Some(checksum) = pkg.checksum {
+        if let Some(ref checksum) = pkg.checksum {
             obj.insert(
                 "hashes".to_string(),
                 serde_json::json!([{"alg": "SHA-256", "content": checksum}]),
@@ -2160,10 +2080,16 @@ fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
     });
     results.into_iter().collect::<io::Result<()>>()?;
     stage_cli_manpage_and_completions(dest)?;
-    write_installed_version_marker(dest)
+    let version = read_manifest_version(&repo_root().join("Cargo.toml"), ManifestKind::CargoToml)?;
+    write_installed_version_marker(dest, &version)
 }
 
-fn write_installed_version_marker(dest: &Path) -> io::Result<()> {
+fn read_manifest_version(path: &Path, kind: ManifestKind) -> io::Result<String> {
+    let raw = xtask::read_regular_to_string_nofollow(path)?;
+    parse_manifest_version(kind, &raw).map_err(io::Error::other)
+}
+
+fn write_installed_version_marker(dest: &Path, version: &str) -> io::Result<()> {
     let ucc_dir = dest.join("share/ucc");
     fs::create_dir_all(&ucc_dir)?;
     #[cfg(unix)]
@@ -2171,7 +2097,7 @@ fn write_installed_version_marker(dest: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let mode = None;
     xtask::atomic_write_with(&ucc_dir.join("installed_version"), mode, |f| {
-        writeln!(f, "{}", env!("CARGO_PKG_VERSION"))
+        writeln!(f, "{version}")
     })
 }
 
@@ -2203,7 +2129,8 @@ fn install_runtime_and_hash(dest: &Path, bins: &Path) -> io::Result<Vec<BinaryDi
             .collect()
     });
     let digests: Vec<BinaryDigest> = results.into_iter().collect::<io::Result<_>>()?;
-    write_installed_version_marker(dest)?;
+    let version = read_manifest_version(&repo_root().join("Cargo.toml"), ManifestKind::CargoToml)?;
+    write_installed_version_marker(dest, &version)?;
     Ok(digests)
 }
 
@@ -2587,7 +2514,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut base = None;
             let mut pre = None;
             for line in content.lines() {
-                let code = xtask::strip_toml_comment(line).trim();
+                let code = xtask::strip_cmake_line_comment(line).trim();
                 if let Some(rest) = code.strip_prefix("set(").and_then(|r| r.strip_suffix(')')) {
                     let inner = rest.trim();
                     if let Some(val) = inner
@@ -3033,10 +2960,9 @@ fn rewrite_manifest_version(
             let mut open_braces = 0isize;
             let mut replaced = false;
             for line in &mut lines {
-                let was_ml = scanner.in_multiline_string();
                 let stripped = scanner.strip_line(line);
                 let trimmed = stripped.trim();
-                if was_ml || trimmed.is_empty() {
+                if trimmed.is_empty() {
                     continue;
                 }
                 if open_brackets > 0 || open_braces > 0 {
@@ -3088,7 +3014,7 @@ fn rewrite_manifest_version(
             let mut replaced_base = None;
             let mut replaced_pre = false;
             for (idx, line) in lines.iter_mut().enumerate() {
-                let code = xtask::strip_toml_comment(line);
+                let code = xtask::strip_cmake_line_comment(line);
                 let trimmed = code.trim();
                 if let Some(rest) = trimmed
                     .strip_prefix("set(")
@@ -3732,7 +3658,7 @@ mod tests {
         assert_eq!(pkgs.len(), 2);
         assert_eq!(pkgs[0].name, "real-crate");
         assert_eq!(pkgs[0].version, "1.2.3");
-        assert_eq!(pkgs[0].checksum, Some("deadbeef"));
+        assert_eq!(pkgs[0].checksum.as_deref(), Some("deadbeef"));
         assert_eq!(pkgs[1].name, "second-crate");
         assert_eq!(pkgs[1].version, "0.5.0");
     }
@@ -5085,5 +5011,49 @@ mod tests {
     fn versioned_manifests_matches_arch_check_ssot() {
         let main_paths: Vec<&str> = VERSIONED_MANIFESTS.iter().map(|(p, _)| *p).collect();
         assert_eq!(main_paths, xtask::arch_check::VERSIONED_MANIFEST_REL_PATHS);
+    }
+
+    #[test]
+    fn cargo_toml_rewrite_roundtrip_handles_multiline_string_closing_with_bracket_or_brace() {
+        let cargo = concat!(
+            "[workspace.metadata]\n",
+            "arr = [\"\"\"line 1\n",
+            "line 2\"\"\"]\n",
+            "tbl = { a = \"\"\"val 1\n",
+            "val 2\"\"\"}\n",
+            "[workspace.package]\n",
+            "version = \"1.2.0\"\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CargoToml, cargo).unwrap(),
+            "1.2.0"
+        );
+        let rewritten = rewrite_manifest_version(ManifestKind::CargoToml, cargo, "1.3.0").unwrap();
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CargoToml, &rewritten).unwrap(),
+            "1.3.0"
+        );
+        assert!(rewritten.contains("version = \"1.3.0\""));
+    }
+
+    #[test]
+    fn parse_cargo_lock_packages_handles_inline_comments_and_eq_spacing() {
+        let lock = concat!(
+            "version = 4\n\n",
+            "[[package]] # entry comment\n",
+            "name=\"spaced-crate\" # trailing comment\n",
+            "version  =  \"2.3.4\" # ver comment\n",
+            "source = \"registry+https://example.invalid/index\" # src\n",
+            "checksum = \"0123456789abcdef\" # sha\n",
+        );
+        let pkgs = parse_cargo_lock_packages(lock);
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].name, "spaced-crate");
+        assert_eq!(pkgs[0].version, "2.3.4");
+        assert_eq!(
+            pkgs[0].source.as_deref(),
+            Some("registry+https://example.invalid/index")
+        );
+        assert_eq!(pkgs[0].checksum.as_deref(), Some("0123456789abcdef"));
     }
 }

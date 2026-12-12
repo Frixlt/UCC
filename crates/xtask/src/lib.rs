@@ -541,8 +541,19 @@ fn scan_cmake_bracket(bytes: &[u8], start: usize) -> Option<CmakeBracket> {
     })
 }
 
+/// Attempts to scan a CMake bracket argument (`[[...]]`, `[=[...]=]`) starting at `start`.
+///
+/// Returns `Some((inner_start, inner_end, next_pos, closed))` if `bytes[start..]` begins with
+/// `[=*[`.
+pub fn try_scan_cmake_bracket_arg(
+    bytes: &[u8],
+    start: usize,
+) -> Option<(usize, usize, usize, bool)> {
+    scan_cmake_bracket(bytes, start).map(|b| (b.inner_start, b.inner_end, b.next_pos, b.closed))
+}
+
 /// Advances `i` past a CMake line (`# ...`) or bracket (`#[[...]]`, `#[=[...]=]`) comment.
-fn skip_cmake_comment(bytes: &[u8], mut i: usize) -> usize {
+pub fn skip_cmake_comment(bytes: &[u8], mut i: usize) -> usize {
     let len = bytes.len();
     debug_assert!(i < len && bytes[i] == b'#');
     i += 1;
@@ -553,6 +564,44 @@ fn skip_cmake_comment(bytes: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// Strips a trailing `# ...` CMake comment outside double-quoted strings, backslash escapes,
+/// and CMake bracket arguments (`[[...]]`, `[=[...]=]`).
+pub fn strip_cmake_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_dq = false;
+    while i < len {
+        if bytes[i] == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+        if in_dq {
+            if bytes[i] == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_dq = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            if let Some(bracket) = scan_cmake_bracket(bytes, i) {
+                i = bracket.next_pos;
+                continue;
+            }
+        }
+        if bytes[i] == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
 }
 
 /// Shared CMake lexer for `project(... VERSION ...)` and `set(UCC_PRERELEASE ...)`.
@@ -909,6 +958,11 @@ impl TomlLineScanner {
     }
 }
 
+/// Combines multi-line TOML statements (stripping comments and joining multi-line values).
+pub fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
+    arch_check::combine_multiline_toml_statements(content)
+}
+
 /// Splits a dotted TOML key path (e.g. `workspace . "package"` or `"rust-version".workspace`)
 /// into unquoted segment names.
 pub fn split_toml_key_path(raw: &str) -> Vec<String> {
@@ -1045,35 +1099,6 @@ pub fn split_once_eq_outside_quotes(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-#[cfg(test)]
-fn glob_match_segment(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
 fn expand_workspace_member_glob(
     workspace_root: &std::path::Path,
     pattern: &str,
@@ -1091,14 +1116,19 @@ fn expand_workspace_member_glob(
                 dir.display()
             )
         })?;
-        let rel_str = rel
-            .components()
-            .filter_map(|c| match c {
-                std::path::Component::Normal(s) => s.to_str(),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("/");
+        let mut rel_parts = Vec::new();
+        for c in rel.components() {
+            if let std::path::Component::Normal(s) = c {
+                let s_str = s.to_str().ok_or_else(|| {
+                    format!(
+                        "{label} workspace member glob `{pattern}` matched non-UTF-8 path: {}",
+                        dir.display()
+                    )
+                })?;
+                rel_parts.push(s_str);
+            }
+        }
+        let rel_str = rel_parts.join("/");
         if !rel_str.is_empty() && !matched.contains(&rel_str) {
             matched.push(rel_str);
         }
@@ -1900,8 +1930,11 @@ mod tests {
             split_commas_outside_quotes(r#"'''a ' , b''', 'c'"#),
             vec![r#"'''a ' , b'''"#, " 'c'"]
         );
-        assert!(glob_match_segment("a?b", "aé b".replace(' ', "").as_str()));
-        assert!(!glob_match_segment(
+        assert!(crate::arch_check::glob_segment_matches(
+            "a?b",
+            "aé b".replace(' ', "").as_str()
+        ));
+        assert!(!crate::arch_check::glob_segment_matches(
             "a?b",
             "aéé b".replace(' ', "").as_str()
         ));

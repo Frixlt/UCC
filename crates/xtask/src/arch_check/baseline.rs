@@ -125,30 +125,6 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
     }
 }
 
-fn expand_toml_patterns(
-    ws_root: &Path,
-    raw: &str,
-    key: &str,
-    is_member: bool,
-) -> Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
-    for entry in parse_workspace_array_from_toml(raw, key) {
-        let norm = entry.replace('\\', "/");
-        if has_forbidden_path_components(Path::new(&norm)) {
-            return Err(format!("invalid workspace {key} path `{entry}`"));
-        }
-        let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-        if !segs.is_empty() {
-            if is_member {
-                expand_workspace_member_pattern(ws_root, &segs, &mut out)?;
-            } else {
-                expand_workspace_exclude_pattern(ws_root, &segs, &mut out)?;
-            }
-        }
-    }
-    Ok(out)
-}
-
 fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
     if !check_file_not_symlink(cargo_toml_path)? {
         return Err(format!("Missing {}", cargo_toml_path.display()));
@@ -160,16 +136,49 @@ fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let canon = |p: PathBuf| fs::canonicalize(&p).unwrap_or(p);
-    let dirs = expand_toml_patterns(ws_root, &raw, "members", true)?;
-    let excluded: Vec<PathBuf> = expand_toml_patterns(ws_root, &raw, "exclude", false)?
-        .into_iter()
-        .map(canon)
-        .collect();
-    let mut canonical: Vec<PathBuf> = dirs
-        .into_iter()
-        .map(canon)
-        .filter(|d| !excluded.iter().any(|ex| d.starts_with(ex)))
-        .collect();
+
+    let mut excluded = Vec::new();
+    for entry in parse_workspace_array_from_toml(&raw, "exclude") {
+        let norm = entry.replace('\\', "/");
+        if has_forbidden_path_components(Path::new(&norm)) {
+            return Err(format!("invalid workspace exclude path `{entry}`"));
+        }
+        let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        if !segs.is_empty() {
+            expand_workspace_exclude_pattern(ws_root, &segs, &mut excluded)?;
+        }
+    }
+    let excluded: Vec<PathBuf> = excluded.into_iter().map(canon).collect();
+
+    let mut canonical = Vec::new();
+    for entry in parse_workspace_array_from_toml(&raw, "members") {
+        let norm = entry.replace('\\', "/");
+        if has_forbidden_path_components(Path::new(&norm)) {
+            return Err(format!("invalid workspace members path `{entry}`"));
+        }
+        let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            continue;
+        }
+        let is_glob = entry.contains(['*', '?', '[']);
+        let mut matched = Vec::new();
+        expand_workspace_member_pattern(ws_root, &segs, &mut matched)?;
+        for dir in matched {
+            let c = canon(dir);
+            let is_excluded = excluded.iter().any(|ex| c.starts_with(ex));
+            if is_glob {
+                if !is_excluded {
+                    canonical.push(c);
+                }
+            } else if is_excluded {
+                return Err(format!(
+                    "explicit workspace member `{entry}` is also excluded by `[workspace] exclude`"
+                ));
+            } else {
+                canonical.push(c);
+            }
+        }
+    }
     canonical.sort();
     canonical.dedup();
     Ok(canonical.len())
@@ -291,6 +300,7 @@ fn validate_workspace_counts(root: &serde_json::Map<String, Value>, errors: &mut
         errors.push("Missing or invalid `workspace_counts.versioned_manifests`".to_string());
     }
     let Some(crates_val) = counts.get("crates") else {
+        errors.push("Missing required object field `workspace_counts.crates`".to_string());
         return;
     };
     let Some(map) = crates_val.as_object().filter(|m| !m.is_empty()) else {

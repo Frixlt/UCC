@@ -265,7 +265,7 @@ fn eval_u64_lit(expr: &Expr) -> Option<u64> {
         },
         Expr::Paren(p) => eval_u64_lit(&p.expr),
         Expr::Group(g) => eval_u64_lit(&g.expr),
-        Expr::Cast(c) => eval_u64_lit(&c.expr),
+        Expr::Cast(_) => None,
         Expr::Binary(b) => {
             let l = eval_u64_lit(&b.left)?;
             let r = eval_u64_lit(&b.right)?;
@@ -387,17 +387,24 @@ fn validate_kernel_validation_source(
             continue;
         }
         match item {
-            Item::Mod(m) if m.content.is_none() => {
-                violations.push(format!(
-                    "{rel_path}: external `mod {};` is forbidden",
-                    m.ident
-                ));
+            Item::Mod(m) => {
+                let kind = if m.content.is_none() {
+                    "external"
+                } else {
+                    "inline"
+                };
+                violations.push(format!("{rel_path}: {kind} `mod {}` is forbidden", m.ident));
             }
             Item::Macro(m) if m.mac.path.is_ident("macro_rules") => {
                 violations.push(format!("{rel_path}: `macro_rules!` is forbidden"));
             }
             Item::Use(u) if allow_ssot => {
-                collect_validation_gen_reexports(&u.tree, &mut Vec::new(), &mut gen_reexports);
+                collect_validation_gen_reexports(
+                    u.leading_colon.is_some(),
+                    &u.tree,
+                    &mut Vec::new(),
+                    &mut gen_reexports,
+                );
             }
             Item::Const(c) => {
                 let name = c.ident.to_string();
@@ -519,7 +526,7 @@ fn validate_kernel_validation_source(
             bounds.min_ec_read_addr,
             bounds.max_ec_read_addr,
         ),
-        ("UWCC_MUX_MODE_MIN", "UWCC_MUX_MODE_MAX", 0, 4),
+        ("UWCC_MUX_MODE_MIN", "UWCC_MUX_MODE_MAX", 1, 4),
     ] {
         if let (Some(lo), Some(hi)) = (eff(&extracted, min_k, fb_lo), eff(&extracted, max_k, fb_hi))
         {
@@ -560,7 +567,12 @@ fn validate_kernel_validation_source(
     (violations, extracted)
 }
 
+fn is_ssot_validation_gen_prefix(leading_colon: bool, segs: &[String]) -> bool {
+    !leading_colon && (segs == ["super", "validation_gen"] || segs == ["crate", "validation_gen"])
+}
+
 fn collect_validation_gen_reexports(
+    leading_colon: bool,
     tree: &UseTree,
     prefix: &mut Vec<String>,
     out: &mut BTreeSet<String>,
@@ -568,18 +580,18 @@ fn collect_validation_gen_reexports(
     match tree {
         UseTree::Path(p) => {
             prefix.push(p.ident.to_string());
-            collect_validation_gen_reexports(&p.tree, prefix, out);
+            collect_validation_gen_reexports(leading_colon, &p.tree, prefix, out);
             prefix.pop();
         }
         UseTree::Group(g) => g
             .items
             .iter()
-            .for_each(|i| collect_validation_gen_reexports(i, prefix, out)),
-        UseTree::Name(n) if prefix.iter().any(|s| s == "validation_gen") => {
+            .for_each(|i| collect_validation_gen_reexports(leading_colon, i, prefix, out)),
+        UseTree::Name(n) if is_ssot_validation_gen_prefix(leading_colon, prefix) => {
             out.insert(n.ident.to_string());
         }
         UseTree::Rename(r)
-            if prefix.iter().any(|s| s == "validation_gen") && r.ident == r.rename =>
+            if is_ssot_validation_gen_prefix(leading_colon, prefix) && r.ident == r.rename =>
         {
             out.insert(r.rename.to_string());
         }
@@ -594,13 +606,24 @@ fn validate_ec_write_clear_mask_fn(
     allow_ssot: bool,
     violations: &mut Vec<String>,
 ) {
-    let param_name = func.sig.inputs.first().and_then(|arg| match arg {
+    if func.sig.inputs.len() != 1 {
+        violations.push(format!(
+            "{rel_path}: `{fn_name}` must take exactly one register address parameter"
+        ));
+        return;
+    }
+    let Some(param_name) = func.sig.inputs.first().and_then(|arg| match arg {
         FnArg::Typed(pt) => match &*pt.pat {
             Pat::Ident(pi) => Some(pi.ident.to_string()),
             _ => None,
         },
         _ => None,
-    });
+    }) else {
+        violations.push(format!(
+            "{rel_path}: `{fn_name}` parameter must be a named identifier"
+        ));
+        return;
+    };
     let stmts: Vec<&Stmt> = func.block.stmts.iter().collect();
     if stmts.len() != 1 {
         violations.push(format!(
@@ -626,13 +649,17 @@ fn validate_ec_write_clear_mask_fn(
                     .iter()
                     .map(|s| s.ident.to_string())
                     .collect();
-                if segs.ends_with(&[
-                    "validation_gen".to_string(),
-                    "ec_write_clear_mask_gen".to_string(),
-                ]) && call.args.len() == 1
-                {
-                    if let (Some(p), Expr::Path(ap)) = (&param_name, &call.args[0]) {
-                        if ap.path.is_ident(p) {
+                let is_ssot_call = fp.qself.is_none()
+                    && segs.split_last().is_some_and(|(last, prefix)| {
+                        last == "ec_write_clear_mask_gen"
+                            && is_ssot_validation_gen_prefix(
+                                fp.path.leading_colon.is_some(),
+                                prefix,
+                            )
+                    });
+                if is_ssot_call && call.args.len() == 1 {
+                    if let Expr::Path(ap) = &call.args[0] {
+                        if ap.path.is_ident(&param_name) {
                             return;
                         }
                     }
@@ -646,14 +673,13 @@ fn validate_ec_write_clear_mask_fn(
         ));
         return;
     };
-    if let Some(p) = &param_name {
-        if !matches!(&*em.expr, Expr::Path(ep) if ep.path.is_ident(p)) {
-            violations.push(format!(
-                "{rel_path}: `{fn_name}` must match directly on parameter `{p}`"
-            ));
-        }
+    if !matches!(&*em.expr, Expr::Path(ep) if ep.path.is_ident(&param_name)) {
+        violations.push(format!(
+            "{rel_path}: `{fn_name}` must match directly on parameter `{param_name}`"
+        ));
     }
     let (mut found_07c5, mut found_07b9) = (false, false);
+    let (mut seen_07c5, mut seen_07b9) = (false, false);
     for arm in &em.arms {
         if arm.guard.is_some() {
             violations.push(format!(
@@ -665,10 +691,24 @@ fn validate_ec_write_clear_mask_fn(
         if collect_pat_u64s(&arm.pat, &mut vals) {
             let mask = eval_u64_lit(&arm.body);
             for v in vals {
-                if v == 0x07C5 && mask == Some(0x10) {
-                    found_07c5 = true;
-                } else if v == 0x07B9 && mask == Some(0x80) {
-                    found_07b9 = true;
+                if v == 0x07C5 {
+                    if seen_07c5 || mask != Some(0x10) {
+                        violations.push(format!(
+                            "{rel_path}: `{fn_name}` invalid or duplicate `0x07C5` mapping (expected `0x07C5 => 0x10`)"
+                        ));
+                    } else {
+                        found_07c5 = true;
+                    }
+                    seen_07c5 = true;
+                } else if v == 0x07B9 {
+                    if seen_07b9 || mask != Some(0x80) {
+                        violations.push(format!(
+                            "{rel_path}: `{fn_name}` invalid or duplicate `0x07B9` mapping (expected `0x07B9 => 0x80`)"
+                        ));
+                    } else {
+                        found_07b9 = true;
+                    }
+                    seen_07b9 = true;
                 }
             }
         } else if !(found_07c5 && found_07b9) {

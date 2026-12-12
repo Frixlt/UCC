@@ -800,3 +800,34 @@ fn arch_check_forbids_hardcoded_0o400000_in_crates() {
         rep.violations
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn semantic_clippy_rejects_symlink_dot_clippy_toml_even_when_regular_clippy_toml_exists() {
+    let (_tmp, tmp_root) = canonical_tempdir();
+    let (manifest_path, clippy_conf_dir, target_dir) = create_multi_crate_fixture(
+        &tmp_root,
+        "pub struct Instant;\nimpl Instant { pub fn now() -> Self { Self } }\n",
+        "pub fn sample() -> clock_types::Instant { clock_types::Instant::now() }\n",
+        "fn main() { let _ = consumer::sample(); }\n",
+        "fn main() { let _ = consumer::sample(); }\n",
+    );
+
+    // clippy.toml is already a regular file created by create_multi_crate_fixture;
+    // adding a symlink `.clippy.toml` beside it must still fail closed.
+    let dot_clippy = clippy_conf_dir.join(".clippy.toml");
+    std::os::unix::fs::symlink(clippy_conf_dir.join("clippy.toml"), &dot_clippy)
+        .expect("create symlink .clippy.toml");
+
+    let err = run_semantic_clippy_check(
+        &manifest_path,
+        &clippy_conf_dir,
+        &["--all-targets"],
+        &target_dir,
+    )
+    .expect_err("symlink `.clippy.toml` alongside regular `clippy.toml` must be rejected");
+    assert!(
+        err.to_ascii_lowercase().contains("symlink") || err.contains(".clippy.toml"),
+        "expected symlink diagnostic for `.clippy.toml`, got:\n{err}"
+    );
+}

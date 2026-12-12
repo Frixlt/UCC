@@ -292,10 +292,14 @@ fn run_semantic_clippy_check_impl(
         ));
     }
     check_existing_ancestors_no_symlinks(clippy_conf_dir, "clippy_conf_dir")?;
-    if !check_dir_not_symlink(clippy_conf_dir)?
-        || !(check_file_not_symlink(&clippy_conf_dir.join("clippy.toml"))?
-            || check_file_not_symlink(&clippy_conf_dir.join(".clippy.toml"))?)
-    {
+    let conf_ok = if check_dir_not_symlink(clippy_conf_dir)? {
+        let has_clippy_toml = check_file_not_symlink(&clippy_conf_dir.join("clippy.toml"))?;
+        let has_dot_clippy_toml = check_file_not_symlink(&clippy_conf_dir.join(".clippy.toml"))?;
+        has_clippy_toml || has_dot_clippy_toml
+    } else {
+        false
+    };
+    if !conf_ok {
         return Err(format!(
             "invalid clippy config dir (missing clippy.toml): {}",
             clippy_conf_dir.display()
@@ -647,34 +651,74 @@ pub(crate) fn split_toml_key_segments(key_path: &str) -> Vec<String> {
     segs
 }
 
-pub(crate) fn split_once_outside_quotes(s: &str, delim: char) -> Option<(&str, &str)> {
-    let (mut quote, mut esc) = (None, false);
-    for (idx, ch) in s.char_indices() {
-        if !step_quote(&mut quote, &mut esc, ch) && ch == delim {
-            return Some((&s[..idx], &s[idx + ch.len_utf8()..]));
+fn skip_toml_string(s: &str, i: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let len = b.len();
+    let &q = b.get(i)?;
+    if q != b'"' && q != b'\'' {
+        return None;
+    }
+    let triple = i + 2 < len && b[i + 1] == q && b[i + 2] == q;
+    let mut j = i + if triple { 3 } else { 1 };
+    while j < len {
+        if q == b'"' && b[j] == b'\\' && j + 1 < len {
+            j += 1 + s[j + 1..].chars().next().map_or(1, char::len_utf8);
+            continue;
         }
+        if triple {
+            if j + 2 < len && b[j] == q && b[j + 1] == q && b[j + 2] == q {
+                j += 3;
+                let mut extra = 0usize;
+                while extra < 2 && j < len && b[j] == q {
+                    j += 1;
+                    extra += 1;
+                }
+                return Some(j);
+            }
+        } else if b[j] == q {
+            return Some(j + 1);
+        }
+        j += s[j..].chars().next().map_or(1, char::len_utf8);
+    }
+    Some(len)
+}
+
+pub(crate) fn split_once_outside_quotes(s: &str, delim: char) -> Option<(&str, &str)> {
+    let mut i = 0usize;
+    while i < s.len() {
+        if let Some(next_i) = skip_toml_string(s, i) {
+            i = next_i;
+            continue;
+        }
+        let ch = s[i..].chars().next()?;
+        if ch == delim {
+            return Some((&s[..i], &s[i + ch.len_utf8()..]));
+        }
+        i += ch.len_utf8();
     }
     None
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let (mut parts, mut start, mut quote, mut esc, mut depth) =
-        (Vec::new(), 0, None, false, 0usize);
-    for (idx, ch) in s.char_indices() {
-        if step_quote(&mut quote, &mut esc, ch) {
+    let (mut parts, mut start, mut depth, mut i) = (Vec::new(), 0usize, 0usize, 0usize);
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        if let Some(next_i) = skip_toml_string(s, i) {
+            i = next_i;
             continue;
         }
-        match ch {
-            '[' | '{' => depth += 1,
-            ']' | '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                if !s[start..idx].trim().is_empty() {
-                    parts.push(s[start..idx].trim());
+        match bytes[i] {
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if !s[start..i].trim().is_empty() {
+                    parts.push(s[start..i].trim());
                 }
-                start = idx + 1;
+                start = i + 1;
             }
             _ => {}
         }
+        i += s[i..].chars().next().map_or(1, char::len_utf8);
     }
     if !s[start..].trim().is_empty() {
         parts.push(s[start..].trim());
@@ -684,7 +728,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 
 pub(crate) fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
     let (mut out, mut acc, mut start_line, mut brk, mut brc) =
-        (Vec::new(), String::new(), 0, 0i32, 0i32);
+        (Vec::new(), String::new(), 0, 0isize, 0isize);
     let mut scanner = crate::TomlLineScanner::new();
     for (idx, raw) in content.lines().enumerate() {
         let stripped = scanner.strip_line(raw);
@@ -696,19 +740,9 @@ pub(crate) fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, St
                 acc.push(' ');
             }
             acc.push_str(trimmed);
-            let (mut quote, mut esc) = (None, false);
-            for ch in trimmed.chars() {
-                if step_quote(&mut quote, &mut esc, ch) {
-                    continue;
-                }
-                match ch {
-                    '[' => brk += 1,
-                    ']' => brk -= 1,
-                    '{' => brc += 1,
-                    '}' => brc -= 1,
-                    _ => {}
-                }
-            }
+            let (bd, brd) = crate::toml_bracket_brace_deltas(trimmed);
+            brk += bd;
+            brc += brd;
         }
         if !acc.is_empty() && !scanner.in_multiline_string() && brk <= 0 && brc <= 0 {
             brk = 0;

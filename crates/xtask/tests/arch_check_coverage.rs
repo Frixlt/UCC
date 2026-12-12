@@ -11,11 +11,12 @@ use xtask::arch_check::{
     check_clock_hygiene, check_kernel_validation_bounds, check_no_hardcoded_o_nofollow_octal,
     check_no_sim_deps_in_lock_content, check_no_sim_deps_in_prod_lock,
     check_safety_contract_citations, check_safety_contract_isolation,
-    check_safety_contract_manifest_content, load_workspace_inventory, run_arch_check,
-    run_baseline_check, run_phase2_check, validate_kernel_validation_content,
-    validate_perf_baseline_schema, KernelSafetyBounds, CLOCK_HYGIENE_ALLOW_MARKER,
-    CLOCK_HYGIENE_TARGETS, KERNEL_VALIDATION_REL_PATH, SAFETY_CONTRACT_MANIFEST_REL_PATH,
-    SAFETY_CONTRACT_SRC_REL_PATH,
+    check_safety_contract_manifest_content, check_validation_gen_zero_diff,
+    load_workspace_inventory, run_arch_check, run_baseline_check, run_phase2_check,
+    validate_kernel_validation_content, validate_perf_baseline_schema, KernelSafetyBounds,
+    CLOCK_HYGIENE_ALLOW_MARKER, CLOCK_HYGIENE_TARGETS, KERNEL_VALIDATION_REL_PATH,
+    MIN_WORKSPACE_CRATES, PERF_BASELINE_SPEC_REL_PATH, SAFETY_CONTRACT_MANIFEST_REL_PATH,
+    SAFETY_CONTRACT_SRC_REL_PATH, SPEC_GEN_MANIFEST_REL_PATH, VALIDATION_GEN_REL_PATH,
 };
 
 fn write_file(root: &Path, rel: &str, content: &str) {
@@ -240,6 +241,9 @@ fn load_workspace_inventory_fails_closed_on_missing_manifest() {
 #[test]
 fn clock_hygiene_covers_impl_methods_monotonic_now_and_cfg_all_test() {
     let tmp = tempfile::tempdir().unwrap();
+    for t in CLOCK_HYGIENE_TARGETS {
+        fs::create_dir_all(tmp.path().join(t)).unwrap();
+    }
     write_file(
         tmp.path(),
         "crates/ucc-core/src/lib.rs",
@@ -373,4 +377,490 @@ fn toml_key_path_trims_unquoted_whitespace_around_quoted_segments() {
         vec![" keep spaces ", "key"]
     );
     assert!(xtask::split_toml_key_path(".workspace..package.").is_empty());
+}
+
+#[test]
+fn clock_hygiene_fails_closed_when_any_target_dir_is_missing() {
+    let tmp = TempDir::new().unwrap();
+    // Create 4 of 5 CLOCK_HYGIENE_TARGETS directories, omitting the last one.
+    for t in &CLOCK_HYGIENE_TARGETS[..CLOCK_HYGIENE_TARGETS.len() - 1] {
+        fs::create_dir_all(tmp.path().join(t)).unwrap();
+    }
+    let report = check_clock_hygiene(tmp.path());
+    assert!(
+        !report.passed,
+        "missing CLOCK_HYGIENE target dir must fail closed: {report:#?}"
+    );
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("CLOCK_HYGIENE")),
+        "expected CLOCK_HYGIENE missing target error, got: {report:#?}"
+    );
+}
+
+#[test]
+fn validation_gen_zero_diff_rejects_missing_and_symlink_files() {
+    // Missing validation_gen.rs even when tools manifests exist.
+    let missing_dir = TempDir::new().unwrap();
+    write_file(missing_dir.path(), "tools/Cargo.toml", "[workspace]\n");
+    write_file(missing_dir.path(), "tools/Cargo.lock", "version = 3\n");
+    write_file(
+        missing_dir.path(),
+        SPEC_GEN_MANIFEST_REL_PATH,
+        "[package]\nname = \"ucc-spec-gen\"\nversion = \"0.1.0\"\n",
+    );
+    let rep = check_validation_gen_zero_diff(missing_dir.path());
+    assert!(!rep.passed, "missing validation_gen.rs must fail: {rep:#?}");
+    assert!(
+        rep.error
+            .as_deref()
+            .is_some_and(|e| e.contains(VALIDATION_GEN_REL_PATH)),
+        "expected validation_gen.rs in error: {rep:#?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_dir = TempDir::new().unwrap();
+        write_file(sym_dir.path(), "tools/Cargo.toml", "[workspace]\n");
+        write_file(sym_dir.path(), "tools/Cargo.lock", "version = 3\n");
+        write_file(
+            sym_dir.path(),
+            SPEC_GEN_MANIFEST_REL_PATH,
+            "[package]\nname = \"ucc-spec-gen\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(sym_dir.path(), "real_gen.rs", "// real\n");
+        let dst = sym_dir.path().join(VALIDATION_GEN_REL_PATH);
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(sym_dir.path().join("real_gen.rs"), &dst).unwrap();
+
+        let sym_rep = check_validation_gen_zero_diff(sym_dir.path());
+        assert!(
+            !sym_rep.passed,
+            "symlink validation_gen.rs must fail: {sym_rep:#?}"
+        );
+        assert!(
+            sym_rep.error.is_some(),
+            "symlink validation_gen.rs must report error: {sym_rep:#?}"
+        );
+    }
+}
+
+#[test]
+fn kernel_validation_bounds_rejects_missing_symlink_and_tightened_contract_violation() {
+    let valid_gen = concat!(
+        "pub const UWCC_SMRW_MAX_LEN: usize = 64;\n",
+        "pub const UWCC_SMRW_TABLE_LIMIT: usize = 0x0100;\n",
+        "pub const UWCC_PWUP_MAX_LEVEL: u8 = 7;\n",
+        "pub const UWCC_PWBT_MAX_WATTS: u16 = 2400;\n",
+        "pub const UWCC_PWDB_MAX_WATTS: u16 = 800;\n",
+        "pub const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;\n",
+        "pub const UWCC_DEADMAN_MIN_MS: u32 = 5_000;\n",
+        "pub const UWCC_DEADMAN_MAX_MS: u32 = 30_000;\n",
+        "pub const UWCC_DEADMAN_DEFAULT_MS: u32 = 15_000;\n",
+        "pub const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1_000_000;\n",
+        "pub const EC_READ_ADDR_MIN: u16 = 0x0400;\n",
+        "pub const EC_READ_ADDR_MAX: u16 = 0x18FF;\n",
+        "pub const UWCC_MUX_MODE_MIN: u8 = 1;\n",
+        "pub const UWCC_MUX_MODE_MAX: u8 = 4;\n",
+        "pub fn ec_write_clear_mask_gen(addr: u16) -> u8 {\n",
+        "    match addr { 0x07C5 => 0x10, 0x07B9 => 0x80, _ => 0 }\n",
+        "}\n",
+    );
+    let valid_val = concat!(
+        "pub use super::validation_gen::{\n",
+        "    EC_READ_ADDR_MAX, EC_READ_ADDR_MIN, UWCC_DEADMAN_DEFAULT_MS,\n",
+        "    UWCC_DEADMAN_MAX_GEN_JUMP, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS,\n",
+        "    UWCC_FAN_DUTY_MAX_RAW, UWCC_MUX_MODE_MAX, UWCC_MUX_MODE_MIN,\n",
+        "    UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_PWUP_MAX_LEVEL,\n",
+        "    UWCC_SMRW_MAX_LEN, UWCC_SMRW_TABLE_LIMIT,\n",
+        "};\n",
+        "pub fn ec_write_clear_mask(addr: u16) -> u8 {\n",
+        "    super::validation_gen::ec_write_clear_mask_gen(addr)\n",
+        "}\n",
+    );
+
+    // 1. Missing validation.rs fails closed.
+    let missing = TempDir::new().unwrap();
+    write_file(missing.path(), VALIDATION_GEN_REL_PATH, valid_gen);
+    let rep_missing = check_kernel_validation_bounds(missing.path());
+    assert!(!rep_missing.passed);
+    assert!(rep_missing.error.is_some());
+
+    // 2. Symlink validation.rs fails closed.
+    #[cfg(unix)]
+    {
+        let sym = TempDir::new().unwrap();
+        write_file(sym.path(), VALIDATION_GEN_REL_PATH, valid_gen);
+        write_file(sym.path(), "real_validation.rs", valid_val);
+        let dst = sym.path().join(KERNEL_VALIDATION_REL_PATH);
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(sym.path().join("real_validation.rs"), &dst).unwrap();
+        let rep_sym = check_kernel_validation_bounds(sym.path());
+        assert!(
+            !rep_sym.passed,
+            "symlink validation.rs must fail: {rep_sym:#?}"
+        );
+        assert!(rep_sym.error.is_some());
+    }
+
+    // 3. Tightened threshold in tools/ucc-safety-contract/src/lib.rs violated by validation.rs.
+    let tightened = TempDir::new().unwrap();
+    write_file(tightened.path(), VALIDATION_GEN_REL_PATH, valid_gen);
+    write_file(tightened.path(), KERNEL_VALIDATION_REL_PATH, valid_val);
+    write_file(
+        tightened.path(),
+        &format!("{SAFETY_CONTRACT_SRC_REL_PATH}/lib.rs"),
+        concat!(
+            "pub const MIN_DEADMAN_MS: u64 = 5_000;\n",
+            "pub const MAX_DEADMAN_MS: u64 = 30_000;\n",
+            "pub const MAX_FAN_DUTY_RAW: u64 = 150;\n",
+        ),
+    );
+    let rep_tight = check_kernel_validation_bounds(tightened.path());
+    assert!(
+        !rep_tight.passed,
+        "tightened MAX_FAN_DUTY_RAW=150 must reject UWCC_FAN_DUTY_MAX_RAW=200: {rep_tight:#?}"
+    );
+    assert!(rep_tight.error.is_none());
+    assert!(
+        rep_tight
+            .violations
+            .iter()
+            .any(|v| v.contains("UWCC_FAN_DUTY_MAX_RAW")),
+        "expected UWCC_FAN_DUTY_MAX_RAW violation, got: {rep_tight:#?}"
+    );
+}
+
+#[test]
+fn baseline_check_rejects_under_min_crates_missing_kernel_invalid_spec_and_manifest_mismatch() {
+    // 1. Too few workspace crates (< MIN_WORKSPACE_CRATES), missing kernel/uwcc-rs, missing spec.
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n",
+    );
+    write_file(
+        tmp.path(),
+        "crates/a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "crates/b/Cargo.toml",
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\n",
+    );
+    let rep = run_baseline_check(tmp.path());
+    assert!(!rep.passed);
+    assert!(rep.workspace_crates < MIN_WORKSPACE_CRATES);
+    assert!(!rep.kernel_uwcc_rs_present);
+    assert!(!rep.spec_valid);
+    assert!(
+        rep.errors
+            .iter()
+            .any(|e| e.contains("Workspace crate count")),
+        "{:?}",
+        rep.errors
+    );
+    assert!(
+        rep.errors.iter().any(|e| e.contains("kernel/uwcc-rs")),
+        "{:?}",
+        rep.errors
+    );
+    assert!(
+        rep.errors
+            .iter()
+            .any(|e| e.contains(PERF_BASELINE_SPEC_REL_PATH)),
+        "{:?}",
+        rep.errors
+    );
+
+    // 2. Invalid JSON in specs/perf-baseline-v1.0.json.
+    fs::create_dir_all(tmp.path().join("kernel/uwcc-rs")).unwrap();
+    write_file(tmp.path(), PERF_BASELINE_SPEC_REL_PATH, "{ not valid json");
+    let rep_bad_json = run_baseline_check(tmp.path());
+    assert!(!rep_bad_json.passed);
+    assert!(rep_bad_json.kernel_uwcc_rs_present);
+    assert!(!rep_bad_json.spec_valid);
+    assert!(
+        rep_bad_json
+            .errors
+            .iter()
+            .any(|e| e.contains("Invalid/unreadable")),
+        "{:?}",
+        rep_bad_json.errors
+    );
+
+    // 3. Valid spec JSON but mismatched workspace_counts.versioned_manifests.
+    let mut live_spec: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo_root().join(PERF_BASELINE_SPEC_REL_PATH)).unwrap(),
+    )
+    .unwrap();
+    live_spec["workspace_counts"]["versioned_manifests"] = json!(999);
+    write_file(
+        tmp.path(),
+        PERF_BASELINE_SPEC_REL_PATH,
+        &serde_json::to_string_pretty(&live_spec).unwrap(),
+    );
+    let rep_mismatch = run_baseline_check(tmp.path());
+    assert!(!rep_mismatch.passed);
+    assert!(!rep_mismatch.spec_valid);
+    assert!(
+        rep_mismatch
+            .errors
+            .iter()
+            .any(|e| e.contains("versioned_manifests")),
+        "expected versioned_manifests mismatch error, got: {:?}",
+        rep_mismatch.errors
+    );
+}
+
+#[test]
+fn octal_nofollow_skips_cfg_test_on_trait_method_match_arm_assign_and_try() {
+    let ok = TempDir::new().unwrap();
+    write_file(
+        ok.path(),
+        "crates/demo/src/lib.rs",
+        r#"
+pub trait FlagProvider {
+    #[cfg(test)]
+    fn test_only_flag(&self) -> i32 { 0o400000 }
+}
+
+pub fn from_match(x: u8) -> i32 {
+    match x {
+        #[cfg(test)]
+        1 => 0o400000,
+        _ => 0,
+    }
+}
+
+pub fn with_assign_and_try(mut v: i32, f: fn(i32) -> Result<(), ()>) -> Result<i32, ()> {
+    #[cfg(test)]
+    (v = 0o400000);
+    #[cfg(test)]
+    f(0o400000)?;
+    Ok(v)
+}
+"#,
+    );
+    let rep_ok = check_no_hardcoded_o_nofollow_octal(ok.path());
+    assert!(
+        rep_ok.passed,
+        "#[cfg(test)] on trait method, match arm, assign, and try must be ignored: {rep_ok:#?}"
+    );
+}
+
+#[test]
+fn clock_hygiene_catches_realclock_methods_fn_ptr_macro_arc_and_respects_shadowing() {
+    let tmp = TempDir::new().unwrap();
+    for t in CLOCK_HYGIENE_TARGETS {
+        fs::create_dir_all(tmp.path().join(t)).unwrap();
+    }
+    write_file(
+        tmp.path(),
+        "crates/ucc-core/src/lib.rs",
+        concat!(
+            "use std::sync::{Arc, OnceLock};\n",
+            "use std::time::Instant;\n",
+            "use ucc_hardware::RealClock;\n",
+            "\n",
+            "pub async fn checks<C: Clock>(t: Instant, injected: C, once: &OnceLock<Instant>) {\n",
+            "    let _a = RealClock.elapsed_since(t);\n",
+            "    let _b = RealClock::awake_now_ns();\n",
+            "    let _c = once.get_or_init(Instant::now);\n",
+            "    tokio::select! { _ = async {} => { let _ = Instant::now(); } };\n",
+            "    let wrapped = Arc::new(RealClock);\n",
+            "    let _d = wrapped.now();\n",
+            "    let shadowed = RealClock;\n",
+            "    let shadowed = injected;\n",
+            "    let _ok = shadowed.now();\n",
+            "}\n",
+        ),
+    );
+    let report = check_clock_hygiene(tmp.path());
+    assert!(!report.passed, "expected clock hygiene violations");
+    let lines: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+    assert_eq!(
+        lines,
+        vec![6, 7, 8, 9, 11],
+        "expected violations on lines 6,7,8,9,11 and NOT on shadowed line 14; got: {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn safety_contract_enforces_allowlist_package_build_workspace_dep_redirects_and_enum_or_matches() {
+    // 1. Allowlist rejects ucc-e6-registry and ucc-sim-runtime, plus custom package.build.
+    let bad_manifest = concat!(
+        "[package]\n",
+        "name = \"ucc-safety-contract\"\n",
+        "version = \"0.1.0\"\n",
+        "build = \"gen.rs\"\n",
+        "[dependencies]\n",
+        "ucc-e6-registry = \"0.1\"\n",
+        "ucc-sim-runtime = \"0.1\"\n",
+    );
+    let m_errs = check_safety_contract_manifest_content(bad_manifest);
+    assert!(
+        m_errs.iter().any(|e| e.contains("ucc-e6-registry")),
+        "{m_errs:?}"
+    );
+    assert!(
+        m_errs.iter().any(|e| e.contains("ucc-sim-runtime")),
+        "{m_errs:?}"
+    );
+    assert!(
+        m_errs.iter().any(|e| e.contains("package.build")),
+        "{m_errs:?}"
+    );
+
+    // 2. tools/Cargo.toml subtable `[workspace.dependencies.serde]\npath = "../x"`.
+    let tmp1 = TempDir::new().unwrap();
+    write_file(
+        tmp1.path(),
+        "tools/Cargo.toml",
+        "[workspace]\n[workspace.dependencies.serde]\npath = \"../x\"\n",
+    );
+    write_file(
+        tmp1.path(),
+        SAFETY_CONTRACT_MANIFEST_REL_PATH,
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        tmp1.path(),
+        &format!("{SAFETY_CONTRACT_SRC_REL_PATH}/lib.rs"),
+        "pub enum SafetySource { FirmwareDisassembly }\npub fn f(s: SafetySource) -> bool { matches!(s, SafetySource::FirmwareDisassembly) }\n",
+    );
+    let iso1 = check_safety_contract_isolation(tmp1.path());
+    assert!(!iso1.passed);
+    assert!(
+        iso1.violations
+            .iter()
+            .any(|v| v.contains("tools/Cargo.toml")),
+        "{:?}",
+        iso1.violations
+    );
+    let fd_hits = iso1
+        .violations
+        .iter()
+        .filter(|v| v.contains("FirmwareDisassembly"))
+        .count();
+    assert!(
+        fd_hits >= 2,
+        "expected violations for both enum variant and matches! macro: {:?}",
+        iso1.violations
+    );
+
+    // 3. tools/Cargo.toml dotted key `serde.path = "../x"`.
+    let tmp2 = TempDir::new().unwrap();
+    write_file(
+        tmp2.path(),
+        "tools/Cargo.toml",
+        "[workspace]\n[workspace.dependencies]\nserde.path = \"../x\"\n",
+    );
+    write_file(
+        tmp2.path(),
+        SAFETY_CONTRACT_MANIFEST_REL_PATH,
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        tmp2.path(),
+        &format!("{SAFETY_CONTRACT_SRC_REL_PATH}/lib.rs"),
+        "pub const OK: u32 = 1;\n",
+    );
+    let iso2 = check_safety_contract_isolation(tmp2.path());
+    assert!(!iso2.passed);
+    assert!(
+        iso2.violations
+            .iter()
+            .any(|v| v.contains("tools/Cargo.toml")),
+        "{:?}",
+        iso2.violations
+    );
+}
+
+#[test]
+fn phase2_and_baseline_reject_cast_wildcard_param_duplicate_arm_inline_mod_and_missing_crates_table(
+) {
+    let bounds = KernelSafetyBounds::default();
+
+    // Expr::Cast in constant and mask, duplicate early 0x07C5 arm, inline mod validation_gen.
+    let bad_cast_dup_mod = concat!(
+        "mod validation_gen { pub const X: u8 = 1; }\n",
+        "pub const UWCC_SMRW_MAX_LEN: usize = 64;\n",
+        "pub const UWCC_SMRW_TABLE_LIMIT: usize = 0x0100;\n",
+        "pub const UWCC_PWUP_MAX_LEVEL: u8 = 7;\n",
+        "pub const UWCC_PWBT_MAX_WATTS: u16 = 2400;\n",
+        "pub const UWCC_PWDB_MAX_WATTS: u16 = 800;\n",
+        "pub const UWCC_FAN_DUTY_MAX_RAW: u8 = 200u16 as u8;\n",
+        "pub const UWCC_DEADMAN_MIN_MS: u32 = 5_000;\n",
+        "pub const UWCC_DEADMAN_MAX_MS: u32 = 30_000;\n",
+        "pub const UWCC_DEADMAN_DEFAULT_MS: u32 = 15_000;\n",
+        "pub const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1_000_000;\n",
+        "pub const EC_READ_ADDR_MIN: u16 = 0x0400;\n",
+        "pub const EC_READ_ADDR_MAX: u16 = 0x18FF;\n",
+        "pub const UWCC_MUX_MODE_MIN: u8 = 1;\n",
+        "pub const UWCC_MUX_MODE_MAX: u8 = 4;\n",
+        "pub fn ec_write_clear_mask(addr: u16) -> u8 {\n",
+        "    match addr { 0x07C5 => 0x00, 0x07C5 => 0x10u16 as u8, 0x07B9 => 0x80, _ => 0 }\n",
+        "}\n",
+    );
+    let errs = validate_kernel_validation_content(bad_cast_dup_mod, bounds);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("inline `mod validation_gen`")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("UWCC_FAN_DUTY_MAX_RAW")),
+        "{errs:?}"
+    );
+    assert!(errs.iter().any(|e| e.contains("0x07C5")), "{errs:?}");
+
+    // Wildcard parameter `ec_write_clear_mask(_: u16)` must be rejected.
+    let bad_wildcard = "pub fn ec_write_clear_mask(_: u16) -> u8 { 0 }\n";
+    let w_errs = validate_kernel_validation_content(bad_wildcard, bounds);
+    assert!(
+        w_errs.iter().any(|e| e.contains("named identifier")),
+        "{w_errs:?}"
+    );
+
+    // validate_perf_baseline_schema without `workspace_counts.crates`.
+    let mut spec: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo_root().join(PERF_BASELINE_SPEC_REL_PATH)).unwrap(),
+    )
+    .unwrap();
+    spec["workspace_counts"]
+        .as_object_mut()
+        .unwrap()
+        .remove("crates");
+    let s_errs = validate_perf_baseline_schema(&spec);
+    assert!(
+        s_errs.iter().any(|e| e.contains("workspace_counts.crates")),
+        "expected missing workspace_counts.crates error, got: {s_errs:?}"
+    );
+}
+
+#[test]
+fn sim_deps_lock_check_handles_triple_quoted_brackets_before_forbidden_crate() {
+    let lock = concat!(
+        "[[package]]\n",
+        "name = \"ucc-core\"\n",
+        "version = \"1.2.0\"\n",
+        "description = \"\"\"uses \" [tag\"\"\"\n",
+        "\n",
+        "[[package]]\n",
+        "name = \"proptest\"\n",
+        "version = \"1.5.0\"\n",
+    );
+    let rep = check_no_sim_deps_in_lock_content(lock);
+    assert!(
+        !rep.passed,
+        "proptest after triple-quoted string must be caught: {rep:#?}"
+    );
+    assert_eq!(rep.violations.len(), 1);
+    assert_eq!(rep.violations[0].crate_name, "proptest");
 }

@@ -406,7 +406,9 @@ pub(crate) fn collect_all_rs_files(
     if !check_dir_not_symlink(dir)? {
         return Ok(());
     }
-    collect_all_rs_files_inner(dir, skip_top_dir, 0, out)
+    collect_all_rs_files_inner(dir, skip_top_dir, 0, out)?;
+    out.sort();
+    Ok(())
 }
 
 fn collect_all_rs_files_inner(
@@ -443,38 +445,90 @@ fn collect_all_rs_files_inner(
     Ok(())
 }
 
+enum GlobToken<'a> {
+    Star,
+    Any,
+    Literal(char),
+    Class { neg: bool, chars: &'a [char] },
+}
+
+fn class_matches(neg: bool, mut rem: &[char], tc: char) -> bool {
+    let mut matched = false;
+    while let Some(&c) = rem.first() {
+        if rem.get(1) == Some(&'-') && rem.len() >= 3 {
+            matched |= tc >= c && tc <= rem[2];
+            rem = &rem[3..];
+        } else {
+            matched |= tc == c;
+            rem = &rem[1..];
+        }
+    }
+    matched != neg
+}
+
 pub(crate) fn glob_segment_matches(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    glob_match_slice(&p, &t)
-}
-
-fn glob_match_slice(p: &[char], t: &[char]) -> bool {
-    match (p.first(), t.first()) {
-        (None, None) => true,
-        (Some('*'), _) => {
-            glob_match_slice(&p[1..], t) || (!t.is_empty() && glob_match_slice(p, &t[1..]))
+    let mut tokens = Vec::with_capacity(p.len());
+    let mut idx = 0usize;
+    while idx < p.len() {
+        match p[idx] {
+            '*' => {
+                tokens.push(GlobToken::Star);
+                idx += 1;
+            }
+            '?' => {
+                tokens.push(GlobToken::Any);
+                idx += 1;
+            }
+            '[' => {
+                let Some(close) = p[idx + 1..].iter().position(|&c| c == ']') else {
+                    return false;
+                };
+                let class = &p[idx + 1..idx + 1 + close];
+                let (neg, chars) = match class.first() {
+                    Some('!' | '^') => (true, &class[1..]),
+                    _ => (false, class),
+                };
+                tokens.push(GlobToken::Class { neg, chars });
+                idx += 2 + close;
+            }
+            ch => {
+                tokens.push(GlobToken::Literal(ch));
+                idx += 1;
+            }
         }
-        (Some('?'), Some(_)) => glob_match_slice(&p[1..], &t[1..]),
-        (Some('['), Some(&tc)) => p[1..].iter().position(|&c| c == ']').is_some_and(|close| {
-            let class = &p[1..1 + close];
-            let (neg, mut rem) = match class.first() {
-                Some('!' | '^') => (true, &class[1..]),
-                _ => (false, class),
-            };
-            let mut matched = false;
-            while let Some(&c) = rem.first() {
-                if rem.get(1) == Some(&'-') && rem.len() >= 3 {
-                    matched |= tc >= c && tc <= rem[2];
-                    rem = &rem[3..];
-                } else {
-                    matched |= tc == c;
-                    rem = &rem[1..];
+    }
+
+    let n = t.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for tok in tokens {
+        match tok {
+            GlobToken::Star => {
+                for j in 1..=n {
+                    dp[j] |= dp[j - 1];
                 }
             }
-            matched != neg && glob_match_slice(&p[2 + close..], &t[1..])
-        }),
-        (Some(&pc), Some(&tc)) if pc == tc => glob_match_slice(&p[1..], &t[1..]),
-        _ => false,
+            GlobToken::Any => {
+                for j in (1..=n).rev() {
+                    dp[j] = dp[j - 1];
+                }
+                dp[0] = false;
+            }
+            GlobToken::Literal(pc) => {
+                for j in (1..=n).rev() {
+                    dp[j] = dp[j - 1] && t[j - 1] == pc;
+                }
+                dp[0] = false;
+            }
+            GlobToken::Class { neg, chars } => {
+                for j in (1..=n).rev() {
+                    dp[j] = dp[j - 1] && class_matches(neg, chars, t[j - 1]);
+                }
+                dp[0] = false;
+            }
+        }
     }
+    dp[n]
 }

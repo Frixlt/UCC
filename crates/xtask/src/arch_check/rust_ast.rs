@@ -59,57 +59,75 @@ pub(crate) fn preprocess_rust_source(
     strip_cfg_test: bool,
     strip_strings: bool,
 ) -> String {
-    let mut lines: Vec<String> = source.lines().map(ToOwned::to_owned).collect();
+    let line_starts = compute_line_starts(source);
+    let mut skip_ranges = Vec::new();
     if strip_cfg_test {
         if let Ok(file) = syn::parse_file(source) {
-            let mut collector = CfgTestLineCollector::default();
+            let mut collector = CfgTestSpanCollector {
+                src: source,
+                ls: &line_starts,
+                ranges: Vec::new(),
+            };
             collector.visit_file(&file);
-            let total = lines.len();
-            for (start, end) in collector.ranges {
-                for line_no in start..=end.min(total) {
-                    if let Some(slot) = lines.get_mut(line_no.saturating_sub(1)) {
-                        slot.clear();
-                    }
-                }
-            }
+            skip_ranges = collector.ranges;
         }
     }
-    let joined = lines.join("\n");
-    strip_rust_comments_and_strings(&joined, strip_strings)
+    strip_rust_comments_and_strings(source, &line_starts, &skip_ranges, strip_strings)
 }
 
-#[derive(Default)]
-struct CfgTestLineCollector {
+fn compute_line_starts(src: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(
+            src.bytes()
+                .enumerate()
+                .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
+        )
+        .collect()
+}
+
+struct CfgTestSpanCollector<'a> {
+    src: &'a str,
+    ls: &'a [usize],
     ranges: Vec<(usize, usize)>,
 }
 
-fn token_stream_line_range(ts: proc_macro2::TokenStream) -> Option<(usize, usize)> {
-    fn walk(ts: proc_macro2::TokenStream, lo: &mut usize, hi: &mut usize) {
-        fn bump(sp: proc_macro2::Span, lo: &mut usize, hi: &mut usize) {
-            let (s, e) = (sp.start().line, sp.end().line);
-            if s > 0 {
+fn token_stream_byte_range(
+    src: &str,
+    ls: &[usize],
+    ts: proc_macro2::TokenStream,
+) -> Option<(usize, usize)> {
+    fn walk(src: &str, ls: &[usize], ts: proc_macro2::TokenStream, lo: &mut usize, hi: &mut usize) {
+        fn bump(src: &str, ls: &[usize], sp: proc_macro2::Span, lo: &mut usize, hi: &mut usize) {
+            if let Some((s, e)) = span_bytes(src, ls, sp) {
                 *lo = (*lo).min(s);
+                *hi = (*hi).max(e);
             }
-            *hi = (*hi).max(e);
         }
         for tt in ts {
-            bump(tt.span(), lo, hi);
+            bump(src, ls, tt.span(), lo, hi);
             if let proc_macro2::TokenTree::Group(g) = tt {
-                bump(g.span_open(), lo, hi);
-                bump(g.span_close(), lo, hi);
-                walk(g.stream(), lo, hi);
+                bump(src, ls, g.span_open(), lo, hi);
+                bump(src, ls, g.span_close(), lo, hi);
+                walk(src, ls, g.stream(), lo, hi);
             }
         }
     }
     let (mut lo, mut hi) = (usize::MAX, 0usize);
-    walk(ts, &mut lo, &mut hi);
-    (lo <= hi && hi > 0).then_some((lo, hi))
+    walk(src, ls, ts, &mut lo, &mut hi);
+    (lo < hi && hi <= src.len()).then_some((lo, hi))
 }
 
-impl<'ast> Visit<'ast> for CfgTestLineCollector {
+impl CfgTestSpanCollector<'_> {
+    fn record_node(&mut self, ts: proc_macro2::TokenStream) {
+        self.ranges
+            .extend(token_stream_byte_range(self.src, self.ls, ts));
+    }
+}
+
+impl<'ast> Visit<'ast> for CfgTestSpanCollector<'_> {
     fn visit_file(&mut self, file: &'ast syn::File) {
         if has_cfg_test_attr(&file.attrs) {
-            self.ranges.push((1, usize::MAX));
+            self.ranges.push((0, self.src.len()));
             return;
         }
         visit::visit_file(self, file);
@@ -117,10 +135,7 @@ impl<'ast> Visit<'ast> for CfgTestLineCollector {
 
     fn visit_item(&mut self, item: &'ast Item) {
         if has_cfg_test_attr(item_attrs(item)) {
-            self.ranges
-                .extend(token_stream_line_range(quote::ToTokens::to_token_stream(
-                    item,
-                )));
+            self.record_node(quote::ToTokens::to_token_stream(item));
             return;
         }
         visit::visit_item(self, item);
@@ -128,10 +143,7 @@ impl<'ast> Visit<'ast> for CfgTestLineCollector {
 
     fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
         if has_cfg_test_attr(impl_item_attrs(item)) {
-            self.ranges
-                .extend(token_stream_line_range(quote::ToTokens::to_token_stream(
-                    item,
-                )));
+            self.record_node(quote::ToTokens::to_token_stream(item));
             return;
         }
         visit::visit_impl_item(self, item);
@@ -139,10 +151,7 @@ impl<'ast> Visit<'ast> for CfgTestLineCollector {
 
     fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
         if has_cfg_test_attr(trait_item_attrs(item)) {
-            self.ranges
-                .extend(token_stream_line_range(quote::ToTokens::to_token_stream(
-                    item,
-                )));
+            self.record_node(quote::ToTokens::to_token_stream(item));
             return;
         }
         visit::visit_trait_item(self, item);
@@ -150,10 +159,7 @@ impl<'ast> Visit<'ast> for CfgTestLineCollector {
 
     fn visit_field(&mut self, field: &'ast syn::Field) {
         if has_cfg_test_attr(&field.attrs) {
-            self.ranges
-                .extend(token_stream_line_range(quote::ToTokens::to_token_stream(
-                    field,
-                )));
+            self.record_node(quote::ToTokens::to_token_stream(field));
             return;
         }
         visit::visit_field(self, field);
@@ -161,13 +167,42 @@ impl<'ast> Visit<'ast> for CfgTestLineCollector {
 
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
         if stmt_is_cfg_test(stmt) {
-            self.ranges
-                .extend(token_stream_line_range(quote::ToTokens::to_token_stream(
-                    stmt,
-                )));
+            self.record_node(quote::ToTokens::to_token_stream(stmt));
             return;
         }
         visit::visit_stmt(self, stmt);
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if has_cfg_test_attr(&arm.attrs) {
+            self.record_node(quote::ToTokens::to_token_stream(arm));
+            return;
+        }
+        visit::visit_arm(self, arm);
+    }
+
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if has_cfg_test_attr(&variant.attrs) {
+            self.record_node(quote::ToTokens::to_token_stream(variant));
+            return;
+        }
+        visit::visit_variant(self, variant);
+    }
+
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        if has_cfg_test_attr(&fv.attrs) {
+            self.record_node(quote::ToTokens::to_token_stream(fv));
+            return;
+        }
+        visit::visit_field_value(self, fv);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if has_cfg_test_attr(expr_attrs(expr)) {
+            self.record_node(quote::ToTokens::to_token_stream(expr));
+            return;
+        }
+        visit::visit_expr(self, expr);
     }
 }
 
@@ -212,20 +247,47 @@ pub(super) fn trait_item_attrs(item: &syn::TraitItem) -> &[Attribute] {
     }
 }
 
-fn expr_attrs(expr: &Expr) -> &[Attribute] {
+pub(super) fn expr_attrs(expr: &Expr) -> &[Attribute] {
     match expr {
+        Expr::Array(e) => &e.attrs,
+        Expr::Assign(e) => &e.attrs,
+        Expr::Async(e) => &e.attrs,
+        Expr::Await(e) => &e.attrs,
+        Expr::Binary(e) => &e.attrs,
         Expr::Block(e) => &e.attrs,
+        Expr::Break(e) => &e.attrs,
         Expr::Call(e) => &e.attrs,
+        Expr::Cast(e) => &e.attrs,
         Expr::Closure(e) => &e.attrs,
+        Expr::Const(e) => &e.attrs,
+        Expr::Continue(e) => &e.attrs,
+        Expr::Field(e) => &e.attrs,
         Expr::ForLoop(e) => &e.attrs,
+        Expr::Group(e) => &e.attrs,
         Expr::If(e) => &e.attrs,
+        Expr::Index(e) => &e.attrs,
+        Expr::Infer(e) => &e.attrs,
+        Expr::Let(e) => &e.attrs,
+        Expr::Lit(e) => &e.attrs,
         Expr::Loop(e) => &e.attrs,
         Expr::Macro(e) => &e.attrs,
         Expr::Match(e) => &e.attrs,
         Expr::MethodCall(e) => &e.attrs,
+        Expr::Paren(e) => &e.attrs,
+        Expr::Path(e) => &e.attrs,
+        Expr::Range(e) => &e.attrs,
+        Expr::RawAddr(e) => &e.attrs,
+        Expr::Reference(e) => &e.attrs,
+        Expr::Repeat(e) => &e.attrs,
         Expr::Return(e) => &e.attrs,
+        Expr::Struct(e) => &e.attrs,
+        Expr::Try(e) => &e.attrs,
+        Expr::TryBlock(e) => &e.attrs,
+        Expr::Tuple(e) => &e.attrs,
+        Expr::Unary(e) => &e.attrs,
         Expr::Unsafe(e) => &e.attrs,
         Expr::While(e) => &e.attrs,
+        Expr::Yield(e) => &e.attrs,
         _ => &[],
     }
 }
@@ -239,22 +301,20 @@ pub(super) fn stmt_is_cfg_test(stmt: &syn::Stmt) -> bool {
     }
 }
 
-fn strip_rust_comments_and_strings(src: &str, strip_strings: bool) -> String {
+fn strip_rust_comments_and_strings(
+    src: &str,
+    line_starts: &[usize],
+    skip_ranges: &[(usize, usize)],
+    strip_strings: bool,
+) -> String {
     let Ok(ts) = src.parse::<proc_macro2::TokenStream>() else {
         return src.to_string();
     };
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(
-            src.bytes()
-                .enumerate()
-                .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
-        )
-        .collect();
     let mut out: Vec<u8> = src
         .bytes()
         .map(|b| if b == b'\n' { b'\n' } else { b' ' })
         .collect();
-    copy_token_spans(src, &line_starts, ts, strip_strings, &mut out);
+    copy_token_spans(src, line_starts, skip_ranges, ts, strip_strings, &mut out);
     String::from_utf8(out).unwrap_or_else(|_| src.to_string())
 }
 
@@ -272,19 +332,23 @@ fn span_bytes(src: &str, ls: &[usize], sp: proc_macro2::Span) -> Option<(usize, 
     (s < e && e <= src.len()).then_some((s, e))
 }
 
-fn is_comment_span(src: &str, ls: &[usize], sp: proc_macro2::Span, s: usize) -> bool {
-    let line_base = ls
-        .get(sp.start().line.saturating_sub(1))
-        .copied()
-        .unwrap_or(0);
-    src[s..].starts_with("//")
-        || src[s..].starts_with("/*")
-        || src[line_base..s].trim_start().starts_with("//")
+fn is_comment_span(src: &str, s: usize) -> bool {
+    src[s..].starts_with("//") || src[s..].starts_with("/*")
 }
 
-fn copy_span(src: &str, ls: &[usize], sp: proc_macro2::Span, out: &mut [u8]) {
+fn span_in_skip_ranges(s: usize, e: usize, skip_ranges: &[(usize, usize)]) -> bool {
+    skip_ranges.iter().any(|&(rs, re)| s >= rs && e <= re)
+}
+
+fn copy_span(
+    src: &str,
+    ls: &[usize],
+    skip_ranges: &[(usize, usize)],
+    sp: proc_macro2::Span,
+    out: &mut [u8],
+) {
     if let Some((s, e)) = span_bytes(src, ls, sp) {
-        if !is_comment_span(src, ls, sp, s) {
+        if !is_comment_span(src, s) && !span_in_skip_ranges(s, e, skip_ranges) {
             out[s..e].copy_from_slice(&src.as_bytes()[s..e]);
         }
     }
@@ -293,6 +357,7 @@ fn copy_span(src: &str, ls: &[usize], sp: proc_macro2::Span, out: &mut [u8]) {
 fn copy_token_spans(
     src: &str,
     ls: &[usize],
+    skip_ranges: &[(usize, usize)],
     ts: proc_macro2::TokenStream,
     strip_str: bool,
     out: &mut [u8],
@@ -300,13 +365,18 @@ fn copy_token_spans(
     for tt in ts {
         match tt {
             proc_macro2::TokenTree::Group(g) => {
-                copy_span(src, ls, g.span_open(), out);
-                copy_token_spans(src, ls, g.stream(), strip_str, out);
-                copy_span(src, ls, g.span_close(), out);
+                if let Some((gs, ge)) = span_bytes(src, ls, g.span()) {
+                    if is_comment_span(src, gs) || span_in_skip_ranges(gs, ge, skip_ranges) {
+                        continue;
+                    }
+                }
+                copy_span(src, ls, skip_ranges, g.span_open(), out);
+                copy_token_spans(src, ls, skip_ranges, g.stream(), strip_str, out);
+                copy_span(src, ls, skip_ranges, g.span_close(), out);
             }
             proc_macro2::TokenTree::Literal(lit) => {
                 if let Some((s, e)) = span_bytes(src, ls, lit.span()) {
-                    if is_comment_span(src, ls, lit.span(), s) {
+                    if is_comment_span(src, s) || span_in_skip_ranges(s, e, skip_ranges) {
                         continue;
                     }
                     let slice = &src[s..e];
@@ -325,8 +395,8 @@ fn copy_token_spans(
                     }
                 }
             }
-            proc_macro2::TokenTree::Ident(id) => copy_span(src, ls, id.span(), out),
-            proc_macro2::TokenTree::Punct(p) => copy_span(src, ls, p.span(), out),
+            proc_macro2::TokenTree::Ident(id) => copy_span(src, ls, skip_ranges, id.span(), out),
+            proc_macro2::TokenTree::Punct(p) => copy_span(src, ls, skip_ranges, p.span(), out),
         }
     }
 }
@@ -455,9 +525,39 @@ impl<'ast> Visit<'ast> for OctalNofollowVisitor<'_> {
             visit::visit_impl_item(self, item);
         }
     }
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if !has_cfg_test_attr(trait_item_attrs(item)) {
+            visit::visit_trait_item(self, item);
+        }
+    }
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if !has_cfg_test_attr(&field.attrs) {
+            visit::visit_field(self, field);
+        }
+    }
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
         if !stmt_is_cfg_test(stmt) {
             visit::visit_stmt(self, stmt);
+        }
+    }
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if !has_cfg_test_attr(&arm.attrs) {
+            visit::visit_arm(self, arm);
+        }
+    }
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if !has_cfg_test_attr(&variant.attrs) {
+            visit::visit_variant(self, variant);
+        }
+    }
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        if !has_cfg_test_attr(&fv.attrs) {
+            visit::visit_field_value(self, fv);
+        }
+    }
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if !has_cfg_test_attr(expr_attrs(expr)) {
+            visit::visit_expr(self, expr);
         }
     }
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {

@@ -3280,6 +3280,54 @@ pub fn verify_gallery_output(theme_dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+fn read_workspace_release_version(repo_root: &Path) -> Result<String, String> {
+    let cargo_toml = repo_root.join("Cargo.toml");
+    let content = match crate::read_regular_to_string_nofollow(&cargo_toml) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(env!("CARGO_PKG_VERSION").to_string());
+        }
+        Err(e) => {
+            return Err(format!("Failed reading {}: {e}", cargo_toml.display()));
+        }
+    };
+    let mut in_workspace_pkg = false;
+    for (_, stmt) in crate::combine_multiline_toml_statements(&content) {
+        if let Some((segs, is_arr)) = crate::parse_toml_table_header(&stmt) {
+            in_workspace_pkg =
+                !is_arr && segs.len() == 2 && segs[0] == "workspace" && segs[1] == "package";
+            continue;
+        }
+        if in_workspace_pkg {
+            if let Some((lhs, rhs)) = crate::split_once_eq_outside_quotes(&stmt) {
+                let segs = crate::split_toml_key_path(lhs);
+                if segs.len() == 1 && segs[0] == "version" {
+                    let trimmed = rhs.trim();
+                    if let Some(v) = trimmed
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| {
+                            trimmed
+                                .strip_prefix('\'')
+                                .and_then(|s| s.strip_suffix('\''))
+                        })
+                    {
+                        return Ok(v.to_string());
+                    }
+                    return Err(format!(
+                        "Invalid [workspace.package] version in {}: {trimmed}",
+                        cargo_toml.display()
+                    ));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Missing [workspace.package] version in {}",
+        cargo_toml.display()
+    ))
+}
+
 fn read_build_version(version_h: &Path) -> Result<String, String> {
     let text = crate::read_regular_to_string_nofollow(version_h)
         .map_err(|e| format!("Failed reading {}: {e}", version_h.display()))?;
@@ -3340,6 +3388,7 @@ pub fn capture_gallery(
     let output = fs::canonicalize(&normalized_output_dir)
         .map_err(|e| format!("Failed resolving output dir: {e}"))?;
 
+    let release_version = read_workspace_release_version(repo_root)?;
     let build_version = read_build_version(&build.join("include/version.h"))?;
     let audit_script = repo_root
         .join("tests/run_gui_audit_test.sh")
@@ -3429,7 +3478,7 @@ pub fn capture_gallery(
         .to_string();
 
     let manifest = json!({
-        "release": env!("CARGO_PKG_VERSION"),
+        "release": release_version,
         "buildVersion": build_version,
         "sourceCommit": commit,
         "qtVersion": qt_version,

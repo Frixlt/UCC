@@ -56,12 +56,15 @@ fn env_is_truthy(name: &str) -> bool {
 #[cfg(unix)]
 fn require_non_root_or_skip(context: &str) -> bool {
     if xtask::maintenance::current_euid_is_root() {
-        if env_is_truthy("CI") || env_is_truthy("UCC_REQUIRE_NON_ROOT_TESTS") {
+        if env_is_truthy("CI") {
+            panic!("{context}: non-root permission tests cannot be skipped in CI");
+        }
+        if !env_is_truthy("UCC_ALLOW_SKIP_ROOT_TESTS") {
             panic!(
-                "{context}: non-root permission tests are required in CI / UCC_REQUIRE_NON_ROOT_TESTS=1"
+                "{context}: running as root bypasses DAC permission checks; run as non-root or set UCC_ALLOW_SKIP_ROOT_TESTS=1 to explicitly allow skipping"
             );
         }
-        eprintln!("skipping {context}: running as root (DAC 0o000 bypass)");
+        eprintln!("skipping {context}: running as root (UCC_ALLOW_SKIP_ROOT_TESTS=1)");
         false
     } else {
         true
@@ -1342,6 +1345,18 @@ fn xtask_cli_wiring_enforce_unexpected_arg_parser_check_and_capture_gallery_defa
     let passed = json["passed"]
         .as_bool()
         .expect("wiring-check JSON must include boolean `passed`");
+    let status = json["status"]
+        .as_str()
+        .expect("wiring-check --enforce JSON must include string `status`");
+    let expected_status = if passed {
+        "WIRED"
+    } else {
+        "INTEGRATION_BLOCKED"
+    };
+    assert_eq!(
+        status, expected_status,
+        "wiring-check --enforce status `{status}` does not match passed={passed} in {json}"
+    );
     if passed {
         assert!(out.status.success());
     } else {
