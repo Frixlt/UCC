@@ -458,13 +458,36 @@ fn sim_deps_and_baseline_toml_escapes_globs_and_fs_errors() {
         {
             let _g1 = ChmodGuard::set(&perm_tmp.path().join("specs"), 0o000);
             let _g2 = ChmodGuard::set(&perm_tmp.path().join("debian"), 0o000);
-            let _g3 = ChmodGuard::set(&perm_tmp.path().join("locked_star"), 0o000);
             let _g4 = ChmodGuard::set(&perm_tmp.path().join("locked_deep"), 0o000);
-            let r = run_baseline_check(perm_tmp.path());
-            assert!(!r.passed);
+            {
+                let _g3 = ChmodGuard::set(&perm_tmp.path().join("locked_star"), 0o000);
+                let r = run_baseline_check(perm_tmp.path());
+                assert!(!r.passed);
+                for expected_path in ["specs", "debian", "locked_star"] {
+                    assert!(
+                        r.errors.iter().any(|e| {
+                            e.contains(expected_path)
+                                && (e.contains("Permission denied")
+                                    || e.contains("read_dir")
+                                    || e.contains("symlink_metadata"))
+                        }),
+                        "expected permission error for `{expected_path}`, got: {:?}",
+                        r.errors
+                    );
+                }
+            }
+            // With `locked_star` readable again, `locked_deep/**` must now hit PermissionDenied.
+            let r_deep = run_baseline_check(perm_tmp.path());
+            assert!(!r_deep.passed);
             assert!(
-                !r.errors.is_empty(),
-                "expected filesystem errors in baseline report"
+                r_deep.errors.iter().any(|e| {
+                    e.contains("locked_deep")
+                        && (e.contains("Permission denied")
+                            || e.contains("read_dir")
+                            || e.contains("symlink_metadata"))
+                }),
+                "expected permission error for `locked_deep`, got: {:?}",
+                r_deep.errors
             );
         }
     }
@@ -505,7 +528,7 @@ fn safety_contract_isolation_manifest_and_fs_errors() {
     );
     write_file(
         tmp.path(),
-        "tools/ucc-safety-contract/src/eof_include.rs",
+        "tools/ucc-safety-contract/tests/eof_include.rs",
         "pub const B: &str = include_str!",
     );
     let r_eof = check_safety_contract_isolation(tmp.path());
@@ -513,6 +536,27 @@ fn safety_contract_isolation_manifest_and_fs_errors() {
         !r_eof.passed,
         "expected include_str! at EOF violation: {:?}",
         r_eof
+    );
+    assert!(
+        r_eof.error.is_none(),
+        "unexpected top-level error: {:?}",
+        r_eof.error
+    );
+    assert!(
+        r_eof
+            .violations
+            .iter()
+            .any(|v| v.contains("eof_include.rs")),
+        "expected tests/eof_include.rs violation, got: {:?}",
+        r_eof.violations
+    );
+    assert!(
+        !r_eof
+            .violations
+            .iter()
+            .any(|v| v.contains("target/ignored.rs")),
+        "target/ignored.rs must be skipped, got: {:?}",
+        r_eof.violations
     );
 
     // 3. `check_safety_contract_manifest_content` edge cases:

@@ -1830,9 +1830,13 @@ fn desktop_transition_quiesce_stop_failure_cleans_up_and_activate_rejects_non_qu
         "expected stop failure error, got: {err}"
     );
     assert!(
-        !state_dir.exists(),
-        "state directory must be removed when systemctl --user stop fails"
+        state_dir.join("state.json").is_file(),
+        "quiescing state.json must be preserved on stop failure so restore() can recover partially stopped units"
     );
+    let persisted: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state_dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(persisted["phase"], "quiescing");
+    assert_eq!(persisted["oldUnits"], json!(["tuxedo-power-tray.service"]));
 
     // activate() must reject any state whose phase is not "quiesced".
     let prefs_file = tmp.path().join("desktop-preferences.json");

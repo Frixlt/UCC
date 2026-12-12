@@ -854,17 +854,26 @@ fn safety_contract_manifest_and_isolation_edge_cases() {
         concat!(
             "pub const NOTE: &str = \"éé../Cargo.toml\";\n",
             "pub fn partial_ident() { let _ = my_std_name; }\n",
-            "pub fn bare_include() { include_str! }\n",
         ),
+    );
+    write_file(
+        root,
+        "tools/ucc-safety-contract/tests/bare_include.rs",
+        "pub fn bare_include() { include_str! }\n",
     );
     let report = check_safety_contract_isolation(root);
     assert!(!report.passed);
     assert!(
+        report.error.is_none(),
+        "unexpected top-level error: {:?}",
+        report.error
+    );
+    assert!(
         report
             .violations
             .iter()
-            .any(|v| v.contains("include_str!") || v.contains("include")),
-        "expected include_str! violation: {:?}",
+            .any(|v| v.contains("bare_include.rs") && v.contains("include_str")),
+        "expected tests/bare_include.rs include_str! violation: {:?}",
         report.violations
     );
 
@@ -972,8 +981,41 @@ fn safety_contract_citations_escapes_annotations_borrows_and_shorthand() {
     let report = check_safety_contract_citations(root);
     assert!(!report.passed);
     assert!(
-        !report.violations.is_empty(),
-        "expected citation violations: {report:?}"
+        report.error.is_none(),
+        "unexpected top-level citation error: {:?}",
+        report.error
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.contains("empty `citation` string literal")),
+        "expected empty-citation escape violation, got: {:?}",
+        report.violations
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.contains("raw-mut borrow of `.citation`")),
+        "expected addr_of_mut! citation violation, got: {:?}",
+        report.violations
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.contains("non-literal field-init shorthand for `citation`")),
+        "expected struct-literal shorthand citation violation, got: {:?}",
+        report.violations
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.contains("non-literal or empty `citation` value")),
+        "expected malformed citation type-annotation violation, got: {:?}",
+        report.violations
     );
 
     #[cfg(unix)]

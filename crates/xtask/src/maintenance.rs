@@ -2827,10 +2827,9 @@ impl<'a> DesktopTransition<'a> {
         if !state.old_units.is_empty() {
             let mut stop_args: Vec<&str> = vec!["--user", "stop"];
             stop_args.extend(state.old_units.iter().map(String::as_str));
-            if let Err(err) = run_checked(self.runner, "systemctl", &stop_args, &[]) {
-                let _ = fs::remove_dir_all(&self.directory);
-                return Err(err);
-            }
+            // Keep persisted `phase = "quiescing"` state and backup files intact on stop failure
+            // so `restore()` can recover any legacy units that were already stopped before failure.
+            run_checked(self.runner, "systemctl", &stop_args, &[])?;
         }
         state.phase = "quiesced".to_string();
         self.save(&state)?;

@@ -591,8 +591,30 @@ fn phase3_check_fs_errors_in_daemon_core_uccd_and_member_crates() {
 
     // 4. `tools/Cargo.toml` with glob `members = ["crates/*"]` where `tools/crates` is unreadable
     //    AND `tools/member_locked/src` is unreadable so `check_file_not_symlink` returns Err.
+    // Seed valid files in each parent dir so empty-dir diagnostics cannot mask PermissionDenied.
+    fs::write(
+        root.join("crates/ucc-daemon-core/src/lib.rs"),
+        "pub fn ok() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/uccd/src/lib.rs"),
+        "pub struct UccdFacade { pub a: u8 }\n",
+    )
+    .unwrap();
+
     let tools_crates_locked = root.join("tools/crates");
-    fs::create_dir_all(&tools_crates_locked).unwrap();
+    fs::create_dir_all(tools_crates_locked.join("c1/src")).unwrap();
+    fs::write(
+        tools_crates_locked.join("c1/Cargo.toml"),
+        "[package]\nname = \"c1\"\nversion = \"0.1.0\"\n[lints]\nworkspace = true\n",
+    )
+    .unwrap();
+    fs::write(
+        tools_crates_locked.join("c1/src/lib.rs"),
+        "#![forbid(unsafe_code)]\npub fn ok() {}\n",
+    )
+    .unwrap();
     fs::set_permissions(&tools_crates_locked, fs::Permissions::from_mode(0o000)).unwrap();
     let _g4 = ChmodGuard::new(tools_crates_locked, 0o755);
 
@@ -619,6 +641,12 @@ unsafe_code = "forbid"
     )
     .unwrap();
 
+    let is_fs_perm_err = |v: &str| {
+        v.contains("Permission denied")
+            || v.contains("read_dir")
+            || v.contains("symlink_metadata")
+            || v.contains("Failed")
+    };
     let report = run_phase3_check(root);
     assert!(!report.passed);
     assert!(
@@ -626,8 +654,8 @@ unsafe_code = "forbid"
             .daemon_core_file_loc_limit
             .violations
             .iter()
-            .any(|v| v.contains("crates/ucc-daemon-core/src")),
-        "expected daemon_core_file_loc_limit fs error, got: {:?}",
+            .any(|v| v.contains("crates/ucc-daemon-core/src") && is_fs_perm_err(v)),
+        "expected daemon_core_file_loc_limit permission error, got: {:?}",
         report.daemon_core_file_loc_limit.violations
     );
     assert!(
@@ -635,8 +663,8 @@ unsafe_code = "forbid"
             .uccd_facade_complexity
             .violations
             .iter()
-            .any(|v| v.contains("crates/uccd/src")),
-        "expected uccd_facade_complexity fs error, got: {:?}",
+            .any(|v| v.contains("crates/uccd/src") && is_fs_perm_err(v)),
+        "expected uccd_facade_complexity permission error, got: {:?}",
         report.uccd_facade_complexity.violations
     );
     assert!(
@@ -644,8 +672,8 @@ unsafe_code = "forbid"
             .uccd_facade_complexity
             .violations
             .iter()
-            .any(|v| v.contains("crates/other-crate/src")),
-        "expected sibling crate fs error, got: {:?}",
+            .any(|v| v.contains("crates/other-crate/src") && is_fs_perm_err(v)),
+        "expected sibling crate permission error, got: {:?}",
         report.uccd_facade_complexity.violations
     );
     assert!(
@@ -653,8 +681,17 @@ unsafe_code = "forbid"
             .tools_workspace_hygiene
             .violations
             .iter()
-            .any(|v| v.contains("tools/Cargo.toml")),
-        "expected tools glob expansion error, got: {:?}",
+            .any(|v| v.contains("tools/Cargo.toml") && is_fs_perm_err(v)),
+        "expected tools glob expansion permission error, got: {:?}",
+        report.tools_workspace_hygiene.violations
+    );
+    assert!(
+        report
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("member_locked") && is_fs_perm_err(v)),
+        "expected member_locked permission error, got: {:?}",
         report.tools_workspace_hygiene.violations
     );
 }

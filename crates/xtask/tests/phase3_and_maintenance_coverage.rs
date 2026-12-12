@@ -1814,6 +1814,31 @@ fn phase3_check_traceability_loc_facade_and_toml_literals() {
     assert!(!rep.passed);
     assert!(!rep.uccd_facade_complexity.passed);
     assert!(!rep.requirements_traceability_present.passed);
+    assert!(
+        rep.requirements_traceability_present
+            .violations
+            .iter()
+            .any(|v| v.contains("duplicate v1.2.0 requirement id `REQ-DUP`")),
+        "expected duplicate REQ-DUP diagnostic, got: {:?}",
+        rep.requirements_traceability_present.violations
+    );
+    assert!(
+        rep.requirements_traceability_present
+            .violations
+            .iter()
+            .any(|v| v.contains("missing non-empty `component`")),
+        "expected missing component diagnostic, got: {:?}",
+        rep.requirements_traceability_present.violations
+    );
+    assert!(!rep.tools_workspace_hygiene.passed);
+    assert!(
+        rep.tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("escaped") || v.contains("unsafe_code")),
+        "expected tools_workspace_hygiene diagnostic for escaped member or missing unsafe_code, got: {:?}",
+        rep.tools_workspace_hygiene.violations
+    );
 }
 
 #[test]
@@ -1845,7 +1870,12 @@ fn maintenance_verify_bundle_invalid_caps_sha_and_prepare_deployment_errors() {
     let err = mgr.verify_bundle().unwrap_err();
     assert!(err.contains("Invalid capabilitiesSha256"), "{err}");
 
-    // prepare_deployment fails cleanly when build_dir does not exist.
+    // prepare_deployment fails cleanly when build_dir does not exist (with valid JUnit inputs so
+    // `missing_build` is actually reached, and `allow_root_for_tests = true` for root CI parity).
+    let valid_junit =
+        "<testsuite tests=\"1\" failures=\"0\" errors=\"0\"><testcase name=\"ok\"/></testsuite>";
+    fs::write(tmp.path().join("normal.xml"), valid_junit).unwrap();
+    fs::write(tmp.path().join("preview.xml"), valid_junit).unwrap();
     let args = PrepareDeploymentArgs {
         build_dir: tmp.path().join("missing_build"),
         data_dir: tmp.path().join("missing_data"),
@@ -1857,15 +1887,10 @@ fn maintenance_verify_bundle_invalid_caps_sha_and_prepare_deployment_errors() {
         allow_gui_audit_failure: false,
         output_dir: tmp.path().join("out"),
     };
-    let err = prepare_deployment(&args, tmp.path(), &runner, false).unwrap_err();
+    let err = prepare_deployment(&args, tmp.path(), &runner, true).unwrap_err();
     assert!(
-        err.contains("missing_build")
-            || err.contains("missing_data")
-            || err.contains("normal.xml")
-            || err.contains("preview")
-            || err.contains("version.h")
-            || err.contains("No such file"),
-        "unexpected prepare_deployment error: {err}"
+        err.contains("missing_build"),
+        "expected missing_build error, got: {err}"
     );
 }
 
