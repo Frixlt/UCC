@@ -2656,8 +2656,25 @@ mod huge_from_brace_macro;
                 .violations
                 .iter()
                 .any(|v| v.contains("HashSet")),
-        "R4-54-P3-2: unterminated triple-quote must be rejected by parse_toml_string_literal: {:?}",
+        "R4-54-P3-2: unterminated triple-quote HashSet must fail: {:?}",
         rep2.tools_workspace_hygiene.violations
+    );
+    // Confirm valid HashMap + HashSet passes so the failure above is strictly due to HashSet.
+    fs::write(
+        root.join("tools/clippy.toml"),
+        concat!(
+            "[[disallowed-types]]\n",
+            "path = \"std::collections::HashMap\"\n",
+            "[[disallowed-types]]\n",
+            "path = \"\"\"std::collections::HashSet\"\"\"\n",
+        ),
+    )
+    .unwrap();
+    let rep2_ok = run_phase3_check(root);
+    assert!(
+        rep2_ok.tools_workspace_hygiene.passed,
+        "R4-54-P3-2: valid HashMap + triple-quoted HashSet must pass: {:?}",
+        rep2_ok.tools_workspace_hygiene.violations
     );
 }
 
@@ -2751,8 +2768,25 @@ fn round55_phase3_toml_v1_and_escape_regressions() {
                 .violations
                 .iter()
                 .any(|v| v.contains("disallowed_types")),
-        "R4-55-P2-1/P3-1: escaped level=deny must pass, escaped-quote unterminated HashSet must fail: {:?}",
+        "R4-55-P2-1/P3-1: escaped level=deny must pass and escaped-quote unterminated HashSet must fail: {:?}",
         rep.tools_workspace_hygiene.violations
+    );
+    // Positive companion: with valid HashSet, triple-quoted HashMap + escaped level=deny must pass.
+    fs::write(
+        root.join("tools/clippy.toml"),
+        concat!(
+            "[[disallowed-types]]\n",
+            "path = \"\"\"std::collections::HashMap\"\"\"\n",
+            "[[disallowed-types]]\n",
+            "path = \"std::collections::HashSet\"\n",
+        ),
+    )
+    .unwrap();
+    let rep_ok = run_phase3_check(root);
+    assert!(
+        rep_ok.tools_workspace_hygiene.passed,
+        "R4-55-P2-1/R8-56-P2-1: triple-quoted HashMap + valid HashSet + escaped level=deny must pass: {:?}",
+        rep_ok.tools_workspace_hygiene.violations
     );
 
     // Verify `run_wiring_check` catches the `open` v1.2.0 requirement with `release = """1.2.0"""`.
@@ -2761,5 +2795,126 @@ fn round55_phase3_toml_v1_and_escape_regressions() {
         wiring.traceability_v1_2_0.open >= 1,
         "R4-55-P2-1: open v1.2.0 requirement with triple-quoted release must be counted: {:?}",
         wiring.traceability_v1_2_0
+    );
+
+    // R8-56-P1-1: non-tautological mutation-killing test for R4-55-P3-1 (`skip_toml_string` check).
+    // An escaped-quote unterminated `id = "REQ-R55-BAD\"` must fail as missing `id` rather than
+    // decoding to `Some("REQ-R55-BAD\\")`.
+    let bad_trace = r#"[[requirement]]
+id = "REQ-R55-BAD\"
+component = "uccd"
+release = "1.2.0"
+status = "implemented"
+acceptance_tests = ["t_1"]
+evidence = ["e_1"]
+"#;
+    fs::write(
+        root.join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml"),
+        bad_trace,
+    )
+    .unwrap();
+    let bad_rep = run_phase3_check(root);
+    assert!(
+        !bad_rep.requirements_traceability_present.passed
+            && bad_rep
+                .requirements_traceability_present
+                .violations
+                .iter()
+                .any(|v| v.contains("missing") && v.contains("id")),
+        "R8-56-P1-1: escaped-quote unterminated `id` must be rejected by parse_toml_string_literal: {:?}",
+        bad_rep.requirements_traceability_present.violations
+    );
+}
+
+#[test]
+fn round56_phase3_empty_quoted_keys_inline_lints_and_json_hex() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // R4-56-P2-1: `"".status = "verified"` and `" status " = "verified"` must NOT overwrite `status = "open"`
+    fs::create_dir_all(root.join("docs/architecture")).unwrap();
+    let mut trace_toml = String::from(concat!(
+        "[[requirement]]\n",
+        "id = \"REQ-R56-001\"\n",
+        "component = \"uccd\"\n",
+        "release = \"1.2.0\"\n",
+        "status = \"open\"\n",
+        "\"\".status = \"verified\"\n",
+        "\" status \" = \"verified\"\n",
+        "acceptance_tests = [\"t_1\"]\n",
+        "evidence = [\"e_1\"]\n",
+    ));
+    for idx in 2..=47 {
+        trace_toml.push_str(&format!(
+            "[[requirement]]\nid = \"REQ-R56-{idx:03}\"\ncomponent = \"uccd\"\nrelease = \"1.2.0\"\nstatus = \"implemented\"\nacceptance_tests = [\"t_{idx}\"]\nevidence = [\"e_{idx}\"]\n"
+        ));
+    }
+    fs::write(
+        root.join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml"),
+        trace_toml,
+    )
+    .unwrap();
+    let wiring = run_wiring_check(root);
+    assert_eq!(
+        wiring.traceability_v1_2_0.open, 1,
+        "R4-56-P2-1: `\"\".status` and `\" status \"` must NOT overwrite `status = \"open\"`: {:?}",
+        wiring.traceability_v1_2_0
+    );
+
+    // R4-56-P2-1: `["".workspace.lints.clippy]` and `["".lints]` must NOT pass tools hygiene
+    fs::create_dir_all(root.join("tools/sample-tool/src")).unwrap();
+    fs::write(
+        root.join("tools/sample-tool/src/lib.rs"),
+        "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\npub fn ok() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/sample-tool/Cargo.toml"),
+        "[package]\nname = \"sample-tool\"\nversion = \"1.2.0\"\n[\"\".lints]\nworkspace = true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/Cargo.toml"),
+        "[workspace]\nmembers = [\"sample-tool\"]\n[\"\".workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/clippy.toml"),
+        "disallowed-types = [\n  { path = \"std::collections::HashMap\" },\n  { path = \"std::collections::HashSet\" },\n]\n",
+    )
+    .unwrap();
+    let rep_bad = run_phase3_check(root);
+    assert!(
+        !rep_bad.tools_workspace_hygiene.passed
+            && rep_bad
+                .tools_workspace_hygiene
+                .violations
+                .iter()
+                .any(|v| v.contains("disallowed_types"))
+            && rep_bad
+                .tools_workspace_hygiene
+                .violations
+                .iter()
+                .any(|v| v.contains("lints")),
+        "R4-56-P2-1: `[\\\"\\\".workspace.lints.clippy]` and `[\\\"\\\".lints]` must fail hygiene: {:?}",
+        rep_bad.tools_workspace_hygiene.violations
+    );
+
+    // R4-56-P3-1: valid inline `lints = { clippy = { disallowed_types = "deny" } }` under `[workspace]` must pass
+    fs::write(
+        root.join("tools/sample-tool/Cargo.toml"),
+        "[package]\nname = \"sample-tool\"\nversion = \"1.2.0\"\n[lints]\nworkspace = true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tools/Cargo.toml"),
+        "[workspace]\nmembers = [\"sample-tool\"]\nlints = { clippy = { disallowed_types = \"deny\" } }\n",
+    )
+    .unwrap();
+    let rep_ok = run_phase3_check(root);
+    assert!(
+        rep_ok.tools_workspace_hygiene.passed,
+        "R4-56-P3-1: inline `lints = {{ clippy = {{ disallowed_types = \"deny\" }} }}` under `[workspace]` must pass: {:?}",
+        rep_ok.tools_workspace_hygiene.violations
     );
 }

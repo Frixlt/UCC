@@ -2444,8 +2444,22 @@ fn parse_quoted_string_strict(raw: &str) -> Result<String, String> {
     Err(format!("Expected quoted string, got: {trimmed}"))
 }
 
+fn parse_shell_quoted_string_strict(raw: &str) -> Result<String, String> {
+    if raw.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return Err(format!(
+            "Unexpected leading whitespace in shell assignment: {raw}"
+        ));
+    }
+    parse_quoted_string_strict(raw.trim_end())
+}
+
 fn parse_shell_value_strict(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
+    if raw.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return Err(format!(
+            "Unexpected leading whitespace in shell assignment: {raw}"
+        ));
+    }
+    let trimmed = raw.trim_end();
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
         parse_quoted_string_strict(trimmed)
     } else {
@@ -2650,7 +2664,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             for line in content.lines() {
                 let code = xtask::release::strip_bash_comment(line).trim();
                 if let Some(rest) = code.strip_prefix("PACKAGE_VERSION=") {
-                    return parse_quoted_string_strict(rest);
+                    return parse_shell_quoted_string_strict(rest);
                 }
             }
             Err("Missing PACKAGE_VERSION= in kernel/uwcc-rs/dkms.conf".to_string())
@@ -3134,7 +3148,7 @@ fn rewrite_manifest_version(
                 let code = xtask::release::strip_bash_comment(line);
                 let trimmed = code.trim();
                 if let Some(rest) = trimmed.strip_prefix("PACKAGE_VERSION=") {
-                    let _ = parse_quoted_string_strict(rest)?;
+                    let _ = parse_shell_quoted_string_strict(rest)?;
                     let leading_ws = &code[..code.len() - code.trim_start().len()];
                     let updated = format_with_preserved_comment(
                         line,
@@ -4922,5 +4936,22 @@ mod tests {
             rewrite_manifest_version(ManifestKind::PackageNix, nix_ident_quotes, "2.1.0").unwrap();
         assert!(rewritten2.contains("version ? \"9.9.9\""));
         assert!(rewritten2.contains("version ? \"2.1.0\","));
+    }
+
+    #[test]
+    fn round56_shell_assignment_rejects_leading_whitespace() {
+        assert!(parse_shell_value_strict(" 1.0.0").is_err());
+        assert!(parse_shell_value_strict("\t1.0.0").is_err());
+        assert!(parse_shell_quoted_string_strict(" \"1.0.0\"").is_err());
+        assert_eq!(parse_shell_value_strict("1.0.0  ").unwrap(), "1.0.0");
+        assert_eq!(
+            parse_shell_quoted_string_strict("\"1.0.0\"  ").unwrap(),
+            "1.0.0"
+        );
+
+        let bad_pkgbuild = "pkgver= 1.2.0\n_distver=1.2.0\n";
+        assert!(parse_manifest_version(ManifestKind::Pkgbuild, bad_pkgbuild).is_err());
+        let bad_dkms = "PACKAGE_VERSION= \"1.2.0\"\n";
+        assert!(parse_manifest_version(ManifestKind::DkmsConf, bad_dkms).is_err());
     }
 }

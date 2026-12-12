@@ -4618,4 +4618,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round56_json_scanner_rejects_signed_hex_escapes() {
+        let mut s1 = JsonScanner::new("\"\\u+041\"");
+        assert!(s1.parse_string().is_err(), "\\u+041 must be rejected");
+        let mut s2 = JsonScanner::new("\"\\uD83D\\u+C00\"");
+        assert!(
+            s2.parse_string().is_err(),
+            "signed low-surrogate \\uD83D\\u+C00 must be rejected"
+        );
+        let mut s3 = JsonScanner::new("\"\\u0041\"");
+        assert_eq!(s3.parse_string().ok().as_deref(), Some("A"));
+        let mut s4 = JsonScanner::new("\"\\uD83D\\uDE00\"");
+        assert_eq!(s4.parse_string().ok().as_deref(), Some("\u{1F600}"));
+    }
 }

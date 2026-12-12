@@ -2013,7 +2013,7 @@ pub fn r54_match_arms(flag: bool, x: i32) {
         let _ = c_for_arm.now(); // MUST be caught (line 50)
     }
     match RealClock {
-        _ if false => if !{ false } { () } else { () }
+        _ if false => Caller {}.call(1),
         c_after_struct_call => {
             let _ = c_after_struct_call.now(); // MUST be caught (line 55)
         }
@@ -2093,6 +2093,7 @@ pub fn r54_sc_checks(
     // R3-54-P1-1 / R8-55-P1-2: depth-0 inner block in comma-less `if` arm then next arm pattern MUST NOT FP
     match inv {
         _ if a == 0 => if !{ false } { () } else { () }
+        _ if a == 1 => Caller {}.do_it(1),
         SafetyInvariant { citation, .. } => { let _ = citation; }
     }
     // R3-54-P1-1 / R8-55-P1-2: shorthand inside arm body after depth-0 header block MUST be caught
@@ -2400,4 +2401,249 @@ pub fn r55_closure_tuple_pat_no_fp() {
             sc_rep.violations
         );
     }
+}
+
+#[test]
+fn round56_clock_and_safety_contract_regressions() {
+    // R2-56-P2-1, R2-56-P2-2, R2-56-P2-3: block modifiers in structured bindings, `.await`/`?`,
+    // and labeled block `break 'label RealClock;`.
+    let tmp = TempDir::new().expect("tempdir");
+    for rel in [
+        "crates/ucc-core/src/lib.rs",
+        "crates/ucc-contracts/src/lib.rs",
+        "crates/ucc-daemon-core/src/lib.rs",
+        "crates/ucc-hardware/src/lib.rs",
+        "crates/uccd/src/lib.rs",
+        "crates/ucc-dbus/src/lib.rs",
+        "crates/ucc-lighting/src/lib.rs",
+    ] {
+        write_file(
+            tmp.path(),
+            rel,
+            "pub fn ok() {}
+",
+        );
+    }
+    write_file(
+        tmp.path(),
+        "crates/uccd/src/r56_clock.rs",
+        r#"
+struct RealClock;
+impl RealClock { fn now(&self) {} }
+struct FakeClock;
+impl FakeClock { fn now(&self) {} }
+
+pub fn r56_block_mod_structured() {
+    let (c_tuple, _) = unsafe { (RealClock, 0) };
+    let _ = c_tuple.now();
+    let c_proj = const { (RealClock, 0) }.0;
+    let _ = c_proj.now();
+    let c_idx = unsafe { [RealClock] }[0];
+    let _ = c_idx.now();
+    let [c_arr] = const { [RealClock] };
+    let _ = c_arr.now();
+    for c_for in const { [RealClock] } {
+        let _ = c_for.now();
+    }
+}
+
+pub async fn r56_async_try_and_labeled_break(cond: bool) -> Result<(), ()> {
+    let c_async = async { RealClock }.await;
+    let _ = c_async.now();
+    let c_async_move = async move { RealClock }.await;
+    let _ = c_async_move.now();
+    let c_try = try { RealClock }?;
+    let _ = c_try.now();
+    let c_lbl = 'a: {
+        break 'a RealClock;
+    };
+    let _ = c_lbl.now();
+    let c_lbl_cond = 'b: {
+        if cond {
+            break 'b RealClock;
+        }
+        FakeClock
+    };
+    let _ = c_lbl_cond.now();
+    Ok(())
+}
+"#,
+    );
+    let rep = check_clock_hygiene(tmp.path());
+    assert!(rep.error.is_none(), "unexpected error: {:?}", rep.error);
+    assert!(!rep.passed, "expected Round 56 clock hygiene violations");
+    for expected in [
+        "c_tuple.now()",
+        "c_proj.now()",
+        "c_idx.now()",
+        "c_arr.now()",
+        "c_for.now()",
+        "c_async.now()",
+        "c_async_move.now()",
+        "c_try.now()",
+        "c_lbl.now()",
+        "c_lbl_cond.now()",
+    ] {
+        assert!(
+            rep.violations.iter().any(|v| v.snippet.contains(expected)),
+            "Round 56 missing clock violation `{expected}`: {:?}",
+            rep.violations
+        );
+    }
+
+    // R3-56-P1-1..P1-6, R3-56-P2-1..P2-2, R8-56-P2-3: safety contract citations & epistemic hygiene
+    let sc_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        sc_tmp.path(),
+        "tools/ucc-safety-contract/Cargo.toml",
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        sc_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"
+pub enum SafetySource { Manual }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: String }
+pub struct Foo { pub a: u8 }
+
+// R3-56-P1-1 FN: match scrutinee with `==` + shorthand in guard MUST be caught
+pub fn bypass_guard(a: usize, b: usize, inv: &SafetyInvariant, citation: String) -> bool {
+    match a == b {
+        true if SafetyInvariant { source: SafetySource::Manual, citation } == *inv => true,
+        _ => false,
+    }
+}
+
+// R3-56-P1-1 FP: match scrutinee ending with block + destructuring arm pattern MUST NOT FP
+pub fn fp_match_arm(flag: bool, a: SafetyInvariant, b: SafetyInvariant) {
+    match if flag { a } else { b } {
+        SafetyInvariant { citation, .. } => { let _ = citation; }
+    }
+}
+
+// R3-56-P1-2 FP: `if let` struct pattern returning `citation` MUST NOT FP
+pub fn fp_if_let_struct_pat(x: Foo, citation: &'static str) -> &'static str {
+    if let Foo { a: 1 } = x { citation } else { "SPEC-1" }
+}
+
+// R3-56-P1-3 FN: leading `|` on match arm + bitwise `|` in guard MUST be caught
+pub fn bypass_leading_pipe_guard(inv: &SafetyInvariant, citation: String) -> bool {
+    match inv {
+        | _ if SafetyInvariant { source: SafetySource::Manual, citation }.citation.len() | 1 != 0 => true,
+        _ => false,
+    }
+}
+
+// R3-56-P1-4 FN: nested `else` inside `if` header under `&mut` MUST be caught
+pub fn bypass_nested_else_mut<'a>(
+    c1: bool,
+    c2: bool,
+    flag: bool,
+    a: &'a mut SafetyInvariant,
+    b: &'a mut SafetyInvariant,
+) -> &'a mut String {
+    &mut if if c1 { c2 } else { false } && flag { a } else { b }.citation
+}
+
+// R3-56-P1-5 FN: labeled block receiver `&mut 'blk: { a }.citation` MUST be caught
+pub fn bypass_labeled_block_mut<'a>(a: &'a mut SafetyInvariant) -> &'a mut String {
+    &mut 'blk: { a }.citation
+}
+
+// R3-56-P2-1 FP: nested `if` inside match guard returning `citation` MUST NOT FP
+pub fn fp_nested_if_in_guard(x: u8, cond: bool, citation: &'static str, s: &str) -> bool {
+    match x {
+        _ if if cond { citation } else { "SPEC-1" } == s => true,
+        _ => false,
+    }
+}
+
+// R3-56-P2-2 FP: closure parameter destructuring after `fn() -> ()` param MUST NOT FP
+pub fn fp_closure_after_fn_ptr() {
+    let _f = |cb: fn() -> (), (SafetyInvariant { citation, .. },): (SafetyInvariant,)| {
+        let _ = (cb, citation);
+    };
+}
+
+// R3-56-P1-6 FN: raw `r"\u{"` must NOT swallow subsequent `"crates/ucc-hardware"`
+pub fn hide_epistemic_path() -> &'static str {
+    let _ = r"\u{";
+    "crates/ucc-hardware"
+}
+
+// R8-56-P2-3: signed hex escapes `\x+63` / `\u{+63}` must NOT decode to `c`
+pub fn signed_hex_no_decode() -> (&'static str, &'static str) {
+    (r"\x+63rates/ucc-hardware", r"\u{+63}rates/ucc-hardware")
+}
+"#,
+    );
+    let sc_rep = check_safety_contract_citations(sc_tmp.path());
+    assert!(
+        sc_rep.error.is_none(),
+        "unexpected error: {:?}",
+        sc_rep.error
+    );
+    assert_eq!(
+        sc_rep.violations.len(),
+        4,
+        "Round 56 expected exactly 4 safety contract violations (no FPs): {:?}",
+        sc_rep.violations
+    );
+    for expected_line in [":9:", ":29:", ":42:", ":47:"] {
+        assert!(
+            sc_rep.violations.iter().any(|v| v.contains(expected_line)),
+            "Round 56 missing safety contract violation on line {expected_line}: {:?}",
+            sc_rep.violations
+        );
+    }
+
+    let ep_rep = check_safety_contract_isolation(sc_tmp.path());
+    assert!(
+        ep_rep.error.is_none(),
+        "unexpected isolation error: {:?}",
+        ep_rep.error
+    );
+    assert!(
+        !ep_rep.passed
+            && ep_rep
+                .violations
+                .iter()
+                .any(|v| v.contains("crates/ucc-hardware")),
+        "R3-56-P1-6: raw `\\u{{` must not hide `crates/ucc-hardware`: {:?}",
+        ep_rep.violations
+    );
+    assert!(
+        ep_rep
+            .violations
+            .iter()
+            .filter(|v| v.contains("crates/ucc-hardware"))
+            .count()
+            == 1,
+        "R8-56-P2-3: signed hex escapes must not decode to extra crates/ucc-hardware hits: {:?}",
+        ep_rep.violations
+    );
+
+    // R10-56-P2-1 & R8-56-P2-3: TOML 1.0 multiline/escaped sim-dep detection & signed-hex rejection
+    let lock_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        lock_tmp.path(),
+        "Cargo.lock",
+        concat!(
+            "[[package]]\n",
+            "name = \"\"\"proptest\"\"\"\n",
+            "version = \"1.0.0\"\n",
+            "[[package]]\n",
+            "name = \"\\u0070roptest\"\n",
+            "version = \"1.0.1\"\n",
+            "[[package]]\n",
+            "name = \"\\u+070roptest\"\n",
+            "version = \"1.0.2\"\n",
+        ),
+    );
+    let lock_rep = check_no_sim_deps_in_prod_lock(lock_tmp.path());
+    assert!(
+        !lock_rep.passed && lock_rep.violations.len() == 2,
+        "R10-56-P2-1 / R8-56-P2-3: multiline and \\u0070 proptest must be caught (2 hits), \\u+070 rejected: {:?}",
+        lock_rep.violations
+    );
 }

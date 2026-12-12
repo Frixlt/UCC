@@ -769,12 +769,6 @@ def qmp_suspend_wakeup_watcher(
                     elif ev == "WAKEUP":
                         with state_lock:
                             qmp_state["wakeup_observed"] = True
-    except (BrokenPipeError, ConnectionResetError) as exc:
-        with state_lock:
-            shutdown_expected = stop_ev.is_set() or bool(qmp_state.get("request_quit"))
-        if not shutdown_expected:
-            with state_lock:
-                qmp_state["error"] = str(exc)
     except OSError as exc:
         with state_lock:
             shutdown_expected = stop_ev.is_set() or bool(qmp_state.get("request_quit"))
@@ -1254,13 +1248,21 @@ def _write_report_atomic(out_path: pathlib.Path, text: str) -> None:
                 continue
         if tmp_name is None or fd < 0:
             raise RuntimeError("exhausted temporary report filename attempts")
+        fd_owned = False
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+            fd_owned = True
+            with fh:
                 fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp_name, out_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         except BaseException:
+            if not fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp_name, dir_fd=parent_fd)
             except OSError:
@@ -1375,7 +1377,7 @@ def _decompress_cmd_bounded(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-    except Exception:
+    except BaseException:
         sel.close()
         raise
     assert proc.stdout is not None and proc.stderr is not None

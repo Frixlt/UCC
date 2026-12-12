@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import errno
+import os
 import pathlib
 import tempfile
 import time
@@ -1143,8 +1145,34 @@ class CausalVmRestoreTests(unittest.TestCase):
             real_mod.write_bytes(b"ELF")
             sym_mod = base / "wmi.ko"
             sym_mod.symlink_to(real_mod)
-            with self.assertRaises(OSError):
+            with self.assertRaises(OSError) as cm:
                 RUNNER.decompress_kernel_module(sym_mod)
+            self.assertEqual(cm.exception.errno, errno.ELOOP)
+
+    def test_write_report_atomic_closes_fd_on_fdopen_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_path = pathlib.Path(td) / "report.json"
+            opened_fds: list[int] = []
+            closed_fds: list[int] = []
+            real_open = os.open
+            real_close = os.close
+
+            def _track_open(path, flags, mode=0o777, *, dir_fd=None):
+                fd = real_open(path, flags, mode, dir_fd=dir_fd)
+                if str(path).startswith(".report.json.tmp."):
+                    opened_fds.append(fd)
+                return fd
+
+            def _track_close(fd):
+                closed_fds.append(fd)
+                return real_close(fd)
+
+            with unittest.mock.patch.object(RUNNER.os, "open", side_effect=_track_open),                  unittest.mock.patch.object(RUNNER.os, "close", side_effect=_track_close),                  unittest.mock.patch.object(RUNNER.os, "fdopen", side_effect=OSError("fdopen failed")):
+                with self.assertRaisesRegex(OSError, "fdopen failed"):
+                    RUNNER._write_report_atomic(out_path, "{}")
+            self.assertEqual(len(opened_fds), 1)
+            self.assertIn(opened_fds[0], closed_fds)
+            self.assertEqual(list(pathlib.Path(td).iterdir()), [])
 
 
 if __name__ == "__main__":
