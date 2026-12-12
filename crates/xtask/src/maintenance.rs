@@ -207,6 +207,10 @@ fn open_regular_file_nofollow(
     non_regular_verb: &str,
 ) -> Result<(fs::File, fs::Metadata), String> {
     crate::open_regular_file_nofollow(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return format!("Refusing to {non_regular_verb} symlink {}", path.display());
+        }
         if e.kind() == io::ErrorKind::InvalidInput {
             let msg = e.to_string();
             if msg.contains("symlink") {
@@ -2185,8 +2189,41 @@ impl<'a> DeploymentManager<'a> {
         ensure_deployments_root(&self.root, &deployments_root)?;
         let _deploy_lock = acquire_deployment_lock(&deployments_root)?;
         self.verify_host_clean_for_first_install()?;
-        let backup = deployments_root.join(format!("{stamp}-{short_hash}"));
-        create_private_dir(&backup, "Failed creating backup")?;
+        let base_name = format!("{stamp}-{short_hash}");
+        let mut backup = None;
+        for attempt in 0..64usize {
+            let candidate = if attempt == 0 {
+                deployments_root.join(&base_name)
+            } else {
+                deployments_root.join(format!("{base_name}-{attempt}"))
+            };
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    set_path_mode(&candidate, 0o700)?;
+                    backup = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Failed creating backup {}: {e}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+        let backup = backup.ok_or_else(|| {
+            format!(
+                "Failed creating unique backup directory under {} after 64 attempts for prefix {base_name}",
+                deployments_root.display()
+            )
+        })?;
 
         let private_package = backup.join(pkg_filename);
         let private_caps = backup.join("capabilities.json");
@@ -2538,9 +2575,57 @@ impl<'a> DeploymentManager<'a> {
                 )?;
             }
             let settings_dir = self.path("/etc/ucc")?;
-            if settings_dir.exists() {
+            let settings_dir_present = match fs::symlink_metadata(&settings_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to retire symlink at /etc/ucc during rollback: {}",
+                            settings_dir.display()
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "Refusing to retire non-directory at /etc/ucc during rollback: {}",
+                            settings_dir.display()
+                        ));
+                    }
+                    true
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(format!(
+                        "Failed inspecting /etc/ucc during rollback ({}): {e}",
+                        settings_dir.display()
+                    ));
+                }
+            };
+            if settings_dir_present {
                 let retired = backup.join("retired-ucc-settings");
-                if !retired.exists() {
+                let retired_present = match fs::symlink_metadata(&retired) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "Refusing to use symlink at retired settings path during rollback: {}",
+                                retired.display()
+                            ));
+                        }
+                        if !meta.is_dir() {
+                            return Err(format!(
+                                "Refusing to use non-directory at retired settings path during rollback: {}",
+                                retired.display()
+                            ));
+                        }
+                        true
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed inspecting retired settings path during rollback ({}): {e}",
+                            retired.display()
+                        ));
+                    }
+                };
+                if !retired_present {
                     if let Err(err) = fs::rename(&settings_dir, &retired) {
                         if err.kind() == io::ErrorKind::CrossesDevices
                             || err.raw_os_error() == Some(18)
@@ -3173,6 +3258,19 @@ impl<'a> DesktopTransition<'a> {
                 return Err(format!(
                     "Refusing to launch from non-directory or symlinked source: {}",
                     source_path.display()
+                ));
+            }
+            let canonical_source = fs::canonicalize(&source_path).map_err(|e| {
+                format!(
+                    "Failed canonicalizing original desktop source {}: {e}",
+                    source_path.display()
+                )
+            })?;
+            if canonical_source != source_path {
+                return Err(format!(
+                    "Refusing to launch from source with symlinked ancestor or non-canonical path: {} (resolved to {})",
+                    source_path.display(),
+                    canonical_source.display()
                 ));
             }
             let launch_path = source_path.join("launch.sh");
@@ -5534,5 +5632,282 @@ mod tests {
         let dep_root = sysroot.join("var/lib/ucc/deployments");
         ensure_deployments_root(&sysroot, &dep_root).unwrap();
         ensure_deployments_root(&sysroot, &dep_root).unwrap();
+    }
+    #[test]
+    fn r7_01_reinstall_same_second_after_rollback_uses_monotonic_suffix() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReinstallRunner {
+            installed: AtomicBool,
+        }
+        impl CommandRunner for ReinstallRunner {
+            fn run_with_env(
+                &self,
+                program: &str,
+                args: &[String],
+                _envs: &[(&str, &str)],
+            ) -> Result<CmdOutput, String> {
+                if program == "pacman" {
+                    match args.first().map(String::as_str) {
+                        Some("-Q") => {
+                            if self.installed.load(Ordering::SeqCst) {
+                                return Ok(CmdOutput::ok("ucc-rusted 1.2.0-1\n"));
+                            }
+                            return Ok(CmdOutput::fail(1, "not installed"));
+                        }
+                        Some("-U") => {
+                            self.installed.store(true, Ordering::SeqCst);
+                            return Ok(CmdOutput::ok(""));
+                        }
+                        Some("-R") => {
+                            self.installed.store(false, Ordering::SeqCst);
+                            return Ok(CmdOutput::ok(""));
+                        }
+                        _ => {}
+                    }
+                }
+                if program == "systemctl" && args.first().map(String::as_str) == Some("is-active") {
+                    return Ok(CmdOutput::ok("active\n"));
+                }
+                if program == "systemctl" && args.first().map(String::as_str) == Some("is-enabled")
+                {
+                    return Ok(CmdOutput::ok("not-found\n"));
+                }
+                if program == "busctl" {
+                    return Ok(CmdOutput::ok("b true\n"));
+                }
+                if program == "ucc-cli" {
+                    return Ok(CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#));
+                }
+                Ok(CmdOutput::ok(""))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(&sysroot).unwrap();
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        let pkg_name = "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst";
+        let pkg_bytes = b"dummy-pkg-r7-01";
+        let caps_bytes = b"{}";
+        fs::write(bundle.join(pkg_name), pkg_bytes).unwrap();
+        fs::write(bundle.join("capabilities.json"), caps_bytes).unwrap();
+        fs::write(
+            bundle.join("deployment.json"),
+            serde_json::to_string_pretty(&json!({
+                "package": pkg_name,
+                "packageSha256": crate::sha256_hex(pkg_bytes),
+                "capabilitiesSha256": crate::sha256_hex(caps_bytes),
+                "inputs": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let runner = ReinstallRunner {
+            installed: AtomicBool::new(false),
+        };
+        let mut mgr1 = DeploymentManager::new(&bundle, &sysroot, &runner);
+        let backup1 = mgr1.install().unwrap();
+        mgr1.rollback().unwrap();
+
+        let mut mgr2 = DeploymentManager::new(&bundle, &sysroot, &runner);
+        let backup2 = mgr2.install().unwrap();
+        assert_ne!(
+            backup1, backup2,
+            "reinstall must create a distinct backup dir"
+        );
+        assert!(backup1.is_dir() && backup2.is_dir());
+
+        let name2 = backup2.file_name().unwrap().to_string_lossy().to_string();
+        let suffixed_backup = if name2.ends_with("-1") {
+            backup2
+        } else {
+            // In the rare event the wall clock ticked across a second boundary between
+            // backup1 and backup2, one more rollback + install runs within the same second.
+            mgr2.rollback().unwrap();
+            let mut mgr3 = DeploymentManager::new(&bundle, &sysroot, &runner);
+            let backup3 = mgr3.install().unwrap();
+            assert_ne!(backup2, backup3);
+            let name3 = backup3.file_name().unwrap().to_string_lossy().to_string();
+            assert!(
+                name3.ends_with("-1"),
+                "expected monotonic -1 suffix on same-second reinstall, got {name3}"
+            );
+            backup3
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&suffixed_backup)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "suffixed backup dir must keep 0700 mode");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r10_02_rollback_rejects_dangling_symlinks_in_etc_ucc_and_retired_settings() {
+        struct RbRunner;
+        impl CommandRunner for RbRunner {
+            fn run_with_env(
+                &self,
+                program: &str,
+                args: &[String],
+                _envs: &[(&str, &str)],
+            ) -> Result<CmdOutput, String> {
+                if program == "pacman" && args.first().map(String::as_str) == Some("-Q") {
+                    return Ok(CmdOutput::fail(1, "not installed"));
+                }
+                Ok(CmdOutput::ok(""))
+            }
+        }
+
+        let make_backup = |tmp: &Path, label: &str| -> (PathBuf, PathBuf) {
+            let sysroot = tmp.join(format!("sysroot-{label}"));
+            let backup = sysroot.join("var/lib/ucc/deployments/20260401T000000Z-deadbeef");
+            fs::create_dir_all(&backup).unwrap();
+            fs::create_dir_all(sysroot.join("etc")).unwrap();
+            fs::write(
+                backup.join("state.json"),
+                serde_json::to_string_pretty(&DeploymentState {
+                    phase: "installed".to_string(),
+                    package: PACKAGE_NAME.to_string(),
+                    manifest: json!({}),
+                    package_installed: true,
+                    package_install_started: true,
+                    services_touched: false,
+                    units: BTreeMap::new(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            (sysroot, backup)
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Case 1: dangling symlink at /etc/ucc
+        let (sysroot1, backup1) = make_backup(tmp.path(), "etc-ucc");
+        std::os::unix::fs::symlink(
+            tmp.path().join("nonexistent-etc-target"),
+            sysroot1.join("etc/ucc"),
+        )
+        .unwrap();
+        let mut mgr1 = DeploymentManager::from_backup(&backup1, &sysroot1, &RbRunner).unwrap();
+        let err1 = mgr1
+            .rollback()
+            .expect_err("dangling symlink at /etc/ucc must be rejected");
+        assert!(
+            err1.contains("symlink"),
+            "expected symlink error for /etc/ucc, got: {err1}"
+        );
+
+        // Case 2: real /etc/ucc dir + dangling symlink at backup/retired-ucc-settings
+        let (sysroot2, backup2) = make_backup(tmp.path(), "retired");
+        let etc_ucc2 = sysroot2.join("etc/ucc");
+        fs::create_dir_all(&etc_ucc2).unwrap();
+        fs::write(etc_ucc2.join("settings.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(
+            tmp.path().join("nonexistent-retired-target"),
+            backup2.join("retired-ucc-settings"),
+        )
+        .unwrap();
+        let mut mgr2 = DeploymentManager::from_backup(&backup2, &sysroot2, &RbRunner).unwrap();
+        let err2 = mgr2
+            .rollback()
+            .expect_err("dangling symlink at retired-ucc-settings must be rejected");
+        assert!(
+            err2.contains("symlink"),
+            "expected symlink error for retired-ucc-settings, got: {err2}"
+        );
+        assert!(
+            etc_ucc2.join("settings.json").is_file(),
+            "/etc/ucc must remain untouched when retired-ucc-settings is a symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r10_05_open_regular_file_nofollow_reports_symlink_refusal_on_unix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_file = tmp.path().join("real.txt");
+        fs::write(&real_file, b"payload").unwrap();
+
+        let live_link = tmp.path().join("live.link");
+        std::os::unix::fs::symlink(&real_file, &live_link).unwrap();
+        let err = open_regular_file_nofollow(&live_link, "opening test", "copy")
+            .expect_err("symlink must be refused");
+        assert_eq!(
+            err,
+            format!("Refusing to copy symlink {}", live_link.display())
+        );
+
+        let dangling_link = tmp.path().join("dangling.link");
+        std::os::unix::fs::symlink(tmp.path().join("missing.txt"), &dangling_link).unwrap();
+        let err_dangling = open_regular_file_nofollow(&dangling_link, "opening test", "hash")
+            .expect_err("dangling symlink must be refused");
+        assert_eq!(
+            err_dangling,
+            format!("Refusing to hash symlink {}", dangling_link.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r7_03_desktop_transition_restore_rejects_symlinked_intermediate_source_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical_tmp = fs::canonicalize(tmp.path()).unwrap();
+        let home = canonical_tmp.join("home");
+        let state_dir = canonical_tmp.join("state");
+        let orig_parent = canonical_tmp.join("orig-parent");
+        let orig_source = orig_parent.join("desktop-src");
+        let alt_parent = canonical_tmp.join("alt-parent");
+        let alt_source = alt_parent.join("desktop-src");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&orig_source).unwrap();
+        fs::create_dir_all(&alt_source).unwrap();
+        fs::write(orig_source.join("launch.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(alt_source.join("launch.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::to_string_pretty(&DesktopTransitionState {
+                source: orig_source.display().to_string(),
+                phase: "quiesced".to_string(),
+                files: BTreeMap::new(),
+                old_units: vec!["tuxedo-power-tray.service".to_string()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Replace intermediate directory `orig-parent` with a symlink to `alt-parent`
+        // so `orig_source` itself is still a real directory under the symlinked parent.
+        fs::remove_dir_all(&orig_parent).unwrap();
+        std::os::unix::fs::symlink(&alt_parent, &orig_parent).unwrap();
+
+        let runner = MockRunner::default();
+        let transition = DesktopTransition::new(&state_dir, &home, &runner);
+        let err = transition
+            .restore()
+            .expect_err("symlinked intermediate directory in state.source must be rejected");
+        assert!(
+            err.contains("symlinked ancestor") || err.contains("non-canonical"),
+            "unexpected error: {err}"
+        );
+        let calls = runner.calls.borrow();
+        assert!(
+            !calls
+                .iter()
+                .any(|(prog, args)| prog == "sh" || args.iter().any(|a| a.contains("launch.sh"))),
+            "launch.sh must not be executed when intermediate dir is symlinked: {calls:?}"
+        );
     }
 }

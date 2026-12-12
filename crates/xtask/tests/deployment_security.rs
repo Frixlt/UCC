@@ -261,6 +261,8 @@ fn push_flow_sequence_steps(flow_buf: &str, steps: &mut Vec<String>) {
 
 fn extract_yaml_job_steps(job_block: &str) -> Vec<String> {
     let mut steps = Vec::new();
+    let mut job_header_indent: Option<usize> = None;
+    let mut job_prop_indent: Option<usize> = None;
     let mut steps_indent: Option<usize> = None;
     let mut item_indent: Option<usize> = None;
     let mut current: Vec<&str> = Vec::new();
@@ -356,22 +358,33 @@ fn extract_yaml_job_steps(job_block: &str) -> Vec<String> {
             if no_comment.is_empty() {
                 continue;
             }
-            if let Some(after_steps) = no_comment.strip_prefix("steps:") {
-                let after_trim = after_steps.trim();
-                if after_trim.is_empty() {
-                    steps_indent = Some(indent);
-                } else if after_trim.starts_with('[') {
-                    collecting_flow_steps = true;
-                    flow_steps_buf.push_str(after_trim);
-                    update_yaml_flow_depth(after_trim, &mut flow_depth);
-                    if flow_depth == 0 {
-                        push_flow_sequence_steps(&flow_steps_buf, &mut steps);
-                        break;
+            let Some(header_indent) = job_header_indent else {
+                job_header_indent = Some(indent);
+                continue;
+            };
+            if job_prop_indent.is_none() && indent > header_indent {
+                job_prop_indent = Some(indent);
+            }
+            if job_prop_indent == Some(indent) {
+                if let Some(after_steps) = no_comment.strip_prefix("steps:") {
+                    let after_trim = after_steps.trim();
+                    if after_trim.is_empty() {
+                        steps_indent = Some(indent);
+                    } else if after_trim.starts_with('[') {
+                        collecting_flow_steps = true;
+                        flow_steps_buf.push_str(after_trim);
+                        update_yaml_flow_depth(after_trim, &mut flow_depth);
+                        if flow_depth == 0 {
+                            push_flow_sequence_steps(&flow_steps_buf, &mut steps);
+                            break;
+                        }
+                    } else if after_steps.starts_with(' ') {
+                        steps_indent = Some(indent);
                     }
-                } else if after_steps.starts_with(' ') {
-                    steps_indent = Some(indent);
+                    continue;
                 }
-            } else if line_starts_yaml_block_scalar(no_comment) {
+            }
+            if line_starts_yaml_block_scalar(no_comment) {
                 block_scalar_indent = Some(indent);
             } else {
                 update_yaml_flow_depth(no_comment, &mut flow_depth);
@@ -3066,15 +3079,27 @@ fn cfg_meta_has_test(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool>
         }
         return Ok(false);
     }
-    if meta.path.is_ident("all") || meta.path.is_ident("any") {
-        let mut found = false;
+    if meta.path.is_ident("all") {
+        let mut any_test = false;
         meta.parse_nested_meta(|nested| {
             if cfg_meta_has_test(&nested)? {
-                found = true;
+                any_test = true;
             }
             Ok(())
         })?;
-        return Ok(found);
+        return Ok(any_test);
+    }
+    if meta.path.is_ident("any") {
+        let mut saw_any = false;
+        let mut all_test = true;
+        meta.parse_nested_meta(|nested| {
+            saw_any = true;
+            if !cfg_meta_has_test(&nested)? {
+                all_test = false;
+            }
+            Ok(())
+        })?;
+        return Ok(saw_any && all_test);
     }
     if meta.input.peek(syn::Token![=]) {
         let _ = meta.value()?.parse::<syn::Expr>()?;
@@ -3219,7 +3244,7 @@ fn scan_macro_tokens_for_install_runtime_str(tokens: proc_macro2::TokenStream) -
                 if let Ok(s) =
                     syn::parse2::<syn::LitStr>(proc_macro2::TokenTree::Literal(lit).into())
                 {
-                    if s.value().contains("install-runtime") {
+                    if s.value() == "install-runtime" {
                         return true;
                     }
                 }
@@ -3262,7 +3287,7 @@ fn expr_arg_contains_install_runtime_str(expr: &syn::Expr) -> bool {
         }
 
         fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
-            if lit.value().contains("install-runtime") {
+            if lit.value() == "install-runtime" {
                 self.found = true;
             }
         }
@@ -3317,17 +3342,16 @@ fn block_invokes_install_runtime(block: &syn::Block) -> bool {
                 return;
             }
             if let syn::Expr::Path(expr_path) = &*call.func {
-                if expr_path
-                    .path
-                    .segments
-                    .last()
-                    .is_some_and(|seg| seg.ident == "install_runtime")
-                {
-                    self.found = true;
+                if let Some(seg) = expr_path.path.segments.last() {
+                    if seg.ident == "install_runtime"
+                        || (matches!(
+                            seg.ident.to_string().as_str(),
+                            "run_checked" | "run" | "run_with_env" | "arg" | "args"
+                        ) && call.args.iter().any(expr_arg_contains_install_runtime_str))
+                    {
+                        self.found = true;
+                    }
                 }
-            }
-            if call.args.iter().any(expr_arg_contains_install_runtime_str) {
-                self.found = true;
             }
             syn::visit::visit_expr_call(self, call);
         }
@@ -3337,7 +3361,10 @@ fn block_invokes_install_runtime(block: &syn::Block) -> bool {
                 return;
             }
             if call.method == "install_runtime"
-                || call.args.iter().any(expr_arg_contains_install_runtime_str)
+                || (matches!(
+                    call.method.to_string().as_str(),
+                    "run_checked" | "run" | "run_with_env" | "arg" | "args"
+                ) && call.args.iter().any(expr_arg_contains_install_runtime_str))
             {
                 self.found = true;
             }
@@ -3473,69 +3500,19 @@ fn r23_build_verification_checks_all_workspace_members_including_session_agent()
     let root = workspace_root();
     let root_cargo = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
 
-    // Extract workspace members from `[workspace] members = [...]`, stripping TOML `#` comments.
-    let mut in_workspace = false;
-    let mut in_members = false;
-    let mut members_closed = false;
-    let mut members_buf = String::new();
-    for raw_line in root_cargo.lines() {
-        let code = xtask::strip_toml_comment(raw_line).trim();
-        if code.is_empty() {
-            continue;
-        }
-        if in_members {
-            if let Some(close_idx) = code.find(']') {
-                members_buf.push_str(&code[..close_idx]);
-                members_closed = true;
-                break;
-            }
-            members_buf.push_str(code);
-            members_buf.push('\n');
-            continue;
-        }
-        if code.starts_with('[') {
-            in_workspace = code == "[workspace]";
-            continue;
-        }
-        if in_workspace {
-            if let Some((key, val)) = code.split_once('=') {
-                if key.trim() == "members" {
-                    if let Some(after_bracket) = val.trim_start().strip_prefix('[') {
-                        in_members = true;
-                        if let Some(close_idx) = after_bracket.find(']') {
-                            members_buf.push_str(&after_bracket[..close_idx]);
-                            members_closed = true;
-                            break;
-                        }
-                        members_buf.push_str(after_bracket);
-                        members_buf.push('\n');
-                    }
-                }
-            }
-        }
-    }
-    assert!(
-        members_closed,
-        "root Cargo.toml must define [workspace] members = [...]"
-    );
-
-    let workspace_members: Vec<String> = members_buf
-        .split(',')
-        .filter_map(|item| {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let unquoted = trimmed
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| {
-                    trimmed
-                        .strip_prefix('\'')
-                        .and_then(|s| s.strip_suffix('\''))
-                })?;
-            Some(unquoted.trim_start_matches("crates/").to_string())
-        })
+    // Extract workspace members from `[workspace] members = [...]` via `toml_edit`.
+    let root_doc = toml_edit::Document::parse(root_cargo.as_str())
+        .expect("root Cargo.toml must be valid TOML");
+    let members_arr = root_doc
+        .get("workspace")
+        .and_then(|w| w.as_table_like())
+        .and_then(|w| w.get("members"))
+        .and_then(|m| m.as_array())
+        .expect("root Cargo.toml must define [workspace] members = [...]");
+    let workspace_members: Vec<String> = members_arr
+        .iter()
+        .filter_map(|item| item.as_str())
+        .map(|s| s.trim_start_matches("crates/").to_string())
         .collect();
 
     assert_eq!(
@@ -3611,24 +3588,17 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
     );
     let cargo_toml =
         fs::read_to_string(workspace_root().join("Cargo.toml")).expect("read Cargo.toml");
-    let mut in_ws_pkg = false;
-    let msrv = cargo_toml
-        .lines()
-        .find_map(|l| {
-            let clean = xtask::strip_toml_comment(l);
-            let t = clean.trim();
-            if t.starts_with('[') && t.ends_with(']') {
-                in_ws_pkg = t == "[workspace.package]";
-                return None;
-            }
-            if !in_ws_pkg {
-                return None;
-            }
-            let (k, v) = t.split_once('=')?;
-            (k.trim() == "rust-version")
-                .then(|| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
-        })
-        .expect("Cargo.toml [workspace.package] missing rust-version");
+    let cargo_doc =
+        toml_edit::Document::parse(cargo_toml.as_str()).expect("Cargo.toml must be valid TOML");
+    let msrv = cargo_doc
+        .get("workspace")
+        .and_then(|w| w.as_table_like())
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.as_table_like())
+        .and_then(|p| p.get("rust-version"))
+        .and_then(|v| v.as_str())
+        .expect("Cargo.toml [workspace.package] missing rust-version")
+        .to_string();
     let msrv_job = extract_yaml_job(&build_yml, "rust-msrv");
     let expected_patch0 = format!("{msrv}.0");
     let has_msrv_toolchain = msrv_job.lines().any(|l| {
@@ -3999,10 +3969,11 @@ fn r17_release_workflow_enforces_trust_floor_and_sidecar_integrity() {
             && pub_block.contains("raise SystemExit("),
         "publish job must compare .sha256 sidecar contents against expected manifest digest and fail closed"
     );
-    let sync_pos = pub_block
-        .find("Sync PKGBUILD _release_sha256 on main via PR")
+    let pub_steps = extract_yaml_job_steps(pub_block);
+    let sync_step = pub_steps
+        .iter()
+        .find(|s| s.contains("Sync PKGBUILD _release_sha256 on main via PR"))
         .expect("publish job must define Sync PKGBUILD step");
-    let sync_step = &pub_block[sync_pos..];
     assert!(
         sync_step.contains("release-assets/candidate-manifest.json")
             && !sync_step.contains(".tar.gz.sha256"),
@@ -5532,6 +5503,23 @@ fn r9_02_and_r9_03_helper_regressions() {
     );
     assert!(steps_flow[0].contains("Flow A") && steps_flow[1].contains("Flow B"));
 
+    // R9-03: nested `env: steps: "3"` must not shadow job-level `steps:`.
+    let job_with_env_steps = concat!(
+        "  verify:\n",
+        "    env:\n",
+        "      steps: \"3\"\n",
+        "    steps:\n",
+        "      - name: real\n",
+        "        run: echo real\n",
+    );
+    let steps_env = extract_yaml_job_steps(job_with_env_steps);
+    assert_eq!(
+        steps_env.len(),
+        1,
+        "nested env.steps must not shadow job-level steps: {steps_env:?}"
+    );
+    assert!(steps_env[0].contains("name: real"), "{steps_env:?}");
+
     // R9-02: AST inspection ignores comments, doc comments, and unrelated functions.
     let fake_maint = r#"
         pub fn prepare_deployment() {
@@ -5571,6 +5559,14 @@ fn r9_02_and_r9_03_helper_regressions() {
                 fn prepare_deployment() { install_runtime(); }
                 fn prepare_deployment() {}
             "#,
+        ),
+        (
+            r#"Err(format!("install-runtime skipped"))"#,
+            r#"pub fn prepare_deployment() { let _ = Err::<(), _>(format!("install-runtime skipped")); }"#,
+        ),
+        (
+            r#"String::from("install-runtime")"#,
+            r#"pub fn prepare_deployment() { let _ = String::from("install-runtime"); }"#,
         ),
     ] {
         assert!(

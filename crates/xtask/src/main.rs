@@ -1837,7 +1837,53 @@ where
         xtask::read_optional_regular_bytes_nofollow(manifest_path, xtask::MAX_REGULAR_TEXT_BYTES)?;
     let prev_sbom =
         xtask::read_optional_regular_bytes_nofollow(sbom_path, xtask::MAX_REGULAR_TEXT_BYTES)?;
-    write_fn(manifest_path, manifest_bytes, file_mode)?;
+    if let Err(err) = write_fn(manifest_path, manifest_bytes, file_mode) {
+        let mut rollback_errors = Vec::new();
+        let needs_rollback = match xtask::read_optional_regular_bytes_nofollow(
+            manifest_path,
+            xtask::MAX_REGULAR_TEXT_BYTES,
+        ) {
+            Ok(current) => current != prev_manifest,
+            Err(read_err) => {
+                rollback_errors.push(format!(
+                    "rollback inspection of {} failed: {read_err}",
+                    manifest_path.display()
+                ));
+                false
+            }
+        };
+        if needs_rollback {
+            match prev_manifest.as_deref() {
+                Some(bytes) => {
+                    if let Err(rb_err) = write_fn(manifest_path, bytes, file_mode) {
+                        rollback_errors.push(format!(
+                            "rollback restore of {} failed: {rb_err}",
+                            manifest_path.display()
+                        ));
+                    }
+                }
+                None => match fs::remove_file(manifest_path) {
+                    Ok(()) => {}
+                    Err(rb_err) if rb_err.kind() == io::ErrorKind::NotFound => {}
+                    Err(rb_err) => {
+                        rollback_errors.push(format!(
+                            "rollback removal of {} failed: {rb_err}",
+                            manifest_path.display()
+                        ));
+                    }
+                },
+            }
+        }
+        if rollback_errors.is_empty() {
+            return Err(err.into());
+        }
+        return Err(format!(
+            "Failed writing {}: {err}; rollback errors: {}",
+            manifest_path.display(),
+            rollback_errors.join("; ")
+        )
+        .into());
+    }
     if let Err(err) = write_fn(sbom_path, sbom_bytes, file_mode) {
         let mut rollback_errors = Vec::new();
         for (path, prev) in [
@@ -2519,6 +2565,7 @@ fn is_rpm_spec_section_boundary(line: &str) -> bool {
 struct CmakeLineCommentScanner {
     bracket_comment_eq: Option<usize>,
     bracket_arg_eq: Option<usize>,
+    in_dq: bool,
 }
 
 impl CmakeLineCommentScanner {
@@ -2526,6 +2573,7 @@ impl CmakeLineCommentScanner {
         Self {
             bracket_comment_eq: None,
             bracket_arg_eq: None,
+            in_dq: false,
         }
     }
 
@@ -2591,6 +2639,28 @@ impl CmakeLineCommentScanner {
             }
         }
 
+        if self.in_dq {
+            let mut j = start;
+            let mut closed_at = None;
+            while j < len {
+                if bytes[j] == b'\\' && j + 1 < len {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    self.in_dq = false;
+                    closed_at = Some(j + 1);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(after_close) = closed_at {
+                start = after_close;
+            } else {
+                return (len, len);
+            }
+        }
+
         // Skip leading whitespace and inline `#[[...]]` / `#[=[...]=]` comments before code.
         loop {
             let mut probe = start;
@@ -2614,21 +2684,21 @@ impl CmakeLineCommentScanner {
         }
 
         let mut i = start;
-        let mut in_dq = false;
+        let mut code_end: Option<usize> = None;
         while i < len {
             if bytes[i] == b'\\' && i + 1 < len {
                 i += 2;
                 continue;
             }
-            if in_dq {
+            if self.in_dq {
                 if bytes[i] == b'"' {
-                    in_dq = false;
+                    self.in_dq = false;
                 }
                 i += 1;
                 continue;
             }
             if bytes[i] == b'"' {
-                in_dq = true;
+                self.in_dq = true;
                 i += 1;
                 continue;
             }
@@ -2645,15 +2715,20 @@ impl CmakeLineCommentScanner {
             }
             if bytes[i] == b'#' {
                 if let Some((eq_count, after_open)) = Self::match_bracket_open(bytes, i + 1) {
-                    if Self::find_bracket_close(bytes, after_open, eq_count).is_none() {
-                        self.bracket_comment_eq = Some(eq_count);
+                    if let Some(after_close) = Self::find_bracket_close(bytes, after_open, eq_count)
+                    {
+                        code_end.get_or_insert(i);
+                        i = after_close;
+                        continue;
                     }
+                    self.bracket_comment_eq = Some(eq_count);
+                    return (start, code_end.unwrap_or(i));
                 }
-                return (start, i);
+                return (start, code_end.unwrap_or(i));
             }
             i += 1;
         }
-        (start, len)
+        (start, code_end.unwrap_or(len))
     }
 }
 
@@ -5707,6 +5782,90 @@ mod tests {
         assert!(msg3.contains("rollback errors:"), "unexpected: {msg3}");
         assert!(msg3.contains("SBOM.json"), "unexpected: {msg3}");
         assert!(msg3.contains("RELEASE_MANIFEST.json"), "unexpected: {msg3}");
+
+        // Case 4: post-rename failure on first write (manifest existed) -> manifest rolled back.
+        fs::write(&manifest_path, b"prev-m-first").unwrap();
+        fs::write(&sbom_path, b"prev-s-first").unwrap();
+        let mut attempts4 = 0usize;
+        let err4 = write_release_metadata_pair_with(
+            &manifest_path,
+            b"new-m-first",
+            &sbom_path,
+            b"new-s-first",
+            None,
+            |path, bytes, mode| {
+                attempts4 += 1;
+                xtask::atomic_write_bytes(path, bytes, mode)?;
+                if attempts4 == 1 && path == manifest_path {
+                    return Err(io::Error::other(
+                        "injected post-rename manifest sync_parent_dir failure",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err4
+            .to_string()
+            .contains("injected post-rename manifest sync_parent_dir failure"));
+        assert_eq!(fs::read(&manifest_path).unwrap(), b"prev-m-first");
+        assert_eq!(fs::read(&sbom_path).unwrap(), b"prev-s-first");
+
+        // Case 5: post-rename failure on first write (manifest did not exist) -> manifest removed.
+        fs::remove_file(&manifest_path).unwrap();
+        fs::remove_file(&sbom_path).unwrap();
+        let mut attempts5 = 0usize;
+        let err5 = write_release_metadata_pair_with(
+            &manifest_path,
+            b"fresh-m-first",
+            &sbom_path,
+            b"fresh-s-first",
+            None,
+            |path, bytes, mode| {
+                attempts5 += 1;
+                xtask::atomic_write_bytes(path, bytes, mode)?;
+                if attempts5 == 1 && path == manifest_path {
+                    return Err(io::Error::other("injected fresh manifest sync failure"));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err5
+            .to_string()
+            .contains("injected fresh manifest sync failure"));
+        assert!(!manifest_path.exists());
+        assert!(!sbom_path.exists());
+
+        // Case 6: post-rename failure on first write AND rollback restore fails -> surfaces both.
+        fs::write(&manifest_path, b"prev-m-rb").unwrap();
+        let mut attempts6 = 0usize;
+        let err6 = write_release_metadata_pair_with(
+            &manifest_path,
+            b"new-m-rb",
+            &sbom_path,
+            b"new-s-rb",
+            None,
+            |path, bytes, mode| {
+                attempts6 += 1;
+                if attempts6 == 1 {
+                    xtask::atomic_write_bytes(path, bytes, mode)?;
+                    return Err(io::Error::other("primary manifest post-rename failure"));
+                }
+                Err(io::Error::other(format!(
+                    "manifest rollback restore failed for {}",
+                    path.display()
+                )))
+            },
+        )
+        .unwrap_err();
+        let msg6 = err6.to_string();
+        assert!(
+            msg6.contains("primary manifest post-rename failure"),
+            "unexpected: {msg6}"
+        );
+        assert!(msg6.contains("rollback errors:"), "unexpected: {msg6}");
+        assert!(msg6.contains("RELEASE_MANIFEST.json"), "unexpected: {msg6}");
     }
 
     #[test]
@@ -5770,5 +5929,41 @@ mod tests {
                 .iter()
                 .copied()
         ));
+    }
+
+    #[test]
+    fn f2_r6_02_cmake_scanner_handles_multiline_dq_and_chained_inline_multiline_bracket_comments() {
+        let cmake = concat!(
+            "set(DOC \"line 1\n",
+            "  set(_ucc_dbus_ver \\\"9.9.9\\\")\n",
+            "  set(_ucc_dbus_prerelease \\\"fake\\\")\n",
+            "  #[[ not a bracket comment inside dq\n",
+            "\")\n",
+            "set(FOO \"bar\") #[[ inline ]] #[[ multiline\n",
+            "  set(_ucc_dbus_ver \"8.8.8\")\n",
+            "  set(_ucc_dbus_prerelease \"fake2\")\n",
+            "]]\n",
+            "set(_ucc_dbus_ver \"1.2.3\") #[[ inline ]] #[[ trailing multiline\n",
+            "  set(_ucc_dbus_ver \"7.7.7\")\n",
+            "]]\n",
+            "set(_ucc_dbus_prerelease \"\")\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::LibUccDbusCMakeLists, cmake).unwrap(),
+            "1.2.3"
+        );
+        let rewritten =
+            rewrite_manifest_version(ManifestKind::LibUccDbusCMakeLists, cmake, "2.1.0-rc.1")
+                .unwrap();
+        assert_eq!(
+            parse_manifest_version(ManifestKind::LibUccDbusCMakeLists, &rewritten).unwrap(),
+            "2.1.0-rc.1"
+        );
+        assert!(rewritten.contains("  set(_ucc_dbus_ver \\\"9.9.9\\\")\n"));
+        assert!(rewritten.contains("  set(_ucc_dbus_ver \"8.8.8\")\n"));
+        assert!(rewritten.contains("  set(_ucc_dbus_ver \"7.7.7\")\n"));
+        assert!(rewritten
+            .contains("set( _ucc_dbus_ver \"2.1.0\" ) #[[ inline ]] #[[ trailing multiline\n"));
+        assert!(rewritten.contains("set( _ucc_dbus_prerelease \"rc.1\" )\n"));
     }
 }

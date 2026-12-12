@@ -1840,7 +1840,8 @@ fn desktop_transition_restore_preflight_rejects_dir_target_without_mutating_earl
 }
 
 #[test]
-fn desktop_transition_quiesce_stop_failure_cleans_up_and_activate_rejects_non_quiesced() {
+fn desktop_transition_quiesce_stop_failure_preserves_quiescing_state_and_activate_rejects_non_quiesced(
+) {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let source = tmp.path().join("old-tcc");

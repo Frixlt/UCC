@@ -4,15 +4,18 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
+mod common;
 
+use std::process::Command;
+
+#[cfg(unix)]
+use common::ChmodGuard;
+use common::{require_non_root_or_skip, xtask_bin, ScriptedRunner};
 use tempfile::TempDir;
 use xtask::maintenance::{
     capture_gallery, current_euid_is_root, parse_import_offline_args, parse_junit_xml,
-    prepare_deployment, CaptureGalleryArgs, CmdOutput, CommandRunner, DeploymentManager,
-    DeploymentState, DesktopTransition, DesktopTransitionState, PrepareDeploymentArgs,
-    UnitSnapshot,
+    prepare_deployment, CaptureGalleryArgs, CmdOutput, DeploymentManager, DeploymentState,
+    DesktopTransition, DesktopTransitionState, PrepareDeploymentArgs, UnitSnapshot,
 };
 use xtask::phase3_check::{
     check_uccd_facade_struct, load_tools_workspace_inventory, run_phase3_check,
@@ -20,7 +23,7 @@ use xtask::phase3_check::{
 };
 use xtask::{
     atomic_write_bytes, atomic_write_with, create_unique_temp_file, scan_cmake_version,
-    strip_toml_comment, sync_parent_dir, unique_temp_path, verify_workspace_msrv_and_members,
+    sync_parent_dir, unique_temp_path, verify_workspace_msrv_and_members,
 };
 
 #[cfg(unix)]
@@ -29,101 +32,6 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 #[cfg(unix)]
 use xtask::atomic_symlink;
-
-#[cfg(unix)]
-struct ChmodGuard {
-    path: PathBuf,
-    mode: u32,
-}
-
-#[cfg(unix)]
-impl ChmodGuard {
-    fn new(path: PathBuf, mode: u32) -> Self {
-        Self { path, mode }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ChmodGuard {
-    fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
-    }
-}
-
-fn env_is_truthy(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|v| {
-            let trimmed = v.trim();
-            !trimmed.is_empty()
-                && !trimmed.eq_ignore_ascii_case("0")
-                && !trimmed.eq_ignore_ascii_case("false")
-        })
-        .unwrap_or(false)
-}
-
-fn require_non_root_or_skip(context: &str) -> bool {
-    if current_euid_is_root() {
-        if env_is_truthy("CI") {
-            panic!("{context}: non-root permission tests cannot be skipped in CI");
-        }
-        if !env_is_truthy("UCC_ALLOW_SKIP_ROOT_TESTS") {
-            panic!(
-                "{context}: running as root bypasses DAC permission checks; run as non-root or set UCC_ALLOW_SKIP_ROOT_TESTS=1 to explicitly allow skipping"
-            );
-        }
-        eprintln!("skipping {context}: running as root (UCC_ALLOW_SKIP_ROOT_TESTS=1)");
-        false
-    } else {
-        true
-    }
-}
-
-fn xtask_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_xtask")
-}
-
-type RunnerFn = Box<dyn Fn(&str, &[String]) -> Result<CmdOutput, String> + Send + Sync>;
-
-struct ScriptedRunner {
-    calls: Mutex<Vec<(String, Vec<String>)>>,
-    handler: RunnerFn,
-}
-
-impl ScriptedRunner {
-    fn new<F>(f: F) -> Self
-    where
-        F: Fn(&str, &[String]) -> Result<CmdOutput, String> + Send + Sync + 'static,
-    {
-        Self {
-            calls: Mutex::new(Vec::new()),
-            handler: Box::new(f),
-        }
-    }
-
-    fn recorded_calls(&self) -> Vec<(String, Vec<String>)> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-
-impl CommandRunner for ScriptedRunner {
-    fn run(&self, program: &str, args: &[String]) -> Result<CmdOutput, String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((program.to_string(), args.to_vec()));
-        (self.handler)(program, args)
-    }
-
-    fn run_with_env(
-        &self,
-        program: &str,
-        args: &[String],
-        _env: &[(&str, &str)],
-    ) -> Result<CmdOutput, String> {
-        self.run(program, args)
-    }
-}
 
 // ============================================================================
 // 1. crates/xtask/src/lib.rs coverage
@@ -278,13 +186,7 @@ fn lib_scan_cmake_version_edge_cases_and_errors() {
 }
 
 #[test]
-fn lib_strip_toml_comment_and_verify_workspace_msrv_errors() {
-    // Escaped quote inside double-quoted string must not end the string early.
-    assert_eq!(
-        strip_toml_comment(r#"key = "val \" # keep" # strip"#).trim(),
-        r#"key = "val \" # keep""#
-    );
-
+fn lib_verify_workspace_msrv_errors() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     fs::create_dir_all(root.join("crates/m1")).unwrap();

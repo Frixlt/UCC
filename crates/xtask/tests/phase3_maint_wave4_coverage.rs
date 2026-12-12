@@ -2,165 +2,22 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::Mutex;
+mod common;
 
+use std::process::Command;
+
+use common::{build_minimal_tcc_asar, xtask_bin, ScriptedRunner};
+#[cfg(unix)]
+use common::{require_non_root_or_skip, ChmodGuard};
 use tempfile::TempDir;
 use xtask::maintenance::{
     capture_gallery, parse_junit_xml, prepare_deployment, CaptureGalleryArgs, CmdOutput,
-    CommandRunner, DeploymentManager, DesktopTransition, PrepareDeploymentArgs,
+    DeploymentManager, DesktopTransition, PrepareDeploymentArgs,
 };
 use xtask::phase3_check::{check_uccd_facade_struct, run_phase3_check, run_wiring_check};
 
 #[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
-
-fn xtask_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_xtask")
-}
-
-type RunnerFn = Box<dyn Fn(&str, &[String]) -> Result<CmdOutput, String> + Send + Sync>;
-
-struct ScriptedRunner {
-    calls: Mutex<Vec<(String, Vec<String>)>>,
-    handler: RunnerFn,
-}
-
-impl ScriptedRunner {
-    fn new<F>(f: F) -> Self
-    where
-        F: Fn(&str, &[String]) -> Result<CmdOutput, String> + Send + Sync + 'static,
-    {
-        Self {
-            calls: Mutex::new(Vec::new()),
-            handler: Box::new(f),
-        }
-    }
-
-    fn recorded_calls(&self) -> Vec<(String, Vec<String>)> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-
-impl CommandRunner for ScriptedRunner {
-    fn run(&self, program: &str, args: &[String]) -> Result<CmdOutput, String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((program.to_string(), args.to_vec()));
-        (self.handler)(program, args)
-    }
-
-    fn run_with_env(
-        &self,
-        program: &str,
-        args: &[String],
-        _env: &[(&str, &str)],
-    ) -> Result<CmdOutput, String> {
-        self.run(program, args)
-    }
-}
-
-/// Restores directory permissions on drop so `TempDir` cleanup always succeeds.
-#[cfg(unix)]
-struct ChmodGuard {
-    path: PathBuf,
-    mode: u32,
-}
-
-#[cfg(unix)]
-impl ChmodGuard {
-    fn new(path: PathBuf, mode: u32) -> Self {
-        Self { path, mode }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ChmodGuard {
-    fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
-    }
-}
-
-#[cfg(unix)]
-fn env_is_truthy(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|v| {
-            let trimmed = v.trim();
-            !trimmed.is_empty()
-                && !trimmed.eq_ignore_ascii_case("0")
-                && !trimmed.eq_ignore_ascii_case("false")
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(unix)]
-fn require_non_root_or_skip(context: &str) -> bool {
-    if xtask::maintenance::current_euid_is_root() {
-        if env_is_truthy("CI") {
-            panic!("{context}: non-root permission tests cannot be skipped in CI");
-        }
-        if !env_is_truthy("UCC_ALLOW_SKIP_ROOT_TESTS") {
-            panic!(
-                "{context}: running as root bypasses DAC permission checks; run as non-root or set UCC_ALLOW_SKIP_ROOT_TESTS=1 to explicitly allow skipping"
-            );
-        }
-        eprintln!("skipping {context}: running as root (UCC_ALLOW_SKIP_ROOT_TESTS=1)");
-        false
-    } else {
-        true
-    }
-}
-
-fn build_minimal_tcc_asar() -> Vec<u8> {
-    let payload = concat!(
-        "export const defaultFanProfiles = [\n",
-        "  { name: \"Balanced\", tableCPU: [{ temp: 40, speed: 20 }, { temp: 80, speed: 80 }], tableGPU: [{ temp: 40, speed: 20 }, { temp: 80, speed: 80 }] }\n",
-        "];\n",
-    )
-    .as_bytes();
-    let header_json = serde_json::json!({
-        "files": {
-            "dist": {
-                "files": {
-                    "tuxedo-control-center": {
-                        "files": {
-                            "service-app": {
-                                "files": {
-                                    "common": {
-                                        "files": {
-                                            "models": {
-                                                "files": {
-                                                    "TccFanTable.js": {
-                                                        "size": payload.len(),
-                                                        "offset": "0"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    })
-    .to_string();
-    let json_bytes = header_json.as_bytes();
-    let json_size = json_bytes.len() as u32;
-    let header_size = json_size + 8;
-    let mut out = Vec::with_capacity(16 + json_bytes.len() + payload.len());
-    out.extend_from_slice(&4u32.to_le_bytes());
-    out.extend_from_slice(&header_size.to_le_bytes());
-    out.extend_from_slice(&(json_size + 4).to_le_bytes());
-    out.extend_from_slice(&json_size.to_le_bytes());
-    out.extend_from_slice(json_bytes);
-    out.extend_from_slice(payload);
-    out
-}
 
 // ============================================================================
 // 1. crates/xtask/src/phase3_check.rs wave 4 coverage
@@ -480,6 +337,33 @@ pub struct Demo;
             .iter()
             .any(|v| v.contains("custom_bin.rs") && v.contains("failed parsing Rust source")),
         "expected fail-closed Rust parse error on unclosed attr in custom_bin.rs, got: {:?}",
+        report.tools_workspace_hygiene.violations
+    );
+    assert!(
+        report
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("member_a/Cargo.toml") && v.contains("workspace = true")),
+        "expected missing `[lints]` `workspace = true` violation for member_a/Cargo.toml, got: {:?}",
+        report.tools_workspace_hygiene.violations
+    );
+    assert!(
+        report
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("member_a/src/lib.rs") && v.contains("forbid(unsafe_code)")),
+        "expected missing forbid(unsafe_code) violation for member_a/src/lib.rs, got: {:?}",
+        report.tools_workspace_hygiene.violations
+    );
+    assert!(
+        report
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("member_a/src/lib.rs") && v.contains("disallowed_types")),
+        "expected forbidden disallowed_types override violation for member_a/src/lib.rs, got: {:?}",
         report.tools_workspace_hygiene.violations
     );
 

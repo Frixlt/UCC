@@ -442,7 +442,7 @@ fn check_no_sim_deps_in_lock_content_with_forbidden(
                 let Some(name) = table
                     .get("name")
                     .and_then(|item| item.as_str())
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                 else {
                     return lock_err(
                         scanned,
@@ -473,7 +473,7 @@ fn check_no_sim_deps_in_lock_content_with_forbidden(
                 let Some(name) = table
                     .get("name")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                 else {
                     return lock_err(
                         scanned,
@@ -586,41 +586,8 @@ fn extract_package_name_from_toml(content: &str) -> Result<Option<String>, Strin
 }
 
 // ----------------------------------------------------------------------------
-// Compact TOML and workspace glob helpers (shared with lib.rs / phase3_check)
+// Workspace glob helpers (shared with lib.rs / phase3_check)
 // ----------------------------------------------------------------------------
-
-pub(crate) fn split_toml_key_segments(key_path: &str) -> Vec<String> {
-    toml_edit::Key::parse(key_path)
-        .map(|keys| keys.into_iter().map(|k| k.get().to_string()).collect())
-        .unwrap_or_default()
-}
-
-pub(crate) fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
-    let (mut out, mut acc, mut start_line) = (Vec::new(), String::new(), 0);
-    let mut scanner = crate::TomlLineScanner::new();
-    for (idx, raw) in content.lines().enumerate() {
-        let stripped = scanner.strip_line(raw);
-        let trimmed = stripped.trim();
-        if !trimmed.is_empty() {
-            if acc.is_empty() {
-                start_line = idx + 1;
-            } else {
-                acc.push(' ');
-            }
-            acc.push_str(trimmed);
-        }
-        if !acc.is_empty() && !scanner.in_multiline_string() {
-            let (brk, brc) = crate::toml_bracket_brace_deltas(&acc);
-            if brk <= 0 && brc <= 0 {
-                out.push((start_line, std::mem::take(&mut acc)));
-            }
-        }
-    }
-    if !acc.is_empty() {
-        out.push((start_line, acc));
-    }
-    out
-}
 
 fn normalize_glob_segments<'a>(segs: &[&'a str]) -> Result<Vec<&'a str>, String> {
     let mut normalized: Vec<&'a str> = Vec::with_capacity(segs.len());
@@ -643,28 +610,6 @@ fn normalize_glob_segments<'a>(segs: &[&'a str]) -> Result<Vec<&'a str>, String>
     Ok(normalized)
 }
 
-fn glob_segments_match(pattern: &[&str], path_segs: &[&str]) -> bool {
-    let m = pattern.len();
-    let n = path_segs.len();
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[0][0] = true;
-    for i in 1..=m {
-        if pattern[i - 1] == "**" {
-            dp[i][0] = dp[i - 1][0];
-        }
-    }
-    for i in 1..=m {
-        for j in 1..=n {
-            if pattern[i - 1] == "**" {
-                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
-            } else if glob_segment_matches(pattern[i - 1], path_segs[j - 1]) {
-                dp[i][j] = dp[i - 1][j - 1];
-            }
-        }
-    }
-    dp[m][n]
-}
-
 fn is_path_pruned_by_excludes(base: &Path, candidate: &Path, exclude_globs: &[Vec<&str>]) -> bool {
     if exclude_globs.is_empty() {
         return false;
@@ -681,9 +626,7 @@ fn is_path_pruned_by_excludes(base: &Path, candidate: &Path, exclude_globs: &[Ve
             rel_segs.push(s);
         }
     }
-    exclude_globs
-        .iter()
-        .any(|pat| (0..=rel_segs.len()).any(|k| glob_segments_match(pat, &rel_segs[..k])))
+    crate::is_rel_segs_excluded(&rel_segs, exclude_globs)
 }
 
 pub(crate) fn expand_workspace_member_pattern(
@@ -872,20 +815,6 @@ mod tests {
     }
 
     #[test]
-    fn r4_02_split_toml_key_segments_decodes_unicode_escapes_and_rejects_invalid() {
-        assert_eq!(split_toml_key_segments(r#""\u006eame""#), vec!["name"]);
-        assert_eq!(
-            split_toml_key_segments(r#""\U00000070ackage"."\u006eame""#),
-            vec!["package", "name"]
-        );
-        assert_eq!(
-            split_toml_key_segments(r#"workspace . "package""#),
-            vec!["workspace", "package"]
-        );
-        assert!(split_toml_key_segments(".invalid..key").is_empty());
-    }
-
-    #[test]
     fn r4_02_discover_tools_package_names_handles_multiline_and_unicode_escapes() {
         let tmp = tempfile::tempdir().unwrap();
         let tool_dir = tmp.path().join("tools/sim-tool");
@@ -1008,6 +937,20 @@ mod tests {
         );
         assert!(rep_nt.error.is_some());
 
+        // Whitespace-only `name` must also fail closed in both [[package]] and inline forms.
+        let ws_table = "[[package]]\nname = \"   \"\nversion = \"1.0.0\"\n";
+        let rep_ws = check_no_sim_deps_in_lock_content(ws_table);
+        assert!(
+            !rep_ws.passed && rep_ws.error.is_some(),
+            "whitespace-only [[package]] name must fail closed: {rep_ws:?}"
+        );
+        let ws_inline = "package = [{ name = \"  \", version = \"1.0.0\" }]\n";
+        let rep_ws_inline = check_no_sim_deps_in_lock_content(ws_inline);
+        assert!(
+            !rep_ws_inline.passed && rep_ws_inline.error.is_some(),
+            "whitespace-only inline package name must fail closed: {rep_ws_inline:?}"
+        );
+
         // Legacy `[project]` manifest section is recognized by extract_package_name_from_toml.
         let legacy = "[project]\nname = \"legacy-sim-tool\"\nversion = \"0.1.0\"\n";
         assert_eq!(
@@ -1024,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn r4_03_and_r4_04_extract_package_name_fail_closed_and_multiline_toml_statements() {
+    fn r4_04_extract_package_name_fail_closed() {
         // Missing [package]/[project] (virtual workspace) -> Ok(None)
         assert_eq!(
             extract_package_name_from_toml("[workspace]\nmembers = []\n").unwrap(),
@@ -1046,20 +989,5 @@ mod tests {
                 "expected error for malformed manifest:\n{bad}"
             );
         }
-
-        // R4-03: brackets/braces inside multiline strings do not corrupt statement grouping
-        let toml = concat!(
-            "desc = \"\"\"\n",
-            "contains [ unclosed { brace\n",
-            "\"\"\"\n",
-            "members = [\n",
-            "  \"a\",\n",
-            "]\n",
-        );
-        let stmts = combine_multiline_toml_statements(toml);
-        assert_eq!(stmts.len(), 2, "{stmts:?}");
-        assert_eq!(stmts[0].0, 1);
-        assert_eq!(stmts[1].0, 4);
-        assert!(stmts[1].1.contains("\"a\""));
     }
 }

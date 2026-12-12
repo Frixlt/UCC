@@ -20,8 +20,7 @@ pub use manifests::{
     run_semantic_clippy_check,
 };
 pub(crate) use manifests::{
-    combine_multiline_toml_statements, expand_workspace_member_pattern,
-    run_semantic_clippy_check_with_preloaded_inventory, split_toml_key_segments,
+    expand_workspace_member_pattern, run_semantic_clippy_check_with_preloaded_inventory,
 };
 
 pub use clock_hygiene::check_clock_hygiene;
@@ -30,10 +29,8 @@ pub use phase2::{
     validate_kernel_validation_content, KernelSafetyBounds,
 };
 pub use rust_ast::check_no_hardcoded_o_nofollow_octal;
-#[allow(unused_imports)]
 pub(crate) use rust_ast::{
-    collect_cfg_test_only_files, is_cfg_test_attribute, normalize_lexical_path,
-    preprocess_rust_source,
+    collect_cfg_test_only_files, normalize_lexical_path, preprocess_rust_source,
 };
 pub use safety_contract::{
     check_safety_contract_citations, check_safety_contract_isolation,

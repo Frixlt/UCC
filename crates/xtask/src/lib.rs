@@ -573,44 +573,6 @@ pub fn skip_cmake_comment(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Strips a trailing `# ...` CMake comment outside double-quoted strings, backslash escapes,
-/// and CMake bracket arguments (`[[...]]`, `[=[...]=]`).
-pub fn strip_cmake_line_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut in_dq = false;
-    while i < len {
-        if bytes[i] == b'\\' && i + 1 < len {
-            i += 2;
-            continue;
-        }
-        if in_dq {
-            if bytes[i] == b'"' {
-                in_dq = false;
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_dq = true;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'[' {
-            if let Some(bracket) = scan_cmake_bracket(bytes, i) {
-                i = bracket.next_pos;
-                continue;
-            }
-        }
-        if bytes[i] == b'#' {
-            return &line[..i];
-        }
-        i += 1;
-    }
-    line
-}
-
 /// Shared CMake lexer for `project(... VERSION ...)` and `set(UCC_PRERELEASE ...)`.
 ///
 /// Properly tracks double-quoted strings (`"` and `\"` / `\\` escapes), bracket arguments
@@ -805,322 +767,24 @@ pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
     })
 }
 
-/// Strips an inline `# ...` TOML comment while respecting single- and triple-quoted strings.
-pub fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(next_i) = skip_toml_string(line, i) {
-            i = next_i;
-            continue;
-        }
-        if bytes[i] == b'#' {
-            return &line[..i];
-        }
-        i += 1;
-    }
-    line
-}
-
-/// Stateful TOML line scanner that tracks `"""..."""` and `'''...'''` multiline
-/// strings across lines and strips `# ...` comments outside strings.
-#[derive(Default, Debug, Clone)]
-pub struct TomlLineScanner {
-    in_ml_dq: bool,
-    in_ml_sq: bool,
-}
-
-impl TomlLineScanner {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Processes a single TOML line, returning only the active TOML code outside
-    /// multiline-string bodies and comments.
-    pub fn strip_line(&mut self, line: &str) -> String {
-        let bytes = line.as_bytes();
-        let len = bytes.len();
-        let mut out = String::with_capacity(len);
-        let mut i = 0usize;
-        let mut in_dq = false;
-        let mut in_sq = false;
-        let mut ml_open_pos: Option<usize> = None;
-
-        while i < len {
-            if self.in_ml_dq {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    let next_ch = line[i + 1..].chars().next().unwrap_or('\0');
-                    i += 1 + next_ch.len_utf8();
-                    continue;
-                }
-                if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-                    i += 3;
-                    // Consume up to 2 extra quotes belonging to the closing delimiter.
-                    let mut extra = 0usize;
-                    while extra < 2 && i < len && bytes[i] == b'"' {
-                        i += 1;
-                        extra += 1;
-                    }
-                    self.in_ml_dq = false;
-                    if let Some(open_pos) = ml_open_pos.take() {
-                        out.push_str(&line[open_pos..i]);
-                    } else {
-                        out.push_str("\"\"");
-                    }
-                    continue;
-                }
-                let ch = line[i..].chars().next().unwrap_or('\0');
-                i += ch.len_utf8();
-                continue;
-            }
-            if self.in_ml_sq {
-                if i + 2 < len
-                    && bytes[i] == b'\''
-                    && bytes[i + 1] == b'\''
-                    && bytes[i + 2] == b'\''
-                {
-                    i += 3;
-                    let mut extra = 0usize;
-                    while extra < 2 && i < len && bytes[i] == b'\'' {
-                        i += 1;
-                        extra += 1;
-                    }
-                    self.in_ml_sq = false;
-                    if let Some(open_pos) = ml_open_pos.take() {
-                        out.push_str(&line[open_pos..i]);
-                    } else {
-                        out.push_str("''");
-                    }
-                    continue;
-                }
-                let ch = line[i..].chars().next().unwrap_or('\0');
-                i += ch.len_utf8();
-                continue;
-            }
-            if in_dq {
-                let start = i;
-                if bytes[i] == b'\\' && i + 1 < len {
-                    let next_ch = line[i + 1..].chars().next().unwrap_or('\0');
-                    i += 1 + next_ch.len_utf8();
-                    out.push_str(&line[start..i]);
-                    continue;
-                }
-                let ch = line[i..].chars().next().unwrap_or('\0');
-                let ch_len = ch.len_utf8();
-                out.push(ch);
-                i += ch_len;
-                if ch == '"' {
-                    in_dq = false;
-                }
-                continue;
-            }
-            if in_sq {
-                let ch = line[i..].chars().next().unwrap_or('\0');
-                let ch_len = ch.len_utf8();
-                out.push(ch);
-                i += ch_len;
-                if ch == '\'' {
-                    in_sq = false;
-                }
-                continue;
-            }
-            if bytes[i] == b'#' {
-                break;
-            }
-            if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-                self.in_ml_dq = true;
-                ml_open_pos = Some(i);
-                i += 3;
-                continue;
-            }
-            if i + 2 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
-                self.in_ml_sq = true;
-                ml_open_pos = Some(i);
-                i += 3;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_dq = true;
-                out.push('"');
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                in_sq = true;
-                out.push('\'');
-                i += 1;
-                continue;
-            }
-            let ch = line[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        out
-    }
-
-    #[must_use]
-    pub fn in_multiline_string(&self) -> bool {
-        self.in_ml_dq || self.in_ml_sq
-    }
-}
-
-/// Combines multi-line TOML statements (stripping comments and joining multi-line values).
-pub fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
-    arch_check::combine_multiline_toml_statements(content)
-}
-
-/// Splits a dotted TOML key path (e.g. `workspace . "package"` or `"rust-version".workspace`)
-/// into unquoted segment names.
-pub fn split_toml_key_path(raw: &str) -> Vec<String> {
-    arch_check::split_toml_key_segments(raw)
-}
-
-/// Parses a standard TOML `[table.header]` (or `[[array.of.tables]]`) line into
-/// normalized key segments, tolerating arbitrary whitespace around brackets and dots.
-pub fn parse_toml_table_header(trimmed: &str) -> Option<(Vec<String>, bool)> {
-    if let Some(inner) = trimmed
-        .strip_prefix("[[")
-        .and_then(|s| s.strip_suffix("]]"))
-    {
-        let segs = split_toml_key_path(inner);
-        return (!segs.is_empty()).then_some((segs, true));
-    }
-    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        let segs = split_toml_key_path(inner);
-        return (!segs.is_empty()).then_some((segs, false));
-    }
-    None
-}
-
-fn skip_toml_string(s: &str, i: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    if i >= len {
-        return None;
-    }
-    if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-        let mut j = i + 3;
-        while j < len {
-            if bytes[j] == b'\\' && j + 1 < len {
-                let next_ch = s[j + 1..].chars().next().unwrap_or('\0');
-                j += 1 + next_ch.len_utf8();
-                continue;
-            }
-            if j + 2 < len && bytes[j] == b'"' && bytes[j + 1] == b'"' && bytes[j + 2] == b'"' {
-                j += 3;
-                let mut extra = 0usize;
-                while extra < 2 && j < len && bytes[j] == b'"' {
-                    j += 1;
-                    extra += 1;
-                }
-                return Some(j);
-            }
-            let ch = s[j..].chars().next().unwrap_or('\0');
-            j += ch.len_utf8();
-        }
-        return Some(len);
-    }
-    if i + 2 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
-        let mut j = i + 3;
-        while j < len {
-            if j + 2 < len && bytes[j] == b'\'' && bytes[j + 1] == b'\'' && bytes[j + 2] == b'\'' {
-                j += 3;
-                let mut extra = 0usize;
-                while extra < 2 && j < len && bytes[j] == b'\'' {
-                    j += 1;
-                    extra += 1;
-                }
-                return Some(j);
-            }
-            let ch = s[j..].chars().next().unwrap_or('\0');
-            j += ch.len_utf8();
-        }
-        return Some(len);
-    }
-    if bytes[i] == b'"' {
-        let mut j = i + 1;
-        while j < len {
-            if bytes[j] == b'\\' && j + 1 < len {
-                let next_ch = s[j + 1..].chars().next().unwrap_or('\0');
-                j += 1 + next_ch.len_utf8();
-                continue;
-            }
-            if bytes[j] == b'"' {
-                return Some(j + 1);
-            }
-            let ch = s[j..].chars().next().unwrap_or('\0');
-            j += ch.len_utf8();
-        }
-        return Some(len);
-    }
-    if bytes[i] == b'\'' {
-        let mut j = i + 1;
-        while j < len {
-            if bytes[j] == b'\'' {
-                return Some(j + 1);
-            }
-            let ch = s[j..].chars().next().unwrap_or('\0');
-            j += ch.len_utf8();
-        }
-        return Some(len);
-    }
-    None
-}
-
-pub fn toml_bracket_brace_deltas(s: &str) -> (isize, isize) {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut b_delta = 0isize;
-    let mut brace_delta = 0isize;
-    while i < bytes.len() {
-        if let Some(next_i) = skip_toml_string(s, i) {
-            i = next_i;
-            continue;
-        }
-        match bytes[i] {
-            b'[' => b_delta += 1,
-            b']' => b_delta -= 1,
-            b'{' => brace_delta += 1,
-            b'}' => brace_delta -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    (b_delta, brace_delta)
-}
-
-pub fn split_once_eq_outside_quotes(s: &str) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(next_i) = skip_toml_string(s, i) {
-            i = next_i;
-            continue;
-        }
-        if bytes[i] == b'=' {
-            return Some((&s[..i], &s[i + 1..]));
-        }
-        i += 1;
-    }
-    None
-}
-
-fn glob_segments_match_rel(pattern: &[String], path_segs: &[&str]) -> bool {
+pub(crate) fn glob_segments_match<S: AsRef<str>>(pattern: &[S], path_segs: &[&str]) -> bool {
     let m = pattern.len();
     let n = path_segs.len();
     let mut dp = vec![vec![false; n + 1]; m + 1];
     dp[0][0] = true;
     for i in 1..=m {
-        if pattern[i - 1] == "**" {
+        if pattern[i - 1].as_ref() == "**" {
             dp[i][0] = dp[i - 1][0];
         }
     }
     for i in 1..=m {
         for j in 1..=n {
-            if pattern[i - 1] == "**" {
+            if pattern[i - 1].as_ref() == "**" {
                 dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
-            } else if crate::arch_check::glob_segment_matches(&pattern[i - 1], path_segs[j - 1]) {
+            } else if crate::arch_check::glob_segment_matches(
+                pattern[i - 1].as_ref(),
+                path_segs[j - 1],
+            ) {
                 dp[i][j] = dp[i - 1][j - 1];
             }
         }
@@ -1128,10 +792,13 @@ fn glob_segments_match_rel(pattern: &[String], path_segs: &[&str]) -> bool {
     dp[m][n]
 }
 
-fn is_rel_segs_excluded(rel_segs: &[&str], exclude_patterns: &[Vec<String>]) -> bool {
+pub(crate) fn is_rel_segs_excluded<S: AsRef<str>>(
+    rel_segs: &[&str],
+    exclude_patterns: &[Vec<S>],
+) -> bool {
     exclude_patterns
         .iter()
-        .any(|pat| (0..=rel_segs.len()).any(|k| glob_segments_match_rel(pat, &rel_segs[..k])))
+        .any(|pat| (0..=rel_segs.len()).any(|k| glob_segments_match(pat, &rel_segs[..k])))
 }
 
 #[cfg(test)]
@@ -1199,44 +866,6 @@ fn expand_workspace_member_glob_with_excludes(
 /// Returns `((major, minor, patch), discovered_members)` on success (defaulting `patch` to `0`
 /// when omitted).
 pub type MsrvVersion = (u32, u32, u32);
-
-#[cfg(test)]
-fn find_closing_bracket_outside_quotes(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(next_i) = skip_toml_string(s, i) {
-            i = next_i;
-            continue;
-        }
-        if bytes[i] == b']' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-#[cfg(test)]
-fn split_commas_outside_quotes(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(next_i) = skip_toml_string(s, i) {
-            i = next_i;
-            continue;
-        }
-        if bytes[i] == b',' {
-            out.push(&s[start..i]);
-            start = i + 1;
-        }
-        i += 1;
-    }
-    out.push(&s[start..]);
-    out
-}
 
 fn normalize_workspace_rel_entry(entry: &str, label: &str, kind: &str) -> Result<String, String> {
     let norm = entry.replace('\\', "/");
@@ -1954,20 +1583,7 @@ mod tests {
     }
 
     #[test]
-    fn round30_toml_scanner_utf8_escape_triple_quotes_and_glob_literal_after_wildcard() {
-        let mut scanner = TomlLineScanner::new();
-        let escaped_utf8 = r#"key = "a\é" # comment"#;
-        assert_eq!(scanner.strip_line(escaped_utf8), r#"key = "a\é" "#);
-        assert_eq!(split_toml_key_path(r#""a\u00e9".b"#), vec!["aé", "b"]);
-        assert!(split_toml_key_path(r#""a\é".b"#).is_empty());
-
-        let mut scanner2 = TomlLineScanner::new();
-        assert_eq!(
-            scanner2.strip_line(r#"version = """1.2.0""" # comment"#),
-            r#"version = """1.2.0""" "#
-        );
-        assert!(!scanner2.in_multiline_string());
-
+    fn round30_glob_literal_after_wildcard() {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir_all(tmp.path().join("crates/a/sub")).unwrap();
         fs::write(
@@ -1981,21 +1597,7 @@ mod tests {
     }
 
     #[test]
-    fn round31_toml_triple_quoted_odd_quotes_unicode_glob_and_symlink_manifest() {
-        assert_eq!(toml_bracket_brace_deltas(r##"x = """a " [b""""##), (0, 0));
-        assert_eq!(
-            split_once_eq_outside_quotes(r##"x = """a " = b""""##),
-            Some(("x ", r##" """a " = b""""##))
-        );
-        let arr = r##""""a " ]""", "ok"]"##;
-        assert_eq!(
-            find_closing_bracket_outside_quotes(arr),
-            Some(arr.len() - 1)
-        );
-        assert_eq!(
-            split_commas_outside_quotes(r#"'''a ' , b''', 'c'"#),
-            vec![r#"'''a ' , b'''"#, " 'c'"]
-        );
+    fn round31_unicode_glob_and_symlink_manifest() {
         assert!(crate::arch_check::glob_segment_matches(
             "a?b",
             "aé b".replace(' ', "").as_str()
@@ -2018,18 +1620,6 @@ mod tests {
                 .expect_err("dangling symlink Cargo.toml must fail closed");
             assert!(err.contains("symlink"), "unexpected err: {err}");
         }
-    }
-
-    #[test]
-    fn round32_strip_toml_comment_respects_triple_quoted_strings() {
-        assert_eq!(
-            strip_toml_comment(r#"v = """a " # b""" # trailing"#),
-            r#"v = """a " # b""" "#
-        );
-        assert_eq!(
-            strip_toml_comment("v = '''a ' # b''' # trailing"),
-            "v = '''a ' # b''' "
-        );
     }
 
     #[cfg(unix)]
@@ -2168,39 +1758,6 @@ mod tests {
         let (bytes_read, digest) = sha256_reader(io::Cursor::new(multi.as_slice())).unwrap();
         assert_eq!(bytes_read, multi.len() as u64);
         assert_eq!(digest, expected_multi);
-    }
-
-    #[test]
-    fn r5_03_strip_cmake_line_comment_handles_quotes_escapes_and_brackets() {
-        assert_eq!(
-            strip_cmake_line_comment("set(FOO bar) # comment"),
-            "set(FOO bar) "
-        );
-        assert_eq!(strip_cmake_line_comment("# full line comment"), "");
-        assert_eq!(
-            strip_cmake_line_comment(r#"set(FOO "a # b") # tail"#),
-            r#"set(FOO "a # b") "#
-        );
-        assert_eq!(
-            strip_cmake_line_comment(r#"set(FOO "escaped \" # still quoted") # tail"#),
-            r#"set(FOO "escaped \" # still quoted") "#
-        );
-        assert_eq!(
-            strip_cmake_line_comment(r#"set(FOO "ends with \\") # tail"#),
-            r#"set(FOO "ends with \\") "#
-        );
-        assert_eq!(
-            strip_cmake_line_comment(r"set(FOO \#not_comment) # real"),
-            r"set(FOO \#not_comment) "
-        );
-        assert_eq!(
-            strip_cmake_line_comment("set(FOO [[# bracket #]]) # tail"),
-            "set(FOO [[# bracket #]]) "
-        );
-        assert_eq!(
-            strip_cmake_line_comment("set(FOO [=[# eq bracket ]=] # tail"),
-            "set(FOO [=[# eq bracket ]=] "
-        );
     }
 
     #[test]

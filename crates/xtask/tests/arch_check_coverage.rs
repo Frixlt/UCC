@@ -366,20 +366,6 @@ fn kernel_validation_rejects_relaxed_bounds_inverted_ranges_and_shadowing_arm() 
 }
 
 #[test]
-fn toml_key_path_trims_unquoted_whitespace_around_quoted_segments() {
-    assert_eq!(
-        xtask::split_toml_key_path(r#"workspace . "package""#),
-        vec!["workspace", "package"]
-    );
-    assert_eq!(xtask::split_toml_key_path(r#" "name" "#), vec!["name"]);
-    assert_eq!(
-        xtask::split_toml_key_path(r#" " keep spaces " . key "#),
-        vec![" keep spaces ", "key"]
-    );
-    assert!(xtask::split_toml_key_path(".workspace..package.").is_empty());
-}
-
-#[test]
 fn clock_hygiene_fails_closed_when_any_target_dir_is_missing() {
     let tmp = TempDir::new().unwrap();
     // Create 4 of 5 CLOCK_HYGIENE_TARGETS directories, omitting the last one.
@@ -716,7 +702,9 @@ pub fn from_match(x: u8) -> i32 {
 
 pub fn with_assign_and_try(mut v: i32, f: fn(i32) -> Result<(), ()>) -> Result<i32, ()> {
     #[cfg(test)]
-    (v = 0o400000);
+    v = 0o400000;
+    #[cfg(test)]
+    v |= 0o400000;
     #[cfg(test)]
     f(0o400000)?;
     Ok(v)

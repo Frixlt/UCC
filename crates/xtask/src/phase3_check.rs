@@ -11,22 +11,21 @@
 //! 5. `REQUIREMENTS_TRACEABILITY_PRESENT`: `docs/architecture/REQUIREMENTS_TRACEABILITY.toml` has `>= 47` valid
 //!    `release = "1.2.0"` requirements with unique non-empty `id`, `component`, `acceptance_tests`, and `evidence`.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-
+use syn::visit::{self, Visit};
 use toml_edit::{
     Document as TomlDocument, Item as TomlItem, TableLike as TomlTableLike, Value as TomlValue,
 };
 
 use crate::arch_check::{
     self, check_dir_not_symlink, check_file_not_symlink, check_path_no_symlinks,
-    collect_all_rs_files, load_workspace_inventory, preprocess_rust_source,
-    run_semantic_clippy_check, run_semantic_clippy_check_with_preloaded_inventory,
-    WorkspaceInventory,
+    collect_all_rs_files, collect_cfg_test_only_files, load_workspace_inventory,
+    normalize_lexical_path, preprocess_rust_source, run_semantic_clippy_check,
+    run_semantic_clippy_check_with_preloaded_inventory, WorkspaceInventory,
 };
 
 const MAX_DAEMON_CORE_NON_TEST_LOC: usize = 800;
@@ -183,512 +182,516 @@ pub fn count_non_test_loc(source: &str) -> Result<usize, String> {
         .count())
 }
 
-fn is_ident_start_char(c: char) -> bool {
-    crate::arch_check::is_rust_ident_char(c) && !c.is_ascii_digit()
+fn unraw_ident(ident: &syn::Ident) -> String {
+    let s = ident.to_string();
+    s.strip_prefix("r#").map(str::to_owned).unwrap_or(s)
 }
 
-fn is_ident_continue_char(c: char) -> bool {
-    crate::arch_check::is_rust_ident_char(c)
-}
-
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
-}
-
-fn is_ident_boundary_left(code: &str, pos: usize) -> bool {
-    code[..pos]
-        .chars()
-        .next_back()
-        .is_none_or(|c| !is_ident_continue_char(c))
-}
-
-fn is_ident_boundary_right(code: &str, end: usize) -> bool {
-    code[end..]
-        .chars()
-        .next()
-        .is_none_or(|c| !is_ident_continue_char(c))
-}
-
-fn read_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
-    if start >= bytes.len() || !is_ident_start(bytes[start]) {
-        return None;
+fn meta_is_cfg_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(p) => p.get_ident().is_some_and(|id| unraw_ident(id) == "test"),
+        syn::Meta::List(list)
+            if list
+                .path
+                .get_ident()
+                .is_some_and(|id| unraw_ident(id) == "all") =>
+        {
+            list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .map(|items| items.iter().any(meta_is_cfg_test))
+            .unwrap_or(false)
+        }
+        syn::Meta::List(list)
+            if list
+                .path
+                .get_ident()
+                .is_some_and(|id| unraw_ident(id) == "any") =>
+        {
+            list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .map(|items| !items.is_empty() && items.iter().all(meta_is_cfg_test))
+            .unwrap_or(false)
+        }
+        _ => false,
     }
-    let rest = std::str::from_utf8(bytes.get(start..)?).ok()?;
-    let first = rest.chars().next()?;
-    if !is_ident_start_char(first) {
-        return None;
+}
+
+fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path()
+            .get_ident()
+            .is_some_and(|id| unraw_ident(id) == "cfg")
+            && matches!(
+                &attr.meta,
+                syn::Meta::List(list)
+                    if syn::parse2::<syn::Meta>(list.tokens.clone())
+                        .map(|m| meta_is_cfg_test(&m))
+                        .unwrap_or(false)
+            )
+    })
+}
+
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(i) => &i.attrs,
+        syn::Item::Enum(i) => &i.attrs,
+        syn::Item::ExternCrate(i) => &i.attrs,
+        syn::Item::Fn(i) => &i.attrs,
+        syn::Item::ForeignMod(i) => &i.attrs,
+        syn::Item::Impl(i) => &i.attrs,
+        syn::Item::Macro(i) => &i.attrs,
+        syn::Item::Mod(i) => &i.attrs,
+        syn::Item::Static(i) => &i.attrs,
+        syn::Item::Struct(i) => &i.attrs,
+        syn::Item::Trait(i) => &i.attrs,
+        syn::Item::TraitAlias(i) => &i.attrs,
+        syn::Item::Type(i) => &i.attrs,
+        syn::Item::Union(i) => &i.attrs,
+        syn::Item::Use(i) => &i.attrs,
+        _ => &[],
     }
-    let mut len = first.len_utf8();
-    for ch in rest[len..].chars() {
-        if is_ident_continue_char(ch) {
-            len += ch.len_utf8();
-        } else {
-            break;
+}
+
+fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
+    match item {
+        syn::ImplItem::Const(i) => &i.attrs,
+        syn::ImplItem::Fn(i) => &i.attrs,
+        syn::ImplItem::Type(i) => &i.attrs,
+        syn::ImplItem::Macro(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn trait_item_attrs(item: &syn::TraitItem) -> &[syn::Attribute] {
+    match item {
+        syn::TraitItem::Const(i) => &i.attrs,
+        syn::TraitItem::Fn(i) => &i.attrs,
+        syn::TraitItem::Type(i) => &i.attrs,
+        syn::TraitItem::Macro(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
+    match expr {
+        syn::Expr::Array(e) => &e.attrs,
+        syn::Expr::Assign(e) => &e.attrs,
+        syn::Expr::Async(e) => &e.attrs,
+        syn::Expr::Await(e) => &e.attrs,
+        syn::Expr::Binary(e) => &e.attrs,
+        syn::Expr::Block(e) => &e.attrs,
+        syn::Expr::Break(e) => &e.attrs,
+        syn::Expr::Call(e) => &e.attrs,
+        syn::Expr::Cast(e) => &e.attrs,
+        syn::Expr::Closure(e) => &e.attrs,
+        syn::Expr::Const(e) => &e.attrs,
+        syn::Expr::Continue(e) => &e.attrs,
+        syn::Expr::Field(e) => &e.attrs,
+        syn::Expr::ForLoop(e) => &e.attrs,
+        syn::Expr::Group(e) => &e.attrs,
+        syn::Expr::If(e) => &e.attrs,
+        syn::Expr::Index(e) => &e.attrs,
+        syn::Expr::Infer(e) => &e.attrs,
+        syn::Expr::Let(e) => &e.attrs,
+        syn::Expr::Lit(e) => &e.attrs,
+        syn::Expr::Loop(e) => &e.attrs,
+        syn::Expr::Macro(e) => &e.attrs,
+        syn::Expr::Match(e) => &e.attrs,
+        syn::Expr::MethodCall(e) => &e.attrs,
+        syn::Expr::Paren(e) => &e.attrs,
+        syn::Expr::Path(e) => &e.attrs,
+        syn::Expr::Range(e) => &e.attrs,
+        syn::Expr::RawAddr(e) => &e.attrs,
+        syn::Expr::Reference(e) => &e.attrs,
+        syn::Expr::Repeat(e) => &e.attrs,
+        syn::Expr::Return(e) => &e.attrs,
+        syn::Expr::Struct(e) => &e.attrs,
+        syn::Expr::Try(e) => &e.attrs,
+        syn::Expr::TryBlock(e) => &e.attrs,
+        syn::Expr::Tuple(e) => &e.attrs,
+        syn::Expr::Unary(e) => &e.attrs,
+        syn::Expr::Unsafe(e) => &e.attrs,
+        syn::Expr::While(e) => &e.attrs,
+        syn::Expr::Yield(e) => &e.attrs,
+        _ => &[],
+    }
+}
+
+fn expr_is_cfg_test(expr: &syn::Expr) -> bool {
+    has_cfg_test_attr(expr_attrs(expr))
+        || match expr {
+            syn::Expr::Assign(a) => expr_is_cfg_test(&a.left),
+            syn::Expr::Binary(b) => expr_is_cfg_test(&b.left),
+            syn::Expr::Cast(c) => expr_is_cfg_test(&c.expr),
+            syn::Expr::Range(r) => r.start.as_deref().is_some_and(expr_is_cfg_test),
+            _ => false,
+        }
+}
+
+fn stmt_is_cfg_test(stmt: &syn::Stmt) -> bool {
+    match stmt {
+        syn::Stmt::Local(l) => has_cfg_test_attr(&l.attrs),
+        syn::Stmt::Item(i) => has_cfg_test_attr(item_attrs(i)),
+        syn::Stmt::Expr(e, _) => expr_is_cfg_test(e),
+        syn::Stmt::Macro(m) => has_cfg_test_attr(&m.attrs),
+    }
+}
+
+fn compute_line_starts(src: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(
+            src.bytes()
+                .enumerate()
+                .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
+        )
+        .collect()
+}
+
+fn span_bytes(src: &str, ls: &[usize], sp: proc_macro2::Span) -> Option<(usize, usize)> {
+    let to_byte = |lc: proc_macro2::LineColumn| -> Option<usize> {
+        let base = *ls.get(lc.line.checked_sub(1)?)?;
+        let end = ls.get(lc.line).copied().unwrap_or(src.len());
+        src[base..end]
+            .char_indices()
+            .nth(lc.column)
+            .map(|(o, _)| base + o)
+            .or(Some(end))
+    };
+    let (s, e) = (to_byte(sp.start())?, to_byte(sp.end())?);
+    (s < e && e <= src.len()).then_some((s, e))
+}
+
+fn token_stream_byte_range(
+    src: &str,
+    ls: &[usize],
+    ts: proc_macro2::TokenStream,
+) -> Option<(usize, usize)> {
+    fn walk(src: &str, ls: &[usize], ts: proc_macro2::TokenStream, lo: &mut usize, hi: &mut usize) {
+        fn bump(src: &str, ls: &[usize], sp: proc_macro2::Span, lo: &mut usize, hi: &mut usize) {
+            if let Some((s, e)) = span_bytes(src, ls, sp) {
+                *lo = (*lo).min(s);
+                *hi = (*hi).max(e);
+            }
+        }
+        for tt in ts {
+            bump(src, ls, tt.span(), lo, hi);
+            if let proc_macro2::TokenTree::Group(g) = tt {
+                bump(src, ls, g.span_open(), lo, hi);
+                bump(src, ls, g.span_close(), lo, hi);
+                walk(src, ls, g.stream(), lo, hi);
+            }
         }
     }
-    Some((&rest[..len], start + len))
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    walk(src, ls, ts, &mut lo, &mut hi);
+    (lo < hi && hi <= src.len()).then_some((lo, hi))
 }
 
-fn read_rust_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
-    let s = if start + 2 < bytes.len()
-        && bytes[start] == b'r'
-        && bytes[start + 1] == b'#'
-        && is_ident_start(bytes[start + 2])
-    {
-        start + 2
-    } else {
-        start
-    };
-    read_ident(bytes, s)
+fn slice_node<T: quote::ToTokens>(src: &str, ls: &[usize], node: &T) -> String {
+    let ts = quote::ToTokens::to_token_stream(node);
+    token_stream_byte_range(src, ls, ts.clone())
+        .map(|(lo, hi)| src[lo..hi].trim().to_string())
+        .unwrap_or_else(|| ts.to_string())
 }
 
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    i
+fn slice_field_without_attrs(src: &str, ls: &[usize], field: &syn::Field) -> String {
+    let mut ts = proc_macro2::TokenStream::new();
+    quote::ToTokens::to_tokens(&field.vis, &mut ts);
+    quote::ToTokens::to_tokens(&field.ident, &mut ts);
+    quote::ToTokens::to_tokens(&field.colon_token, &mut ts);
+    quote::ToTokens::to_tokens(&field.ty, &mut ts);
+    token_stream_byte_range(src, ls, ts.clone())
+        .map(|(lo, hi)| src[lo..hi].trim().to_string())
+        .unwrap_or_else(|| ts.to_string())
 }
 
-/// Extracts `<Ident> as <Alias>` pairs from the body of a `use ...;` tree.
-fn extract_use_tree_aliases(tree: &str, aliases: &mut BTreeMap<String, Vec<String>>) {
-    let bytes = tree.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut prev_ident: Option<&str> = None;
-
-    while i < len {
-        if is_ident_start(bytes[i]) {
-            let is_raw = i + 2 < len
-                && bytes[i] == b'r'
-                && bytes[i + 1] == b'#'
-                && is_ident_start(bytes[i + 2]);
-            if let Some((ident, end)) = read_rust_ident(bytes, i) {
-                if !is_raw && ident == "as" {
-                    let p_alias = skip_ws(bytes, end);
-                    if let Some((alias, after_alias)) = read_rust_ident(bytes, p_alias) {
-                        if let Some(orig) = prev_ident {
-                            if orig != "self" && alias != "_" {
-                                aliases
-                                    .entry(alias.to_string())
-                                    .or_default()
-                                    .push(orig.to_string());
-                            }
-                        }
-                        prev_ident = None;
-                        i = after_alias;
-                        continue;
-                    }
+fn collect_use_tree_aliases_ast(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    aliases: &mut BTreeMap<String, Vec<String>>,
+) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(unraw_ident(&p.ident));
+            collect_use_tree_aliases_ast(&p.tree, prefix, aliases);
+            prefix.pop();
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_use_tree_aliases_ast(item, prefix, aliases);
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let orig = unraw_ident(&r.ident);
+            let alias = unraw_ident(&r.rename);
+            if alias == "_" {
+                return;
+            }
+            if orig == "self" {
+                if !prefix.is_empty() {
+                    aliases.entry(alias).or_default().push(prefix.join("::"));
+                }
+            } else {
+                let target = if prefix.is_empty() {
+                    orig
                 } else {
-                    prev_ident = Some(ident);
-                }
-                i = end;
-                continue;
+                    format!("{}::{orig}", prefix.join("::"))
+                };
+                aliases.entry(alias).or_default().push(target);
             }
-        } else if matches!(bytes[i], b',' | b'{' | b'}' | b'*') {
-            prev_ident = None;
         }
-        i += 1;
+        syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
     }
 }
 
-/// Extracts `(param_name, default_ty)` pairs for defaulted type parameters (`T = DefaultTy`)
-/// from a generic parameter list header `<...>` (ignoring lifetimes and `const` parameters).
-fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
-    let trimmed = header.trim();
-    if !trimmed.starts_with('<') {
-        return Vec::new();
-    }
-    let open = 0usize;
-    let bytes = trimmed.as_bytes();
-    let mut i = open + 1;
-    let mut angle = 1usize;
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut brace = 0usize;
-    let mut close = None;
-    while i < bytes.len() {
-        if let Some(next) = skip_rust_string_or_char(bytes, i) {
-            i = next;
-            continue;
-        }
-        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-            i += 2;
-            continue;
-        }
-        match bytes[i] {
-            b'<' if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
-            b'>' if paren == 0 && bracket == 0 && brace == 0 => {
-                angle -= 1;
-                if angle == 0 {
-                    close = Some(i);
-                    break;
-                }
-            }
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            b'{' => brace += 1,
-            b'}' => brace = brace.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
-    }
-    let Some(close_idx) = close else {
-        return Vec::new();
-    };
-
-    let inner = &trimmed[open + 1..close_idx];
-    let ibytes = inner.as_bytes();
-    let mut raw_params = Vec::new();
-    let mut start = 0usize;
-    let mut j = 0usize;
-    let mut p_angle = 0usize;
-    let mut p_paren = 0usize;
-    let mut p_bracket = 0usize;
-    let mut p_brace = 0usize;
-    while j < ibytes.len() {
-        if let Some(next) = skip_rust_string_or_char(ibytes, j) {
-            j = next;
-            continue;
-        }
-        if ibytes[j] == b'-' && j + 1 < ibytes.len() && ibytes[j + 1] == b'>' {
-            j += 2;
-            continue;
-        }
-        match ibytes[j] {
-            b'<' if p_paren == 0 && p_bracket == 0 && p_brace == 0 => p_angle += 1,
-            b'>' if p_paren == 0 && p_bracket == 0 && p_brace == 0 => {
-                p_angle = p_angle.saturating_sub(1);
-            }
-            b'(' => p_paren += 1,
-            b')' => p_paren = p_paren.saturating_sub(1),
-            b'[' => p_bracket += 1,
-            b']' => p_bracket = p_bracket.saturating_sub(1),
-            b'{' => p_brace += 1,
-            b'}' => p_brace = p_brace.saturating_sub(1),
-            b',' if p_angle == 0 && p_paren == 0 && p_bracket == 0 && p_brace == 0 => {
-                let part = inner[start..j].trim();
-                if !part.is_empty() {
-                    raw_params.push(part);
-                }
-                start = j + 1;
-            }
-            _ => {}
-        }
-        j += 1;
-    }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        raw_params.push(tail);
-    }
-
+fn extract_default_type_params_from_generics(
+    generics: &syn::Generics,
+    src: &str,
+    ls: &[usize],
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for raw_param in raw_params {
-        let p = strip_leading_attributes(raw_param);
-        if p.starts_with('\'') {
-            continue;
-        }
-        let Some((param_name, after_param)) = read_rust_ident(p.as_bytes(), 0) else {
-            continue;
-        };
-        if !p.starts_with("r#") && param_name == "const" {
-            continue;
-        }
-        let pbytes = p.as_bytes();
-        let mut k = after_param;
-        let mut d_angle = 0usize;
-        let mut d_paren = 0usize;
-        let mut d_bracket = 0usize;
-        let mut d_brace = 0usize;
-        while k < pbytes.len() {
-            if let Some(next) = skip_rust_string_or_char(pbytes, k) {
-                k = next;
-                continue;
+    for param in &generics.params {
+        if let syn::GenericParam::Type(tp) = param {
+            if let Some(default_ty) = &tp.default {
+                out.push((unraw_ident(&tp.ident), slice_node(src, ls, default_ty)));
             }
-            if pbytes[k] == b'-' && k + 1 < pbytes.len() && pbytes[k + 1] == b'>' {
-                k += 2;
-                continue;
-            }
-            match pbytes[k] {
-                b'<' if d_paren == 0 && d_bracket == 0 && d_brace == 0 => d_angle += 1,
-                b'>' if d_paren == 0 && d_bracket == 0 && d_brace == 0 => {
-                    d_angle = d_angle.saturating_sub(1);
-                }
-                b'(' => d_paren += 1,
-                b')' => d_paren = d_paren.saturating_sub(1),
-                b'[' => d_bracket += 1,
-                b']' => d_bracket = d_bracket.saturating_sub(1),
-                b'{' => d_brace += 1,
-                b'}' => d_brace = d_brace.saturating_sub(1),
-                b'=' if d_angle == 0 && d_paren == 0 && d_bracket == 0 && d_brace == 0 => {
-                    let default_ty = p[k + 1..].trim();
-                    if !default_ty.is_empty() {
-                        out.push((param_name.to_string(), default_ty.to_string()));
-                    }
-                    break;
-                }
-                _ => {}
-            }
-            k += 1;
         }
     }
     out
 }
 
-/// Extracts all `type Alias<...> = Rhs;` and `use ...::<Ident> as <Alias>;` definitions
-/// from preprocessed Rust source into `aliases` without overwriting earlier definitions.
-fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Vec<String>>) {
-    let bytes = cleaned.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
+#[cfg(test)]
+fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
+    let trimmed = header.trim();
+    if !trimmed.starts_with('<') {
+        return Vec::new();
+    }
+    let Ok(generics) = syn::parse_str::<syn::Generics>(trimmed) else {
+        return Vec::new();
+    };
+    let ls = compute_line_starts(trimmed);
+    extract_default_type_params_from_generics(&generics, trimmed, &ls)
+}
 
-    while i < len {
-        if let Some(next) = skip_rust_string_or_char(bytes, i) {
-            i = next;
-            continue;
+struct AliasAndIdentCollector<'a> {
+    src: &'a str,
+    ls: &'a [usize],
+    aliases: &'a mut BTreeMap<String, Vec<String>>,
+    idents: Option<&'a mut BTreeSet<String>>,
+}
+
+impl AliasAndIdentCollector<'_> {
+    fn record_token_stream_idents(&mut self, ts: proc_macro2::TokenStream) {
+        let Some(idents) = self.idents.as_deref_mut() else {
+            return;
+        };
+        collect_idents_from_token_stream(ts, idents);
+    }
+}
+
+impl<'ast> Visit<'ast> for AliasAndIdentCollector<'_> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        if has_cfg_test_attr(&file.attrs) {
+            return;
         }
-        if is_ident_start(bytes[i]) {
-            let start = i;
-            let Some((ident, end)) = read_ident(bytes, start) else {
-                i += 1;
-                continue;
-            };
-            let prev_is_ident = !is_ident_boundary_left(cleaned, start);
-            i = end;
-            if prev_is_ident {
-                continue;
+        visit::visit_file(self, file);
+    }
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if has_cfg_test_attr(item_attrs(item)) {
+            return;
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if has_cfg_test_attr(impl_item_attrs(item)) {
+            return;
+        }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if has_cfg_test_attr(trait_item_attrs(item)) {
+            return;
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if has_cfg_test_attr(&field.attrs) {
+            return;
+        }
+        visit::visit_field(self, field);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        if stmt_is_cfg_test(stmt) {
+            return;
+        }
+        visit::visit_stmt(self, stmt);
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if has_cfg_test_attr(&arm.attrs) {
+            return;
+        }
+        visit::visit_arm(self, arm);
+    }
+
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if has_cfg_test_attr(&variant.attrs) {
+            return;
+        }
+        visit::visit_variant(self, variant);
+    }
+
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        if has_cfg_test_attr(&fv.attrs) {
+            return;
+        }
+        visit::visit_field_value(self, fv);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+        if expr_is_cfg_test(expr) {
+            return;
+        }
+        visit::visit_expr(self, expr);
+    }
+
+    fn visit_attribute(&mut self, _attr: &'ast syn::Attribute) {}
+
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        if let Some(idents) = self.idents.as_deref_mut() {
+            idents.insert(unraw_ident(ident));
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        visit::visit_macro(self, mac);
+        self.record_token_stream_idents(mac.tokens.clone());
+    }
+
+    fn visit_item_use(&mut self, item_use: &'ast syn::ItemUse) {
+        let mut prefix = Vec::new();
+        collect_use_tree_aliases_ast(&item_use.tree, &mut prefix, self.aliases);
+        visit::visit_item_use(self, item_use);
+    }
+
+    fn visit_item_type(&mut self, item_type: &'ast syn::ItemType) {
+        let alias_name = unraw_ident(&item_type.ident);
+        let rhs = slice_node(self.src, self.ls, &item_type.ty);
+        let entry = self.aliases.entry(alias_name).or_default();
+        entry.push(rhs);
+        for (_, default_ty) in
+            extract_default_type_params_from_generics(&item_type.generics, self.src, self.ls)
+        {
+            entry.push(default_ty);
+        }
+        visit::visit_item_type(self, item_type);
+    }
+
+    fn visit_impl_item_type(&mut self, item_type: &'ast syn::ImplItemType) {
+        let alias_name = unraw_ident(&item_type.ident);
+        let rhs = slice_node(self.src, self.ls, &item_type.ty);
+        let entry = self.aliases.entry(alias_name).or_default();
+        entry.push(rhs);
+        for (_, default_ty) in
+            extract_default_type_params_from_generics(&item_type.generics, self.src, self.ls)
+        {
+            entry.push(default_ty);
+        }
+        visit::visit_impl_item_type(self, item_type);
+    }
+
+    fn visit_trait_item_type(&mut self, item_type: &'ast syn::TraitItemType) {
+        if let Some((_, default_ty)) = &item_type.default {
+            let alias_name = unraw_ident(&item_type.ident);
+            let rhs = slice_node(self.src, self.ls, default_ty);
+            let entry = self.aliases.entry(alias_name).or_default();
+            entry.push(rhs);
+            for (_, param_default) in
+                extract_default_type_params_from_generics(&item_type.generics, self.src, self.ls)
+            {
+                entry.push(param_default);
             }
-            if ident == "type" {
-                let p_name = skip_ws(bytes, end);
-                let Some((alias_name, after_name)) = read_rust_ident(bytes, p_name) else {
-                    continue;
-                };
-                // Scan forward to `=` at balanced `<>`/`()`/`[]`/`{}` depth, aborting on top-level `;` or `{`
-                let mut j = after_name;
-                let mut angle = 0usize;
-                let mut paren = 0usize;
-                let mut bracket = 0usize;
-                let mut brace = 0usize;
-                let mut eq_pos = None;
-                while j < len {
-                    if let Some(next) = skip_rust_string_or_char(bytes, j) {
-                        j = next;
-                        continue;
-                    }
-                    let b = bytes[j];
-                    if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
-                        j += 2;
-                        continue;
-                    }
-                    match b {
-                        b'<' if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
-                        b'>' if paren == 0 && bracket == 0 && brace == 0 => {
-                            angle = angle.saturating_sub(1);
-                        }
-                        b'(' => paren += 1,
-                        b')' => paren = paren.saturating_sub(1),
-                        b'[' => bracket += 1,
-                        b']' => bracket = bracket.saturating_sub(1),
-                        b'{' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => break,
-                        b'{' => brace += 1,
-                        b'}' => brace = brace.saturating_sub(1),
-                        b'=' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
-                            eq_pos = Some(j);
-                            break;
-                        }
-                        b';' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => break,
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                let Some(eq_idx) = eq_pos else {
-                    continue;
-                };
-                // Capture RHS up to top-level `;`
-                let rhs_start = eq_idx + 1;
-                let mut k = rhs_start;
-                let mut r_angle = 0usize;
-                let mut r_paren = 0usize;
-                let mut r_bracket = 0usize;
-                let mut r_brace = 0usize;
-                let mut semi_pos = None;
-                while k < len {
-                    if let Some(next) = skip_rust_string_or_char(bytes, k) {
-                        k = next;
-                        continue;
-                    }
-                    let b = bytes[k];
-                    if b == b'-' && k + 1 < len && bytes[k + 1] == b'>' {
-                        k += 2;
-                        continue;
-                    }
-                    match b {
-                        b'<' if r_paren == 0 && r_bracket == 0 && r_brace == 0 => r_angle += 1,
-                        b'>' if r_paren == 0 && r_bracket == 0 && r_brace == 0 => {
-                            r_angle = r_angle.saturating_sub(1);
-                        }
-                        b'(' => r_paren += 1,
-                        b')' => r_paren = r_paren.saturating_sub(1),
-                        b'[' => r_bracket += 1,
-                        b']' => r_bracket = r_bracket.saturating_sub(1),
-                        b'{' => r_brace += 1,
-                        b'}' => r_brace = r_brace.saturating_sub(1),
-                        b';' if r_angle == 0 && r_paren == 0 && r_bracket == 0 && r_brace == 0 => {
-                            semi_pos = Some(k);
-                            break;
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                if let Some(semi) = semi_pos {
-                    let rhs = cleaned[rhs_start..semi].trim().to_string();
-                    let entry = aliases.entry(alias_name.to_string()).or_default();
-                    entry.push(rhs);
-                    for (_, default_ty) in extract_default_type_params(&cleaned[after_name..eq_idx])
-                    {
+        }
+        visit::visit_trait_item_type(self, item_type);
+    }
+
+    fn visit_item_struct(&mut self, item_struct: &'ast syn::ItemStruct) {
+        let struct_name = unraw_ident(&item_struct.ident);
+        if struct_name != "UccdFacade" {
+            if let syn::Fields::Unnamed(unnamed) = &item_struct.fields {
+                let active: Vec<&syn::Field> = unnamed
+                    .unnamed
+                    .iter()
+                    .filter(|f| !has_cfg_test_attr(&f.attrs))
+                    .collect();
+                if active.len() == 1 {
+                    let inner_ty = slice_node(self.src, self.ls, &active[0].ty);
+                    let entry = self.aliases.entry(struct_name).or_default();
+                    entry.push(inner_ty);
+                    for (_, default_ty) in extract_default_type_params_from_generics(
+                        &item_struct.generics,
+                        self.src,
+                        self.ls,
+                    ) {
                         entry.push(default_ty);
                     }
-                    i = semi + 1;
-                }
-            } else if ident == "struct" {
-                let p_name = skip_ws(bytes, end);
-                let Some((struct_name, after_name)) = read_rust_ident(bytes, p_name) else {
-                    continue;
-                };
-                if struct_name == "UccdFacade" {
-                    continue;
-                }
-                let mut j = skip_ws(bytes, after_name);
-                let generics_start = j;
-                let mut generics_end = j;
-                if j < len && bytes[j] == b'<' {
-                    let mut angle = 0usize;
-                    let mut g_paren = 0usize;
-                    let mut g_bracket = 0usize;
-                    let mut g_brace = 0usize;
-                    while j < len {
-                        if let Some(next) = skip_rust_string_or_char(bytes, j) {
-                            j = next;
-                            continue;
-                        }
-                        let b = bytes[j];
-                        if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
-                            j += 2;
-                            continue;
-                        }
-                        match b {
-                            b'<' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => angle += 1,
-                            b'>' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
-                                angle = angle.saturating_sub(1);
-                                if angle == 0 {
-                                    j += 1;
-                                    generics_end = j;
-                                    break;
-                                }
-                            }
-                            b'(' => g_paren += 1,
-                            b')' => g_paren = g_paren.saturating_sub(1),
-                            b'[' => g_bracket += 1,
-                            b']' => g_bracket = g_bracket.saturating_sub(1),
-                            b'{' => g_brace += 1,
-                            b'}' => g_brace = g_brace.saturating_sub(1),
-                            b';' if angle == 0
-                                && g_paren == 0
-                                && g_bracket == 0
-                                && g_brace == 0 =>
-                            {
-                                break;
-                            }
-                            _ => {}
-                        }
-                        j += 1;
-                    }
-                    j = skip_ws(bytes, j);
-                }
-                if j < len && bytes[j] == b'(' {
-                    let open_p = j;
-                    let mut pd = 0usize;
-                    let mut close_p = None;
-                    let mut k = open_p;
-                    while k < len {
-                        if let Some(next) = skip_rust_string_or_char(bytes, k) {
-                            k = next;
-                            continue;
-                        }
-                        match bytes[k] {
-                            b'(' => pd += 1,
-                            b')' => {
-                                pd = pd.saturating_sub(1);
-                                if pd == 0 {
-                                    close_p = Some(k);
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                        k += 1;
-                    }
-                    if let Some(cp) = close_p {
-                        let inner = cleaned[open_p + 1..cp].trim();
-                        let fields: Vec<&str> = split_top_level_fields(inner)
-                            .into_iter()
-                            .map(|f| strip_leading_visibility(strip_leading_attributes(f)))
-                            .filter(|f| !f.is_empty())
-                            .collect();
-                        if fields.len() == 1 {
-                            let entry = aliases.entry(struct_name.to_string()).or_default();
-                            entry.push(fields[0].to_string());
-                            if generics_end > generics_start {
-                                for (_, default_ty) in extract_default_type_params(
-                                    &cleaned[generics_start..generics_end],
-                                ) {
-                                    entry.push(default_ty);
-                                }
-                            }
-                        }
-                        i = cp + 1;
-                    }
-                }
-            } else if ident == "use" {
-                let p_tree = skip_ws(bytes, end);
-                if p_tree >= len || bytes[p_tree] == b'<' {
-                    continue;
-                }
-                let mut j = p_tree;
-                let mut brace = 0usize;
-                let mut semi_pos = None;
-                while j < len {
-                    if let Some(next) = skip_rust_string_or_char(bytes, j) {
-                        j = next;
-                        continue;
-                    }
-                    match bytes[j] {
-                        b'{' => brace += 1,
-                        b'}' => {
-                            if brace == 0 {
-                                break;
-                            }
-                            brace -= 1;
-                        }
-                        b';' if brace == 0 => {
-                            semi_pos = Some(j);
-                            break;
-                        }
-                        b'(' | b'=' if brace == 0 => break,
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                if let Some(semi) = semi_pos {
-                    extract_use_tree_aliases(&cleaned[p_tree..semi], aliases);
-                    i = semi + 1;
                 }
             }
-        } else {
-            i += 1;
         }
+        visit::visit_item_struct(self, item_struct);
+    }
+}
+
+fn collect_idents_from_token_stream(ts: proc_macro2::TokenStream, out: &mut BTreeSet<String>) {
+    for tt in ts {
+        match tt {
+            proc_macro2::TokenTree::Ident(id) => {
+                out.insert(unraw_ident(&id));
+            }
+            proc_macro2::TokenTree::Group(g) => {
+                collect_idents_from_token_stream(g.stream(), out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_idents_from_str(code: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Ok(ts) = code.parse::<proc_macro2::TokenStream>() {
+        collect_idents_from_token_stream(ts, &mut out);
+    }
+    out
+}
+
+fn collect_type_and_use_aliases_from_ast(
+    file: &syn::File,
+    source: &str,
+    ls: &[usize],
+    aliases: &mut BTreeMap<String, Vec<String>>,
+    idents: Option<&mut BTreeSet<String>>,
+) {
+    let mut collector = AliasAndIdentCollector {
+        src: source,
+        ls,
+        aliases,
+        idents,
+    };
+    collector.visit_file(file);
+}
+
+#[cfg(test)]
+fn collect_type_and_use_aliases(source: &str, aliases: &mut BTreeMap<String, Vec<String>>) {
+    if let Ok(file) = syn::parse_file(source) {
+        let ls = compute_line_starts(source);
+        collect_type_and_use_aliases_from_ast(&file, source, &ls, aliases, None);
     }
 }
 
@@ -700,17 +703,26 @@ fn type_contains_lock(
     aliases: &BTreeMap<String, Vec<String>>,
     visited: &mut BTreeSet<String>,
 ) -> bool {
-    let bytes = ty.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        if is_ident_start(bytes[i]) {
-            if let Some((ident, end)) = read_rust_ident(bytes, i) {
+    let Ok(ts) = ty.parse::<proc_macro2::TokenStream>() else {
+        return false;
+    };
+    token_stream_contains_lock(ts, aliases, visited)
+}
+
+fn token_stream_contains_lock(
+    ts: proc_macro2::TokenStream,
+    aliases: &BTreeMap<String, Vec<String>>,
+    visited: &mut BTreeSet<String>,
+) -> bool {
+    for tt in ts {
+        match tt {
+            proc_macro2::TokenTree::Ident(id) => {
+                let ident = unraw_ident(&id);
                 if ident == "Mutex" || ident == "RwLock" {
                     return true;
                 }
-                if let Some(defs) = aliases.get(ident) {
-                    if visited.insert(ident.to_string()) {
+                if let Some(defs) = aliases.get(&ident) {
+                    if visited.insert(ident) {
                         for rhs in defs {
                             if type_contains_lock(rhs, aliases, visited) {
                                 return true;
@@ -718,431 +730,180 @@ fn type_contains_lock(
                         }
                     }
                 }
-                i = end;
-                continue;
             }
+            proc_macro2::TokenTree::Group(g)
+                if token_stream_contains_lock(g.stream(), aliases, visited) =>
+            {
+                return true;
+            }
+            _ => {}
         }
-        i += 1;
     }
     false
 }
 
-/// Strips leading outer attributes (`#[...]` / `# [...]`) from a field declaration slice.
-fn strip_leading_attributes(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        let bytes = s.as_bytes();
-        if bytes.first() == Some(&b'#') {
-            let mut j = 1usize;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'[' {
-                let mut depth = 1usize;
-                j += 1;
-                while j < bytes.len() && depth > 0 {
-                    if let Some(next) = skip_rust_string_or_char(bytes, j) {
-                        j = next;
-                        continue;
-                    }
-                    match bytes[j] {
-                        b'[' => depth += 1,
-                        b']' => depth -= 1,
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                s = &s[j..];
-                continue;
-            }
-        }
-        break;
-    }
-    s.trim()
+struct UccdFacadeVisitor<'a> {
+    rel_path: &'a str,
+    src: &'a str,
+    ls: &'a [usize],
+    aliases: &'a BTreeMap<String, Vec<String>>,
+    defs_found: usize,
+    violations: Vec<String>,
 }
 
-/// Splits a struct body into comma-separated top-level items at balanced `<>`/`()`/`[]`/`{}` depth.
-fn split_top_level_fields(body: &str) -> Vec<&str> {
-    let bytes = body.as_bytes();
-    let len = bytes.len();
-    let mut fields = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut angle = 0usize;
-    let mut angle_stack: Vec<usize> = Vec::new();
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut brace = 0usize;
-
-    while i < len {
-        if let Some(next) = skip_rust_string_or_char(bytes, i) {
-            i = next;
-            continue;
+impl<'ast> Visit<'ast> for UccdFacadeVisitor<'_> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        if has_cfg_test_attr(&file.attrs) {
+            return;
         }
-        let b = bytes[i];
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
-            i += 2;
-            continue;
-        }
-        match b {
-            b'<' if brace == 0 => angle += 1,
-            b'>' if brace == 0 => angle = angle.saturating_sub(1),
-            b'(' => {
-                angle_stack.push(angle);
-                angle = 0;
-                paren += 1;
-            }
-            b')' => {
-                angle = angle_stack.pop().unwrap_or(0);
-                paren = paren.saturating_sub(1);
-            }
-            b'[' => {
-                angle_stack.push(angle);
-                angle = 0;
-                bracket += 1;
-            }
-            b']' => {
-                angle = angle_stack.pop().unwrap_or(0);
-                bracket = bracket.saturating_sub(1);
-            }
-            b'{' => {
-                angle_stack.push(angle);
-                angle = 0;
-                brace += 1;
-            }
-            b'}' => {
-                angle = angle_stack.pop().unwrap_or(0);
-                brace = brace.saturating_sub(1);
-            }
-            b',' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
-                fields.push(&body[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if start < len {
-        fields.push(&body[start..]);
-    }
-    fields
-}
-
-/// Finds the first single `:` (not `::`) at balanced `<>`/`()`/`[]`/`{}` depth.
-fn find_field_colon(field: &str) -> Option<usize> {
-    let bytes = field.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut angle = 0usize;
-    let mut angle_stack: Vec<usize> = Vec::new();
-    let mut brace = 0usize;
-
-    while i < len {
-        if let Some(next) = skip_rust_string_or_char(bytes, i) {
-            i = next;
-            continue;
-        }
-        let b = bytes[i];
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
-            i += 2;
-            continue;
-        }
-        match b {
-            b'(' => {
-                angle_stack.push(angle);
-                angle = 0;
-                paren += 1;
-            }
-            b')' => {
-                angle = angle_stack.pop().unwrap_or(0);
-                paren = paren.saturating_sub(1);
-            }
-            b'[' => {
-                angle_stack.push(angle);
-                angle = 0;
-                bracket += 1;
-            }
-            b']' => {
-                angle = angle_stack.pop().unwrap_or(0);
-                bracket = bracket.saturating_sub(1);
-            }
-            b'<' if brace == 0 => angle += 1,
-            b'>' if brace == 0 => angle = angle.saturating_sub(1),
-            b'{' => {
-                angle_stack.push(angle);
-                angle = 0;
-                brace += 1;
-            }
-            b'}' => {
-                angle = angle_stack.pop().unwrap_or(0);
-                brace = brace.saturating_sub(1);
-            }
-            b':' if paren == 0 && bracket == 0 && angle == 0 && brace == 0 => {
-                if i + 1 < len && bytes[i + 1] == b':' {
-                    i += 2;
-                    continue;
-                }
-                return Some(i);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Strips a leading `pub` or `pub(...)` visibility modifier from a tuple-struct field slice.
-fn strip_leading_visibility(s: &str) -> &str {
-    let s = s.trim_start();
-    let Some(after_pub) = s.strip_prefix("pub") else {
-        return s;
-    };
-    if after_pub.chars().next().is_some_and(is_ident_continue_char) {
-        return s;
-    }
-    let rest = after_pub.trim_start();
-    if let Some(after_open) = rest.strip_prefix('(') {
-        let mut depth = 1usize;
-        for (idx, b) in after_open.bytes().enumerate() {
-            match b {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return after_open[idx + 1..].trim_start();
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    rest
-}
-
-fn check_uccd_facade_struct_with_aliases(
-    rel_path: &str,
-    cleaned: &str,
-    aliases: &BTreeMap<String, Vec<String>>,
-) -> Option<(usize, Vec<String>)> {
-    let bytes = cleaned.as_bytes();
-    let len = bytes.len();
-
-    // Locate ALL `struct UccdFacade { ... }` and `struct UccdFacade(...)` definitions (no early break).
-    let mut i = 0usize;
-    let mut body_spans: Vec<(usize, usize, usize, bool)> = Vec::new();
-    while i < len {
-        if let Some(next) = skip_rust_string_or_char(bytes, i) {
-            i = next;
-            continue;
-        }
-        if is_ident_start(bytes[i]) {
-            let start = i;
-            let Some((ident, end)) = read_ident(bytes, start) else {
-                i += 1;
-                continue;
-            };
-            let prev_is_ident = !is_ident_boundary_left(cleaned, start);
-            i = end;
-            if ident != "struct" || prev_is_ident {
-                continue;
-            }
-            let p_name = skip_ws(bytes, end);
-            let Some((name, after_name)) = read_rust_ident(bytes, p_name) else {
-                continue;
-            };
-            if name != "UccdFacade" {
-                continue;
-            }
-            // Advance past optional generics `<...>` and `where ...` clause to `{` or tuple `(` at depth 0.
-            let mut j = after_name;
-            let mut angle = 0usize;
-            let mut paren = 0usize;
-            let mut bracket = 0usize;
-            let mut brace = 0usize;
-            let mut in_where = false;
-            let mut open_brace = None;
-            let mut open_tuple_paren = None;
-            while j < len {
-                if let Some(next) = skip_rust_string_or_char(bytes, j) {
-                    j = next;
-                    continue;
-                }
-                let b = bytes[j];
-                if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
-                    j += 2;
-                    continue;
-                }
-                if angle == 0 && paren == 0 && bracket == 0 && brace == 0 && is_ident_start(b) {
-                    if let Some((kw, kw_end)) = read_ident(bytes, j) {
-                        let kw_prev_is_ident = !is_ident_boundary_left(cleaned, j);
-                        if !kw_prev_is_ident && kw == "where" {
-                            in_where = true;
-                        }
-                        j = kw_end;
-                        continue;
-                    }
-                }
-                match b {
-                    b'<' if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
-                    b'>' if paren == 0 && bracket == 0 && brace == 0 => {
-                        angle = angle.saturating_sub(1);
-                    }
-                    b'(' => {
-                        if !in_where && angle == 0 && paren == 0 && bracket == 0 && brace == 0 {
-                            // Tuple struct `struct UccdFacade(...)`
-                            open_tuple_paren = Some(j);
-                            break;
-                        }
-                        paren += 1;
-                    }
-                    b')' => paren = paren.saturating_sub(1),
-                    b'[' => bracket += 1,
-                    b']' => bracket = bracket.saturating_sub(1),
-                    b'{' => {
-                        if angle == 0 && paren == 0 && bracket == 0 && brace == 0 {
-                            open_brace = Some(j);
-                            break;
-                        }
-                        brace += 1;
-                    }
-                    b'}' => brace = brace.saturating_sub(1),
-                    b';' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => break,
-                    _ => {}
-                }
-                j += 1;
-            }
-            if let Some(open) = open_brace {
-                let mut k = open + 1;
-                let mut depth = 1usize;
-                let mut close_brace = None;
-                while k < len {
-                    if let Some(next) = skip_rust_string_or_char(bytes, k) {
-                        k = next;
-                        continue;
-                    }
-                    match bytes[k] {
-                        b'{' => depth += 1,
-                        b'}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                close_brace = Some(k);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                if let Some(close) = close_brace {
-                    body_spans.push((after_name, open + 1, close, false));
-                    i = close + 1;
-                }
-            } else if let Some(open) = open_tuple_paren {
-                let mut k = open + 1;
-                let mut depth = 1usize;
-                let mut close_paren = None;
-                while k < len {
-                    if let Some(next) = skip_rust_string_or_char(bytes, k) {
-                        k = next;
-                        continue;
-                    }
-                    match bytes[k] {
-                        b'(' => depth += 1,
-                        b')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                close_paren = Some(k);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                if let Some(close) = close_paren {
-                    body_spans.push((after_name, open + 1, close, true));
-                    i = close + 1;
-                }
-            }
-        } else {
-            i += 1;
-        }
+        visit::visit_file(self, file);
     }
 
-    if body_spans.is_empty() {
-        return None;
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if has_cfg_test_attr(item_attrs(item)) {
+            return;
+        }
+        visit::visit_item(self, item);
     }
 
-    let mut violations = Vec::new();
-    for (header_start, body_start, body_end, is_tuple) in &body_spans {
-        let header = &cleaned[*header_start..(*body_start - 1)];
-        let default_params = extract_default_type_params(header);
-        let mut local_aliases_owned: Option<BTreeMap<String, Vec<String>>> = None;
-        if !default_params.is_empty() {
-            let mut merged = aliases.clone();
-            for (param_name, default_ty) in default_params {
-                merged.entry(param_name).or_default().push(default_ty);
-            }
-            local_aliases_owned = Some(merged);
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if has_cfg_test_attr(impl_item_attrs(item)) {
+            return;
         }
-        let effective_aliases = local_aliases_owned.as_ref().unwrap_or(aliases);
+        visit::visit_impl_item(self, item);
+    }
 
-        let body = &cleaned[*body_start..*body_end];
-        let mut field_count = 0usize;
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if has_cfg_test_attr(trait_item_attrs(item)) {
+            return;
+        }
+        visit::visit_trait_item(self, item);
+    }
 
-        for raw_field in split_top_level_fields(body) {
-            let stripped = strip_leading_attributes(raw_field);
-            if stripped.is_empty() {
-                continue;
-            }
-            let field_type = if *is_tuple {
-                strip_leading_visibility(stripped)
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        if stmt_is_cfg_test(stmt) {
+            return;
+        }
+        visit::visit_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+        if expr_is_cfg_test(expr) {
+            return;
+        }
+        visit::visit_expr(self, expr);
+    }
+
+    fn visit_item_struct(&mut self, item_struct: &'ast syn::ItemStruct) {
+        if unraw_ident(&item_struct.ident) == "UccdFacade" {
+            self.defs_found += 1;
+
+            let default_params =
+                extract_default_type_params_from_generics(&item_struct.generics, self.src, self.ls);
+            let local_aliases_owned = if !default_params.is_empty() {
+                let mut merged = self.aliases.clone();
+                for (param_name, default_ty) in default_params {
+                    merged.entry(param_name).or_default().push(default_ty);
+                }
+                Some(merged)
             } else {
-                let Some(colon_idx) = find_field_colon(stripped) else {
-                    continue;
-                };
-                stripped[colon_idx + 1..].trim()
+                None
             };
-            if field_type.is_empty() {
-                continue;
+            let effective_aliases = local_aliases_owned.as_ref().unwrap_or(self.aliases);
+
+            let mut field_count = 0usize;
+            let fields_iter: Vec<&syn::Field> = match &item_struct.fields {
+                syn::Fields::Named(named) => named
+                    .named
+                    .iter()
+                    .filter(|f| !has_cfg_test_attr(&f.attrs))
+                    .collect(),
+                syn::Fields::Unnamed(unnamed) => unnamed
+                    .unnamed
+                    .iter()
+                    .filter(|f| !has_cfg_test_attr(&f.attrs))
+                    .collect(),
+                syn::Fields::Unit => Vec::new(),
+            };
+
+            for field in fields_iter {
+                field_count += 1;
+                let mut visited = BTreeSet::new();
+                if token_stream_contains_lock(
+                    quote::ToTokens::to_token_stream(&field.ty),
+                    effective_aliases,
+                    &mut visited,
+                ) {
+                    let stripped = slice_field_without_attrs(self.src, self.ls, field);
+                    let compact: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+                    self.violations.push(format!(
+                        "{}: `UccdFacade` contains forbidden business lock field `{compact}`",
+                        self.rel_path
+                    ));
+                }
             }
-            field_count += 1;
-            let mut visited = BTreeSet::new();
-            if type_contains_lock(field_type, effective_aliases, &mut visited) {
-                let compact: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-                violations.push(format!(
-                    "{rel_path}: `UccdFacade` contains forbidden business lock field `{compact}`"
+
+            if field_count > MAX_UCCD_FACADE_FIELDS {
+                self.violations.push(format!(
+                    "{}: `UccdFacade` has {field_count} fields (max {MAX_UCCD_FACADE_FIELDS})",
+                    self.rel_path
                 ));
             }
         }
-
-        if field_count > MAX_UCCD_FACADE_FIELDS {
-            violations.push(format!(
-                "{rel_path}: `UccdFacade` has {field_count} fields (max {MAX_UCCD_FACADE_FIELDS})"
-            ));
-        }
+        visit::visit_item_struct(self, item_struct);
     }
-
-    Some((body_spans.len(), violations))
 }
 
-/// Parses all `struct UccdFacade { ... }` definitions on comment/string/`#[cfg(test)]`-stripped
-/// source and flags `> 12` fields or `Mutex`/`RwLock` anywhere in field types or local
-/// `type`/`use ... as` aliases.
+fn check_uccd_facade_struct_from_ast(
+    rel_path: &str,
+    source: &str,
+    ls: &[usize],
+    file: &syn::File,
+    aliases: &BTreeMap<String, Vec<String>>,
+) -> Option<(usize, Vec<String>)> {
+    let mut visitor = UccdFacadeVisitor {
+        rel_path,
+        src: source,
+        ls,
+        aliases,
+        defs_found: 0,
+        violations: Vec::new(),
+    };
+    visitor.visit_file(file);
+    if visitor.defs_found == 0 {
+        None
+    } else {
+        Some((visitor.defs_found, visitor.violations))
+    }
+}
+
+#[cfg(test)]
+fn check_uccd_facade_struct_with_aliases(
+    rel_path: &str,
+    source: &str,
+    aliases: &BTreeMap<String, Vec<String>>,
+) -> Option<(usize, Vec<String>)> {
+    let file = syn::parse_file(source).ok()?;
+    let ls = compute_line_starts(source);
+    check_uccd_facade_struct_from_ast(rel_path, source, &ls, &file, aliases)
+}
+
+/// Parses all `struct UccdFacade { ... }` definitions via `syn::parse_file` (skipping
+/// `#[cfg(test)]` items) and flags `> 12` fields or `Mutex`/`RwLock` anywhere in field
+/// types or local `type`/`use ... as` aliases.
 pub fn check_uccd_facade_struct(rel_path: &str, source: &str) -> Option<Vec<String>> {
-    let cleaned = match preprocess_rust_source(source, true, true) {
-        Ok(cleaned) => cleaned,
+    let file = match syn::parse_file(source) {
+        Ok(file) => file,
         Err(err) => {
             return Some(vec![format!(
                 "{rel_path}: failed parsing Rust source: {err}"
             )]);
         }
     };
+    let ls = compute_line_starts(source);
     let mut aliases = BTreeMap::new();
-    collect_type_and_use_aliases(&cleaned, &mut aliases);
-    check_uccd_facade_struct_with_aliases(rel_path, &cleaned, &aliases).map(|(_, v)| v)
+    collect_type_and_use_aliases_from_ast(&file, source, &ls, &mut aliases, None);
+    check_uccd_facade_struct_from_ast(rel_path, source, &ls, &file, &aliases).map(|(_, v)| v)
 }
 
 fn check_prod_lock_no_sim_or_ui_deps(repo_root: &Path) -> Phase3GateReport {
@@ -1233,24 +994,60 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
         }
     }
 
-    let mut cleaned_files: Vec<(String, String)> = Vec::new();
+    let cfg_test_only_files = match collect_cfg_test_only_files(&files) {
+        Ok(set) => set,
+        Err(err) => {
+            violations.push(format!(
+                "crates/uccd/src: failed collecting cfg(test) modules: {err}"
+            ));
+            std::collections::HashSet::new()
+        }
+    };
+
+    struct ParsedFacadeFile {
+        rel: String,
+        source: String,
+        line_starts: Vec<usize>,
+        ast: syn::File,
+        idents: BTreeSet<String>,
+    }
+
+    let mut facade_files: Vec<ParsedFacadeFile> = Vec::new();
     let mut uccd_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut uccd_sources: Vec<String> = Vec::new();
+    let mut uccd_idents: BTreeSet<String> = BTreeSet::new();
 
     for file in &files {
+        let norm_path = normalize_lexical_path(file);
+        if cfg_test_only_files.contains(&norm_path) {
+            continue;
+        }
         let rel = file
             .strip_prefix(repo_root)
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
         match crate::read_regular_to_string_nofollow(file) {
-            Ok(content) => match preprocess_rust_source(&content, true, true) {
-                Ok(cleaned) => {
-                    collect_type_and_use_aliases(&cleaned, &mut uccd_aliases);
-                    if cleaned.contains("UccdFacade") {
-                        cleaned_files.push((rel, cleaned.clone()));
+            Ok(content) => match syn::parse_file(&content) {
+                Ok(ast) => {
+                    let ls = compute_line_starts(&content);
+                    let mut file_idents = BTreeSet::new();
+                    collect_type_and_use_aliases_from_ast(
+                        &ast,
+                        &content,
+                        &ls,
+                        &mut uccd_aliases,
+                        Some(&mut file_idents),
+                    );
+                    uccd_idents.extend(file_idents.iter().cloned());
+                    if file_idents.contains("UccdFacade") {
+                        facade_files.push(ParsedFacadeFile {
+                            rel,
+                            source: content,
+                            line_starts: ls,
+                            ast,
+                            idents: file_idents,
+                        });
                     }
-                    uccd_sources.push(cleaned);
                 }
                 Err(err) => violations.push(format!("{rel}: failed parsing Rust source: {err}")),
             },
@@ -1263,7 +1060,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
     // sibling crates actually referenced by `crates/uccd/src` to avoid false
     // positives on common type names in unrelated crates.
     let mut dep_aliases_by_crate: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
-    let mut dep_sources_by_crate: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut dep_idents_by_crate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut sibling_crate_names: Vec<String> = Vec::new();
     let crates_dir = repo_root.join("crates");
     match check_path_no_symlinks(repo_root, "crates") {
@@ -1313,8 +1110,8 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                                     let entry = dep_aliases_by_crate
                                         .entry(crate_ident.clone())
                                         .or_default();
-                                    let src_entry =
-                                        dep_sources_by_crate.entry(crate_ident).or_default();
+                                    let idents_entry =
+                                        dep_idents_by_crate.entry(crate_ident).or_default();
                                     for file in &dep_files {
                                         let rel = file
                                             .strip_prefix(repo_root)
@@ -1322,19 +1119,21 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                                             .to_string_lossy()
                                             .replace('\\', "/");
                                         match crate::read_regular_to_string_nofollow(file) {
-                                            Ok(content) => {
-                                                match preprocess_rust_source(&content, true, true) {
-                                                    Ok(cleaned) => {
-                                                        collect_type_and_use_aliases(
-                                                            &cleaned, entry,
-                                                        );
-                                                        src_entry.push(cleaned);
-                                                    }
-                                                    Err(err) => violations.push(format!(
-                                                        "{rel}: failed parsing Rust source: {err}"
-                                                    )),
+                                            Ok(content) => match syn::parse_file(&content) {
+                                                Ok(ast) => {
+                                                    let ls = compute_line_starts(&content);
+                                                    collect_type_and_use_aliases_from_ast(
+                                                        &ast,
+                                                        &content,
+                                                        &ls,
+                                                        entry,
+                                                        Some(idents_entry),
+                                                    );
                                                 }
-                                            }
+                                                Err(err) => violations.push(format!(
+                                                    "{rel}: failed parsing Rust source: {err}"
+                                                )),
+                                            },
                                             Err(err) => violations
                                                 .push(format!("{rel}: failed reading file: {err}")),
                                         }
@@ -1528,24 +1327,16 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
         }
     }
 
-    let crate_mentioned_in_src = |src: &str, crate_ident: &str| -> bool {
+    let crate_mentioned_in_idents = |idents: &BTreeSet<String>, crate_ident: &str| -> bool {
         crate_ident_aliases
             .get(crate_ident)
-            .map(|aliases| {
-                aliases
-                    .iter()
-                    .any(|id| count_ident_occurrences(src, id.as_str()) > 0)
-            })
-            .unwrap_or_else(|| count_ident_occurrences(src, crate_ident) > 0)
+            .map(|aliases| aliases.iter().any(|id| idents.contains(id.as_str())))
+            .unwrap_or_else(|| idents.contains(crate_ident))
     };
 
     let mut initial_referenced_crates: BTreeSet<String> = dep_aliases_by_crate
         .keys()
-        .filter(|crate_ident| {
-            uccd_sources
-                .iter()
-                .any(|src| crate_mentioned_in_src(src, crate_ident.as_str()))
-        })
+        .filter(|crate_ident| crate_mentioned_in_idents(&uccd_idents, crate_ident.as_str()))
         .cloned()
         .collect();
     // Propagate transitive sibling-crate references (e.g. `uccd -> crate_a -> crate_b`).
@@ -1553,12 +1344,10 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
         let mut added = false;
         let snapshot: Vec<String> = initial_referenced_crates.iter().cloned().collect();
         for ref_crate in &snapshot {
-            if let Some(ref_srcs) = dep_sources_by_crate.get(ref_crate) {
+            if let Some(ref_idents) = dep_idents_by_crate.get(ref_crate) {
                 for candidate in dep_aliases_by_crate.keys() {
                     if !initial_referenced_crates.contains(candidate)
-                        && ref_srcs
-                            .iter()
-                            .any(|src| crate_mentioned_in_src(src, candidate.as_str()))
+                        && crate_mentioned_in_idents(ref_idents, candidate.as_str())
                     {
                         initial_referenced_crates.insert(candidate.clone());
                         added = true;
@@ -1571,18 +1360,20 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
         }
     }
 
-    for (rel, cleaned) in &cleaned_files {
+    for pf in &facade_files {
         let mut effective_aliases = uccd_aliases.clone();
+        let mut effective_alias_idents: BTreeSet<String> = effective_aliases
+            .values()
+            .flatten()
+            .flat_map(|rhs| collect_idents_from_str(rhs))
+            .collect();
         let mut referenced_crates = initial_referenced_crates.clone();
         let mut merged_keys: BTreeSet<(String, String)> = BTreeSet::new();
         loop {
             let mut changed = false;
             for (crate_ident, dep_map) in &dep_aliases_by_crate {
                 let is_ref = referenced_crates.contains(crate_ident.as_str())
-                    || effective_aliases
-                        .values()
-                        .flatten()
-                        .any(|rhs| crate_mentioned_in_src(rhs, crate_ident.as_str()));
+                    || crate_mentioned_in_idents(&effective_alias_idents, crate_ident.as_str());
                 if !is_ref {
                     continue;
                 }
@@ -1596,16 +1387,14 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                     }
                     // Merge cross-crate alias if imported/mentioned in the facade file
                     // or referenced by any already-merged alias (multi-hop transitive re-export).
-                    let mentioned = count_ident_occurrences(cleaned, k.as_str()) > 0
-                        || effective_aliases
-                            .values()
-                            .flatten()
-                            .any(|rhs| count_ident_occurrences(rhs, k.as_str()) > 0);
+                    let mentioned = pf.idents.contains(k.as_str())
+                        || effective_alias_idents.contains(k.as_str());
                     if mentioned {
                         merged_keys.insert(key_pair);
                         let entry = effective_aliases.entry(k.clone()).or_default();
                         for v in vals {
                             if !entry.contains(v) {
+                                effective_alias_idents.extend(collect_idents_from_str(v));
                                 entry.push(v.clone());
                             }
                         }
@@ -1617,9 +1406,13 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                 break;
             }
         }
-        if let Some((defs_checked, found_violations)) =
-            check_uccd_facade_struct_with_aliases(rel, cleaned, &effective_aliases)
-        {
+        if let Some((defs_checked, found_violations)) = check_uccd_facade_struct_from_ast(
+            &pf.rel,
+            &pf.source,
+            &pf.line_starts,
+            &pf.ast,
+            &effective_aliases,
+        ) {
             checked += defs_checked;
             violations.extend(found_violations);
         }
@@ -1639,219 +1432,203 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
     }
 }
 
-/// Checks whether preprocessed (comment/string/`#[cfg(test)]`-stripped) Rust source
-/// contains a crate-level `#![forbid(unsafe_code)]` inner attribute at top-level
-/// brace depth `0` before any `{` or item token.
-fn has_forbid_unsafe_code(cleaned: &str) -> bool {
-    let bytes = cleaned.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
+fn path_unraw_string(path: &syn::Path) -> String {
+    path.segments
+        .iter()
+        .map(|s| unraw_ident(&s.ident))
+        .collect::<Vec<_>>()
+        .join("::")
+}
 
-    loop {
-        i = skip_ws(bytes, i);
-        if i >= len || bytes[i] != b'#' {
+/// Checks whether a parsed `syn::File` contains a crate-level `#![forbid(unsafe_code)]`
+/// inner attribute (including raw identifier `r#unsafe_code`).
+fn file_has_forbid_unsafe_code(file: &syn::File) -> bool {
+    file.attrs.iter().any(|attr| {
+        if !matches!(attr.style, syn::AttrStyle::Inner(_)) {
             return false;
         }
-        let after_hash = skip_ws(bytes, i + 1);
-        if after_hash >= len || bytes[after_hash] != b'!' {
+        if path_unraw_string(attr.path()) != "forbid" {
             return false;
         }
-        let after_bang = skip_ws(bytes, after_hash + 1);
-        if after_bang >= len || bytes[after_bang] != b'[' {
+        let syn::Meta::List(list) = &attr.meta else {
             return false;
-        }
-        let mut depth = 1usize;
-        let mut j = after_bang + 1;
-        let mut close = None;
-        while j < len {
-            if let Some(next) = skip_rust_string_or_char(bytes, j) {
-                j = next;
-                continue;
+        };
+        list.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        )
+        .map(|items| {
+            items.iter().any(|item| match item {
+                syn::Meta::Path(p) => path_unraw_string(p) == "unsafe_code",
+                _ => false,
+            })
+        })
+        .unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+fn has_forbid_unsafe_code(source: &str) -> bool {
+    syn::parse_file(source)
+        .map(|file| file_has_forbid_unsafe_code(&file))
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ToolsHygieneFindings {
+    has_hash_collection: bool,
+    has_allow_override: bool,
+    has_unsafe_code: bool,
+}
+
+fn check_tools_lint_meta(meta: &syn::Meta, findings: &mut ToolsHygieneFindings) {
+    let syn::Meta::List(list) = meta else {
+        return;
+    };
+    let attr_name = path_unraw_string(&list.path);
+    match attr_name.as_str() {
+        "cfg_attr" => {
+            if let Ok(items) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) {
+                for nested in items.iter().skip(1) {
+                    check_tools_lint_meta(nested, findings);
+                }
             }
-            match bytes[j] {
-                b'[' => depth += 1,
-                b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(j);
-                        break;
+        }
+        "allow" | "expect" | "warn" => {
+            if let Ok(items) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) {
+                for item in &items {
+                    if let syn::Meta::Path(p) = item {
+                        let target = path_unraw_string(p);
+                        if matches!(
+                            target.as_str(),
+                            "clippy::disallowed_types"
+                                | "clippy::style"
+                                | "clippy::all"
+                                | "clippy"
+                                | "warnings"
+                        ) {
+                            findings.has_allow_override = true;
+                        } else if target == "unsafe_code" {
+                            findings.has_unsafe_code = true;
+                        }
                     }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+struct ToolsHygieneVisitor {
+    findings: ToolsHygieneFindings,
+}
+
+impl ToolsHygieneVisitor {
+    fn scan_macro_tokens(&mut self, ts: proc_macro2::TokenStream) {
+        for tt in ts {
+            match tt {
+                proc_macro2::TokenTree::Ident(id) => {
+                    let name = unraw_ident(&id);
+                    if name == "HashMap" || name == "HashSet" {
+                        self.findings.has_hash_collection = true;
+                    } else if name == "unsafe" && !id.to_string().starts_with("r#") {
+                        self.findings.has_unsafe_code = true;
+                    }
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    self.scan_macro_tokens(g.stream());
                 }
                 _ => {}
             }
-            j += 1;
         }
-        let Some(close_idx) = close else {
-            return false;
-        };
-        let attr_body = &cleaned[after_bang + 1..close_idx];
-        let compact: String = attr_body.chars().filter(|c| !c.is_whitespace()).collect();
-        if let Some(args) = compact
-            .strip_prefix("forbid(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            if args
-                .split(',')
-                .any(|item| item.strip_prefix("r#").unwrap_or(item) == "unsafe_code")
-            {
-                return true;
-            }
-        }
-        i = close_idx + 1;
     }
 }
 
-fn contains_lint_item(args: &str, target: &str) -> bool {
-    let bytes = args.as_bytes();
-    let mut offset = 0usize;
-    while let Some(rel) = args[offset..].find(target) {
-        let start = offset + rel;
-        let end = start + target.len();
-        let before_ok =
-            is_ident_boundary_left(args, start) && (start == 0 || bytes[start - 1] != b':');
-        let after_ok =
-            is_ident_boundary_right(args, end) && (end == bytes.len() || bytes[end] != b':');
-        if before_ok && after_ok {
-            return true;
-        }
-        offset = start + 1;
+impl<'ast> Visit<'ast> for ToolsHygieneVisitor {
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        check_tools_lint_meta(&attr.meta, &mut self.findings);
     }
-    false
+
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        let name = unraw_ident(ident);
+        if name == "HashMap" || name == "HashSet" {
+            self.findings.has_hash_collection = true;
+        }
+    }
+
+    fn visit_expr_unsafe(&mut self, expr: &'ast syn::ExprUnsafe) {
+        self.findings.has_unsafe_code = true;
+        visit::visit_expr_unsafe(self, expr);
+    }
+
+    fn visit_item_fn(&mut self, item_fn: &'ast syn::ItemFn) {
+        if item_fn.sig.unsafety.is_some() {
+            self.findings.has_unsafe_code = true;
+        }
+        visit::visit_item_fn(self, item_fn);
+    }
+
+    fn visit_impl_item_fn(&mut self, item_fn: &'ast syn::ImplItemFn) {
+        if item_fn.sig.unsafety.is_some() {
+            self.findings.has_unsafe_code = true;
+        }
+        visit::visit_impl_item_fn(self, item_fn);
+    }
+
+    fn visit_trait_item_fn(&mut self, item_fn: &'ast syn::TraitItemFn) {
+        if item_fn.sig.unsafety.is_some() {
+            self.findings.has_unsafe_code = true;
+        }
+        visit::visit_trait_item_fn(self, item_fn);
+    }
+
+    fn visit_item_trait(&mut self, item_trait: &'ast syn::ItemTrait) {
+        if item_trait.unsafety.is_some() {
+            self.findings.has_unsafe_code = true;
+        }
+        visit::visit_item_trait(self, item_trait);
+    }
+
+    fn visit_item_impl(&mut self, item_impl: &'ast syn::ItemImpl) {
+        if item_impl.unsafety.is_some() {
+            self.findings.has_unsafe_code = true;
+        }
+        visit::visit_item_impl(self, item_impl);
+    }
+
+    fn visit_item_foreign_mod(&mut self, item_foreign: &'ast syn::ItemForeignMod) {
+        if item_foreign.unsafety.is_some() {
+            self.findings.has_unsafe_code = true;
+        }
+        visit::visit_item_foreign_mod(self, item_foreign);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        visit::visit_macro(self, mac);
+        self.scan_macro_tokens(mac.tokens.clone());
+    }
 }
 
-/// Single-pass zero-full-file-allocation scan over preprocessed Rust source returning
-/// `(has_hash_collection, has_allow_disallowed_types)`:
-/// - `has_hash_collection`: whether `HashMap` or `HashSet` identifier token appears.
-/// - `has_allow_disallowed_types`: whether `allow(...)`, `expect(...)`, or `warn(...)`
-///   overrides `clippy::disallowed_types` directly or via `clippy::style`, `clippy::all`,
-///   `clippy`, or `warnings`.
-fn scan_tools_hygiene_tokens(cleaned: &str) -> (bool, bool) {
-    const ALLOW_OR_EXPECT_TARGETS: &[&str] = &[
-        "clippy::disallowed_types",
-        "clippy::style",
-        "clippy::all",
-        "clippy",
-        "warnings",
-    ];
-    const WARN_TARGETS: &[&str] = &[
-        "clippy::disallowed_types",
-        "clippy::style",
-        "clippy::all",
-        "clippy",
-        "warnings",
-    ];
+fn scan_tools_hygiene_ast(file: &syn::File) -> ToolsHygieneFindings {
+    let mut visitor = ToolsHygieneVisitor {
+        findings: ToolsHygieneFindings::default(),
+    };
+    visitor.visit_file(file);
+    visitor.findings
+}
 
-    let bytes = cleaned.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut has_hash_collection = false;
-    let mut has_allow_override = false;
-    let mut attr_bracket_depth = 0usize;
-
-    while i < len {
-        if let Some(next) = skip_rust_string_or_char(bytes, i) {
-            i = next;
-            continue;
-        }
-        if attr_bracket_depth == 0 && bytes[i] == b'#' {
-            let mut k = skip_ws(bytes, i + 1);
-            if k < len && bytes[k] == b'!' {
-                k = skip_ws(bytes, k + 1);
-            }
-            if k < len && bytes[k] == b'[' {
-                attr_bracket_depth = 1;
-                i = k + 1;
-                continue;
-            }
-        } else if attr_bracket_depth > 0 {
-            if bytes[i] == b'[' {
-                attr_bracket_depth += 1;
-                i += 1;
-                continue;
-            } else if bytes[i] == b']' {
-                attr_bracket_depth -= 1;
-                i += 1;
-                continue;
-            }
-        }
-        if is_ident_start(bytes[i]) {
-            let start = i;
-            if let Some((ident, end)) = read_rust_ident(bytes, start) {
-                match ident {
-                    "HashMap" | "HashSet" => {
-                        has_hash_collection = true;
-                    }
-                    "allow" | "expect" | "warn"
-                        if !has_allow_override && attr_bracket_depth > 0 =>
-                    {
-                        let mut prev = start;
-                        while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
-                            prev -= 1;
-                        }
-                        let prev_ok = is_ident_boundary_left(cleaned, prev)
-                            && (prev == 0 || bytes[prev - 1] != b'.');
-                        if prev_ok {
-                            let p_open = skip_ws(bytes, end);
-                            if p_open < len && bytes[p_open] == b'(' {
-                                let mut depth = 1usize;
-                                let mut k = p_open + 1;
-                                let mut close = len;
-                                while k < len {
-                                    if let Some(next) = skip_rust_string_or_char(bytes, k) {
-                                        k = next;
-                                        continue;
-                                    }
-                                    match bytes[k] {
-                                        b'(' => depth += 1,
-                                        b')' => {
-                                            depth -= 1;
-                                            if depth == 0 {
-                                                close = k;
-                                                break;
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                    k += 1;
-                                }
-                                let args_raw = &cleaned[p_open + 1..close];
-                                let args: Cow<'_, str> =
-                                    if args_raw.bytes().any(|b| b.is_ascii_whitespace())
-                                        || args_raw.contains("r#")
-                                    {
-                                        Cow::Owned(
-                                            args_raw
-                                                .chars()
-                                                .filter(|c| !c.is_whitespace())
-                                                .collect::<String>()
-                                                .replace("r#", ""),
-                                        )
-                                    } else {
-                                        Cow::Borrowed(args_raw)
-                                    };
-                                let targets = if ident == "warn" {
-                                    WARN_TARGETS
-                                } else {
-                                    ALLOW_OR_EXPECT_TARGETS
-                                };
-                                if targets.iter().any(|t| contains_lint_item(&args, t)) {
-                                    has_allow_override = true;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                if has_hash_collection && has_allow_override {
-                    break;
-                }
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    (has_hash_collection, has_allow_override)
+/// Scans Rust source via `syn::parse_file` + `syn::visit::Visit`, returning
+/// `(has_hash_collection, has_allow_disallowed_types)`.
+#[cfg(test)]
+fn scan_tools_hygiene_tokens(source: &str) -> (bool, bool) {
+    let Ok(file) = syn::parse_file(source) else {
+        return (false, false);
+    };
+    let findings = scan_tools_hygiene_ast(&file);
+    (findings.has_hash_collection, findings.has_allow_override)
 }
 
 // ============================================================================
@@ -1890,35 +1667,56 @@ pub struct WiringCheckReport {
     pub error: Option<String>,
 }
 
-fn tokenize_rust_wiring(src: &str) -> Vec<&str> {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut tokens = Vec::new();
-    let mut i = 0usize;
-    while i < len {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
+fn tokenize_token_stream(ts: proc_macro2::TokenStream, out: &mut Vec<String>) {
+    let mut iter = ts.into_iter().peekable();
+    while let Some(tt) = iter.next() {
+        match tt {
+            proc_macro2::TokenTree::Ident(id) => out.push(unraw_ident(&id)),
+            proc_macro2::TokenTree::Punct(p) => {
+                if p.as_char() == ':' && p.spacing() == proc_macro2::Spacing::Joint {
+                    if let Some(proc_macro2::TokenTree::Punct(next)) = iter.peek() {
+                        if next.as_char() == ':' {
+                            iter.next();
+                            out.push("::".to_string());
+                            continue;
+                        }
+                    }
+                }
+                out.push(p.as_char().to_string());
+            }
+            proc_macro2::TokenTree::Group(g) => {
+                let (open, close) = match g.delimiter() {
+                    proc_macro2::Delimiter::Parenthesis => (Some("("), Some(")")),
+                    proc_macro2::Delimiter::Brace => (Some("{"), Some("}")),
+                    proc_macro2::Delimiter::Bracket => (Some("["), Some("]")),
+                    proc_macro2::Delimiter::None => (None, None),
+                };
+                if let Some(o) = open {
+                    out.push(o.to_string());
+                }
+                tokenize_token_stream(g.stream(), out);
+                if let Some(c) = close {
+                    out.push(c.to_string());
+                }
+            }
+            proc_macro2::TokenTree::Literal(lit) => out.push(lit.to_string()),
         }
-        if is_ident_start(b) {
-            if let Some((ident, end)) = read_rust_ident(bytes, i) {
-                tokens.push(ident);
-                i = end;
-                continue;
+    }
+}
+
+#[cfg(test)]
+fn tokenize_rust_wiring(src: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    if let Ok(ts) = src.parse::<proc_macro2::TokenStream>() {
+        tokenize_token_stream(ts, &mut tokens);
+    } else if src.ends_with('(') {
+        let closed = format!("{src})");
+        if let Ok(ts) = closed.parse::<proc_macro2::TokenStream>() {
+            tokenize_token_stream(ts, &mut tokens);
+            if tokens.last().is_some_and(|t| t == ")") {
+                tokens.pop();
             }
         }
-        if i + 1 < len && b == b':' && bytes[i + 1] == b':' {
-            tokens.push(&src[i..i + 2]);
-            i += 2;
-            continue;
-        }
-        let Some(ch) = src[i..].chars().next() else {
-            break;
-        };
-        let end = i + ch.len_utf8();
-        tokens.push(&src[i..end]);
-        i = end;
     }
     tokens
 }
@@ -1926,12 +1724,16 @@ fn tokenize_rust_wiring(src: &str) -> Vec<&str> {
 #[cfg(test)]
 fn count_pattern_occurrences(haystack: &str, patterns: &[&str]) -> usize {
     let hay_tokens = tokenize_rust_wiring(haystack);
-    let tokenized: Vec<Vec<&str>> = patterns.iter().map(|p| tokenize_rust_wiring(p)).collect();
-    let slices: Vec<&[&str]> = tokenized.iter().map(Vec::as_slice).collect();
+    let tokenized: Vec<Vec<String>> = patterns.iter().map(|p| tokenize_rust_wiring(p)).collect();
+    let pat_refs: Vec<Vec<&str>> = tokenized
+        .iter()
+        .map(|v| v.iter().map(String::as_str).collect())
+        .collect();
+    let slices: Vec<&[&str]> = pat_refs.iter().map(Vec::as_slice).collect();
     count_tokenized_patterns(&hay_tokens, &slices)
 }
 
-fn count_tokenized_patterns(hay_tokens: &[&str], patterns: &[&[&str]]) -> usize {
+fn count_tokenized_patterns(hay_tokens: &[String], patterns: &[&[&str]]) -> usize {
     let mut total = 0usize;
     for pat_tokens in patterns {
         let pat_len = pat_tokens.len();
@@ -1940,7 +1742,11 @@ fn count_tokenized_patterns(hay_tokens: &[&str], patterns: &[&[&str]]) -> usize 
         }
         let mut i = 0usize;
         while i + pat_len <= hay_tokens.len() {
-            if &hay_tokens[i..i + pat_len] == *pat_tokens {
+            let matches = hay_tokens[i..i + pat_len]
+                .iter()
+                .zip(pat_tokens.iter())
+                .all(|(h, p)| h.as_str() == *p);
+            if matches {
                 total += 1;
                 i += pat_len;
             } else {
@@ -1951,20 +1757,28 @@ fn count_tokenized_patterns(hay_tokens: &[&str], patterns: &[&[&str]]) -> usize 
     total
 }
 
+#[cfg(test)]
 fn count_ident_occurrences(code: &str, ident: &str) -> usize {
-    let mut count = 0usize;
-    let mut pos = 0usize;
-    while let Some(rel) = code[pos..].find(ident) {
-        let abs = pos + rel;
-        let end = abs + ident.len();
-        pos = end;
-        let left_ok = is_ident_boundary_left(code, abs);
-        let right_ok = is_ident_boundary_right(code, end);
-        if left_ok && right_ok {
-            count += 1;
+    fn walk(ts: proc_macro2::TokenStream, target: &str) -> usize {
+        let mut count = 0usize;
+        for tt in ts {
+            match tt {
+                proc_macro2::TokenTree::Ident(id) => {
+                    if unraw_ident(&id) == target {
+                        count += 1;
+                    }
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    count += walk(g.stream(), target);
+                }
+                _ => {}
+            }
         }
+        count
     }
-    count
+    code.parse::<proc_macro2::TokenStream>()
+        .map(|ts| walk(ts, ident))
+        .unwrap_or(0)
 }
 
 fn parse_traceability_v1_2_0(content: &str) -> Result<TraceabilityReleaseSummary, String> {
@@ -2012,114 +1826,200 @@ fn parse_traceability_v1_2_0(content: &str) -> Result<TraceabilityReleaseSummary
     Ok(summary)
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::RootDir) => {}
-                _ => out.push(comp.as_os_str()),
-            },
-            Component::Normal(c) => out.push(c),
+fn receiver_is_ident_or_zero_arg_call(expr: &syn::Expr, name: &str) -> bool {
+    match expr {
+        syn::Expr::Path(p) => p
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| unraw_ident(&s.ident) == name),
+        syn::Expr::Field(f) => {
+            matches!(&f.member, syn::Member::Named(id) if unraw_ident(id) == name)
         }
+        syn::Expr::MethodCall(m) => m.args.is_empty() && unraw_ident(&m.method) == name,
+        syn::Expr::Call(c) => {
+            c.args.is_empty()
+                && matches!(
+                    &*c.func,
+                    syn::Expr::Path(p)
+                        if p.path
+                            .segments
+                            .last()
+                            .is_some_and(|s| unraw_ident(&s.ident) == name)
+                )
+        }
+        syn::Expr::Paren(p) => receiver_is_ident_or_zero_arg_call(&p.expr, name),
+        syn::Expr::Group(g) => receiver_is_ident_or_zero_arg_call(&g.expr, name),
+        _ => false,
     }
-    out
 }
 
-fn skip_rust_string_or_char(bytes: &[u8], i: usize) -> Option<usize> {
-    let len = bytes.len();
-    if i >= len {
-        return None;
-    }
-    // Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
-    let raw_start = if bytes[i] == b'r' {
-        Some(i + 1)
-    } else if matches!(bytes[i], b'b' | b'c') && i + 1 < len && bytes[i + 1] == b'r' {
-        Some(i + 2)
-    } else {
-        None
-    };
-    if let Some(mut j) = raw_start {
-        let mut hashes = 0usize;
-        while j < len && bytes[j] == b'#' {
-            hashes += 1;
-            j += 1;
+struct WiringVisitor {
+    is_main_rs: bool,
+    tx_callers: usize,
+    ctrl_callers: usize,
+    arb_callers: usize,
+    win_callers: usize,
+}
+
+impl<'ast> Visit<'ast> for WiringVisitor {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        if has_cfg_test_attr(&file.attrs) {
+            return;
         }
-        if j < len && bytes[j] == b'"' {
-            j += 1;
-            while j < len {
-                if bytes[j] == b'"' {
-                    let mut k = j + 1;
-                    let mut h = 0usize;
-                    while h < hashes && k < len && bytes[k] == b'#' {
-                        h += 1;
-                        k += 1;
-                    }
-                    if h == hashes {
-                        return Some(k);
-                    }
+        visit::visit_file(self, file);
+    }
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if has_cfg_test_attr(item_attrs(item)) {
+            return;
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if has_cfg_test_attr(impl_item_attrs(item)) {
+            return;
+        }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if has_cfg_test_attr(trait_item_attrs(item)) {
+            return;
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if has_cfg_test_attr(&field.attrs) {
+            return;
+        }
+        visit::visit_field(self, field);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        if stmt_is_cfg_test(stmt) {
+            return;
+        }
+        visit::visit_stmt(self, stmt);
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if has_cfg_test_attr(&arm.attrs) {
+            return;
+        }
+        visit::visit_arm(self, arm);
+    }
+
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if has_cfg_test_attr(&variant.attrs) {
+            return;
+        }
+        visit::visit_variant(self, variant);
+    }
+
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        if has_cfg_test_attr(&fv.attrs) {
+            return;
+        }
+        visit::visit_field_value(self, fv);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+        if expr_is_cfg_test(expr) {
+            return;
+        }
+        visit::visit_expr(self, expr);
+    }
+
+    fn visit_attribute(&mut self, _attr: &'ast syn::Attribute) {}
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let segs: Vec<String> = path
+            .segments
+            .iter()
+            .map(|s| unraw_ident(&s.ident))
+            .collect();
+        for pair in segs.windows(2) {
+            if pair[0] == "ProfileTxEngine" && pair[1] == "execute" {
+                self.tx_callers += 1;
+            } else if pair[0] == "HardwareArbiter" && pair[1] == "execute_sync" {
+                self.arb_callers += 1;
+            }
+        }
+        if segs.len() >= 2 {
+            for seg in &segs[..segs.len() - 1] {
+                if seg == "controllers" {
+                    self.ctrl_callers += 1;
                 }
-                j += 1;
             }
-            return Some(len);
         }
+        visit::visit_path(self, path);
     }
-    // Standard / byte / C string literals: "...", b"...", c"..."
-    let str_start = if bytes[i] == b'"' {
-        Some(i + 1)
-    } else if matches!(bytes[i], b'b' | b'c') && i + 1 < len && bytes[i + 1] == b'"' {
-        Some(i + 2)
-    } else {
-        None
-    };
-    if let Some(mut j) = str_start {
-        while j < len {
-            if bytes[j] == b'\\' {
-                j = (j + 2).min(len);
-                continue;
-            }
-            if bytes[j] == b'"' {
-                return Some(j + 1);
-            }
-            j += 1;
+
+    fn visit_use_path(&mut self, up: &'ast syn::UsePath) {
+        if unraw_ident(&up.ident) == "controllers" {
+            self.ctrl_callers += 1;
         }
-        return Some(len);
+        visit::visit_use_path(self, up);
     }
-    // Char / byte char literals (distinguishing lifetimes like `'a`)
-    let char_start = if bytes[i] == b'\'' {
-        Some(i + 1)
-    } else if bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
-        Some(i + 2)
-    } else {
-        None
-    };
-    if let Some(j) = char_start {
-        if j < len && bytes[j] == b'\\' {
-            let mut k = j + 2;
-            while k < len && bytes[k] != b'\'' && bytes[k] != b'\n' {
-                k += 1;
-            }
-            if k < len && bytes[k] == b'\'' {
-                return Some(k + 1);
-            }
-        } else if j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
-            let mut k = j + 1;
-            while k < len && (bytes[k] & 0b1100_0000) == 0b1000_0000 {
-                k += 1;
-            }
-            if k < len && bytes[k] == b'\'' {
-                return Some(k + 1);
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        let method = unraw_ident(&call.method);
+        if method == "execute" && receiver_is_ident_or_zero_arg_call(&call.receiver, "tx_engine") {
+            self.tx_callers += 1;
+        } else if method == "execute_sync"
+            && receiver_is_ident_or_zero_arg_call(&call.receiver, "arbiter")
+        {
+            self.arb_callers += 1;
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        if self.is_main_rs {
+            let name = unraw_ident(ident);
+            if matches!(
+                name.as_str(),
+                "NamedPipeServer" | "run_windows_service" | "run_windows_service_with_readiness"
+            ) {
+                self.win_callers += 1;
             }
         }
     }
-    None
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        const TX_PATTERNS: &[&[&str]] = &[
+            &["ProfileTxEngine", "::", "execute"],
+            &["tx_engine", ".", "execute"],
+            &["tx_engine", "(", ")", ".", "execute"],
+        ];
+        const CTRL_PATTERNS: &[&[&str]] = &[&["controllers", "::"]];
+        const ARB_PATTERNS: &[&[&str]] = &[
+            &["HardwareArbiter", "::", "execute_sync"],
+            &["arbiter", ".", "execute_sync"],
+            &["arbiter", "(", ")", ".", "execute_sync"],
+        ];
+        visit::visit_macro(self, mac);
+        let mut tokens = Vec::new();
+        tokenize_token_stream(mac.tokens.clone(), &mut tokens);
+        self.tx_callers += count_tokenized_patterns(&tokens, TX_PATTERNS);
+        self.ctrl_callers += count_tokenized_patterns(&tokens, CTRL_PATTERNS);
+        self.arb_callers += count_tokenized_patterns(&tokens, ARB_PATTERNS);
+        if self.is_main_rs {
+            for tok in &tokens {
+                if matches!(
+                    tok.as_str(),
+                    "NamedPipeServer"
+                        | "run_windows_service"
+                        | "run_windows_service_with_readiness"
+                ) {
+                    self.win_callers += 1;
+                }
+            }
+        }
+    }
 }
 
 /// Checks production wiring of M16/Windows subsystems in `crates/uccd/src/` and
@@ -2167,71 +2067,50 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
         }
     };
 
-    let mut cleaned_files: Vec<(String, String)> = Vec::new();
-    for (norm_path, rel, content) in &raw_files {
-        if cfg_test_only_files.contains(norm_path) {
-            continue;
-        }
-        // Strip comments, strings, and `#[cfg(test)]` blocks so only production callers count.
-        match preprocess_rust_source(content, true, true) {
-            Ok(cleaned) => cleaned_files.push((rel.clone(), cleaned)),
-            Err(err) => errors.push(format!("{rel}: failed parsing Rust source: {err}")),
-        }
-    }
-
-    const TX_PATTERNS: &[&[&str]] = &[
-        &["ProfileTxEngine", "::", "execute"],
-        &["tx_engine", ".", "execute"],
-        &["tx_engine", "(", ")", ".", "execute"],
-    ];
-    const CTRL_PATTERNS: &[&[&str]] = &[&["controllers", "::"]];
-    const ARB_PATTERNS: &[&[&str]] = &[
-        &["HardwareArbiter", "::", "execute_sync"],
-        &["arbiter", ".", "execute_sync"],
-        &["arbiter", "(", ")", ".", "execute_sync"],
-    ];
-
-    // 1-3. Single-pass tokenized wiring scan across crates/uccd/src/
+    // 1-4. Single-pass syn AST wiring scan across crates/uccd/src/
     let mut tx_callers = 0usize;
     let mut tx_files = Vec::new();
     let mut ctrl_callers = 0usize;
     let mut ctrl_files = Vec::new();
     let mut arb_callers = 0usize;
     let mut arb_files = Vec::new();
-    for (rel, cleaned) in &cleaned_files {
-        if !cleaned.contains("execute") && !cleaned.contains("controllers") {
-            continue;
-        }
-        let hay_tokens = tokenize_rust_wiring(cleaned);
-        let c_tx = count_tokenized_patterns(&hay_tokens, TX_PATTERNS);
-        if c_tx > 0 {
-            tx_callers += c_tx;
-            tx_files.push(rel.clone());
-        }
-        let c_ctrl = count_tokenized_patterns(&hay_tokens, CTRL_PATTERNS);
-        if c_ctrl > 0 {
-            ctrl_callers += c_ctrl;
-            ctrl_files.push(rel.clone());
-        }
-        let c_arb = count_tokenized_patterns(&hay_tokens, ARB_PATTERNS);
-        if c_arb > 0 {
-            arb_callers += c_arb;
-            arb_files.push(rel.clone());
-        }
-    }
-
-    // 4. NamedPipeServer / run_windows_service in crates/uccd/src/main.rs
     let mut win_callers = 0usize;
     let mut win_files = Vec::new();
-    for (rel, cleaned) in &cleaned_files {
-        if rel == "crates/uccd/src/main.rs" {
-            let c = count_ident_occurrences(cleaned, "NamedPipeServer")
-                + count_ident_occurrences(cleaned, "run_windows_service")
-                + count_ident_occurrences(cleaned, "run_windows_service_with_readiness");
-            if c > 0 {
-                win_callers += c;
-                win_files.push(rel.clone());
+
+    for (norm_path, rel, content) in &raw_files {
+        if cfg_test_only_files.contains(norm_path) {
+            continue;
+        }
+        let ast = match syn::parse_file(content) {
+            Ok(ast) => ast,
+            Err(err) => {
+                errors.push(format!("{rel}: failed parsing Rust source: {err}"));
+                continue;
             }
+        };
+        let mut visitor = WiringVisitor {
+            is_main_rs: rel == "crates/uccd/src/main.rs",
+            tx_callers: 0,
+            ctrl_callers: 0,
+            arb_callers: 0,
+            win_callers: 0,
+        };
+        visitor.visit_file(&ast);
+        if visitor.tx_callers > 0 {
+            tx_callers += visitor.tx_callers;
+            tx_files.push(rel.clone());
+        }
+        if visitor.ctrl_callers > 0 {
+            ctrl_callers += visitor.ctrl_callers;
+            ctrl_files.push(rel.clone());
+        }
+        if visitor.arb_callers > 0 {
+            arb_callers += visitor.arb_callers;
+            arb_files.push(rel.clone());
+        }
+        if visitor.win_callers > 0 {
+            win_callers += visitor.win_callers;
+            win_files.push(rel.clone());
         }
     }
 
@@ -3132,27 +3011,32 @@ fn check_tools_rs_file(
                     "{rel}: line 1 must be `// SPDX-License-Identifier: GPL-3.0-or-later`"
                 ));
             }
-            let cleaned = match preprocess_rust_source(&content, false, true) {
-                Ok(cleaned) => cleaned,
+            let ast = match syn::parse_file(&content) {
+                Ok(ast) => ast,
                 Err(err) => {
                     violations.push(format!("{rel}: failed parsing Rust source: {err}"));
                     return;
                 }
             };
-            if is_root_target && !has_forbid_unsafe_code(&cleaned) {
+            if is_root_target && !file_has_forbid_unsafe_code(&ast) {
                 violations.push(format!(
                     "{rel}: missing crate-level `#![forbid(unsafe_code)]`"
                 ));
             }
-            let (has_hash_collection, has_allow_override) = scan_tools_hygiene_tokens(&cleaned);
-            if has_hash_collection {
+            let findings = scan_tools_hygiene_ast(&ast);
+            if findings.has_hash_collection {
                 violations.push(format!(
                     "{rel}: forbidden non-deterministic `HashMap`/`HashSet` usage in tools workspace"
                 ));
             }
-            if has_allow_override {
+            if findings.has_allow_override {
                 violations.push(format!(
                     "{rel}: forbidden `allow`/`expect`/`warn(clippy::disallowed_types)` override in tools workspace"
+                ));
+            }
+            if findings.has_unsafe_code {
+                violations.push(format!(
+                    "{rel}: forbidden `unsafe` code or `unsafe_code` lint override in tools workspace"
                 ));
             }
         }
@@ -4601,13 +4485,23 @@ path = "sub/escape.rs"
 
     #[test]
     fn round6_strip_leading_attributes_handles_whitespace_between_hash_and_bracket() {
+        let src = r#"
+pub struct UccdFacade {
+    # [allow(dead_code)]
+    x: u8,
+    #  [cfg(feature = "a")] #[doc = "b"]
+    pub y: std::sync::Mutex<u8>,
+}
+"#;
+        let violations = check_uccd_facade_struct("facade.rs", src).unwrap();
         assert_eq!(
-            strip_leading_attributes("# [allow(dead_code)] x: u8"),
-            "x: u8"
+            violations.len(),
+            1,
+            "expected 1 lock violation: {violations:?}"
         );
-        assert_eq!(
-            strip_leading_attributes("#  [cfg(feature = \"a\")] #[doc = \"b\"] pub y: Mutex<u8>"),
-            "pub y: Mutex<u8>"
+        assert!(
+            violations[0].contains("`pub y: std::sync::Mutex<u8>`"),
+            "whitespace-separated outer attributes must be stripped from violation snippet: {violations:?}"
         );
     }
 
@@ -7153,5 +7047,159 @@ fn start() {
         assert!(!has_forbid_unsafe_code(
             &preprocess_rust_source(other_raw, true, true).unwrap()
         ));
+    }
+
+    #[test]
+    fn r8_01_r10_01_wiring_check_relative_parent_repo_root_excludes_cfg_test_mod() {
+        let tmp = TempDir::new().unwrap();
+        let abs_root = tmp.path();
+        fs::create_dir_all(abs_root.join("crates/uccd/src")).unwrap();
+        fs::create_dir_all(abs_root.join("docs/architecture")).unwrap();
+        fs::write(
+            abs_root.join("crates/uccd/src/lib.rs"),
+            "#[cfg(test)]\nmod wiring_tests;\npub fn prod_noop() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            abs_root.join("crates/uccd/src/wiring_tests.rs"),
+            "pub fn test_only() {\n    let _ = ProfileTxEngine::execute(tx);\n}\n",
+        )
+        .unwrap();
+        fs::write(abs_root.join("crates/uccd/src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            abs_root.join(REQUIREMENTS_TRACEABILITY_REL_PATH),
+            "[[requirement]]\nid = \"M16.CORE\"\nrelease = \"1.2.0\"\nstatus = \"verified\"\n",
+        )
+        .unwrap();
+
+        let cwd = std::env::current_dir().unwrap();
+        let base_comps: Vec<_> = cwd.components().collect();
+        let target_comps: Vec<_> = abs_root.components().collect();
+        let common = base_comps
+            .iter()
+            .zip(target_comps.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rel_root = PathBuf::new();
+        for _ in common..base_comps.len() {
+            rel_root.push("..");
+        }
+        if rel_root.as_os_str().is_empty() {
+            rel_root.push("..");
+            if let Some(name) = cwd.file_name() {
+                rel_root.push(name);
+            }
+        }
+        for comp in &target_comps[common..] {
+            rel_root.push(comp.as_os_str());
+        }
+        assert!(
+            rel_root.starts_with(".."),
+            "expected relative path starting with `..`, got: {}",
+            rel_root.display()
+        );
+
+        let rep = run_wiring_check(&rel_root);
+        assert!(
+            rep.error.is_none(),
+            "relative parent repo_root must not error: {rep:#?}"
+        );
+        assert!(
+            !rep.passed,
+            "cfg(test) out-of-line wiring_tests.rs must not satisfy wiring under relative `..` root: {rep:#?}"
+        );
+        assert_eq!(rep.targets[0].symbol, "ProfileTxEngine::execute");
+        assert_eq!(rep.targets[0].production_callers, 0);
+        assert!(!rep.targets[0].wired);
+    }
+
+    #[test]
+    fn r10_03_uccd_facade_syn_ast_use_self_as_and_mutex_as_aliases() {
+        let self_mod_alias = r#"
+use std::sync::{self as s, Mutex};
+pub struct UccdFacade {
+    lock: s::Mutex<u8>,
+}
+"#;
+        let v1 = check_uccd_facade_struct("crates/uccd/src/facade.rs", self_mod_alias)
+            .expect("UccdFacade should be detected");
+        assert!(
+            v1.iter().any(|v| v.contains("forbidden business lock")),
+            "use std::sync::{{self as s, Mutex}} lock must be flagged: {v1:?}"
+        );
+
+        let self_type_alias = r#"
+use std::sync::Mutex::{self as M};
+pub struct UccdFacade {
+    lock: M<u8>,
+}
+"#;
+        let v2 = check_uccd_facade_struct("crates/uccd/src/facade.rs", self_type_alias)
+            .expect("UccdFacade should be detected");
+        assert!(
+            v2.iter().any(|v| v.contains("forbidden business lock")),
+            "use std::sync::Mutex::{{self as M}} lock must be flagged: {v2:?}"
+        );
+
+        let direct_alias = r#"
+use std::sync::Mutex as M;
+pub struct UccdFacade {
+    lock: M<u8>,
+}
+"#;
+        let v3 = check_uccd_facade_struct("crates/uccd/src/facade.rs", direct_alias)
+            .expect("UccdFacade should be detected");
+        assert!(
+            v3.iter().any(|v| v.contains("forbidden business lock")),
+            "use std::sync::Mutex as M lock must be flagged: {v3:?}"
+        );
+    }
+
+    #[test]
+    fn r10_03_tools_hygiene_syn_ast_rejects_unsafe_constructs_and_overrides() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let f = root.join("tools/demo/src/helper.rs");
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+
+        for case in [
+            "// SPDX-License-Identifier: GPL-3.0-or-later\npub fn f() { unsafe {} }\n",
+            "// SPDX-License-Identifier: GPL-3.0-or-later\npub unsafe fn f() {}\n",
+            "// SPDX-License-Identifier: GPL-3.0-or-later\n#[allow(unsafe_code)]\npub fn f() {}\n",
+            "// SPDX-License-Identifier: GPL-3.0-or-later\n#[cfg_attr(all(), allow(r#unsafe_code))]\npub fn f() {}\n",
+        ] {
+            fs::write(&f, case).unwrap();
+            let mut violations = Vec::new();
+            check_tools_rs_file(root, &f, false, &mut violations);
+            assert!(
+                violations.iter().any(|v| v.contains("forbidden `unsafe`")),
+                "expected unsafe hygiene violation for `{case}`, got: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r8_03_uccd_facade_complexity_excludes_out_of_line_cfg_test_only_files() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let uccd_src = root.join("crates/uccd/src");
+        fs::create_dir_all(&uccd_src).unwrap();
+        fs::write(
+            uccd_src.join("lib.rs"),
+            "#[cfg(test)]\nmod facade_tests;\npub struct UccdFacade { handle: u32 }\n",
+        )
+        .unwrap();
+        fs::write(
+            uccd_src.join("facade_tests.rs"),
+            "pub struct UccdFacade { lock: std::sync::Mutex<u8> }\n",
+        )
+        .unwrap();
+
+        let report = check_uccd_facade_complexity(root);
+        assert!(
+            report.passed,
+            "out-of-line #[cfg(test)] facade_tests.rs must be excluded: {report:#?}"
+        );
+        assert_eq!(report.items_checked, 1);
     }
 }

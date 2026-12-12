@@ -41,12 +41,19 @@ pub(crate) fn attr_has_path_override(attr: &Attribute) -> bool {
     meta_has_path_override(&attr.meta)
 }
 
+fn path_is_unraw_ident(path: &syn::Path, expected: &str) -> bool {
+    path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && matches!(path.segments[0].arguments, syn::PathArguments::None)
+        && unraw_ident(&path.segments[0].ident) == expected
+}
+
 /// Returns `true` if the attribute body (inside `#[...]` / `#![...]`) is a
 /// `cfg(test)` or `cfg(all(..., test, ...))` attribute.
-#[allow(dead_code)]
-pub(crate) fn is_cfg_test_attribute(attr_body: &str) -> bool {
+#[cfg(test)]
+fn is_cfg_test_attribute(attr_body: &str) -> bool {
     match syn::parse_str::<syn::Meta>(attr_body.trim()) {
-        Ok(syn::Meta::List(list)) if list.path.is_ident("cfg") => {
+        Ok(syn::Meta::List(list)) if path_is_unraw_ident(&list.path, "cfg") => {
             syn::parse2::<syn::Meta>(list.tokens)
                 .map(|m| meta_is_cfg_test(&m))
                 .unwrap_or(false)
@@ -57,14 +64,14 @@ pub(crate) fn is_cfg_test_attribute(attr_body: &str) -> bool {
 
 fn meta_is_cfg_test(meta: &syn::Meta) -> bool {
     match meta {
-        syn::Meta::Path(p) => p.is_ident("test"),
-        syn::Meta::List(list) if list.path.is_ident("all") => list
+        syn::Meta::Path(p) => path_is_unraw_ident(p, "test"),
+        syn::Meta::List(list) if path_is_unraw_ident(&list.path, "all") => list
             .parse_args_with(
                 syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
             )
             .map(|items| items.iter().any(meta_is_cfg_test))
             .unwrap_or(false),
-        syn::Meta::List(list) if list.path.is_ident("any") => list
+        syn::Meta::List(list) if path_is_unraw_ident(&list.path, "any") => list
             .parse_args_with(
                 syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
             )
@@ -77,7 +84,7 @@ fn meta_is_cfg_test(meta: &syn::Meta) -> bool {
 /// Returns `true` if any attribute in `attrs` is `#[cfg(test)]` or `#[cfg(all(..., test))]`.
 pub(crate) fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg")
+        path_is_unraw_ident(attr.path(), "cfg")
             && matches!(
                 &attr.meta,
                 syn::Meta::List(list)
@@ -483,23 +490,35 @@ pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => out.push(comp.as_os_str()),
+            },
             other => out.push(other.as_os_str()),
         }
     }
     out
 }
 
-fn collect_meta_path_attrs(meta: &syn::Meta, out: &mut Vec<String>) {
+struct ExtractedPathAttrs {
+    paths: Vec<String>,
+    has_unconditional_path: bool,
+}
+
+fn collect_meta_path_attrs(meta: &syn::Meta, conditional: bool, out: &mut ExtractedPathAttrs) {
     let last = meta.path().segments.last().map(|s| unraw_ident(&s.ident));
     match last.as_deref() {
         Some("path") => {
             if let syn::Meta::NameValue(nv) = meta {
                 if let Expr::Lit(el) = &nv.value {
                     if let syn::Lit::Str(ls) = &el.lit {
-                        out.push(ls.value());
+                        out.paths.push(ls.value());
+                        if !conditional {
+                            out.has_unconditional_path = true;
+                        }
                     }
                 }
             }
@@ -510,7 +529,7 @@ fn collect_meta_path_attrs(meta: &syn::Meta, out: &mut Vec<String>) {
                     syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
                 ) {
                     for nested in items.iter().skip(1) {
-                        collect_meta_path_attrs(nested, out);
+                        collect_meta_path_attrs(nested, true, out);
                     }
                 }
             }
@@ -519,16 +538,20 @@ fn collect_meta_path_attrs(meta: &syn::Meta, out: &mut Vec<String>) {
     }
 }
 
-fn extract_path_attrs(attrs: &[Attribute]) -> Vec<String> {
-    let mut out = Vec::new();
+fn extract_path_attrs(attrs: &[Attribute]) -> ExtractedPathAttrs {
+    let mut out = ExtractedPathAttrs {
+        paths: Vec::new(),
+        has_unconditional_path: false,
+    };
     for attr in attrs {
-        collect_meta_path_attrs(&attr.meta, &mut out);
+        collect_meta_path_attrs(&attr.meta, false, &mut out);
     }
     out
 }
 
 fn resolve_external_mod_candidates(
     parent_path: &Path,
+    parent_is_crate_root: bool,
     mod_stack: &[(String, bool)],
     mod_name: &str,
     path_attr: Option<&str>,
@@ -538,8 +561,7 @@ fn resolve_external_mod_candidates(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let is_dir_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs")
-        || is_crate_target_root_path(parent_path);
+    let is_dir_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") || parent_is_crate_root;
     let outermost_is_path = mod_stack.first().is_some_and(|(_, is_path)| *is_path);
 
     let mut base =
@@ -567,6 +589,7 @@ fn resolve_external_mod_candidates(
 
 struct ExternalModCollector<'a> {
     parent_path: &'a Path,
+    parent_is_crate_root: bool,
     in_cfg_test: bool,
     mod_stack: Vec<(String, bool)>,
     test_targets: Vec<PathBuf>,
@@ -600,31 +623,37 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
         let mod_name = unraw_ident(&item.ident);
         let path_attrs = extract_path_attrs(&item.attrs);
         if item.content.is_none() {
-            let candidates = if path_attrs.is_empty() {
-                resolve_external_mod_candidates(self.parent_path, &self.mod_stack, &mod_name, None)
-            } else {
-                let mut all = Vec::new();
-                for path_attr in &path_attrs {
-                    all.extend(resolve_external_mod_candidates(
-                        self.parent_path,
-                        &self.mod_stack,
-                        &mod_name,
-                        Some(path_attr.as_str()),
-                    ));
-                }
-                all
-            };
+            let mut candidates = Vec::new();
+            if !path_attrs.has_unconditional_path {
+                candidates.extend(resolve_external_mod_candidates(
+                    self.parent_path,
+                    self.parent_is_crate_root,
+                    &self.mod_stack,
+                    &mod_name,
+                    None,
+                ));
+            }
+            for path_attr in &path_attrs.paths {
+                candidates.extend(resolve_external_mod_candidates(
+                    self.parent_path,
+                    self.parent_is_crate_root,
+                    &self.mod_stack,
+                    &mod_name,
+                    Some(path_attr.as_str()),
+                ));
+            }
             if self.in_cfg_test {
                 self.test_targets.extend(candidates);
             } else {
                 self.prod_targets.extend(candidates);
             }
-        } else if path_attrs.is_empty() {
-            self.mod_stack.push((mod_name, false));
-            visit::visit_item_mod(self, item);
-            self.mod_stack.pop();
         } else {
-            for dir in path_attrs {
+            if !path_attrs.has_unconditional_path {
+                self.mod_stack.push((mod_name, false));
+                visit::visit_item_mod(self, item);
+                self.mod_stack.pop();
+            }
+            for dir in path_attrs.paths {
                 self.mod_stack.push((dir, true));
                 visit::visit_item_mod(self, item);
                 self.mod_stack.pop();
@@ -703,31 +732,6 @@ fn file_has_prod_main_or_no_main(file: &syn::File) -> bool {
     })
 }
 
-fn is_crate_target_root_path(path: &Path) -> bool {
-    let comps: Vec<&std::ffi::OsStr> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s),
-            _ => None,
-        })
-        .collect();
-    let n = comps.len();
-    if n >= 2 && comps[n - 2] == "src" && (comps[n - 1] == "lib.rs" || comps[n - 1] == "main.rs") {
-        return true;
-    }
-    if n >= 3
-        && comps[n - 3] == "src"
-        && comps[n - 2] == "bin"
-        && comps[n - 1].to_str().is_some_and(|s| s.ends_with(".rs"))
-    {
-        return true;
-    }
-    if n >= 4 && comps[n - 4] == "src" && comps[n - 3] == "bin" && comps[n - 1] == "main.rs" {
-        return true;
-    }
-    false
-}
-
 fn is_crate_target_root(path: &Path, file: &syn::File) -> bool {
     let comps: Vec<&std::ffi::OsStr> = path
         .components()
@@ -762,14 +766,16 @@ fn compute_cfg_test_only_set<'a>(
     let mut prod_edges: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
 
     for (norm, file) in parsed_files {
+        let is_crate_root = is_crate_target_root(norm, file);
         if has_cfg_test_attr(&file.attrs) {
             inner_cfg_test_files.insert(norm.clone());
             cfg_test_files.insert(norm.clone());
-        } else if is_crate_target_root(norm, file) {
+        } else if is_crate_root {
             crate_roots.insert(norm.clone());
         }
         let mut collector = ExternalModCollector {
             parent_path: norm,
+            parent_is_crate_root: is_crate_root,
             in_cfg_test: false,
             mod_stack: Vec::new(),
             test_targets: Vec::new(),
@@ -908,9 +914,12 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofo
             Err(e) => return octal_err(files_scanned, format!("Failed reading {rel}: {e}")),
         };
         files_scanned += 1;
-        let Ok(file) = syn::parse_file(&content) else {
-            violations.push(format!("{rel}: failed parsing Rust AST with syn"));
-            continue;
+        let file = match syn::parse_file(&content) {
+            Ok(f) => f,
+            Err(e) => {
+                violations.push(format!("{rel}: failed parsing Rust AST with syn: {e}"));
+                continue;
+            }
         };
         let norm = normalize_lexical_path(path);
         parsed_files.push((norm, rel, file));
@@ -1486,5 +1495,210 @@ fn h(x: i32) {
         } else {
             panic!("expected mod item");
         }
+    }
+
+    #[test]
+    fn f1_r1_01_conditional_cfg_attr_path_keeps_default_candidates_for_external_and_inline_mods() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(src.join("inline_cond")).unwrap();
+        fs::create_dir_all(src.join("inline_win")).unwrap();
+
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+#[cfg_attr(windows, path = "p_win.rs")]
+mod p;
+#[cfg(test)]
+#[path = "p.rs"]
+mod p_test;
+
+#[cfg(test)]
+#[cfg_attr(windows, path = "t_win.rs")]
+mod t;
+
+#[cfg_attr(windows, path = "inline_win")]
+mod inline_cond {
+    mod leaf;
+}
+#[cfg(test)]
+#[path = "inline_cond/leaf.rs"]
+mod inline_leaf_test;
+"#,
+        )
+        .unwrap();
+        fs::write(src.join("p.rs"), "pub fn bad_p() -> i32 { 0o400000 }\n").unwrap();
+        fs::write(
+            src.join("p_win.rs"),
+            "pub fn bad_p_win() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+        fs::write(src.join("t.rs"), "pub fn ok_t() -> i32 { 0o400000 }\n").unwrap();
+        fs::write(
+            src.join("t_win.rs"),
+            "pub fn ok_t_win() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("inline_cond/leaf.rs"),
+            "pub fn bad_inline_default() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("inline_win/leaf.rs"),
+            "pub fn bad_inline_win() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+
+        let all_files = vec![
+            src.join("lib.rs"),
+            src.join("p.rs"),
+            src.join("p_win.rs"),
+            src.join("t.rs"),
+            src.join("t_win.rs"),
+            src.join("inline_cond/leaf.rs"),
+            src.join("inline_win/leaf.rs"),
+        ];
+        let excluded = collect_cfg_test_only_files(&all_files).unwrap();
+        assert!(!excluded.contains(&normalize_lexical_path(&src.join("p.rs"))));
+        assert!(!excluded.contains(&normalize_lexical_path(&src.join("p_win.rs"))));
+        assert!(!excluded.contains(&normalize_lexical_path(&src.join("inline_cond/leaf.rs"))));
+        assert!(!excluded.contains(&normalize_lexical_path(&src.join("inline_win/leaf.rs"))));
+        assert!(excluded.contains(&normalize_lexical_path(&src.join("t.rs"))));
+        assert!(excluded.contains(&normalize_lexical_path(&src.join("t_win.rs"))));
+
+        let rep = check_no_hardcoded_o_nofollow_octal(tmp.path());
+        assert!(!rep.passed, "{rep:?}");
+        for expected in [
+            "crates/demo/src/p.rs",
+            "crates/demo/src/p_win.rs",
+            "crates/demo/src/inline_cond/leaf.rs",
+            "crates/demo/src/inline_win/leaf.rs",
+        ] {
+            assert!(
+                rep.violations.iter().any(|v| v.contains(expected)),
+                "expected violation in {expected}, got: {rep:?}"
+            );
+        }
+        for skipped in ["crates/demo/src/t.rs", "crates/demo/src/t_win.rs"] {
+            assert!(
+                rep.violations.iter().all(|v| !v.contains(skipped)),
+                "expected {skipped} to be excluded, got: {rep:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn f1_r1_02_normalize_lexical_path_preserves_leading_parent_dirs_and_clamps_root() {
+        assert_eq!(
+            normalize_lexical_path(Path::new("../a.rs")),
+            PathBuf::from("../a.rs")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("a/../../b.rs")),
+            PathBuf::from("../b.rs")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("/a/../../b")),
+            PathBuf::from("/b")
+        );
+        assert_eq!(normalize_lexical_path(Path::new("/..")), PathBuf::from("/"));
+        assert_eq!(
+            normalize_lexical_path(Path::new("../../a/./b")),
+            PathBuf::from("../../a/b")
+        );
+    }
+
+    #[test]
+    fn f1_r1_03_bin_non_root_helper_resolves_submodule_in_helper_dir() {
+        // Test-only chain: lib.rs (#[cfg(test)] mod bin) -> src/bin/mod.rs -> src/bin/helper.rs (no fn main) -> src/bin/helper/sub.rs
+        let tmp_test = TempDir::new().unwrap();
+        let src_t = tmp_test.path().join("crates/demo/src");
+        fs::create_dir_all(src_t.join("bin/helper")).unwrap();
+        fs::write(src_t.join("lib.rs"), "#[cfg(test)]\nmod bin;\n").unwrap();
+        fs::write(src_t.join("bin/mod.rs"), "mod helper;\n").unwrap();
+        fs::write(src_t.join("bin/helper.rs"), "mod sub;\n").unwrap();
+        fs::write(
+            src_t.join("bin/helper/sub.rs"),
+            "pub fn t() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+
+        let excluded = collect_cfg_test_only_files(&[
+            src_t.join("lib.rs"),
+            src_t.join("bin/mod.rs"),
+            src_t.join("bin/helper.rs"),
+            src_t.join("bin/helper/sub.rs"),
+        ])
+        .unwrap();
+        assert!(excluded.contains(&normalize_lexical_path(&src_t.join("bin/mod.rs"))));
+        assert!(excluded.contains(&normalize_lexical_path(&src_t.join("bin/helper.rs"))));
+        assert!(excluded.contains(&normalize_lexical_path(&src_t.join("bin/helper/sub.rs"))));
+        let rep_t = check_no_hardcoded_o_nofollow_octal(tmp_test.path());
+        assert!(rep_t.passed, "{rep_t:?}");
+
+        // Prod chain: lib.rs (mod bin; + #[cfg(test)] #[path = "bin/helper/sub.rs"] mod sub_t;) -> must NOT mask sub.rs
+        let tmp_prod = TempDir::new().unwrap();
+        let src_p = tmp_prod.path().join("crates/demo/src");
+        fs::create_dir_all(src_p.join("bin/helper")).unwrap();
+        fs::write(
+            src_p.join("lib.rs"),
+            "mod bin;\n#[cfg(test)]\n#[path = \"bin/helper/sub.rs\"]\nmod sub_t;\n",
+        )
+        .unwrap();
+        fs::write(src_p.join("bin/mod.rs"), "mod helper;\n").unwrap();
+        fs::write(src_p.join("bin/helper.rs"), "mod sub;\n").unwrap();
+        fs::write(
+            src_p.join("bin/helper/sub.rs"),
+            "pub fn bad() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+
+        let rep_p = check_no_hardcoded_o_nofollow_octal(tmp_prod.path());
+        assert!(!rep_p.passed, "{rep_p:?}");
+        assert!(
+            rep_p
+                .violations
+                .iter()
+                .any(|v| v.contains("crates/demo/src/bin/helper/sub.rs")),
+            "expected prod violation in src/bin/helper/sub.rs, got: {rep_p:?}"
+        );
+    }
+
+    #[test]
+    fn f1_r1_04_unraw_cfg_test_and_syn_error_detail_preserved() {
+        assert!(is_cfg_test_attribute("r#cfg(r#test)"));
+        assert!(is_cfg_test_attribute("r#cfg(r#all(unix, r#test))"));
+        assert!(is_cfg_test_attribute("cfg(r#any(r#test))"));
+
+        let file = syn::parse_file(
+            r#"
+            #[r#cfg(r#test)]
+            fn t() { let _ = 0o400000; }
+            #[r#cfg(r#all(unix, r#test))]
+            fn t2() { let _ = 0o400000; }
+            "#,
+        )
+        .unwrap();
+        let mut violations = Vec::new();
+        OctalNofollowVisitor {
+            rel: "crates/demo/src/lib.rs",
+            violations: &mut violations,
+        }
+        .visit_file(&file);
+        assert!(violations.is_empty(), "{violations:?}");
+
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("lib.rs"), "fn broken( {\n").unwrap();
+        let rep = check_no_hardcoded_o_nofollow_octal(tmp.path());
+        assert!(!rep.passed);
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.contains("failed parsing Rust AST with syn:") && v.len() > 50),
+            "expected syn error details in violation, got: {rep:?}"
+        );
     }
 }

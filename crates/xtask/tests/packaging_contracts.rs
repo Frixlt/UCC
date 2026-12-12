@@ -53,31 +53,29 @@ fn collect_files_recursive(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
 #[test]
 fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
     let root = repo_root();
-    let toolchain = filter_hash_comment_lines(
-        &std::fs::read_to_string(root.join("rust-toolchain.toml"))
-            .expect("rust-toolchain.toml must exist"),
-    );
-    let pinned_channel = toolchain
-        .lines()
-        .find_map(|l| {
-            let (k, v) = xtask::strip_toml_comment(l).split_once('=')?;
-            (k.trim() == "channel")
-                .then(|| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
-        })
+    let toolchain_raw = std::fs::read_to_string(root.join("rust-toolchain.toml"))
+        .expect("rust-toolchain.toml must exist");
+    let toolchain_doc = toml_edit::Document::parse(toolchain_raw.as_str())
+        .expect("rust-toolchain.toml must be valid TOML");
+    let toolchain_tbl = toolchain_doc
+        .get("toolchain")
+        .and_then(|t| t.as_table_like())
+        .expect("rust-toolchain.toml must define [toolchain] table");
+    let pinned_channel = toolchain_tbl
+        .get("channel")
+        .and_then(|v| v.as_str())
         .expect("rust-toolchain.toml must define channel");
     assert!(
-        !matches!(pinned_channel.as_str(), "stable" | "beta" | "nightly")
+        !matches!(pinned_channel, "stable" | "beta" | "nightly")
             && pinned_channel.split('.').count() == 3
-            && pinned_channel.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
-        "rust-toolchain.toml must pin an exact major.minor.patch Rust version rather than floating `{pinned_channel}`:\n{toolchain}"
+            && pinned_channel
+                .split('.')
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+        "rust-toolchain.toml must pin an exact major.minor.patch Rust version rather than floating `{pinned_channel}`:\n{toolchain_raw}"
     );
-    let profile = toolchain
-        .lines()
-        .find_map(|l| {
-            let (k, v) = xtask::strip_toml_comment(l).split_once('=')?;
-            (k.trim() == "profile")
-                .then(|| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
-        })
+    let profile = toolchain_tbl
+        .get("profile")
+        .and_then(|v| v.as_str())
         .expect("rust-toolchain.toml must define profile");
     assert_eq!(
         profile, "minimal",
@@ -463,14 +461,8 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
     let nixos_mod = filter_hash_comment_lines(
         &std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap(),
     );
-    let uccd_idx = nixos_mod
-        .find("systemd.services.uccd = {")
-        .expect("nix/nixos-module.nix missing systemd.services.uccd");
-    let sleep_idx = nixos_mod
-        .find("systemd.services.uccd-sleep =")
-        .expect("nix/nixos-module.nix missing systemd.services.uccd-sleep");
-    let nix_uccd = &nixos_mod[uccd_idx..sleep_idx];
-    let nix_sleep = &nixos_mod[sleep_idx..];
+    let nix_uccd = extract_balanced_nix_block(&nixos_mod, "systemd.services.uccd =");
+    let nix_sleep = extract_balanced_nix_block(&nixos_mod, "systemd.services.uccd-sleep =");
 
     for required in [
         "ConfigurationDirectory = \"ucc\";",

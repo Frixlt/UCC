@@ -521,7 +521,11 @@ impl<'a> IsolationVisitor<'a> {
                     ));
                 }
                 if self.is_std_alias_rename(prefix, &orig) {
-                    self.std_aliases.insert(alias);
+                    self.std_aliases.insert(alias.clone());
+                    self.violations.push(format!(
+                        "{}:{line}: forbidden `std` rename/re-export to `{alias}` in safety-contract source",
+                        self.rel
+                    ));
                 }
             }
             UseTree::Glob(_) => {
@@ -747,7 +751,11 @@ impl<'ast> Visit<'ast> for IsolationVisitor<'_> {
                 ));
             }
             if self.std_aliases.contains(&name) {
-                self.std_aliases.insert(alias);
+                self.std_aliases.insert(alias.clone());
+                self.violations.push(format!(
+                    "{}:{line}: forbidden `extern crate {name} as {alias}` in safety-contract source",
+                    self.rel
+                ));
             }
         }
     }
@@ -807,6 +815,114 @@ impl<'ast> Visit<'ast> for IsolationVisitor<'_> {
     }
 }
 
+fn type_matches_invariant_names(
+    ty: &syn::Type,
+    invariant_names: &BTreeSet<String>,
+    self_is_invariant: bool,
+) -> bool {
+    match ty {
+        syn::Type::Path(tp) => tp.path.segments.last().is_some_and(|s| {
+            let name = unraw_ident(&s.ident);
+            invariant_names.contains(&name) || (self_is_invariant && name == "Self")
+        }),
+        syn::Type::Paren(p) => {
+            type_matches_invariant_names(&p.elem, invariant_names, self_is_invariant)
+        }
+        syn::Type::Group(g) => {
+            type_matches_invariant_names(&g.elem, invariant_names, self_is_invariant)
+        }
+        _ => false,
+    }
+}
+
+fn collect_use_citation_aliases(
+    tree: &UseTree,
+    invariant_names: &mut BTreeSet<String>,
+    forbidden_macro_aliases: &mut BTreeSet<String>,
+) {
+    match tree {
+        UseTree::Path(p) => {
+            collect_use_citation_aliases(&p.tree, invariant_names, forbidden_macro_aliases);
+        }
+        UseTree::Group(g) => {
+            for item in &g.items {
+                collect_use_citation_aliases(item, invariant_names, forbidden_macro_aliases);
+            }
+        }
+        UseTree::Rename(r) => {
+            let orig = unraw_ident(&r.ident);
+            let alias = unraw_ident(&r.rename);
+            if invariant_names.contains(&orig) {
+                invariant_names.insert(alias.clone());
+            }
+            if matches!(orig.as_str(), "include" | "include_str" | "include_bytes")
+                || forbidden_macro_aliases.contains(&orig)
+            {
+                forbidden_macro_aliases.insert(alias);
+            }
+        }
+        UseTree::Name(_) | UseTree::Glob(_) => {}
+    }
+}
+
+fn collect_module_citation_aliases(
+    items: &[Item],
+    invariant_names: &mut BTreeSet<String>,
+    forbidden_macro_aliases: &mut BTreeSet<String>,
+    recurse_mods: bool,
+) {
+    for item in items {
+        if has_cfg_test_attr(item_attrs(item)) {
+            continue;
+        }
+        match item {
+            Item::Use(u) => {
+                collect_use_citation_aliases(&u.tree, invariant_names, forbidden_macro_aliases);
+            }
+            Item::Type(t) => {
+                if type_matches_invariant_names(&t.ty, invariant_names, false) {
+                    invariant_names.insert(unraw_ident(&t.ident));
+                }
+            }
+            Item::Mod(m) if recurse_mods => {
+                if let Some((_, inner)) = &m.content {
+                    collect_module_citation_aliases(
+                        inner,
+                        invariant_names,
+                        forbidden_macro_aliases,
+                        true,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_crate_citation_aliases(files: &[&syn::File]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut invariant_names = BTreeSet::new();
+    invariant_names.insert("SafetyInvariant".to_string());
+    let mut forbidden_macro_aliases = BTreeSet::new();
+    loop {
+        let before = invariant_names.len() + forbidden_macro_aliases.len();
+        for file in files {
+            if has_cfg_test_attr(&file.attrs) {
+                continue;
+            }
+            collect_module_citation_aliases(
+                &file.items,
+                &mut invariant_names,
+                &mut forbidden_macro_aliases,
+                true,
+            );
+        }
+        if invariant_names.len() + forbidden_macro_aliases.len() == before {
+            break;
+        }
+    }
+    (invariant_names, forbidden_macro_aliases)
+}
+
 /// Gate 2: Verifies every `SafetyInvariant` literal in `tools/ucc-safety-contract/src`
 /// carries a non-empty datasheet/specification `citation` field.
 pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
@@ -817,7 +933,7 @@ pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
     };
 
     let mut violations = Vec::new();
-    let mut citation_count = 0usize;
+    let mut parsed_files: Vec<(String, syn::File)> = Vec::with_capacity(rs_files.len());
     for path in &rs_files {
         let rel = path
             .strip_prefix(repo_root)
@@ -832,9 +948,21 @@ pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
             violations.push(format!("{rel}: failed parsing Rust AST with syn"));
             continue;
         };
-        let mut visitor = CitationVisitor::new(&rel, &mut violations);
-        visitor.collect_aliases(&file);
-        visitor.visit_file(&file);
+        parsed_files.push((rel, file));
+    }
+
+    let file_refs: Vec<&syn::File> = parsed_files.iter().map(|(_, f)| f).collect();
+    let (crate_invariant_names, crate_macro_aliases) = collect_crate_citation_aliases(&file_refs);
+
+    let mut citation_count = 0usize;
+    for (rel, file) in &parsed_files {
+        let mut visitor = CitationVisitor::with_aliases(
+            rel,
+            crate_invariant_names.clone(),
+            crate_macro_aliases.clone(),
+            &mut violations,
+        );
+        visitor.visit_file(file);
         citation_count += visitor.citation_count;
     }
     if citation_count == 0 && violations.is_empty() {
@@ -848,69 +976,93 @@ pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
 struct CitationVisitor<'a> {
     rel: &'a str,
     invariant_names: BTreeSet<String>,
+    forbidden_macro_aliases: BTreeSet<String>,
     in_invariant_impl: bool,
     violations: &'a mut Vec<String>,
     citation_count: usize,
 }
 
 impl<'a> CitationVisitor<'a> {
+    #[cfg(test)]
     fn new(rel: &'a str, violations: &'a mut Vec<String>) -> Self {
         let mut invariant_names = BTreeSet::new();
         invariant_names.insert("SafetyInvariant".to_string());
+        Self::with_aliases(rel, invariant_names, BTreeSet::new(), violations)
+    }
+
+    fn with_aliases(
+        rel: &'a str,
+        invariant_names: BTreeSet<String>,
+        forbidden_macro_aliases: BTreeSet<String>,
+        violations: &'a mut Vec<String>,
+    ) -> Self {
         Self {
             rel,
             invariant_names,
+            forbidden_macro_aliases,
             in_invariant_impl: false,
             violations,
             citation_count: 0,
         }
     }
 
-    fn collect_scope_items_aliases(&mut self, items: &[Item]) {
+    fn collect_scope_items_aliases(&mut self, items: &[Item], recurse_mods: bool) {
         loop {
-            let before = self.invariant_names.len();
-            for item in items {
-                if has_cfg_test_attr(item_attrs(item)) {
-                    continue;
-                }
-                match item {
-                    Item::Use(u) => self.collect_use(&u.tree),
-                    Item::Type(t) => self.collect_type(t),
-                    _ => {}
-                }
-            }
-            if self.invariant_names.len() == before {
+            let before = self.invariant_names.len() + self.forbidden_macro_aliases.len();
+            collect_module_citation_aliases(
+                items,
+                &mut self.invariant_names,
+                &mut self.forbidden_macro_aliases,
+                recurse_mods,
+            );
+            if self.invariant_names.len() + self.forbidden_macro_aliases.len() == before {
                 break;
             }
         }
     }
 
+    #[cfg(test)]
     fn collect_aliases(&mut self, file: &syn::File) {
-        self.collect_scope_items_aliases(&file.items);
+        if !has_cfg_test_attr(&file.attrs) {
+            self.collect_scope_items_aliases(&file.items, true);
+        }
     }
 
     fn collect_use(&mut self, tree: &UseTree) {
+        collect_use_citation_aliases(
+            tree,
+            &mut self.invariant_names,
+            &mut self.forbidden_macro_aliases,
+        );
+    }
+
+    fn check_use_tree(&mut self, tree: &UseTree, line: usize) {
         match tree {
-            UseTree::Path(p) => self.collect_use(&p.tree),
-            UseTree::Group(g) => g.items.iter().for_each(|i| self.collect_use(i)),
-            UseTree::Rename(r) if self.invariant_names.contains(&unraw_ident(&r.ident)) => {
-                self.invariant_names.insert(unraw_ident(&r.rename));
+            UseTree::Path(p) => self.check_use_tree(&p.tree, line),
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    self.check_use_tree(item, line);
+                }
             }
-            _ => {}
+            UseTree::Rename(r) => {
+                let orig = unraw_ident(&r.ident);
+                let alias = unraw_ident(&r.rename);
+                if matches!(orig.as_str(), "include" | "include_str" | "include_bytes")
+                    || self.forbidden_macro_aliases.contains(&orig)
+                {
+                    self.forbidden_macro_aliases.insert(alias.clone());
+                    self.violations.push(format!(
+                        "{}:{line}: forbidden `{orig}!` macro rename to `{alias}` in safety-contract source",
+                        self.rel
+                    ));
+                }
+            }
+            UseTree::Name(_) | UseTree::Glob(_) => {}
         }
     }
 
     fn type_is_invariant(&self, ty: &syn::Type) -> bool {
-        match ty {
-            syn::Type::Path(tp) => tp
-                .path
-                .segments
-                .last()
-                .is_some_and(|s| self.name_is_invariant(&unraw_ident(&s.ident))),
-            syn::Type::Paren(p) => self.type_is_invariant(&p.elem),
-            syn::Type::Group(g) => self.type_is_invariant(&g.elem),
-            _ => false,
-        }
+        type_matches_invariant_names(ty, &self.invariant_names, self.in_invariant_impl)
     }
 
     fn collect_type(&mut self, t: &ItemType) {
@@ -959,6 +1111,21 @@ impl<'a> CitationVisitor<'a> {
             match &tokens[i] {
                 proc_macro2::TokenTree::Ident(id) => {
                     let name = unraw_ident(id);
+                    if (matches!(
+                        name.as_str(),
+                        "include" | "include_str" | "include_bytes" | "macro_rules"
+                    ) || self.forbidden_macro_aliases.contains(&name))
+                        && matches!(
+                            tokens.get(i + 1),
+                            Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!'
+                        )
+                    {
+                        self.violations.push(format!(
+                            "{}:{}: forbidden `{name}!` macro in macro body",
+                            self.rel,
+                            id.span().start().line
+                        ));
+                    }
                     let prev_is_decl_kw = i > 0
                         && matches!(
                             &tokens[i - 1],
@@ -1016,11 +1183,13 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
             return;
         }
         let saved = self.invariant_names.clone();
+        let saved_mac = self.forbidden_macro_aliases.clone();
         if let Some((_, inner)) = &item.content {
-            self.collect_scope_items_aliases(inner);
+            self.collect_scope_items_aliases(inner, false);
         }
         visit::visit_item_mod(self, item);
         self.invariant_names = saved;
+        self.forbidden_macro_aliases = saved_mac;
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
@@ -1028,8 +1197,26 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
             return;
         }
         let prev = self.in_invariant_impl;
+        let saved_names = self.invariant_names.clone();
         self.in_invariant_impl = self.type_is_invariant(&item.self_ty);
+        loop {
+            let before = self.invariant_names.len();
+            for ii in &item.items {
+                if has_cfg_test_attr(impl_item_attrs(ii)) {
+                    continue;
+                }
+                if let syn::ImplItem::Type(t) = ii {
+                    if self.type_is_invariant(&t.ty) {
+                        self.invariant_names.insert(unraw_ident(&t.ident));
+                    }
+                }
+            }
+            if self.invariant_names.len() == before {
+                break;
+            }
+        }
         visit::visit_item_impl(self, item);
+        self.invariant_names = saved_names;
         self.in_invariant_impl = prev;
     }
 
@@ -1083,8 +1270,9 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
         let saved = self.invariant_names.clone();
+        let saved_mac = self.forbidden_macro_aliases.clone();
         loop {
-            let before = self.invariant_names.len();
+            let before = self.invariant_names.len() + self.forbidden_macro_aliases.len();
             for stmt in &block.stmts {
                 if stmt_is_cfg_test(stmt) {
                     continue;
@@ -1097,12 +1285,17 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
                     }
                 }
             }
-            if self.invariant_names.len() == before {
+            if self.invariant_names.len() + self.forbidden_macro_aliases.len() == before {
                 break;
             }
         }
         visit::visit_block(self, block);
         self.invariant_names = saved;
+        self.forbidden_macro_aliases = saved_mac;
+    }
+
+    fn visit_item_use(&mut self, item: &'ast ItemUse) {
+        self.check_use_tree(&item.tree, item.span().start().line);
     }
 
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
@@ -1123,7 +1316,11 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
             .last()
             .map(|s| unraw_ident(&s.ident))
             .unwrap_or_default();
-        if matches!(name.as_str(), "include" | "include_str" | "include_bytes") {
+        if matches!(
+            name.as_str(),
+            "include" | "include_str" | "include_bytes" | "macro_rules"
+        ) || self.forbidden_macro_aliases.contains(&name)
+        {
             self.violations.push(format!(
                 "{}:{}: forbidden `{name}!` macro in safety-contract source",
                 self.rel,
@@ -1533,6 +1730,211 @@ ucc-core = "0.1"
                 .count(),
             2,
             "expected both `type Me = Self` and second `citation: \"\"` to fail: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn f1_r2_01_isolation_forbids_std_rename_and_extern_crate_reexport_bypasses() {
+        let code = r#"
+            mod m1 {
+                pub use std as s;
+            }
+            mod m2 {
+                pub extern crate std as s2;
+            }
+            use m1::s::*;
+            fn f() {
+                let _ = m1::s::fs::read("a");
+                let _ = m2::s2::fs::read("b");
+            }
+        "#;
+        let file = syn::parse_file(code).unwrap();
+        let mut violations = Vec::new();
+        let mut v = IsolationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        v.collect_file_aliases(&file);
+        v.visit_file(&file);
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `std` rename/re-export to `s`")),
+            "expected pub use std as s violation, got: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `extern crate std as s2`")),
+            "expected pub extern crate std as s2 violation, got: {violations:?}"
+        );
+
+        // Cross-file bypass: reexport.rs does `pub use std as s;`, lib.rs uses `reexport::s::fs::read`
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sc_dir = tmp.path().join("tools/ucc-safety-contract/src");
+        std::fs::create_dir_all(&sc_dir).unwrap();
+        std::fs::write(
+            tmp.path().join("tools/ucc-safety-contract/Cargo.toml"),
+            "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(sc_dir.join("reexport.rs"), "pub use std as s;\n").unwrap();
+        std::fs::write(
+            sc_dir.join("lib.rs"),
+            "mod reexport;\npub fn f() { let _ = reexport::s::fs::read(\"x\"); }\n",
+        )
+        .unwrap();
+        let rep = check_safety_contract_isolation(tmp.path());
+        assert!(!rep.passed, "{rep:?}");
+        assert!(
+            rep.violations.iter().any(
+                |m| m.contains("reexport.rs") && m.contains("forbidden `std` rename/re-export")
+            ),
+            "expected cross-file std rename violation, got: {rep:?}"
+        );
+    }
+
+    #[test]
+    fn f1_r2_02_citation_tracks_impl_assoc_type_nested_mod_and_cross_file_aliases() {
+        // 1. ImplItem::Type (`Self::Out`) + rollback after impl
+        let impl_code = r#"
+            trait Maker {
+                type Out;
+                fn make() -> Self::Out;
+            }
+            impl Maker for SafetyInvariant {
+                type Out = Self;
+                fn make() -> Self::Out {
+                    Self::Out { citation: "" }
+                }
+            }
+            struct Out { x: i32 }
+            fn clean_after_impl() {
+                let _ = Out { x: 1 };
+            }
+        "#;
+        let file = syn::parse_file(impl_code).unwrap();
+        let mut violations = Vec::new();
+        let mut v = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        v.collect_aliases(&file);
+        v.visit_file(&file);
+        assert_eq!(v.citation_count, 1, "{violations:?}");
+        assert_eq!(
+            violations
+                .iter()
+                .filter(|m| m.contains("must be a non-empty string literal"))
+                .count(),
+            1,
+            "expected Self::Out empty citation violation and no leak to struct Out: {violations:?}"
+        );
+
+        // 2. Nested module alias (`mod alias { pub type Inv = super::SafetyInvariant; }`)
+        let mod_code = r#"
+            mod alias {
+                pub type Inv = super::SafetyInvariant;
+            }
+            fn f() {
+                let _ = alias::Inv { citation: "" };
+            }
+        "#;
+        let file2 = syn::parse_file(mod_code).unwrap();
+        let mut violations2 = Vec::new();
+        let mut v2 = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations2);
+        v2.collect_aliases(&file2);
+        v2.visit_file(&file2);
+        assert_eq!(v2.citation_count, 1, "{violations2:?}");
+        assert_eq!(
+            violations2
+                .iter()
+                .filter(|m| m.contains("must be a non-empty string literal"))
+                .count(),
+            1,
+            "expected nested mod alias violation: {violations2:?}"
+        );
+
+        // 3. Cross-file alias chain across 3 files via check_safety_contract_citations
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sc_dir = tmp.path().join("tools/ucc-safety-contract/src");
+        std::fs::create_dir_all(&sc_dir).unwrap();
+        std::fs::write(
+            sc_dir.join("a_aliases.rs"),
+            "pub type InvA = crate::SafetyInvariant;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sc_dir.join("b_reexport.rs"),
+            "pub use crate::a_aliases::InvA as InvB;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sc_dir.join("lib.rs"),
+            r#"
+mod a_aliases;
+mod b_reexport;
+pub struct SafetyInvariant { pub citation: &'static str }
+pub fn bad() -> b_reexport::InvB {
+    b_reexport::InvB { citation: "" }
+}
+"#,
+        )
+        .unwrap();
+        let rep = check_safety_contract_citations(tmp.path());
+        assert!(!rep.passed, "{rep:?}");
+        assert!(
+            rep.violations
+                .iter()
+                .any(|m| m.contains("lib.rs") && m.contains("must be a non-empty string literal")),
+            "expected cross-file alias citation violation, got: {rep:?}"
+        );
+    }
+
+    #[test]
+    fn f1_r2_05_citation_forbids_macro_aliases_and_macro_rules() {
+        let code = r#"
+            use core::include as inc;
+
+            macro_rules! mk_inv {
+                () => {
+                    SafetyInvariant { citation: "" }
+                };
+            }
+
+            fn f() {
+                let _ = inc!("evil.rs");
+                let _ = outer!(macro_rules! hidden { () => {} }; inc!("nested.rs"));
+            }
+        "#;
+        let file = syn::parse_file(code).unwrap();
+        let mut violations = Vec::new();
+        let mut v = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        v.collect_aliases(&file);
+        v.visit_file(&file);
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `include!` macro rename to `inc`")),
+            "expected include rename violation: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `macro_rules!` macro in safety-contract source")),
+            "expected top-level macro_rules! violation: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `inc!` macro in safety-contract source")),
+            "expected aliased inc! invocation violation: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `macro_rules!` macro in macro body")),
+            "expected nested macro_rules! violation: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `inc!` macro in macro body")),
+            "expected nested aliased inc! violation: {violations:?}"
         );
     }
 }
