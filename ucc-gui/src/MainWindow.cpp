@@ -3079,6 +3079,10 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
     m_maxFrequencySlider->setValue( m_cpuMaxFreqKHz );
   }
+  if ( m_governorCombo && m_governorCombo->count() > 0 )
+    m_governorCombo->setCurrentIndex( 0 );
+  if ( m_eppCombo && m_eppCombo->count() > 0 )
+    m_eppCombo->setCurrentIndex( 0 );
 
   if ( obj.contains( "cpu" ) && obj["cpu"].isObject() )
   {
@@ -3277,7 +3281,9 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     m_ctgpValueLabel->setText( QString::number( m_ctgpSlider->value() ) + " W" );
   }
 
-  // Load Keyboard settings - check for embedded keyboard profile name
+  // Load Keyboard settings - reset to default before checking embedded keyboard profile name
+  if ( m_profileKeyboardProfileCombo && m_profileKeyboardProfileCombo->count() > 0 )
+    m_profileKeyboardProfileCombo->setCurrentIndex( 0 );
   if ( obj.contains( "selectedKeyboardProfile" ) )
   {
     const QString keyboardProfileId = obj["selectedKeyboardProfile"].toString();

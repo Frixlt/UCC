@@ -2942,29 +2942,54 @@ impl LiveUccdBackend {
                         ));
                     }
                 };
-                let my_start_seq = start_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
-                let my_end_seq = end_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let pre_start_seq = start_seq_ctl.seq.load(Ordering::SeqCst);
+                let pre_end_seq = end_seq_ctl.seq.load(Ordering::SeqCst);
+                let _ec_baseline_guards = prev_ec.map(|(ps, pe)| {
+                    (
+                        self.register_in_flight_charging_u8_baseline(true, u64::MAX, ps),
+                        self.register_in_flight_charging_u8_baseline(false, u64::MAX, pe),
+                    )
+                });
+                let eff_prev_ec = _ec_baseline_guards
+                    .as_ref()
+                    .map(|((_, ps), (_, pe))| (*ps, *pe));
+                let pre_ec_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
+                let ec_set_res = self.platform.set_charge_thresholds(start, end);
+                if let Err(ucc_hardware::PlatformError::Unsupported(msg)) = ec_set_res {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::CapabilityUnavailable,
+                        msg,
+                    ));
+                }
+                if let Err(ucc_hardware::PlatformError::InvalidArgument(msg)) = ec_set_res {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        msg,
+                    ));
+                }
+                self.charging_write_seq.fetch_add(2, Ordering::SeqCst);
+                let my_start_seq = match start_seq_ctl.seq.compare_exchange(
+                    pre_start_seq,
+                    pre_start_seq + 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => pre_start_seq + 1,
+                    Err(_) => pre_start_seq,
+                };
+                let my_end_seq = match end_seq_ctl.seq.compare_exchange(
+                    pre_end_seq,
+                    pre_end_seq + 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => pre_end_seq + 1,
+                    Err(_) => pre_end_seq,
+                };
                 let res = {
-                    let _ec_baseline_guards = prev_ec.map(|(ps, pe)| {
-                        (
-                            self.register_in_flight_charging_u8_baseline(true, my_start_seq, ps),
-                            self.register_in_flight_charging_u8_baseline(false, my_end_seq, pe),
-                        )
-                    });
-                    let eff_prev_ec = _ec_baseline_guards
-                        .as_ref()
-                        .map(|((_, ps), (_, pe))| (*ps, *pe));
-                    let pre_ec_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
-                    self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-                    let ec_set_res = self.platform.set_charge_thresholds(start, end);
-                    self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                     match ec_set_res {
-                        Err(ucc_hardware::PlatformError::Unsupported(msg)) => Err(
-                            ActionError::non_retryable(ActionErrorCode::CapabilityUnavailable, msg),
-                        ),
-                        Err(ucc_hardware::PlatformError::InvalidArgument(msg)) => Err(
-                            ActionError::non_retryable(ActionErrorCode::ValidationError, msg),
-                        ),
+                        Err(ucc_hardware::PlatformError::Unsupported(_))
+                        | Err(ucc_hardware::PlatformError::InvalidArgument(_)) => unreachable!(),
                         Err(err) => {
                             if let Some((prev_start, prev_end)) = eff_prev_ec {
                                 let unchanged = self.platform.read_charge_thresholds().ok()
