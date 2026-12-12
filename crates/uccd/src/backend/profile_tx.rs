@@ -651,73 +651,98 @@ impl LiveUccdBackend {
                             }
                             let mut stale_err = false;
                             let mut deleted_name: Option<String> = None;
-                            let updated = self.update_settings(|s| {
-                                if let Some(expected) = expected_stored_profile {
-                                    match s.profiles.get(&expected.id) {
-                                        None => return None,
-                                        Some(current) if current != expected => {
-                                            stale_err = true;
+                            let mut updates_base = false;
+                            let updated = self.update_settings_with_commit(
+                                |s| {
+                                    if let Some(expected) = expected_stored_profile {
+                                        match s.profiles.get(&expected.id) {
+                                            None => return None,
+                                            Some(current) if current != expected => {
+                                                stale_err = true;
+                                                return None;
+                                            }
+                                            Some(_) => {}
+                                        }
+                                    }
+                                    if let Some((updated_prof, require_existing)) =
+                                        persist_profile_update
+                                    {
+                                        if super::profile_readback::is_builtin_profile_id(
+                                            &updated_prof.id,
+                                        ) || (require_existing
+                                            && !s.profiles.contains_key(&updated_prof.id))
+                                        {
                                             return None;
                                         }
-                                        Some(_) => {}
+                                        if !s.profiles.contains_key(&updated_prof.id) {
+                                            let custom_count = s
+                                                .profiles
+                                                .keys()
+                                                .filter(|id| {
+                                                    !super::profile_readback::is_builtin_profile_id(
+                                                        id,
+                                                    )
+                                                })
+                                                .count();
+                                            if custom_count >= MAX_CUSTOM_PROFILES {
+                                                return None;
+                                            }
+                                        }
+                                        s.profiles
+                                            .insert(updated_prof.id.clone(), updated_prof.clone());
                                     }
-                                }
-                                if let Some((updated_prof, require_existing)) =
-                                    persist_profile_update
-                                {
-                                    if super::profile_readback::is_builtin_profile_id(
-                                        &updated_prof.id,
-                                    ) || (require_existing
-                                        && !s.profiles.contains_key(&updated_prof.id))
-                                    {
-                                        return None;
-                                    }
-                                    if !s.profiles.contains_key(&updated_prof.id) {
-                                        let custom_count = s
-                                            .profiles
-                                            .keys()
-                                            .filter(|id| {
-                                                !super::profile_readback::is_builtin_profile_id(id)
-                                            })
-                                            .count();
-                                        if custom_count >= MAX_CUSTOM_PROFILES {
+                                    if let Some(del_id) = delete_profile_id {
+                                        if super::profile_readback::is_builtin_profile_id(del_id)
+                                            || del_id == committed_profile.id
+                                        {
                                             return None;
                                         }
-                                    }
-                                    s.profiles
-                                        .insert(updated_prof.id.clone(), updated_prof.clone());
-                                }
-                                if let Some(del_id) = delete_profile_id {
-                                    if super::profile_readback::is_builtin_profile_id(del_id)
-                                        || del_id == committed_profile.id
-                                    {
-                                        return None;
-                                    }
-                                    let removed = s.profiles.remove(del_id)?;
-                                    deleted_name = Some(removed.name);
-                                    let fallback_id = default_office_profile().id;
-                                    for target in s.state_map.values_mut() {
-                                        if target == del_id {
-                                            *target = fallback_id.clone();
+                                        let removed = s.profiles.remove(del_id)?;
+                                        deleted_name = Some(removed.name);
+                                        let fallback_id = default_office_profile().id;
+                                        for target in s.state_map.values_mut() {
+                                            if target == del_id {
+                                                *target = fallback_id.clone();
+                                            }
                                         }
                                     }
-                                }
-                                if let Some(updates) = persist_state_updates {
-                                    if updates.iter().any(|(_, pid)| {
-                                        !pid.is_empty() && !s.profiles.contains_key(pid)
-                                    }) {
-                                        return None;
-                                    }
-                                    for (k, pid) in updates {
-                                        if pid.is_empty() {
-                                            s.state_map.remove(k);
-                                        } else {
-                                            s.state_map.insert(k.clone(), pid.clone());
+                                    if let Some(updates) = persist_state_updates {
+                                        if updates.iter().any(|(_, pid)| {
+                                            !pid.is_empty() && !s.profiles.contains_key(pid)
+                                        }) {
+                                            return None;
+                                        }
+                                        for (k, pid) in updates {
+                                            if pid.is_empty() {
+                                                s.state_map.remove(k);
+                                            } else {
+                                                s.state_map.insert(k.clone(), pid.clone());
+                                            }
                                         }
                                     }
-                                }
-                                Some(())
-                            });
+                                    Some(())
+                                },
+                                || {
+                                    updates_base = self.txn_updates_base_profile(
+                                        temp_profile_op,
+                                        persist_state_updates,
+                                        delete_profile_id,
+                                        target_state_key,
+                                    );
+                                    if updates_base && !self.is_tx_journal_blocked() {
+                                        let next_base =
+                                            self.base_profile_id_for_current_power_state();
+                                        self.facade.state_store().commit_transition(|st| {
+                                            st.desired.base_profile_id = next_base.clone();
+                                            if let Some(live_lease) =
+                                                self.facade.active_temp_profile_lease_target()
+                                            {
+                                                st.desired.active_profile_id = live_lease;
+                                            }
+                                        });
+                                    }
+                                },
+                            );
                             if updated.is_none() {
                                 if let Some(jg) = journal_tx_guard.as_mut() {
                                     if !jg.finish(ucc_contracts::WriteState::ConfirmedNotApplied) {
@@ -736,21 +761,7 @@ impl LiveUccdBackend {
                             if let Some(slot) = deleted_profile_name_out.as_deref_mut() {
                                 *slot = deleted_name;
                             }
-                            let updates_base = self.txn_updates_base_profile(
-                                temp_profile_op,
-                                persist_state_updates,
-                                delete_profile_id,
-                                target_state_key,
-                            );
                             if updates_base {
-                                self.facade.state_store().commit_transition(|st| {
-                                    st.desired.base_profile_id = committed_profile.id.clone();
-                                    if let Some(live_lease) =
-                                        self.facade.active_temp_profile_lease_target()
-                                    {
-                                        st.desired.active_profile_id = live_lease;
-                                    }
-                                });
                                 *self.lock_mutex(&self.last_applied_profile_state) = None;
                             }
                             return ApplyOutcome::Committed;
