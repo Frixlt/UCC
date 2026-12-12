@@ -712,3 +712,92 @@ fn ucc_10_p2_does_not_starve_under_continuous_p1_flood_while_p0_preempts() {
 
     arbiter.shutdown_workers();
 }
+
+// ============================================================================
+// R2-F3: Sidecar commit_completed persistence failure notifies stream with
+//        the post-transition published_revision (not stale Applied generation).
+// ============================================================================
+#[test]
+fn r2_f3_idempotency_persist_failure_notifies_stream_with_unknown_revision() {
+    struct BreakSidecarOnDispatchPort {
+        sidecar_dir: std::path::PathBuf,
+    }
+    impl ActionHardwarePort for BreakSidecarOnDispatchPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            // Remove the sidecar parent directory while dispatch is in flight so
+            // commit_completed() fails atomic sidecar rename after reserve_in_flight succeeded.
+            let _ = std::fs::remove_dir_all(&self.sidecar_dir);
+            std::fs::write(&self.sidecar_dir, b"blocker-file")
+                .expect("replace sidecar dir with file");
+            Ok(())
+        }
+    }
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "ucc-r2-f3-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sidecar_dir = tmp_root.join("sidecar");
+    std::fs::create_dir_all(&sidecar_dir).expect("create sidecar dir");
+    let sidecar_path = sidecar_dir.join("idempotency.json");
+
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0xF3; 16],
+        1_000_000_000,
+        1_000_000_000,
+        0,
+    ));
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let event_bus = Arc::new(EventBus::new());
+    let stream_rx = event_bus.subscribe_stream();
+    let port = Arc::new(BreakSidecarOnDispatchPort {
+        sidecar_dir: sidecar_dir.clone(),
+    });
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::clone(&event_bus),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        port as Arc<dyn ActionHardwarePort>,
+    )
+    .with_idempotency_store(&sidecar_path)
+    .expect("attach idempotency sidecar");
+
+    let res = exec.execute(make_env(
+        101,
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 55 }),
+        Some("idem-r2-f3-persist-fail"),
+    ));
+    let applied_gen = match res.outcome {
+        ActionOutcome::Applied { generation, .. } => generation,
+        other => panic!("expected Applied outcome, got {other:?}"),
+    };
+    let snap = store.load();
+    assert!(
+        snap.applied.durability_unknown,
+        "sidecar commit_completed failure must set durability_unknown"
+    );
+    assert_eq!(snap.transition_status, TransitionStatus::Unknown);
+    assert!(
+        snap.published_revision > applied_gen,
+        "commit_transition must advance published_revision past Applied generation {applied_gen}, got {}",
+        snap.published_revision
+    );
+    assert_eq!(
+        *stream_rx.borrow(),
+        snap.published_revision,
+        "EventBus stream must be notified with post-transition published_revision (not stale Applied generation {applied_gen})"
+    );
+
+    arbiter.shutdown_workers();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}

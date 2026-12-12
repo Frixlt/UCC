@@ -851,6 +851,7 @@ impl ActionExecutor {
         drop(cur_snap);
 
         let outcome = self.dispatch_command(env, deadline_awake_ns);
+        let mut persist_err_rev: Option<u64> = None;
 
         if let Some(mut guard) = idem_guard {
             if matches!(
@@ -877,17 +878,19 @@ impl ActionExecutor {
                     // for ProfileTxEngine isolation does not bump external_unknown_outcome_epoch
                     // and falsely promote concurrent unrelated actions to OutcomeUnknown.
                     let _dispatch_scope = crate::executor_helpers::ActionDispatchScope::enter();
-                    self.state_store.commit_transition(|st| {
+                    let (rev, _) = self.state_store.commit_transition(|st| {
                         st.applied.durability_unknown = true;
                         st.mark_unknown_outcome();
                     });
+                    persist_err_rev = Some(rev);
                 }
             }
         }
 
         match &outcome {
             ActionOutcome::Applied { generation, .. } => {
-                self.event_bus.notify_stream(*generation);
+                self.event_bus
+                    .notify_stream(persist_err_rev.unwrap_or(*generation));
             }
             ActionOutcome::PartiallyApplied { .. } | ActionOutcome::OutcomeUnknown { .. } => {
                 self.event_bus

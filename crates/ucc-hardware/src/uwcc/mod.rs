@@ -2710,6 +2710,11 @@ impl PlatformBackend for UwccBackend {
                 mutated_oem5 = true;
             }
         }
+        let mut prev_rgb: Option<(u8, u8, u8)> = None;
+        let mut wrote_r = false;
+        let mut wrote_g = false;
+        let mut wrote_b = false;
+        let mut wrote_brightness = false;
         let write_res = if enable_logo {
             let scale = |v: u8| -> u8 { ((u16::from(v) * 50 + 127) / 255) as u8 };
             let (mut sr, mut sg, mut sb) = (scale(r), scale(g), scale(b));
@@ -2732,11 +2737,19 @@ impl PlatformBackend for UwccBackend {
                 _ => 0x80,
             };
             (|| -> Result<(), PlatformError> {
+                let pr = self.transport.ec_read(uwcc_ec_reg::LOGO_R)?;
+                let pg = self.transport.ec_read(uwcc_ec_reg::LOGO_G)?;
+                let pb = self.transport.ec_read(uwcc_ec_reg::LOGO_B)?;
+                prev_rgb = Some((pr, pg, pb));
                 self.transport.ec_write(uwcc_ec_reg::LOGO_R, sr)?;
+                wrote_r = true;
                 self.transport.ec_write(uwcc_ec_reg::LOGO_G, sg)?;
+                wrote_g = true;
                 self.transport.ec_write(uwcc_ec_reg::LOGO_B, sb)?;
+                wrote_b = true;
                 self.transport
                     .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low | br_bits)?;
+                wrote_brightness = true;
                 let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
                 self.transport.ec_write(
                     uwcc_ec_reg::LOGO_COMMIT,
@@ -2747,6 +2760,7 @@ impl PlatformBackend for UwccBackend {
             (|| -> Result<(), PlatformError> {
                 self.transport
                     .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low)?;
+                wrote_brightness = true;
                 let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
                 self.transport.ec_write(
                     uwcc_ec_reg::LOGO_COMMIT,
@@ -2755,6 +2769,22 @@ impl PlatformBackend for UwccBackend {
             })()
         };
         if let Err(err) = write_res {
+            if wrote_brightness {
+                let _ = self
+                    .transport
+                    .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, prev_ab);
+            }
+            if let Some((pr, pg, pb)) = prev_rgb {
+                if wrote_b {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::LOGO_B, pb);
+                }
+                if wrote_g {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::LOGO_G, pg);
+                }
+                if wrote_r {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::LOGO_R, pr);
+                }
+            }
             if mutated_oem5 {
                 let desired = oem5 & uwcc_ec_reg::OEM_BYTE5_LOGO_BIT;
                 let _ = self.rmw_ec_bits_locked(
@@ -3767,5 +3797,96 @@ mod tests {
             "lease.claimed must be cleared on sequence exhaustion"
         );
         assert_eq!(backend.current_deadman_gen(), None);
+    }
+
+    #[test]
+    fn set_lid_logo_ec_commit_failure_rolls_back_rgb_brightness_and_oem5() {
+        struct FailOnWriteRegTransport {
+            inner: MockUwccTransport,
+            fail_write_reg: u16,
+        }
+        impl UwccTransport for FailOnWriteRegTransport {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn get_info(&self) -> Result<UwccInfo, PlatformError> {
+                self.inner.get_info()
+            }
+            fn smrw(&self, req: UwccSmrw) -> Result<UwccSmrw, PlatformError> {
+                self.inner.smrw(req)
+            }
+            fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+                self.inner.pwup(enable, level)
+            }
+            fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+                self.inner.ec_read(addr)
+            }
+            fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+                if addr == self.fail_write_reg {
+                    return Err(PlatformError::Io {
+                        context: "injected LOGO_COMMIT write failure",
+                        source: std::io::Error::other("injected ec write failure"),
+                    });
+                }
+                self.inner.ec_write(addr, val)
+            }
+            fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
+                self.inner.poll_event()
+            }
+        }
+
+        let inner = MockUwccTransport::chassis_0x1a_default();
+        // Seed initial lid logo EC state: present + 50% (0x41), color (10, 20, 30), OEM5 bit cleared.
+        inner.set_reg(uwcc_ec_reg::LOGO_BRIGHTNESS, 0x41);
+        inner.set_reg(uwcc_ec_reg::LOGO_R, 10);
+        inner.set_reg(uwcc_ec_reg::LOGO_G, 20);
+        inner.set_reg(uwcc_ec_reg::LOGO_B, 30);
+        inner.set_reg(uwcc_ec_reg::LOGO_COMMIT, 0x00);
+        inner.set_reg(uwcc_ec_reg::OEM_BYTE5, 0x00);
+
+        let transport = Arc::new(FailOnWriteRegTransport {
+            inner,
+            fail_write_reg: uwcc_ec_reg::LOGO_COMMIT,
+        });
+        let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+        let before = backend.read_lid_logo_ec().expect("read initial lid logo");
+
+        // 1. Enable path fails on LOGO_COMMIT: RGB, brightness, and OEM5 must all roll back.
+        let err = backend
+            .set_lid_logo_ec(true, 255, 0, 128, 255)
+            .expect_err("LOGO_COMMIT failure must return Err");
+        assert!(matches!(err, PlatformError::Io { .. }));
+        assert_eq!(backend.read_lid_logo_ec().unwrap(), before);
+        assert_eq!(
+            transport.inner.get_reg(uwcc_ec_reg::LOGO_BRIGHTNESS),
+            Some(0x41)
+        );
+        assert_eq!(transport.inner.get_reg(uwcc_ec_reg::LOGO_R), Some(10));
+        assert_eq!(transport.inner.get_reg(uwcc_ec_reg::LOGO_G), Some(20));
+        assert_eq!(transport.inner.get_reg(uwcc_ec_reg::LOGO_B), Some(30));
+        assert_eq!(
+            transport.inner.get_reg(uwcc_ec_reg::OEM_BYTE5).unwrap()
+                & uwcc_ec_reg::OEM_BYTE5_LOGO_BIT,
+            0
+        );
+
+        // 2. Disable path fails on LOGO_COMMIT: brightness and OEM5 must roll back.
+        transport
+            .inner
+            .set_reg(uwcc_ec_reg::OEM_BYTE5, uwcc_ec_reg::OEM_BYTE5_LOGO_BIT);
+        let err2 = backend
+            .set_lid_logo_ec(false, 0, 0, 0, 0)
+            .expect_err("disable LOGO_COMMIT failure must return Err");
+        assert!(matches!(err2, PlatformError::Io { .. }));
+        assert_eq!(backend.read_lid_logo_ec().unwrap(), before);
+        assert_eq!(
+            transport.inner.get_reg(uwcc_ec_reg::LOGO_BRIGHTNESS),
+            Some(0x41)
+        );
+        assert_eq!(
+            transport.inner.get_reg(uwcc_ec_reg::OEM_BYTE5).unwrap()
+                & uwcc_ec_reg::OEM_BYTE5_LOGO_BIT,
+            uwcc_ec_reg::OEM_BYTE5_LOGO_BIT
+        );
     }
 }
