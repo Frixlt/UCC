@@ -44,7 +44,8 @@ use ucc_hardware::{
     ec_reg, uwcc_ec_reg, CpuController, DeviceCapabilities, FanController, MetricsHistoryStore,
     MockPlatformBackend, MockSysfs, MockUwccTransport, PlatformBackend, PlatformBackendKind,
     PlatformCapabilities, PlatformError, ScopedSysfs, Sysfs, SysfsRoot, TelemetryCollector,
-    TelemetryConfig, ThermalCycleProof, UwccBackend, CHASSIS_PROJECT_0X1A,
+    TelemetryConfig, ThermalCycleEvidence, ThermalCycleProof, ThermalPolicyVerdict, UwccBackend,
+    CHASSIS_PROJECT_0X1A, DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
 };
 
 // ============================================================================
@@ -444,7 +445,16 @@ fn uwcc_tcc_compat_lease_rejected_and_deadman_last_proof_seq() {
     assert!(owner_gen >= 1);
 
     // 2. Consuming a ThermalCycleProof updates deadman_last_proof_cycle_seq
-    let proof = ThermalCycleProof::issue(owner_gen, 7).expect("valid proof");
+    let proof = ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation: owner_gen,
+        cycle_seq: 7,
+        sample_age_ms: 0,
+        max_sample_age_ms: DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+        policy: ThermalPolicyVerdict::Normal,
+        actuator_readback_verified: true,
+        sensor_fresh: true,
+    })
+    .expect("valid proof");
     backend
         .heartbeat_deadman_with_proof(proof)
         .expect("proof heartbeat succeeds");

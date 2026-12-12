@@ -350,7 +350,9 @@ pub trait PlatformBackend: Send + Sync {
     /// (valid sensor readings + successful fan write I/O) and sends exactly one dead-man
     /// watchdog heartbeat for the matching `owner_generation` (`A1-RC-004`).
     fn heartbeat_deadman_with_proof(&self, _proof: ThermalCycleProof) -> Result<(), PlatformError> {
-        self.heartbeat_deadman()
+        Err(PlatformError::Unsupported(
+            "Proof-gated dead-man heartbeat unsupported",
+        ))
     }
 
     /// Invalidates cached dead-man watchdog ownership (e.g. after system resume).
@@ -398,19 +400,6 @@ pub struct ThermalCycleProof {
 }
 
 impl ThermalCycleProof {
-    /// Issues a single-use thermal cycle proof bound to `(owner_generation, cycle_seq)`.
-    /// Returns `None` if either `owner_generation == 0` or `cycle_seq == 0`.
-    #[must_use]
-    pub const fn issue(owner_generation: u64, cycle_seq: u64) -> Option<Self> {
-        if owner_generation == 0 || cycle_seq == 0 {
-            return None;
-        }
-        Some(Self {
-            owner_generation,
-            cycle_seq,
-        })
-    }
-
     /// Issues a single-use proof only when all `UCC-02` / `C03` invariants hold:
     /// non-zero `(owner_generation, cycle_seq)`, fresh sensor sample within `max_sample_age_ms`,
     /// [`ThermalPolicyVerdict::Normal`], and confirmed actuator readback on every active channel.
@@ -1801,8 +1790,8 @@ impl PlatformBackend for MockPlatformBackend {
                 "ThermalCycleProof owner_generation mismatch (transferred/revoked)",
             ));
         }
-        let prev = self.last_proof_cycle_seq.load(Ordering::SeqCst);
-        if proof.cycle_seq() <= prev {
+        let seq = proof.cycle_seq();
+        if seq <= self.last_proof_cycle_seq.load(Ordering::SeqCst) {
             return Err(PlatformError::InvalidArgument(
                 "ThermalCycleProof cycle_seq replay or out-of-order",
             ));
@@ -1811,8 +1800,23 @@ impl PlatformBackend for MockPlatformBackend {
             self.deadman_lease_claimed.store(false, Ordering::SeqCst);
             return Err(err);
         }
-        self.last_proof_cycle_seq
-            .store(proof.cycle_seq(), Ordering::SeqCst);
+        let mut prev = self.last_proof_cycle_seq.load(Ordering::SeqCst);
+        loop {
+            if seq <= prev {
+                return Err(PlatformError::InvalidArgument(
+                    "ThermalCycleProof cycle_seq replay or out-of-order",
+                ));
+            }
+            match self.last_proof_cycle_seq.compare_exchange(
+                prev,
+                seq,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
         self.heartbeat_count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

@@ -27,6 +27,7 @@ pub use crate::event_bus::{EdgeEmitError, EventBus, SafetyLatchSnapshot};
 use crate::executor_helpers::{
     effective_domain_health, effective_ownership, hardware_unavailable_error, is_profile_mutation,
     is_state_blocked, journal_recovery_blocked_error, lease_temp_profile_id,
+    DEGRADED_TEMP_FAN_CURVES, DEGRADED_TEMP_PROFILE,
 };
 use crate::idempotency::{canonical_request_digest, IdempotencyCache, IdempotencyEntry};
 pub use crate::idempotency::{MAX_IDEMPOTENCY_GLOBAL, MAX_IDEMPOTENCY_PER_PRINCIPAL};
@@ -229,6 +230,10 @@ impl ActionExecutor {
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                 st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
                 active_changed = true;
+            }
+            if hw_applied && !has_temp_lease {
+                self.degraded_resources
+                    .fetch_and(!DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
             }
         });
         if active_changed {
@@ -477,26 +482,34 @@ impl ActionExecutor {
             cmd_now_ns,
         ) {
             Ok(data) => {
-                if needs_active_reset {
-                    let (post_ns, post_boot) =
-                        (self.clock.awake_now().as_nanos(), self.clock.boot_now());
-                    if self
-                        .lease_manager
-                        .effective_lease_dual(&LeaseResource::TempProfile, post_ns, post_boot)
-                        .is_none()
-                    {
-                        let mut new_active = String::new();
-                        let (rev, _) = self.state_store.commit_transition(|st| {
-                            if st.desired.active_profile_id == cur_active {
-                                st.desired.active_profile_id = st.desired.base_profile_id.clone();
-                            }
-                            new_active = st.desired.active_profile_id.clone();
-                            st.desired.revisions.profile_gen =
-                                st.desired.revisions.profile_gen.saturating_add(1);
-                            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                            st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
-                        });
-                        self.publish_profile_applied(new_active, rev);
+                let (post_ns, post_boot) =
+                    (self.clock.awake_now().as_nanos(), self.clock.boot_now());
+                let no_temp_lease = self
+                    .lease_manager
+                    .effective_lease_dual(&LeaseResource::TempProfile, post_ns, post_boot)
+                    .is_none();
+                if needs_active_reset && no_temp_lease {
+                    let mut new_active = String::new();
+                    let (rev, _) = self.state_store.commit_transition(|st| {
+                        if st.desired.active_profile_id == cur_active {
+                            st.desired.active_profile_id = st.desired.base_profile_id.clone();
+                        }
+                        if st.desired.active_profile_id == st.desired.base_profile_id {
+                            self.degraded_resources
+                                .fetch_and(!DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
+                        }
+                        new_active = st.desired.active_profile_id.clone();
+                        st.desired.revisions.profile_gen =
+                            st.desired.revisions.profile_gen.saturating_add(1);
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
+                    });
+                    self.publish_profile_applied(new_active, rev);
+                } else if !needs_active_reset && no_temp_lease {
+                    let snap = self.state_store.load();
+                    if snap.desired.active_profile_id == snap.desired.base_profile_id {
+                        self.degraded_resources
+                            .fetch_and(!DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
                     }
                 }
                 drop(_profile_io);
@@ -562,17 +575,20 @@ impl ActionExecutor {
         let start_degrade_epoch = self.state_store.partial_degraded_epoch();
         let was_partial_degraded =
             self.state_store.load().transition_status == TransitionStatus::PartialDegraded;
-        let needs_fan = {
+        let (needs_fan, fan_was_degraded) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
-            self.needs_temp_fan_reconcile(false, now_ns, now_boot)
+            let fan_was_degraded =
+                (self.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_FAN_CURVES) != 0;
+            let needs_fan = self.needs_temp_fan_reconcile(false, now_ns, now_boot);
+            (needs_fan, fan_was_degraded)
         };
-        if !needs_fan {
+        if !needs_fan && !fan_was_degraded {
             self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
             return Ok(());
         }
-        let _did_io = self.reconcile_temp_fan_curves_io_with_flag(true)?;
+        let _did_io = self.reconcile_temp_fan_curves_io_with_flag(true, fan_was_degraded)?;
         self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
         Ok(())
     }
@@ -708,17 +724,25 @@ impl ActionExecutor {
         impl Drop for IdemGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    let notify = {
+                    let (persist_err, notify) = {
                         let mut cache = self
                             .exec
                             .idempotency
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        cache.abort_in_flight(&self.principal, &self.key);
-                        cache.has_waiters()
+                        let res = cache.abort_in_flight(&self.principal, &self.key);
+                        (res.is_err(), cache.has_waiters())
                     };
                     if notify {
                         self.exec.idempotency_cv.notify_all();
+                    }
+                    if persist_err {
+                        let _dispatch_scope = crate::executor_helpers::ActionDispatchScope::enter();
+                        let (rev, _) = self.exec.state_store.commit_transition(|st| {
+                            st.applied.durability_unknown = true;
+                            st.mark_unknown_outcome();
+                        });
+                        self.exec.event_bus.notify_stream(rev);
                     }
                 }
             }

@@ -1433,6 +1433,8 @@ impl NvmlWrapper {
         }
         #[cfg(windows)]
         {
+            Self::check_pre_load_power_guard(&power_guard)?;
+
             const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
             const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
@@ -3773,5 +3775,76 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
             1,
             "UCC-14: loader must be invoked once PCI runtime_status is proven active"
         );
+    }
+
+    #[test]
+    fn f5_nvml_pre_load_power_guard_enforced_for_windows_probe_before_load() {
+        struct ScriptedWinProbe(Option<Vec<WindowsGpuPowerEntry>>);
+        impl WindowsD3ColdProbe for ScriptedWinProbe {
+            fn probe_nvidia_gpus(&self) -> Result<Vec<WindowsGpuPowerEntry>, NvmlError> {
+                match &self.0 {
+                    Some(entries) => Ok(entries.clone()),
+                    None => Err(NvmlError::GpuSuspended),
+                }
+            }
+        }
+
+        // Empty GPU list -> NoGpuFound before any DLL/SO load attempt.
+        let guard_empty =
+            NvidiaPowerGuard::with_windows_probe(Arc::new(ScriptedWinProbe(Some(Vec::new()))));
+        assert!(matches!(
+            NvmlWrapper::check_pre_load_power_guard(&guard_empty),
+            Err(NvmlError::NoGpuFound)
+        ));
+        assert!(matches!(
+            NvmlWrapper::new(guard_empty),
+            Err(NvmlError::NoGpuFound)
+        ));
+
+        // Suspended (D3cold) GPU -> GpuSuspended before any DLL/SO load attempt.
+        let guard_susp =
+            NvidiaPowerGuard::with_windows_probe(Arc::new(ScriptedWinProbe(Some(vec![
+                WindowsGpuPowerEntry {
+                    bdf: "0000:01:00.0".to_string(),
+                    status: GpuRuntimeStatus::Suspended,
+                },
+            ]))));
+        assert!(matches!(
+            NvmlWrapper::check_pre_load_power_guard(&guard_susp),
+            Err(NvmlError::GpuSuspended)
+        ));
+        assert!(matches!(
+            NvmlWrapper::new(guard_susp),
+            Err(NvmlError::GpuSuspended)
+        ));
+
+        // Unknown / probe error -> fails closed with GpuSuspended.
+        let guard_unk =
+            NvidiaPowerGuard::with_windows_probe(Arc::new(ScriptedWinProbe(Some(vec![
+                WindowsGpuPowerEntry {
+                    bdf: "0000:01:00.0".to_string(),
+                    status: GpuRuntimeStatus::Unknown,
+                },
+            ]))));
+        assert!(matches!(
+            NvmlWrapper::new(guard_unk),
+            Err(NvmlError::GpuSuspended)
+        ));
+
+        let guard_err = NvidiaPowerGuard::with_windows_probe(Arc::new(ScriptedWinProbe(None)));
+        assert!(matches!(
+            NvmlWrapper::new(guard_err),
+            Err(NvmlError::GpuSuspended)
+        ));
+
+        // Active GPU -> pre-load power guard permits loading.
+        let guard_active =
+            NvidiaPowerGuard::with_windows_probe(Arc::new(ScriptedWinProbe(Some(vec![
+                WindowsGpuPowerEntry {
+                    bdf: "0000:01:00.0".to_string(),
+                    status: GpuRuntimeStatus::Active,
+                },
+            ]))));
+        assert!(NvmlWrapper::check_pre_load_power_guard(&guard_active).is_ok());
     }
 }

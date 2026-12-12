@@ -1349,6 +1349,14 @@ pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
     profile_value_requires_manage_hardware(&val)
 }
 
+fn bool_safety_switch_disabled(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => !b,
+        _ => true,
+    }
+}
+
 /// Recursive fail-closed check on a parsed fan profile JSON value (handles aliases & nested maps).
 #[must_use]
 pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> bool {
@@ -1357,17 +1365,15 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
     }
     match val {
         Value::Object(obj) => {
-            if obj.get("useControl").is_some_and(|v| match v {
-                Value::Null => false,
-                Value::Bool(b) => !b,
-                _ => true,
-            }) || obj.get("autoControlWC").is_some_and(|v| match v {
-                Value::Null => false,
-                Value::Bool(b) => !b,
-                _ => true,
-            }) || obj
-                .get("enableWaterCooler")
-                .is_some_and(|v| !v.is_null() && !v.is_boolean())
+            if obj
+                .get("useControl")
+                .is_some_and(bool_safety_switch_disabled)
+                || obj
+                    .get("autoControlWC")
+                    .is_some_and(bool_safety_switch_disabled)
+                || obj
+                    .get("enableWaterCooler")
+                    .is_some_and(bool_safety_switch_disabled)
                 || obj
                     .get("manualFanSpeed")
                     .is_some_and(manual_fan_speed_requires_manage_hardware)

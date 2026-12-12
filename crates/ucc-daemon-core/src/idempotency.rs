@@ -627,11 +627,12 @@ impl IdempotencyCache {
         removed_in_flight
     }
 
-    pub(crate) fn abort_in_flight(&mut self, principal: &str, key: &str) {
+    pub(crate) fn abort_in_flight(&mut self, principal: &str, key: &str) -> io::Result<()> {
         let removed_in_flight = self.abort_in_flight_in_memory(principal, key);
         if removed_in_flight && self.sidecar_path.is_some() {
-            let _ = self.persist_sidecar_excluding(None);
+            self.persist_sidecar_excluding(None)?;
         }
+        Ok(())
     }
 
     /// Commits a completed outcome with strict O(log N) per-principal & global FIFO eviction
@@ -1089,8 +1090,8 @@ mod tests {
             .reserve_in_flight("p1", "k1".to_string(), digest)
             .unwrap_err();
         assert_eq!(dup_err.code, ActionErrorCode::IdempotencyConflict);
-        cache.abort_in_flight("p1", "k1");
-        cache.abort_in_flight("p1", "missing");
+        cache.abort_in_flight("p1", "k1").unwrap();
+        cache.abort_in_flight("p1", "missing").unwrap();
         // Commit on aborted/missing key is a safe no-op
         assert!(cache
             .commit_completed(

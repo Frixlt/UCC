@@ -199,7 +199,7 @@ pub fn is_valid_value(device_type: &str, path: &str, value: &str) -> bool {
                 "/sys/module/snd_hda_intel/parameters/power_save" => number <= 3600,
                 "/proc/sys/vm/dirty_writeback_centisecs" => number <= 60000,
                 "/proc/sys/kernel/nmi_watchdog"
-                | "/sys/devices/system/cpu/intel_pstate/no_turbo" => number <= 1,
+                | "/sys/devices/system/cpu/intel_pstate/no_turbo" => matches!(value, "0" | "1"),
                 _ => false,
             }
         }
@@ -403,5 +403,20 @@ mod tests {
         let err = validate_settings_json(&settings)
             .expect_err("case-variant PCI BDF duplicates must be rejected");
         assert!(err.contains("duplicate"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn is_valid_value_rejects_leading_zero_binary_sys_tunables() {
+        for path in [
+            "/proc/sys/kernel/nmi_watchdog",
+            "/sys/devices/system/cpu/intel_pstate/no_turbo",
+        ] {
+            assert!(is_valid_value("sys", path, "0"));
+            assert!(is_valid_value("sys", path, "1"));
+            assert!(!is_valid_value("sys", path, "00"));
+            assert!(!is_valid_value("sys", path, "01"));
+            assert!(!is_valid_value("sys", path, "001"));
+            assert!(!is_valid_value("sys", path, "2"));
+        }
     }
 }

@@ -348,7 +348,7 @@ impl PowerDeviceController {
                         == Some("/sys/devices/system/cpu/intel_pstate/no_turbo")
                     {
                         if let Some(val) = dev.get(key).and_then(|v| v.as_str()) {
-                            profile.cpu.no_turbo = val == "1";
+                            profile.cpu.no_turbo = val.parse::<u32>() == Ok(1);
                         }
                         break;
                     }
@@ -1008,5 +1008,48 @@ mod tests {
             1,
             "scan must not duplicate a PCI device already saved with uppercase BDF"
         );
+    }
+
+    #[test]
+    fn overlay_cpu_parses_no_turbo_device_value_numerically() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sys = tmp.path().join("sys");
+        let proc = tmp.path().join("proc");
+        let bins = tmp.path().join("bin");
+        fs::create_dir_all(&sys).unwrap();
+        fs::create_dir_all(&proc).unwrap();
+        fs::create_dir_all(&bins).unwrap();
+
+        let runner: ProcessRunner = Arc::new(|_prog: &str, _args: &[&str]| true);
+        let controller = PowerDeviceController::new(&sys, &proc, runner, &bins);
+
+        // Inject a legacy config containing leading-zero "01" directly into settings.
+        *controller.settings.write().unwrap() = Arc::new(json!({
+            "enabled": true,
+            "keepNvidiaAwake": false,
+            "cpu": {},
+            "devices": [{
+                "type": "sys",
+                "path": "/sys/devices/system/cpu/intel_pstate/no_turbo",
+                "name": "CPU Turbo Boost (1 = disabled)",
+                "ac_val": "0",
+                "type_c_val": "01",
+                "bat_val": "1"
+            }]
+        }));
+
+        let mut profile = UccProfile::new("test", "Test");
+        controller.overlay_cpu(&mut profile, "ac");
+        assert!(!profile.cpu.no_turbo);
+
+        controller.overlay_cpu(&mut profile, "type_c");
+        assert!(
+            profile.cpu.no_turbo,
+            "numeric parse must treat legacy \"01\" as no_turbo = true"
+        );
+
+        profile.cpu.no_turbo = false;
+        controller.overlay_cpu(&mut profile, "bat");
+        assert!(profile.cpu.no_turbo);
     }
 }

@@ -56,27 +56,52 @@ where
 }
 
 /// Experimental feature toggles stored under `experimental` in `settings.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExperimentalSettings {
+    #[serde(rename = "modeButton0x00b0Action")]
+    pub mode_button_0x00b0_action: String,
+
+    /// Per-hotkey remapping table (`VALID_HOTKEY_IDS` -> `VALID_HOTKEY_ACTIONS`).
+    #[serde(rename = "hotkeyActions", skip_serializing_if = "BTreeMap::is_empty")]
+    pub hotkey_actions: BTreeMap<String, String>,
+
+    /// Forward-compatible preservation of unknown v1.1+ experimental settings across downgrades.
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct RawExperimentalSettings {
     #[serde(
         rename = "modeButton0x00b0Action",
         default = "default_mode_btn",
         deserialize_with = "deserialize_null_mode_btn"
     )]
-    pub mode_button_0x00b0_action: String,
-
-    /// Per-hotkey remapping table (`VALID_HOTKEY_IDS` -> `VALID_HOTKEY_ACTIONS`).
+    mode_button_0x00b0_action: String,
     #[serde(
         rename = "hotkeyActions",
         default,
-        deserialize_with = "crate::profile::deserialize_null_default",
-        skip_serializing_if = "BTreeMap::is_empty"
+        deserialize_with = "crate::profile::deserialize_null_default"
     )]
-    pub hotkey_actions: BTreeMap<String, String>,
+    hotkey_actions: BTreeMap<String, String>,
+    #[serde(flatten, default)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
 
-    /// Forward-compatible preservation of unknown v1.1+ experimental settings across downgrades.
-    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extra: BTreeMap<String, serde_json::Value>,
+impl<'de> Deserialize<'de> for ExperimentalSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawExperimentalSettings::deserialize(deserializer)?;
+        let settings = Self {
+            mode_button_0x00b0_action: raw.mode_button_0x00b0_action,
+            hotkey_actions: raw.hotkey_actions,
+            extra: raw.extra,
+        };
+        settings.validate().map_err(serde::de::Error::custom)?;
+        Ok(settings)
+    }
 }
 
 impl Default for ExperimentalSettings {

@@ -195,12 +195,12 @@ impl CpuWorker {
         if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
             let _ = self.cpu_ctrl.set_governor_scaling_min_frequency_cached(
                 None,
-                false,
+                cpu.no_turbo,
                 &mut freq_snapshots,
             );
             let _ = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
                 None,
-                false,
+                cpu.no_turbo,
                 &mut freq_snapshots,
             );
         }
@@ -741,5 +741,82 @@ impl CpuWorker {
             Some(g) => g == "performance",
             None => core.read_scaling_governor().as_deref() == Some("performance"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn apply_cpu_profile_no_turbo_does_not_toggle_cpufreq_boost() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path();
+
+        fs::write(root.join("present"), "0").unwrap();
+        fs::write(root.join("possible"), "0").unwrap();
+        fs::write(root.join("online"), "0").unwrap();
+
+        // Non-intel_pstate system using global cpufreq/boost.
+        // Keep a trailing newline sentinel ("0\n") so any transient write ("1" then "0")
+        // during Step 3 widening is immediately detectable.
+        let global_cpufreq = root.join("cpufreq");
+        fs::create_dir_all(&global_cpufreq).unwrap();
+        let boost_path = global_cpufreq.join("boost");
+        fs::write(&boost_path, "0\n").unwrap();
+
+        let cpu0 = root.join("cpu0");
+        let topo0 = cpu0.join("topology");
+        let cpufreq0 = cpu0.join("cpufreq");
+        fs::create_dir_all(&topo0).unwrap();
+        fs::create_dir_all(&cpufreq0).unwrap();
+        fs::write(topo0.join("core_id"), "0").unwrap();
+        fs::write(topo0.join("thread_siblings_list"), "0").unwrap();
+        fs::write(cpufreq0.join("scaling_driver"), "amd-pstate-epp").unwrap();
+        fs::write(cpufreq0.join("cpuinfo_min_freq"), "800000").unwrap();
+        fs::write(cpufreq0.join("cpuinfo_max_freq"), "4500000").unwrap();
+        fs::write(cpufreq0.join("base_frequency"), "3200000").unwrap();
+        fs::write(cpufreq0.join("scaling_min_freq"), "1200000").unwrap();
+        fs::write(cpufreq0.join("scaling_max_freq"), "2800000").unwrap();
+        fs::write(cpufreq0.join("scaling_governor"), "powersave").unwrap();
+        fs::write(
+            cpufreq0.join("scaling_available_governors"),
+            "powersave performance",
+        )
+        .unwrap();
+
+        let mut worker = CpuWorker::new(root);
+        let mut profile = UccProfile::new("no-turbo-boost", "No Turbo Boost");
+        profile.cpu.no_turbo = true;
+        profile.cpu.governor = "powersave".to_string();
+        profile.cpu.min_freq_khz = Some(1000000);
+        profile.cpu.max_freq_khz = Some(2500000);
+
+        worker
+            .apply_cpu_profile(&profile)
+            .expect("apply_cpu_profile should succeed");
+
+        // Sentinel must remain untouched ("0\n"), proving cpufreq/boost was never toggled 0 -> 1 -> 0.
+        assert_eq!(
+            fs::read_to_string(&boost_path).unwrap(),
+            "0\n",
+            "cpufreq/boost must stay 0 without transient toggle during Step 3 frequency widening"
+        );
+        assert_eq!(worker.cpu_ctrl.read_boost(), Some(false));
+        assert_eq!(
+            fs::read_to_string(cpufreq0.join("scaling_min_freq"))
+                .unwrap()
+                .trim(),
+            "1000000"
+        );
+        assert_eq!(
+            fs::read_to_string(cpufreq0.join("scaling_max_freq"))
+                .unwrap()
+                .trim(),
+            "2500000"
+        );
+        assert!(worker.validate_cpu_freq(&profile));
     }
 }

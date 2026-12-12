@@ -9,8 +9,22 @@ use ucc_core::{FanControlLogic, FanLogicType, FanPoint, FanProfile, ThermalSafet
 use ucc_hardware::traits::{read_to_end_bounded_eintr, write_all_bounded_eintr};
 use ucc_hardware::{
     retry_eintr_bounded, FanController, MockPlatformBackend, MockUwccTransport, PlatformBackend,
-    PlatformError, ThermalCycleProof, UwccBackend, UwccTransport, DEFAULT_MAX_EINTR_RETRIES,
+    PlatformError, ThermalCycleEvidence, ThermalCycleProof, ThermalPolicyVerdict, UwccBackend,
+    UwccTransport, DEFAULT_MAX_EINTR_RETRIES, DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
 };
+
+fn verified_proof(owner_generation: u64, cycle_seq: u64) -> ThermalCycleProof {
+    ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation,
+        cycle_seq,
+        sample_age_ms: 0,
+        max_sample_age_ms: DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+        policy: ThermalPolicyVerdict::Normal,
+        actuator_readback_verified: true,
+        sensor_fresh: true,
+    })
+    .expect("valid verified proof")
+}
 
 /// A1-RC-003: Flat-zero curve on 50 -> 90 C step MUST NOT emit 0% even on the very first 90 C sample;
 /// return hysteresis and HW limits are honored; FanController falls back to auto on invalid/missing sensor.
@@ -99,12 +113,12 @@ fn a1_rc_004_single_use_thermal_cycle_proof_heartbeat_semantics() {
     let gen1 = uwcc
         .deadman_owner_generation()
         .expect("deadman generation claimed");
-    let proof1 = ThermalCycleProof::issue(gen1, 1).unwrap();
+    let proof1 = verified_proof(gen1, 1);
     uwcc.heartbeat_deadman_with_proof(proof1)
         .expect("fresh proof accepted once");
 
     // Replayed cycle_seq == 1 MUST be rejected.
-    let replay = ThermalCycleProof::issue(gen1, 1).unwrap();
+    let replay = verified_proof(gen1, 1);
     assert!(matches!(
         uwcc.heartbeat_deadman_with_proof(replay),
         Err(PlatformError::InvalidArgument(_))
@@ -115,12 +129,12 @@ fn a1_rc_004_single_use_thermal_cycle_proof_heartbeat_semantics() {
     uwcc.set_fan_speed_percent(0, 55).unwrap();
     let gen2 = uwcc.deadman_owner_generation().unwrap();
     assert_ne!(gen1, gen2);
-    let stale_gen_proof = ThermalCycleProof::issue(gen1, 99).unwrap();
+    let stale_gen_proof = verified_proof(gen1, 99);
     assert!(matches!(
         uwcc.heartbeat_deadman_with_proof(stale_gen_proof),
         Err(PlatformError::InvalidArgument(_))
     ));
-    let fresh_gen2_proof = ThermalCycleProof::issue(gen2, 1).unwrap();
+    let fresh_gen2_proof = verified_proof(gen2, 1);
     uwcc.heartbeat_deadman_with_proof(fresh_gen2_proof)
         .expect("new generation proof accepted");
 }
@@ -178,7 +192,7 @@ fn r2_w3_1_fan_controller_thermal_cycle_seq_tracks_backend_and_owner_gen() {
 
     // Simulate another caller (e.g. uccd while manual fan control was disabled) consuming cycle_seq = 10.
     backend
-        .heartbeat_deadman_with_proof(ThermalCycleProof::issue(gen1, 10).unwrap())
+        .heartbeat_deadman_with_proof(verified_proof(gen1, 10))
         .expect("external proof seq=10 accepted");
     assert_eq!(backend.mock_heartbeat_count(), 1);
     assert_eq!(backend.deadman_last_proof_cycle_seq(), 10);

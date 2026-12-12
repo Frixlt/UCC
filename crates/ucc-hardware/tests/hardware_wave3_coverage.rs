@@ -23,8 +23,9 @@ use ucc_hardware::{
     BleTransport, CpuController, CpuWorker, DGpuSnapshot, DeviceCapabilities, GpuVendor,
     MetricsHistoryStore, MockPlatformBackend, MockSysfs, MockWmiEcTransport, PlatformBackend,
     PlatformBackendKind, PlatformCapabilities, PlatformError, PowerDeviceController, ScopedSysfs,
-    Sysfs, SysfsRoot, TelemetryCollector, TelemetryConfig, ThermalCycleProof, WindowsWmiEcBackend,
-    WmiPlatformLimits, CHASSIS_PROJECT_0X1A,
+    Sysfs, SysfsRoot, TelemetryCollector, TelemetryConfig, ThermalCycleEvidence, ThermalCycleProof,
+    ThermalPolicyVerdict, WindowsWmiEcBackend, WmiPlatformLimits, CHASSIS_PROJECT_0X1A,
+    DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
 };
 
 // ============================================================================
@@ -625,17 +626,32 @@ impl PlatformBackend for MinimalPlatformBackend {
     }
 }
 
+fn verified_proof(owner_generation: u64, cycle_seq: u64) -> Option<ThermalCycleProof> {
+    ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation,
+        cycle_seq,
+        sample_age_ms: 0,
+        max_sample_age_ms: DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+        policy: ThermalPolicyVerdict::Normal,
+        actuator_readback_verified: true,
+        sensor_fresh: true,
+    })
+}
+
 #[test]
 fn platform_default_trait_methods_and_mock_deadman_validation_edges() {
-    // ThermalCycleProof::issue rejects zero generation or zero cycle_seq
-    assert!(ThermalCycleProof::issue(0, 1).is_none());
-    assert!(ThermalCycleProof::issue(1, 0).is_none());
-    let valid_proof = ThermalCycleProof::issue(1, 1).expect("non-zero proof");
+    // ThermalCycleProof::issue_verified rejects zero generation or zero cycle_seq
+    assert!(verified_proof(0, 1).is_none());
+    assert!(verified_proof(1, 0).is_none());
+    let valid_proof = verified_proof(1, 1).expect("non-zero proof");
 
-    // Default trait methods on MinimalPlatformBackend
+    // Default trait methods on MinimalPlatformBackend fail closed for proof-gated heartbeat
     let minimal = MinimalPlatformBackend;
     assert!(!minimal.is_deadman_lease_claimed());
-    assert!(minimal.heartbeat_deadman_with_proof(valid_proof).is_ok());
+    assert!(matches!(
+        minimal.heartbeat_deadman_with_proof(valid_proof),
+        Err(PlatformError::Unsupported(_))
+    ));
 
     // MockPlatformBackend argument validation
     let mock = MockPlatformBackend::uniwill_default();
@@ -656,7 +672,7 @@ fn platform_default_trait_methods_and_mock_deadman_validation_edges() {
     assert!(mock.heartbeat_deadman().is_ok());
     assert_eq!(mock.mock_heartbeat_count(), 0);
     assert!(matches!(
-        mock.heartbeat_deadman_with_proof(ThermalCycleProof::issue(1, 1).expect("proof")),
+        mock.heartbeat_deadman_with_proof(verified_proof(1, 1).expect("proof")),
         Err(PlatformError::InvalidArgument(_))
     ));
 
@@ -667,17 +683,17 @@ fn platform_default_trait_methods_and_mock_deadman_validation_edges() {
     assert_eq!(mock.mock_heartbeat_count(), 1);
 
     // Mismatched owner_generation rejected
-    let wrong_gen = ThermalCycleProof::issue(active_gen + 99, 1).expect("wrong gen proof");
+    let wrong_gen = verified_proof(active_gen + 99, 1).expect("wrong gen proof");
     assert!(matches!(
         mock.heartbeat_deadman_with_proof(wrong_gen),
         Err(PlatformError::InvalidArgument(_))
     ));
 
     // Valid proof accepted; replay of same cycle_seq rejected
-    let p1 = ThermalCycleProof::issue(active_gen, 5).expect("p1");
+    let p1 = verified_proof(active_gen, 5).expect("p1");
     assert!(mock.heartbeat_deadman_with_proof(p1).is_ok());
     assert_eq!(mock.deadman_last_proof_cycle_seq(), 5);
-    let replay = ThermalCycleProof::issue(active_gen, 5).expect("replay");
+    let replay = verified_proof(active_gen, 5).expect("replay");
     assert!(matches!(
         mock.heartbeat_deadman_with_proof(replay),
         Err(PlatformError::InvalidArgument(_))
@@ -685,7 +701,7 @@ fn platform_default_trait_methods_and_mock_deadman_validation_edges() {
 
     // Write failure during heartbeat_deadman_with_proof revokes lease
     mock.set_fail_writes(true);
-    let p2 = ThermalCycleProof::issue(active_gen, 6).expect("p2");
+    let p2 = verified_proof(active_gen, 6).expect("p2");
     assert!(matches!(
         mock.heartbeat_deadman_with_proof(p2),
         Err(PlatformError::Unavailable)

@@ -173,6 +173,9 @@ impl LifecycleCoordinator {
     pub fn set_resume_safety_check(&self, check: ResumeSafetyCheck) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.resume_safety_check = Some(check);
+        if check == ResumeSafetyCheck::SafetyPending {
+            inner.resume_preconditions_verified = None;
+        }
     }
 
     /// Returns the most recently verified C02 [`ResumePreconditions`] for the current resume
@@ -495,6 +498,7 @@ impl LifecycleCoordinator {
             inner.phase = LifecycleState::Suspending;
             inner.p0_in_flight = true;
             inner.p0_report = None;
+            inner.resume_safety_check = None;
             inner.resume_preconditions_verified = None;
             let _ = self.arbiter.engage_p0_fence(OwnershipState::Revoking(0));
             let (own, epoch) = self.arbiter.ownership_and_epoch();
@@ -537,6 +541,7 @@ impl LifecycleCoordinator {
             });
         }
         inner.phase = LifecycleState::Resuming;
+        inner.resume_safety_check = None;
         inner.resume_preconditions_verified = None;
         let (own, epoch) = self.arbiter.ownership_and_epoch();
         self.publish_state_locked(LifecycleState::Resuming, own, epoch, None, None);
@@ -733,7 +738,7 @@ impl LifecycleCoordinator {
         let res = self.arbiter.execute_lifecycle_handoff(
             HardwareDomain::Ec,
             self.p0_timeout,
-            move |_token| {
+            move |token| {
                 let mut report = P0TriadReport {
                     pwup_ok: false,
                     mode_enable_ok: false,
@@ -741,15 +746,33 @@ impl LifecycleCoordinator {
                     ec_poisoned: false,
                     errors: Vec::new(),
                 };
+                if token.is_cancelled() {
+                    report
+                        .errors
+                        .push("set_pwup: cancelled by fencing token".to_string());
+                    return report;
+                }
                 match catch_unwind(AssertUnwindSafe(|| hw.set_pwup(false, 0))) {
                     Ok(Ok(())) => report.pwup_ok = true,
                     Ok(Err(e)) => report.errors.push(format!("set_pwup: {e}")),
                     Err(_) => report.errors.push("set_pwup: panicked".to_string()),
                 }
+                if token.is_cancelled() {
+                    report
+                        .errors
+                        .push("set_mode_enable: cancelled by fencing token".to_string());
+                    return report;
+                }
                 match catch_unwind(AssertUnwindSafe(|| hw.set_mode_enable(false))) {
                     Ok(Ok(())) => report.mode_enable_ok = true,
                     Ok(Err(e)) => report.errors.push(format!("set_mode_enable: {e}")),
                     Err(_) => report.errors.push("set_mode_enable: panicked".to_string()),
+                }
+                if token.is_cancelled() {
+                    report
+                        .errors
+                        .push("set_fans_auto: cancelled by fencing token".to_string());
+                    return report;
                 }
                 match catch_unwind(AssertUnwindSafe(|| hw.set_fans_auto())) {
                     Ok(Ok(())) => report.fans_auto_ok = true,

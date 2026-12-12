@@ -11,7 +11,7 @@ use crate::cooling::ThermalSafetyPolicy;
 use crate::execution::{
     compute_tx_outcome, JournalEntry, OpId, ResourceKey, ResourceValue, TxOutcome, WriteState,
 };
-use crate::fan::{FanCurve, FanPoint, PumpPoint, PumpVoltage};
+use crate::fan::{FanCurve, FanPoint, PumpPoint, PumpVoltage, SafePumpVoltage};
 
 /// Pure topological rank for `WriteState` proving strict DAG acyclicity.
 const fn write_state_rank(s: WriteState) -> u8 {
@@ -48,29 +48,45 @@ fn verify_write_state_dag_and_outcome_unknown_never_rolled_back() {
         assert!(write_state_rank(s1) < write_state_rank(s2));
     }
 
+    let entry1 = JournalEntry {
+        op_id: OpId(1),
+        resource: ResourceKey::new("fan_duty_0"),
+        expected_resource_rev: 1,
+        baseline_value: ResourceValue::U64(30),
+        target_value: ResourceValue::U64(70),
+        state: s1,
+    };
+    let entry2 = JournalEntry {
+        op_id: OpId(2),
+        resource: ResourceKey::new("fan_duty_1"),
+        expected_resource_rev: 1,
+        baseline_value: ResourceValue::U64(30),
+        target_value: ResourceValue::U64(70),
+        state: s2,
+    };
+    let outcome = compute_tx_outcome(&[entry1, entry2]);
+
     if !s1.allows_rolled_back_outcome() || !s2.allows_rolled_back_outcome() {
-        let entry1 = JournalEntry {
-            op_id: OpId(1),
-            resource: ResourceKey::new("fan_duty_0"),
-            expected_resource_rev: 1,
-            baseline_value: ResourceValue::U64(30),
-            target_value: ResourceValue::U64(70),
-            state: s1,
-        };
-        let entry2 = JournalEntry {
-            op_id: OpId(2),
-            resource: ResourceKey::new("fan_duty_1"),
-            expected_resource_rev: 1,
-            baseline_value: ResourceValue::U64(30),
-            target_value: ResourceValue::U64(70),
-            state: s2,
-        };
-        assert_ne!(compute_tx_outcome(&[entry1, entry2]), TxOutcome::RolledBack);
+        assert_ne!(outcome, TxOutcome::RolledBack);
+    }
+    if (s1 == WriteState::Superseded || s2 == WriteState::Superseded)
+        && s1 != WriteState::Compensated
+        && s2 != WriteState::Compensated
+    {
+        assert_ne!(outcome, TxOutcome::RolledBack);
+        if s1.allows_rolled_back_outcome() && s2.allows_rolled_back_outcome() {
+            assert_eq!(outcome, TxOutcome::PartiallyApplied);
+        }
+    }
+    if s1 == WriteState::NotStarted && s2 == WriteState::NotStarted {
+        assert_eq!(outcome, TxOutcome::Unknown);
     }
 }
 
-/// Proves that `PumpVoltage::V12` (hardware code `1`, curve level `4`) is unconditionally
-/// rejected by `PumpVoltage::from_discrete_code` and `PumpPoint::validate`.
+/// Proves that `PumpVoltage::V12` (hardware code `0x01` / discrete code `1`, curve level `>= 4`)
+/// is unconditionally rejected by `PumpVoltage::{from_discrete_code, from_hw_code}`,
+/// `SafePumpVoltage::{from_discrete_code, from_hw_code}`, and `PumpPoint::validate` across all
+/// `i32` temperatures.
 #[kani::proof]
 #[allow(deprecated)]
 fn verify_pump_voltage_v12_always_rejected() {
@@ -83,10 +99,28 @@ fn verify_pump_voltage_v12_always_rejected() {
         assert_ne!(v, PumpVoltage::V12);
     }
 
-    let temp: u8 = kani::any();
+    let hw_code: u8 = kani::any();
+    let hw_res = PumpVoltage::from_hw_code(hw_code);
+    if hw_code == 0x01 {
+        assert!(hw_res.is_err());
+    }
+    if let Ok(v) = hw_res {
+        assert_ne!(v, PumpVoltage::V12);
+    }
+
+    let safe_res = SafePumpVoltage::from_discrete_code(code);
+    if code == 1 {
+        assert!(safe_res.is_err());
+    }
+    let safe_hw_res = SafePumpVoltage::from_hw_code(hw_code);
+    if hw_code == 0x01 {
+        assert!(safe_hw_res.is_err());
+    }
+
+    let temp: i32 = kani::any();
     let level: u8 = kani::any();
-    let point_res = PumpPoint::new(i32::from(temp), level).validate();
-    if level == 4 {
+    let point_res = PumpPoint::new(temp, level).validate();
+    if level >= 4 || !(-20..=150).contains(&temp) {
         assert!(point_res.is_err());
     }
 }
@@ -127,11 +161,35 @@ fn verify_boot_timestamp_reboot_fail_closed() {
     assert!(deadline.is_expired_relative_to(now));
 }
 
-/// Proves that `ThermalSafetyPolicy` enforces critical (`>= 80%`) and emergency (`== 100%`)
-/// override floors for independent `raw_temp_c` and `effective_temp_c` across `-20..=150 C`.
+/// Proves that `ThermalSafetyPolicy::new` clamps arbitrary parameters to safe bounds and enforces
+/// critical and emergency override floors for independent `raw_temp_c` and `effective_temp_c`
+/// across `-20..=150 C`.
 #[kani::proof]
 fn verify_thermal_safety_policy_emergency_floor() {
-    let policy = ThermalSafetyPolicy::default();
+    let critical_temp_c: i32 = kani::any();
+    let emergency_temp_c: i32 = kani::any();
+    let critical_min_speed_percent: u8 = kani::any();
+    let emergency_min_speed_percent: u8 = kani::any();
+    let hysteresis_deg: i32 = kani::any();
+    let policy = ThermalSafetyPolicy::new(
+        critical_temp_c,
+        emergency_temp_c,
+        critical_min_speed_percent,
+        emergency_min_speed_percent,
+        hysteresis_deg,
+    );
+
+    assert!((40..=95).contains(&policy.critical_temp_c));
+    assert!(policy.emergency_temp_c > policy.critical_temp_c && policy.emergency_temp_c <= 105);
+    assert!((ThermalSafetyPolicy::MIN_CRITICAL_SPEED_PERCENT..=100)
+        .contains(&policy.critical_min_speed_percent));
+    assert!(
+        policy.emergency_min_speed_percent >= ThermalSafetyPolicy::MIN_EMERGENCY_SPEED_PERCENT
+            && policy.emergency_min_speed_percent >= policy.critical_min_speed_percent
+            && policy.emergency_min_speed_percent <= 100
+    );
+    assert!((0..=10).contains(&policy.hysteresis_deg));
+
     let raw_temp_c: i32 = kani::any();
     let effective_temp_c: i32 = kani::any();
     kani::assume((-20..=150).contains(&raw_temp_c));
@@ -142,11 +200,12 @@ fn verify_thermal_safety_policy_emergency_floor() {
     let effective =
         policy.apply_emergency_floor(raw_temp_c, effective_temp_c, i32::from(requested));
     assert!(effective >= i32::from(requested));
+    assert!(effective <= 100);
     let worst_temp_c = raw_temp_c.max(effective_temp_c);
     if worst_temp_c >= policy.critical_temp_c {
         assert!(effective >= i32::from(policy.critical_min_speed_percent));
     }
     if worst_temp_c >= policy.emergency_temp_c {
-        assert_eq!(effective, i32::from(policy.emergency_min_speed_percent));
+        assert!(effective >= i32::from(policy.emergency_min_speed_percent));
     }
 }

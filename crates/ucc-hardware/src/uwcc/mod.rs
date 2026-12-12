@@ -3160,13 +3160,13 @@ impl PlatformBackend for UwccBackend {
             return Ok(());
         }
         let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
-        if !lease.claimed {
+        if !lease.claimed || lease.owner_generation == 0 {
             return Ok(());
         }
         if lease.next_seq == u64::MAX {
             lease.claimed = false;
             self.deadman_claimed.store(false, Ordering::Release);
-            return Ok(());
+            return Err(PlatformError::Unavailable);
         }
         match self
             .transport
@@ -3724,5 +3724,48 @@ mod tests {
         assert!(backend.deadman_claimed.load(Ordering::Acquire));
         assert_eq!(backend.current_deadman_gen(), Some(3));
         assert_eq!(transport.inner.get_reg(uwcc_ec_reg::TCC_OFFSET_C), Some(12));
+    }
+
+    #[test]
+    fn heartbeat_deadman_seq_overflow_returns_unavailable_and_zero_gen_is_noop() {
+        let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+
+        // Case 1: claimed lease with owner_generation == 0 is treated as unclaimed (consistent
+        // with heartbeat_deadman_with_proof) and returns Ok(()) without sending a heartbeat.
+        {
+            let mut lease = backend.deadman_lease.lock().unwrap();
+            lease.claimed = true;
+            lease.owner_generation = 0;
+            lease.next_seq = 1;
+            backend.deadman_claimed.store(true, Ordering::Release);
+        }
+        assert!(backend.heartbeat_deadman().is_ok());
+        assert_eq!(backend.deadman_lease.lock().unwrap().next_seq, 1);
+
+        // Case 2: claimed lease at u64::MAX drops the lease and returns Err(PlatformError::Unavailable).
+        {
+            let mut lease = backend.deadman_lease.lock().unwrap();
+            lease.claimed = true;
+            lease.owner_generation = 7;
+            lease.next_seq = u64::MAX;
+            backend.deadman_claimed.store(true, Ordering::Release);
+        }
+        let err = backend
+            .heartbeat_deadman()
+            .expect_err("u64::MAX sequence must return Unavailable");
+        assert!(
+            matches!(err, PlatformError::Unavailable),
+            "expected PlatformError::Unavailable, got {err:?}"
+        );
+        assert!(
+            !backend.deadman_claimed.load(Ordering::Acquire),
+            "deadman_claimed must be cleared on sequence exhaustion"
+        );
+        assert!(
+            !backend.deadman_lease.lock().unwrap().claimed,
+            "lease.claimed must be cleared on sequence exhaustion"
+        );
+        assert_eq!(backend.current_deadman_gen(), None);
     }
 }

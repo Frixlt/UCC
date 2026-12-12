@@ -12,7 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ucc_contracts::OwnershipState;
 
@@ -385,7 +385,7 @@ impl HardwareArbiter {
         timeout: Duration,
         mut cancelled: impl FnMut() -> bool,
     ) -> bool {
-        let mut remaining = timeout;
+        let deadline = Instant::now() + timeout;
         loop {
             if cancelled()
                 || self.fence.shutting_down.load(Ordering::SeqCst)
@@ -425,12 +425,14 @@ impl HardwareArbiter {
             if all_idle {
                 return true;
             }
-            if remaining.is_zero() {
+            let now = Instant::now();
+            if now >= deadline {
                 return false;
             }
-            let step = remaining.min(Duration::from_millis(1));
+            let step = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(1));
             std::thread::sleep(step);
-            remaining = remaining.saturating_sub(step);
         }
     }
 

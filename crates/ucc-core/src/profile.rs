@@ -685,11 +685,10 @@ impl Serialize for UccProfile {
     where
         S: serde::Serializer,
     {
-        let selected_keyboard_profile = if !self.keyboard.keyboard_profile_id.is_empty() {
-            Some(self.keyboard.keyboard_profile_id.as_str())
-        } else {
-            self.selected_keyboard_profile.as_deref()
-        };
+        let selected_keyboard_profile = self
+            .selected_keyboard_profile
+            .as_deref()
+            .filter(|s| !s.is_empty());
         let wire = UccProfileWireRef {
             id: &self.id,
             name: &self.name,

@@ -12,6 +12,8 @@
 //!    BEFORE touching hardware, skipping I/O when `cur_active == temp_id` and performing
 //!    exactly 1 `apply_temp_profile` write when `cur_active != temp_id` (`F-12`, `R5-2`).
 
+use std::sync::atomic::Ordering;
+
 use serde_json::{json, Value};
 use ucc_contracts::{
     ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, AuthContext, CallerPrincipal,
@@ -23,6 +25,7 @@ use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
     effective_temp_or_base, fan_profiles_json_from_lease, journal_recovery_blocked_error,
     lease_temp_profile_id, map_lease_error, temp_fan_lease_key, unbound_hw_error,
+    DEGRADED_TEMP_PROFILE,
 };
 use crate::lease::{LeaseError, LeaseManager, LeaseSnapshot};
 
@@ -133,6 +136,8 @@ impl ActionExecutor {
                 if matches_target {
                     st.desired.revisions.profile_gen =
                         st.desired.revisions.profile_gen.saturating_add(1);
+                    self.degraded_resources
+                        .fetch_and(!DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
                     self.maybe_mark_converged(st, false);
                     committed_profile = true;
                 }

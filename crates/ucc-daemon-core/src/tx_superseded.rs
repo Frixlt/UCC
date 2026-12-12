@@ -30,24 +30,48 @@ impl ProfileTxEngine {
         has_hw_steps: bool,
         journal_write_degraded: bool,
     ) {
+        self.record_unresolved_resources_filtered(
+            tx_id,
+            entries,
+            has_hw_steps,
+            journal_write_degraded,
+            true,
+            |_| false,
+        );
+    }
+
+    pub(super) fn record_unresolved_resources_filtered<F>(
+        &self,
+        tx_id: u64,
+        entries: &[JournalEntry],
+        has_hw_steps: bool,
+        journal_write_degraded: bool,
+        allow_barrier_sentinel: bool,
+        exclude_entry: F,
+    ) where
+        F: Fn(usize) -> bool,
+    {
         let mut guard = self
             .unresolved_resources
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut inserted_any = false;
-        for e in entries {
+        for (idx, e) in entries.iter().enumerate() {
             if e.resource.0 != "__tx_persisted__"
                 && (journal_write_degraded
-                    || !matches!(
-                        e.state,
-                        WriteState::ConfirmedNotApplied | WriteState::Compensated
-                    ))
+                    || (!exclude_entry(idx)
+                        && !matches!(
+                            e.state,
+                            WriteState::NotStarted
+                                | WriteState::ConfirmedNotApplied
+                                | WriteState::Compensated
+                        )))
             {
                 guard.insert(e.resource.0.clone());
                 inserted_any = true;
             }
         }
-        if has_hw_steps && !inserted_any {
+        if has_hw_steps && !inserted_any && (journal_write_degraded || allow_barrier_sentinel) {
             guard.insert(format!("__tx_barrier_unclosed__:{tx_id}"));
         }
     }
@@ -285,11 +309,13 @@ impl ProfileTxEngine {
         };
         let mode_reapply_pending = any_mutated || any_comp_unknown || outcome == TxOutcome::Unknown;
         if mode_reapply_pending || journal_write_degraded {
-            self.record_unresolved_resources_checked(
+            self.record_unresolved_resources_filtered(
                 tx_id,
                 &entries,
                 !entries.is_empty(),
                 journal_write_degraded,
+                true,
+                |idx| entries[idx].state == WriteState::Superseded,
             );
         }
         let mut effective_dur_unknown = journal_write_degraded;
@@ -367,8 +393,18 @@ impl ProfileTxEngine {
         let mut reconcile_indices: Vec<usize> = Vec::new();
         let mut superseded_indices: Vec<usize> = Vec::new();
         let mut superseded_batch: Vec<JournalEntry> = Vec::new();
+        let mut unmutated_or_reconciled = vec![false; entries.len()];
 
         for (idx, entry) in entries.iter().enumerate() {
+            if matches!(
+                entry.state,
+                WriteState::NotStarted
+                    | WriteState::ConfirmedNotApplied
+                    | WriteState::Compensated
+                    | WriteState::Superseded
+            ) {
+                unmutated_or_reconciled[idx] = true;
+            }
             if matches!(
                 entry.state,
                 WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
@@ -456,11 +492,13 @@ impl ProfileTxEngine {
             || prior_uncompensated_superseded
             || outcome == TxOutcome::Unknown;
         if mode_reapply_pending || journal_write_degraded {
-            self.record_unresolved_resources_checked(
+            self.record_unresolved_resources_filtered(
                 tx_id,
                 &entries,
                 !steps.is_empty(),
                 journal_write_degraded,
+                outcome == TxOutcome::Unknown,
+                |idx| unmutated_or_reconciled[idx],
             );
         }
         let mut effective_dur_unknown = journal_write_degraded;

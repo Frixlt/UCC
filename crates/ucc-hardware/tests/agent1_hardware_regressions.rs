@@ -3,12 +3,14 @@
 //! - `UCC-02`: Dead-Man renewal blocked on actuator readback failure, stale sample, or non-Normal policy
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
+use std::time::Duration;
 
 use ucc_core::FanProfile;
 use ucc_hardware::{
-    FanController, MockPlatformBackend, PlatformBackend, PlatformBackendKind, PlatformCapabilities,
-    PlatformError, ThermalCycleProof, ThermalPolicyVerdict, DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+    spawn_fan_worker, FanController, FanWorkerConfig, MockPlatformBackend, PlatformBackend,
+    PlatformBackendKind, PlatformCapabilities, PlatformError, ThermalCycleEvidence,
+    ThermalCycleProof, ThermalPolicyVerdict, DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
 };
 
 struct ReadbackFaultBackend {
@@ -210,4 +212,397 @@ fn ucc_02_deadman_renewal_blocked_on_readback_failure_stale_sample_and_emergency
         1,
         "UCC-02: fresh Normal verified cycle must renew dead-man lease exactly once"
     );
+}
+
+fn verified_proof(owner_generation: u64, cycle_seq: u64) -> Option<ThermalCycleProof> {
+    ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation,
+        cycle_seq,
+        sample_age_ms: 0,
+        max_sample_age_ms: DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+        policy: ThermalPolicyVerdict::Normal,
+        actuator_readback_verified: true,
+        sensor_fresh: true,
+    })
+}
+
+// ============================================================================
+// F5-2 & F5-3: Default PlatformBackend::heartbeat_deadman_with_proof fails closed
+//              without delegating to heartbeat_deadman(), and ThermalCycleProof::issue_verified
+//              is the sole constructor enforcing all ThermalCycleEvidence invariants.
+// ============================================================================
+struct DefaultProofBackend {
+    plain_heartbeats: AtomicUsize,
+}
+
+impl PlatformBackend for DefaultProofBackend {
+    fn kind(&self) -> PlatformBackendKind {
+        PlatformBackendKind::Mock
+    }
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities::default()
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn read_fan_temp(&self, _fan_index: usize) -> Result<i32, PlatformError> {
+        Ok(50)
+    }
+    fn read_fan_speed_percent(&self, _fan_index: usize) -> Result<u8, PlatformError> {
+        Ok(40)
+    }
+    fn set_fan_speed_percent(&self, _fan_index: usize, _percent: u8) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn set_fans_auto(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn read_tdp(&self, _idx: usize) -> Result<i32, PlatformError> {
+        Err(PlatformError::Unsupported("tdp"))
+    }
+    fn read_tdp_limits(&self, _idx: usize) -> Result<(i32, i32), PlatformError> {
+        Err(PlatformError::Unsupported("tdp"))
+    }
+    fn set_tdp(&self, _idx: usize, _watts: i32) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("tdp"))
+    }
+    fn set_perf_profile(&self, _profile: i32) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn set_mode_enable(&self, _enable: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn set_mode(&self, _mode: i32) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
+        self.plain_heartbeats.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn f5_default_heartbeat_deadman_with_proof_fails_closed_without_delegating() {
+    let backend = DefaultProofBackend {
+        plain_heartbeats: AtomicUsize::new(0),
+    };
+    let proof = verified_proof(1, 1).expect("valid verified proof");
+    let res = backend.heartbeat_deadman_with_proof(proof);
+    assert!(
+        matches!(
+            res,
+            Err(PlatformError::Unsupported(
+                "Proof-gated dead-man heartbeat unsupported"
+            ))
+        ),
+        "default heartbeat_deadman_with_proof must fail closed with Unsupported, got: {res:?}"
+    );
+    assert_eq!(
+        backend.plain_heartbeats.load(Ordering::SeqCst),
+        0,
+        "default heartbeat_deadman_with_proof must never delegate to heartbeat_deadman()"
+    );
+
+    // Also verify issue_verified rejects any violated ThermalCycleEvidence invariant.
+    assert!(verified_proof(0, 1).is_none());
+    assert!(verified_proof(1, 0).is_none());
+    assert!(ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation: 1,
+        cycle_seq: 1,
+        sample_age_ms: DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS + 1,
+        max_sample_age_ms: DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+        policy: ThermalPolicyVerdict::Normal,
+        actuator_readback_verified: true,
+        sensor_fresh: true,
+    })
+    .is_none());
+    assert!(ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation: 1,
+        cycle_seq: 1,
+        sample_age_ms: 0,
+        max_sample_age_ms: 0,
+        policy: ThermalPolicyVerdict::Normal,
+        actuator_readback_verified: true,
+        sensor_fresh: true,
+    })
+    .is_none());
+    assert!(ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation: 1,
+        cycle_seq: 1,
+        sample_age_ms: 0,
+        max_sample_age_ms: DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+        policy: ThermalPolicyVerdict::Normal,
+        actuator_readback_verified: false,
+        sensor_fresh: true,
+    })
+    .is_none());
+    assert!(ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation: 1,
+        cycle_seq: 1,
+        sample_age_ms: 0,
+        max_sample_age_ms: DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+        policy: ThermalPolicyVerdict::Normal,
+        actuator_readback_verified: true,
+        sensor_fresh: false,
+    })
+    .is_none());
+    assert!(ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation: 1,
+        cycle_seq: 1,
+        sample_age_ms: 0,
+        max_sample_age_ms: DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+        policy: ThermalPolicyVerdict::Emergency,
+        actuator_readback_verified: true,
+        sensor_fresh: true,
+    })
+    .is_none());
+}
+
+// ============================================================================
+// F5-4: Drop for FanWorkerHandle spawns direct fallback OS thread during Tokio
+//       runtime teardown so set_fans_auto() runs reliably without spawn_blocking.
+// ============================================================================
+struct DropThreadSpyBackend {
+    inner: MockPlatformBackend,
+    auto_calls: AtomicUsize,
+    drop_thread_called: AtomicBool,
+}
+
+impl DropThreadSpyBackend {
+    fn new() -> Self {
+        let inner = MockPlatformBackend::uniwill_default();
+        inner.set_fan_temp(0, 60);
+        inner.set_fan_temp(1, 55);
+        Self {
+            inner,
+            auto_calls: AtomicUsize::new(0),
+            drop_thread_called: AtomicBool::new(false),
+        }
+    }
+}
+
+impl PlatformBackend for DropThreadSpyBackend {
+    fn kind(&self) -> PlatformBackendKind {
+        self.inner.kind()
+    }
+    fn capabilities(&self) -> PlatformCapabilities {
+        self.inner.capabilities()
+    }
+    fn is_available(&self) -> bool {
+        self.inner.is_available()
+    }
+    fn read_fan_temp(&self, fan_index: usize) -> Result<i32, PlatformError> {
+        self.inner.read_fan_temp(fan_index)
+    }
+    fn read_fan_speed_percent(&self, fan_index: usize) -> Result<u8, PlatformError> {
+        self.inner.read_fan_speed_percent(fan_index)
+    }
+    fn set_fan_speed_percent(&self, fan_index: usize, percent: u8) -> Result<(), PlatformError> {
+        self.inner.set_fan_speed_percent(fan_index, percent)
+    }
+    fn set_fans_auto(&self) -> Result<(), PlatformError> {
+        if std::thread::current().name() == Some("ucc-fan-drop-auto") {
+            self.drop_thread_called.store(true, Ordering::SeqCst);
+        }
+        self.auto_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.set_fans_auto()
+    }
+    fn read_tdp(&self, idx: usize) -> Result<i32, PlatformError> {
+        self.inner.read_tdp(idx)
+    }
+    fn read_tdp_limits(&self, idx: usize) -> Result<(i32, i32), PlatformError> {
+        self.inner.read_tdp_limits(idx)
+    }
+    fn set_tdp(&self, idx: usize, watts: i32) -> Result<(), PlatformError> {
+        self.inner.set_tdp(idx, watts)
+    }
+    fn set_perf_profile(&self, profile: i32) -> Result<(), PlatformError> {
+        self.inner.set_perf_profile(profile)
+    }
+    fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+        self.inner.set_mode_enable(enable)
+    }
+    fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+        self.inner.set_mode(mode)
+    }
+}
+
+#[test]
+fn f5_fan_worker_drop_during_tokio_teardown_runs_set_fans_auto_on_os_thread() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime");
+
+    // 1. Dropping FanWorkerHandle inside a Tokio runtime spawns `ucc-fan-drop-auto` directly
+    //    (never delegating to `handle.spawn_blocking`).
+    let in_rt_backend = Arc::new(DropThreadSpyBackend::new());
+    rt.block_on(async {
+        let worker = spawn_fan_worker(
+            Arc::clone(&in_rt_backend) as _,
+            FanWorkerConfig {
+                profile: test_profile(),
+                fan_control_enabled: true,
+                same_speed: false,
+                temporary_curves: None,
+            },
+            Duration::from_millis(15),
+        );
+        for _ in 0..200 {
+            if worker.latest_snapshot().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            worker.latest_snapshot().is_some(),
+            "fan worker must complete at least one tick before drop"
+        );
+        in_rt_backend.auto_calls.store(0, Ordering::SeqCst);
+        in_rt_backend
+            .drop_thread_called
+            .store(false, Ordering::SeqCst);
+
+        drop(worker);
+
+        for _ in 0..200 {
+            if in_rt_backend.drop_thread_called.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            in_rt_backend.drop_thread_called.load(Ordering::SeqCst),
+            "Drop for FanWorkerHandle inside Tokio must spawn ucc-fan-drop-auto OS thread directly"
+        );
+        assert!(in_rt_backend.auto_calls.load(Ordering::SeqCst) >= 1);
+    });
+
+    // 2. Dropping FanWorkerHandle owned by a pending task during Tokio runtime teardown
+    //    reliably executes set_fans_auto() even while the runtime is shutting down.
+    let teardown_backend = Arc::new(DropThreadSpyBackend::new());
+    rt.block_on(async {
+        let worker = spawn_fan_worker(
+            Arc::clone(&teardown_backend) as _,
+            FanWorkerConfig {
+                profile: test_profile(),
+                fan_control_enabled: true,
+                same_speed: false,
+                temporary_curves: None,
+            },
+            Duration::from_millis(15),
+        );
+        for _ in 0..200 {
+            if worker.latest_snapshot().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            worker.latest_snapshot().is_some(),
+            "fan worker must complete at least one tick before runtime teardown"
+        );
+        teardown_backend.auto_calls.store(0, Ordering::SeqCst);
+
+        let task_started = Arc::new(AtomicBool::new(false));
+        let task_started_clone = Arc::clone(&task_started);
+        tokio::spawn(async move {
+            let _keep_alive = worker;
+            task_started_clone.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        });
+        for _ in 0..100 {
+            if task_started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            task_started.load(Ordering::SeqCst),
+            "holder task must be polled so it owns FanWorkerHandle at teardown"
+        );
+    });
+
+    rt.shutdown_timeout(Duration::from_secs(2));
+
+    for _ in 0..200 {
+        if teardown_backend.auto_calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        teardown_backend.auto_calls.load(Ordering::SeqCst) >= 1,
+        "set_fans_auto() must execute during Tokio runtime teardown"
+    );
+}
+
+// ============================================================================
+// F5-5: MockPlatformBackend::heartbeat_deadman_with_proof uses an atomic CAS
+//       loop so concurrent/replayed proofs cannot race or regress cycle_seq.
+// ============================================================================
+#[test]
+fn f5_mock_heartbeat_deadman_with_proof_atomic_cas_blocks_concurrent_replay_and_regression() {
+    // Part A: Concurrent replay of the exact same cycle_seq allows at most one winner.
+    let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    mock.set_mock_deadman_lease_claimed(true);
+    let active_gen = mock.deadman_owner_generation().expect("claimed generation");
+
+    const THREADS: usize = 16;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+        let m = Arc::clone(&mock);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let proof = verified_proof(active_gen, 42).expect("valid proof");
+            b.wait();
+            m.heartbeat_deadman_with_proof(proof)
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    for h in handles {
+        match h.join().expect("worker thread") {
+            Ok(()) => ok_count += 1,
+            Err(PlatformError::InvalidArgument(_)) => err_count += 1,
+            Err(other) => panic!("unexpected error from concurrent replay: {other:?}"),
+        }
+    }
+    assert_eq!(ok_count, 1, "exactly one thread may consume cycle_seq=42");
+    assert_eq!(err_count, THREADS - 1);
+    assert_eq!(mock.mock_heartbeat_count(), 1);
+    assert_eq!(mock.deadman_last_proof_cycle_seq(), 42);
+
+    // Part B: Concurrent distinct sequence numbers never regress last_proof_cycle_seq.
+    let barrier2 = Arc::new(Barrier::new(THREADS));
+    let mut handles2 = Vec::with_capacity(THREADS);
+    for idx in 0..THREADS {
+        let m = Arc::clone(&mock);
+        let b = Arc::clone(&barrier2);
+        // Launch in descending order to maximize out-of-order contention.
+        let seq = 100 + (THREADS - idx) as u64;
+        handles2.push(std::thread::spawn(move || {
+            let proof = verified_proof(active_gen, seq).expect("valid proof");
+            b.wait();
+            m.heartbeat_deadman_with_proof(proof)
+        }));
+    }
+
+    let mut ok2 = 0usize;
+    for h in handles2 {
+        match h.join().expect("worker thread") {
+            Ok(()) => ok2 += 1,
+            Err(PlatformError::InvalidArgument(_)) => {}
+            Err(other) => panic!("unexpected error from concurrent distinct seqs: {other:?}"),
+        }
+    }
+    assert!(ok2 >= 1);
+    assert_eq!(
+        mock.deadman_last_proof_cycle_seq(),
+        100 + THREADS as u64,
+        "last_proof_cycle_seq must converge to the highest sequence without regressing"
+    );
+    assert_eq!(mock.mock_heartbeat_count(), 1 + ok2 as u64);
 }

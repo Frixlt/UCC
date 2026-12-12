@@ -483,7 +483,9 @@ impl TxJournal {
                         e.resource.0 != "__tx_persisted__"
                             && !matches!(
                                 e.state,
-                                WriteState::ConfirmedNotApplied | WriteState::Compensated
+                                WriteState::NotStarted
+                                    | WriteState::ConfirmedNotApplied
+                                    | WriteState::Compensated
                             )
                     })
                     .map(|e| e.resource.0.clone())

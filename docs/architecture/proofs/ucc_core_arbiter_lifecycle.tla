@@ -181,11 +181,13 @@ ClaimOwnership ==
           running_epoch, p0_pending, handoff_slot, q_p0, q_non_p0, enqueued_total
        >>
 
-\* ReleaseOwnership (arbiter.rs:release_ownership): transitions ownership to Free or Fenced.
+\* ReleaseOwnership (arbiter.rs:release_ownership, UCC-01): transitions ownership to Free or Fenced.
+\* Forces Fenced + p0_latch' = TRUE if ANY domain is poisoned or shutting_down with an in-flight worker.
 ReleaseOwnership(target) ==
     /\ target \in {"Free", "Fenced"}
     /\ ownership \in {"Free", "Claimed", "Revoking", "Fenced"}
-    /\ IF poisoned["Ec"] THEN
+    /\ IF (\E d \in Domains : poisoned[d])
+          \/ (shutting_down /\ \E d \in Domains : in_flight[d]) THEN
           /\ ownership' = "Fenced"
           /\ p0_latch' = TRUE
        ELSE IF target = "Free" THEN
@@ -407,5 +409,14 @@ InvP0PendingAccounting ==
 
 \* Epoch Monotonicity (ABA resistance) as an action property:
 PropMonotonicEpoch == [][epoch' >= epoch]_vars
+
+\* Fail-Closed Release (UCC-01): no transition may release ownership to Free while any domain
+\* is poisoned or while shutting_down with an in-flight/unretired worker.
+PropReleaseFailClosed ==
+    [][
+        (ownership' = "Free" /\ ownership # "Free") =>
+            ~((\E d \in Domains : poisoned[d])
+              \/ (shutting_down /\ \E d \in Domains : in_flight[d]))
+    ]_vars
 
 ====

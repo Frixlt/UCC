@@ -367,3 +367,154 @@ fn w16_11_fan_point_serde_rejects_speed_over_100_and_slice_clamps() {
     assert_eq!(FanCurve::get_speed_for_temp_slice(&raw, 60), 100);
     assert_eq!(FanCurve::get_speed_for_temp_slice(&raw, 90), 100);
 }
+
+#[test]
+fn r1_f1_selected_keyboard_profile_serialize_precedence_no_data_loss() {
+    use ucc_core::LegacyProfileDto;
+
+    // 1. Updating selected_keyboard_profile after deserialization must not be overwritten
+    //    by stale keyboard.keyboard_profile_id during serialization.
+    let mut profile: UccProfile = serde_json::from_str(
+        r#"{"id":"kbd-p1","name":"Keyboard P1","selectedKeyboardProfile":"kb-initial"}"#,
+    )
+    .expect("deserialize profile with selectedKeyboardProfile");
+    assert_eq!(
+        profile.selected_keyboard_profile.as_deref(),
+        Some("kb-initial")
+    );
+    assert_eq!(profile.keyboard.keyboard_profile_id, "kb-initial");
+
+    profile.selected_keyboard_profile = Some("kb-updated".to_string());
+    let serialized = serde_json::to_value(&profile).expect("serialize updated profile");
+    assert_eq!(serialized["selectedKeyboardProfile"], "kb-updated");
+    let roundtripped: UccProfile =
+        serde_json::from_value(serialized).expect("re-deserialize updated profile");
+    assert_eq!(
+        roundtripped.selected_keyboard_profile.as_deref(),
+        Some("kb-updated")
+    );
+    assert_eq!(roundtripped.keyboard.keyboard_profile_id, "kb-updated");
+
+    // LegacyProfileDto serialization paths must match the same precedence.
+    let dto_json = LegacyProfileDto::to_json(&profile).expect("LegacyProfileDto::to_json");
+    let dto_val: serde_json::Value =
+        serde_json::from_str(&dto_json).expect("parse LegacyProfileDto JSON");
+    assert_eq!(dto_val["selectedKeyboardProfile"], "kb-updated");
+    let owned_dto = LegacyProfileDto::from_profile(&profile);
+    assert_eq!(
+        owned_dto.selected_keyboard_profile.as_deref(),
+        Some("kb-updated")
+    );
+
+    // 2. Clearing selected_keyboard_profile after deserialization must omit selectedKeyboardProfile.
+    profile.selected_keyboard_profile = None;
+    let cleared = serde_json::to_value(&profile).expect("serialize cleared profile");
+    assert!(
+        cleared.get("selectedKeyboardProfile").is_none(),
+        "clearing selected_keyboard_profile must not re-emit stale keyboard_profile_id"
+    );
+    let cleared_dto = LegacyProfileDto::from_profile(&profile);
+    assert_eq!(cleared_dto.selected_keyboard_profile, None);
+
+    // 3. Profiles with only keyboard.keyboardProfileId round-trip cleanly without synthesizing
+    //    a spurious top-level selectedKeyboardProfile.
+    let nested_only: UccProfile = serde_json::from_str(
+        r#"{"id":"kbd-p2","name":"Keyboard P2","keyboard":{"keyboardProfileId":"kb-nested"}}"#,
+    )
+    .expect("deserialize nested-only keyboard profile");
+    assert_eq!(nested_only.selected_keyboard_profile, None);
+    assert_eq!(nested_only.keyboard.keyboard_profile_id, "kb-nested");
+    let nested_ser = serde_json::to_string(&nested_only).expect("serialize nested-only");
+    let nested_rt: UccProfile =
+        serde_json::from_str(&nested_ser).expect("re-deserialize nested-only");
+    assert_eq!(nested_only, nested_rt);
+}
+
+#[test]
+fn r1_f1_led_settings_deserialize_enforces_validate() {
+    use ucc_core::LedSettings;
+
+    // Valid modes and omitted/null mode deserialize cleanly.
+    for mode in LedSettings::VALID_MODES {
+        let parsed: LedSettings = serde_json::from_value(json!({
+            "brightness": 200,
+            "red": 10,
+            "green": 20,
+            "blue": 30,
+            "mode": mode
+        }))
+        .unwrap_or_else(|e| panic!("valid LED mode '{mode}' must deserialize: {e}"));
+        assert_eq!(parsed.mode.as_deref(), Some(mode));
+    }
+
+    let none_mode: LedSettings = serde_json::from_value(json!({
+        "brightness": 128,
+        "red": 0,
+        "green": 0,
+        "blue": 255,
+        "mode": null
+    }))
+    .expect("null LED mode must deserialize");
+    assert_eq!(none_mode.mode, None);
+
+    // Invalid modes must be rejected at deserialization time.
+    for bad_mode in ["", "NotARealMode", "static", "RAINBOW", "Static\n"] {
+        let res = serde_json::from_value::<LedSettings>(json!({
+            "brightness": 255,
+            "red": 255,
+            "green": 255,
+            "blue": 255,
+            "mode": bad_mode
+        }));
+        assert!(
+            res.is_err(),
+            "invalid LED mode '{bad_mode}' must be rejected during deserialization"
+        );
+    }
+}
+
+#[test]
+fn r1_f1_experimental_settings_deserialize_enforces_validate() {
+    use ucc_core::ExperimentalSettings;
+
+    // Invalid modeButton0x00b0Action must be rejected at deserialization time.
+    for bad_action in ["", "FIRMWARE", "reboot", "emit_key_f15", "firmware\n"] {
+        let res = serde_json::from_value::<ExperimentalSettings>(json!({
+            "modeButton0x00b0Action": bad_action
+        }));
+        assert!(
+            res.is_err(),
+            "invalid modeButton0x00b0Action '{bad_action}' must be rejected during deserialization"
+        );
+    }
+
+    // Invalid hotkeyActions key, invalid action, or 'firmware' on non-mode_button key must fail.
+    for bad_payload in [
+        json!({"hotkeyActions": {"unknown_key": "default"}}),
+        json!({"hotkeyActions": {"fn_f2": "reboot"}}),
+        json!({"hotkeyActions": {"fn_f2": "firmware"}}),
+    ] {
+        let res = serde_json::from_value::<ExperimentalSettings>(bad_payload.clone());
+        assert!(
+            res.is_err(),
+            "invalid hotkeyActions payload {bad_payload} must be rejected during deserialization"
+        );
+    }
+
+    // Valid payloads (including null defaults and forward-compatible extra fields) still deserialize.
+    let valid: ExperimentalSettings = serde_json::from_value(json!({
+        "modeButton0x00b0Action": "cycle_profiles",
+        "hotkeyActions": {
+            "mode_button": "firmware",
+            "fn_f2": "lock_screen"
+        },
+        "futureToggle": true
+    }))
+    .expect("valid ExperimentalSettings with extra field must deserialize");
+    assert_eq!(valid.mode_button_0x00b0_action, "cycle_profiles");
+    assert_eq!(
+        valid.hotkey_actions.get("mode_button").map(String::as_str),
+        Some("firmware")
+    );
+    assert_eq!(valid.extra.get("futureToggle"), Some(&json!(true)));
+}

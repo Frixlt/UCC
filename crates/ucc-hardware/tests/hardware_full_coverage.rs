@@ -30,8 +30,9 @@ use ucc_hardware::nvml::{
 };
 use ucc_hardware::{
     retry_eintr_bounded, uwcc_ec_reg, MockSysfs, MuxBootMode, PlatformBackend, PlatformError,
-    RamFanCurve, ScopedSysfs, SmrwPowerLimits, Sysfs, SysfsRoot, ThermalCycleProof, UwccBackend,
-    UwccInfo, UwccMuxState, UwccSmrw, UwccTransport, UwccWmiEvent, CHASSIS_PROJECT_0X1A,
+    RamFanCurve, ScopedSysfs, SmrwPowerLimits, Sysfs, SysfsRoot, ThermalCycleEvidence,
+    ThermalCycleProof, ThermalPolicyVerdict, UwccBackend, UwccInfo, UwccMuxState, UwccSmrw,
+    UwccTransport, UwccWmiEvent, CHASSIS_PROJECT_0X1A, DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
     UWCC_API_VERSION, UWCC_FLAG_HAS_DEADMAN_TOKEN, UWCC_FLAG_HAS_EC, UWCC_FLAG_HAS_MUX,
     UWCC_FLAG_HAS_PWBT, UWCC_FLAG_HAS_SMRW, UWCC_FLAG_HAS_WMI_EVENTS,
 };
@@ -1073,6 +1074,19 @@ fn sample_ramfan_curve() -> RamFanCurve {
     RamFanCurve::balanced_default()
 }
 
+fn verified_proof(owner_generation: u64, cycle_seq: u64) -> ThermalCycleProof {
+    ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation,
+        cycle_seq,
+        sample_age_ms: 0,
+        max_sample_age_ms: DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+        policy: ThermalPolicyVerdict::Normal,
+        actuator_readback_verified: true,
+        sensor_fresh: true,
+    })
+    .expect("valid verified proof")
+}
+
 #[test]
 fn uwcc_deadman_token_heartbeat_proof_and_tcc_compat_and_drop() {
     // 1. Without DEADMAN_TOKEN flag: queries return None/0/Ok(()) and ensure_deadman_claimed returns Ok(0)
@@ -1084,7 +1098,7 @@ fn uwcc_deadman_token_heartbeat_proof_and_tcc_compat_and_drop() {
     let no_dm = UwccBackend::new(no_dm_transport.clone(), None, None);
     assert_eq!(no_dm.deadman_owner_generation(), None);
     assert_eq!(no_dm.deadman_last_proof_cycle_seq(), 0);
-    let dummy_proof = ThermalCycleProof::issue(1, 1).expect("proof");
+    let dummy_proof = verified_proof(1, 1);
     no_dm
         .heartbeat_deadman_with_proof(dummy_proof)
         .expect("no-token heartbeat_with_proof is no-op");
@@ -1100,7 +1114,7 @@ fn uwcc_deadman_token_heartbeat_proof_and_tcc_compat_and_drop() {
     let backend = UwccBackend::new(transport.clone(), None, None);
     assert_eq!(backend.deadman_last_proof_cycle_seq(), 0);
     assert!(matches!(
-        backend.heartbeat_deadman_with_proof(ThermalCycleProof::issue(1, 1).expect("proof2")),
+        backend.heartbeat_deadman_with_proof(verified_proof(1, 1)),
         Err(PlatformError::InvalidArgument(_))
     ));
 
@@ -1109,7 +1123,7 @@ fn uwcc_deadman_token_heartbeat_proof_and_tcc_compat_and_drop() {
     let gen = backend.deadman_owner_generation().expect("claimed gen");
     assert_eq!(gen, 1);
     transport.set_heartbeat_fault(Some(FaultKind::Estale));
-    let proof = ThermalCycleProof::issue(gen, 1).expect("proof");
+    let proof = verified_proof(gen, 1);
     assert!(backend.heartbeat_deadman_with_proof(proof).is_err());
     assert!(!backend.is_deadman_lease_claimed());
     transport.set_heartbeat_fault(None);

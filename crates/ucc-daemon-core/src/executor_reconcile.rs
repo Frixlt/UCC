@@ -249,13 +249,16 @@ impl ActionExecutor {
         let start_degrade_epoch = self.state_store.partial_degraded_epoch();
         let was_partial_degraded =
             self.state_store.load().transition_status == TransitionStatus::PartialDegraded;
-        let (pre_key, pre_epoch) = if needs_temp {
+        let temp_was_degraded =
+            (self.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_PROFILE) != 0;
+        let run_temp = needs_temp || temp_was_degraded;
+        let (pre_key, pre_epoch) = if run_temp {
             self.applied_temp_fan_snapshot()
         } else {
             (None, 0)
         };
         let mut profile_switched = false;
-        let temp_raw = if needs_temp {
+        let temp_raw = if run_temp {
             let _profile_io = self
                 .profile_io_lock
                 .lock()

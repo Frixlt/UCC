@@ -744,11 +744,10 @@ impl<'a> LegacyProfileDtoRef<'a> {
             odm_power_limits,
             keyboard,
             lid: profile.lid.as_ref(),
-            selected_keyboard_profile: if profile.keyboard.keyboard_profile_id.is_empty() {
-                profile.selected_keyboard_profile.as_deref()
-            } else {
-                Some(&profile.keyboard.keyboard_profile_id)
-            },
+            selected_keyboard_profile: profile
+                .selected_keyboard_profile
+                .as_deref()
+                .filter(|s| !s.is_empty()),
             nvidia_ctgp_offset: profile.nvidia_ctgp_offset,
             nvidia_dynamic_boost_w: profile.nvidia_dynamic_boost_w,
             charging_profile: profile.charging.charging_profile.as_deref(),
@@ -1143,11 +1142,11 @@ impl LegacyProfileDto {
             odm_power_limits,
             keyboard,
             lid: profile.lid.clone(),
-            selected_keyboard_profile: if profile.keyboard.keyboard_profile_id.is_empty() {
-                profile.selected_keyboard_profile.clone()
-            } else {
-                Some(profile.keyboard.keyboard_profile_id.clone())
-            },
+            selected_keyboard_profile: profile
+                .selected_keyboard_profile
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             nvidia_ctgp_offset: profile.nvidia_ctgp_offset,
             nvidia_dynamic_boost_w: profile.nvidia_dynamic_boost_w,
             charging_profile: profile.charging.charging_profile.clone(),

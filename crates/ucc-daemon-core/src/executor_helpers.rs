@@ -372,7 +372,9 @@ impl ActionExecutor {
         now_ns: u64,
         now_boot: BootTimestamp,
     ) -> bool {
-        if temp_changed {
+        if temp_changed
+            || (self.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_PROFILE) != 0
+        {
             return true;
         }
         let snap = self.state_store.load();
@@ -394,7 +396,9 @@ impl ActionExecutor {
         now_ns: u64,
         now_boot: BootTimestamp,
     ) -> bool {
-        if fan_changed {
+        if fan_changed
+            || (self.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_FAN_CURVES) != 0
+        {
             return true;
         }
         let current_eff = self.lease_manager.effective_lease_dual(
@@ -408,13 +412,18 @@ impl ActionExecutor {
     pub(crate) fn reconcile_temp_fan_curves_io_with_flag(
         &self,
         degrade_on_error: bool,
+        force_io: bool,
     ) -> Result<bool, ActionError> {
         let _fan_io = self
             .fan_curves_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let out =
-            self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false, Some(false), false)?;
+        let out = self.reconcile_temp_fan_curves_io_locked(
+            degrade_on_error,
+            force_io,
+            Some(false),
+            false,
+        )?;
         if out.degraded {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
@@ -626,6 +635,8 @@ impl ActionExecutor {
             && temp_fan_lease_key(post_eff.as_ref()) == target_key
             && self.applied_temp_fan_key() == target_key
         {
+            self.degraded_resources
+                .fetch_and(!DEGRADED_TEMP_FAN_CURVES, Ordering::AcqRel);
             return false;
         }
         match self.reconcile_temp_fan_curves_io_locked(true, !committed_key, Some(false), true) {
@@ -745,6 +756,8 @@ impl ActionExecutor {
         ) {
             Ok(data) => {
                 self.clear_applied_temp_fan_lease();
+                self.degraded_resources
+                    .fetch_and(!DEGRADED_TEMP_FAN_CURVES, Ordering::AcqRel);
                 let post_snap = self.state_store.load();
                 ActionOutcome::Applied {
                     generation: post_snap.published_revision,

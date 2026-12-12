@@ -769,11 +769,13 @@ impl ProfileTxEngine {
         let mode_reapply_pending = any_compensation_failure
             || matches!(outcome, TxOutcome::PartiallyApplied | TxOutcome::Unknown);
         if mode_reapply_pending || journal_write_degraded {
-            self.record_unresolved_resources_checked(
+            self.record_unresolved_resources_filtered(
                 tx_id,
                 &entries,
                 !entries.is_empty(),
                 journal_write_degraded,
+                outcome == TxOutcome::Unknown,
+                |idx| entries[idx].state == WriteState::Superseded,
             );
         }
 
