@@ -28,11 +28,8 @@ fn repo_root() -> PathBuf {
         .unwrap_or(manifest_dir)
 }
 
-fn cargo_target_dir() -> PathBuf {
-    std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("target"))
+fn cargo_target_dir() -> Result<PathBuf, String> {
+    xtask::resolve_cargo_target_dir(&repo_root())
 }
 
 fn bin_filename(name: &str) -> String {
@@ -248,7 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "dist" => {
             let pos = parse_positional_args("dist", args, 0, 2)?;
             let mut pos_iter = pos.into_iter();
-            let target = cargo_target_dir();
+            let target = cargo_target_dir()?;
             let dest = pos_iter
                 .next()
                 .map(PathBuf::from)
@@ -279,7 +276,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "dist-cli" | "assets" => {
             parse_positional_args(task.as_str(), args, 0, 0)?;
-            let target = cargo_target_dir();
+            let target = cargo_target_dir()?;
             let completions_dir = target.join("completions");
             let man_dir = target.join("man");
             generate_all_completions(&completions_dir)?;
@@ -296,7 +293,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into_iter()
                 .next()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| cargo_target_dir().join("completions"));
+                .map(Ok::<PathBuf, String>)
+                .unwrap_or_else(|| Ok(cargo_target_dir()?.join("completions")))?;
             generate_all_completions(&out_dir)?;
             println!("Shell completions generated in {}", out_dir.display());
         }
@@ -306,7 +304,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into_iter()
                 .next()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| cargo_target_dir().join("man"));
+                .map(Ok::<PathBuf, String>)
+                .unwrap_or_else(|| Ok(cargo_target_dir()?.join("man")))?;
             generate_all_manpages(&out_dir)?;
             println!("Man pages generated in {}", out_dir.display());
         }
@@ -611,10 +610,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 Ok(())
             } else {
-                let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| root.join("tools/target"));
+                let target_dir = xtask::resolve_cargo_target_dir(&root)?;
                 xtask::phase3_check::run_tools_semantic_clippy_check_with_inventory(
                     &root,
                     &tools_inventory,
@@ -764,29 +760,6 @@ fn stage_dist_assets(
     maintenance::install_user_systemd_units(&root, dest).map_err(io::Error::other)?;
     stage_release_metadata(&root, dest, precomputed_hashes)?;
     Ok(())
-}
-
-fn push_json_escaped(out: &mut String, input: &str) {
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-}
-
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    push_json_escaped(&mut out, input);
-    out
 }
 
 fn require_non_empty_path(flag_or_arg: &str, value: &str) -> Result<PathBuf, String> {
@@ -1849,6 +1822,62 @@ fn current_git_short_sha_with_env(root: &Path, env_commit: Option<&str>) -> Stri
     "unknown".to_string()
 }
 
+fn write_release_metadata_pair_with<W>(
+    manifest_path: &Path,
+    manifest_bytes: &[u8],
+    sbom_path: &Path,
+    sbom_bytes: &[u8],
+    file_mode: Option<u32>,
+    mut write_fn: W,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    W: FnMut(&Path, &[u8], Option<u32>) -> io::Result<()>,
+{
+    let prev_manifest =
+        xtask::read_optional_regular_bytes_nofollow(manifest_path, xtask::MAX_REGULAR_TEXT_BYTES)?;
+    let prev_sbom =
+        xtask::read_optional_regular_bytes_nofollow(sbom_path, xtask::MAX_REGULAR_TEXT_BYTES)?;
+    write_fn(manifest_path, manifest_bytes, file_mode)?;
+    if let Err(err) = write_fn(sbom_path, sbom_bytes, file_mode) {
+        let mut rollback_errors = Vec::new();
+        for (path, prev) in [
+            (sbom_path, prev_sbom.as_deref()),
+            (manifest_path, prev_manifest.as_deref()),
+        ] {
+            match prev {
+                Some(bytes) => {
+                    if let Err(rb_err) = write_fn(path, bytes, file_mode) {
+                        rollback_errors.push(format!(
+                            "rollback restore of {} failed: {rb_err}",
+                            path.display()
+                        ));
+                    }
+                }
+                None => match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(rb_err) if rb_err.kind() == io::ErrorKind::NotFound => {}
+                    Err(rb_err) => {
+                        rollback_errors.push(format!(
+                            "rollback removal of {} failed: {rb_err}",
+                            path.display()
+                        ));
+                    }
+                },
+            }
+        }
+        if rollback_errors.is_empty() {
+            return Err(err.into());
+        }
+        return Err(format!(
+            "Failed writing {}: {err}; rollback errors: {}",
+            sbom_path.display(),
+            rollback_errors.join("; ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn stage_release_metadata(
     root: &Path,
     dest: &Path,
@@ -1909,50 +1938,41 @@ fn stage_release_metadata(
         "rust-runtime-only"
     };
 
-    let mut manifest = format!(
-        "{{\n  \"package\": \"ucc-rusted\",\n  \"version\": \"{}\",\n  \"commit\": \"{}\",\n  \"artifacts_scope\": \"{}\",\n  \"binaries\": [\n",
-        json_escape(&version),
-        json_escape(&commit),
-        artifacts_scope
-    );
-    for (idx, (rel, byte_len, digest)) in all_entries.iter().enumerate() {
-        let comma = if idx + 1 < all_entries.len() { "," } else { "" };
-        manifest.push_str(&format!(
-            "    {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}}{comma}\n",
-            json_escape(rel),
-            byte_len,
-            digest
-        ));
-    }
-    manifest.push_str("  ]\n}\n");
+    let binaries_json: Vec<serde_json::Value> = all_entries
+        .iter()
+        .map(|(rel, byte_len, digest)| {
+            serde_json::json!({
+                "path": rel,
+                "bytes": byte_len,
+                "sha256": digest,
+            })
+        })
+        .collect();
+    let mut manifest = serde_json::to_string_pretty(&serde_json::json!({
+        "package": "ucc-rusted",
+        "version": version,
+        "commit": commit,
+        "artifacts_scope": artifacts_scope,
+        "binaries": binaries_json,
+    }))?;
+    manifest.push('\n');
     let sbom = generate_staged_sbom_json(root, &version, &all_entries, includes_gui)?;
     xtask::maintenance::verify_cyclonedx_sbom_json(&sbom)?;
 
     let manifest_path = doc_dir.join("RELEASE_MANIFEST.json");
     let sbom_path = doc_dir.join("SBOM.json");
-    let prev_manifest =
-        xtask::read_optional_regular_bytes_nofollow(&manifest_path, xtask::MAX_REGULAR_TEXT_BYTES)?;
     #[cfg(unix)]
     let file_mode = Some(0o644);
     #[cfg(not(unix))]
     let file_mode = None;
-    xtask::atomic_write_bytes(&manifest_path, manifest.as_bytes(), file_mode)?;
-    if let Err(err) = xtask::atomic_write_bytes(&sbom_path, sbom.as_bytes(), file_mode) {
-        match prev_manifest {
-            Some(prev) => {
-                if let Err(rb_err) = xtask::atomic_write_bytes(&manifest_path, &prev, file_mode) {
-                    eprintln!(
-                        "warning: rollback of {} failed: {rb_err}",
-                        manifest_path.display()
-                    );
-                }
-            }
-            None => {
-                let _ = fs::remove_file(&manifest_path);
-            }
-        }
-        return Err(err.into());
-    }
+    write_release_metadata_pair_with(
+        &manifest_path,
+        manifest.as_bytes(),
+        &sbom_path,
+        sbom.as_bytes(),
+        file_mode,
+        xtask::atomic_write_bytes,
+    )?;
     Ok(())
 }
 
@@ -2217,7 +2237,8 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let base_dir = std::env::var_os("UCC_FIXTURES_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| cargo_target_dir().join("fixtures"));
+        .map(Ok::<PathBuf, String>)
+        .unwrap_or_else(|| Ok(cargo_target_dir()?.join("fixtures")))?;
 
     let stand_dir = base_dir.join("stand");
     let extra_dir = base_dir.join("extra");
@@ -2497,12 +2518,14 @@ fn is_rpm_spec_section_boundary(line: &str) -> bool {
 /// and bracket arguments.
 struct CmakeLineCommentScanner {
     bracket_comment_eq: Option<usize>,
+    bracket_arg_eq: Option<usize>,
 }
 
 impl CmakeLineCommentScanner {
     fn new() -> Self {
         Self {
             bracket_comment_eq: None,
+            bracket_arg_eq: None,
         }
     }
 
@@ -2559,6 +2582,15 @@ impl CmakeLineCommentScanner {
             }
         }
 
+        if let Some(eq_count) = self.bracket_arg_eq {
+            if let Some(after_close) = Self::find_bracket_close(bytes, 0, eq_count) {
+                self.bracket_arg_eq = None;
+                start = after_close;
+            } else {
+                return (len, len);
+            }
+        }
+
         // Skip leading whitespace and inline `#[[...]]` / `#[=[...]=]` comments before code.
         loop {
             let mut probe = start;
@@ -2601,7 +2633,12 @@ impl CmakeLineCommentScanner {
                 continue;
             }
             if bytes[i] == b'[' {
-                if let Some((_, _, next_pos, _)) = xtask::try_scan_cmake_bracket_arg(bytes, i) {
+                if let Some((inner_start, _, next_pos, closed)) =
+                    xtask::try_scan_cmake_bracket_arg(bytes, i)
+                {
+                    if !closed {
+                        self.bracket_arg_eq = Some(inner_start.saturating_sub(i + 2));
+                    }
                     i = next_pos;
                     continue;
                 }
@@ -2637,297 +2674,9 @@ fn split_cmake_set_call(trimmed: &str) -> Option<(&str, &str)> {
     Some((&trimmed[..3], &trimmed[i + 1..trimmed.len() - 1]))
 }
 
-/// Stateful shell manifest line tracker for PKGBUILD / kernel PKGBUILD / dkms.conf.
-///
-/// Tracks top-level function bodies (including multiline `func()\n{` openings),
-/// multiline single/double-quoted strings, and heredocs (`<<EOF`, `<<'EOF'`, `<<-EOF`)
-/// so assignments inside strings, heredocs, or functions are never misparsed or rewritten.
-struct BashLineTracker {
-    in_func: bool,
-    pending_func_brace: bool,
-    in_sq: bool,
-    in_dq: bool,
-    pending_heredocs: Vec<(String, bool)>,
-}
-
-impl BashLineTracker {
-    fn new() -> Self {
-        Self {
-            in_func: false,
-            pending_func_brace: false,
-            in_sq: false,
-            in_dq: false,
-            pending_heredocs: Vec::new(),
-        }
-    }
-
-    fn is_top_level_func_header_without_brace(line: &str) -> bool {
-        if line.starts_with(char::is_whitespace) {
-            return false;
-        }
-        let code = xtask::release::strip_bash_comment(line).trim_end();
-        if code.is_empty() || code.ends_with('{') {
-            return false;
-        }
-        if let Some(name) = code.strip_suffix("()") {
-            let name = name.trim_end();
-            let name = name
-                .strip_prefix("function")
-                .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace()))
-                .map(str::trim)
-                .unwrap_or(name);
-            return !name.is_empty()
-                && !name
-                    .chars()
-                    .any(|c| c.is_whitespace() || matches!(c, ';' | '=' | '{' | '}' | '(' | ')'));
-        }
-        if let Some(rest) = code.strip_prefix("function") {
-            if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
-                let name = rest.trim();
-                return !name.is_empty()
-                    && !name.chars().any(|c| {
-                        c.is_whitespace() || matches!(c, ';' | '=' | '{' | '}' | '(' | ')')
-                    });
-            }
-        }
-        false
-    }
-
-    fn parse_heredoc_delim(bytes: &[u8], start: usize) -> Option<(String, bool, usize)> {
-        let len = bytes.len();
-        let mut i = start;
-        let mut strip_tabs = false;
-        if i < len && bytes[i] == b'-' {
-            strip_tabs = true;
-            i += 1;
-        }
-        while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
-            i += 1;
-        }
-        if i >= len {
-            return None;
-        }
-        let mut delim = Vec::new();
-        while i < len {
-            let b = bytes[i];
-            if b == b'\'' {
-                i += 1;
-                while i < len && bytes[i] != b'\'' {
-                    delim.push(bytes[i]);
-                    i += 1;
-                }
-                if i < len {
-                    i += 1;
-                }
-            } else if b == b'"' {
-                i += 1;
-                while i < len && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' && i + 1 < len {
-                        delim.push(bytes[i + 1]);
-                        i += 2;
-                    } else {
-                        delim.push(bytes[i]);
-                        i += 1;
-                    }
-                }
-                if i < len {
-                    i += 1;
-                }
-            } else if b == b'\\' && i + 1 < len {
-                delim.push(bytes[i + 1]);
-                i += 2;
-            } else if matches!(
-                b,
-                b' ' | b'\t'
-                    | b'\r'
-                    | b'\n'
-                    | b';'
-                    | b'&'
-                    | b'|'
-                    | b'<'
-                    | b'>'
-                    | b'('
-                    | b')'
-                    | b'#'
-            ) {
-                break;
-            } else {
-                delim.push(b);
-                i += 1;
-            }
-        }
-        if delim.is_empty() {
-            None
-        } else {
-            Some((String::from_utf8_lossy(&delim).into_owned(), strip_tabs, i))
-        }
-    }
-
-    fn scan_quotes_and_heredocs(&mut self, line: &str) {
-        let bytes = line.as_bytes();
-        let len = bytes.len();
-        let mut i = 0usize;
-        while i < len {
-            let b = bytes[i];
-            if self.in_sq {
-                if b == b'\'' {
-                    self.in_sq = false;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b'\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            if self.in_dq {
-                if b == b'"' {
-                    self.in_dq = false;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'\'' => {
-                    self.in_sq = true;
-                    i += 1;
-                }
-                b'"' => {
-                    self.in_dq = true;
-                    i += 1;
-                }
-                b'#' if i == 0
-                    || matches!(
-                        bytes[i - 1],
-                        b' ' | b'\t' | b'\r' | b'(' | b')' | b';' | b'&' | b'|' | b'<' | b'>'
-                    )
-                    || (bytes[i - 1] == b'{' && (i < 2 || bytes[i - 2] != b'$')) =>
-                {
-                    break;
-                }
-                b'<' if i + 1 < len
-                    && bytes[i + 1] == b'<'
-                    && bytes.get(i + 2).copied() != Some(b'<') =>
-                {
-                    if let Some((delim, strip_tabs, next_i)) =
-                        Self::parse_heredoc_delim(bytes, i + 2)
-                    {
-                        self.pending_heredocs.push((delim, strip_tabs));
-                        i = next_i;
-                    } else {
-                        i += 2;
-                    }
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        }
-    }
-
-    /// Classifies whether `line` is a top-level shell statement eligible for assignment
-    /// parsing/rewriting, and advances stateful multiline tracking for subsequent lines.
-    fn is_top_level_statement_and_advance(&mut self, line: &str) -> bool {
-        if let Some((delim, strip_tabs)) = self.pending_heredocs.first() {
-            let candidate = line.strip_suffix('\r').unwrap_or(line);
-            let candidate = if *strip_tabs {
-                candidate.trim_start_matches('\t')
-            } else {
-                candidate
-            };
-            if candidate == delim.as_str() {
-                self.pending_heredocs.remove(0);
-            }
-            return false;
-        }
-
-        if self.in_sq || self.in_dq {
-            self.scan_quotes_and_heredocs(line);
-            return false;
-        }
-
-        if self.in_func {
-            if xtask::release::is_top_level_func_end(line) {
-                self.in_func = false;
-                return false;
-            }
-            self.scan_quotes_and_heredocs(line);
-            return false;
-        }
-
-        if self.pending_func_brace {
-            let code = xtask::release::strip_bash_comment(line).trim();
-            if code.is_empty() {
-                return false;
-            }
-            self.pending_func_brace = false;
-            if code.starts_with('{') {
-                if !code.ends_with('}') {
-                    self.in_func = true;
-                }
-                self.scan_quotes_and_heredocs(line);
-                return false;
-            }
-        }
-
-        if xtask::release::is_top_level_func_start(line) {
-            self.in_func = true;
-            return false;
-        }
-
-        if Self::is_top_level_func_header_without_brace(line) {
-            self.pending_func_brace = true;
-            return false;
-        }
-
-        self.scan_quotes_and_heredocs(line);
-        true
-    }
-}
-
 fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, String> {
     match kind {
-        ManifestKind::CargoToml => {
-            let mut scanner = xtask::TomlLineScanner::new();
-            let mut in_workspace_pkg = false;
-            let mut open_brackets = 0isize;
-            let mut open_braces = 0isize;
-            for line in content.lines() {
-                let stripped = scanner.strip_line(line);
-                let trimmed = stripped.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if open_brackets > 0 || open_braces > 0 {
-                    let (bd, brd) = xtask::toml_bracket_brace_deltas(trimmed);
-                    open_brackets = (open_brackets + bd).max(0);
-                    open_braces = (open_braces + brd).max(0);
-                    continue;
-                }
-                if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                    in_workspace_pkg =
-                        xtask::parse_toml_table_header(trimmed).is_some_and(|(segs, is_arr)| {
-                            !is_arr
-                                && segs.len() == 2
-                                && segs[0] == "workspace"
-                                && segs[1] == "package"
-                        });
-                    continue;
-                }
-                let (bd, brd) = xtask::toml_bracket_brace_deltas(trimmed);
-                if in_workspace_pkg {
-                    if let Some((key, val)) = xtask::split_once_eq_outside_quotes(trimmed) {
-                        let k_segs = xtask::split_toml_key_path(key);
-                        if k_segs.len() == 1 && k_segs[0] == "version" {
-                            return parse_quoted_string_strict(val);
-                        }
-                    }
-                }
-                open_brackets = (open_brackets + bd).max(0);
-                open_braces = (open_braces + brd).max(0);
-            }
-            Err("Missing [workspace.package] version in Cargo.toml".to_string())
-        }
+        ManifestKind::CargoToml => xtask::read_workspace_package_version(content),
         ManifestKind::CMakeLists => {
             let info = xtask::scan_cmake_version(content)?;
             Ok(match info.prerelease {
@@ -2978,7 +2727,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             xtask::release::validate_bash_syntax(content, "PKGBUILD")?;
             let mut pkgver = None;
             let mut distver = None;
-            let mut tracker = BashLineTracker::new();
+            let mut tracker = xtask::release::BashLineTracker::new();
             for line in content.lines() {
                 if !tracker.is_top_level_statement_and_advance(line) {
                     continue;
@@ -3069,7 +2818,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
         ManifestKind::DkmsConf => {
             xtask::release::validate_bash_syntax(content, "dkms.conf")?;
             let mut version = None;
-            let mut tracker = BashLineTracker::new();
+            let mut tracker = xtask::release::BashLineTracker::new();
             for line in content.lines() {
                 if !tracker.is_top_level_statement_and_advance(line) {
                     continue;
@@ -3087,7 +2836,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             xtask::release::validate_bash_syntax(content, "kernel PKGBUILD")?;
             let mut pkgver = None;
             let mut dkms_ver = None;
-            let mut tracker = BashLineTracker::new();
+            let mut tracker = xtask::release::BashLineTracker::new();
             for line in content.lines() {
                 if !tracker.is_top_level_statement_and_advance(line) {
                     continue;
@@ -3371,6 +3120,9 @@ fn rewrite_manifest_version(
         }
         return Ok(out);
     }
+    if matches!(kind, ManifestKind::CargoToml) {
+        return xtask::rewrite_workspace_package_version(content, new_version);
+    }
     if matches!(kind, ManifestKind::PackageNix) {
         let (start, end) = find_nix_version_value_span(content)?
             .ok_or_else(|| "Could not update version in package.nix".to_string())?;
@@ -3382,60 +3134,7 @@ fn rewrite_manifest_version(
     let trailing_nl = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(ToString::to_string).collect();
     match kind {
-        ManifestKind::CargoToml => {
-            let mut scanner = xtask::TomlLineScanner::new();
-            let mut in_workspace_pkg = false;
-            let mut open_brackets = 0isize;
-            let mut open_braces = 0isize;
-            let mut replaced = false;
-            for line in &mut lines {
-                let stripped = scanner.strip_line(line);
-                let trimmed = stripped.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if open_brackets > 0 || open_braces > 0 {
-                    let (bd, brd) = xtask::toml_bracket_brace_deltas(trimmed);
-                    open_brackets = (open_brackets + bd).max(0);
-                    open_braces = (open_braces + brd).max(0);
-                    continue;
-                }
-                if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                    in_workspace_pkg =
-                        xtask::parse_toml_table_header(trimmed).is_some_and(|(segs, is_arr)| {
-                            !is_arr
-                                && segs.len() == 2
-                                && segs[0] == "workspace"
-                                && segs[1] == "package"
-                        });
-                    continue;
-                }
-                let (bd, brd) = xtask::toml_bracket_brace_deltas(trimmed);
-                if in_workspace_pkg {
-                    let code = xtask::strip_toml_comment(line);
-                    if let Some((key, val)) = xtask::split_once_eq_outside_quotes(trimmed) {
-                        let k_segs = xtask::split_toml_key_path(key);
-                        if k_segs.len() == 1 && k_segs[0] == "version" {
-                            let _ = parse_quoted_string_strict(val)?;
-                            let leading_ws = &code[..code.len() - code.trim_start().len()];
-                            let updated = format_with_preserved_comment(
-                                line,
-                                code,
-                                format!("{leading_ws}version = \"{new_version}\""),
-                            );
-                            *line = updated;
-                            replaced = true;
-                            break;
-                        }
-                    }
-                }
-                open_brackets = (open_brackets + bd).max(0);
-                open_braces = (open_braces + brd).max(0);
-            }
-            if !replaced {
-                return Err("Could not update version in Cargo.toml".to_string());
-            }
-        }
+        ManifestKind::CargoToml => unreachable!(),
         ManifestKind::CMakeLists => unreachable!(),
         ManifestKind::LibUccDbusCMakeLists => {
             let (base, pre) = split_semver_prerelease(new_version);
@@ -3509,7 +3208,7 @@ fn rewrite_manifest_version(
             let arch_ver = format_arch_pkgver(new_version);
             let mut found_ver_idx = None;
             let mut found_distver = false;
-            let mut tracker = BashLineTracker::new();
+            let mut tracker = xtask::release::BashLineTracker::new();
             for (idx, line) in lines.iter_mut().enumerate() {
                 let orig = line.clone();
                 if !tracker.is_top_level_statement_and_advance(&orig) {
@@ -3612,7 +3311,7 @@ fn rewrite_manifest_version(
         ManifestKind::DkmsConf => {
             xtask::release::validate_bash_syntax(content, "dkms.conf")?;
             let mut found = false;
-            let mut tracker = BashLineTracker::new();
+            let mut tracker = xtask::release::BashLineTracker::new();
             for line in &mut lines {
                 let orig = line.clone();
                 if !tracker.is_top_level_statement_and_advance(&orig) {
@@ -3642,7 +3341,7 @@ fn rewrite_manifest_version(
             let arch_ver = format_arch_pkgver(new_version);
             let mut found_ver_idx = None;
             let mut found_dkms_ver = false;
-            let mut tracker = BashLineTracker::new();
+            let mut tracker = xtask::release::BashLineTracker::new();
             for (idx, line) in lines.iter_mut().enumerate() {
                 let orig = line.clone();
                 if !tracker.is_top_level_statement_and_advance(&orig) {
@@ -5913,5 +5612,163 @@ mod tests {
             planned.iter().all(|e| !e.version_changed),
             "no manifest should report version_changed when semantic version is unchanged"
         );
+    }
+
+    #[test]
+    fn r6_03_write_release_metadata_pair_rolls_back_both_files_and_surfaces_rollback_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest_path = tmp.path().join("RELEASE_MANIFEST.json");
+        let sbom_path = tmp.path().join("SBOM.json");
+
+        // Case 1: both previously existed, sbom write mutates on disk then fails (post-rename sync failure).
+        fs::write(&manifest_path, b"old-manifest").unwrap();
+        fs::write(&sbom_path, b"old-sbom").unwrap();
+        let mut attempts = 0usize;
+        let err = write_release_metadata_pair_with(
+            &manifest_path,
+            b"new-manifest",
+            &sbom_path,
+            b"new-sbom",
+            None,
+            |path, bytes, mode| {
+                attempts += 1;
+                xtask::atomic_write_bytes(path, bytes, mode)?;
+                if attempts == 2 && path == sbom_path {
+                    return Err(io::Error::other(
+                        "injected post-rename sync_parent_dir failure",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("injected post-rename sync_parent_dir failure"));
+        assert_eq!(fs::read(&manifest_path).unwrap(), b"old-manifest");
+        assert_eq!(fs::read(&sbom_path).unwrap(), b"old-sbom");
+
+        // Case 2: neither previously existed, sbom write creates file then fails -> both removed.
+        fs::remove_file(&manifest_path).unwrap();
+        fs::remove_file(&sbom_path).unwrap();
+        let mut attempts2 = 0usize;
+        let err2 = write_release_metadata_pair_with(
+            &manifest_path,
+            b"fresh-manifest",
+            &sbom_path,
+            b"fresh-sbom",
+            None,
+            |path, bytes, mode| {
+                attempts2 += 1;
+                xtask::atomic_write_bytes(path, bytes, mode)?;
+                if attempts2 == 2 && path == sbom_path {
+                    return Err(io::Error::other("injected sync failure on fresh write"));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err2
+            .to_string()
+            .contains("injected sync failure on fresh write"));
+        assert!(!manifest_path.exists());
+        assert!(!sbom_path.exists());
+
+        // Case 3: rollback itself fails -> returned error collects rollback errors.
+        fs::write(&manifest_path, b"prev-m").unwrap();
+        fs::write(&sbom_path, b"prev-s").unwrap();
+        let mut attempts3 = 0usize;
+        let err3 = write_release_metadata_pair_with(
+            &manifest_path,
+            b"new-m",
+            &sbom_path,
+            b"new-s",
+            None,
+            |path, bytes, mode| {
+                attempts3 += 1;
+                if attempts3 == 1 {
+                    return xtask::atomic_write_bytes(path, bytes, mode);
+                }
+                if attempts3 == 2 {
+                    return Err(io::Error::other("primary sbom write failed"));
+                }
+                Err(io::Error::other(format!(
+                    "rollback write failed for {}",
+                    path.display()
+                )))
+            },
+        )
+        .unwrap_err();
+        let msg3 = err3.to_string();
+        assert!(
+            msg3.contains("primary sbom write failed"),
+            "unexpected: {msg3}"
+        );
+        assert!(msg3.contains("rollback errors:"), "unexpected: {msg3}");
+        assert!(msg3.contains("SBOM.json"), "unexpected: {msg3}");
+        assert!(msg3.contains("RELEASE_MANIFEST.json"), "unexpected: {msg3}");
+    }
+
+    #[test]
+    fn r6_05_cmake_scanner_ignores_set_inside_multiline_bracket_argument() {
+        let cmake = concat!(
+            "set(DOC [[\n",
+            "  set(_ucc_dbus_ver \"9.9.9\")\n",
+            "  set(_ucc_dbus_prerelease \"fake\")\n",
+            "]])\n",
+            "set(DOC2 [=[\n",
+            "  set(_ucc_dbus_ver \"8.8.8\")\n",
+            "  ]] still inside bracket arg\n",
+            "  set(_ucc_dbus_ver \"7.7.7\")\n",
+            "]=])\n",
+            "set(_ucc_dbus_ver \"1.2.3\")\n",
+            "set(_ucc_dbus_prerelease \"\")\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::LibUccDbusCMakeLists, cmake).unwrap(),
+            "1.2.3"
+        );
+        let rewritten =
+            rewrite_manifest_version(ManifestKind::LibUccDbusCMakeLists, cmake, "2.0.0-rc.1")
+                .unwrap();
+        assert_eq!(
+            parse_manifest_version(ManifestKind::LibUccDbusCMakeLists, &rewritten).unwrap(),
+            "2.0.0-rc.1"
+        );
+        assert!(rewritten.contains("set(_ucc_dbus_ver \"9.9.9\")"));
+        assert!(rewritten.contains("set(_ucc_dbus_ver \"8.8.8\")"));
+        assert!(rewritten.contains("set(_ucc_dbus_ver \"7.7.7\")"));
+        assert!(rewritten.contains("set( _ucc_dbus_ver \"2.0.0\" )"));
+        assert!(rewritten.contains("set( _ucc_dbus_prerelease \"rc.1\" )"));
+    }
+
+    #[test]
+    fn r10_03_cargo_toml_manifest_delegates_to_workspace_package_version_helpers() {
+        let cargo = concat!(
+            "[workspace]\n",
+            "members = [\"crates/xtask\"]\n",
+            "[workspace.package]\n",
+            "version = \"1.2.3\" # release version\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CargoToml, cargo).unwrap(),
+            "1.2.3"
+        );
+        let rewritten =
+            rewrite_manifest_version(ManifestKind::CargoToml, cargo, "1.4.0-rc.1").unwrap();
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CargoToml, &rewritten).unwrap(),
+            "1.4.0-rc.1"
+        );
+        assert!(rewritten.contains("# release version"));
+    }
+
+    #[test]
+    fn r10_07_versioned_manifests_iter_eq_arch_check_ssot() {
+        assert!(VERSIONED_MANIFESTS.iter().map(|(p, _)| *p).eq(
+            xtask::arch_check::VERSIONED_MANIFEST_REL_PATHS
+                .iter()
+                .copied()
+        ));
     }
 }

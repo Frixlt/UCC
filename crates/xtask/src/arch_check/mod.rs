@@ -30,7 +30,11 @@ pub use phase2::{
     validate_kernel_validation_content, KernelSafetyBounds,
 };
 pub use rust_ast::check_no_hardcoded_o_nofollow_octal;
-pub(crate) use rust_ast::{is_cfg_test_attribute, preprocess_rust_source};
+#[allow(unused_imports)]
+pub(crate) use rust_ast::{
+    collect_cfg_test_only_files, is_cfg_test_attribute, normalize_lexical_path,
+    preprocess_rust_source,
+};
 pub use safety_contract::{
     check_safety_contract_citations, check_safety_contract_isolation,
     check_safety_contract_manifest_content,
@@ -575,5 +579,77 @@ mod glob_tests {
         assert!(glob_segment_matches("[^]a]", "b"));
         assert!(!glob_segment_matches("[^]a]", "]"));
         assert!(!glob_segment_matches("[^]a]", "a"));
+    }
+
+    #[test]
+    fn r1_04_glob_segment_matches_wildcards_ranges_and_negation() {
+        assert!(glob_segment_matches("*", ""));
+        assert!(glob_segment_matches("*", "anything"));
+        assert!(glob_segment_matches("a?c", "abc"));
+        assert!(!glob_segment_matches("a?c", "ac"));
+        assert!(glob_segment_matches("ucc-*", "ucc-core"));
+        assert!(!glob_segment_matches("ucc-*", "xtask"));
+        assert!(glob_segment_matches("v[0-9].?", "v3.x"));
+        assert!(!glob_segment_matches("v[0-9].?", "va.x"));
+        assert!(glob_segment_matches("[!0-9]foo", "afoo"));
+        assert!(!glob_segment_matches("[!0-9]foo", "5foo"));
+        assert!(glob_segment_matches("[^a-c]*", "d123"));
+        assert!(!glob_segment_matches("[^a-c]*", "b123"));
+        assert!(!glob_segment_matches("unclosed[abc", "uncloseda"));
+    }
+
+    #[test]
+    fn r1_04_check_path_and_ancestors_no_symlinks_and_collect_all_rs_files() {
+        use super::{
+            check_existing_ancestors_no_symlinks, check_path_no_symlinks, collect_all_rs_files,
+        };
+        use std::fs;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::create_dir_all(root.join("skip_me")).unwrap();
+        fs::write(root.join("a/b/z.rs"), "pub fn z() {}\n").unwrap();
+        fs::write(root.join("a/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(root.join("a/notes.txt"), "ignore\n").unwrap();
+        fs::write(root.join("skip_me/ignored.rs"), "pub fn i() {}\n").unwrap();
+
+        // check_path_no_symlinks
+        assert!(check_path_no_symlinks(root, "a/b/z.rs")
+            .unwrap()
+            .is_some_and(|m| m.is_file()));
+        assert!(check_path_no_symlinks(root, "a/missing.rs")
+            .unwrap()
+            .is_none());
+        assert!(check_path_no_symlinks(root, "../escape").is_err());
+
+        // check_existing_ancestors_no_symlinks
+        assert!(
+            check_existing_ancestors_no_symlinks(&root.join("a/b/future/file.rs"), "dst").is_ok()
+        );
+        assert!(
+            check_existing_ancestors_no_symlinks(&root.join("a/missing/../other"), "dst").is_err()
+        );
+
+        // collect_all_rs_files
+        let mut files = Vec::new();
+        collect_all_rs_files(root, Some("skip_me"), &mut files).unwrap();
+        assert_eq!(files, vec![root.join("a/a.rs"), root.join("a/b/z.rs")]);
+
+        let mut missing_out = Vec::new();
+        collect_all_rs_files(&root.join("does_not_exist"), None, &mut missing_out).unwrap();
+        assert!(missing_out.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_dir = root.join("a/link_dir");
+            symlink(root.join("a/b"), &link_dir).unwrap();
+            assert!(check_path_no_symlinks(root, "a/link_dir/z.rs").is_err());
+            assert!(check_existing_ancestors_no_symlinks(&link_dir.join("new.rs"), "dst").is_err());
+            let mut sym_files = Vec::new();
+            assert!(collect_all_rs_files(root, Some("skip_me"), &mut sym_files).is_err());
+        }
     }
 }

@@ -406,22 +406,22 @@ impl<'ast> Visit<'ast> for ContractBoundsVisitor<'_> {
                 continue;
             }
             if let syn::Member::Named(id) = &f.member {
-                if id == "deadman_min_ms" {
-                    match eval_u64_lit(&f.expr) {
+                match unraw_ident(id).as_str() {
+                    "deadman_min_ms" => match eval_u64_lit(&f.expr) {
                         Some(v) => self.deadman_min_fields.push(v),
                         None => self.unresolved.push(format!(
                             "{}: non-literal or unresolvable safety-contract field `deadman_min_ms`",
                             self.rel
                         )),
-                    }
-                } else if id == "deadman_max_ms" {
-                    match eval_u64_lit(&f.expr) {
+                    },
+                    "deadman_max_ms" => match eval_u64_lit(&f.expr) {
                         Some(v) => self.deadman_max_fields.push(v),
                         None => self.unresolved.push(format!(
                             "{}: non-literal or unresolvable safety-contract field `deadman_max_ms`",
                             self.rel
                         )),
-                    }
+                    },
+                    _ => {}
                 }
             }
         }
@@ -808,7 +808,7 @@ fn validate_ec_write_clear_mask_fn(
     }
     let Some(param_name) = func.sig.inputs.first().and_then(|arg| match arg {
         FnArg::Typed(pt) => match &*pt.pat {
-            Pat::Ident(pi) => Some(pi.ident.to_string()),
+            Pat::Ident(pi) => Some(unraw_ident(&pi.ident)),
             _ => None,
         },
         _ => None,
@@ -841,7 +841,7 @@ fn validate_ec_write_clear_mask_fn(
                     .path
                     .segments
                     .iter()
-                    .map(|s| s.ident.to_string())
+                    .map(|s| unraw_ident(&s.ident))
                     .collect();
                 let is_ssot_call = fp.qself.is_none()
                     && segs.split_last().is_some_and(|(last, prefix)| {
@@ -853,7 +853,7 @@ fn validate_ec_write_clear_mask_fn(
                     });
                 if is_ssot_call && call.args.len() == 1 {
                     if let Expr::Path(ap) = &call.args[0] {
-                        if ap.path.is_ident(&param_name) {
+                        if ap.qself.is_none() && path_is_unraw_ident(&ap.path, &param_name) {
                             return;
                         }
                     }
@@ -867,7 +867,10 @@ fn validate_ec_write_clear_mask_fn(
         ));
         return;
     };
-    if !matches!(&*em.expr, Expr::Path(ep) if ep.path.is_ident(&param_name)) {
+    if !matches!(
+        &*em.expr,
+        Expr::Path(ep) if ep.qself.is_none() && path_is_unraw_ident(&ep.path, &param_name)
+    ) {
         violations.push(format!(
             "{rel_path}: `{fn_name}` must match directly on parameter `{param_name}`"
         ));
@@ -927,6 +930,13 @@ fn validate_ec_write_clear_mask_fn(
             "{rel_path}: `{fn_name}` missing required `0x07B9 => 0x80` mapping"
         ));
     }
+}
+
+fn path_is_unraw_ident(path: &syn::Path, name: &str) -> bool {
+    path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && path.segments[0].arguments.is_none()
+        && unraw_ident(&path.segments[0].ident) == name
 }
 
 fn collect_pat_u64s(pat: &Pat, out: &mut Vec<u64>) -> bool {
@@ -1195,5 +1205,48 @@ pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{ match addr {{ 0x07B9
         assert!(v.unresolved.is_empty(), "{:?}", v.unresolved);
         assert_eq!(v.deadman_min_fields, vec![6_000, 7_000, 8_000]);
         assert_eq!(v.deadman_max_fields, vec![25_000, 20_000, 18_000]);
+    }
+
+    #[test]
+    fn r3_01_and_r3_02_raw_idents_in_contract_bounds_and_clear_mask_fn() {
+        let raw_contract = r#"
+            pub struct SafetyLimits { pub deadman_min_ms: u32, pub deadman_max_ms: u32 }
+            pub const LIMITS: SafetyLimits = SafetyLimits {
+                r#deadman_min_ms: 6_000,
+                r#deadman_max_ms: 25_000,
+            };
+        "#;
+        let file = syn::parse_file(raw_contract).unwrap();
+        let mut v = ContractBoundsVisitor::new("tools/ucc-safety-contract/src/lib.rs");
+        v.visit_file(&file);
+        assert!(v.unresolved.is_empty(), "{:?}", v.unresolved);
+        assert_eq!(v.deadman_min_fields, vec![6_000]);
+        assert_eq!(v.deadman_max_fields, vec![25_000]);
+
+        let raw_contract_bad = r#"
+            pub struct SafetyLimits { pub deadman_min_ms: u32 }
+            pub fn f() -> SafetyLimits { SafetyLimits { r#deadman_min_ms: dynamic() } }
+        "#;
+        let file_bad = syn::parse_file(raw_contract_bad).unwrap();
+        let mut v_bad = ContractBoundsVisitor::new("tools/ucc-safety-contract/src/lib.rs");
+        v_bad.visit_file(&file_bad);
+        assert_eq!(v_bad.unresolved.len(), 1, "{:?}", v_bad.unresolved);
+
+        let raw_delegate = format!(
+            "{}\npub(crate) const fn ec_write_clear_mask(r#addr: u16) -> u8 {{ super::r#validation_gen::r#ec_write_clear_mask_gen(r#addr) }}\n",
+            sample_consts()
+        );
+        let errs = validate_kernel_validation_content(&raw_delegate, KernelSafetyBounds::default());
+        assert!(
+            errs.is_empty(),
+            "raw ident delegation should pass: {errs:?}"
+        );
+
+        let raw_match = format!(
+            "{}\npub(crate) const fn ec_write_clear_mask(r#addr: u16) -> u8 {{ match r#addr {{ 0x07C5 => 0x10, 0x07B9 => 0x80, _ => 0x00 }} }}\n",
+            sample_consts()
+        );
+        let errs2 = validate_kernel_validation_content(&raw_match, KernelSafetyBounds::default());
+        assert!(errs2.is_empty(), "raw ident match should pass: {errs2:?}");
     }
 }

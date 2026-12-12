@@ -388,30 +388,28 @@ extra_unknown_field = "ignored_gracefully"
     )
     .unwrap();
 
-    // `tools/Cargo.toml` with top-level inline `workspace.lints.clippy` and `workspace.lints.rust`
+    // `tools/Cargo.toml` with syntactically valid inline `lints.clippy` and `lints.rust` under `[workspace]`
     fs::create_dir_all(root.join("tools/member_a/src")).unwrap();
     fs::create_dir_all(root.join("tools/member_b/src")).unwrap();
     fs::write(
         root.join("tools/Cargo.toml"),
         r#"
-workspace.lints.clippy = { disallowed_types = { level = "deny", priority = "bad_int", stray_no_eq }, style = { level = "warn", priority = -1 }, style.priority = -2, other = "warn" }
-workspace.lints.rust = { unsafe_code = "forbid", unused = "warn" }
-
 [workspace]
 members = ["member_a", "member_b"]
+lints.clippy = { disallowed_types = { level = "deny", priority = "bad_int" }, style = { level = "warn", priority = -1 }, other = "warn" }
+lints.rust = { unsafe_code = "forbid", unused = "warn" }
 "#,
     )
     .unwrap();
 
-    // `tools/clippy.toml` with unclosed array -> hits extract_toml_array_body None & parse_disallowed_type_paths empty
+    // Syntactically valid `tools/clippy.toml` (missing HashSet triggers semantic check without TOML parse error)
     fs::write(
         root.join("tools/clippy.toml"),
-        "disallowed-types = [ { path = \"std::collections::HashMap\" }\n",
+        "disallowed-types = [ { path = \"std::collections::HashMap\" } ]\n",
     )
     .unwrap();
 
-    // `tools/member_a/Cargo.toml`: inline `lints` with non-matching key, `lib` without `path`,
-    // `bin` as single inline table with `path`, and a malformed statement without `=`.
+    // `tools/member_a/Cargo.toml`: syntactically valid top-level inline `lints`, `lib`, and `bin`.
     fs::write(
         root.join("tools/member_a/Cargo.toml"),
         r#"
@@ -422,7 +420,6 @@ bin = { name = "custom_bin", path = "src/custom_bin.rs" }
 [package]
 name = "member_a"
 version = "0.1.0"
-malformed_line_without_equals
 "#,
     )
     .unwrap();
@@ -459,12 +456,21 @@ pub struct Demo;
     let report = run_phase3_check(root);
     assert!(!report.passed);
     assert!(
+        !report
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("TOML parse error")),
+        "Fixture 1 must not trigger TOML parse errors, got: {:?}",
+        report.tools_workspace_hygiene.violations
+    );
+    assert!(
         report
             .tools_workspace_hygiene
             .violations
             .iter()
-            .any(|v| v.contains("disallowed_types") && v.contains("priority")),
-        "expected invalid disallowed_types priority violation, got: {:?}",
+            .any(|v| v.contains("`disallowed_types` has invalid integer `priority`")),
+        "expected exact invalid disallowed_types priority semantic violation, got: {:?}",
         report.tools_workspace_hygiene.violations
     );
     assert!(
@@ -475,6 +481,42 @@ pub struct Demo;
             .any(|v| v.contains("custom_bin.rs") && v.contains("failed parsing Rust source")),
         "expected fail-closed Rust parse error on unclosed attr in custom_bin.rs, got: {:?}",
         report.tools_workspace_hygiene.violations
+    );
+
+    // Explicit negative fixture (R9-01): malformed TOML must fail closed with `TOML parse error`.
+    let tmp_malformed = TempDir::new().unwrap();
+    let root_malformed = tmp_malformed.path();
+    fs::create_dir_all(root_malformed.join("tools/member_a/src")).unwrap();
+    fs::write(
+        root_malformed.join("tools/Cargo.toml"),
+        r#"
+workspace.lints.clippy = { disallowed_types = { level = "deny", stray_no_eq } }
+
+[workspace]
+members = ["member_a"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root_malformed.join("tools/clippy.toml"),
+        "disallowed-types = [ { path = \"std::collections::HashMap\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root_malformed.join("tools/member_a/Cargo.toml"),
+        "[package]\nname = \"member_a\"\nmalformed_line_without_equals\n",
+    )
+    .unwrap();
+    let report_malformed = run_phase3_check(root_malformed);
+    assert!(!report_malformed.tools_workspace_hygiene.passed);
+    assert!(
+        report_malformed
+            .tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("TOML parse error")),
+        "expected TOML parse error on malformed TOML fixture, got: {:?}",
+        report_malformed.tools_workspace_hygiene.violations
     );
 
     // Fixture 2: `parse_toml_string_literal` escape branches (`\"`, `\\`, `\n`) and

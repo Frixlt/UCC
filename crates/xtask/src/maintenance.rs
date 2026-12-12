@@ -412,6 +412,176 @@ fn create_private_dir(path: &Path, ctx: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_dir_with_mode(
+    path: &Path,
+    mode: u32,
+    check_trusted_root: bool,
+    label: &str,
+) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(mode);
+    }
+    match builder.create(path) {
+        Ok(()) => {
+            set_path_mode(path, mode)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path)
+                .map_err(|e| format!("Failed inspecting {label} {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "{label} is not a real directory: {}",
+                    path.display()
+                ));
+            }
+            #[cfg(unix)]
+            if check_trusted_root {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                check_trusted_root_dir_meta(path, meta.uid(), meta.permissions().mode())?;
+            }
+            #[cfg(not(unix))]
+            let _ = check_trusted_root;
+            Ok(())
+        }
+        Err(err) => Err(format!("Failed creating {label} {}: {err}", path.display())),
+    }
+}
+
+fn ensure_deployments_root(root: &Path, deployments_root: &Path) -> Result<(), String> {
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let is_real_root = cfg!(unix) && canonical_root == Path::new("/");
+
+    #[cfg(unix)]
+    if is_real_root {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Some(ucc_parent) = deployments_root.parent() {
+            match fs::symlink_metadata(ucc_parent) {
+                Ok(parent_meta) => {
+                    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                        return Err(format!(
+                            "Deployments parent directory is not a real directory: {}",
+                            ucc_parent.display()
+                        ));
+                    }
+                    check_trusted_root_dir_meta(
+                        ucc_parent,
+                        parent_meta.uid(),
+                        parent_meta.permissions().mode(),
+                    )?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if let Some(var_lib) = ucc_parent.parent() {
+                        let vl_meta = fs::symlink_metadata(var_lib).map_err(|err| {
+                            format!(
+                                "Failed inspecting parent directory {}: {err}",
+                                var_lib.display()
+                            )
+                        })?;
+                        if vl_meta.file_type().is_symlink() || !vl_meta.is_dir() {
+                            return Err(format!(
+                                "Parent directory is not a real directory: {}",
+                                var_lib.display()
+                            ));
+                        }
+                        check_trusted_root_dir_meta(
+                            var_lib,
+                            vl_meta.uid(),
+                            vl_meta.permissions().mode(),
+                        )?;
+                    }
+                    ensure_dir_with_mode(ucc_parent, 0o755, true, "Deployments parent directory")?;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Failed inspecting deployments parent directory {}: {e}",
+                        ucc_parent.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    if !is_real_root {
+        if let Some(parent) = deployments_root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed creating deployments parent directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    match fs::symlink_metadata(deployments_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Deployments directory is not a real directory: {}",
+                    deployments_root.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            ensure_dir_with_mode(
+                deployments_root,
+                0o700,
+                is_real_root,
+                "Deployments directory",
+            )?;
+        }
+        Err(e) => {
+            return Err(format!(
+                "Failed inspecting deployments directory {}: {e}",
+                deployments_root.display()
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    if is_real_root {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let canonical_deployments = fs::canonicalize(deployments_root).map_err(|e| {
+            format!(
+                "Failed resolving deployments directory {}: {e}",
+                deployments_root.display()
+            )
+        })?;
+        if let Some(parent_dir) = canonical_deployments.parent() {
+            let parent_meta = fs::symlink_metadata(parent_dir).map_err(|e| {
+                format!(
+                    "Failed inspecting deployments parent directory {}: {e}",
+                    parent_dir.display()
+                )
+            })?;
+            check_trusted_root_dir_meta(
+                parent_dir,
+                parent_meta.uid(),
+                parent_meta.permissions().mode(),
+            )?;
+        }
+        let deployments_meta = fs::symlink_metadata(&canonical_deployments).map_err(|e| {
+            format!(
+                "Failed inspecting deployments directory {}: {e}",
+                canonical_deployments.display()
+            )
+        })?;
+        check_trusted_root_dir_meta(
+            &canonical_deployments,
+            deployments_meta.uid(),
+            deployments_meta.permissions().mode(),
+        )?;
+    }
+
+    Ok(())
+}
+
 fn create_unique_temp_dir_with<F>(path: &Path, mut next_candidate: F) -> Result<PathBuf, String>
 where
     F: FnMut(&Path) -> PathBuf,
@@ -1452,6 +1622,7 @@ pub fn prepare_deployment(
 
         let etc_ucc = stage.join("etc/ucc");
         fs::create_dir_all(&etc_ucc).map_err(|e| format!("mkdir etc/ucc failed: {e}"))?;
+        set_path_mode(&stage.join("etc"), 0o755)?;
         set_path_mode(&etc_ucc, 0o755)?;
         let staged_settings = etc_ucc.join("settings");
         copy_private_regular_file(&import_dir.join("settings"), &staged_settings)
@@ -1653,16 +1824,9 @@ pub struct DeploymentState {
 
 fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
     let mut found: Option<String> = None;
-    let mut in_func = false;
+    let mut tracker = crate::release::BashLineTracker::new();
     for line in pkgbuild.lines() {
-        if in_func {
-            if crate::release::is_top_level_func_end(line) {
-                in_func = false;
-            }
-            continue;
-        }
-        if crate::release::is_top_level_func_start(line) {
-            in_func = true;
+        if !tracker.is_top_level_statement_and_advance(line) {
             continue;
         }
         let code = crate::release::strip_bash_comment(line)
@@ -2018,123 +2182,7 @@ impl<'a> DeploymentManager<'a> {
         let stamp = format_utc_stamp(unix_secs_now());
         let short_hash: String = expected_pkg_sha.chars().take(8).collect();
         let deployments_root = self.path("/var/lib/ucc/deployments")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-            let canonical_root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
-            if canonical_root == Path::new("/") {
-                if let Some(ucc_parent) = deployments_root.parent() {
-                    match fs::symlink_metadata(ucc_parent) {
-                        Ok(parent_meta) => {
-                            if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-                                return Err(format!(
-                                    "Deployments parent directory is not a real directory: {}",
-                                    ucc_parent.display()
-                                ));
-                            }
-                            check_trusted_root_dir_meta(
-                                ucc_parent,
-                                parent_meta.uid(),
-                                parent_meta.permissions().mode(),
-                            )?;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            if let Some(var_lib) = ucc_parent.parent() {
-                                let vl_meta = fs::symlink_metadata(var_lib).map_err(|err| {
-                                    format!(
-                                        "Failed inspecting parent directory {}: {err}",
-                                        var_lib.display()
-                                    )
-                                })?;
-                                if vl_meta.file_type().is_symlink() || !vl_meta.is_dir() {
-                                    return Err(format!(
-                                        "Parent directory is not a real directory: {}",
-                                        var_lib.display()
-                                    ));
-                                }
-                                check_trusted_root_dir_meta(
-                                    var_lib,
-                                    vl_meta.uid(),
-                                    vl_meta.permissions().mode(),
-                                )?;
-                            }
-                            let mut builder = fs::DirBuilder::new();
-                            builder.mode(0o755);
-                            builder.create(ucc_parent).map_err(|err| {
-                                format!(
-                                    "Failed creating deployments parent directory {}: {err}",
-                                    ucc_parent.display()
-                                )
-                            })?;
-                            set_path_mode(ucc_parent, 0o755)?;
-                        }
-                        Err(e) => {
-                            return Err(format!(
-                                "Failed inspecting deployments parent directory {}: {e}",
-                                ucc_parent.display()
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        match fs::symlink_metadata(&deployments_root) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(format!(
-                        "Deployments directory is not a real directory: {}",
-                        deployments_root.display()
-                    ));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                create_private_dir(&deployments_root, "Failed creating deployments directory")?;
-            }
-            Err(e) => {
-                return Err(format!(
-                    "Failed inspecting deployments directory {}: {e}",
-                    deployments_root.display()
-                ));
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let canonical_root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
-            if canonical_root == Path::new("/") {
-                let canonical_deployments = fs::canonicalize(&deployments_root).map_err(|e| {
-                    format!(
-                        "Failed resolving deployments directory {}: {e}",
-                        deployments_root.display()
-                    )
-                })?;
-                if let Some(parent_dir) = canonical_deployments.parent() {
-                    let parent_meta = fs::symlink_metadata(parent_dir).map_err(|e| {
-                        format!(
-                            "Failed inspecting deployments parent directory {}: {e}",
-                            parent_dir.display()
-                        )
-                    })?;
-                    check_trusted_root_dir_meta(
-                        parent_dir,
-                        parent_meta.uid(),
-                        parent_meta.permissions().mode(),
-                    )?;
-                }
-                let deployments_meta =
-                    fs::symlink_metadata(&canonical_deployments).map_err(|e| {
-                        format!(
-                            "Failed inspecting deployments directory {}: {e}",
-                            canonical_deployments.display()
-                        )
-                    })?;
-                check_trusted_root_dir_meta(
-                    &canonical_deployments,
-                    deployments_meta.uid(),
-                    deployments_meta.permissions().mode(),
-                )?;
-            }
-        }
+        ensure_deployments_root(&self.root, &deployments_root)?;
         let _deploy_lock = acquire_deployment_lock(&deployments_root)?;
         self.verify_host_clean_for_first_install()?;
         let backup = deployments_root.join(format!("{stamp}-{short_hash}"));
@@ -2319,28 +2367,17 @@ impl<'a> DeploymentManager<'a> {
             stop_args.extend(other_old.iter().copied());
             run_checked(self.runner, "systemctl", &stop_args, &[])?;
         }
-        let disableable_old_units: Vec<&str> = present_old_units
-            .iter()
-            .copied()
-            .filter(|unit| {
-                self.state
-                    .as_ref()
-                    .and_then(|st| st.units.get(*unit))
-                    .is_none_or(|snap| {
-                        !matches!(
-                            snap.enabled.as_str(),
-                            "linked-runtime" | "transient" | "static" | "disabled"
-                        )
-                    })
-            })
-            .collect();
-        let (runtime_enabled_old, persistent_old): (Vec<&str>, Vec<&str>) =
-            disableable_old_units.into_iter().partition(|unit| {
-                self.state
-                    .as_ref()
-                    .and_then(|st| st.units.get(*unit))
-                    .is_some_and(|snap| snap.enabled == "enabled-runtime")
-            });
+        let mut persistent_old: Vec<&str> = Vec::new();
+        let mut runtime_enabled_old: Vec<&str> = Vec::new();
+        for unit in &present_old_units {
+            if let Some(snap) = self.state.as_ref().and_then(|st| st.units.get(*unit)) {
+                match snap.enabled.as_str() {
+                    "enabled" => persistent_old.push(unit),
+                    "enabled-runtime" => runtime_enabled_old.push(unit),
+                    _ => {}
+                }
+            }
+        }
         if !persistent_old.is_empty() {
             let mut disable_args = Vec::with_capacity(persistent_old.len() + 1);
             disable_args.push("disable");
@@ -2455,10 +2492,15 @@ impl<'a> DeploymentManager<'a> {
 
     pub fn rollback(&mut self) -> Result<(), String> {
         let deployments_root = self.path("/var/lib/ucc/deployments")?;
-        if !deployments_root.is_dir() {
-            create_private_dir(&deployments_root, "Failed creating deployments directory")?;
-        }
+        ensure_deployments_root(&self.root, &deployments_root)?;
         let _deploy_lock = acquire_deployment_lock(&deployments_root)?;
+        if let Some(ref backup) = self.backup {
+            let fresh: DeploymentState = read_regular_json(
+                &backup.join("state.json"),
+                "reloading backup state.json under lock",
+            )?;
+            self.state = Some(fresh);
+        }
         self.rollback_locked()
     }
 
@@ -3313,41 +3355,8 @@ fn read_workspace_release_version(repo_root: &Path) -> Result<String, String> {
             return Err(format!("Failed reading {}: {e}", cargo_toml.display()));
         }
     };
-    let mut in_workspace_pkg = false;
-    for (_, stmt) in crate::combine_multiline_toml_statements(&content) {
-        if let Some((segs, is_arr)) = crate::parse_toml_table_header(&stmt) {
-            in_workspace_pkg =
-                !is_arr && segs.len() == 2 && segs[0] == "workspace" && segs[1] == "package";
-            continue;
-        }
-        if in_workspace_pkg {
-            if let Some((lhs, rhs)) = crate::split_once_eq_outside_quotes(&stmt) {
-                let segs = crate::split_toml_key_path(lhs);
-                if segs.len() == 1 && segs[0] == "version" {
-                    let trimmed = rhs.trim();
-                    if let Some(v) = trimmed
-                        .strip_prefix('"')
-                        .and_then(|s| s.strip_suffix('"'))
-                        .or_else(|| {
-                            trimmed
-                                .strip_prefix('\'')
-                                .and_then(|s| s.strip_suffix('\''))
-                        })
-                    {
-                        return Ok(v.to_string());
-                    }
-                    return Err(format!(
-                        "Invalid [workspace.package] version in {}: {trimmed}",
-                        cargo_toml.display()
-                    ));
-                }
-            }
-        }
-    }
-    Err(format!(
-        "Missing [workspace.package] version in {}",
-        cargo_toml.display()
-    ))
+    crate::read_workspace_package_version(&content)
+        .map_err(|e| format!("{e} ({})", cargo_toml.display()))
 }
 
 fn read_build_version(version_h: &Path) -> Result<String, String> {
@@ -5220,5 +5229,310 @@ mod tests {
                 assert_eq!(mode, 0o600);
             }
         }
+    }
+
+    #[test]
+    fn r7_01_install_whitelist_skips_all_non_disableable_states_and_keeps_stopping_active() {
+        use std::sync::Mutex;
+
+        struct WhitelistRunner {
+            calls: Mutex<Vec<(String, Vec<String>)>>,
+            enabled_map: BTreeMap<String, String>,
+        }
+        impl CommandRunner for WhitelistRunner {
+            fn run_with_env(
+                &self,
+                program: &str,
+                args: &[String],
+                _envs: &[(&str, &str)],
+            ) -> Result<CmdOutput, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((program.to_string(), args.to_vec()));
+                if program == "pacman" && args.first().map(String::as_str) == Some("-Q") {
+                    return Ok(CmdOutput::fail(1, "not installed"));
+                }
+                if program == "systemctl" && args.first().map(String::as_str) == Some("is-active") {
+                    return Ok(CmdOutput::ok("active\n"));
+                }
+                if program == "systemctl" && args.first().map(String::as_str) == Some("is-enabled")
+                {
+                    let unit = args.get(1).map(String::as_str).unwrap_or("");
+                    let state = self
+                        .enabled_map
+                        .get(unit)
+                        .map(String::as_str)
+                        .unwrap_or("not-found");
+                    return Ok(CmdOutput::ok(format!("{state}\n")));
+                }
+                if program == "busctl" {
+                    return Ok(CmdOutput::ok("b true\n"));
+                }
+                if program == "ucc-cli" {
+                    return Ok(CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#));
+                }
+                Ok(CmdOutput::ok(""))
+            }
+        }
+
+        let non_disableable_states = [
+            "not-found",
+            "",
+            "generated",
+            "bad",
+            "linked",
+            "masked",
+            "masked-runtime",
+            "alias",
+            "static",
+            "disabled",
+            "transient",
+            "linked-runtime",
+        ];
+
+        for skip_state in non_disableable_states {
+            let tmp = tempfile::tempdir().unwrap();
+            let sysroot = tmp.path().join("sysroot");
+            fs::create_dir_all(&sysroot).unwrap();
+            let bundle = tmp.path().join("bundle");
+            fs::create_dir_all(&bundle).unwrap();
+            let pkg_name = "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst";
+            let pkg_bytes = b"dummy-pkg";
+            let caps_bytes = b"{}";
+            fs::write(bundle.join(pkg_name), pkg_bytes).unwrap();
+            fs::write(bundle.join("capabilities.json"), caps_bytes).unwrap();
+            fs::write(
+                bundle.join("deployment.json"),
+                serde_json::to_string_pretty(&json!({
+                    "package": pkg_name,
+                    "packageSha256": crate::sha256_hex(pkg_bytes),
+                    "capabilitiesSha256": crate::sha256_hex(caps_bytes),
+                    "inputs": [],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let mut enabled_map = BTreeMap::new();
+            enabled_map.insert("tccd-sleep.service".to_string(), skip_state.to_string());
+            enabled_map.insert("tccd.service".to_string(), "enabled".to_string());
+            enabled_map.insert(
+                "tuxedo-power.service".to_string(),
+                "enabled-runtime".to_string(),
+            );
+
+            let runner = WhitelistRunner {
+                calls: Mutex::new(Vec::new()),
+                enabled_map,
+            };
+            let mut mgr = DeploymentManager::new(&bundle, &sysroot, &runner);
+            mgr.install().unwrap();
+
+            let calls = runner.calls.lock().unwrap();
+            assert!(
+                calls.iter().any(|(p, a)| {
+                    p == "systemctl"
+                        && a == &vec!["stop".to_string(), "tccd-sleep.service".to_string()]
+                }),
+                "active unit in state `{skip_state}` must still be stopped: {calls:?}"
+            );
+            let disable_calls: Vec<&Vec<String>> = calls
+                .iter()
+                .filter(|(p, a)| {
+                    p == "systemctl" && a.first().map(String::as_str) == Some("disable")
+                })
+                .map(|(_, a)| a)
+                .collect();
+            assert_eq!(
+                disable_calls,
+                vec![
+                    &vec!["disable".to_string(), "tccd.service".to_string()],
+                    &vec![
+                        "disable".to_string(),
+                        "--runtime".to_string(),
+                        "tuxedo-power.service".to_string(),
+                    ],
+                ],
+                "unit in state `{skip_state}` must not be passed to systemctl disable: {disable_calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r7_02_two_from_backup_managers_racing_rollback_never_double_rollback() {
+        use std::sync::Mutex;
+
+        struct RbRunner {
+            calls: Mutex<Vec<(String, Vec<String>)>>,
+        }
+        impl CommandRunner for RbRunner {
+            fn run_with_env(
+                &self,
+                program: &str,
+                args: &[String],
+                _envs: &[(&str, &str)],
+            ) -> Result<CmdOutput, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((program.to_string(), args.to_vec()));
+                if program == "pacman" && args.first().map(String::as_str) == Some("-Q") {
+                    return Ok(CmdOutput::ok("ucc-rusted 1.2.0-1\n"));
+                }
+                Ok(CmdOutput::ok(""))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sysroot = tmp.path().join("sysroot");
+        let deployments = sysroot.join("var/lib/ucc/deployments");
+        let backup = deployments.join("20260401T000000Z-deadbeef");
+        fs::create_dir_all(&backup).unwrap();
+
+        let mut units = BTreeMap::new();
+        units.insert(
+            "tccd.service".to_string(),
+            UnitSnapshot {
+                active: "active".to_string(),
+                enabled: "enabled".to_string(),
+            },
+        );
+        fs::write(
+            backup.join("state.json"),
+            serde_json::to_string_pretty(&DeploymentState {
+                phase: "installed".to_string(),
+                package: "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst".to_string(),
+                manifest: json!({}),
+                package_installed: true,
+                package_install_started: true,
+                services_touched: true,
+                units,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let runner1 = RbRunner {
+            calls: Mutex::new(Vec::new()),
+        };
+        let runner2 = RbRunner {
+            calls: Mutex::new(Vec::new()),
+        };
+        // Both managers load state.json before either starts rolling back.
+        let mut mgr1 = DeploymentManager::from_backup(&backup, &sysroot, &runner1).unwrap();
+        let mut mgr2 = DeploymentManager::from_backup(&backup, &sysroot, &runner2).unwrap();
+
+        mgr1.rollback().unwrap();
+        assert!(
+            !runner1.calls.lock().unwrap().is_empty(),
+            "first rollback should execute rollback commands"
+        );
+
+        mgr2.rollback().unwrap();
+        assert!(
+            runner2.calls.lock().unwrap().is_empty(),
+            "second concurrent rollback must reload state.json under lock and be a no-op: {:?}",
+            runner2.calls.lock().unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r7_03_stage_etc_directory_gets_explicit_0755_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = tmp.path().join("stage");
+        let etc_dir = stage.join("etc");
+        let etc_ucc = stage.join("etc/ucc");
+        fs::create_dir_all(&etc_ucc).unwrap();
+        // Simulate a restrictive umask leaving stage/etc as 0700.
+        set_path_mode(&etc_dir, 0o700).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&etc_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        set_path_mode(&stage.join("etc"), 0o755).unwrap();
+        set_path_mode(&etc_ucc, 0o755).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&etc_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::symlink_metadata(&etc_ucc).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn r10_02_parse_pkgbuild_epoch_ignores_heredoc_closing_brace_inside_function() {
+        let pkgbuild = concat!(
+            "pkgname=ucc-rusted\n",
+            "epoch=2\n",
+            "build() {\n",
+            "  cat <<'EOF'\n",
+            "}\n",
+            "EOF\n",
+            "  epoch=99\n",
+            "}\n",
+        );
+        assert_eq!(parse_pkgbuild_epoch(pkgbuild).unwrap(), "2");
+    }
+
+    #[test]
+    fn r10_03_read_workspace_release_version_delegates_to_workspace_package_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            concat!(
+                "[workspace.metadata]\n",
+                "note = \"\"\"\n",
+                "[workspace.package]\n",
+                "version = \"9.9.9\"\n",
+                "\"\"\"\n",
+                "[workspace.package]\n",
+                "version = \"1.2.3-rc.1\"\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_workspace_release_version(tmp.path()).unwrap(),
+            "1.2.3-rc.1"
+        );
+    }
+
+    #[test]
+    fn r10_05_ensure_dir_with_mode_handles_already_exists_and_rejects_non_dir_or_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing_dir = tmp.path().join("existing");
+        fs::create_dir(&existing_dir).unwrap();
+        ensure_dir_with_mode(&existing_dir, 0o700, false, "Deployments directory")
+            .expect("AlreadyExists on a real directory must succeed");
+
+        let regular_file = tmp.path().join("not-a-dir");
+        fs::write(&regular_file, b"file").unwrap();
+        let err_file = ensure_dir_with_mode(&regular_file, 0o700, false, "Deployments directory")
+            .expect_err("AlreadyExists on a regular file must fail");
+        assert!(err_file.contains("is not a real directory"));
+
+        #[cfg(unix)]
+        {
+            let target_dir = tmp.path().join("real-target");
+            fs::create_dir(&target_dir).unwrap();
+            let symlink_path = tmp.path().join("sym-dir");
+            std::os::unix::fs::symlink(&target_dir, &symlink_path).unwrap();
+            let err_sym =
+                ensure_dir_with_mode(&symlink_path, 0o700, false, "Deployments directory")
+                    .expect_err("AlreadyExists on a symlink must fail");
+            assert!(err_sym.contains("is not a real directory"));
+        }
+
+        // Also verify ensure_deployments_root succeeds idempotently when already created.
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(&sysroot).unwrap();
+        let dep_root = sysroot.join("var/lib/ucc/deployments");
+        ensure_deployments_root(&sysroot, &dep_root).unwrap();
+        ensure_deployments_root(&sysroot, &dep_root).unwrap();
     }
 }

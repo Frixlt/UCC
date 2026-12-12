@@ -3056,6 +3056,34 @@ fn r15_debian_control_does_not_require_removed_policykit_1_only() {
     }
 }
 
+fn cfg_meta_has_test(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool> {
+    if meta.path.is_ident("test") {
+        return Ok(true);
+    }
+    if meta.path.is_ident("not") {
+        if meta.input.peek(syn::token::Paren) {
+            let _ = meta.input.parse::<proc_macro2::Group>()?;
+        }
+        return Ok(false);
+    }
+    if meta.path.is_ident("all") || meta.path.is_ident("any") {
+        let mut found = false;
+        meta.parse_nested_meta(|nested| {
+            if cfg_meta_has_test(&nested)? {
+                found = true;
+            }
+            Ok(())
+        })?;
+        return Ok(found);
+    }
+    if meta.input.peek(syn::Token![=]) {
+        let _ = meta.value()?.parse::<syn::Expr>()?;
+    } else if meta.input.peek(syn::token::Paren) {
+        let _ = meta.input.parse::<proc_macro2::Group>()?;
+    }
+    Ok(false)
+}
+
 fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         if !attr.path().is_ident("cfg") {
@@ -3063,7 +3091,7 @@ fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
         }
         let mut is_test = false;
         let _ = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("test") {
+            if cfg_meta_has_test(&meta)? {
                 is_test = true;
             }
             Ok(())
@@ -3114,42 +3142,123 @@ fn find_prepare_deployment_block(items: &[syn::Item]) -> Option<&syn::Block> {
     None
 }
 
-fn block_invokes_install_runtime(block: &syn::Block) -> bool {
-    struct InstallRuntimeVisitor {
+fn item_attrs(item: &syn::Item) -> Option<&[syn::Attribute]> {
+    match item {
+        syn::Item::Const(i) => Some(&i.attrs),
+        syn::Item::Enum(i) => Some(&i.attrs),
+        syn::Item::ExternCrate(i) => Some(&i.attrs),
+        syn::Item::Fn(i) => Some(&i.attrs),
+        syn::Item::ForeignMod(i) => Some(&i.attrs),
+        syn::Item::Impl(i) => Some(&i.attrs),
+        syn::Item::Macro(i) => Some(&i.attrs),
+        syn::Item::Mod(i) => Some(&i.attrs),
+        syn::Item::Static(i) => Some(&i.attrs),
+        syn::Item::Struct(i) => Some(&i.attrs),
+        syn::Item::Trait(i) => Some(&i.attrs),
+        syn::Item::TraitAlias(i) => Some(&i.attrs),
+        syn::Item::Type(i) => Some(&i.attrs),
+        syn::Item::Union(i) => Some(&i.attrs),
+        syn::Item::Use(i) => Some(&i.attrs),
+        _ => None,
+    }
+}
+
+fn expr_attrs(expr: &syn::Expr) -> Option<&[syn::Attribute]> {
+    match expr {
+        syn::Expr::Array(e) => Some(&e.attrs),
+        syn::Expr::Assign(e) => Some(&e.attrs),
+        syn::Expr::Async(e) => Some(&e.attrs),
+        syn::Expr::Await(e) => Some(&e.attrs),
+        syn::Expr::Binary(e) => Some(&e.attrs),
+        syn::Expr::Block(e) => Some(&e.attrs),
+        syn::Expr::Break(e) => Some(&e.attrs),
+        syn::Expr::Call(e) => Some(&e.attrs),
+        syn::Expr::Cast(e) => Some(&e.attrs),
+        syn::Expr::Closure(e) => Some(&e.attrs),
+        syn::Expr::Const(e) => Some(&e.attrs),
+        syn::Expr::Continue(e) => Some(&e.attrs),
+        syn::Expr::Field(e) => Some(&e.attrs),
+        syn::Expr::ForLoop(e) => Some(&e.attrs),
+        syn::Expr::Group(e) => Some(&e.attrs),
+        syn::Expr::If(e) => Some(&e.attrs),
+        syn::Expr::Index(e) => Some(&e.attrs),
+        syn::Expr::Infer(e) => Some(&e.attrs),
+        syn::Expr::Let(e) => Some(&e.attrs),
+        syn::Expr::Lit(e) => Some(&e.attrs),
+        syn::Expr::Loop(e) => Some(&e.attrs),
+        syn::Expr::Macro(e) => Some(&e.attrs),
+        syn::Expr::Match(e) => Some(&e.attrs),
+        syn::Expr::MethodCall(e) => Some(&e.attrs),
+        syn::Expr::Paren(e) => Some(&e.attrs),
+        syn::Expr::Path(e) => Some(&e.attrs),
+        syn::Expr::Range(e) => Some(&e.attrs),
+        syn::Expr::Reference(e) => Some(&e.attrs),
+        syn::Expr::Repeat(e) => Some(&e.attrs),
+        syn::Expr::Return(e) => Some(&e.attrs),
+        syn::Expr::Struct(e) => Some(&e.attrs),
+        syn::Expr::Try(e) => Some(&e.attrs),
+        syn::Expr::TryBlock(e) => Some(&e.attrs),
+        syn::Expr::Tuple(e) => Some(&e.attrs),
+        syn::Expr::Unary(e) => Some(&e.attrs),
+        syn::Expr::Unsafe(e) => Some(&e.attrs),
+        syn::Expr::While(e) => Some(&e.attrs),
+        syn::Expr::Yield(e) => Some(&e.attrs),
+        _ => None,
+    }
+}
+
+fn scan_macro_tokens_for_install_runtime_str(tokens: proc_macro2::TokenStream) -> bool {
+    for tt in tokens {
+        match tt {
+            proc_macro2::TokenTree::Group(g) => {
+                if scan_macro_tokens_for_install_runtime_str(g.stream()) {
+                    return true;
+                }
+            }
+            proc_macro2::TokenTree::Literal(lit) => {
+                if let Ok(s) =
+                    syn::parse2::<syn::LitStr>(proc_macro2::TokenTree::Literal(lit).into())
+                {
+                    if s.value().contains("install-runtime") {
+                        return true;
+                    }
+                }
+            }
+            proc_macro2::TokenTree::Ident(_) | proc_macro2::TokenTree::Punct(_) => {}
+        }
+    }
+    false
+}
+
+fn expr_arg_contains_install_runtime_str(expr: &syn::Expr) -> bool {
+    struct ArgStrFinder {
         found: bool,
     }
 
-    fn scan_macro_tokens(tokens: proc_macro2::TokenStream) -> bool {
-        for tt in tokens {
-            match tt {
-                proc_macro2::TokenTree::Group(g) => {
-                    if scan_macro_tokens(g.stream()) {
-                        return true;
-                    }
-                }
-                proc_macro2::TokenTree::Ident(id) => {
-                    if id == "install_runtime" {
-                        return true;
-                    }
-                }
-                proc_macro2::TokenTree::Literal(lit) => {
-                    if let Ok(s) =
-                        syn::parse2::<syn::LitStr>(proc_macro2::TokenTree::Literal(lit).into())
-                    {
-                        if s.value().contains("install-runtime") {
-                            return true;
-                        }
-                    }
-                }
-                proc_macro2::TokenTree::Punct(_) => {}
-            }
-        }
-        false
-    }
+    impl<'ast> syn::visit::Visit<'ast> for ArgStrFinder {
+        fn visit_attribute(&mut self, _attr: &'ast syn::Attribute) {}
 
-    impl<'ast> syn::visit::Visit<'ast> for InstallRuntimeVisitor {
-        fn visit_attribute(&mut self, _attr: &'ast syn::Attribute) {
-            // Skip attributes (including doc comments `/// ...` desugared as `#[doc = ...]`).
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            if item_attrs(item).is_some_and(has_cfg_test_attr) {
+                return;
+            }
+            syn::visit::visit_item(self, item);
+        }
+
+        fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+            match stmt {
+                syn::Stmt::Local(local) if has_cfg_test_attr(&local.attrs) => return,
+                syn::Stmt::Macro(mac) if has_cfg_test_attr(&mac.attrs) => return,
+                _ => {}
+            }
+            syn::visit::visit_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+            if expr_attrs(expr).is_some_and(has_cfg_test_attr) {
+                return;
+            }
+            syn::visit::visit_expr(self, expr);
         }
 
         fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
@@ -3158,16 +3267,81 @@ fn block_invokes_install_runtime(block: &syn::Block) -> bool {
             }
         }
 
-        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
-            if ident == "install_runtime" {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if scan_macro_tokens_for_install_runtime_str(mac.tokens.clone()) {
                 self.found = true;
             }
         }
+    }
 
-        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            if scan_macro_tokens(mac.tokens.clone()) {
+    let mut finder = ArgStrFinder { found: false };
+    syn::visit::visit_expr(&mut finder, expr);
+    finder.found
+}
+
+fn block_invokes_install_runtime(block: &syn::Block) -> bool {
+    struct InstallRuntimeVisitor {
+        found: bool,
+    }
+
+    impl<'ast> syn::visit::Visit<'ast> for InstallRuntimeVisitor {
+        fn visit_attribute(&mut self, _attr: &'ast syn::Attribute) {
+            // Skip attributes (including doc comments `/// ...` desugared as `#[doc = ...]`).
+        }
+
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            if item_attrs(item).is_some_and(has_cfg_test_attr) {
+                return;
+            }
+            syn::visit::visit_item(self, item);
+        }
+
+        fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+            match stmt {
+                syn::Stmt::Local(local) if has_cfg_test_attr(&local.attrs) => return,
+                syn::Stmt::Macro(mac) if has_cfg_test_attr(&mac.attrs) => return,
+                _ => {}
+            }
+            syn::visit::visit_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+            if expr_attrs(expr).is_some_and(has_cfg_test_attr) {
+                return;
+            }
+            syn::visit::visit_expr(self, expr);
+        }
+
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if has_cfg_test_attr(&call.attrs) {
+                return;
+            }
+            if let syn::Expr::Path(expr_path) = &*call.func {
+                if expr_path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == "install_runtime")
+                {
+                    self.found = true;
+                }
+            }
+            if call.args.iter().any(expr_arg_contains_install_runtime_str) {
                 self.found = true;
             }
+            syn::visit::visit_expr_call(self, call);
+        }
+
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            if has_cfg_test_attr(&call.attrs) {
+                return;
+            }
+            if call.method == "install_runtime"
+                || call.args.iter().any(expr_arg_contains_install_runtime_str)
+            {
+                self.found = true;
+            }
+            syn::visit::visit_expr_method_call(self, call);
         }
     }
 
@@ -5374,4 +5548,34 @@ fn r9_02_and_r9_03_helper_regressions() {
         !prepare_deployment_ast_invokes_install_runtime(fake_maint),
         "R9-02: comments and other functions must not satisfy prepare_deployment AST check"
     );
+
+    // R9-03: negative regressions for unused string literal, local variable, nested #[cfg(test)],
+    // and #[cfg(all(test, unix))] prepare_deployment before empty prod prepare_deployment.
+    for (label, src) in [
+        (
+            "unused string literal",
+            r#"pub fn prepare_deployment() { let _ = "install-runtime"; }"#,
+        ),
+        (
+            "local variable named install_runtime",
+            r#"pub fn prepare_deployment() { let install_runtime = false; let _ = install_runtime; }"#,
+        ),
+        (
+            "nested #[cfg(test)] fn calling install_runtime",
+            r#"pub fn prepare_deployment() { #[cfg(test)] fn t() { install_runtime(); } }"#,
+        ),
+        (
+            "#[cfg(all(test, unix))] prepare_deployment before empty prod prepare_deployment",
+            r#"
+                #[cfg(all(test, unix))]
+                fn prepare_deployment() { install_runtime(); }
+                fn prepare_deployment() {}
+            "#,
+        ),
+    ] {
+        assert!(
+            !prepare_deployment_ast_invokes_install_runtime(src),
+            "R9-03: {label} must return false"
+        );
+    }
 }

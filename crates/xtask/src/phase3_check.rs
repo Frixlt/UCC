@@ -1272,11 +1272,26 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                 for entry in entries {
                     match entry {
                         Ok(entry) => match entry.file_name().into_string() {
-                            Ok(name) => {
-                                if name != "uccd" && name != "xtask" {
-                                    sibling_crate_names.push(name);
+                            Ok(name) => match fs::symlink_metadata(entry.path()) {
+                                Ok(meta) if meta.file_type().is_symlink() => {
+                                    violations.push(format!("crates/{name}: symlink is forbidden"));
                                 }
-                            }
+                                Ok(meta) if meta.is_dir() => {
+                                    if name != "uccd" && name != "xtask" {
+                                        sibling_crate_names.push(name);
+                                    }
+                                }
+                                Ok(meta) if meta.is_file() => {}
+                                Ok(_) => {
+                                    violations.push(format!(
+                                        "crates/{name}: unsupported non-regular/non-directory entry"
+                                    ));
+                                }
+                                Err(err) => {
+                                    violations
+                                        .push(format!("crates/{name}: metadata error: {err}"));
+                                }
+                            },
                             Err(raw) => violations.push(format!(
                                 "crates: non-UTF-8 directory entry is forbidden: {}",
                                 raw.to_string_lossy()
@@ -1675,7 +1690,10 @@ fn has_forbid_unsafe_code(cleaned: &str) -> bool {
             .strip_prefix("forbid(")
             .and_then(|s| s.strip_suffix(')'))
         {
-            if args.split(',').any(|item| item == "unsafe_code") {
+            if args
+                .split(',')
+                .any(|item| item.strip_prefix("r#").unwrap_or(item) == "unsafe_code")
+            {
                 return true;
             }
         }
@@ -2015,14 +2033,6 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-fn is_excluded_test_mod_path(
-    norm_path: &Path,
-    excluded_files: &BTreeSet<PathBuf>,
-    excluded_dirs: &BTreeSet<PathBuf>,
-) -> bool {
-    excluded_files.contains(norm_path) || excluded_dirs.iter().any(|dir| norm_path.starts_with(dir))
-}
-
 fn skip_rust_string_or_char(bytes: &[u8], i: usize) -> Option<usize> {
     let len = bytes.len();
     if i >= len {
@@ -2112,353 +2122,6 @@ fn skip_rust_string_or_char(bytes: &[u8], i: usize) -> Option<usize> {
     None
 }
 
-fn find_matching_bracket(bytes: &[u8], open_bracket: usize) -> Option<usize> {
-    let len = bytes.len();
-    let mut i = open_bracket + 1;
-    let mut depth = 1usize;
-    while i < len {
-        if let Some(next) = skip_rust_string_or_char(bytes, i) {
-            i = next;
-            continue;
-        }
-        match bytes[i] {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_matching_paren(bytes: &[u8], open_paren: usize) -> Option<usize> {
-    let len = bytes.len();
-    let mut i = open_paren + 1;
-    let mut depth = 1usize;
-    while i < len {
-        if let Some(next) = skip_rust_string_or_char(bytes, i) {
-            i = next;
-            continue;
-        }
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_path_attr_value(attr_body: &str) -> Option<String> {
-    let trimmed = attr_body.trim();
-    let rest = trimmed.strip_prefix("path")?;
-    if rest.chars().next().is_some_and(is_ident_continue_char) {
-        return None;
-    }
-    let val = rest.trim_start().strip_prefix('=')?.trim();
-    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some('\\') => out.push('\\'),
-                    Some('"') => out.push('"'),
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        return Some(out);
-    }
-    if let Some(raw_rest) = val.strip_prefix('r') {
-        let hashes = raw_rest.bytes().take_while(|&b| b == b'#').count();
-        let after_hashes = &raw_rest[hashes..];
-        if let Some(after_open) = after_hashes.strip_prefix('"') {
-            let suffix = format!("\"{}", "#".repeat(hashes));
-            if let Some(inner) = after_open.strip_suffix(&suffix) {
-                return Some(inner.to_string());
-            }
-        }
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_cfg_test_out_of_line_mod_targets(
-    uccd_src: &Path,
-    parent_file: &Path,
-    comment_stripped: &str,
-    force_all_mods_test: bool,
-    loaded_via_path_attr: bool,
-    excluded_files: &mut BTreeSet<PathBuf>,
-    excluded_dirs: &mut BTreeSet<PathBuf>,
-    path_loaded_files: &mut BTreeSet<PathBuf>,
-) -> bool {
-    let mut changed = false;
-    let parent_dir = parent_file.parent().unwrap_or_else(|| Path::new(""));
-    let bin_dir = normalize_lexical_path(&uccd_src.join("bin"));
-    let is_bin_crate_root = normalize_lexical_path(parent_dir) == bin_dir;
-    let file_base_dir = if loaded_via_path_attr || is_bin_crate_root {
-        parent_dir.to_path_buf()
-    } else {
-        match parent_file.file_name().and_then(|s| s.to_str()) {
-            Some("lib.rs" | "main.rs" | "mod.rs") => parent_dir.to_path_buf(),
-            _ => parent_dir.join(parent_file.file_stem().unwrap_or_default()),
-        }
-    };
-
-    let bytes = comment_stripped.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut brace_depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut inline_mod_stack: Vec<(usize, String, bool, bool)> = Vec::new();
-    let mut cfg_test_block_depths: Vec<usize> = Vec::new();
-    let mut file_is_cfg_test = force_all_mods_test;
-    let mut pending_cfg_test = false;
-    let mut pending_path: Option<String> = None;
-
-    while i < len {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b == b'#' {
-            let after_hash = skip_ws(bytes, i + 1);
-            if after_hash < len && bytes[after_hash] == b'!' {
-                let open = skip_ws(bytes, after_hash + 1);
-                if open < len && bytes[open] == b'[' {
-                    if let Some(close) = find_matching_bracket(bytes, open) {
-                        if paren_depth == 0 && bracket_depth == 0 {
-                            let attr_body = &comment_stripped[open + 1..close];
-                            if arch_check::is_cfg_test_attribute(attr_body.trim()) {
-                                if brace_depth == 0 {
-                                    file_is_cfg_test = true;
-                                } else if let Some(top) = inline_mod_stack.last_mut() {
-                                    if brace_depth == top.0 + 1 {
-                                        top.2 = true;
-                                    }
-                                }
-                            }
-                        }
-                        i = close + 1;
-                        continue;
-                    }
-                }
-            } else if after_hash < len && bytes[after_hash] == b'[' {
-                if let Some(close) = find_matching_bracket(bytes, after_hash) {
-                    let in_mod_item_scope = paren_depth == 0
-                        && bracket_depth == 0
-                        && (brace_depth == 0
-                            || inline_mod_stack
-                                .last()
-                                .is_some_and(|&(d, _, _, _)| brace_depth == d + 1));
-                    if in_mod_item_scope {
-                        let attr_body = &comment_stripped[after_hash + 1..close];
-                        if arch_check::is_cfg_test_attribute(attr_body.trim()) {
-                            pending_cfg_test = true;
-                        } else if let Some(p) = parse_path_attr_value(attr_body) {
-                            pending_path = Some(p);
-                        }
-                    }
-                    i = close + 1;
-                    continue;
-                }
-            }
-            if paren_depth == 0 && bracket_depth == 0 {
-                pending_cfg_test = false;
-                pending_path = None;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(next) = skip_rust_string_or_char(bytes, i) {
-            i = next;
-            continue;
-        }
-        if b == b'(' {
-            paren_depth += 1;
-            i += 1;
-            continue;
-        }
-        if b == b')' {
-            paren_depth = paren_depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if b == b'[' {
-            bracket_depth += 1;
-            i += 1;
-            continue;
-        }
-        if b == b']' {
-            bracket_depth = bracket_depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if b == b'{' {
-            if paren_depth == 0 && bracket_depth == 0 {
-                if pending_cfg_test {
-                    cfg_test_block_depths.push(brace_depth);
-                }
-                pending_cfg_test = false;
-                pending_path = None;
-            }
-            brace_depth += 1;
-            i += 1;
-            continue;
-        }
-        if b == b'}' {
-            brace_depth = brace_depth.saturating_sub(1);
-            if paren_depth == 0 && bracket_depth == 0 {
-                while inline_mod_stack
-                    .last()
-                    .is_some_and(|(d, _, _, _)| *d >= brace_depth)
-                {
-                    inline_mod_stack.pop();
-                }
-                while cfg_test_block_depths
-                    .last()
-                    .is_some_and(|d| *d >= brace_depth)
-                {
-                    cfg_test_block_depths.pop();
-                }
-                pending_cfg_test = false;
-                pending_path = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b';' {
-            if paren_depth == 0 && bracket_depth == 0 {
-                pending_cfg_test = false;
-                pending_path = None;
-            }
-            i += 1;
-            continue;
-        }
-        if is_ident_start(b) {
-            let is_raw =
-                i + 2 < len && b == b'r' && bytes[i + 1] == b'#' && is_ident_start(bytes[i + 2]);
-            if let Some((ident, end)) = read_rust_ident(bytes, i) {
-                if !is_raw && ident == "pub" {
-                    let p = skip_ws(bytes, end);
-                    if p < len && bytes[p] == b'(' {
-                        if let Some(close) = find_matching_paren(bytes, p) {
-                            i = close + 1;
-                            continue;
-                        }
-                    }
-                    i = end;
-                    continue;
-                }
-                let in_mod_item_scope = paren_depth == 0
-                    && bracket_depth == 0
-                    && (brace_depth == 0
-                        || inline_mod_stack
-                            .last()
-                            .is_some_and(|&(d, _, _, _)| brace_depth == d + 1));
-                if in_mod_item_scope && !is_raw && ident == "mod" {
-                    let p_name = skip_ws(bytes, end);
-                    if let Some((mod_name, after_name)) = read_rust_ident(bytes, p_name) {
-                        let p_after = skip_ws(bytes, after_name);
-                        if p_after < len && bytes[p_after] == b';' {
-                            let is_test = pending_cfg_test
-                                || file_is_cfg_test
-                                || !cfg_test_block_depths.is_empty()
-                                || inline_mod_stack.iter().any(|(_, _, t, _)| *t);
-                            let first_is_path_override = inline_mod_stack
-                                .first()
-                                .is_some_and(|(_, _, _, is_po)| *is_po);
-                            if let Some(path_attr) = pending_path.take() {
-                                let mut dir =
-                                    if inline_mod_stack.is_empty() || first_is_path_override {
-                                        parent_dir.to_path_buf()
-                                    } else {
-                                        file_base_dir.clone()
-                                    };
-                                for (_, seg, _, _) in &inline_mod_stack {
-                                    dir.push(seg);
-                                }
-                                let target = normalize_lexical_path(&dir.join(path_attr));
-                                changed |= path_loaded_files.insert(target.clone());
-                                if is_test {
-                                    changed |= excluded_files.insert(target);
-                                }
-                            } else if is_test {
-                                let mut dir = if first_is_path_override {
-                                    parent_dir.to_path_buf()
-                                } else {
-                                    file_base_dir.clone()
-                                };
-                                for (_, seg, _, _) in &inline_mod_stack {
-                                    dir.push(seg);
-                                }
-                                changed |= excluded_files.insert(normalize_lexical_path(
-                                    &dir.join(format!("{mod_name}.rs")),
-                                ));
-                                changed |= excluded_dirs
-                                    .insert(normalize_lexical_path(&dir.join(mod_name)));
-                            }
-                            pending_cfg_test = false;
-                            pending_path = None;
-                            i = p_after + 1;
-                            continue;
-                        } else if p_after < len && bytes[p_after] == b'{' {
-                            let is_path_override = pending_path.is_some();
-                            let seg = pending_path.take().unwrap_or_else(|| mod_name.to_string());
-                            inline_mod_stack.push((
-                                brace_depth,
-                                seg,
-                                pending_cfg_test || !cfg_test_block_depths.is_empty(),
-                                is_path_override,
-                            ));
-                            brace_depth += 1;
-                            pending_cfg_test = false;
-                            pending_path = None;
-                            i = p_after + 1;
-                            continue;
-                        }
-                    }
-                }
-                if paren_depth == 0 && bracket_depth == 0 {
-                    pending_path = None;
-                }
-                i = end;
-                continue;
-            }
-        }
-        if paren_depth == 0 && bracket_depth == 0 {
-            pending_path = None;
-        }
-        i += 1;
-    }
-
-    changed
-}
-
 /// Checks production wiring of M16/Windows subsystems in `crates/uccd/src/` and
 /// `v1.2.0` requirement closure in `docs/architecture/REQUIREMENTS_TRACEABILITY.toml` (F-30).
 pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
@@ -2491,54 +2154,22 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
     }
 
     // Detect out-of-line `#[cfg(test)]` / `#[cfg(all(test, ...))]` `mod <name>;` declarations
-    // (including optional `#[path = "..."]`) and exclude their child files and directory trees.
-    let mut excluded_files: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut excluded_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut path_loaded_files: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut comment_stripped_files: Vec<Option<String>> = Vec::with_capacity(raw_files.len());
-    for (_, rel, content) in &raw_files {
-        match preprocess_rust_source(content, false, false) {
-            Ok(stripped) => comment_stripped_files.push(Some(stripped)),
-            Err(err) => {
-                errors.push(format!("{rel}: failed parsing Rust source: {err}"));
-                comment_stripped_files.push(None);
-            }
+    // (including `#[path = "..."]` and `#[cfg_attr(..., path = "...")]`) via syn AST and exclude
+    // files reachable only under `#[cfg(test)]` (never excluding files also referenced from
+    // production).
+    let cfg_test_only_files = match crate::arch_check::collect_cfg_test_only_files(&files) {
+        Ok(set) => set,
+        Err(err) => {
+            errors.push(format!(
+                "crates/uccd/src: failed collecting cfg(test) modules: {err}"
+            ));
+            std::collections::HashSet::new()
         }
-    }
-    loop {
-        let mut changed = false;
-        for ((norm_path, _, _), stripped_opt) in raw_files.iter().zip(comment_stripped_files.iter())
-        {
-            let Some(stripped) = stripped_opt.as_deref() else {
-                continue;
-            };
-            let already_excluded =
-                is_excluded_test_mod_path(norm_path, &excluded_files, &excluded_dirs);
-            let via_path_attr = path_loaded_files.contains(norm_path);
-            changed |= collect_cfg_test_out_of_line_mod_targets(
-                &uccd_src,
-                norm_path,
-                stripped,
-                already_excluded,
-                via_path_attr,
-                &mut excluded_files,
-                &mut excluded_dirs,
-                &mut path_loaded_files,
-            );
-        }
-        if !changed {
-            break;
-        }
-    }
+    };
 
     let mut cleaned_files: Vec<(String, String)> = Vec::new();
-    for ((norm_path, rel, content), stripped_opt) in
-        raw_files.iter().zip(comment_stripped_files.iter())
-    {
-        if is_excluded_test_mod_path(norm_path, &excluded_files, &excluded_dirs) {
-            continue;
-        }
-        if stripped_opt.is_none() {
+    for (norm_path, rel, content) in &raw_files {
+        if cfg_test_only_files.contains(norm_path) {
             continue;
         }
         // Strip comments, strings, and `#[cfg(test)]` blocks so only production callers count.
@@ -6934,25 +6565,22 @@ workspace = true
 
     #[test]
     fn round38_cfg_test_out_of_line_mod_in_bin_crate_root_resolves_sibling() {
-        let uccd_src = Path::new("/repo/crates/uccd/src");
-        let bin_file = uccd_src.join("bin/helper.rs");
-        let mut excluded_files = BTreeSet::new();
-        let mut excluded_dirs = BTreeSet::new();
-        let mut path_loaded = BTreeSet::new();
-        let changed = collect_cfg_test_out_of_line_mod_targets(
-            uccd_src,
-            &bin_file,
-            "#[cfg(test)] mod test_mod;",
-            false,
-            false,
-            &mut excluded_files,
-            &mut excluded_dirs,
-            &mut path_loaded,
-        );
-        assert!(changed);
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("crates/uccd/src/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin_file = bin_dir.join("helper.rs");
+        let test_mod_file = bin_dir.join("test_mod.rs");
+        fs::write(&bin_file, "#[cfg(test)] mod test_mod;\nfn main() {}\n").unwrap();
+        fs::write(&test_mod_file, "pub fn helper_test() {}\n").unwrap();
+
+        let excluded = crate::arch_check::collect_cfg_test_only_files(&[
+            bin_file.clone(),
+            test_mod_file.clone(),
+        ])
+        .unwrap();
         assert!(
-            excluded_files.contains(&uccd_src.join("bin/test_mod.rs")),
-            "bin crate root must resolve sibling bin/test_mod.rs, got: {excluded_files:?}"
+            excluded.contains(&normalize_lexical_path(&test_mod_file)),
+            "bin crate root must resolve sibling bin/test_mod.rs, got: {excluded:?}"
         );
     }
 
@@ -7417,5 +7045,113 @@ pub struct UccdFacade {
         // CI or UCC_REQUIRE_NON_ROOT_TESTS overrides UCC_ALLOW_SKIP_ROOT_TESTS=1.
         assert!(root_test_skip_policy(Some("1"), None, Some("1")).is_err());
         assert!(root_test_skip_policy(None, Some("1"), Some("1")).is_err());
+    }
+    #[test]
+    fn r8_01_facade_complexity_skips_regular_files_under_crates_and_rejects_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("crates/uccd/src")).unwrap();
+        fs::write(
+            root.join("crates/uccd/src/lib.rs"),
+            "pub struct UccdFacade { handle: u32 }\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/README.md"), "# Crates\n").unwrap();
+        fs::write(root.join("crates/.gitkeep"), "").unwrap();
+
+        let rep = check_uccd_facade_complexity(root);
+        assert!(
+            rep.passed,
+            "regular files like crates/README.md must be skipped, got: {:?}",
+            rep.violations
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("crates/uccd"), root.join("crates/link")).unwrap();
+            let rep_sym = check_uccd_facade_complexity(root);
+            assert!(
+                !rep_sym.passed
+                    && rep_sym
+                        .violations
+                        .iter()
+                        .any(|v| v.contains("crates/link: symlink is forbidden")),
+                "symlink crates/link must fail closed, got: {:?}",
+                rep_sym.violations
+            );
+        }
+    }
+
+    #[test]
+    fn r10_04_wiring_check_does_not_exclude_prod_and_cfg_test_shared_module() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("crates/uccd/src")).unwrap();
+        fs::create_dir_all(root.join("docs/architecture")).unwrap();
+        fs::write(
+            root.join("crates/uccd/src/lib.rs"),
+            "mod shared;\n#[cfg(test)]\n#[path = \"shared.rs\"]\nmod shared_alias;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/uccd/src/shared.rs"),
+            r#"
+pub fn apply(tx_engine: &ProfileTxEngine, arbiter: &HardwareArbiter) {
+    let _ = controllers::CoolingController::new();
+    let _ = tx_engine.execute();
+    let _ = arbiter.execute_sync();
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/uccd/src/main.rs"),
+            r#"
+#[cfg(windows)]
+fn start() {
+    let _ = NamedPipeServer::bind();
+    run_windows_service();
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join(REQUIREMENTS_TRACEABILITY_REL_PATH),
+            "[[requirement]]\nid = \"M16.CORE\"\nrelease = \"1.2.0\"\nstatus = \"verified\"\n",
+        )
+        .unwrap();
+
+        let rep = run_wiring_check(root);
+        assert!(
+            rep.passed,
+            "shared.rs referenced from prod and cfg(test) must not be excluded: {rep:#?}"
+        );
+        assert_eq!(rep.status, "WIRED");
+        assert!(rep.targets.iter().all(|t| t.wired));
+        assert!(
+            rep.targets.iter().take(3).all(|t| t
+                .caller_files
+                .iter()
+                .any(|f| f == "crates/uccd/src/shared.rs")),
+            "expected crates/uccd/src/shared.rs to count as production caller: {rep:#?}"
+        );
+    }
+
+    #[test]
+    fn r10_06_has_forbid_unsafe_code_accepts_raw_identifier() {
+        let raw_forbid = "#![forbid(r#unsafe_code)]\npub fn f() {}\n";
+        assert!(has_forbid_unsafe_code(
+            &preprocess_rust_source(raw_forbid, true, true).unwrap()
+        ));
+
+        let raw_multi = "#![forbid(warnings, r#unsafe_code)]\npub fn f() {}\n";
+        assert!(has_forbid_unsafe_code(
+            &preprocess_rust_source(raw_multi, true, true).unwrap()
+        ));
+
+        let other_raw = "#![forbid(r#missing_docs)]\npub fn f() {}\n";
+        assert!(!has_forbid_unsafe_code(
+            &preprocess_rust_source(other_raw, true, true).unwrap()
+        ));
     }
 }

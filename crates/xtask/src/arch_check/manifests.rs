@@ -565,14 +565,24 @@ fn collect_cargo_tomls(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Resu
 fn extract_package_name_from_toml(content: &str) -> Result<Option<String>, String> {
     let doc = toml_edit::Document::parse(content)
         .map_err(|e| format!("invalid TOML in manifest: {e}"))?;
-    let section_name = |section: &str| {
-        doc.get(section)
-            .and_then(|item| item.as_table_like())
-            .and_then(|table| table.get("name"))
-            .and_then(|item| item.as_str())
-            .map(ToString::to_string)
-    };
-    Ok(section_name("package").or_else(|| section_name("project")))
+    for section in ["package", "project"] {
+        if let Some(item) = doc.get(section) {
+            let table = item
+                .as_table_like()
+                .ok_or_else(|| format!("malformed `[{section}]` section (expected table)"))?;
+            let name_item = table
+                .get("name")
+                .ok_or_else(|| format!("missing `name` in `[{section}]`"))?;
+            let name = name_item
+                .as_str()
+                .ok_or_else(|| format!("non-string `name` in `[{section}]`"))?;
+            if name.trim().is_empty() {
+                return Err(format!("empty `name` in `[{section}]`"));
+            }
+            return Ok(Some(name.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 // ----------------------------------------------------------------------------
@@ -586,8 +596,7 @@ pub(crate) fn split_toml_key_segments(key_path: &str) -> Vec<String> {
 }
 
 pub(crate) fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
-    let (mut out, mut acc, mut start_line, mut brk, mut brc) =
-        (Vec::new(), String::new(), 0, 0isize, 0isize);
+    let (mut out, mut acc, mut start_line) = (Vec::new(), String::new(), 0);
     let mut scanner = crate::TomlLineScanner::new();
     for (idx, raw) in content.lines().enumerate() {
         let stripped = scanner.strip_line(raw);
@@ -599,14 +608,12 @@ pub(crate) fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, St
                 acc.push(' ');
             }
             acc.push_str(trimmed);
-            let (bd, brd) = crate::toml_bracket_brace_deltas(trimmed);
-            brk += bd;
-            brc += brd;
         }
-        if !acc.is_empty() && !scanner.in_multiline_string() && brk <= 0 && brc <= 0 {
-            brk = 0;
-            brc = 0;
-            out.push((start_line, std::mem::take(&mut acc)));
+        if !acc.is_empty() && !scanner.in_multiline_string() {
+            let (brk, brc) = crate::toml_bracket_brace_deltas(&acc);
+            if brk <= 0 && brc <= 0 {
+                out.push((start_line, std::mem::take(&mut acc)));
+            }
         }
     }
     if !acc.is_empty() {
@@ -1014,5 +1021,45 @@ mod tests {
             extract_package_name_from_toml(modern).unwrap().as_deref(),
             Some("modern-tool")
         );
+    }
+
+    #[test]
+    fn r4_03_and_r4_04_extract_package_name_fail_closed_and_multiline_toml_statements() {
+        // Missing [package]/[project] (virtual workspace) -> Ok(None)
+        assert_eq!(
+            extract_package_name_from_toml("[workspace]\nmembers = []\n").unwrap(),
+            None
+        );
+
+        // Malformed table, missing name, non-string name, empty name -> Err
+        for bad in [
+            "package = \"not-a-table\"\n",
+            "project = 42\n",
+            "[package]\nversion = \"0.1.0\"\n",
+            "[project]\nversion = \"0.1.0\"\n",
+            "[package]\nname = 123\n",
+            "[package]\nname = \"\"\n",
+            "[package]\nname = \"   \"\n",
+        ] {
+            assert!(
+                extract_package_name_from_toml(bad).is_err(),
+                "expected error for malformed manifest:\n{bad}"
+            );
+        }
+
+        // R4-03: brackets/braces inside multiline strings do not corrupt statement grouping
+        let toml = concat!(
+            "desc = \"\"\"\n",
+            "contains [ unclosed { brace\n",
+            "\"\"\"\n",
+            "members = [\n",
+            "  \"a\",\n",
+            "]\n",
+        );
+        let stmts = combine_multiline_toml_statements(toml);
+        assert_eq!(stmts.len(), 2, "{stmts:?}");
+        assert_eq!(stmts[0].0, 1);
+        assert_eq!(stmts[1].0, 4);
+        assert!(stmts[1].1.contains("\"a\""));
     }
 }

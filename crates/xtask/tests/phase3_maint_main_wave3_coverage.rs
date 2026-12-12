@@ -588,12 +588,12 @@ fn phase3_check_tools_attributes_toml_escapes_targets_and_traceability_subtables
     fs::write(
         tools.join("c_valid/Cargo.toml"),
         concat!(
+            "bin = { path = \"src/custom_bin.rs\" }\n",
+            "test = { name = \"missing_path_field\" }\n",
             "[package]\n",
             "name = \"c_valid\"\n",
             "[lints]\n",
             "workspace = true\n",
-            "bin = { path = \"src/custom_bin.rs\" }\n",
-            "test = { name = \"missing_path_field\" }\n",
         ),
     )
     .unwrap();
@@ -624,6 +624,13 @@ fn phase3_check_tools_attributes_toml_escapes_targets_and_traceability_subtables
         "{trace_joined}"
     );
     let tools_joined = rep.tools_workspace_hygiene.violations.join("\n");
+    assert!(
+        !rep.tools_workspace_hygiene
+            .violations
+            .iter()
+            .any(|v| v.contains("c_valid/Cargo.toml") && v.contains("TOML parse error")),
+        "c_valid/Cargo.toml must not trigger TOML parse error: {tools_joined}"
+    );
     assert!(
         tools_joined.contains("`disallowed_types` has invalid integer `priority`"),
         "{tools_joined}"
@@ -1546,7 +1553,9 @@ fn xtask_cli_install_runtime_and_dist_metadata_with_gui_and_sbom_rollback() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("Is a directory") || stderr.contains("Directory not empty"),
+        stderr.contains("Is a directory")
+            || stderr.contains("Directory not empty")
+            || stderr.contains("not a regular file"),
         "expected directory error in stderr, got: {stderr}"
     );
     assert!(
@@ -1577,7 +1586,9 @@ fn xtask_cli_install_runtime_and_dist_metadata_with_gui_and_sbom_rollback() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("Is a directory") || stderr.contains("Directory not empty"),
+        stderr.contains("Is a directory")
+            || stderr.contains("Directory not empty")
+            || stderr.contains("not a regular file"),
         "expected directory error in stderr, got: {stderr}"
     );
     assert_eq!(

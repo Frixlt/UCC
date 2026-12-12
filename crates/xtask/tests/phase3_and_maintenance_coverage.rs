@@ -1302,7 +1302,6 @@ fn phase3_check_tools_workspace_hygiene_and_cargo_toml_variants() {
                 "disallowed_types = { level = \"deny\", priority = \"bad\" }\n",
                 "all = { level = \"warn\", priority = \"bad\" }\n",
                 "style.level = \"warn\"\n",
-                "style.priority = 1\n",
                 "style.priority = \"bad\"\n",
                 "[workspace.lints.rust.warnings]\n",
                 "level = \"warn\"\n",
@@ -1317,12 +1316,15 @@ fn phase3_check_tools_workspace_hygiene_and_cargo_toml_variants() {
         fs::write(
             crate_a.join("Cargo.toml"),
             concat!(
+                "lints = { workspace = true }\n",
                 "[package]\n",
                 "name = \"crate_a\"\n",
-                "lints = { workspace = true }\n",
                 "[[bin]]\n",
                 "name = \"b1\"\n",
                 "path = \"\"\n",
+                "[[bin]]\n",
+                "name = \"custom\"\n",
+                "path = \"src/custom.rs\"\n",
                 "[[test]]\n",
                 "name = \"t1\"\n",
                 "path = \".\"\n",
@@ -1332,7 +1334,6 @@ fn phase3_check_tools_workspace_hygiene_and_cargo_toml_variants() {
                 "[[bench]]\n",
                 "name = \"bn1\"\n",
                 "path = \"src/missing.rs\"\n",
-                "bin = { path = \"src/custom.rs\" }\n",
             ),
         )
         .unwrap();
@@ -1360,6 +1361,10 @@ fn phase3_check_tools_workspace_hygiene_and_cargo_toml_variants() {
         let rep = run_phase3_check(tmp.path());
         assert!(!rep.tools_workspace_hygiene.passed);
         let joined = rep.tools_workspace_hygiene.violations.join("\n");
+        assert!(
+            !joined.contains("TOML parse error"),
+            "Variant E must not trigger TOML parse errors: {joined}"
+        );
         assert!(joined.contains("no crate root targets"), "{joined}");
         assert!(
             joined.contains("forbidden `allow`/`expect`/`warn(clippy::disallowed_types)`"),
@@ -2582,9 +2587,22 @@ pub type HiddenTargetLock = std::sync::Mutex<u32>;
         );
     }
 
-    // R4-52-P2-1: unclosed quoted table headers (`["]` and `["é]`) must not panic
+    // R4-52-P2-1 / R9-04: unclosed quoted table headers (`["]` and `["é]`) must fail closed without panicking
     for malformed in ["[\"]\n", "[\"é]\n"] {
         fs::write(root.join("crates/uccd/Cargo.toml"), malformed).unwrap();
-        let _ = run_phase3_check(root);
+        let bad_rep = run_phase3_check(root);
+        assert!(
+            !bad_rep.uccd_facade_complexity.passed,
+            "expected malformed crates/uccd/Cargo.toml `{malformed:?}` to fail closed"
+        );
+        assert!(
+            bad_rep
+                .uccd_facade_complexity
+                .violations
+                .iter()
+                .any(|v| v.contains("crates/uccd/Cargo.toml") && v.contains("TOML parse error")),
+            "expected TOML parse error for `{malformed:?}`, got: {:?}",
+            bad_rep.uccd_facade_complexity.violations
+        );
     }
 }

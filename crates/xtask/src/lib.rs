@@ -1552,6 +1552,117 @@ pub fn verify_workspace_msrv_and_members(
     Ok(((major, minor, patch), members))
 }
 
+/// Resolves the Cargo target directory using `CARGO_TARGET_DIR` (if set and non-empty),
+/// resolving relative paths against the current working directory and defaulting to
+/// `repo_root.join("target")`.
+pub fn resolve_cargo_target_dir(repo_root: &Path) -> Result<PathBuf, String> {
+    resolve_cargo_target_dir_with(
+        repo_root,
+        std::env::var_os("CARGO_TARGET_DIR"),
+        std::env::current_dir,
+    )
+}
+
+fn resolve_cargo_target_dir_with(
+    repo_root: &Path,
+    env_val: Option<OsString>,
+    cwd_fn: impl FnOnce() -> io::Result<PathBuf>,
+) -> Result<PathBuf, String> {
+    match env_val.filter(|v| !v.is_empty()) {
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            if path.is_absolute() {
+                Ok(path)
+            } else {
+                let cwd = cwd_fn().map_err(|e| {
+                    format!(
+                        "Failed to resolve relative CARGO_TARGET_DIR '{}' against current directory: {e}",
+                        path.display()
+                    )
+                })?;
+                Ok(cwd.join(path))
+            }
+        }
+        None => Ok(repo_root.join("target")),
+    }
+}
+
+fn find_workspace_package_version_value<'a>(
+    doc: &'a toml_edit::Document<&str>,
+) -> Result<&'a toml_edit::Value, String> {
+    let item = doc
+        .get("workspace")
+        .and_then(|w| w.as_table_like())
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.as_table_like())
+        .and_then(|p| p.get("version"))
+        .ok_or_else(|| "Missing [workspace.package] version in Cargo.toml".to_string())?;
+    item.as_value().ok_or_else(|| {
+        "[workspace.package] version in Cargo.toml must be a string value".to_string()
+    })
+}
+
+/// Parses `content` as TOML via `toml_edit::Document::parse` and returns the non-empty
+/// `[workspace.package].version` string.
+pub fn read_workspace_package_version(content: &str) -> Result<String, String> {
+    let doc = toml_edit::Document::parse(content)
+        .map_err(|e| format!("Invalid TOML in Cargo.toml: {e}"))?;
+    let val = find_workspace_package_version_value(&doc)?;
+    let ver = val
+        .as_str()
+        .ok_or_else(|| "[workspace.package] version in Cargo.toml must be a string".to_string())?;
+    if ver.is_empty() {
+        return Err("[workspace.package] version in Cargo.toml must not be empty".to_string());
+    }
+    Ok(ver.to_string())
+}
+
+/// Rewrites only the `[workspace.package].version` string literal in `content` to `new_version`,
+/// preserving all surrounding comments, whitespace, and formatting, and verifies the rewritten
+/// TOML parses cleanly and reads back `new_version`.
+pub fn rewrite_workspace_package_version(
+    content: &str,
+    new_version: &str,
+) -> Result<String, String> {
+    if new_version.is_empty() {
+        return Err("New workspace package version must not be empty".to_string());
+    }
+    let doc = toml_edit::Document::parse(content)
+        .map_err(|e| format!("Invalid TOML in Cargo.toml: {e}"))?;
+    let val = find_workspace_package_version_value(&doc)?;
+    if val.as_str().is_none() {
+        return Err("[workspace.package] version in Cargo.toml must be a string".to_string());
+    }
+    let span = val.span().ok_or_else(|| {
+        "Missing source span for [workspace.package] version in Cargo.toml".to_string()
+    })?;
+    if span.start > span.end
+        || span.end > content.len()
+        || !content.is_char_boundary(span.start)
+        || !content.is_char_boundary(span.end)
+    {
+        return Err(
+            "Invalid source span for [workspace.package] version in Cargo.toml".to_string(),
+        );
+    }
+    let mut rewritten = String::with_capacity(content.len() + new_version.len() + 2);
+    rewritten.push_str(&content[..span.start]);
+    rewritten.push('"');
+    rewritten.push_str(new_version);
+    rewritten.push('"');
+    rewritten.push_str(&content[span.end..]);
+
+    let verified = read_workspace_package_version(&rewritten).map_err(|e| {
+        format!("Rewritten Cargo.toml failed verification after updating version: {e}")
+    })?;
+    if verified != new_version {
+        return Err(format!(
+            "Rewritten Cargo.toml version mismatch: expected '{new_version}', parsed '{verified}'"
+        ));
+    }
+    Ok(rewritten)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2237,5 +2348,138 @@ mod tests {
         let dirs_rec = resolve_workspace_member_dirs(root)
             .expect("recursive ** glob must prune excluded symlink directories");
         assert_eq!(dirs_rec, vec![root.join("crates/a")]);
+    }
+
+    #[test]
+    fn r10_01_resolve_cargo_target_dir_handles_unset_empty_relative_absolute_and_cwd_error() {
+        let repo_root = Path::new("/repo/root");
+        let fake_cwd = PathBuf::from("/work/cwd");
+
+        // Unset -> repo_root/target
+        let unset = resolve_cargo_target_dir_with(repo_root, None, || Ok(fake_cwd.clone()))
+            .expect("unset CARGO_TARGET_DIR should default to repo_root/target");
+        assert_eq!(unset, PathBuf::from("/repo/root/target"));
+
+        // Empty -> repo_root/target
+        let empty = resolve_cargo_target_dir_with(repo_root, Some(OsString::from("")), || {
+            Ok(fake_cwd.clone())
+        })
+        .expect("empty CARGO_TARGET_DIR should default to repo_root/target");
+        assert_eq!(empty, PathBuf::from("/repo/root/target"));
+
+        // Relative -> current_dir().join(rel)
+        let rel =
+            resolve_cargo_target_dir_with(repo_root, Some(OsString::from("custom/target")), || {
+                Ok(fake_cwd.clone())
+            })
+            .expect("relative CARGO_TARGET_DIR should join with current_dir");
+        assert_eq!(rel, PathBuf::from("/work/cwd/custom/target"));
+
+        // Relative with failing current_dir -> Err
+        let err =
+            resolve_cargo_target_dir_with(repo_root, Some(OsString::from("custom/target")), || {
+                Err(io::Error::new(io::ErrorKind::NotFound, "cwd missing"))
+            })
+            .expect_err("relative CARGO_TARGET_DIR must fail if current_dir fails");
+        assert!(err.contains("current directory"), "unexpected error: {err}");
+
+        // Absolute -> returned directly (without calling cwd_fn)
+        let abs_path = if cfg!(windows) {
+            PathBuf::from(r"C:\abs\target")
+        } else {
+            PathBuf::from("/abs/target")
+        };
+        let abs = resolve_cargo_target_dir_with(
+            repo_root,
+            Some(abs_path.as_os_str().to_os_string()),
+            || {
+                Err(io::Error::other(
+                    "cwd should not be called for absolute path",
+                ))
+            },
+        )
+        .expect("absolute CARGO_TARGET_DIR should be returned directly");
+        assert_eq!(abs, abs_path);
+
+        // Smoke-check public wrapper does not panic and returns an absolute path.
+        let resolved = resolve_cargo_target_dir(repo_root).expect("public wrapper");
+        assert!(resolved.is_absolute());
+    }
+
+    #[test]
+    fn r10_03_read_and_rewrite_workspace_package_version_supports_all_toml_forms() {
+        // 1. Standard [workspace.package] table with comments & surrounding formatting
+        let std_toml = concat!(
+            "# header comment\n",
+            "[workspace]\n",
+            "members = [\"crates/a\"]\n",
+            "\n",
+            "[workspace.package]\n",
+            "version = \"1.2.0\" # keep trailing comment\n",
+            "edition = \"2021\"\n",
+        );
+        assert_eq!(read_workspace_package_version(std_toml).unwrap(), "1.2.0");
+        let rewritten = rewrite_workspace_package_version(std_toml, "1.3.0-rc.1").unwrap();
+        assert_eq!(
+            rewritten,
+            concat!(
+                "# header comment\n",
+                "[workspace]\n",
+                "members = [\"crates/a\"]\n",
+                "\n",
+                "[workspace.package]\n",
+                "version = \"1.3.0-rc.1\" # keep trailing comment\n",
+                "edition = \"2021\"\n",
+            )
+        );
+
+        // 2. Dotted key inside [workspace]
+        let dotted_ws = "[workspace]\npackage.version = '1.2.0' # single-quoted\n";
+        assert_eq!(read_workspace_package_version(dotted_ws).unwrap(), "1.2.0");
+        let rewritten_dotted = rewrite_workspace_package_version(dotted_ws, "2.0.0").unwrap();
+        assert_eq!(
+            rewritten_dotted,
+            "[workspace]\npackage.version = \"2.0.0\" # single-quoted\n"
+        );
+
+        // 3. Inline table `[workspace]\npackage = { version = "..." }`
+        let inline_tbl = "[workspace]\npackage = { version = \"1.2.0\", edition = \"2021\" }\n";
+        assert_eq!(read_workspace_package_version(inline_tbl).unwrap(), "1.2.0");
+        let rewritten_inline = rewrite_workspace_package_version(inline_tbl, "2.1.0").unwrap();
+        assert_eq!(
+            rewritten_inline,
+            "[workspace]\npackage = { version = \"2.1.0\", edition = \"2021\" }\n"
+        );
+
+        // 4. Top-level dotted key `workspace.package.version = "..."`
+        let top_dotted = "workspace.package.version = \"1.2.0\"\n";
+        assert_eq!(read_workspace_package_version(top_dotted).unwrap(), "1.2.0");
+        let rewritten_top = rewrite_workspace_package_version(top_dotted, "3.0.0").unwrap();
+        assert_eq!(rewritten_top, "workspace.package.version = \"3.0.0\"\n");
+
+        // 5. Multiline strings and TOML unicode escapes
+        let ml_basic = "[workspace.package]\nversion = \"\"\"\n1.\\u0032.0\"\"\" # ml\n";
+        assert_eq!(read_workspace_package_version(ml_basic).unwrap(), "1.2.0");
+        let rewritten_ml = rewrite_workspace_package_version(ml_basic, "1.4.0").unwrap();
+        assert_eq!(
+            rewritten_ml,
+            "[workspace.package]\nversion = \"1.4.0\" # ml\n"
+        );
+
+        let ml_literal = "[workspace.package]\nversion = '''1.2.0'''\n";
+        assert_eq!(read_workspace_package_version(ml_literal).unwrap(), "1.2.0");
+        let rewritten_mll = rewrite_workspace_package_version(ml_literal, "1.5.0").unwrap();
+        assert_eq!(rewritten_mll, "[workspace.package]\nversion = \"1.5.0\"\n");
+
+        // 6. Error cases: syntax error, missing, non-string, empty string, invalid replacement
+        assert!(
+            read_workspace_package_version("[workspace.package\nversion = \"1.2.0\"\n").is_err()
+        );
+        assert!(read_workspace_package_version("[workspace]\nmembers = []\n").is_err());
+        assert!(read_workspace_package_version("[workspace.package]\nversion = 123\n").is_err());
+        assert!(read_workspace_package_version("[workspace.package]\nversion = \"\"\n").is_err());
+        assert!(rewrite_workspace_package_version(std_toml, "").is_err());
+        assert!(rewrite_workspace_package_version(std_toml, "1.2.0\"bad").is_err());
+        assert!(rewrite_workspace_package_version(std_toml, "1.2.0\\n").is_err());
     }
 }

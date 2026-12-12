@@ -3,7 +3,7 @@
 //! `syn`-based Rust AST helpers for `#[cfg(test)]` filtering, source
 //! preprocessing, and `NO_HARDCODED_O_NOFOLLOW_OCTAL`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -28,7 +28,7 @@ fn meta_has_path_override(meta: &syn::Meta) -> bool {
                     syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
                 )
                 .map(|items| items.iter().skip(1).any(meta_has_path_override))
-                .unwrap_or(false),
+                .unwrap_or(true),
             _ => false,
         },
         _ => false,
@@ -43,6 +43,7 @@ pub(crate) fn attr_has_path_override(attr: &Attribute) -> bool {
 
 /// Returns `true` if the attribute body (inside `#[...]` / `#![...]`) is a
 /// `cfg(test)` or `cfg(all(..., test, ...))` attribute.
+#[allow(dead_code)]
 pub(crate) fn is_cfg_test_attribute(attr_body: &str) -> bool {
     match syn::parse_str::<syn::Meta>(attr_body.trim()) {
         Ok(syn::Meta::List(list)) if list.path.is_ident("cfg") => {
@@ -477,7 +478,7 @@ fn collect_workspace_member_src_rs_files(
     Ok(())
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -491,24 +492,44 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-fn extract_path_attr(attrs: &[Attribute]) -> Option<String> {
-    for attr in attrs {
-        if attr.path().is_ident("path") {
-            if let syn::Meta::NameValue(nv) = &attr.meta {
+fn collect_meta_path_attrs(meta: &syn::Meta, out: &mut Vec<String>) {
+    let last = meta.path().segments.last().map(|s| unraw_ident(&s.ident));
+    match last.as_deref() {
+        Some("path") => {
+            if let syn::Meta::NameValue(nv) = meta {
                 if let Expr::Lit(el) = &nv.value {
                     if let syn::Lit::Str(ls) = &el.lit {
-                        return Some(ls.value());
+                        out.push(ls.value());
                     }
                 }
             }
         }
+        Some("cfg_attr") => {
+            if let syn::Meta::List(list) = meta {
+                if let Ok(items) = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                ) {
+                    for nested in items.iter().skip(1) {
+                        collect_meta_path_attrs(nested, out);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
-    None
+}
+
+fn extract_path_attrs(attrs: &[Attribute]) -> Vec<String> {
+    let mut out = Vec::new();
+    for attr in attrs {
+        collect_meta_path_attrs(&attr.meta, &mut out);
+    }
+    out
 }
 
 fn resolve_external_mod_candidates(
     parent_path: &Path,
-    mod_stack: &[String],
+    mod_stack: &[(String, bool)],
     mod_name: &str,
     path_attr: Option<&str>,
 ) -> Vec<PathBuf> {
@@ -517,10 +538,12 @@ fn resolve_external_mod_candidates(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let is_dir_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs");
+    let is_dir_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs")
+        || is_crate_target_root_path(parent_path);
+    let outermost_is_path = mod_stack.first().is_some_and(|(_, is_path)| *is_path);
 
-    if let Some(rel) = path_attr {
-        let mut base = if mod_stack.is_empty() || is_dir_root {
+    let mut base =
+        if is_dir_root || outermost_is_path || (path_attr.is_some() && mod_stack.is_empty()) {
             parent_dir.to_path_buf()
         } else {
             parent_path
@@ -528,23 +551,14 @@ fn resolve_external_mod_candidates(
                 .map(|s| parent_dir.join(s))
                 .unwrap_or_else(|| parent_dir.to_path_buf())
         };
-        for seg in mod_stack {
-            base.push(seg);
-        }
+    for (seg, _) in mod_stack {
+        base.push(seg);
+    }
+
+    if let Some(rel) = path_attr {
         return vec![normalize_lexical_path(&base.join(rel))];
     }
 
-    let mut base = if is_dir_root {
-        parent_dir.to_path_buf()
-    } else {
-        parent_path
-            .file_stem()
-            .map(|s| parent_dir.join(s))
-            .unwrap_or_else(|| parent_dir.to_path_buf())
-    };
-    for seg in mod_stack {
-        base.push(seg);
-    }
     vec![
         normalize_lexical_path(&base.join(format!("{mod_name}.rs"))),
         normalize_lexical_path(&base.join(mod_name).join("mod.rs")),
@@ -554,7 +568,7 @@ fn resolve_external_mod_candidates(
 struct ExternalModCollector<'a> {
     parent_path: &'a Path,
     in_cfg_test: bool,
-    mod_stack: Vec<String>,
+    mod_stack: Vec<(String, bool)>,
     test_targets: Vec<PathBuf>,
     prod_targets: Vec<PathBuf>,
 }
@@ -583,25 +597,57 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
         if has_cfg_test_attr(&item.attrs) {
             self.in_cfg_test = true;
         }
-        let mod_name = item.ident.to_string();
+        let mod_name = unraw_ident(&item.ident);
+        let path_attrs = extract_path_attrs(&item.attrs);
         if item.content.is_none() {
-            let path_attr = extract_path_attr(&item.attrs);
-            let candidates = resolve_external_mod_candidates(
-                self.parent_path,
-                &self.mod_stack,
-                &mod_name,
-                path_attr.as_deref(),
-            );
+            let candidates = if path_attrs.is_empty() {
+                resolve_external_mod_candidates(self.parent_path, &self.mod_stack, &mod_name, None)
+            } else {
+                let mut all = Vec::new();
+                for path_attr in &path_attrs {
+                    all.extend(resolve_external_mod_candidates(
+                        self.parent_path,
+                        &self.mod_stack,
+                        &mod_name,
+                        Some(path_attr.as_str()),
+                    ));
+                }
+                all
+            };
             if self.in_cfg_test {
                 self.test_targets.extend(candidates);
             } else {
                 self.prod_targets.extend(candidates);
             }
-        } else {
-            self.mod_stack.push(mod_name);
+        } else if path_attrs.is_empty() {
+            self.mod_stack.push((mod_name, false));
             visit::visit_item_mod(self, item);
             self.mod_stack.pop();
+        } else {
+            for dir in path_attrs {
+                self.mod_stack.push((dir, true));
+                visit::visit_item_mod(self, item);
+                self.mod_stack.pop();
+            }
         }
+        self.in_cfg_test = prev;
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        let prev = self.in_cfg_test;
+        if has_cfg_test_attr(impl_item_attrs(item)) {
+            self.in_cfg_test = true;
+        }
+        visit::visit_impl_item(self, item);
+        self.in_cfg_test = prev;
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        let prev = self.in_cfg_test;
+        if has_cfg_test_attr(trait_item_attrs(item)) {
+            self.in_cfg_test = true;
+        }
+        visit::visit_trait_item(self, item);
         self.in_cfg_test = prev;
     }
 
@@ -613,6 +659,200 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
         visit::visit_stmt(self, stmt);
         self.in_cfg_test = prev;
     }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        let prev = self.in_cfg_test;
+        if has_cfg_test_attr(&arm.attrs) {
+            self.in_cfg_test = true;
+        }
+        visit::visit_arm(self, arm);
+        self.in_cfg_test = prev;
+    }
+
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        let prev = self.in_cfg_test;
+        if has_cfg_test_attr(&fv.attrs) {
+            self.in_cfg_test = true;
+        }
+        visit::visit_field_value(self, fv);
+        self.in_cfg_test = prev;
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        let prev = self.in_cfg_test;
+        if expr_is_cfg_test(expr) {
+            self.in_cfg_test = true;
+        }
+        visit::visit_expr(self, expr);
+        self.in_cfg_test = prev;
+    }
+}
+
+fn file_has_prod_main_or_no_main(file: &syn::File) -> bool {
+    if file.attrs.iter().any(|a| {
+        a.path()
+            .segments
+            .last()
+            .is_some_and(|s| unraw_ident(&s.ident) == "no_main")
+    }) {
+        return true;
+    }
+    file.items.iter().any(|item| match item {
+        Item::Fn(f) if !has_cfg_test_attr(&f.attrs) => unraw_ident(&f.sig.ident) == "main",
+        _ => false,
+    })
+}
+
+fn is_crate_target_root_path(path: &Path) -> bool {
+    let comps: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let n = comps.len();
+    if n >= 2 && comps[n - 2] == "src" && (comps[n - 1] == "lib.rs" || comps[n - 1] == "main.rs") {
+        return true;
+    }
+    if n >= 3
+        && comps[n - 3] == "src"
+        && comps[n - 2] == "bin"
+        && comps[n - 1].to_str().is_some_and(|s| s.ends_with(".rs"))
+    {
+        return true;
+    }
+    if n >= 4 && comps[n - 4] == "src" && comps[n - 3] == "bin" && comps[n - 1] == "main.rs" {
+        return true;
+    }
+    false
+}
+
+fn is_crate_target_root(path: &Path, file: &syn::File) -> bool {
+    let comps: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let n = comps.len();
+    if n >= 2 && comps[n - 2] == "src" && (comps[n - 1] == "lib.rs" || comps[n - 1] == "main.rs") {
+        return true;
+    }
+    if n >= 4 && comps[n - 4] == "src" && comps[n - 3] == "bin" && comps[n - 1] == "main.rs" {
+        return true;
+    }
+    if n >= 3
+        && comps[n - 3] == "src"
+        && comps[n - 2] == "bin"
+        && comps[n - 1].to_str().is_some_and(|s| s.ends_with(".rs"))
+    {
+        return file_has_prod_main_or_no_main(file);
+    }
+    false
+}
+
+fn compute_cfg_test_only_set<'a>(
+    parsed_files: impl IntoIterator<Item = (&'a PathBuf, &'a syn::File)>,
+) -> HashSet<PathBuf> {
+    let mut inner_cfg_test_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut crate_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut cfg_test_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut prod_edges: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+
+    for (norm, file) in parsed_files {
+        if has_cfg_test_attr(&file.attrs) {
+            inner_cfg_test_files.insert(norm.clone());
+            cfg_test_files.insert(norm.clone());
+        } else if is_crate_target_root(norm, file) {
+            crate_roots.insert(norm.clone());
+        }
+        let mut collector = ExternalModCollector {
+            parent_path: norm,
+            in_cfg_test: false,
+            mod_stack: Vec::new(),
+            test_targets: Vec::new(),
+            prod_targets: Vec::new(),
+        };
+        collector.visit_file(file);
+        cfg_test_files.extend(collector.test_targets);
+        prod_edges.insert(norm.clone(), collector.prod_targets);
+    }
+
+    // Transitively mark external submodules declared inside `#[cfg(test)]` files.
+    loop {
+        let before = cfg_test_files.len();
+        let current: Vec<PathBuf> = cfg_test_files.iter().cloned().collect();
+        for f in current {
+            if let Some(targets) = prod_edges.get(&f) {
+                for t in targets {
+                    cfg_test_files.insert(t.clone());
+                }
+            }
+        }
+        if cfg_test_files.len() == before {
+            break;
+        }
+    }
+
+    // Explicitly seed production reachability with all crate target root files
+    // (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs` with a production entry point,
+    // `src/bin/*/main.rs`) that do not have their own inner `#![cfg(test)]`,
+    // plus any non-cfg(test) files.
+    let mut prod_referenced: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    let mut queued: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for parent in prod_edges.keys() {
+        if crate_roots.contains(parent) {
+            prod_referenced.insert(parent.clone());
+            if queued.insert(parent.clone()) {
+                queue.push_back(parent.clone());
+            }
+        } else if !cfg_test_files.contains(parent) && queued.insert(parent.clone()) {
+            queue.push_back(parent.clone());
+        }
+    }
+
+    while let Some(curr) = queue.pop_front() {
+        if let Some(targets) = prod_edges.get(&curr) {
+            for t in targets {
+                if prod_referenced.insert(t.clone()) && queued.insert(t.clone()) {
+                    queue.push_back(t.clone());
+                }
+            }
+        }
+    }
+
+    cfg_test_files
+        .into_iter()
+        .filter(|p| inner_cfg_test_files.contains(p) || !prod_referenced.contains(p))
+        .collect()
+}
+
+/// Returns the set of normalized file paths in `rs_files` that are compiled only
+/// under `#[cfg(test)]` (either via inner `#![cfg(test)]` or because they are
+/// exclusively reachable from `#[cfg(test)]` module declarations and not
+/// reachable from any production root).
+pub(crate) fn collect_cfg_test_only_files(
+    rs_files: &[PathBuf],
+) -> Result<HashSet<PathBuf>, String> {
+    let mut parsed: Vec<(PathBuf, syn::File)> = Vec::with_capacity(rs_files.len());
+    for path in rs_files {
+        let content = crate::read_regular_to_string_nofollow(path)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        let file = syn::parse_file(&content).map_err(|e| {
+            format!(
+                "Failed parsing Rust AST with syn in {}: {e}",
+                path.display()
+            )
+        })?;
+        parsed.push((normalize_lexical_path(path), file));
+    }
+    Ok(compute_cfg_test_only_set(
+        parsed.iter().map(|(p, f)| (p, f)),
+    ))
 }
 
 /// Scans production Rust sources under `crates/*/src` and `tools/*/src` (ignoring
@@ -656,8 +896,6 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofo
 
     let (mut files_scanned, mut violations) = (0usize, Vec::new());
     let mut parsed_files: Vec<(PathBuf, String, syn::File)> = Vec::with_capacity(rs_files.len());
-    let mut cfg_test_files: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut prod_edges: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
 
     for path in &rs_files {
         let rel = path
@@ -675,58 +913,14 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofo
             continue;
         };
         let norm = normalize_lexical_path(path);
-        if has_cfg_test_attr(&file.attrs) {
-            cfg_test_files.insert(norm.clone());
-        }
-        let mut collector = ExternalModCollector {
-            parent_path: &norm,
-            in_cfg_test: false,
-            mod_stack: Vec::new(),
-            test_targets: Vec::new(),
-            prod_targets: Vec::new(),
-        };
-        collector.visit_file(&file);
-        cfg_test_files.extend(collector.test_targets);
-        prod_edges.insert(norm.clone(), collector.prod_targets);
         parsed_files.push((norm, rel, file));
     }
 
-    // Transitively mark external submodules declared inside `#[cfg(test)]` files.
-    loop {
-        let before = cfg_test_files.len();
-        let current: Vec<PathBuf> = cfg_test_files.iter().cloned().collect();
-        for f in current {
-            if let Some(targets) = prod_edges.get(&f) {
-                for t in targets {
-                    cfg_test_files.insert(t.clone());
-                }
-            }
-        }
-        if cfg_test_files.len() == before {
-            break;
-        }
-    }
-
-    // Transitively mark external submodules reachable via non-cfg(test) `mod` chains
-    // from production roots so shared prod+test intermediate modules cannot mask leaf files.
-    let mut prod_referenced: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut queue: VecDeque<PathBuf> = prod_edges
-        .keys()
-        .filter(|parent| !cfg_test_files.contains(*parent))
-        .cloned()
-        .collect();
-    while let Some(curr) = queue.pop_front() {
-        if let Some(targets) = prod_edges.get(&curr) {
-            for t in targets {
-                if prod_referenced.insert(t.clone()) {
-                    queue.push_back(t.clone());
-                }
-            }
-        }
-    }
+    let cfg_test_only =
+        compute_cfg_test_only_set(parsed_files.iter().map(|(norm, _, file)| (norm, file)));
 
     for (norm, rel, file) in &parsed_files {
-        if cfg_test_files.contains(norm) && !prod_referenced.contains(norm) {
+        if cfg_test_only.contains(norm) {
             continue;
         }
         OctalNofollowVisitor {
@@ -1057,5 +1251,240 @@ mod only_tests;
         );
         let raw: syn::Ident = syn::parse_str("r#FirmwareDisassembly").unwrap();
         assert_eq!(unraw_ident(&raw), "FirmwareDisassembly");
+    }
+
+    #[test]
+    fn r1_01_crate_target_roots_cannot_be_masked_by_cfg_test_path_refs() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(src.join("bin/subtool")).unwrap();
+
+        // lib.rs references main.rs, itself, and bin targets inside #[cfg(test)].
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+#[cfg(test)]
+#[path = "main.rs"]
+mod main_tests;
+#[cfg(test)]
+#[path = "lib.rs"]
+mod self_tests;
+#[cfg(test)]
+#[path = "bin/cli.rs"]
+mod cli_tests;
+#[cfg(test)]
+#[path = "bin/subtool/main.rs"]
+mod subtool_tests;
+pub fn bad_lib() -> i32 { 0o400000 }
+"#,
+        )
+        .unwrap();
+        fs::write(src.join("main.rs"), "mod main_sub;\nfn main() {}\n").unwrap();
+        fs::write(
+            src.join("main_sub.rs"),
+            "pub fn bad_main_sub() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+        fs::write(src.join("bin/cli.rs"), "fn main() { let _ = 0o400000; }\n").unwrap();
+        fs::write(
+            src.join("bin/subtool/main.rs"),
+            "fn main() { let _ = 0o400_000; }\n",
+        )
+        .unwrap();
+        // A crate root with its own inner #![cfg(test)] MUST still be excluded.
+        fs::write(
+            src.join("bin/test_only_bin.rs"),
+            "#![cfg(test)]\nfn main() { let _ = 0o400000; }\n",
+        )
+        .unwrap();
+
+        let rep = check_no_hardcoded_o_nofollow_octal(tmp.path());
+        assert!(!rep.passed, "{rep:?}");
+        for expected in [
+            "crates/demo/src/lib.rs",
+            "crates/demo/src/main_sub.rs",
+            "crates/demo/src/bin/cli.rs",
+            "crates/demo/src/bin/subtool/main.rs",
+        ] {
+            assert!(
+                rep.violations.iter().any(|v| v.contains(expected)),
+                "expected violation in {expected}, got: {rep:?}"
+            );
+        }
+        assert!(
+            rep.violations
+                .iter()
+                .all(|v| !v.contains("test_only_bin.rs")),
+            "inner #![cfg(test)] bin must stay excluded: {rep:?}"
+        );
+    }
+
+    #[test]
+    fn r1_02_external_mod_collector_handles_raw_idents_cfg_attr_paths_and_inline_path_dir() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(src.join("shared_dir")).unwrap();
+
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+#[cfg(test)]
+#[r#cfg_attr(unix, r#path = "test_unix.rs")]
+#[cfg_attr(windows, path = "test_win.rs")]
+mod r#os_tests;
+
+#[path = "shared_dir"]
+mod r#inline_prod {
+    mod r#leaf;
+}
+
+#[cfg(test)]
+#[path = "shared_dir/leaf.rs"]
+mod leaf_test_ref;
+"#,
+        )
+        .unwrap();
+        fs::write(src.join("test_unix.rs"), "pub fn u() -> i32 { 0o400000 }\n").unwrap();
+        fs::write(src.join("test_win.rs"), "pub fn w() -> i32 { 0o400000 }\n").unwrap();
+        fs::write(
+            src.join("shared_dir/leaf.rs"),
+            "pub fn bad_leaf() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+
+        let rep = check_no_hardcoded_o_nofollow_octal(tmp.path());
+        assert!(!rep.passed, "{rep:?}");
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.contains("shared_dir/leaf.rs")),
+            "inline #[path = \"shared_dir\"] prod leaf must be scanned: {rep:?}"
+        );
+        assert!(
+            rep.violations
+                .iter()
+                .all(|v| !v.contains("test_unix.rs") && !v.contains("test_win.rs")),
+            "cfg_attr test targets must be excluded: {rep:?}"
+        );
+
+        let all_files = vec![
+            src.join("lib.rs"),
+            src.join("test_unix.rs"),
+            src.join("test_win.rs"),
+            src.join("shared_dir/leaf.rs"),
+        ];
+        let excluded = collect_cfg_test_only_files(&all_files).unwrap();
+        assert!(excluded.contains(&normalize_lexical_path(&src.join("test_unix.rs"))));
+        assert!(excluded.contains(&normalize_lexical_path(&src.join("test_win.rs"))));
+        assert!(!excluded.contains(&normalize_lexical_path(&src.join("shared_dir/leaf.rs"))));
+        assert!(!excluded.contains(&normalize_lexical_path(&src.join("lib.rs"))));
+    }
+
+    #[test]
+    fn r1_03_external_mod_collector_tracks_cfg_test_in_impl_trait_arm_and_expr() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+struct S;
+impl S {
+    #[cfg(test)]
+    fn f() {
+        #[path = "from_impl.rs"]
+        mod m1;
+    }
+}
+trait T {
+    #[cfg(test)]
+    fn g() {
+        #[path = "from_trait.rs"]
+        mod m2;
+    }
+}
+fn h(x: i32) {
+    match x {
+        #[cfg(test)]
+        1 => {
+            #[path = "from_arm.rs"]
+            mod m3;
+        }
+        _ => {}
+    }
+    let _ = (
+        #[cfg(test)]
+        {
+            #[path = "from_expr.rs"]
+            mod m4;
+            0
+        }
+    );
+}
+"#,
+        )
+        .unwrap();
+        for f in [
+            "from_impl.rs",
+            "from_trait.rs",
+            "from_arm.rs",
+            "from_expr.rs",
+        ] {
+            fs::write(src.join(f), "pub fn t() -> i32 { 0o400000 }\n").unwrap();
+        }
+
+        let rep = check_no_hardcoded_o_nofollow_octal(tmp.path());
+        assert!(
+            rep.passed,
+            "external mods inside cfg(test) impl/trait/arm/expr must be excluded: {rep:?}"
+        );
+    }
+
+    #[test]
+    fn r1_04_and_r1_05_preprocess_octal_variants_and_fail_closed_cfg_attr() {
+        // UTF-8, line preservation, comments, strings, cfg(test)
+        let src = "fn alpha() {\n    // café comment\n    let s = \"héllo\\nworld\";\n    #[cfg(test)]\n    let _t = 0o400000;\n    /* multi\n       line */\n    let r = r#\"raw\"#;\n    let x = 42;\n}\n";
+        let cleaned = preprocess_rust_source(src, true, true).unwrap();
+        assert_eq!(cleaned.lines().count(), src.lines().count());
+        assert!(!cleaned.contains("café"));
+        assert!(!cleaned.contains("héllo"));
+        assert!(!cleaned.contains("0o400000"));
+        assert!(!cleaned.contains("multi"));
+        assert!(!cleaned.contains("raw"));
+        assert!(cleaned.contains("let x = 42;"));
+
+        let keep_strings = preprocess_rust_source(src, false, false).unwrap();
+        assert!(keep_strings.contains("héllo"));
+        assert!(keep_strings.contains("0o400000"));
+        assert!(!keep_strings.contains("café"));
+
+        // OctalNofollowVisitor: leading zeros, suffixes, macros, non-matching radices
+        let octal_src = r#"
+            fn f() {
+                let _a = 0o00400_000i32;
+                let _b = 0o400000usize;
+                let _c = vec![0o0400_000_u32];
+                let _ok1 = 131072;
+                let _ok2 = 0x20000;
+                let _ok3 = 0o400001;
+            }
+        "#;
+        let file = syn::parse_file(octal_src).unwrap();
+        let mut violations = Vec::new();
+        OctalNofollowVisitor {
+            rel: "crates/demo/src/lib.rs",
+            violations: &mut violations,
+        }
+        .visit_file(&file);
+        assert_eq!(violations.len(), 3, "{violations:?}");
+
+        // R1-05: malformed cfg_attr fails closed in attr_has_path_override
+        let malformed_attr: syn::File = syn::parse_file("#[cfg_attr(bad == ==)] mod m;").unwrap();
+        if let Item::Mod(m) = &malformed_attr.items[0] {
+            assert!(attr_has_path_override(&m.attrs[0]));
+        } else {
+            panic!("expected mod item");
+        }
     }
 }
