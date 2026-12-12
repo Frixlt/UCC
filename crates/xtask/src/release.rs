@@ -251,7 +251,7 @@ fn first_shell_token_span(s: &str) -> Result<Option<(usize, usize)>, String> {
 /// at the beginning of a word (start of line or preceded by whitespace or a shell
 /// metacharacter `; ( ) & | < >`). Parameter expansions like `${#arr[@]}` or
 /// unquoted `foo#bar` are preserved intact.
-fn strip_bash_comment(line: &str) -> &str {
+pub fn strip_bash_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -507,11 +507,133 @@ fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) 
     (out, false)
 }
 
+#[derive(Default)]
+struct BashBraceTracker {
+    brace_depth: usize,
+    in_sq: bool,
+    in_dq: bool,
+}
+
+impl BashBraceTracker {
+    fn is_top_level(&self) -> bool {
+        self.brace_depth == 0 && !self.in_sq && !self.in_dq
+    }
+
+    fn scan_param_expansion(b: &[u8], start_after_open: usize) -> usize {
+        let mut bi = start_after_open;
+        let mut pdepth = 1usize;
+        let mut p_sq = false;
+        let mut p_dq = false;
+        while bi < b.len() && pdepth > 0 {
+            let cb = b[bi];
+            if p_sq {
+                if cb == b'\'' {
+                    p_sq = false;
+                }
+            } else if p_dq {
+                if cb == b'\\' && bi + 1 < b.len() {
+                    bi += 2;
+                    continue;
+                }
+                if cb == b'"' {
+                    p_dq = false;
+                }
+            } else if cb == b'\\' && bi + 1 < b.len() {
+                bi += 2;
+                continue;
+            } else if cb == b'\'' {
+                p_sq = true;
+            } else if cb == b'"' {
+                p_dq = true;
+            } else if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'{' {
+                pdepth += 1;
+                bi += 2;
+                continue;
+            } else if cb == b'}' {
+                pdepth -= 1;
+            }
+            bi += 1;
+        }
+        bi
+    }
+
+    fn feed_line(&mut self, line: &str) {
+        let b = line.as_bytes();
+        let mut bi = 0usize;
+        let mut prev_escaped = false;
+        while bi < b.len() {
+            let cb = b[bi];
+            if self.in_sq {
+                if cb == b'\'' {
+                    self.in_sq = false;
+                }
+                prev_escaped = false;
+                bi += 1;
+                continue;
+            }
+            if self.in_dq {
+                if cb == b'\\' && bi + 1 < b.len() {
+                    bi += 2;
+                    prev_escaped = false;
+                    continue;
+                }
+                if cb == b'$' && bi + 1 < b.len() && b[bi + 1] == b'{' {
+                    bi = Self::scan_param_expansion(b, bi + 2);
+                    prev_escaped = false;
+                    continue;
+                }
+                if cb == b'"' {
+                    self.in_dq = false;
+                }
+                prev_escaped = false;
+                bi += 1;
+                continue;
+            }
+            if cb == b'#'
+                && !prev_escaped
+                && (bi == 0
+                    || matches!(
+                        b[bi - 1],
+                        b' ' | b'\t' | b';' | b'(' | b')' | b'&' | b'|' | b'<' | b'>'
+                    ))
+            {
+                break;
+            }
+            match cb {
+                b'\\' if bi + 1 < b.len() => {
+                    bi += 2;
+                    prev_escaped = true;
+                    continue;
+                }
+                b'\'' => self.in_sq = true,
+                b'"' => self.in_dq = true,
+                b'$' if bi + 1 < b.len() && b[bi + 1] == b'{' => {
+                    bi = Self::scan_param_expansion(b, bi + 2);
+                    prev_escaped = false;
+                    continue;
+                }
+                b'{' => self.brace_depth += 1,
+                b'}' => self.brace_depth = self.brace_depth.saturating_sub(1),
+                _ => {}
+            }
+            prev_escaped = false;
+            bi += 1;
+        }
+    }
+}
+
 fn sha256sums_references_release_var(lines: &[String]) -> bool {
+    let mut tracker = BashBraceTracker::default();
     let mut i = 0usize;
     while i < lines.len() {
         let trimmed = lines[i].trim_start();
-        let Some(rest) = trimmed.strip_prefix("sha256sums=(") else {
+        let rest_opt = if tracker.is_top_level() {
+            trimmed.strip_prefix("sha256sums=(")
+        } else {
+            None
+        };
+        let Some(rest) = rest_opt else {
+            tracker.feed_line(&lines[i]);
             i += 1;
             continue;
         };
@@ -520,6 +642,7 @@ fn sha256sums_references_release_var(lines: &[String]) -> bool {
         let mut combined = String::new();
         let (first_part, mut closed) = scan_bash_array_line(rest, &mut in_single, &mut in_double);
         combined.push_str(&first_part);
+        tracker.feed_line(&lines[i]);
         i += 1;
         while !closed && i < lines.len() {
             let (part, found_close) =
@@ -527,6 +650,7 @@ fn sha256sums_references_release_var(lines: &[String]) -> bool {
             combined.push('\n');
             combined.push_str(&part);
             closed = found_close;
+            tracker.feed_line(&lines[i]);
             i += 1;
         }
         if closed
@@ -554,24 +678,37 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     let trailing_nl = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(ToString::to_string).collect();
 
-    // First, check for the `_release_sha256=...` variable pattern used with `UCC_TARBALL_SHA256`.
+    // First, check for the `_release_sha256=...` variable pattern used with `UCC_TARBALL_SHA256`
+    // at top-level (outside shell function bodies `{ ... }`, including indented `if/else` blocks).
     let mut release_var_count = 0usize;
+    let mut tracker = BashBraceTracker::default();
     for line in &mut lines {
-        let code = strip_bash_comment(line);
-        let comment_suffix = &line[code.len()..];
-        if let Some(rest) = code.strip_prefix("_release_sha256=") {
-            let tok_end = if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
-                0
-            } else {
-                match first_shell_token_span(rest)? {
-                    Some((_, end)) => end,
-                    None => 0,
-                }
-            };
-            let trailing = &rest[tok_end..];
-            *line = format!("_release_sha256='{normalized}'{trailing}{comment_suffix}");
-            release_var_count += 1;
+        let mut replacement = None;
+        if tracker.is_top_level() {
+            let code = strip_bash_comment(line);
+            let comment_suffix = &line[code.len()..];
+            let trimmed = code.trim_start();
+            let indent = &code[..code.len() - trimmed.len()];
+            if let Some(rest) = trimmed.strip_prefix("_release_sha256=") {
+                let tok_end = if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                    0
+                } else {
+                    match first_shell_token_span(rest)? {
+                        Some((_, end)) => end,
+                        None => 0,
+                    }
+                };
+                let trailing = &rest[tok_end..];
+                replacement = Some(format!(
+                    "{indent}_release_sha256='{normalized}'{trailing}{comment_suffix}"
+                ));
+                release_var_count += 1;
+            }
         }
+        if let Some(rep) = replacement {
+            *line = rep;
+        }
+        tracker.feed_line(line);
     }
     if release_var_count == 1 {
         if !sha256sums_references_release_var(&lines) {
@@ -592,16 +729,23 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
         ));
     }
 
-    // Fallback: update the single non-empty `sha256sums=(...)` entry directly.
+    // Fallback: update the single non-empty top-level `sha256sums=(...)` entry directly.
     let mut replaced_count = 0usize;
+    let mut fallback_tracker = BashBraceTracker::default();
     let mut i = 0usize;
     while i < lines.len() {
+        if !fallback_tracker.is_top_level() {
+            fallback_tracker.feed_line(&lines[i]);
+            i += 1;
+            continue;
+        }
         let code = strip_bash_comment(&lines[i]);
         let code_trimmed_end = code.trim_end();
         let trimmed = code_trimmed_end.trim_start();
         let indent_len = code_trimmed_end.len() - trimmed.len();
 
         let Some(rest) = trimmed.strip_prefix("sha256sums=(") else {
+            fallback_tracker.feed_line(&lines[i]);
             i += 1;
             continue;
         };
@@ -612,6 +756,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             let inner_trimmed = inner.trim();
             if inner_trimmed.is_empty() {
                 // Preserve local-source `sha256sums=()` branch untouched.
+                fallback_tracker.feed_line(&lines[i]);
                 i += 1;
                 continue;
             }
@@ -619,6 +764,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             let ws_before_comment = code[code_trimmed_end.len()..].to_string();
             let comment_suffix = lines[i][code.len()..].to_string();
             let Some((_, first_end)) = first_shell_token_span(inner_trimmed)? else {
+                fallback_tracker.feed_line(&lines[i]);
                 i += 1;
                 continue;
             };
@@ -634,6 +780,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
                 format!("{rebuilt}{ws_before_comment}{comment_suffix}")
             };
             replaced_count += 1;
+            fallback_tracker.feed_line(&lines[i]);
             i += 1;
             continue;
         }
@@ -681,6 +828,9 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             };
             lines[tok_line] = updated;
             replaced_count += 1;
+        }
+        for line_ref in &lines[i..=end_idx] {
+            fallback_tracker.feed_line(line_ref);
         }
         i = end_idx + 1;
     }
@@ -1199,5 +1349,48 @@ prepare() {
             )),
             "chained &&export must be preserved: {rewritten}"
         );
+    }
+
+    #[test]
+    fn round37_rewrite_pkgbuild_sha256_preserves_indented_release_var() {
+        let indented = "if [[ -z \"${UCC_SOURCE_DIR:-}\" ]]; then\n  _release_sha256='SKIP' # keep\n  sha256sums=(\"${UCC_TARBALL_SHA256:-$_release_sha256}\")\nfi\n";
+        let rewritten = rewrite_pkgbuild_sha256(indented, SAMPLE_HASH_A).unwrap();
+        assert!(
+            rewritten.contains(&format!("  _release_sha256='{SAMPLE_HASH_A}' # keep")),
+            "indented _release_sha256= must be rewritten preserving indent and comment: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn round38_bash_brace_tracker_param_expansion_multiline_quote_and_function_body() {
+        // R1-P2-1: bare `{` inside `${...}` and multiline quotes with `{` must not desync brace_depth.
+        let tricky = concat!(
+            "desc='line1 {\n",
+            "line2'\n",
+            "x=${foo:-{bar}\n",
+            "_release_sha256='SKIP'\n",
+            "sha256sums=(\"${UCC_TARBALL_SHA256:-$_release_sha256}\")\n",
+        );
+        let rewritten = rewrite_pkgbuild_sha256(tricky, SAMPLE_HASH_A).unwrap();
+        assert!(rewritten.contains(&format!("_release_sha256='{SAMPLE_HASH_A}'")));
+
+        // R1-P3-1: sha256sums=(...) inside a shell function body must be ignored.
+        let in_func_ref = concat!(
+            "_release_sha256='SKIP'\n",
+            "prepare() {\n",
+            "  sha256sums=(\"$_release_sha256\")\n",
+            "}\n",
+        );
+        assert!(rewrite_pkgbuild_sha256(in_func_ref, SAMPLE_HASH_A).is_err());
+
+        let in_func_fallback = concat!(
+            "build() {\n",
+            "  sha256sums=('SKIP')\n",
+            "}\n",
+            "sha256sums=('SKIP')\n",
+        );
+        let rewritten_fb = rewrite_pkgbuild_sha256(in_func_fallback, SAMPLE_HASH_A).unwrap();
+        assert!(rewritten_fb.contains("  sha256sums=('SKIP')\n"));
+        assert!(rewritten_fb.contains(&format!("\nsha256sums=('{SAMPLE_HASH_A}')\n")));
     }
 }

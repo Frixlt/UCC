@@ -1666,7 +1666,7 @@ pub struct DeploymentState {
 fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
     let mut found: Option<String> = None;
     for line in pkgbuild.lines() {
-        let code = crate::strip_toml_comment(line).trim_end();
+        let code = crate::release::strip_bash_comment(line).trim_end();
         if let Some(rest) = code.strip_prefix("epoch=") {
             let trimmed = rest.trim();
             let unquoted = if trimmed.starts_with('"') {
@@ -4525,5 +4525,20 @@ mod tests {
             verify_err.contains("suite-level failures/errors"),
             "unexpected verify error: {verify_err}"
         );
+    }
+
+    #[test]
+    fn round37_parse_pkgbuild_epoch_uses_bash_comment_rules() {
+        assert_eq!(
+            parse_pkgbuild_epoch("epoch=2 # valid comment\n").unwrap(),
+            "2"
+        );
+        assert_eq!(
+            parse_pkgbuild_epoch("epoch='3'\t# tab comment\n").unwrap(),
+            "3"
+        );
+        let err = parse_pkgbuild_epoch("epoch=1#notacomment\n")
+            .expect_err("mid-word # is not a Bash comment and must be rejected");
+        assert!(err.contains("Invalid epoch="), "unexpected error: {err}");
     }
 }

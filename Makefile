@@ -1,43 +1,63 @@
 .PHONY: all dist clean distclean print-name help build check-gui-ldd rpm srpm deb arch nix
 
+override define _NL
+
+
+endef
+
+# Guard raw (unexpanded) VERSION before any $(VERSION) expansion so CLI/env overrides
+# like `make 'VERSION=1.0.0$(shell ...)'` or `make -e` fail closed without execution.
+ifneq ($(findstring $$,$(value VERSION)),)
+  $(error Invalid VERSION: must not contain '$$')
+endif
+ifneq ($(findstring $(_NL),$(value VERSION)),)
+  $(error Invalid VERSION: must not contain newlines)
+endif
+
 # Extract canonical SemVer from Cargo.toml workspace (supports prereleases like 1.0.0-rc1)
 VERSION := $(shell sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' Cargo.toml 2>/dev/null | head -n 1)
 
 # Fallback to CMakeLists.txt numeric version
-ifeq ($(VERSION),)
-  VERSION := $(shell grep -E 'VERSION[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+ifeq ($(value VERSION),)
+  VERSION := $(shell grep -E 'VERSION[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
 endif
 
 # If VERSION is empty, try git tag
-ifeq ($(VERSION),)
+ifeq ($(value VERSION),)
   VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
 endif
 
 # Generic fallback if all version sources (Cargo.toml / CMakeLists.txt / git) are unavailable
-ifeq ($(VERSION),)
+ifeq ($(value VERSION),)
   VERSION := 1.0.0
 endif
 
-ifneq ($(shell printf '%s' '$(subst ','\'',$(VERSION))' | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._+-]*$$' && printf 'ok'),ok)
-  $(error Invalid VERSION '$(VERSION)': must match ^[0-9A-Za-z][0-9A-Za-z._+-]*$$)
+ifneq ($(findstring $$,$(value VERSION)),)
+  $(error Invalid VERSION: must not contain '$$')
+endif
+ifneq ($(findstring $(_NL),$(value VERSION)),)
+  $(error Invalid VERSION: must not contain newlines)
+endif
+ifneq ($(shell printf '%sX' '$(subst ','\'',$(value VERSION))' | LC_ALL=C awk 'BEGIN{ok=0} NR==1 && /^[0-9A-Za-z][0-9A-Za-z._+-]*X$$/{ok=1} NR>1{ok=0} END{if(ok) printf "ok"}'),ok)
+  $(error Invalid VERSION '$(value VERSION)': must match ^[0-9A-Za-z][0-9A-Za-z._+-]*$$)
 endif
 
 # Get git hash for archive naming
-GITHASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+override GITHASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
 # Release timestamp: 0.YYYYMMDD.HHMM
-RELEASE_TS := 0.$(shell date +%Y%m%d.%H%M)
+override RELEASE_TS := 0.$(shell date +%Y%m%d.%H%M)
 
 # RPM and Debian prerelease versions use tilde (~) so 1.0.0~rc1 < 1.0.0
-RPM_VERSION := $(shell printf '%s' "$(VERSION)" | sed -E 's/-/~/; s/-/./g')
-DEB_VERSION := $(RPM_VERSION)
+override RPM_VERSION := $(shell printf '%s' '$(subst ','\'',$(VERSION))' | sed -E 's/-/~/; s/-/./g')
+override DEB_VERSION := $(RPM_VERSION)
 
 # Canonical release archive name matching PKGBUILD and ucc.spec: ucc-<version>.tar.gz
-DISTNAME := ucc-$(VERSION)
-ARCHIVE := $(DISTNAME).tar.gz
+override DISTNAME := ucc-$(VERSION)
+override ARCHIVE := $(DISTNAME).tar.gz
 
 # Temporary directory used when creating the dist tarball
-DIST_TMPDIR := dist/$(DISTNAME)-tmp
+override DIST_TMPDIR := dist/$(DISTNAME)-tmp
 
 help:
 	@echo "Uniwill Control Center - Build and Package Targets"

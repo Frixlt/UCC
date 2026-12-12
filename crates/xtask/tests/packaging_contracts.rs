@@ -3055,3 +3055,145 @@ fn t_pkg_nixos_module_matches_uccd_service_hardening() {
         );
     }
 }
+
+#[test]
+fn root_makefile_version_normalization_and_injection_guards() {
+    let root = repo_root();
+    let cargo_toml =
+        std::fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    let canonical_version = cargo_toml
+        .lines()
+        .skip_while(|l| l.trim() != "[workspace.package]")
+        .skip(1)
+        .take_while(|l| !l.trim().starts_with('['))
+        .find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == "version").then(|| v.trim().trim_matches('"').to_string())
+        })
+        .expect("Cargo.toml must declare [workspace.package] version");
+
+    let print_name = std::process::Command::new("make")
+        .args(["-s", "print-name"])
+        .env_remove("VERSION")
+        .env_remove("_NL")
+        .current_dir(&root)
+        .output()
+        .expect("invoke make -s print-name");
+    assert!(
+        print_name.status.success(),
+        "make -s print-name failed: {}",
+        String::from_utf8_lossy(&print_name.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&print_name.stdout).trim(),
+        format!("ucc-{canonical_version}")
+    );
+
+    // RPM_VERSION and DEB_VERSION tilde normalization for prerelease versions.
+    let norm = std::process::Command::new("make")
+        .args([
+            "-s",
+            "-f",
+            "Makefile",
+            "--eval",
+            r#"print-rpm-deb: ; @printf '%s|%s\n' '$(RPM_VERSION)' '$(DEB_VERSION)'"#,
+            "VERSION=1.2.0-rc1-2",
+            "print-rpm-deb",
+        ])
+        .env_remove("VERSION")
+        .env_remove("_NL")
+        .current_dir(&root)
+        .output()
+        .expect("invoke make RPM_VERSION/DEB_VERSION normalization check");
+    assert!(
+        norm.status.success(),
+        "make normalization check failed: {}",
+        String::from_utf8_lossy(&norm.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&norm.stdout).trim(),
+        "1.2.0~rc1.2|1.2.0~rc1.2"
+    );
+
+    // Fail-closed rejection of recursive $(shell ...), newline, quote, and shell metachar payloads.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let canary = tmp.path().join("pwn_canary");
+    let canary_str = canary.display().to_string();
+
+    let cli_payloads = [
+        format!("VERSION=1.0.0$(shell touch {canary_str})"),
+        format!("VERSION=1.0.0\n$(shell touch {canary_str})"),
+        "VERSION=1.0.0\n".to_string(),
+        "VERSION=1.0.0\nfoo".to_string(),
+        format!("VERSION=1.0.0'$(touch {canary_str})'"),
+        format!("VERSION=1.0.0';touch {canary_str};'"),
+        format!("VERSION=1.0.0;touch {canary_str}"),
+    ];
+    for payload in &cli_payloads {
+        let out = std::process::Command::new("make")
+            .args(["-s", "print-name", payload])
+            .env_remove("VERSION")
+            .env_remove("_NL")
+            .current_dir(&root)
+            .output()
+            .expect("invoke make with malicious CLI VERSION");
+        assert!(
+            !out.status.success(),
+            "Makefile must reject malicious CLI payload `{payload}`"
+        );
+        assert!(
+            !canary.exists(),
+            "Makefile must not execute commands for CLI payload `{payload}`"
+        );
+    }
+
+    let env_payload = format!("1.0.0$(shell touch {canary_str})");
+    let env_out = std::process::Command::new("make")
+        .args(["-s", "-e", "print-name"])
+        .env_remove("_NL")
+        .env("VERSION", &env_payload)
+        .current_dir(&root)
+        .output()
+        .expect("invoke make -e with malicious env VERSION");
+    assert!(
+        !env_out.status.success(),
+        "Makefile must reject malicious env VERSION under make -e"
+    );
+    assert!(
+        !canary.exists(),
+        "Makefile must not execute commands for malicious env VERSION under make -e"
+    );
+
+    // `_NL=""` under `make -e` must NOT bypass trailing-newline rejection.
+    let nl_bypass_out = std::process::Command::new("make")
+        .args(["-s", "-e", "print-name"])
+        .env("_NL", "")
+        .env("VERSION", "1.0.0\n")
+        .current_dir(&root)
+        .output()
+        .expect("invoke make -e with _NL='' and trailing newline VERSION");
+    assert!(
+        !nl_bypass_out.status.success(),
+        "Makefile must reject trailing-newline VERSION even with _NL='' under make -e"
+    );
+
+    // Derived internal variables must use `override` so `make -e` cannot inject commands.
+    for derived_var in ["DISTNAME", "RPM_VERSION"] {
+        let derived_out = std::process::Command::new("make")
+            .args(["-s", "-e", "print-name"])
+            .env_remove("VERSION")
+            .env_remove("_NL")
+            .env(derived_var, format!("$(shell touch {canary_str})"))
+            .current_dir(&root)
+            .output()
+            .expect("invoke make -e with malicious derived var");
+        assert!(
+            derived_out.status.success(),
+            "make -e with overridden derived var `{derived_var}` should ignore env and succeed"
+        );
+        assert!(
+            !canary.exists(),
+            "Makefile must not execute env `{derived_var}` payload under make -e"
+        );
+    }
+}

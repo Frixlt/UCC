@@ -1527,11 +1527,23 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
 fn parse_kbuild_module_name(kbuild_raw: &str) -> Option<String> {
     for raw_line in kbuild_raw.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
-        if let Some(rest) = line.strip_prefix("obj-m") {
-            if let Some(rhs) = rest.split_once('=').map(|(_, v)| v.trim()) {
-                let first = rhs.split_whitespace().next()?;
-                return Some(first.trim_end_matches(".o").to_string());
-            }
+        let Some(rest) = line.strip_prefix("obj-m") else {
+            continue;
+        };
+        let trimmed_rest = rest.trim_start();
+        let rhs = if let Some(v) = trimmed_rest.strip_prefix(":=") {
+            v.trim()
+        } else if let Some(v) = trimmed_rest.strip_prefix("+=") {
+            v.trim()
+        } else if let Some(v) = trimmed_rest.strip_prefix("?=") {
+            v.trim()
+        } else if let Some(v) = trimmed_rest.strip_prefix('=') {
+            v.trim()
+        } else {
+            continue;
+        };
+        if let Some(first) = rhs.split_whitespace().next() {
+            return Some(first.trim_end_matches(".o").to_string());
         }
     }
     None
@@ -2552,7 +2564,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut pkgver = None;
             let mut distver = None;
             for line in content.lines() {
-                let code = xtask::strip_toml_comment(line).trim_end();
+                let code = xtask::release::strip_bash_comment(line).trim_end();
                 if let Some(rest) = code.strip_prefix("pkgver=") {
                     pkgver = Some(parse_shell_value_strict(rest)?);
                 } else if let Some(rest) = code.strip_prefix("_distver=") {
@@ -2636,7 +2648,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
         }
         ManifestKind::DkmsConf => {
             for line in content.lines() {
-                let code = xtask::strip_toml_comment(line).trim();
+                let code = xtask::release::strip_bash_comment(line).trim();
                 if let Some(rest) = code.strip_prefix("PACKAGE_VERSION=") {
                     return parse_quoted_string_strict(rest);
                 }
@@ -2647,7 +2659,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut pkgver = None;
             let mut dkms_ver = None;
             for line in content.lines() {
-                let code = xtask::strip_toml_comment(line).trim_end();
+                let code = xtask::release::strip_bash_comment(line).trim_end();
                 if let Some(rest) = code.strip_prefix("pkgver=") {
                     pkgver = Some(parse_shell_value_strict(rest)?);
                 } else if let Some(rest) = code.strip_prefix("_dkms_ver=") {
@@ -2957,7 +2969,7 @@ fn rewrite_manifest_version(
             let mut found_ver_idx = None;
             let mut found_distver = false;
             for (idx, line) in lines.iter_mut().enumerate() {
-                let code = xtask::strip_toml_comment(line);
+                let code = xtask::release::strip_bash_comment(line);
                 let trimmed = code.trim_end();
                 if let Some(rest) = trimmed.strip_prefix("pkgver=") {
                     let _ = parse_shell_value_strict(rest)?;
@@ -3054,7 +3066,7 @@ fn rewrite_manifest_version(
         ManifestKind::DkmsConf => {
             let mut found = false;
             for line in &mut lines {
-                let code = xtask::strip_toml_comment(line);
+                let code = xtask::release::strip_bash_comment(line);
                 let trimmed = code.trim();
                 if let Some(rest) = trimmed.strip_prefix("PACKAGE_VERSION=") {
                     let _ = parse_quoted_string_strict(rest)?;
@@ -3081,7 +3093,7 @@ fn rewrite_manifest_version(
             let mut found_ver_idx = None;
             let mut found_dkms_ver = false;
             for (idx, line) in lines.iter_mut().enumerate() {
-                let code = xtask::strip_toml_comment(line);
+                let code = xtask::release::strip_bash_comment(line);
                 let trimmed = code.trim_end();
                 if let Some(rest) = trimmed.strip_prefix("pkgver=") {
                     let _ = parse_shell_value_strict(rest)?;
@@ -4774,5 +4786,34 @@ mod tests {
         fs::remove_file(&first_bin).unwrap();
         symlink(&ext, &first_bin).unwrap();
         assert!(stage_release_metadata(&root, &dest, None).is_err());
+    }
+
+    #[test]
+    fn parse_kbuild_module_name_ignores_prefix_collision_and_empty_rhs() {
+        let kbuild = "obj-m-extra := wrong.o\nobj-m :=\nobj-m += custom_mod.o\n";
+        assert_eq!(
+            parse_kbuild_module_name(kbuild).as_deref(),
+            Some("custom_mod")
+        );
+    }
+
+    #[test]
+    fn round38_bash_manifests_do_not_treat_midword_hash_as_comment() {
+        let pkgbuild = "pkgname=ucc\npkgver=1.2.0#bad\npkgrel=1\n";
+        let parsed = parse_manifest_version(ManifestKind::Pkgbuild, pkgbuild).unwrap();
+        assert_eq!(
+            parsed, "1.2.0#bad",
+            "Bash unquoted `1.2.0#bad` is a single token, not a comment"
+        );
+        assert!(
+            validate_semver(&parsed).is_err(),
+            "unquoted `1.2.0#bad` must fail SemVer validation instead of silently truncating to 1.2.0"
+        );
+        let rewritten =
+            rewrite_manifest_version(ManifestKind::Pkgbuild, pkgbuild, "1.3.0").unwrap();
+        assert!(
+            rewritten.contains("pkgver=1.3.0\n") && !rewritten.contains("#bad"),
+            "rewrite must replace the whole token without preserving `#bad` as a comment: {rewritten}"
+        );
     }
 }

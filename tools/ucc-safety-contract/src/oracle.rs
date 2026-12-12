@@ -3010,7 +3010,7 @@ impl FourWayOracle {
         }
         for ec in &trace.extended.ec_writes {
             let enables_manual = (ec.addr == 0x07C6 && (ec.value & 0x07) != 0)
-                || (ec.addr == 0x0751 && (ec.value & 0x40) != 0);
+                || (ec.addr == 0x0751 && (ec.value & 0x80) != 0);
             if enables_manual
                 && trace
                     .samples
