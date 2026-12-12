@@ -3771,7 +3771,7 @@ pub fn verify_cyclonedx_sbom_json(sbom_text: &str) -> Result<usize, String> {
             .ok_or("SBOM component missing non-empty name")?;
         let _ = comp_name;
         let purl = comp.purl.as_deref().ok_or("SBOM component missing purl")?;
-        if purl.trim().is_empty() || !purl.starts_with("pkg:") || purl.len() <= 4 {
+        if purl != purl.trim() || !purl.starts_with("pkg:") || purl.trim().len() <= 4 {
             return Err(format!("Invalid SBOM component purl: {purl:?}"));
         }
         if !seen_purls.insert(purl) {
@@ -4539,5 +4539,22 @@ mod tests {
         let err = parse_pkgbuild_epoch("epoch=1#notacomment\n")
             .expect_err("mid-word # is not a Bash comment and must be rejected");
         assert!(err.contains("Invalid epoch="), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn round44_verify_cyclonedx_sbom_rejects_whitespace_only_purl_body() {
+        let sbom = r#"{
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "metadata": { "component": { "name": "ucc-rusted" } },
+            "components": [
+                { "type": "library", "name": "demo", "purl": "pkg:   " }
+            ]
+        }"#;
+        let err = verify_cyclonedx_sbom_json(sbom).unwrap_err();
+        assert!(
+            err.contains("Invalid SBOM component purl"),
+            "expected invalid purl error, got: {err}"
+        );
     }
 }

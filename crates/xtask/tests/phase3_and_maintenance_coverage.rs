@@ -602,9 +602,13 @@ fn maintenance_deployment_manager_from_backup_install_and_rollback_safety() {
             );
             let leftover: Vec<String> = fs::read_dir(root.join("etc"))
                 .unwrap()
-                .filter_map(Result::ok)
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.contains("restore"))
+                .map(|e| {
+                    e.expect("read /etc dir entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .filter(|name| name.starts_with(".ucc.tmp."))
                 .collect();
             assert!(
                 leftover.is_empty(),

@@ -538,12 +538,30 @@ impl RealClock {{
 
     let rep = check_clock_hygiene(root);
     assert!(!rep.passed);
-    // `DefaultInst::now()`, `NestedInst::now()`, turbofish forms should be flagged.
-    assert!(
-        rep.violations.len() >= 5,
-        "expected >= 5 violations, got: {:?}",
+    assert!(rep.error.is_none(), "unexpected error: {:?}", rep.error);
+    // `DefaultInst::now()`, `NestedInst::now()`, and all three turbofish forms must be flagged.
+    assert_eq!(
+        rep.violations.len(),
+        8,
+        "expected exact 8 violations (5 calls + 3 malformed RawInst::now::<... forms), got: {:?}",
         rep.violations
     );
+    for expected in [
+        "DefaultInst::now()",
+        "NestedInst::now()",
+        "::std::time::Instant::<dyn Fn() -> (), [u8; { 1 }], Vec<u8>>::now()",
+        "RawInst<dyn Fn() -> (), [u8; { 1 }], Vec<u8>>::now()",
+        "RawInst::now::<dyn Fn() -> (), [u8; 1], Vec<u8>>()",
+        "RawInst::now::<1)",
+        "RawInst::now::<1]",
+        "RawInst::now::<1;",
+    ] {
+        assert!(
+            rep.violations.iter().any(|v| v.snippet.contains(expected)),
+            "missing expected violation `{expected}` in: {:?}",
+            rep.violations
+        );
+    }
     // `RealClock` lines with allow markers must NOT be flagged.
     assert!(
         !rep.violations
@@ -1579,11 +1597,23 @@ pub fn qualified_instant_calls() {
 
     let rep = check_clock_hygiene(root);
     assert!(!rep.passed);
-    assert!(
-        rep.violations.len() >= 2,
-        "expected >= 2 qualified-path Instant::now violations, got: {:?}",
+    assert!(rep.error.is_none(), "unexpected error: {:?}", rep.error);
+    assert_eq!(
+        rep.violations.len(),
+        2,
+        "expected exact 2 qualified-path Instant::now violations, got: {:?}",
         rep.violations
     );
+    for expected in [
+        "<std::time::Instant as MyTrait>::<dyn Fn() -> (), [u8; { 1 }], Vec<u8>>::now()",
+        "<std::time::Instant as MyTrait>::Assoc<dyn Fn() -> (), [u8; { 1 }], Vec<u8>>::now()",
+    ] {
+        assert!(
+            rep.violations.iter().any(|v| v.snippet.contains(expected)),
+            "missing expected qualified-path violation `{expected}` in: {:?}",
+            rep.violations
+        );
+    }
 }
 
 #[test]

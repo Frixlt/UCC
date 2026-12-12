@@ -456,10 +456,32 @@ pub fn trigger_all() {
     let report = check_clock_hygiene(root);
     assert!(!report.passed);
     assert!(
-        report.violations.len() >= 4,
-        "expected violations from alias chains: {:?}",
+        report.error.is_none(),
+        "unexpected error: {:?}",
+        report.error
+    );
+    assert_eq!(
+        report.violations.len(),
+        5,
+        "expected exact 5 violations from alias chains: {:?}",
         report.violations
     );
+    for expected in [
+        "r#RawClock::now()",
+        "WithTurbo::now()",
+        "Concrete::now()",
+        "FromDef::now()",
+        "Complex::now()",
+    ] {
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.snippet.contains(expected)),
+            "missing expected alias-chain violation `{expected}` in: {:?}",
+            report.violations
+        );
+    }
 }
 
 // ============================================================================

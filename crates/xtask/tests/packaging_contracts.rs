@@ -37,6 +37,19 @@ fn format_tilde_version(semver: &str) -> String {
     }
 }
 
+fn collect_files_recursive(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let ft = entry.file_type().unwrap();
+        if ft.is_dir() {
+            collect_files_recursive(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
 fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
     let root = repo_root();
@@ -78,9 +91,10 @@ fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
         xtask_main.contains("\"dist\""),
         "xtask must expose a 'dist' subcommand for packaging staging"
     );
+    let mut xtask_all_files = Vec::new();
+    collect_files_recursive(&root.join("crates/xtask/src"), &mut xtask_all_files);
     let mut xtask_rs_files = 0usize;
-    for entry in std::fs::read_dir(root.join("crates/xtask/src")).unwrap() {
-        let path = entry.unwrap().path();
+    for path in xtask_all_files {
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
@@ -893,17 +907,21 @@ fn t_m11_6_shell_adapter_boundary_no_cpp_backend_and_no_plasma_tray() {
         "debian/ucc.install must not ship retired Plasma tray plugin or QML C++ backend"
     );
 
-    for entry in std::fs::read_dir(root.join("ucc-gnome")).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name().to_string_lossy().into_owned();
+    let mut gnome_files = Vec::new();
+    collect_files_recursive(&root.join("ucc-gnome"), &mut gnome_files);
+    for path in gnome_files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert_ne!(
-            name, "CMakeLists.txt",
-            "ucc-gnome must not have native CMake build"
+            name,
+            "CMakeLists.txt",
+            "ucc-gnome must not have native CMake build: {}",
+            path.display()
         );
         for forbidden_ext in [".c", ".cpp", ".h", ".hpp", ".so"] {
             assert!(
                 !name.ends_with(forbidden_ext),
-                "ucc-gnome must remain pure GJS without native file {name}"
+                "ucc-gnome must remain pure GJS without native file {}",
+                path.display()
             );
         }
     }
@@ -3177,10 +3195,28 @@ fn root_makefile_version_normalization_and_injection_guards() {
         "Makefile must reject trailing-newline VERSION even with _NL='' under make -e"
     );
 
-    // Derived internal variables must use `override` so `make -e` cannot inject commands.
-    for derived_var in ["DISTNAME", "RPM_VERSION"] {
+    // All 7 derived internal variables must use `override` so `make -e` cannot inject commands.
+    let probe_mk = tmp.path().join("probe_derived.mk");
+    std::fs::write(
+        &probe_mk,
+        "include Makefile\nprint-derived:\n\t@printf \"%s\\n\" \"$(DISTNAME)\" \"$(RPM_VERSION)\" \"$(DEB_VERSION)\" \"$(ARCHIVE)\" \"$(DIST_TMPDIR)\" \"$(GITHASH)\" \"$(RELEASE_TS)\"\n",
+    )
+    .expect("write probe makefile");
+    for derived_var in [
+        "DISTNAME",
+        "RPM_VERSION",
+        "DEB_VERSION",
+        "ARCHIVE",
+        "DIST_TMPDIR",
+        "GITHASH",
+        "RELEASE_TS",
+    ] {
         let derived_out = std::process::Command::new("make")
-            .args(["-s", "-e", "print-name"])
+            .arg("-s")
+            .arg("-e")
+            .arg("-f")
+            .arg(&probe_mk)
+            .arg("print-derived")
             .env_remove("VERSION")
             .env_remove("_NL")
             .env(derived_var, format!("$(shell touch {canary_str})"))
@@ -3189,7 +3225,8 @@ fn root_makefile_version_normalization_and_injection_guards() {
             .expect("invoke make -e with malicious derived var");
         assert!(
             derived_out.status.success(),
-            "make -e with overridden derived var `{derived_var}` should ignore env and succeed"
+            "make -e with overridden derived var `{derived_var}` should ignore env and succeed: {}",
+            String::from_utf8_lossy(&derived_out.stderr)
         );
         assert!(
             !canary.exists(),

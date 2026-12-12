@@ -1183,7 +1183,12 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
         sym_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
         let mut sym_mgr = DeploymentManager::new(&sym_caps_bundle, &sym_root, &sym_runner);
         let err = sym_mgr.install().unwrap_err();
-        assert!(err.contains("capabilities.json"), "got {err}");
+        let err_lower = err.to_ascii_lowercase();
+        assert!(
+            err.contains("capabilities.json")
+                && (err_lower.contains("symlink") || err_lower.contains("non-regular")),
+            "expected symlink/non-regular refusal for capabilities.json, got {err}"
+        );
         assert!(!sym_runner
             .calls()
             .iter()
@@ -2010,9 +2015,16 @@ fn prepare_deployment_cleans_up_new_output_dir_on_failure_and_preserves_existing
     };
     let existing_err = prepare_deployment(&existing_args, &repo_root, &cmake_fail_runner, true)
         .expect_err("prepare_deployment must fail closed on pre-existing output_dir");
+    let eexist_os = std::io::Error::from_raw_os_error(17)
+        .to_string()
+        .to_ascii_lowercase();
+    let existing_err_lower = existing_err.to_ascii_lowercase();
     assert!(
         existing_err.contains("Failed creating private bundle dir")
-            && existing_err.to_ascii_lowercase().contains("file exists"),
+            && (existing_err_lower.contains(&eexist_os)
+                || existing_err.contains("os error 17")
+                || existing_err_lower.contains("file exists")
+                || existing_err_lower.contains("already exists")),
         "expected pre-existing output_dir refusal, got: {existing_err}"
     );
     assert!(

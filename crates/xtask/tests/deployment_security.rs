@@ -226,6 +226,12 @@ fn strip_yaml_comment(line: &str) -> &str {
                 at_scalar_start = true;
                 just_closed_quote = false;
             }
+            b'?' if at_scalar_start
+                && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) =>
+            {
+                at_scalar_start = true;
+                just_closed_quote = false;
+            }
             b':' if just_closed_quote
                 || i + 1 == bytes.len()
                 || bytes[i + 1].is_ascii_whitespace() =>
@@ -565,6 +571,8 @@ impl FlowRunScanner {
     fn feed_line(&mut self, wf_name: &str, raw_line: &str, line_num: usize) {
         if self.in_run {
             self.run_buf.push('\n');
+        } else if self.depth > 0 || self.quote.is_some() {
+            self.token_buf.push('\n');
         }
         let bytes = raw_line.as_bytes();
         let mut i = 0usize;
@@ -710,6 +718,16 @@ impl FlowRunScanner {
                     i += 1;
                     continue;
                 }
+            }
+            if b == b'?'
+                && !self.in_run
+                && self.at_scalar_start
+                && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace())
+            {
+                self.token_buf.push('?');
+                self.just_closed_quote = false;
+                i += 1;
+                continue;
             }
             let ch = raw_line[i..].chars().next().unwrap();
             if self.in_run {
@@ -961,8 +979,8 @@ impl FlowUsesScanner {
     fn feed_line(&mut self, wf_label: &str, raw_line: &str, line_num: usize) {
         if self.in_uses {
             self.uses_buf.push('\n');
-        } else {
-            self.token_buf.push(' ');
+        } else if self.depth > 0 || self.quote.is_some() {
+            self.token_buf.push('\n');
         }
         let bytes = raw_line.as_bytes();
         let mut i = 0usize;
@@ -1110,6 +1128,16 @@ impl FlowUsesScanner {
                     continue;
                 }
             }
+            if b == b'?'
+                && !self.in_uses
+                && self.at_scalar_start
+                && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace())
+            {
+                self.token_buf.push('?');
+                self.just_closed_quote = false;
+                i += 1;
+                continue;
+            }
             let ch = raw_line[i..].chars().next().unwrap();
             if self.in_uses {
                 self.uses_buf.push(ch);
@@ -1125,13 +1153,75 @@ impl FlowUsesScanner {
     }
 }
 
+#[derive(Clone)]
+enum ExplicitKeyState {
+    Empty,
+    Plain(String),
+    BlockScalar(String),
+    Quoted { buf: String, quote: u8 },
+}
+
+impl ExplicitKeyState {
+    fn from_rest(rest: &str) -> Self {
+        let clean = strip_yaml_anchor(rest).trim();
+        if clean.is_empty() {
+            Self::Empty
+        } else if clean.starts_with('|') || clean.starts_with('>') {
+            Self::BlockScalar(String::new())
+        } else if let Some(q) = unclosed_yaml_scalar_quote(clean) {
+            let mut buf = String::from(clean);
+            buf.push('\n');
+            Self::Quoted { buf, quote: q }
+        } else {
+            Self::Plain(decode_yaml_quoted_scalar(clean))
+        }
+    }
+
+    fn needs_continuation(&self) -> bool {
+        !matches!(self, Self::Plain(_))
+    }
+
+    fn feed_continuation(&mut self, raw_line: &str) {
+        match self {
+            Self::Empty => {
+                let clean = strip_yaml_comment(raw_line).trim_end();
+                *self = Self::from_rest(clean);
+            }
+            Self::BlockScalar(buf) => {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(raw_line.trim());
+            }
+            Self::Quoted { buf, quote } => {
+                buf.push_str(raw_line);
+                buf.push('\n');
+                if advance_yaml_quote_state(raw_line, Some(*quote)).is_none() {
+                    let decoded = decode_yaml_quoted_scalar(buf);
+                    *self = Self::Plain(decoded);
+                }
+            }
+            Self::Plain(_) => {}
+        }
+    }
+
+    fn finish(self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Plain(s) => s,
+            Self::BlockScalar(s) => s.trim().to_string(),
+            Self::Quoted { buf, .. } => decode_yaml_quoted_scalar(&buf),
+        }
+    }
+}
+
 fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
     let mut scalar_indent: Option<usize> = None;
     let mut non_uses_quote: Option<u8> = None;
-    let mut pending_explicit_key: Option<(String, usize)> = None;
+    let mut pending_explicit_key: Option<(ExplicitKeyState, usize)> = None;
     let mut flow = FlowUsesScanner::new();
     for (idx, line) in content.lines().enumerate() {
-        let trimmed_start = line.trim_start();
+        let mut trimmed_start = line.trim_start();
         let indent = line.len() - trimmed_start.len();
         if let Some(nq) = non_uses_quote {
             non_uses_quote = advance_yaml_quote_state(line, Some(nq));
@@ -1148,11 +1238,11 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
             flow.feed_line(wf_label, line, idx + 1);
             continue;
         }
-        let trimmed = trimmed_start.trim();
+        let mut trimmed = trimmed_start.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some((exp_key, exp_col)) = pending_explicit_key.clone() {
+        if let Some((mut exp_state, exp_col)) = pending_explicit_key.take() {
             if trimmed_start.starts_with(':')
                 && trimmed_start[1..]
                     .chars()
@@ -1160,7 +1250,7 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                     .is_none_or(|c| c.is_whitespace())
                 && indent == exp_col
             {
-                pending_explicit_key = None;
+                let exp_key = exp_state.finish();
                 let after_colon = trimmed_start[1..].trim_start();
                 let raw_v = strip_yaml_comment(after_colon).trim_end();
                 let v_clean = strip_yaml_anchor(raw_v).trim();
@@ -1170,22 +1260,29 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
                     } else {
                         assert_pinned_uses_value(wf_label, idx + 1, v_clean, trimmed);
                     }
+                    continue;
                 } else if v_clean.starts_with('|') || v_clean.starts_with('>') {
                     scalar_indent = Some(exp_col);
+                    continue;
                 } else if v_clean.starts_with('{') || v_clean.starts_with('[') {
                     flow.feed_line(wf_label, after_colon, idx + 1);
+                    continue;
                 } else if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
                     non_uses_quote = Some(q);
+                    continue;
+                } else if after_colon.is_empty() {
+                    continue;
+                } else {
+                    // Compact block sequence or mapping on the `:` line (e.g. `: - uses: ...`)
+                    trimmed_start = after_colon;
+                    trimmed = trimmed_start.trim();
                 }
+            } else if exp_state.needs_continuation() && indent > exp_col {
+                exp_state.feed_continuation(trimmed_start);
+                pending_explicit_key = Some((exp_state, exp_col));
                 continue;
-            } else if exp_key.is_empty() && indent > exp_col {
-                let key_clean =
-                    strip_yaml_anchor(strip_yaml_comment(trimmed_start).trim_end()).trim();
-                let decoded_key = decode_yaml_quoted_scalar(key_clean);
-                pending_explicit_key = Some((decoded_key, exp_col));
-                continue;
-            } else if indent <= exp_col {
-                pending_explicit_key = None;
+            } else if indent > exp_col {
+                pending_explicit_key = Some((exp_state, exp_col));
             }
         }
         let without_dash_start = trimmed_start
@@ -1200,12 +1297,7 @@ fn assert_workflow_uses_pinned(wf_label: &str, content: &str) {
             .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
             .map(str::trim_start)
         {
-            let exp_key = if exp_rest.is_empty() {
-                String::new()
-            } else {
-                decode_yaml_quoted_scalar(strip_yaml_anchor(exp_rest).trim())
-            };
-            pending_explicit_key = Some((exp_key, key_col));
+            pending_explicit_key = Some((ExplicitKeyState::from_rest(exp_rest), key_col));
             continue;
         }
         let starts_flow_container = anchored.starts_with('{')
@@ -1245,10 +1337,10 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
     let mut non_run_quote: Option<u8> = None;
     let mut run_buf = String::new();
     let mut run_start_line = 0usize;
-    let mut pending_explicit_key: Option<(String, usize)> = None;
+    let mut pending_explicit_key: Option<(ExplicitKeyState, usize)> = None;
     let mut flow = FlowRunScanner::new();
     for (idx, line) in wf_raw.lines().enumerate() {
-        let trimmed = line.trim_start();
+        let mut trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
         if let Some(rq) = run_quote {
             run_buf.push_str(line);
@@ -1316,7 +1408,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some((exp_key, exp_col)) = pending_explicit_key.clone() {
+        if let Some((mut exp_state, exp_col)) = pending_explicit_key.take() {
             if trimmed.starts_with(':')
                 && trimmed[1..]
                     .chars()
@@ -1324,7 +1416,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                     .is_none_or(|c| c.is_whitespace())
                 && indent == exp_col
             {
-                pending_explicit_key = None;
+                let exp_key = exp_state.finish();
                 let after_colon = trimmed[1..].trim_start();
                 let raw_v = strip_yaml_comment(after_colon).trim_end();
                 let v_clean = strip_yaml_anchor(raw_v).trim();
@@ -1351,21 +1443,28 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                         run_buf.push_str(line);
                         run_buf.push('\n');
                     }
+                    continue;
                 } else if v_clean.starts_with('|') || v_clean.starts_with('>') {
                     scalar_indent = Some(exp_col);
+                    continue;
                 } else if v_clean.starts_with('{') || v_clean.starts_with('[') {
                     flow.feed_line(wf_name, after_colon, idx + 1);
+                    continue;
                 } else if let Some(q) = unclosed_yaml_scalar_quote(v_clean) {
                     non_run_quote = Some(q);
+                    continue;
+                } else if after_colon.is_empty() {
+                    continue;
+                } else {
+                    // Compact block sequence or mapping on the `:` line (e.g. `: - run: ...`)
+                    trimmed = after_colon;
                 }
+            } else if exp_state.needs_continuation() && indent > exp_col {
+                exp_state.feed_continuation(trimmed);
+                pending_explicit_key = Some((exp_state, exp_col));
                 continue;
-            } else if exp_key.is_empty() && indent > exp_col {
-                let key_clean = strip_yaml_anchor(strip_yaml_comment(trimmed).trim_end()).trim();
-                let decoded_key = decode_yaml_quoted_scalar(key_clean);
-                pending_explicit_key = Some((decoded_key, exp_col));
-                continue;
-            } else if indent <= exp_col {
-                pending_explicit_key = None;
+            } else if indent > exp_col {
+                pending_explicit_key = Some((exp_state, exp_col));
             }
         }
         let without_dash_start = trimmed
@@ -1380,12 +1479,7 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
             .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
             .map(str::trim_start)
         {
-            let exp_key = if exp_rest.is_empty() {
-                String::new()
-            } else {
-                decode_yaml_quoted_scalar(strip_yaml_anchor(exp_rest).trim())
-            };
-            pending_explicit_key = Some((exp_key, run_col));
+            pending_explicit_key = Some((ExplicitKeyState::from_rest(exp_rest), run_col));
             continue;
         }
         let kv = if !anchored.starts_with('{') && !anchored.starts_with('[') {
@@ -3044,4 +3138,36 @@ fn round43_yaml_explicit_keys_and_flow_uses_line_continuation() {
         "r43-flow-uses-comment-ok",
         "steps:\n  - { uses: # inline comment\n      actions/checkout@0123456789abcdef0123456789abcdef01234567 }\n",
     );
+}
+
+#[test]
+fn round44_yaml_explicit_key_edge_cases_flow_compact_and_multiline() {
+    // R7-P2-1: Flow `?` at scalar start preserves quote/brace/comment tracking
+    for wf in [
+        "steps:\n  - { ? \"a}b\": 1, uses: actions/checkout@v4 }\n",
+        "steps:\n  - { ? \"uses\":actions/checkout@v4 }\n",
+        // R7-P2-2: Compact block sequence on explicit value `:` line
+        "jobs:\n  build:\n    ? steps\n    : - uses: actions/checkout@v4\n",
+        // R7-P2-3: Multi-line double-quoted explicit key in flow mapping
+        "steps:\n  - { ? \"u\\\n      ses\": actions/checkout@v4 }\n",
+        // R7-P3-1: Block explicit key with block scalar (`? |-`) or multiline quote
+        "steps:\n  - ? |-\n      uses\n    : actions/checkout@v4\n",
+        "steps:\n  - ? \"u\\\n      ses\"\n    : actions/checkout@v4\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_uses_pinned("r44-exp-uses", wf));
+        assert!(res.is_err(), "unpinned uses bypass must be rejected: {wf}");
+    }
+
+    for wf in [
+        "steps:\n  - { ? \"a}b\": 1, run: \"echo ${{ secrets.API_TOKEN }}\" }\n",
+        "steps:\n  - { ? \"run\":\"echo ${{ secrets.API_TOKEN }}\" }\n",
+        "jobs:\n  build:\n    ? steps\n    : - run: echo ${{ secrets.API_TOKEN }}\n",
+        "steps:\n  - { ? \"r\\\n      un\": \"echo ${{ secrets.API_TOKEN }}\" }\n",
+        "steps:\n  - {\n      ?\nrun: \"echo ${{ secrets.API_TOKEN }}\"\n    }\n",
+        "steps:\n  - ? |-\n      run\n    : echo ${{ secrets.API_TOKEN }}\n",
+        "steps:\n  - ? \"r\\\n      un\"\n    : echo ${{ secrets.API_TOKEN }}\n",
+    ] {
+        let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r44-exp-run", wf));
+        assert!(res.is_err(), "secret run bypass must be rejected: {wf}");
+    }
 }

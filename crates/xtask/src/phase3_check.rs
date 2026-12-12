@@ -171,25 +171,50 @@ pub fn count_non_test_loc(source: &str) -> usize {
         .count()
 }
 
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
+fn is_ident_start_char(c: char) -> bool {
+    crate::arch_check::is_rust_ident_char(c) && !c.is_ascii_digit()
 }
 
-fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_ident_continue_char(c: char) -> bool {
+    crate::arch_check::is_rust_ident_char(c)
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
+fn is_ident_boundary_left(code: &str, pos: usize) -> bool {
+    code[..pos]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_ident_continue_char(c))
+}
+
+fn is_ident_boundary_right(code: &str, end: usize) -> bool {
+    code[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| !is_ident_continue_char(c))
 }
 
 fn read_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
     if start >= bytes.len() || !is_ident_start(bytes[start]) {
         return None;
     }
-    let mut end = start + 1;
-    while end < bytes.len() && is_ident_continue(bytes[end]) {
-        end += 1;
+    let rest = std::str::from_utf8(bytes.get(start..)?).ok()?;
+    let first = rest.chars().next()?;
+    if !is_ident_start_char(first) {
+        return None;
     }
-    std::str::from_utf8(&bytes[start..end])
-        .ok()
-        .map(|s| (s, end))
+    let mut len = first.len_utf8();
+    for ch in rest[len..].chars() {
+        if is_ident_continue_char(ch) {
+            len += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some((&rest[..len], start + len))
 }
 
 fn read_rust_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
@@ -401,7 +426,7 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                 i += 1;
                 continue;
             };
-            let prev_is_ident = start > 0 && is_ident_continue(bytes[start - 1]);
+            let prev_is_ident = !is_ident_boundary_left(cleaned, start);
             i = end;
             if prev_is_ident {
                 continue;
@@ -814,10 +839,8 @@ fn strip_leading_visibility(s: &str) -> &str {
     let Some(after_pub) = s.strip_prefix("pub") else {
         return s;
     };
-    if let Some(first) = after_pub.as_bytes().first() {
-        if is_ident_continue(*first) {
-            return s;
-        }
+    if after_pub.chars().next().is_some_and(is_ident_continue_char) {
+        return s;
     }
     let rest = after_pub.trim_start();
     if let Some(after_open) = rest.strip_prefix('(') {
@@ -856,7 +879,7 @@ fn check_uccd_facade_struct_with_aliases(
                 i += 1;
                 continue;
             };
-            let prev_is_ident = start > 0 && is_ident_continue(bytes[start - 1]);
+            let prev_is_ident = !is_ident_boundary_left(cleaned, start);
             i = end;
             if ident != "struct" || prev_is_ident {
                 continue;
@@ -885,7 +908,7 @@ fn check_uccd_facade_struct_with_aliases(
                 }
                 if angle == 0 && paren == 0 && bracket == 0 && brace == 0 && is_ident_start(b) {
                     if let Some((kw, kw_end)) = read_ident(bytes, j) {
-                        let kw_prev_is_ident = j > 0 && is_ident_continue(bytes[j - 1]);
+                        let kw_prev_is_ident = !is_ident_boundary_left(cleaned, j);
                         if !kw_prev_is_ident && kw == "where" {
                             in_where = true;
                         }
@@ -1384,8 +1407,9 @@ fn contains_lint_item(args: &str, target: &str) -> bool {
         let start = offset + rel;
         let end = start + target.len();
         let before_ok =
-            start == 0 || (!is_ident_continue(bytes[start - 1]) && bytes[start - 1] != b':');
-        let after_ok = end == bytes.len() || (!is_ident_continue(bytes[end]) && bytes[end] != b':');
+            is_ident_boundary_left(args, start) && (start == 0 || bytes[start - 1] != b':');
+        let after_ok =
+            is_ident_boundary_right(args, end) && (end == bytes.len() || bytes[end] != b':');
         if before_ok && after_ok {
             return true;
         }
@@ -1459,8 +1483,8 @@ fn scan_tools_hygiene_tokens(cleaned: &str) -> (bool, bool) {
                         while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
                             prev -= 1;
                         }
-                        let prev_ok = prev == 0
-                            || (!is_ident_continue(bytes[prev - 1]) && bytes[prev - 1] != b'.');
+                        let prev_ok = is_ident_boundary_left(cleaned, prev)
+                            && (prev == 0 || bytes[prev - 1] != b'.');
                         if prev_ok {
                             let p_open = skip_ws(bytes, end);
                             if p_open < len && bytes[p_open] == b'(' {
@@ -1568,27 +1592,12 @@ fn tokenize_rust_wiring(src: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
-        if i + 2 < len
-            && b == b'r'
-            && bytes[i + 1] == b'#'
-            && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
-        {
-            let start = i;
-            i += 3;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+        if is_ident_start(b) {
+            if let Some((ident, end)) = read_rust_ident(bytes, i) {
+                tokens.push(ident);
+                i = end;
+                continue;
             }
-            tokens.push(&src[start + 2..i]);
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            tokens.push(&src[start..i]);
-            continue;
         }
         if i + 1 < len && b == b':' && bytes[i + 1] == b':' {
             tokens.push(&src[i..i + 2]);
@@ -1634,17 +1643,14 @@ fn count_tokenized_patterns(hay_tokens: &[&str], patterns: &[&[&str]]) -> usize 
 }
 
 fn count_ident_occurrences(code: &str, ident: &str) -> usize {
-    let bytes = code.as_bytes();
-    let len = bytes.len();
     let mut count = 0usize;
     let mut pos = 0usize;
     while let Some(rel) = code[pos..].find(ident) {
         let abs = pos + rel;
         let end = abs + ident.len();
         pos = end;
-        let left_ok =
-            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
-        let right_ok = end == len || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        let left_ok = is_ident_boundary_left(code, abs);
+        let right_ok = is_ident_boundary_right(code, end);
         if left_ok && right_ok {
             count += 1;
         }
@@ -1897,11 +1903,7 @@ fn find_matching_paren(bytes: &[u8], open_paren: usize) -> Option<usize> {
 fn parse_path_attr_value(attr_body: &str) -> Option<String> {
     let trimmed = attr_body.trim();
     let rest = trimmed.strip_prefix("path")?;
-    if rest
-        .as_bytes()
-        .first()
-        .is_some_and(|b| is_ident_continue(*b))
-    {
+    if rest.chars().next().is_some_and(is_ident_continue_char) {
         return None;
     }
     let val = rest.trim_start().strip_prefix('=')?.trim();
@@ -7165,6 +7167,36 @@ workspace = true
         assert!(
             excluded_files.contains(&uccd_src.join("bin/test_mod.rs")),
             "bin crate root must resolve sibling bin/test_mod.rs, got: {excluded_files:?}"
+        );
+    }
+
+    #[test]
+    fn round44_unicode_ident_aliases_hygiene_and_wiring_boundaries() {
+        // 1. Unicode type alias hiding Mutex in UccdFacade must be caught.
+        let facade = "type Μ<T> = std::sync::Mutex<T>;\npub struct UccdFacade { state: Μ<u32> }\n";
+        let violations = check_uccd_facade_struct("crates/uccd/src/facade.rs", facade).unwrap();
+        assert!(
+            !violations.is_empty(),
+            "Unicode alias to Mutex must be flagged in UccdFacade"
+        );
+
+        // 2. Unicode-prefixed/suffixed identifiers must not false-positive in tools hygiene.
+        assert_eq!(
+            scan_tools_hygiene_tokens("pub struct αHashMap;\npub struct HashSetβ;\n"),
+            (false, false)
+        );
+
+        // 3. Unicode-prefixed/suffixed identifiers must not false-positive in wiring-check.
+        assert_eq!(
+            count_ident_occurrences(
+                "let αNamedPipeServer = 1; let NamedPipeServerβ = 2;",
+                "NamedPipeServer"
+            ),
+            0
+        );
+        assert_eq!(
+            tokenize_rust_wiring("αcontrollers::foo()"),
+            vec!["αcontrollers", "::", "foo", "(", ")"]
         );
     }
 }
