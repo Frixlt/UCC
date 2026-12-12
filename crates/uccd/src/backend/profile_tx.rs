@@ -468,7 +468,16 @@ impl LiveUccdBackend {
                     ..
                 }
             );
+            let mut active_changed_in_publish = false;
             self.facade.state_store().commit_transition(|st| {
+                if allow_clear_degraded && self.facade.active_temp_profile_lease_target().is_none()
+                {
+                    if st.desired.active_profile_id != committed_profile.id {
+                        active_changed_in_publish = true;
+                    }
+                    st.desired.active_profile_id = committed_profile.id.clone();
+                    st.applied.committed_profile_id = Some(committed_profile.id.clone());
+                }
                 st.applied.mode_reapply_pending = reapply_pending;
                 if reapply_pending {
                     if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
@@ -486,6 +495,25 @@ impl LiveUccdBackend {
                     *st.transition_status = ucc_daemon_core::TransitionStatus::Converged;
                 }
             });
+            if allow_clear_degraded
+                && self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
+                && self.facade.active_temp_profile_lease_target().is_none()
+                && (active_changed_in_publish || tx_committed_active_rev.is_some())
+            {
+                let post_sync_snap = self.facade.state_store().load();
+                if post_sync_snap.desired.active_profile_id == committed_profile.id {
+                    self.facade.event_bus().emit_state(
+                        ucc_contracts::SystemEvent::ProfileApplied {
+                            profile_id: committed_profile.id.clone(),
+                            keyboard_profile_id: String::new(),
+                            fan_profile_id: String::new(),
+                            generation: post_sync_snap
+                                .published_revision
+                                .max(tx_committed_active_rev.unwrap_or(0)),
+                        },
+                    );
+                }
+            }
         }
         if emit_signal {
             self.emit_profile_changed(committed_profile);
@@ -3299,6 +3327,7 @@ impl LiveUccdBackend {
                                 }
                             }
                         }
+                        let revert_active_to_pre_tx = is_lease_apply || deferred_by_active_lease;
                         self.facade.state_store().commit_transition(|st| {
                             let live_lease_target = if deleting_leased_profile {
                                 None
@@ -3310,7 +3339,8 @@ impl LiveUccdBackend {
                                     st.desired.base_profile_id =
                                         pre_tx_snap.desired.base_profile_id.clone();
                                 }
-                                if !deleting_leased_profile
+                                if revert_active_to_pre_tx
+                                    && !deleting_leased_profile
                                     && st.desired.active_profile_id == committed_profile.id
                                 {
                                     st.desired.active_profile_id =
@@ -3319,7 +3349,8 @@ impl LiveUccdBackend {
                                         });
                                 }
                             }
-                            if !deleting_leased_profile
+                            if revert_active_to_pre_tx
+                                && !deleting_leased_profile
                                 && st.applied.committed_profile_gen == tx_generation
                                 && st.applied.committed_profile_id.as_deref()
                                     == Some(committed_profile.id.as_str())
@@ -3328,6 +3359,14 @@ impl LiveUccdBackend {
                                     .or_else(|| pre_tx_snap.applied.committed_profile_id.clone());
                             }
                         });
+                        if !revert_active_to_pre_tx {
+                            let post_tx_snap = self.facade.state_store().load();
+                            if post_tx_snap.desired.active_profile_id == committed_profile.id
+                                && pre_tx_snap.desired.active_profile_id != committed_profile.id
+                            {
+                                tx_committed_active_rev = Some(post_tx_snap.published_revision);
+                            }
+                        }
                     } else if let Some(lease_target) =
                         self.facade.active_temp_profile_lease_target()
                     {
@@ -3514,79 +3553,119 @@ impl LiveUccdBackend {
 
             // UCC-05: Restore default TDPs inside the same transaction boundary (before terminal
             // journal commit and commit publication) when deleting an active profile with custom
-            // TDP limits in favor of a fallback profile without explicit TDP limits.
+            // TDP limits in favor of a fallback profile without explicit TDP limits, and retain
+            // any unfinished channels across `mode_reapply_pending` retries until restored or
+            // overwritten by a profile with explicit TDP limits.
             let mut tdp_restore_ok = true;
             let mut restored_tdp_channels = vec![false; self.capabilities.tdp_channels];
-            if let Some(prev_active) = prev_active_for_delete {
-                if committed_profile.odm_power_limits.is_empty() && self.platform.is_available() {
-                    if self.write_aborted_by_shutdown()
-                        || self.cooler_suspending.load(Ordering::SeqCst)
-                        || self.is_ec_poisoned()
-                        || !txn_lifecycle_ok()
+            let mut pending_tdp_channels: Vec<Option<u32>> = {
+                let mut pending = self.lock_mutex(&self.pending_delete_tdp_restore);
+                let mut merged = pending.take().unwrap_or_default();
+                if let Some(prev_active) = prev_active_for_delete {
+                    let channels = prev_active
+                        .odm_power_limits
+                        .len()
+                        .min(self.capabilities.tdp_channels);
+                    if merged.len() < channels {
+                        merged.resize(channels, None);
+                    }
+                    for (idx, &limit_w) in prev_active
+                        .odm_power_limits
+                        .iter()
+                        .take(channels)
+                        .enumerate()
                     {
-                        tdp_restore_ok = false;
-                    } else {
-                        let init_tdps = self.lock_mutex(&self.initial_tdp_defaults).clone();
-                        let channels = prev_active
-                            .odm_power_limits
-                            .len()
-                            .min(self.capabilities.tdp_channels);
-                        for idx in 0..channels {
-                            if self.write_aborted_by_shutdown()
-                                || self.cooler_suspending.load(Ordering::SeqCst)
-                                || self.is_ec_poisoned()
-                                || !txn_lifecycle_ok()
-                            {
-                                tdp_restore_ok = false;
-                                break;
+                        merged[idx] = Some(limit_w);
+                    }
+                }
+                if !committed_profile.odm_power_limits.is_empty() {
+                    for slot in merged
+                        .iter_mut()
+                        .take(committed_profile.odm_power_limits.len())
+                    {
+                        *slot = None;
+                    }
+                }
+                merged
+            };
+            if pending_tdp_channels.iter().any(Option::is_some) {
+                if !self.platform.is_available() {
+                    pending_tdp_channels.clear();
+                } else if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !txn_lifecycle_ok()
+                {
+                    tdp_restore_ok = false;
+                } else {
+                    let init_tdps = self.lock_mutex(&self.initial_tdp_defaults).clone();
+                    let channels = pending_tdp_channels
+                        .len()
+                        .min(self.capabilities.tdp_channels);
+                    for (idx, pending_limit) in
+                        pending_tdp_channels.iter_mut().take(channels).enumerate()
+                    {
+                        let Some(old_limit) = *pending_limit else {
+                            continue;
+                        };
+                        if self.write_aborted_by_shutdown()
+                            || self.cooler_suspending.load(Ordering::SeqCst)
+                            || self.is_ec_poisoned()
+                            || !txn_lifecycle_ok()
+                        {
+                            tdp_restore_ok = false;
+                            break;
+                        }
+                        // If fallback applied an ODM profile and the EC already reset
+                        // this channel away from the deleted profile's custom wattage,
+                        // preserve the ODM firmware default instead of clobbering it.
+                        if committed_profile.odm_profile_name.is_some() {
+                            let prev_w = i32::try_from(old_limit).ok();
+                            if matches!(
+                                (self.platform.read_tdp(idx).ok(), prev_w),
+                                (Some(actual), Some(old_w)) if actual != old_w
+                            ) {
+                                *pending_limit = None;
+                                continue;
                             }
-                            // If fallback applied an ODM profile and the EC already reset
-                            // this channel away from the deleted profile's custom wattage,
-                            // preserve the ODM firmware default instead of clobbering it.
-                            if committed_profile.odm_profile_name.is_some() {
-                                let prev_w = i32::try_from(prev_active.odm_power_limits[idx]).ok();
-                                if matches!(
-                                    (self.platform.read_tdp(idx).ok(), prev_w),
-                                    (Some(actual), Some(old_w)) if actual != old_w
-                                ) {
-                                    continue;
-                                }
-                            }
-                            let fallback_w = init_tdps
-                                .as_ref()
-                                .and_then(|v| v.get(idx).copied().flatten())
-                                .or_else(|| {
-                                    self.platform.read_tdp_limits(idx).ok().map(|(_, max)| max)
-                                });
-                            if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
-                                tdp_restore_ok = false;
-                                break;
-                            }
-                            if let Some(default_w) = fallback_w {
-                                let wrote = self.write_tdp_verified(idx, default_w);
-                                expected_post_odm_tdp_seq =
-                                    expected_post_odm_tdp_seq.wrapping_add(2);
-                                if wrote {
-                                    if let Some(slot) = restored_tdp_channels.get_mut(idx) {
-                                        *slot = true;
-                                    }
-                                } else {
-                                    warn!(
-                                        channel = idx,
-                                        default_w,
-                                        "apply_profile_txn_inner: failed restoring default TDP during active profile delete"
-                                    );
-                                    tdp_restore_ok = false;
+                        }
+                        let fallback_w = init_tdps
+                            .as_ref()
+                            .and_then(|v| v.get(idx).copied().flatten())
+                            .or_else(|| {
+                                self.platform.read_tdp_limits(idx).ok().map(|(_, max)| max)
+                            });
+                        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                            tdp_restore_ok = false;
+                            break;
+                        }
+                        if let Some(default_w) = fallback_w {
+                            let wrote = self.write_tdp_verified(idx, default_w);
+                            expected_post_odm_tdp_seq = expected_post_odm_tdp_seq.wrapping_add(2);
+                            if wrote {
+                                *pending_limit = None;
+                                if let Some(slot) = restored_tdp_channels.get_mut(idx) {
+                                    *slot = true;
                                 }
                             } else {
                                 warn!(
                                     channel = idx,
-                                    "apply_profile_txn_inner: unable to determine default TDP fallback during active profile delete"
+                                    default_w,
+                                    "apply_profile_txn_inner: failed restoring default TDP during active profile delete"
                                 );
                                 tdp_restore_ok = false;
                             }
+                        } else {
+                            warn!(
+                                channel = idx,
+                                "apply_profile_txn_inner: unable to determine default TDP fallback during active profile delete"
+                            );
+                            tdp_restore_ok = false;
                         }
                     }
+                }
+                if pending_tdp_channels.iter().any(Option::is_some) {
+                    *self.lock_mutex(&self.pending_delete_tdp_restore) = Some(pending_tdp_channels);
                 }
             }
 
@@ -4727,9 +4806,14 @@ impl LiveUccdBackend {
                 },
                 || {
                     let next_base = self.base_profile_id_for_current_power_state();
-                    base_changed =
-                        next_base != self.facade.state_store().load().desired.base_profile_id;
-                    if base_changed && self.facade.active_temp_profile_lease_target().is_some() {
+                    let pre_snap = self.facade.state_store().load();
+                    base_changed = next_base != pre_snap.desired.base_profile_id;
+                    let has_active_override =
+                        self.facade.active_temp_profile_lease_target().is_some()
+                            || self.read_rw(&self.temp_profile_name).is_some()
+                            || pre_snap.desired.active_profile_id
+                                != pre_snap.desired.base_profile_id;
+                    if base_changed && has_active_override {
                         self.facade.state_store().commit_transition(|st| {
                             st.desired.base_profile_id = next_base.clone();
                             if let Some(live_lease) = self.facade.active_temp_profile_lease_target()

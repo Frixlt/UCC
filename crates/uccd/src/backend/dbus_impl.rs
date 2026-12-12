@@ -1588,11 +1588,14 @@ impl UccdBackend for LiveUccdBackend {
                         },
                         || {
                             let next_base = self.base_profile_id_for_current_power_state();
-                            base_changed = next_base
-                                != self.facade.state_store().load().desired.base_profile_id;
-                            if base_changed
-                                && self.facade.active_temp_profile_lease_target().is_some()
-                            {
+                            let pre_snap = self.facade.state_store().load();
+                            base_changed = next_base != pre_snap.desired.base_profile_id;
+                            let has_active_override =
+                                self.facade.active_temp_profile_lease_target().is_some()
+                                    || self.read_rw(&self.temp_profile_name).is_some()
+                                    || pre_snap.desired.active_profile_id
+                                        != pre_snap.desired.base_profile_id;
+                            if base_changed && has_active_override {
                                 self.facade.state_store().commit_transition(|st| {
                                     st.desired.base_profile_id = next_base.clone();
                                     if let Some(live_lease) =
@@ -1668,11 +1671,14 @@ impl UccdBackend for LiveUccdBackend {
                             },
                             || {
                                 let next_base = self.base_profile_id_for_current_power_state();
-                                base_changed = next_base
-                                    != self.facade.state_store().load().desired.base_profile_id;
-                                if base_changed
-                                    && self.facade.active_temp_profile_lease_target().is_some()
-                                {
+                                let pre_snap = self.facade.state_store().load();
+                                base_changed = next_base != pre_snap.desired.base_profile_id;
+                                let has_active_override =
+                                    self.facade.active_temp_profile_lease_target().is_some()
+                                        || self.read_rw(&self.temp_profile_name).is_some()
+                                        || pre_snap.desired.active_profile_id
+                                            != pre_snap.desired.base_profile_id;
+                                if base_changed && has_active_override {
                                     self.facade.state_store().commit_transition(|st| {
                                         st.desired.base_profile_id = next_base.clone();
                                         if let Some(live_lease) =
@@ -1822,11 +1828,14 @@ impl UccdBackend for LiveUccdBackend {
                             },
                             || {
                                 let next_base = self.base_profile_id_for_current_power_state();
-                                base_changed = next_base
-                                    != self.facade.state_store().load().desired.base_profile_id;
-                                if base_changed
-                                    && self.facade.active_temp_profile_lease_target().is_some()
-                                {
+                                let pre_snap = self.facade.state_store().load();
+                                base_changed = next_base != pre_snap.desired.base_profile_id;
+                                let has_active_override =
+                                    self.facade.active_temp_profile_lease_target().is_some()
+                                        || self.read_rw(&self.temp_profile_name).is_some()
+                                        || pre_snap.desired.active_profile_id
+                                            != pre_snap.desired.base_profile_id;
+                                if base_changed && has_active_override {
                                     self.facade.state_store().commit_transition(|st| {
                                         st.desired.base_profile_id = next_base.clone();
                                         if let Some(live_lease) =
