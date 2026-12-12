@@ -495,10 +495,20 @@ fn semantic_clippy_negative_disallowed_type_hashmap_fails() {
 #[test]
 fn semantic_clippy_relative_clippy_conf_dir_is_canonicalized() {
     let tmp = TempDir::new().expect("tempdir relative conf");
-    // Nest the fixture workspace deeply enough that a relative path from the test
-    // process CWD to `clippy_conf_dir` cannot accidentally resolve to the same
-    // directory when Cargo changes CWD to the fixture workspace root.
-    let ws_root = tmp.path().join("a/b/c/d/e/f/ws");
+    let cwd = fs::canonicalize(std::env::current_dir().expect("current_dir")).expect("canon cwd");
+    let tmp_canon = fs::canonicalize(tmp.path()).expect("canon tmp");
+    // Size fixture nesting dynamically from `cwd` depth so `ws_root.join(&rel_clippy_conf_dir)`
+    // can never clamp at `/` and accidentally resolve back to `clippy_conf_dir`.
+    let extra_levels = cwd
+        .components()
+        .count()
+        .saturating_sub(tmp_canon.components().count())
+        + 4;
+    let mut ws_root = tmp.path().to_path_buf();
+    for idx in 0..extra_levels {
+        ws_root.push(format!("d{idx}"));
+    }
+    ws_root.push("ws");
     let (manifest_path, clippy_conf_dir, target_dir) = create_multi_crate_fixture(
         &ws_root,
         "pub struct Instant;\nimpl Instant { pub fn now() -> Self { Self } }\n",
@@ -509,8 +519,6 @@ fn semantic_clippy_relative_clippy_conf_dir_is_canonicalized() {
         "fn main() { let _ = consumer::direct_clock(); }\n",
         "fn main() { let _ = consumer::direct_clock(); }\n",
     );
-
-    let cwd = fs::canonicalize(std::env::current_dir().expect("current_dir")).expect("canon cwd");
     let abs_conf = fs::canonicalize(&clippy_conf_dir).expect("canon clippy_conf_dir");
     let rel_clippy_conf_dir = relative_path_between(&cwd, &abs_conf);
 

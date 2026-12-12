@@ -203,7 +203,7 @@ fn strip_yaml_comment(line: &str) -> &str {
                 continue;
             }
         }
-        if at_scalar_start && b == b'&' {
+        if at_scalar_start && (b == b'&' || b == b'!') {
             i = skip_yaml_anchor_bytes(bytes, i);
             just_closed_quote = false;
             continue;
@@ -301,7 +301,7 @@ fn extract_yaml_flow_map_interiors(s: &str) -> Vec<&str> {
                 continue;
             }
         }
-        if at_scalar_start && b == b'&' {
+        if at_scalar_start && (b == b'&' || b == b'!') {
             i = skip_yaml_anchor_bytes(bytes, i);
             just_closed_quote = false;
             continue;
@@ -423,7 +423,7 @@ fn yaml_flow_brace_delta(s: &str) -> isize {
                 continue;
             }
         }
-        if at_scalar_start && b == b'&' {
+        if at_scalar_start && (b == b'&' || b == b'!') {
             i = skip_yaml_anchor_bytes(bytes, i);
             just_closed_quote = false;
             continue;
@@ -1209,9 +1209,12 @@ fn assert_workflow_run_no_secrets(wf_name: &str, wf_raw: &str) {
                 run_awaiting_val = false;
             } else {
                 if run_awaiting_val && !trimmed.is_empty() {
-                    run_awaiting_val = false;
                     let body_clean =
                         strip_yaml_anchor(strip_yaml_comment(trimmed).trim_end()).trim();
+                    if body_clean.is_empty() {
+                        continue;
+                    }
+                    run_awaiting_val = false;
                     if let Some(q) = unclosed_yaml_scalar_quote(body_clean) {
                         run_quote = Some(q);
                         run_indent = None;
@@ -1468,9 +1471,6 @@ fn gh_expr_references_secrets(expr: &str) -> bool {
                         while next < bytes.len() && bytes[next].is_ascii_whitespace() {
                             next += 1;
                         }
-                        if next < bytes.len() && bytes[next] == b'*' {
-                            return true;
-                        }
                         if next < bytes.len() && bytes[next] == b'\'' {
                             next += 1;
                             let mut key_buf = String::new();
@@ -1494,14 +1494,17 @@ fn gh_expr_references_secrets(expr: &str) -> bool {
                                 while next < bytes.len() && bytes[next].is_ascii_whitespace() {
                                     next += 1;
                                 }
-                                if next < bytes.len()
-                                    && bytes[next] == b']'
-                                    && key_buf.eq_ignore_ascii_case("token")
-                                {
-                                    return true;
+                                if next < bytes.len() && bytes[next] == b']' {
+                                    if key_buf.eq_ignore_ascii_case("token") {
+                                        return true;
+                                    }
+                                    continue;
                                 }
                             }
                         }
+                        // Fail closed on `*`, dynamic/computed keys (`github[('token')]`,
+                        // `github[format(...)]`, `github['a' && 'token']`), or malformed brackets.
+                        return true;
                     } else {
                         // Whole-object `github` reference (e.g. `toJSON(github)`) exposes `github.token`.
                         return true;
@@ -2718,6 +2721,74 @@ fn round39_yaml_anchored_run_comments_and_escaped_keys() {
         let res = std::panic::catch_unwind(|| assert_workflow_run_no_secrets("r39-key-run", wf));
         assert!(res.is_err(), "escaped run key must be rejected: {wf}");
     }
+}
+
+#[test]
+fn round41_yaml_tag_comments_multiline_tag_and_dynamic_github_bracket() {
+    // R7-P1-1: YAML node tags before quoted scalars containing ` # `
+    assert!(std::panic::catch_unwind(|| {
+        assert_workflow_run_no_secrets(
+            "tag-comment.yml",
+            r#"steps:
+  - run: !!str "echo ' # ' && echo ${{ secrets.API_TOKEN }}"
+"#,
+        );
+    })
+    .is_err());
+    assert!(std::panic::catch_unwind(|| {
+        assert_workflow_uses_pinned(
+            "tag-comment-desync.yml",
+            r#"steps:
+  - name: !!str "a # b"
+    uses: actions/checkout@v4
+"#,
+        );
+    })
+    .is_err());
+    assert!(std::panic::catch_unwind(|| {
+        assert_workflow_run_no_secrets(
+            "tag-comment-desync-run.yml",
+            r#"steps:
+  - name: !!str "a # b"
+    run: echo ${{ secrets.API_TOKEN }}
+"#,
+        );
+    })
+    .is_err());
+
+    // R7-P2-1: dynamic / parenthesized / boolean-chained `github[...]` bracket indexing
+    assert!(gh_expr_references_secrets("github[('token')]"));
+    assert!(gh_expr_references_secrets(
+        "github[format('{0}{1}', 'to', 'ken')]"
+    ));
+    assert!(gh_expr_references_secrets("github['a' && 'token']"));
+    assert!(!gh_expr_references_secrets("github['sha']"));
+    assert!(!gh_expr_references_secrets("github.sha"));
+
+    // R7-P2-2: standalone next-line `&anchor` / `!!str` under `run:`
+    assert!(std::panic::catch_unwind(|| {
+        assert_workflow_run_no_secrets(
+            "multiline-tag-escape.yml",
+            r#"steps:
+  - run:
+      !!str
+      "echo ${{ \u0073ecrets.API_TOKEN }}"
+"#,
+        );
+    })
+    .is_err());
+    assert!(std::panic::catch_unwind(|| {
+        assert_workflow_run_no_secrets(
+            "multiline-anchor-dedent.yml",
+            r#"steps:
+  - run:
+      &a
+      "echo
+${{ secrets.API_TOKEN }}"
+"#,
+        );
+    })
+    .is_err());
 }
 
 #[test]
