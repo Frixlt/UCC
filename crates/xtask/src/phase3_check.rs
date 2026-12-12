@@ -3300,49 +3300,7 @@ fn split_toml_top_level_commas(s: &str) -> Vec<&str> {
 }
 
 fn split_toml_key_path(raw: &str) -> Vec<String> {
-    let bytes = raw.as_bytes();
-    let mut parts = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'.') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let q = bytes[i];
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if q == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            let seg = parse_toml_string_literal(&raw[start..i]).unwrap_or_else(|| {
-                let inner_end = if i > start + 1 && bytes[i - 1] == q {
-                    i - 1
-                } else {
-                    i
-                };
-                raw[start + 1..inner_end].to_string()
-            });
-            parts.push(seg);
-        } else {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'.' && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            parts.push(raw[start..i].to_string());
-        }
-    }
-    parts
+    crate::arch_check::split_toml_key_segments(raw)
 }
 
 fn split_toml_top_level_eq(s: &str) -> Option<(&str, &str)> {
@@ -3514,46 +3472,42 @@ fn expand_toml_value(
 /// handling dotted/quoted table headers, dotted keys, inline tables, and multiline statements.
 fn parse_toml_leaf_entries(content: &str) -> Vec<(Vec<String>, String)> {
     let mut out = Vec::new();
-    let mut section: Vec<String> = Vec::new();
+    let mut section: Option<Vec<String>> = Some(Vec::new());
     let mut stmt = String::new();
     let mut brace_d = 0usize;
     let mut bracket_d = 0usize;
     let mut in_ml_dq = false;
     let mut in_ml_sq = false;
 
-    let flush_stmt =
-        |stmt_text: &str, section: &mut Vec<String>, out: &mut Vec<(Vec<String>, String)>| {
-            let trimmed = stmt_text.trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            if trimmed.starts_with("[[") && trimmed.ends_with("]]") && trimmed.len() >= 4 {
-                let segs = split_toml_key_path(trimmed[2..trimmed.len() - 2].trim());
-                *section = if segs.is_empty() {
-                    vec!["[invalid]".to_string()]
-                } else {
-                    segs
-                };
-                return;
-            }
-            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-                let segs = split_toml_key_path(trimmed[1..trimmed.len() - 1].trim());
-                *section = if segs.is_empty() {
-                    vec!["[invalid]".to_string()]
-                } else {
-                    segs
-                };
-                return;
-            }
-            if let Some((k, v)) = split_toml_top_level_eq(trimmed) {
-                let k_segs = split_toml_key_path(k.trim());
-                if !k_segs.is_empty() {
-                    let mut full = section.clone();
-                    full.extend(k_segs);
-                    expand_toml_value(&full, v, out, 0);
-                }
-            }
+    let flush_stmt = |stmt_text: &str,
+                      section: &mut Option<Vec<String>>,
+                      out: &mut Vec<(Vec<String>, String)>| {
+        let trimmed = stmt_text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with("[[") && trimmed.ends_with("]]") && trimmed.len() >= 4 {
+            let segs = split_toml_key_path(trimmed[2..trimmed.len() - 2].trim());
+            *section = (!segs.is_empty()).then_some(segs);
+            return;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+            let segs = split_toml_key_path(trimmed[1..trimmed.len() - 1].trim());
+            *section = (!segs.is_empty()).then_some(segs);
+            return;
+        }
+        let Some(active_section) = section.as_ref() else {
+            return;
         };
+        if let Some((k, v)) = split_toml_top_level_eq(trimmed) {
+            let k_segs = split_toml_key_path(k.trim());
+            if !k_segs.is_empty() {
+                let mut full = active_section.clone();
+                full.extend(k_segs);
+                expand_toml_value(&full, v, out, 0);
+            }
+        }
+    };
 
     for raw_line in content.lines() {
         let started_in_ml = in_ml_dq || in_ml_sq;

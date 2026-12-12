@@ -3017,7 +3017,7 @@ fn round59_malformed_toml_headers_and_empty_lhs_regressions() {
     .unwrap();
     fs::write(
         root.join("tools/member-a/Cargo.toml"),
-        "[package]\nname = \"member-a\"\nversion = \"1.2.0\"\nedition = \"2021\"\n\n[bad..section]\nlints.workspace = true\n[[bin]]\n= \"bad\"\n",
+        "[package]\nname = \"member-a\"\nversion = \"1.2.0\"\nedition = \"2021\"\n\n[]\nlints.workspace = true\n[lints.workspace]\n= true\n",
     )
     .unwrap();
     fs::write(
@@ -3053,5 +3053,53 @@ fn round59_malformed_toml_headers_and_empty_lhs_regressions() {
     assert!(
         msrv_res.is_err(),
         "R4-59-P3-5: malformed [] header or empty LHS must not satisfy MSRV inheritance: {msrv_res:?}"
+    );
+}
+
+#[test]
+fn round60_toml_array_table_and_malformed_header_regressions() {
+    // R4-60-P3-1: [[workspace]] and [[package]] array-of-tables headers must not be accepted as tables
+    let ws_arr_tmp = TempDir::new().expect("tempdir");
+    fs::create_dir_all(ws_arr_tmp.path().join("crates/m")).unwrap();
+    fs::write(
+        ws_arr_tmp.path().join("Cargo.toml"),
+        "[[workspace]]\nmembers = [\"crates/m\"]\n[workspace.package]\nrust-version = \"1.89\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_arr_tmp.path().join("crates/m/Cargo.toml"),
+        "[package]\nname = \"m\"\nrust-version.workspace = true\n",
+    )
+    .unwrap();
+    assert!(
+        xtask::verify_workspace_msrv_and_members(ws_arr_tmp.path(), "Cargo.toml").is_err(),
+        "R4-60-P3-1: [[workspace]] array-of-tables must be rejected"
+    );
+
+    let pkg_arr_tmp = TempDir::new().expect("tempdir");
+    fs::create_dir_all(pkg_arr_tmp.path().join("crates/m")).unwrap();
+    fs::write(
+        pkg_arr_tmp.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/m\"]\n[workspace.package]\nrust-version = \"1.89\"\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_arr_tmp.path().join("crates/m/Cargo.toml"),
+        "[[package]]\nname = \"m\"\nrust-version.workspace = true\n",
+    )
+    .unwrap();
+    assert!(
+        xtask::verify_workspace_msrv_and_members(pkg_arr_tmp.path(), "Cargo.toml").is_err(),
+        "R4-60-P3-1: [[package]] array-of-tables must not satisfy MSRV inheritance"
+    );
+
+    // R4-60-P3-2: split_toml_key_path delegates to split_toml_key_segments (handles escaped quotes & rejects empty segments)
+    assert_eq!(
+        xtask::split_toml_key_path("a.\"b.c\".d"),
+        vec!["a".to_string(), "b.c".to_string(), "d".to_string()]
+    );
+    assert!(
+        xtask::split_toml_key_path("bad..section").is_empty(),
+        "R4-60-P3-2: malformed dotted key path must return empty"
     );
 }

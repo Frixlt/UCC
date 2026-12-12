@@ -2961,16 +2961,22 @@ pub fn r58_p2_3_break_in_if_and_match_header() {
     write_file(
         iso_tmp.path(),
         "tools/ucc-safety-contract/src/lib.rs",
-        "pub const Q: char = '\"';\npub const BQ: u8 = b'\"';\npub const P: &str = \"specs\\x2fhardware\";\n",
+        "pub const Q: char = '\"';\npub const P: &str = \"specs\\x2fhardware\";\n",
+    );
+    write_file(
+        iso_tmp.path(),
+        "tools/ucc-safety-contract/src/byte_q.rs",
+        "pub const BQ: u8 = b'\"';\npub const P2: &str = \"specs\\x2fhardware\";\n",
     );
     let iso_rep = check_safety_contract_isolation(iso_tmp.path());
+    let hw_hits = iso_rep
+        .violations
+        .iter()
+        .filter(|v| v.contains("specs/hardware"))
+        .count();
     assert!(
-        !iso_rep.passed
-            && iso_rep
-                .violations
-                .iter()
-                .any(|v| v.contains("specs/hardware")),
-        "R3-58-P1-1: char literal '\"' must not mask escaped specs/hardware: {:?}",
+        !iso_rep.passed && hw_hits == 2,
+        "R3-58-P1-1 / R8-60-P2-1: separate char `'\"'` and byte `b'\"'` files must both catch escaped specs/hardware (got {hw_hits}): {:?}",
         iso_rep.violations
     );
 
@@ -3035,10 +3041,19 @@ pub fn r59_p1_1_break_if_and_match(flag: bool) {
 pub fn r59_p1_2_for_macro_and_and_header(a: bool, b: bool) {
     let c = loop {
         let _ = stringify!(for x in y);
-        while a && b {
-            break;
-        }
         let _ = S { f: break RealClock };
+    };
+    let _ = c.now();
+}
+
+pub fn r59_p1_2_while_and_and_non_empty_break_benign(a: bool, b: bool, mock: MockClock) {
+    // R8-60-P2-4: discriminative cond_let=false check; if `while a && b` fails to skip its body,
+    // the inner `break RealClock` would leak into the outer loop and cause a false positive.
+    let c = loop {
+        while a && b {
+            break RealClock;
+        }
+        break mock;
     };
     let _ = c.now();
 }
@@ -3060,6 +3075,13 @@ pub fn r59_p2_1_labeled_break_in_for_iter() {
         }
     };
     let _ = c.now();
+    // R8-60-P3-1: shadowed label on inner `for` loop still evaluates iterator in outer `'a` scope.
+    let c_shadow = 'a: loop {
+        'a: for _ in 0..break 'a RealClock::default() {
+            let _ = 0;
+        }
+    };
+    let _ = c_shadow.now();
 }
 
 pub fn r59_p2_2_if_tuple_destructure(flag: bool) {
@@ -3084,8 +3106,8 @@ pub fn r59_p1_4_benign_discarded_real_clock_in_block_tuple(mock: MockClock) {
     );
     let rep = check_clock_hygiene(tmp.path());
     assert!(
-        !rep.passed && rep.violations.len() == 7,
-        "R2-59: expected exactly 7 clock violations (0 FP on P1-4), got {}: {:?}",
+        !rep.passed && rep.violations.len() == 8,
+        "R2-59: expected exactly 8 clock violations (0 FP on P1-4 and while a && b), got {}: {:?}",
         rep.violations.len(),
         rep.violations
     );
@@ -3170,5 +3192,157 @@ pub fn bypass_hrtb(citation: &'static str) -> SafetyInvariant {
     assert!(
         sc_v.is_empty(),
         "R4-59-P3-4: malformed empty LHS under [dependencies] must not FP: {sc_v:?}"
+    );
+}
+
+#[test]
+fn round60_clock_hygiene_and_safety_contract_regressions() {
+    // 1. Clock hygiene R2-60-P1-1, P1-2, P1-3, P1-4, P2-1, P2-2
+    let tmp = TempDir::new().expect("tempdir");
+    write_file(
+        tmp.path(),
+        "crates/uccd/src/r60_clock.rs",
+        r#"
+use std::time::Instant;
+
+struct Wrap<T>(T);
+fn wrap<T>(x: T) -> Wrap<T> { Wrap(x) }
+
+// R2-60-P1-1: `if`/`match` prefix followed by another statement/suffix must NOT unwrap as whole expr (0 FP)
+pub fn r60_p1_1_benign_prefix_if_and_match(flag: bool, mock: MockClock) {
+    let c1 = {
+        if flag { RealClock } else { RealClock };
+        mock
+    };
+    let _ = c1.now();
+    let c2 = {
+        match flag { true => RealClock, false => RealClock };
+        mock
+    };
+    let _ = c2.now();
+    // R2-60-P2-1: ExprWithBlock statement without semicolon followed by benign tail (0 FP)
+    let c3 = {
+        if flag { let _ = RealClock; }
+        mock
+    };
+    let _ = c3.now();
+}
+
+// R2-60-P1-2: non-transparent call wrapping RealClock inside projected tuple must NOT FP (0 FP)
+pub fn r60_p1_2_benign_wrapped_in_tuple() {
+    let _ = (wrap(RealClock), 0).0.now();
+}
+
+// R2-60-P1-3: `as Option<u8>` in `if`/`match` header (violation #1) + `as usize < y` (violation #2)
+pub fn r60_p1_3_as_generic_and_lt_header(x: u8, y: usize) {
+    let c1 = match x as Option<u8> {
+        _ => RealClock,
+    };
+    let _ = c1.now();
+    let c2 = if (x as usize) < y { RealClock } else { RealClock };
+    let _ = c2.now();
+}
+
+// R2-60-P1-4: `break` inside match guard stops at `=>` (violation #3)
+pub fn r60_p1_4_break_in_match_guard(v: Option<u8>) {
+    let c = loop {
+        match v {
+            Some(_) if { break RealClock; true } => (),
+            _ => (),
+        }
+    };
+    let _ = c.now();
+}
+
+// R2-60-P2-1: ExprWithBlock without semicolon followed by RealClock tail (violation #4)
+pub fn r60_p2_1_block_tail_after_if(flag: bool) {
+    let c = {
+        if flag { let _ = 1; }
+        RealClock
+    };
+    let _ = c.now();
+}
+
+// R2-60-P2-2: direct `.now()` on block, `if`, `match`, and `if`-tuple projection (violations #5..#8)
+pub fn r60_p2_2_direct_block_and_ctrl_now(flag: bool, x: u8) {
+    let _ = { RealClock }.now();
+    let _ = if flag { RealClock } else { FakeClock }.now();
+    let _ = match x { _ => RealClock }.now();
+    let _ = if flag { (RealClock, 0) } else { (FakeClock, 0) }.0.now();
+}
+"#,
+    );
+    let rep = check_clock_hygiene(tmp.path());
+    assert!(
+        !rep.passed && rep.violations.len() == 8,
+        "R2-60: expected exactly 8 clock violations (0 FPs on P1-1/P1-2/P2-1 benign), got {}: {:?}",
+        rep.violations.len(),
+        rep.violations
+    );
+
+    // 2. Safety contract R3-60-P1-1, P1-2, P2-1, P2-2, P3-1, OBS-1, OBS-2, R8-60-P3-3
+    let cit_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        cit_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"
+pub enum SafetySource { Datasheet }
+pub struct SafetyInvariant {
+    pub source: SafetySource,
+    pub citation: &'static str,
+}
+pub const OK_INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::Datasheet,
+    citation: "DOC-60",
+};
+pub struct Other { pub a: u8 }
+pub union UnionDoc {
+    citation: &'static str,
+    raw: usize,
+}
+pub struct StdOptField {
+    citation: std::option::Option<&'static str>,
+}
+pub struct CoreOptField {
+    citation: core::option::Option<&&'static str>,
+}
+pub fn r3_60_p2_2_closure_param_type() {
+    let f = |citation: &'static str| citation.len();
+    let g = |citation: &&'static str| citation.len();
+    let _ = (f("a"), g(&"b"));
+}
+pub fn r3_60_p2_1_or_pattern(x: Result<Other, SafetyInvariant>) {
+    if let Ok(Other { a: _ }) | Err(SafetyInvariant { citation }) = x {
+        let _ = citation;
+    }
+}
+pub fn r3_60_p3_1_fn_ptr_option(citation: Option<fn() -> &'static str>) {
+    let _ = citation;
+}
+pub fn r8_60_p3_3_match_arm_arrow_not_angle(flag: bool, citation: &'static str) -> SafetyInvariant {
+    // Discriminative test for has_matching_lt_backward returning false on `=>`:
+    // `=>` before `SafetyInvariant { citation }` must not be misread as closing `>` of a generic.
+    match flag {
+        true => SafetyInvariant { source: SafetySource::Datasheet, citation },
+        false => OK_INV,
+    }
+}
+pub fn r3_60_p1_1_fn_return_then_tuple_bypass(citation: &'static str) -> (u8, SafetyInvariant) {
+    // R3-60-P1-1: `->` before comma must NOT cause early return false when comma was seen.
+    (0, SafetyInvariant { source: SafetySource::Datasheet, citation })
+}
+pub fn r3_60_p1_2_never_type_fn_not_macro(citation: &'static str) -> ! {
+    loop {
+        let _ = SafetyInvariant { source: SafetySource::Datasheet, citation };
+    }
+}
+"#,
+    );
+    let cit_rep = check_safety_contract_citations(cit_tmp.path());
+    assert!(
+        !cit_rep.passed && cit_rep.violations.len() == 3,
+        "R3-60: expected exactly 3 violations (r8_60_p3_3, r3_60_p1_1, r3_60_p1_2) and 0 FPs, got {}: {:?}",
+        cit_rep.violations.len(),
+        cit_rep.violations
     );
 }

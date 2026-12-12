@@ -912,54 +912,7 @@ impl TomlLineScanner {
 /// Splits a dotted TOML key path (e.g. `workspace . "package"` or `"rust-version".workspace`)
 /// into unquoted segment names.
 pub fn split_toml_key_path(raw: &str) -> Vec<String> {
-    let mut segs = Vec::new();
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'.') {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        if bytes[i] == b'"' {
-            i += 1;
-            let mut seg = String::new();
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    let next_ch = raw[i + 1..].chars().next().unwrap_or('\0');
-                    seg.push(next_ch);
-                    i += 1 + next_ch.len_utf8();
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    let ch = raw[i..].chars().next().unwrap_or('\0');
-                    seg.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            segs.push(seg);
-        } else if bytes[i] == b'\'' {
-            i += 1;
-            let start = i;
-            while i < len && bytes[i] != b'\'' {
-                i += 1;
-            }
-            segs.push(raw[start..i].to_string());
-            if i < len {
-                i += 1;
-            }
-        } else {
-            let start = i;
-            while i < len && bytes[i] != b'.' && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            segs.push(raw[start..i].to_string());
-        }
-    }
-    segs
+    arch_check::split_toml_key_segments(raw)
 }
 
 /// Parses a standard TOML `[table.header]` (or `[[array.of.tables]]`) line into
@@ -1054,7 +1007,7 @@ fn skip_toml_string(s: &str, i: usize) -> Option<usize> {
     None
 }
 
-fn toml_bracket_brace_deltas(s: &str) -> (isize, isize) {
+pub fn toml_bracket_brace_deltas(s: &str) -> (isize, isize) {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut b_delta = 0isize;
@@ -1076,7 +1029,7 @@ fn toml_bracket_brace_deltas(s: &str) -> (isize, isize) {
     (b_delta, brace_delta)
 }
 
-fn split_once_eq_outside_quotes(s: &str) -> Option<(&str, &str)> {
+pub fn split_once_eq_outside_quotes(s: &str) -> Option<(&str, &str)> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1260,7 +1213,7 @@ pub fn verify_workspace_msrv_and_members(
         }
         if code.starts_with('[') && code.ends_with(']') {
             section = parse_toml_table_header(code)
-                .map(|(hdr_segs, _)| hdr_segs)
+                .and_then(|(hdr_segs, is_arr)| (!is_arr).then_some(hdr_segs))
                 .unwrap_or_else(|| vec!["[invalid]".to_string()]);
             continue;
         }
@@ -1604,7 +1557,7 @@ pub fn verify_workspace_msrv_and_members(
             }
             if code.starts_with('[') && code.ends_with(']') {
                 m_section = parse_toml_table_header(code)
-                    .map(|(hdr_segs, _)| hdr_segs)
+                    .and_then(|(hdr_segs, is_arr)| (!is_arr).then_some(hdr_segs))
                     .unwrap_or_else(|| vec!["[invalid]".to_string()]);
                 continue;
             }

@@ -587,6 +587,11 @@ impl FlowRunScanner {
     }
 
     fn feed_line(&mut self, wf_name: &str, raw_line: &str, line_num: usize) {
+        if !self.is_active() {
+            self.at_scalar_start = true;
+            self.just_closed_quote = false;
+            self.token_buf.clear();
+        }
         if self.in_run {
             self.run_buf.push('\n');
         } else if self.depth > 0 || self.quote.is_some() {
@@ -1076,6 +1081,11 @@ impl FlowUsesScanner {
     }
 
     fn feed_line(&mut self, wf_label: &str, raw_line: &str, line_num: usize) {
+        if !self.is_active() {
+            self.at_scalar_start = true;
+            self.just_closed_quote = false;
+            self.token_buf.clear();
+        }
         if self.in_uses {
             self.uses_buf.push('\n');
         } else if self.depth > 0 || self.quote.is_some() {
@@ -4667,5 +4677,67 @@ jobs:
     assert_run_secret_panics(
         || assert_workflow_run_no_secrets("r59-q.yml", nested_explicit_q),
         "nested flow-mapping run: with explicit ? key",
+    );
+}
+
+#[test]
+fn round60_yaml_flow_uses_nested_and_cross_line_reset_regressions() {
+    // R8-60-P3-2: FlowUsesScanner nested flow-mapping `:` / JSON-key / `?` regression
+    let nested_uses_normal = r#"
+jobs:
+  j:
+    steps:
+      - { uses: { a: "b}}c", x: "actions/checkout@v4" } }
+"#;
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r60-uses-normal.yml", nested_uses_normal),
+        "nested flow-mapping uses: with normal key",
+    );
+
+    let nested_uses_json_key = r#"
+jobs:
+  j:
+    steps:
+      - { uses: { {a}:"b}}c", x: "actions/checkout@v4" } }
+"#;
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r60-uses-json.yml", nested_uses_json_key),
+        "nested flow-mapping uses: with JSON-like key",
+    );
+
+    let nested_uses_explicit_q = r#"
+jobs:
+  j:
+    steps:
+      - { uses: { ? "a}}b": "c", x: "actions/checkout@v4" } }
+"#;
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r60-uses-q.yml", nested_uses_explicit_q),
+        "nested flow-mapping uses: with explicit ? key",
+    );
+
+    // R7-60-P3-1: stale scalar/quote state from a previous non-active line must not leak
+    let cross_line_run = r#"
+jobs:
+  j:
+    steps:
+      - [a]: bar
+      - { run: "echo ${{ secrets.CROSS_LINE_LEAK }}" }
+"#;
+    assert_run_secret_panics(
+        || assert_workflow_run_no_secrets("r60-cross-line-run.yml", cross_line_run),
+        "cross-line FlowRunScanner state reset",
+    );
+
+    let cross_line_uses = r#"
+jobs:
+  j:
+    steps:
+      - { a: 1 }: "bar"
+      - { uses: "actions/checkout@v4" }
+"#;
+    assert_uses_pin_panics(
+        || assert_workflow_uses_pinned("r60-cross-line-uses.yml", cross_line_uses),
+        "cross-line FlowUsesScanner state reset",
     );
 }

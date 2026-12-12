@@ -1836,6 +1836,14 @@ fn extract_block_break_exprs<'a>(
                                     bd -= 1;
                                 }
                                 b';' | b',' if pd == 0 && kd == 0 && bd == 0 => break,
+                                b'=' if pd == 0
+                                    && kd == 0
+                                    && bd == 0
+                                    && j + 1 < bytes.len()
+                                    && bytes[j + 1] == b'>' =>
+                                {
+                                    break;
+                                }
                                 _ => {}
                             }
                             j += 1;
@@ -1863,6 +1871,67 @@ fn extract_block_break_exprs<'a>(
         i += 1;
     }
     out
+}
+
+fn extract_block_tail_expr(inner: &str) -> &str {
+    let ib = inner.as_bytes();
+    let mut tail_start = 0usize;
+    let mut d_paren = 0usize;
+    let mut d_brace = 0usize;
+    let mut d_bracket = 0usize;
+    for (idx, &b) in ib.iter().enumerate() {
+        match b {
+            b'(' => d_paren += 1,
+            b')' => d_paren = d_paren.saturating_sub(1),
+            b'{' => d_brace += 1,
+            b'}' => {
+                let was_top = d_paren == 0 && d_bracket == 0 && d_brace == 1;
+                d_brace = d_brace.saturating_sub(1);
+                if was_top {
+                    let after = skip_ws(ib, idx + 1);
+                    if after < ib.len() {
+                        let nb = ib[after];
+                        let is_cont_punct = matches!(
+                            nb,
+                            b'.' | b'?'
+                                | b';'
+                                | b','
+                                | b')'
+                                | b']'
+                                | b'}'
+                                | b'+'
+                                | b'-'
+                                | b'*'
+                                | b'/'
+                                | b'%'
+                                | b'^'
+                                | b'|'
+                                | b'&'
+                                | b'='
+                                | b'!'
+                                | b'<'
+                                | b'>'
+                        );
+                        let is_cont_kw = is_ident_start(nb)
+                            && !is_raw_ident_prefix(inner, after)
+                            && read_ident(ib, after).is_some_and(|(w, w_end)| {
+                                matches!(w, "else" | "as") && is_ident_boundary_right(inner, w_end)
+                            });
+                        if !is_cont_punct && !is_cont_kw {
+                            tail_start = idx + 1;
+                        }
+                    }
+                }
+            }
+            b'[' => d_bracket += 1,
+            b']' => d_bracket = d_bracket.saturating_sub(1),
+            b';' if d_paren == 0 && d_brace == 0 && d_bracket == 0 => {
+                tail_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    inner[tail_start..].trim()
 }
 
 fn unwrap_grouping_parens_and_block_branches_inner<'a>(
@@ -1910,28 +1979,7 @@ fn unwrap_grouping_parens_and_block_branches_inner<'a>(
                     }
                 }
                 if !is_loop {
-                    let mut last_semi = None;
-                    let mut d_paren = 0usize;
-                    let mut d_brace = 0usize;
-                    let mut d_bracket = 0usize;
-                    for (idx, b) in inner.bytes().enumerate() {
-                        match b {
-                            b'(' => d_paren += 1,
-                            b')' => d_paren = d_paren.saturating_sub(1),
-                            b'{' => d_brace += 1,
-                            b'}' => d_brace = d_brace.saturating_sub(1),
-                            b'[' => d_bracket += 1,
-                            b']' => d_bracket = d_bracket.saturating_sub(1),
-                            b';' if d_paren == 0 && d_brace == 0 && d_bracket == 0 => {
-                                last_semi = Some(idx);
-                            }
-                            _ => {}
-                        }
-                    }
-                    let tail = match last_semi {
-                        Some(semi) => inner[semi + 1..].trim(),
-                        None => inner,
-                    };
+                    let tail = extract_block_tail_expr(inner);
                     if !tail.is_empty() && !candidates.contains(&tail) {
                         candidates.push(tail);
                     }
@@ -1950,28 +1998,7 @@ fn unwrap_grouping_parens_and_block_branches_inner<'a>(
                     break;
                 }
             } else {
-                let mut last_semi = None;
-                let mut d_paren = 0usize;
-                let mut d_brace = 0usize;
-                let mut d_bracket = 0usize;
-                for (idx, b) in inner.bytes().enumerate() {
-                    match b {
-                        b'(' => d_paren += 1,
-                        b')' => d_paren = d_paren.saturating_sub(1),
-                        b'{' => d_brace += 1,
-                        b'}' => d_brace = d_brace.saturating_sub(1),
-                        b'[' => d_bracket += 1,
-                        b']' => d_bracket = d_bracket.saturating_sub(1),
-                        b';' if d_paren == 0 && d_brace == 0 && d_bracket == 0 => {
-                            last_semi = Some(idx);
-                        }
-                        _ => {}
-                    }
-                }
-                let tail = match last_semi {
-                    Some(semi) => inner[semi + 1..].trim(),
-                    None => inner,
-                };
+                let tail = extract_block_tail_expr(inner);
                 if !tail.is_empty() {
                     cur = tail;
                     continue;
@@ -1982,6 +2009,7 @@ fn unwrap_grouping_parens_and_block_branches_inner<'a>(
             let rb = cur.as_bytes();
             let mut cursor = 2usize;
             let mut branches: Vec<&'a str> = Vec::new();
+            let mut last_close_end: Option<usize> = None;
             loop {
                 let (open, found_brace) = find_header_expr_end(cur, cursor, false, false);
                 if !found_brace {
@@ -1991,6 +2019,7 @@ fn unwrap_grouping_parens_and_block_branches_inner<'a>(
                     break;
                 };
                 branches.push(&cur[open..=c]);
+                last_close_end = Some(c + 1);
                 let after_branch = skip_ws(rb, c + 1);
                 if after_branch >= rb.len()
                     || !is_ident_start(rb[after_branch])
@@ -2008,6 +2037,7 @@ fn unwrap_grouping_parens_and_block_branches_inner<'a>(
                 if after_else < rb.len() && rb[after_else] == b'{' {
                     if let Some(ec) = find_matching_close_brace(rb, after_else) {
                         branches.push(&cur[after_else..=ec]);
+                        last_close_end = Some(ec + 1);
                     }
                     break;
                 } else if after_else < rb.len()
@@ -2025,7 +2055,9 @@ fn unwrap_grouping_parens_and_block_branches_inner<'a>(
                     break;
                 }
             }
-            if !branches.is_empty() {
+            if !branches.is_empty()
+                && last_close_end.is_some_and(|end| skip_ws(rb, end) == rb.len())
+            {
                 for br in branches {
                     unwrap_grouping_parens_and_block_branches_inner(br, depth + 1, out);
                 }
@@ -2037,8 +2069,12 @@ fn unwrap_grouping_parens_and_block_branches_inner<'a>(
             && is_ident_boundary_right(cur, 5)
             && cur.ends_with('}')
         {
+            let rb = cur.as_bytes();
             let (end_pos, found_brace) = find_header_expr_end(cur, 5, false, false);
-            if found_brace && end_pos + 1 < cur.len() {
+            if found_brace
+                && end_pos + 1 < cur.len()
+                && find_matching_close_brace(rb, end_pos) == Some(rb.len() - 1)
+            {
                 let body = &cur[end_pos + 1..cur.len() - 1];
                 let bb = body.as_bytes();
                 let mut bi = 0usize;
@@ -2727,6 +2763,510 @@ fn ends_with_turbofish_before_paren(before: &str) -> bool {
     before[..lt_idx].trim_end().ends_with("::")
 }
 
+fn leaf_denotes_clock_match(
+    code: &str,
+    leaf_start: usize,
+    leaf_end: usize,
+    match_pos: usize,
+    match_end: usize,
+) -> bool {
+    if !(leaf_start <= match_pos && match_end <= leaf_end) {
+        return false;
+    }
+    let prefix = code[leaf_start..match_pos].trim();
+    let prefix_ok = if prefix.is_empty() || prefix == "r#" {
+        true
+    } else {
+        let p = prefix.strip_suffix("r#").unwrap_or(prefix).trim_end();
+        p.ends_with("::")
+    };
+    if !prefix_ok {
+        return false;
+    }
+    let mut suffix = code[match_end..leaf_end].trim();
+    for _ in 0..8 {
+        if suffix.is_empty() {
+            return true;
+        }
+        if let Some(rest) = suffix.strip_prefix('{') {
+            let r = rest.trim_start();
+            if let Some(after) = r.strip_prefix('}') {
+                suffix = after.trim_start();
+                continue;
+            }
+            return false;
+        }
+        if let Some(rest) = suffix.strip_prefix("::") {
+            let r = rest.trim_start();
+            if let Some(after_def) = r.strip_prefix("default") {
+                if after_def.is_empty()
+                    || !after_def
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|&b| is_ident_continue(b))
+                {
+                    let r2 = after_def.trim_start();
+                    if let Some(after_lp) = r2.strip_prefix('(') {
+                        let r3 = after_lp.trim_start();
+                        if let Some(after_rp) = r3.strip_prefix(')') {
+                            suffix = after_rp.trim_start();
+                            continue;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        if let Some(rest) = suffix.strip_prefix('.') {
+            let r = rest.trim_start();
+            if let Some(after_cl) = r.strip_prefix("clone") {
+                if after_cl.is_empty()
+                    || !after_cl
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|&b| is_ident_continue(b))
+                {
+                    let r2 = after_cl.trim_start();
+                    if let Some(after_lp) = r2.strip_prefix('(') {
+                        let r3 = after_lp.trim_start();
+                        if let Some(after_rp) = r3.strip_prefix(')') {
+                            suffix = after_rp.trim_start();
+                            continue;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        if let Some(rest) = suffix.strip_prefix("as") {
+            if rest
+                .as_bytes()
+                .first()
+                .is_some_and(|&b| b.is_ascii_whitespace())
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    suffix.is_empty()
+}
+
+fn find_enclosing_block_or_ctrl_ends(code: &str, match_pos: usize, match_end: usize) -> Vec<usize> {
+    let bytes = code.as_bytes();
+    let mut ends: Vec<usize> = Vec::new();
+    let mut scan = match_pos;
+    let min_scan = match_pos.saturating_sub(2048);
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut checked = 0usize;
+
+    let find_kw_before = |pos: usize| -> Option<(&str, usize)> {
+        let mut p = pos;
+        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        if p == 0 || !is_ident_continue(bytes[p - 1]) {
+            return None;
+        }
+        let end = p;
+        while p > 0 && is_ident_continue(bytes[p - 1]) {
+            p -= 1;
+        }
+        if is_raw_ident_prefix(code, p) {
+            return None;
+        }
+        Some((&code[p..end], p))
+    };
+
+    let extend_if_chain_end = |mut cur_close: usize| -> usize {
+        loop {
+            let after = skip_ws(bytes, cur_close + 1);
+            if after >= bytes.len()
+                || !is_ident_start(bytes[after])
+                || is_raw_ident_prefix(code, after)
+            {
+                break;
+            }
+            let Some((w, w_end)) = read_ident(bytes, after) else {
+                break;
+            };
+            if w != "else" || !is_ident_boundary_right(code, w_end) {
+                break;
+            }
+            let after_else = skip_ws(bytes, w_end);
+            if after_else < bytes.len() && bytes[after_else] == b'{' {
+                if let Some(ec) = find_matching_close_brace(bytes, after_else) {
+                    cur_close = ec;
+                }
+                break;
+            } else if after_else < bytes.len()
+                && is_ident_start(bytes[after_else])
+                && !is_raw_ident_prefix(code, after_else)
+            {
+                if let Some((w2, w2_end)) = read_ident(bytes, after_else) {
+                    if w2 == "if" && is_ident_boundary_right(code, w2_end) {
+                        let (open, found_brace) = find_header_expr_end(code, w2_end, false, false);
+                        if found_brace {
+                            if let Some(nc) = find_matching_close_brace(bytes, open) {
+                                cur_close = nc;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        cur_close + 1
+    };
+
+    while scan > min_scan && checked < 8 {
+        scan -= 1;
+        match bytes[scan] {
+            b')' => paren_depth += 1,
+            b'(' => paren_depth = paren_depth.saturating_sub(1),
+            b']' => bracket_depth += 1,
+            b'[' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'}' => brace_depth += 1,
+            b'{' => {
+                if brace_depth > 0 {
+                    brace_depth -= 1;
+                    continue;
+                }
+                if paren_depth > 0 || bracket_depth > 0 {
+                    continue;
+                }
+                checked += 1;
+                let open_brace = scan;
+                let Some(cb) = find_matching_close_brace(bytes, open_brace) else {
+                    continue;
+                };
+                if cb < match_end {
+                    continue;
+                }
+                // Determine expression start & end for `{ ... }`, `if ... { ... } else { ... }`,
+                // `match ... { ... }`, `loop { ... }`, `unsafe { ... }`, `'lbl: { ... }`.
+                let mut expr_start = open_brace;
+                let mut expr_end = cb + 1;
+                if let Some((kw, kw_start)) = find_kw_before(open_brace) {
+                    if matches!(kw, "unsafe" | "const" | "async" | "move" | "loop") {
+                        expr_start = kw_start;
+                    } else if kw == "else" {
+                        // Walk backward to the start of the `if` chain.
+                        let mut p = kw_start;
+                        let mut found_if = None;
+                        let min_p = kw_start.saturating_sub(1024);
+                        let mut pd = 0usize;
+                        let mut bd = 0usize;
+                        let mut kd = 0usize;
+                        while p > min_p {
+                            p -= 1;
+                            match bytes[p] {
+                                b')' => pd += 1,
+                                b'(' => {
+                                    if pd == 0 {
+                                        break;
+                                    }
+                                    pd -= 1;
+                                }
+                                b']' => kd += 1,
+                                b'[' => {
+                                    if kd == 0 {
+                                        break;
+                                    }
+                                    kd -= 1;
+                                }
+                                b'}' => bd += 1,
+                                b'{' => {
+                                    if bd == 0 {
+                                        break;
+                                    }
+                                    bd -= 1;
+                                }
+                                b';' if pd == 0 && bd == 0 && kd == 0 => break,
+                                _ if pd == 0
+                                    && bd == 0
+                                    && kd == 0
+                                    && is_ident_start(bytes[p])
+                                    && is_ident_boundary_left(code, p)
+                                    && !is_raw_ident_prefix(code, p) =>
+                                {
+                                    if let Some((w, w_end)) = read_ident(bytes, p) {
+                                        if w == "if" && is_ident_boundary_right(code, w_end) {
+                                            let prev_kw = find_kw_before(p).map(|(pw, _)| pw);
+                                            found_if = Some(p);
+                                            if prev_kw != Some("else") {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(if_pos) = found_if {
+                            expr_start = if_pos;
+                            expr_end = extend_if_chain_end(cb);
+                        }
+                    } else {
+                        // Could be `if <cond> { ... }` or `match <scrutinee> { ... }`.
+                        let mut p = open_brace;
+                        let min_p = open_brace.saturating_sub(512);
+                        let mut pd = 0usize;
+                        let mut bd = 0usize;
+                        let mut kd = 0usize;
+                        while p > min_p {
+                            p -= 1;
+                            match bytes[p] {
+                                b')' => pd += 1,
+                                b'(' => {
+                                    if pd == 0 {
+                                        break;
+                                    }
+                                    pd -= 1;
+                                }
+                                b']' => kd += 1,
+                                b'[' => {
+                                    if kd == 0 {
+                                        break;
+                                    }
+                                    kd -= 1;
+                                }
+                                b'}' => bd += 1,
+                                b'{' => {
+                                    if bd == 0 {
+                                        break;
+                                    }
+                                    bd -= 1;
+                                }
+                                b';' | b',' if pd == 0 && bd == 0 && kd == 0 => break,
+                                _ if pd == 0
+                                    && bd == 0
+                                    && kd == 0
+                                    && is_ident_start(bytes[p])
+                                    && is_ident_boundary_left(code, p)
+                                    && !is_raw_ident_prefix(code, p) =>
+                                {
+                                    if let Some((w, w_end)) = read_ident(bytes, p) {
+                                        if !is_ident_boundary_right(code, w_end) {
+                                            continue;
+                                        }
+                                        if w == "match" {
+                                            let (h_end, fb) =
+                                                find_header_expr_end(code, w_end, false, false);
+                                            if fb && h_end == open_brace {
+                                                expr_start = p;
+                                                break;
+                                            }
+                                        } else if w == "if" {
+                                            let (h_end, fb) =
+                                                find_header_expr_end(code, w_end, false, false);
+                                            if fb && h_end == open_brace {
+                                                expr_start = p;
+                                                expr_end = extend_if_chain_end(cb);
+                                                // If preceded by `else`, keep scanning to outer `if`.
+                                                if find_kw_before(p).map(|(pw, _)| pw)
+                                                    != Some("else")
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        } else if matches!(
+                                            w,
+                                            "fn" | "struct"
+                                                | "enum"
+                                                | "trait"
+                                                | "impl"
+                                                | "mod"
+                                                | "while"
+                                                | "for"
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else {
+                    // Check for `'label: { ... }` or `if <expr-ending-in-punct> { ... }` / `match <expr> { ... }`.
+                    let mut p = open_brace;
+                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                        p -= 1;
+                    }
+                    if p > 0 && bytes[p - 1] == b':' {
+                        let mut lp = p - 1;
+                        while lp > 0 && bytes[lp - 1].is_ascii_whitespace() {
+                            lp -= 1;
+                        }
+                        while lp > 0 && is_ident_continue(bytes[lp - 1]) {
+                            lp -= 1;
+                        }
+                        if lp > 0 && bytes[lp - 1] == b'\'' {
+                            expr_start = lp - 1;
+                        }
+                    } else {
+                        let min_p = open_brace.saturating_sub(512);
+                        let mut pd = 0usize;
+                        let mut bd = 0usize;
+                        let mut kd = 0usize;
+                        let mut q = open_brace;
+                        while q > min_p {
+                            q -= 1;
+                            match bytes[q] {
+                                b')' => pd += 1,
+                                b'(' => {
+                                    if pd == 0 {
+                                        break;
+                                    }
+                                    pd -= 1;
+                                }
+                                b']' => kd += 1,
+                                b'[' => {
+                                    if kd == 0 {
+                                        break;
+                                    }
+                                    kd -= 1;
+                                }
+                                b'}' => bd += 1,
+                                b'{' => {
+                                    if bd == 0 {
+                                        break;
+                                    }
+                                    bd -= 1;
+                                }
+                                b';' | b',' if pd == 0 && bd == 0 && kd == 0 => break,
+                                _ if pd == 0
+                                    && bd == 0
+                                    && kd == 0
+                                    && is_ident_start(bytes[q])
+                                    && is_ident_boundary_left(code, q)
+                                    && !is_raw_ident_prefix(code, q) =>
+                                {
+                                    if let Some((w, w_end)) = read_ident(bytes, q) {
+                                        if !is_ident_boundary_right(code, w_end) {
+                                            continue;
+                                        }
+                                        if w == "match" {
+                                            let (h_end, fb) =
+                                                find_header_expr_end(code, w_end, false, false);
+                                            if fb && h_end == open_brace {
+                                                expr_start = q;
+                                                break;
+                                            }
+                                        } else if w == "if" {
+                                            let (h_end, fb) =
+                                                find_header_expr_end(code, w_end, false, false);
+                                            if fb && h_end == open_brace {
+                                                expr_start = q;
+                                                expr_end = extend_if_chain_end(cb);
+                                                if find_kw_before(q).map(|(pw, _)| pw)
+                                                    != Some("else")
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        } else if matches!(
+                                            w,
+                                            "fn" | "struct"
+                                                | "enum"
+                                                | "trait"
+                                                | "impl"
+                                                | "mod"
+                                                | "while"
+                                                | "for"
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                // Check for optional `. <digits>` tuple projections after `expr_end`.
+                let mut q = expr_end;
+                let mut proj_end = None;
+                loop {
+                    let mut p = q;
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p < bytes.len() && bytes[p] == b'.' {
+                        let mut r = p + 1;
+                        while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+                            r += 1;
+                        }
+                        if r < bytes.len() && bytes[r].is_ascii_digit() {
+                            while r < bytes.len() && bytes[r].is_ascii_digit() {
+                                r += 1;
+                            }
+                            proj_end = Some(r);
+                            q = r;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                let target_end = proj_end.unwrap_or(expr_end);
+                let slice = &code[expr_start..target_end];
+                let slice_ptr = slice.as_ptr() as usize;
+                let matched = if proj_end.is_some() {
+                    let projs = unwrap_tuple_projection_all(slice, 0);
+                    projs.iter().any(|(elem, _)| {
+                        unwrap_rhs_wrappers_and_refs_all(elem)
+                            .into_iter()
+                            .any(|(leaf, _)| {
+                                let leaf_ptr = leaf.as_ptr() as usize;
+                                if leaf_ptr >= slice_ptr
+                                    && leaf_ptr + leaf.len() <= slice_ptr + slice.len()
+                                {
+                                    let leaf_start = expr_start + (leaf_ptr - slice_ptr);
+                                    let leaf_end = leaf_start + leaf.len();
+                                    leaf_denotes_clock_match(
+                                        code, leaf_start, leaf_end, match_pos, match_end,
+                                    )
+                                } else {
+                                    false
+                                }
+                            })
+                    })
+                } else {
+                    unwrap_rhs_wrappers_and_refs_all(slice)
+                        .into_iter()
+                        .any(|(leaf, _)| {
+                            let leaf_ptr = leaf.as_ptr() as usize;
+                            if leaf_ptr >= slice_ptr
+                                && leaf_ptr + leaf.len() <= slice_ptr + slice.len()
+                            {
+                                let leaf_start = expr_start + (leaf_ptr - slice_ptr);
+                                let leaf_end = leaf_start + leaf.len();
+                                leaf_denotes_clock_match(
+                                    code, leaf_start, leaf_end, match_pos, match_end,
+                                )
+                            } else {
+                                false
+                            }
+                        })
+                };
+                if matched && !ends.contains(&target_end) {
+                    ends.push(target_end);
+                }
+            }
+            _ => {}
+        }
+    }
+    ends
+}
+
 fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize) -> Vec<usize> {
     let bytes = code.as_bytes();
     let mut scan = match_pos;
@@ -2885,7 +3425,9 @@ fn check_inline_tuple_projection(code: &str, match_pos: usize, match_end: usize)
                                     {
                                         let leaf_start = expr_start + (leaf_ptr - slice_ptr);
                                         let leaf_end = leaf_start + leaf.len();
-                                        leaf_start <= match_pos && match_end <= leaf_end
+                                        leaf_denotes_clock_match(
+                                            code, leaf_start, leaf_end, match_pos, match_end,
+                                        )
                                     } else {
                                         false
                                     }
@@ -3197,6 +3739,7 @@ fn find_header_expr_end_full(
     let mut bd = 0usize;
     let mut ad = 0usize;
     let mut last_gt_was_generic = false;
+    let mut in_as_type = false;
     let mut expect_expr_blocks = 0usize;
     let mut in_pat = start_in_pat;
     while cur < len {
@@ -3219,8 +3762,14 @@ fn find_header_expr_end_full(
                         }
                     } else if ident == "let" {
                         in_pat = true;
+                        in_as_type = false;
                     } else if ident == "in" {
                         in_pat = false;
+                        in_as_type = false;
+                    } else if ident == "as" {
+                        in_as_type = true;
+                    } else if matches!(ident, "else" | "where" | "return" | "break" | "yield") {
+                        in_as_type = false;
                     }
                 }
                 last_gt_was_generic = false;
@@ -3231,15 +3780,18 @@ fn find_header_expr_end_full(
         if pd == 0 && kd == 0 && bd == 0 && ad == 0 && !b.is_ascii_whitespace() && b != b'{' {
             last_gt_was_generic = false;
         }
-        if pd == 0
-            && kd == 0
-            && bd == 0
-            && ad == 0
-            && b == b'='
-            && !(cur + 1 < len && (bytes[cur + 1] == b'=' || bytes[cur + 1] == b'>'))
-            && !(cur > 0 && matches!(bytes[cur - 1], b'=' | b'!' | b'<' | b'>'))
-        {
-            in_pat = false;
+        if pd == 0 && kd == 0 && bd == 0 && ad == 0 {
+            if b == b'='
+                && !(cur + 1 < len && (bytes[cur + 1] == b'=' || bytes[cur + 1] == b'>'))
+                && !(cur > 0 && matches!(bytes[cur - 1], b'=' | b'!' | b'<' | b'>'))
+            {
+                in_pat = false;
+                in_as_type = false;
+            } else if matches!(b, b';' | b',' | b'{' | b'}' | b'=' | b'|' | b'^' | b'?')
+                || (b == b'&' && cur + 1 < len && bytes[cur + 1] == b'&')
+            {
+                in_as_type = false;
+            }
         }
         match b {
             b'(' => pd += 1,
@@ -3251,7 +3803,32 @@ fn find_header_expr_end_full(
                 let after_hrtb_for = before_lt.ends_with("for")
                     && is_ident_boundary_left(before_lt, before_lt.len() - 3)
                     && !is_raw_ident_prefix(before_lt, before_lt.len() - 3);
-                if ad > 0 || before_lt.ends_with("::") || after_hrtb_for {
+                let as_generic_lt = in_as_type && {
+                    let mut p = cur;
+                    let mut d = 0usize;
+                    let mut balanced = false;
+                    while p < len {
+                        match bytes[p] {
+                            b'<' => d += 1,
+                            b'>' => {
+                                if !(p > 0 && matches!(bytes[p - 1], b'-' | b'=')) {
+                                    d = d.saturating_sub(1);
+                                    if d == 0 {
+                                        balanced = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            b'{' | b'}' | b';' => break,
+                            b'&' if p + 1 < len && bytes[p + 1] == b'&' => break,
+                            b'|' if p + 1 < len && bytes[p + 1] == b'|' => break,
+                            _ => {}
+                        }
+                        p += 1;
+                    }
+                    balanced
+                };
+                if ad > 0 || before_lt.ends_with("::") || after_hrtb_for || as_generic_lt {
                     ad += 1;
                 }
             }
@@ -4290,28 +4867,7 @@ fn rhs_resolves_to_real_clock(
             }
             if matches_end {
                 let inner = rhs[1..rhs.len() - 1].trim();
-                let mut last_semi = None;
-                let mut d_paren = 0usize;
-                let mut d_brace = 0usize;
-                let mut d_bracket = 0usize;
-                for (idx, b) in inner.bytes().enumerate() {
-                    match b {
-                        b'(' => d_paren += 1,
-                        b')' => d_paren = d_paren.saturating_sub(1),
-                        b'{' => d_brace += 1,
-                        b'}' => d_brace = d_brace.saturating_sub(1),
-                        b'[' => d_bracket += 1,
-                        b']' => d_bracket = d_bracket.saturating_sub(1),
-                        b';' if d_paren == 0 && d_brace == 0 && d_bracket == 0 => {
-                            last_semi = Some(idx);
-                        }
-                        _ => {}
-                    }
-                }
-                let tail = match last_semi {
-                    Some(semi) => inner[semi + 1..].trim(),
-                    None => inner,
-                };
+                let tail = extract_block_tail_expr(inner);
                 if !tail.is_empty() {
                     rhs = tail;
                     continue;
@@ -4527,6 +5083,8 @@ fn rhs_resolves_to_real_clock(
     if rhs.starts_with("if") && rhs.len() > 2 && is_ident_boundary_right(rhs, 2) {
         let rb = rhs.as_bytes();
         let mut cursor = 2usize;
+        let mut branches: Vec<&str> = Vec::new();
+        let mut last_close_end: Option<usize> = None;
         loop {
             let (open, found_brace) = find_header_expr_end(rhs, cursor, false, false);
             if !found_brace {
@@ -4535,12 +5093,8 @@ fn rhs_resolves_to_real_clock(
             let Some(c) = find_matching_close_brace(rb, open) else {
                 break;
             };
-            let branch = &rhs[open..=c];
-            if let Some(br_ref_depth) =
-                rhs_resolves_to_real_clock(branch, real_clock_names, vars, ref_depths)
-            {
-                return Some((ref_depth + br_ref_depth as isize).max(0) as usize);
-            }
+            branches.push(&rhs[open..=c]);
+            last_close_end = Some(c + 1);
             let after_branch = skip_ws(rb, c + 1);
             if after_branch >= rb.len()
                 || !is_ident_start(rb[after_branch])
@@ -4557,12 +5111,8 @@ fn rhs_resolves_to_real_clock(
             let after_else = skip_ws(rb, w_end);
             if after_else < rb.len() && rb[after_else] == b'{' {
                 if let Some(ec) = find_matching_close_brace(rb, after_else) {
-                    let branch = &rhs[after_else..=ec];
-                    if let Some(br_ref_depth) =
-                        rhs_resolves_to_real_clock(branch, real_clock_names, vars, ref_depths)
-                    {
-                        return Some((ref_depth + br_ref_depth as isize).max(0) as usize);
-                    }
+                    branches.push(&rhs[after_else..=ec]);
+                    last_close_end = Some(ec + 1);
                 }
                 break;
             } else if after_else < rb.len()
@@ -4580,6 +5130,15 @@ fn rhs_resolves_to_real_clock(
                 break;
             }
         }
+        if !branches.is_empty() && last_close_end.is_some_and(|end| skip_ws(rb, end) == rb.len()) {
+            for branch in branches {
+                if let Some(br_ref_depth) =
+                    rhs_resolves_to_real_clock(branch, real_clock_names, vars, ref_depths)
+                {
+                    return Some((ref_depth + br_ref_depth as isize).max(0) as usize);
+                }
+            }
+        }
     }
 
     // Handle `match <scrutinee> { pat => expr, ... }` RHS expressions.
@@ -4588,8 +5147,11 @@ fn rhs_resolves_to_real_clock(
         && is_ident_boundary_right(rhs, 5)
         && rhs.ends_with('}')
     {
+        let rb = rhs.as_bytes();
         let (end_pos, found_brace) = find_header_expr_end(rhs, 5, false, false);
-        let open_brace = found_brace.then_some(end_pos);
+        let open_brace = found_brace
+            .then_some(end_pos)
+            .filter(|&ob| find_matching_close_brace(rb, ob) == Some(rb.len() - 1));
         if let Some(ob) = open_brace {
             if ob + 1 < rhs.len() {
                 let body = &rhs[ob + 1..rhs.len() - 1];
@@ -6154,8 +6716,9 @@ fn scan_rust_source_for_direct_real_clock(
             // `(sink.push(RealClock.now()), 0).1` are caught directly), then fall back to
             // inline tuple field projections (`(RealClock, 0).0.now()`, `((RealClock, 0).0, 1).0.now()`,
             // `Box::new((RealClock, 0)).0.now()`, `return (RealClock, 0).0.now()`).
-            let candidate_cursors =
-                std::iter::once(cursor).chain(check_inline_tuple_projection(code, pos, end));
+            let candidate_cursors = std::iter::once(cursor)
+                .chain(check_inline_tuple_projection(code, pos, end))
+                .chain(find_enclosing_block_or_ctrl_ends(code, pos, end));
             let mut recorded_for_match = false;
             for mut cursor in candidate_cursors {
                 if recorded_for_match {
@@ -13328,13 +13891,18 @@ fn check_safety_contract_citations_with_preloaded(
     }
 }
 
-fn is_type_terminator(rest: &str, allow_binding_terminators: bool) -> bool {
+fn is_type_terminator(
+    rest: &str,
+    allow_binding_terminators: bool,
+    allow_closure_pipe: bool,
+) -> bool {
     let r = rest.trim_start();
     r.is_empty()
         || r.starts_with(',')
         || r.starts_with('}')
         || r.starts_with(')')
         || (allow_binding_terminators && (r.starts_with('=') || r.starts_with(';')))
+        || (allow_closure_pipe && r.starts_with('|') && !r.starts_with("||"))
 }
 
 fn strip_trailing_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
@@ -13358,7 +13926,7 @@ fn strip_balanced_angle_brackets(s: &str) -> Option<&str> {
     for (i, &b) in bytes.iter().enumerate() {
         if b == b'<' {
             depth += 1;
-        } else if b == b'>' {
+        } else if b == b'>' && !(i > 0 && bytes[i - 1] == b'-') {
             depth -= 1;
             if depth == 0 {
                 return Some(&s[i + 1..]);
@@ -13368,7 +13936,7 @@ fn strip_balanced_angle_brackets(s: &str) -> Option<&str> {
     None
 }
 
-fn is_string_type_name(s: &str, allow_binding_terminators: bool) -> bool {
+fn is_string_type_name(s: &str, allow_binding_terminators: bool, allow_closure_pipe: bool) -> bool {
     let t = s.trim_start();
     let t = t.strip_prefix("::").unwrap_or(t);
     for exact_ty in [
@@ -13378,23 +13946,37 @@ fn is_string_type_name(s: &str, allow_binding_terminators: bool) -> bool {
         "alloc::string::String",
     ] {
         if let Some(rest) = t.strip_prefix(exact_ty) {
-            return is_type_terminator(rest, allow_binding_terminators);
+            return is_type_terminator(rest, allow_binding_terminators, allow_closure_pipe);
         }
     }
-    for generic_ty in ["Cow", "std::borrow::Cow", "alloc::borrow::Cow", "Option"] {
+    for generic_ty in [
+        "Cow",
+        "std::borrow::Cow",
+        "alloc::borrow::Cow",
+        "Option",
+        "std::option::Option",
+        "core::option::Option",
+    ] {
         if let Some(after) = t.strip_prefix(generic_ty) {
             if let Some(rest) = strip_balanced_angle_brackets(after.trim_start()) {
-                return is_type_terminator(rest, allow_binding_terminators);
+                return is_type_terminator(rest, allow_binding_terminators, allow_closure_pipe);
             }
         }
     }
     false
 }
 
-fn is_citation_type_annotation(rhs: &str, allow_binding_terminators: bool) -> bool {
-    let trimmed = rhs.trim_start();
-    if let Some(after_amp) = trimmed.strip_prefix('&') {
-        let mut s = after_amp.trim_start();
+fn is_citation_type_annotation_ext(
+    rhs: &str,
+    allow_binding_terminators: bool,
+    allow_closure_pipe: bool,
+) -> bool {
+    let mut s = rhs.trim_start();
+    for _ in 0..16 {
+        let Some(after_amp) = s.strip_prefix('&') else {
+            break;
+        };
+        s = after_amp.trim_start();
         // Optional lifetime `'ident` followed strictly by whitespace (never `:` as in `&'a: { "" }`).
         if let Some(after_tick) = s.strip_prefix('\'') {
             let ident_len = after_tick
@@ -13415,9 +13997,137 @@ fn is_citation_type_annotation(rhs: &str, allow_binding_terminators: bool) -> bo
                 s = after_mut.trim_start();
             }
         }
-        return is_string_type_name(s, allow_binding_terminators);
     }
-    is_string_type_name(trimmed, allow_binding_terminators)
+    is_string_type_name(s, allow_binding_terminators, allow_closure_pipe)
+}
+
+fn is_citation_type_annotation(rhs: &str, allow_binding_terminators: bool) -> bool {
+    is_citation_type_annotation_ext(rhs, allow_binding_terminators, false)
+}
+
+fn is_in_closure_param_context(prod_masked: &str, abs: usize) -> bool {
+    let bytes = prod_masked.as_bytes();
+    let mut scan = abs;
+    let mut p_depth = 0usize;
+    let mut b_depth = 0usize;
+    let mut c_depth = 0usize;
+    let mut found_open_pipe = false;
+    while scan > 0 {
+        let b = bytes[scan - 1];
+        match b {
+            b')' => p_depth += 1,
+            b'(' => {
+                if p_depth == 0 {
+                    return false;
+                }
+                p_depth -= 1;
+            }
+            b']' => b_depth += 1,
+            b'[' => {
+                if b_depth == 0 {
+                    return false;
+                }
+                b_depth -= 1;
+            }
+            b'}' => c_depth += 1,
+            b'{' => {
+                if c_depth == 0 {
+                    return false;
+                }
+                c_depth -= 1;
+            }
+            b';' if p_depth == 0 && b_depth == 0 && c_depth == 0 => return false,
+            b'=' if p_depth == 0 && b_depth == 0 && c_depth == 0 => return false,
+            b'|' if p_depth == 0 && b_depth == 0 && c_depth == 0 => {
+                if (scan >= 2 && bytes[scan - 2] == b'|')
+                    || (scan < bytes.len() && bytes[scan] == b'|')
+                {
+                    return false;
+                }
+                let mut before_pipe = scan - 1;
+                while before_pipe > 0 && bytes[before_pipe - 1].is_ascii_whitespace() {
+                    before_pipe -= 1;
+                }
+                let can_start = if before_pipe == 0 {
+                    true
+                } else {
+                    let bp = bytes[before_pipe - 1];
+                    if matches!(
+                        bp,
+                        b'(' | b'[' | b'{' | b',' | b';' | b'=' | b':' | b'&' | b'!'
+                    ) || (bp == b'>' && before_pipe >= 2 && bytes[before_pipe - 2] == b'=')
+                    {
+                        true
+                    } else if is_ident_continue(bp) {
+                        let mut ws = before_pipe;
+                        while ws > 0 && is_ident_continue(bytes[ws - 1]) {
+                            ws -= 1;
+                        }
+                        let w = &prod_masked[ws..before_pipe];
+                        !is_raw_ident_prefix(prod_masked, ws)
+                            && matches!(w, "move" | "return" | "in" | "break" | "yield" | "async")
+                    } else {
+                        false
+                    }
+                };
+                if can_start {
+                    found_open_pipe = true;
+                }
+                break;
+            }
+            _ => {}
+        }
+        scan -= 1;
+    }
+    if !found_open_pipe {
+        return false;
+    }
+    let mut fwd = abs;
+    let mut fpd = 0usize;
+    let mut fkd = 0usize;
+    let mut fbd = 0usize;
+    let mut fad = 0usize;
+    while fwd < bytes.len() {
+        match bytes[fwd] {
+            b'(' => fpd += 1,
+            b')' => {
+                if fpd == 0 {
+                    return false;
+                }
+                fpd -= 1;
+            }
+            b'[' => fkd += 1,
+            b']' => {
+                if fkd == 0 {
+                    return false;
+                }
+                fkd -= 1;
+            }
+            b'{' => fbd += 1,
+            b'}' => {
+                if fbd == 0 {
+                    return false;
+                }
+                fbd -= 1;
+            }
+            b'<' if fpd == 0 && fkd == 0 && fbd == 0 => fad += 1,
+            b'>' if fpd == 0 && fkd == 0 && fbd == 0 => {
+                if fwd > 0 && bytes[fwd - 1] == b'=' {
+                    return false;
+                }
+                if fwd == 0 || bytes[fwd - 1] != b'-' {
+                    fad = fad.saturating_sub(1);
+                }
+            }
+            b';' if fpd == 0 && fkd == 0 && fbd == 0 && fad == 0 => return false,
+            b'|' if fpd == 0 && fkd == 0 && fbd == 0 && fad == 0 => {
+                return !(fwd + 1 < bytes.len() && bytes[fwd + 1] == b'|');
+            }
+            _ => {}
+        }
+        fwd += 1;
+    }
+    false
 }
 
 fn unescape_rust_string_body(raw: &str) -> String {
@@ -14273,6 +14983,65 @@ fn has_matching_lt_backward(prod_masked: &str, bytes: &[u8], gt_pos: usize) -> b
     false
 }
 
+fn is_brace_macro_invocation(prod_masked: &str, bytes: &[u8], open_brace: usize) -> bool {
+    let mut pb = open_brace;
+    while pb > 0 && bytes[pb - 1].is_ascii_whitespace() {
+        pb -= 1;
+    }
+    if pb == 0 || bytes[pb - 1] != b'!' {
+        return false;
+    }
+    let mut ident_end = pb - 1;
+    while ident_end > 0 && bytes[ident_end - 1].is_ascii_whitespace() {
+        ident_end -= 1;
+    }
+    if ident_end == 0 || !is_ident_continue(bytes[ident_end - 1]) {
+        return false;
+    }
+    let mut ident_start = ident_end;
+    while ident_start > 0 && is_ident_continue(bytes[ident_start - 1]) {
+        ident_start -= 1;
+    }
+    let word = &prod_masked[ident_start..ident_end];
+    is_raw_ident_prefix(prod_masked, ident_start)
+        || !matches!(
+            word,
+            "for"
+                | "in"
+                | "if"
+                | "else"
+                | "while"
+                | "loop"
+                | "match"
+                | "return"
+                | "break"
+                | "continue"
+                | "yield"
+                | "as"
+                | "where"
+                | "let"
+                | "mut"
+                | "ref"
+                | "const"
+                | "static"
+                | "fn"
+                | "struct"
+                | "enum"
+                | "union"
+                | "trait"
+                | "impl"
+                | "type"
+                | "mod"
+                | "pub"
+                | "use"
+                | "extern"
+                | "unsafe"
+                | "async"
+                | "move"
+                | "dyn"
+        )
+}
+
 fn header_has_keyword(prod_masked: &str, delim_pos: usize, kw: &str) -> bool {
     header_has_keyword_before(prod_masked, delim_pos, delim_pos, kw)
 }
@@ -14356,11 +15125,7 @@ fn header_has_keyword_before(
             }
             if b == b'}' && !allow_header_blocks {
                 if let Some(open_brace) = find_enclosing_brace(bytes, i - 1) {
-                    let mut pb = open_brace;
-                    while pb > 0 && bytes[pb - 1].is_ascii_whitespace() {
-                        pb -= 1;
-                    }
-                    if pb > 0 && bytes[pb - 1] == b'!' {
+                    if is_brace_macro_invocation(prod_masked, bytes, open_brace) {
                         i = open_brace;
                         continue;
                     }
@@ -14463,7 +15228,9 @@ fn is_in_type_decl_or_fn_param_context(prod_masked: &str, abs: usize) -> bool {
     if delim == b'(' {
         return header_has_keyword(prod_masked, pos, "fn");
     }
-    if header_has_keyword(prod_masked, pos, "struct") {
+    if header_has_keyword(prod_masked, pos, "struct")
+        || header_has_keyword(prod_masked, pos, "union")
+    {
         return true;
     }
     // Check enum struct variant: `enum E { Variant { citation: String } }`,
@@ -14677,12 +15444,8 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                     }
                     hb_brace -= 1;
                     if hp == 0 && hk == 0 && hb_brace == 0 && ha == 0 {
-                        // Exempt `{}`-delimited macro invocations (`id! { ... }`) in where-predicates (R3-58-P3-1).
-                        let mut p = h - 1;
-                        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                            p -= 1;
-                        }
-                        if p == 0 || bytes[p - 1] != b'!' {
+                        // Exempt `{}`-delimited macro invocations (`id! { ... }`) in where-predicates (R3-58-P3-1, R3-60-P1-2).
+                        if !is_brace_macro_invocation(prod_masked, bytes, h - 1) {
                             crossed_closed_brace = true;
                         }
                     }
@@ -14805,7 +15568,7 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
             let mut crossed_open_bracket = false;
             let mut open_parens = 0usize;
             let mut open_brackets = 0usize;
-            let mut saw_top_comma = false;
+            let mut saw_top_pat_sep = false;
             while scan > 0 {
                 let b = bytes[scan - 1];
                 if b == b')' {
@@ -14852,6 +15615,7 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                             && angle == 0
                             && !crossed_open_paren
                             && !crossed_open_bracket
+                            && !saw_top_pat_sep
                         {
                             return false;
                         }
@@ -14873,17 +15637,20 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                     scan -= 1;
                 } else if p_depth == 0 && b_depth == 0 && c_depth == 0 && angle == 0 {
                     if b == b',' {
-                        saw_top_comma = true;
+                        saw_top_pat_sep = true;
                         scan -= 1;
                         continue;
                     }
-                    if b == b'}' && saw_top_comma {
+                    if b == b'}' && saw_top_pat_sep {
                         if let Some(open_brace) = find_enclosing_brace(bytes, scan - 1) {
                             let mut pb = open_brace;
                             while pb > 0 && bytes[pb - 1].is_ascii_whitespace() {
                                 pb -= 1;
                             }
-                            let is_pat_struct = if pb > 0 && bytes[pb - 1] == b'>' {
+                            let is_pat_struct = if pb > 0
+                                && bytes[pb - 1] == b'>'
+                                && !(pb >= 2 && matches!(bytes[pb - 2], b'-' | b'='))
+                            {
                                 true
                             } else if pb > 0 && is_ident_continue(bytes[pb - 1]) {
                                 let wend = pb;
@@ -15016,7 +15783,9 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                                 }
                             }
                         }
-                        break;
+                        saw_top_pat_sep = true;
+                        scan -= 1;
+                        continue;
                     }
                     if is_ident_continue(b) {
                         let end = scan;
@@ -15025,9 +15794,15 @@ fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> b
                         }
                         let word = &prod_masked[scan..end];
                         if !is_raw_ident_prefix(prod_masked, scan) {
-                            if word == "let"
-                                || (word == "for" && bytes.get(skip_ws(bytes, end)) != Some(&b'<'))
-                            {
+                            let is_hrtb_for = word == "for" && {
+                                let lt_pos = skip_ws(bytes, end);
+                                bytes.get(lt_pos) == Some(&b'<')
+                                    && matches!(
+                                        bytes.get(skip_ws(bytes, lt_pos + 1)),
+                                        Some(b'\'' | b'>')
+                                    )
+                            };
+                            if word == "let" || (word == "for" && !is_hrtb_for) {
                                 return false;
                             }
                             if matches!(word, "if" | "while" | "match" | "return") {
@@ -16160,8 +16935,12 @@ fn scan_safety_contract_source_preprocessed(
             && (prefix.ends_with(',') || prefix.ends_with('{'))
             && is_in_type_decl_or_fn_param_context(prod_masked, abs)
             && is_citation_type_annotation(rhs, false);
+        let is_closure_param_type = is_colon
+            && is_in_closure_param_context(prod_masked, abs)
+            && is_citation_type_annotation_ext(rhs, false, true);
         if (is_decl_site && is_citation_type_annotation(rhs, is_let_binding))
             || is_explicit_type_rhs
+            || is_closure_param_type
         {
             continue;
         }

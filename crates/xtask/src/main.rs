@@ -2538,10 +2538,18 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
         ManifestKind::CargoToml => {
             let mut scanner = xtask::TomlLineScanner::new();
             let mut in_workspace_pkg = false;
+            let mut open_brackets = 0isize;
+            let mut open_braces = 0isize;
             for line in content.lines() {
                 let stripped = scanner.strip_line(line);
                 let trimmed = stripped.trim();
                 if trimmed.is_empty() {
+                    continue;
+                }
+                if open_brackets > 0 || open_braces > 0 {
+                    let (bd, brd) = xtask::toml_bracket_brace_deltas(trimmed);
+                    open_brackets = (open_brackets + bd).max(0);
+                    open_braces = (open_braces + brd).max(0);
                     continue;
                 }
                 if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -2554,14 +2562,17 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
                         });
                     continue;
                 }
+                let (bd, brd) = xtask::toml_bracket_brace_deltas(trimmed);
                 if in_workspace_pkg {
-                    if let Some((key, val)) = trimmed.split_once('=') {
+                    if let Some((key, val)) = xtask::split_once_eq_outside_quotes(trimmed) {
                         let k_segs = xtask::split_toml_key_path(key);
                         if k_segs.len() == 1 && k_segs[0] == "version" {
                             return parse_quoted_string_strict(val);
                         }
                     }
                 }
+                open_brackets = (open_brackets + bd).max(0);
+                open_braces = (open_braces + brd).max(0);
             }
             Err("Missing [workspace.package] version in Cargo.toml".to_string())
         }
@@ -2994,12 +3005,20 @@ fn rewrite_manifest_version(
         ManifestKind::CargoToml => {
             let mut scanner = xtask::TomlLineScanner::new();
             let mut in_workspace_pkg = false;
+            let mut open_brackets = 0isize;
+            let mut open_braces = 0isize;
             let mut replaced = false;
             for line in &mut lines {
                 let was_ml = scanner.in_multiline_string();
                 let stripped = scanner.strip_line(line);
                 let trimmed = stripped.trim();
                 if was_ml || trimmed.is_empty() {
+                    continue;
+                }
+                if open_brackets > 0 || open_braces > 0 {
+                    let (bd, brd) = xtask::toml_bracket_brace_deltas(trimmed);
+                    open_brackets = (open_brackets + bd).max(0);
+                    open_braces = (open_braces + brd).max(0);
                     continue;
                 }
                 if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -3012,9 +3031,10 @@ fn rewrite_manifest_version(
                         });
                     continue;
                 }
+                let (bd, brd) = xtask::toml_bracket_brace_deltas(trimmed);
                 if in_workspace_pkg {
                     let code = xtask::strip_toml_comment(line);
-                    if let Some((key, val)) = trimmed.split_once('=') {
+                    if let Some((key, val)) = xtask::split_once_eq_outside_quotes(trimmed) {
                         let k_segs = xtask::split_toml_key_path(key);
                         if k_segs.len() == 1 && k_segs[0] == "version" {
                             let _ = parse_quoted_string_strict(val)?;
@@ -3030,6 +3050,8 @@ fn rewrite_manifest_version(
                         }
                     }
                 }
+                open_brackets = (open_brackets + bd).max(0);
+                open_braces = (open_braces + brd).max(0);
             }
             if !replaced {
                 return Err("Could not update version in Cargo.toml".to_string());
@@ -5151,7 +5173,7 @@ mod tests {
             parse_manifest_version(ManifestKind::Pkgbuild, brace_bak).expect("{}.bak"),
             "1.2.0"
         );
-        let brace_foo = "pkgver=1.2.0\nbuild() {\n  echo foo{}\n  pkgver=0.0.0\n}\n";
+        let brace_foo = "pkgver=1.2.0\nbuild() {\n  echo foo{}\npkgver=0.0.0\n}\n";
         assert_eq!(
             parse_manifest_version(ManifestKind::Pkgbuild, brace_foo).expect("foo{}"),
             "1.2.0"
@@ -5217,5 +5239,76 @@ mod tests {
             parse_manifest_version(ManifestKind::CargoToml, malformed_cargo).is_err(),
             "malformed [] header must exit [workspace.package]"
         );
+    }
+
+    #[test]
+    fn round60_bash_subshell_heredoc_cmdsub_and_cargo_toml_regressions() {
+        // R1-60-P1-1: nested subshells `((echo a); echo b)` and extglob `@((a)|(b))`
+        for src in [
+            "((echo a); echo b)\npkgver=1.2.0\npkgrel=1\n",
+            "((true) && (true))\npkgver=1.2.0\npkgrel=1\n",
+            "_x=$((echo a); echo b)\npkgver=1.2.0\npkgrel=1\n",
+            "[[ a == @((a)|(b)) ]]\npkgver=1.2.0\npkgrel=1\n",
+        ] {
+            assert_eq!(
+                parse_manifest_version(ManifestKind::Pkgbuild, src).expect(src),
+                "1.2.0",
+                "failed on {src:?}"
+            );
+        }
+
+        // R1-60-P2-1: ANSI-C `$'EOF'` and locale `$"EOF"` heredoc delimiters
+        for src in [
+            "cat <<$'EOF'\npkgver=0.0.0\nEOF\npkgver=1.2.0\n",
+            "cat <<$\"EOF\"\npkgver=0.0.0\nEOF\npkgver=1.2.0\n",
+        ] {
+            assert_eq!(
+                parse_manifest_version(ManifestKind::Pkgbuild, src).expect(src),
+                "1.2.0",
+                "failed on {src:?}"
+            );
+        }
+
+        // R1-60-P2-2: nested `$(...)` inside double quotes and `${...}`
+        for src in [
+            "_x=\"$(echo \" { \")\"\npkgver=1.2.0\npkgrel=1\n",
+            "_x=\"${a:-$(echo 'a\"b')}\"\npkgver=1.2.0\npkgrel=1\n",
+            "_x=\"$(( a[\" { \"] ))\"\npkgver=1.2.0\npkgrel=1\n",
+        ] {
+            assert_eq!(
+                parse_manifest_version(ManifestKind::Pkgbuild, src).expect(src),
+                "1.2.0",
+                "failed on {src:?}"
+            );
+        }
+
+        // R1-60-P3-1: trailing backslash in heredoc delimiter must not trap EOF2
+        let trailing_bs = "cat <<EOF\\\n2\npkgver=1.2.0\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, trailing_bs).expect("trailing bs"),
+            "1.2.0"
+        );
+
+        // R1-60-P2-3 & R4-60-P2-1: CargoToml multiline nested array + quoted key with `=` + malformed headers
+        let cargo_nested = "[workspace.package]\nmetadata = [\n  [\"a\", \"b\"]\n]\n\"version=1\" = \"ignored\"\nversion = \"1.2.3\"\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CargoToml, cargo_nested).expect("nested array"),
+            "1.2.3"
+        );
+        let rewritten = rewrite_manifest_version(ManifestKind::CargoToml, cargo_nested, "1.2.4")
+            .expect("rewrite nested array");
+        assert!(rewritten.contains("version = \"1.2.4\""));
+        assert!(rewritten.contains("\"version=1\" = \"ignored\""));
+
+        for bad in [
+            "[workspace package]\nversion = \"9.9.9\"\n",
+            "[.workspace..package.]\nversion = \"9.9.9\"\n",
+            "[workspace.\"package]\nversion = \"9.9.9\"\n",
+        ] {
+            assert!(
+                parse_manifest_version(ManifestKind::CargoToml, bad).is_err(),
+                "malformed header must be rejected: {bad:?}"
+            );
+        }
     }
 }
