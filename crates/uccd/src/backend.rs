@@ -707,6 +707,7 @@ pub struct LiveUccdBackend {
     pub(super) primed_read_only: AtomicBool,
     nvml_power_cache: Mutex<nvml_cache::NvmlPowerCache>,
     pub(super) mode_reapply_pending: AtomicBool,
+    pub(super) mode_reapply_notice_pending: AtomicBool,
     pub(super) initial_cpu_defaults: Mutex<Option<CpuDefaultsSnapshot>>,
     pub(super) initial_tdp_defaults: Mutex<Option<Vec<Option<i32>>>>,
     pub(super) cached_real_topology: Mutex<Option<CpuTopology>>,
@@ -1158,6 +1159,7 @@ impl LiveUccdBackend {
             primed_read_only: AtomicBool::new(false),
             nvml_power_cache: Mutex::new(nvml_cache::NvmlPowerCache::default()),
             mode_reapply_pending: AtomicBool::new(false),
+            mode_reapply_notice_pending: AtomicBool::new(false),
             initial_cpu_defaults: Mutex::new(None),
             initial_tdp_defaults: Mutex::new(None),
             cached_real_topology: Mutex::new(None),
@@ -4759,5 +4761,135 @@ mod r4_w3_2_tests {
             !backend.set_webcam_internal_checked(false, true),
             "rollback webcam restore must abort once shutdown_wait_expired is set"
         );
+    }
+
+    fn make_r4_test_backend(
+        tmp: &tempfile::TempDir,
+    ) -> (LiveUccdBackend, Arc<MockPlatformBackend>) {
+        let platform = Arc::new(MockPlatformBackend::new(PlatformCapabilities {
+            backend: PlatformBackendKind::Mock,
+            device: DeviceCapabilities {
+                vendor: DeviceVendor::Uniwill,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestR4".into(),
+            platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        backend.activate_hardware();
+        (backend, platform)
+    }
+
+    #[test]
+    fn r4_r3_01_consume_mode_reapply_pending_preserves_internal_recovery_flag() {
+        use ucc_dbus::UccdBackend;
+        let tmp = tempfile::tempdir().unwrap();
+        let (backend, _platform) = make_r4_test_backend(&tmp);
+
+        backend.set_mode_reapply_pending(true);
+        assert!(backend.mode_reapply_pending.load(Ordering::SeqCst));
+        assert!(
+            backend.consume_mode_reapply_pending(),
+            "first ConsumeModeReapplyPending must return true"
+        );
+        assert!(
+            !backend.consume_mode_reapply_pending(),
+            "second ConsumeModeReapplyPending must return false"
+        );
+        assert!(
+            backend.mode_reapply_pending.load(Ordering::SeqCst),
+            "consuming D-Bus notice must not clear internal mode_reapply_pending recovery latch"
+        );
+
+        backend.reconcile_power_state(false);
+        assert!(
+            !backend.mode_reapply_pending.load(Ordering::SeqCst),
+            "reconcile_power_state must automatically recover and clear internal mode_reapply_pending"
+        );
+    }
+
+    #[test]
+    fn r4_r4_01_and_02_custom_fan_profile_mutations_blocked_during_suspend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (backend, _platform) = make_r4_test_backend(&tmp);
+        let fan_json = r#"{"name":"QuietTest","tableCPU":[{"temp":40,"speed":20},{"temp":80,"speed":80}],"tableGPU":[{"temp":40,"speed":20},{"temp":80,"speed":80}]}"#;
+
+        assert!(backend.save_custom_fan_profile_impl("fp-r4-test", "QuietTest", fan_json));
+
+        backend.cooler_suspending.store(true, Ordering::SeqCst);
+        assert!(
+            !backend.save_custom_fan_profile_impl("fp-r4-blocked", "Blocked", fan_json),
+            "save_custom_fan_profile_impl must reject writes while suspending"
+        );
+        assert!(
+            !backend.delete_custom_fan_profile_impl("fp-r4-test"),
+            "delete_custom_fan_profile_impl must reject deletes while suspending"
+        );
+        let s = backend.read_rw(&backend.settings);
+        let map = s.custom_fan_profiles.as_ref().unwrap();
+        assert!(map.contains_key("fp-r4-test"));
+        assert!(!map.contains_key("fp-r4-blocked"));
+        drop(s);
+
+        backend.cooler_suspending.store(false, Ordering::SeqCst);
+        assert!(backend.delete_custom_fan_profile_impl("fp-r4-test"));
+    }
+
+    #[test]
+    fn r4_r3_02_set_state_map_syncs_desired_base_profile_while_temp_lease_active() {
+        use ucc_dbus::UccdBackend;
+        let tmp = tempfile::tempdir().unwrap();
+        let (backend, _platform) = make_r4_test_backend(&tmp);
+
+        let cur_state = backend.get_power_state();
+        let lease_req = ucc_contracts::ActionRequest {
+            id: ucc_contracts::ActionId::new("core.profile.set_temp"),
+            schema_version: ucc_contracts::CONTRACT_VERSION,
+            idempotency_key: Some("r4-r3-02-lease".to_string()),
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ucc_contracts::ActionPayload::Core(
+                ucc_contracts::CoreCommand::SetTempProfile {
+                    profile_id: "performance".to_string(),
+                },
+            ),
+            lease: Some(ucc_contracts::LeaseSpec {
+                scope: ucc_contracts::LeaseScope::SessionBound,
+                ttl_ms: None,
+            }),
+        };
+        let lease_resp = backend.execute_action_json(
+            &serde_json::to_string(&lease_req).unwrap(),
+            ":1.42",
+            Some(1000),
+            ucc_contracts::PrivilegeLevel::Control,
+            false,
+        );
+        let parsed: ucc_contracts::ExecuteActionResponseDto =
+            serde_json::from_str(&lease_resp).unwrap();
+        assert!(
+            matches!(parsed.outcome, ucc_contracts::ActionOutcome::Applied { .. }),
+            "lease acquire failed: {lease_resp}"
+        );
+
+        assert!(backend.set_state_map(&cur_state, "quiet"));
+        let snap = backend.facade.state_store().load();
+        assert_eq!(
+            snap.desired.base_profile_id, "Quiet [Built-in]",
+            "set_state_map must update StateStore desired.base_profile_id even while TempProfile lease is active"
+        );
+        assert_eq!(snap.desired.active_profile_id, "performance");
     }
 }

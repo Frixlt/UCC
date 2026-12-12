@@ -444,12 +444,24 @@ mod unix_io {
         })
     }
 
+    #[allow(clippy::unnecessary_cast)]
+    #[inline]
+    pub(crate) fn mode_bits_u32(mode: nix::sys::stat::mode_t) -> u32 {
+        mode as u32
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    #[inline]
+    pub(crate) fn u32_to_mode(mode: u32) -> Mode {
+        Mode::from_bits_truncate(mode as nix::sys::stat::mode_t)
+    }
+
     pub(crate) fn is_symlink_mode(st_mode: u32) -> bool {
-        (st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFLNK.bits()
+        (st_mode & mode_bits_u32(SFlag::S_IFMT.bits())) == mode_bits_u32(SFlag::S_IFLNK.bits())
     }
 
     pub(crate) fn is_regular_mode(st_mode: u32) -> bool {
-        (st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFREG.bits()
+        (st_mode & mode_bits_u32(SFlag::S_IFMT.bits())) == mode_bits_u32(SFlag::S_IFREG.bits())
     }
 
     /// Inspects `name` inside `dir_fd` without following symlinks.
@@ -461,7 +473,7 @@ mod unix_io {
     ) -> Result<Option<u32>, ConfigError> {
         match fstatat(dir_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
             Ok(st) => {
-                let mode = st.st_mode;
+                let mode = mode_bits_u32(st.st_mode);
                 if is_symlink_mode(mode) {
                     return Err(ConfigError::PermissionDenied(format!(
                         "Refusing to operate on symlink target {}",
@@ -520,7 +532,7 @@ mod unix_io {
         let st = nix::sys::stat::fstat(&owned_fd).map_err(|err| {
             map_errno(err, &format!("Failed to fstat {}", display_path.display()))
         })?;
-        if !is_regular_mode(st.st_mode) {
+        if !is_regular_mode(mode_bits_u32(st.st_mode)) {
             return Err(ConfigError::PermissionDenied(format!(
                 "Refusing to read non-regular file {}",
                 display_path.display()
@@ -609,7 +621,7 @@ mod unix_io {
 
         let st = nix::sys::stat::fstat(&owned_fd)
             .map_err(|err| map_errno(err, &format!("Failed to fstat {}", path.display())))?;
-        if !is_regular_mode(st.st_mode) {
+        if !is_regular_mode(mode_bits_u32(st.st_mode)) {
             return Err(ConfigError::PermissionDenied(format!(
                 "Refusing to read non-regular file {}",
                 path.display()
@@ -666,7 +678,7 @@ mod unix_io {
 
         let st = nix::sys::stat::fstat(&owned_fd)
             .map_err(|err| map_errno(err, &format!("Failed to fstat {}", path.display())))?;
-        if !is_regular_mode(st.st_mode) {
+        if !is_regular_mode(mode_bits_u32(st.st_mode)) {
             return Err(ConfigError::PermissionDenied(format!(
                 "Refusing to read non-regular file {}",
                 path.display()
@@ -750,7 +762,7 @@ mod unix_io {
         {
             let mut temp_file = fs::File::from(owned_fd);
             temp_file.write_all(content)?;
-            fchmod(&temp_file, Mode::from_bits_truncate(mode))
+            fchmod(&temp_file, u32_to_mode(mode))
                 .map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
             #[cfg(test)]
             if take_unix_io_fault(UnixIoFault::FileSyncEio) {
@@ -820,17 +832,13 @@ mod unix_io {
                 ),
             )
         })?;
-        if !is_regular_mode(st.st_mode) {
+        if !is_regular_mode(mode_bits_u32(st.st_mode)) {
             return Err(ConfigError::PermissionDenied(format!(
                 "Refusing to update permissions on non-regular temporary file in {}",
                 context_dir.display()
             )));
         }
-        fchmod(
-            &fd,
-            Mode::from_bits_truncate(mode as nix::sys::stat::mode_t),
-        )
-        .map_err(|err| {
+        fchmod(&fd, u32_to_mode(mode)).map_err(|err| {
             map_errno(
                 err,
                 &format!(
@@ -1947,7 +1955,7 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
         for name in candidates {
             // Never follow symlinks and never remove non-regular entries.
             match fstatat(dir_fd, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
-                Ok(st) if unix_io::is_regular_mode(st.st_mode) => {
+                Ok(st) if unix_io::is_regular_mode(unix_io::mode_bits_u32(st.st_mode)) => {
                     if unlinkat(dir_fd, name.as_os_str(), UnlinkatFlags::NoRemoveDir).is_ok() {
                         count += 1;
                     }

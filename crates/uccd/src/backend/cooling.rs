@@ -2426,7 +2426,9 @@ impl LiveUccdBackend {
         };
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_tx_journal_blocked()
+            || !self.allows_runtime_mutation()
             || json_str.len() > 1024 * 1024
         {
             return false;
@@ -2454,6 +2456,12 @@ impl LiveUccdBackend {
         if self
             .update_settings_with_commit(
                 |s| {
+                    if self.is_tx_journal_blocked()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || !self.allows_runtime_mutation()
+                    {
+                        return None;
+                    }
                     let map = s.custom_fan_profiles.get_or_insert_with(HashMap::new);
                     if !map.contains_key(id) && map.len() >= MAX_CUSTOM_FAN_PROFILES {
                         warn!(
@@ -2494,6 +2502,7 @@ impl LiveUccdBackend {
             return false;
         }
 
+        let mut live_update_aborted = false;
         let should_tick = {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
@@ -2501,6 +2510,26 @@ impl LiveUccdBackend {
                 || self.is_tx_journal_blocked()
                 || !self.allows_runtime_mutation()
             {
+                let affects_active = {
+                    let active = self.read_rw(&self.active_profile);
+                    let key = active.fan.fan_profile.trim();
+                    key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name)
+                };
+                if affects_active {
+                    live_update_aborted = true;
+                    self.set_mode_reapply_pending(true);
+                    let _ = self
+                        .facade
+                        .state_store()
+                        .try_commit_transition_result(None, |st| {
+                            st.applied.mode_reapply_pending = true;
+                            if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                                *st.transition_status =
+                                    ucc_daemon_core::TransitionStatus::PartialDegraded;
+                            }
+                            Ok::<_, ()>(())
+                        });
+                }
                 false
             } else {
                 let lease_active = self.has_active_temp_fan_curves_lease();
@@ -2571,7 +2600,7 @@ impl LiveUccdBackend {
         if self.facade.needs_temp_fan_curves_reconcile() {
             self.notify_power_event();
         }
-        !self.is_tx_journal_blocked()
+        !live_update_aborted && !self.is_tx_journal_blocked()
     }
 
     pub(super) fn delete_custom_fan_profile_impl(&self, id: &str) -> bool {
@@ -2581,13 +2610,21 @@ impl LiveUccdBackend {
         };
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_tx_journal_blocked()
+            || !self.allows_runtime_mutation()
         {
             return false;
         }
         if self
             .update_settings_with_commit(
                 |s| {
+                    if self.is_tx_journal_blocked()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || !self.allows_runtime_mutation()
+                    {
+                        return None;
+                    }
                     s.custom_fan_profiles
                         .as_mut()
                         .and_then(|m| m.remove(id))

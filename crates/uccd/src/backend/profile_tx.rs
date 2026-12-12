@@ -4595,9 +4595,17 @@ impl LiveUccdBackend {
                 if self.expire_due_power_requests() {
                     self.notify_power_event();
                 }
-                if self.base_profile_id_for_current_power_state()
-                    != self.facade.state_store().load().desired.base_profile_id
-                {
+                let next_base = self.base_profile_id_for_current_power_state();
+                if next_base != self.facade.state_store().load().desired.base_profile_id {
+                    if self.facade.active_temp_profile_lease_target().is_some() {
+                        self.facade.state_store().commit_transition(|st| {
+                            st.desired.base_profile_id = next_base.clone();
+                            if let Some(live_lease) = self.facade.active_temp_profile_lease_target()
+                            {
+                                st.desired.active_profile_id = live_lease;
+                            }
+                        });
+                    }
                     *self.lock_mutex(&self.last_applied_profile_state) = None;
                 }
                 let revoked_leases = self.facade.revoke_temp_profile_leases_for_profile(

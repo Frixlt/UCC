@@ -172,6 +172,13 @@ where
             if err.kind() == ErrorKind::DisplayHelp || err.kind() == ErrorKind::DisplayVersion {
                 return format::write_stdout_str(&rendered).err().unwrap_or(0);
             }
+            if err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+                if json_requested {
+                    return format::err_json("No subcommand provided", true, 1);
+                }
+                let _ = format::write_stdout_str(&rendered);
+                return 1;
+            }
             return format::err_json(rendered.trim_end(), json_requested, 1);
         }
     };

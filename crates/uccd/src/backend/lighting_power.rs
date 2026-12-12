@@ -317,7 +317,10 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_mode_reapply_pending(&self, pending: bool) {
-        let prev = self.mode_reapply_pending.swap(pending, Ordering::SeqCst);
+        self.mode_reapply_pending.store(pending, Ordering::SeqCst);
+        let prev = self
+            .mode_reapply_notice_pending
+            .swap(pending, Ordering::SeqCst);
         if prev != pending {
             self.emit_signal(DbusSignalEvent::ModeReapplyPendingChanged { pending });
         }

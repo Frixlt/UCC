@@ -882,7 +882,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn consume_mode_reapply_pending(&self) -> bool {
-        let prev = self.mode_reapply_pending.swap(false, Ordering::SeqCst);
+        let prev = self
+            .mode_reapply_notice_pending
+            .swap(false, Ordering::SeqCst);
         if prev {
             self.emit_signal(DbusSignalEvent::ModeReapplyPendingChanged { pending: false });
         }
@@ -1628,12 +1630,22 @@ impl UccdBackend for LiveUccdBackend {
                             Some(())
                         })
                         .is_some();
-                    if updated
-                        && self.base_profile_id_for_current_power_state()
-                            != self.facade.state_store().load().desired.base_profile_id
-                    {
-                        *self.lock_mutex(&self.last_applied_profile_state) = None;
-                        self.notify_power_event();
+                    if updated {
+                        let next_base = self.base_profile_id_for_current_power_state();
+                        if next_base != self.facade.state_store().load().desired.base_profile_id {
+                            if self.facade.active_temp_profile_lease_target().is_some() {
+                                self.facade.state_store().commit_transition(|st| {
+                                    st.desired.base_profile_id = next_base.clone();
+                                    if let Some(live_lease) =
+                                        self.facade.active_temp_profile_lease_target()
+                                    {
+                                        st.desired.active_profile_id = live_lease;
+                                    }
+                                });
+                            }
+                            *self.lock_mutex(&self.last_applied_profile_state) = None;
+                            self.notify_power_event();
+                        }
                     }
                     return updated && !self.is_tx_journal_blocked();
                 }
@@ -1773,8 +1785,20 @@ impl UccdBackend for LiveUccdBackend {
                                     || k.as_str() == dec.profile_state.as_str()
                                     || k.as_str() == dec.effective.as_str())
                         });
-                        let base_changed = self.base_profile_id_for_current_power_state()
-                            != self.facade.state_store().load().desired.base_profile_id;
+                        let next_base = self.base_profile_id_for_current_power_state();
+                        let base_changed =
+                            next_base != self.facade.state_store().load().desired.base_profile_id;
+                        if base_changed && self.facade.active_temp_profile_lease_target().is_some()
+                        {
+                            self.facade.state_store().commit_transition(|st| {
+                                st.desired.base_profile_id = next_base.clone();
+                                if let Some(live_lease) =
+                                    self.facade.active_temp_profile_lease_target()
+                                {
+                                    st.desired.active_profile_id = live_lease;
+                                }
+                            });
+                        }
                         if cleared_active || base_changed {
                             *self.lock_mutex(&self.last_applied_profile_state) = None;
                             self.notify_power_event();

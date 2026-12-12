@@ -594,3 +594,16 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r4_r7_02_bare_cli_and_json_missing_subcommand_exit_cleanly() {
+    let code = ucc_cli::run_cli(vec![OsString::from("ucc-cli")]).await;
+    assert_eq!(code, 1, "bare ucc-cli should exit with code 1");
+
+    let code_json =
+        ucc_cli::run_cli(vec![OsString::from("ucc-cli"), OsString::from("--json")]).await;
+    assert_eq!(
+        code_json, 1,
+        "ucc-cli --json with no subcommand should exit with code 1"
+    );
+}
