@@ -407,6 +407,9 @@ jobs:
       - name: Clippy (MSRV)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cargo clippy --workspace --locked -- -D clippy::correctness
+      - name: Prefetch Phase 2/3 simulation workspace dependencies (MSRV)
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        run: cargo fetch --manifest-path tools/Cargo.toml --locked
       - name: Workspace tests (MSRV)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'

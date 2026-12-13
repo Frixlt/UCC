@@ -124,6 +124,7 @@ fn manager_save_with_gate_and_write_atomic_with_gate_commit_and_abort() {
     );
 }
 
+#[cfg(not(windows))]
 #[test]
 fn manager_user_config_path_falls_back_to_home_when_xdg_unset_or_relative() {
     let _guard = common::lock_env();
@@ -138,6 +139,36 @@ fn manager_user_config_path_falls_back_to_home_when_xdg_unset_or_relative() {
     assert!(
         resolved.starts_with(fake_home.join(".config")),
         "expected path under fake HOME/.config, got {}",
+        resolved.display()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn manager_user_config_path_falls_back_to_userprofile_when_appdata_relative() {
+    let _guard = common::lock_env();
+    let dir = TempDir::new().expect("tempdir");
+    let fake_profile = dir.path().join("profile_user");
+    fs::create_dir_all(
+        fake_profile
+            .join("AppData")
+            .join("Roaming")
+            .join("ucc-rusted"),
+    )
+    .expect("create fake AppData/Roaming/ucc-rusted");
+
+    let _appdata = common::EnvVarGuard::set("APPDATA", r"relative\appdata\path");
+    let _profile = common::EnvVarGuard::set("USERPROFILE", &fake_profile);
+
+    let resolved = user_config_path().expect("user_config_path should fall back to USERPROFILE");
+    assert!(
+        resolved.starts_with(
+            fake_profile
+                .join("AppData")
+                .join("Roaming")
+                .join("ucc-rusted")
+        ),
+        "expected path under fake USERPROFILE\\AppData\\Roaming\\ucc-rusted, got {}",
         resolved.display()
     );
 }
