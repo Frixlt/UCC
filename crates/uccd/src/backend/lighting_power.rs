@@ -78,9 +78,10 @@ pub fn lighting_transport_kind_for(
     }
 }
 
-fn build_native_hid_lighting_transport() -> UniwillHidTransport {
+fn build_native_hid_lighting_transport(sys_root: &Path) -> UniwillHidTransport {
     #[cfg(windows)]
     {
+        let _ = sys_root;
         let win_hid = Arc::new(ucc_lighting::WindowsHidTransport::new(Arc::new(
             ucc_lighting::LiveWinHidSysApi::new(),
         )));
@@ -88,7 +89,10 @@ fn build_native_hid_lighting_transport() -> UniwillHidTransport {
     }
     #[cfg(not(windows))]
     {
-        UniwillHidTransport::new(Arc::new(HidrawDeviceTransport::new()))
+        UniwillHidTransport::new(Arc::new(HidrawDeviceTransport::with_roots(
+            sys_root.join("sys/class/hidraw"),
+            sys_root.join("dev"),
+        )))
     }
 }
 
@@ -104,7 +108,7 @@ pub fn select_lighting_transport(
     sys_root: &Path,
 ) -> Arc<dyn LightingTransport> {
     match lighting_transport_kind_for(backend_kind, sysfs, sys_root) {
-        LightingTransportKind::Hidraw => Arc::new(build_native_hid_lighting_transport()),
+        LightingTransportKind::Hidraw => Arc::new(build_native_hid_lighting_transport(sys_root)),
         LightingTransportKind::Sysfs => Arc::new(SysfsLedTransport::default()),
     }
 }
@@ -119,7 +123,7 @@ pub fn select_lighting_transport_with_platform(
     if lighting_transport_kind_for(platform.kind(), sysfs, sys_root)
         == LightingTransportKind::Hidraw
     {
-        let transport = build_native_hid_lighting_transport();
+        let transport = build_native_hid_lighting_transport(sys_root);
         if matches!(
             platform.kind(),
             PlatformBackendKind::Uwcc | PlatformBackendKind::WindowsWmi
