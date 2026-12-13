@@ -1093,8 +1093,8 @@ impl SimExecutionPorts {
         };
 
         // External EC autonomous override yields CompensationConflict (0 compensating writes),
-        // including the ABA case where EC autonomously wrote the same value as `target_value`.
-        if slot.thermal_override_active && (was_absent || slot.value != *baseline_value) {
+        // including ABA cases where EC wrote either `target_value` or `baseline_value`.
+        if slot.thermal_override_active {
             return CasOutcome::Conflict {
                 observed: slot.value.clone(),
             };

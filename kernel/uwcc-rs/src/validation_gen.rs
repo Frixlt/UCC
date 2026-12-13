@@ -36,13 +36,13 @@ pub(crate) const fn is_valid_ec_read_addr_gen(addr: u16) -> bool {
 #[inline]
 pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {
     match addr {
-        0x0706 => true,          // [E5] Uniwill 0x1A CUSTOM_MODE latch
+        0x0706 => true, // [E5] Uniwill 0x1A CUSTOM_MODE latch
         0x0708..=0x0709 => true, // [E5] Uniwill 0x1A EC activation init registers
         0x0726..=0x0727 => true, // [E6] Custom power mode control (0x0726) and CUME enable (0x0727)
-        0x0741 => true,          // [E6] AP_OEM manual control latch
+        0x0741 => true, // [E6] AP_OEM manual control latch
         0x0743..=0x0746 => true, // [E6] cTGP and Dynamic Boost control registers (incl. DB_MAX_TGP)
         0x0748..=0x074B => true, // [E5] Lightbar AC control and RGB registers
-        0x074E => true,          // [E5] Fn Lock register (RMW BIT(4))
+        0x074E => true, // [E5] Fn Lock register (RMW BIT(4))
         0x0751 => true, // [E6] Manual fan boost (BIT(6), dead-man gated per F-14) and performance control (BIT(7,5,4) UFME/HIGH/TBME)
         0x0752 => true, // [E5] Performance profile control (excludes dangerous 0x0753 VRM limit)
         0x0767 => true, // [E5] USB sleep charging and WinLock trigger
@@ -62,8 +62,8 @@ pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {
         0x07E2..=0x07E5 => true, // [E5] Battery-mode lightbar control and RGB registers
         0x07E8 => true, // [E5] AC-replug shadow of CUME (RMW BIT(5))
         0x0F00..=0x0F5F => true, // [E6] RamFan 1.5 96-byte 16-point CPU/GPU curve tables and factory handshake
-        0x1804 => true,          // [E6] Legacy Uniwill CPU fan PWM duty register (IT5571 DCR2)
-        0x1809 => true,          // [E6] Legacy Uniwill GPU fan PWM duty register (IT5571 DCR7)
+        0x1804 => true, // [E6] Legacy Uniwill CPU fan PWM duty register (IT5571 DCR2)
+        0x1809 => true, // [E6] Legacy Uniwill GPU fan PWM duty register (IT5571 DCR7)
         _ => false,
     }
 }
@@ -103,10 +103,7 @@ pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {
 
 #[inline]
 pub(crate) const fn is_manual_fan_ec_addr_gen(addr: u16) -> bool {
-    matches!(
-        addr,
-        0x0751 | 0x0787 | 0x07C6 | 0x0F00..=0x0F5F | 0x1804 | 0x1809
-    )
+    matches!(addr, 0x0751 | 0x0787 | 0x07C6 | 0x0F00..=0x0F5F | 0x1804 | 0x1809)
 }
 
 #[inline]

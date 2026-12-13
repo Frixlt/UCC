@@ -3,14 +3,7 @@
 //!
 //! Shared between the `uwcc-rs` kernel module and host-side unit tests.
 
-#[cfg(test)]
-#[allow(clippy::duplicate_mod)]
-#[path = "validation_gen.rs"]
-mod validation_gen_imp;
-#[cfg(not(test))]
-use super::validation_gen as validation_gen_imp;
-
-pub(crate) use validation_gen_imp::{
+pub(crate) use super::validation_gen::{
     EC_READ_ADDR_MAX, EC_READ_ADDR_MIN, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_GEN_JUMP,
     UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_FAN_DUTY_MAX_RAW, UWCC_GPU_POWER_OP_BASE_TGP,
     UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_HB_CLAIM, UWCC_MUX_MODE_MAX, UWCC_MUX_MODE_MIN,
@@ -53,7 +46,7 @@ impl ValidationError {
 /// Returns `true` if `addr` is within the readable Uniwill EC register space.
 #[inline]
 pub(crate) const fn is_valid_ec_read_addr(addr: u16) -> bool {
-    validation_gen_imp::is_valid_ec_read_addr_gen(addr)
+    super::validation_gen::is_valid_ec_read_addr_gen(addr)
 }
 
 /// Compile-time O(1) lookup table for page `0x07xx` EC write masks, derived directly from SSOT.
@@ -62,8 +55,8 @@ const PAGE_07_WRITE_MASK: [u8; 256] = {
     let mut i = 0usize;
     while i < 256 {
         let addr = 0x0700 | (i as u16);
-        let mask = validation_gen_imp::ec_write_mask_gen(addr);
-        assert!((mask != 0) == validation_gen_imp::is_valid_ec_write_addr_gen(addr));
+        let mask = super::validation_gen::ec_write_mask_gen(addr);
+        assert!((mask != 0) == super::validation_gen::is_valid_ec_write_addr_gen(addr));
         table[i] = mask;
         i += 1;
     }
@@ -76,7 +69,7 @@ pub(crate) const fn is_valid_ec_write_addr(addr: u16) -> bool {
     if (addr & 0xFF00) == 0x0700 {
         PAGE_07_WRITE_MASK[(addr & 0x00FF) as usize] != 0
     } else {
-        validation_gen_imp::is_valid_ec_write_addr_gen(addr)
+        super::validation_gen::is_valid_ec_write_addr_gen(addr)
     }
 }
 
@@ -86,14 +79,14 @@ pub(crate) const fn ec_write_mask(addr: u16) -> u8 {
     if (addr & 0xFF00) == 0x0700 {
         PAGE_07_WRITE_MASK[(addr & 0x00FF) as usize]
     } else {
-        validation_gen_imp::ec_write_mask_gen(addr)
+        super::validation_gen::ec_write_mask_gen(addr)
     }
 }
 
 /// Returns the unconditional force-clear bitmask for `addr` (delegated to SSOT `validation_gen`).
 #[inline]
 pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {
-    validation_gen_imp::ec_write_clear_mask_gen(addr)
+    super::validation_gen::ec_write_clear_mask_gen(addr)
 }
 
 /// Pure RMW bit calculation mirroring `uwcc_acpi_ec_rmw()` in `acpi_shim.c`.
@@ -265,7 +258,7 @@ impl DeadmanError {
 #[allow(dead_code)]
 #[inline]
 pub(crate) const fn is_manual_fan_ec_addr(addr: u16) -> bool {
-    validation_gen_imp::is_manual_fan_ec_addr_gen(addr)
+    super::validation_gen::is_manual_fan_ec_addr_gen(addr)
 }
 
 /// Returns `true` if writing `val` to `addr` activates manual fan control
@@ -289,7 +282,7 @@ pub(crate) const fn is_manual_fan_write(addr: u16, val: u8) -> bool {
 #[allow(dead_code)]
 #[inline]
 pub(crate) const fn is_safe_fan_auto_write(addr: u16, val: u8) -> bool {
-    validation_gen_imp::is_safe_fan_auto_write_gen(addr, val)
+    super::validation_gen::is_safe_fan_auto_write_gen(addr, val)
 }
 
 /// Pure `no_std` state machine mirroring the hardened kernel dead-man switch in `acpi_shim.c`.

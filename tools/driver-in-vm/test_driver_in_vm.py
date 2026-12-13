@@ -1367,5 +1367,41 @@ class CausalVmRestoreTests(unittest.TestCase):
         self.assertEqual(deps, [])
 
 
+    def test_discover_elf_deps_rejects_traversal_and_directories(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            real_so = tmp_dir / "libok.so"
+            real_so.write_bytes(b"ELF")
+            traversal = f"{tmp_dir}/sub/../libok.so"
+            (tmp_dir / "sub").mkdir()
+            fake_res = unittest.mock.Mock(
+                returncode=0,
+                stdout=(
+                    f"\tlibbad.so => {traversal} (0x1)\n"
+                    f"\tlibdir.so => {tmp_dir} (0x2)\n"
+                    f"\tlibok.so => {real_so} (0x3)\n"
+                ),
+                stderr="",
+            )
+            with unittest.mock.patch.object(RUNNER.subprocess, "run", return_value=fake_res):
+                deps = RUNNER.discover_elf_deps(pathlib.Path("/bin/true"))
+            self.assertEqual(deps, [(real_so, str(real_so).lstrip("/"))])
+
+    def test_decompress_kernel_module_rejects_intermediate_dir_symlink(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp).resolve()
+            real_dir = tmp_path / "real"
+            real_dir.mkdir()
+            ko = real_dir / "wmi.ko"
+            ko.write_bytes(b"ELF_MOD")
+            link_dir = tmp_path / "link_dir"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaises(RuntimeError):
+                RUNNER.decompress_kernel_module(link_dir / "wmi.ko")
+
 if __name__ == "__main__":
     unittest.main()

@@ -579,17 +579,35 @@ impl AdversarialPlantEnvelope {
             }
             ActuatorChange::CpuPowerW(w) => {
                 self.cpu_power_w = w;
-                if let Some((ref mut nom_cpu, _)) = self.nominal_power_w {
+                if let Some((ref mut nom_cpu, nom_gpu)) = self.nominal_power_w {
                     *nom_cpu = w;
+                    if self.gpu_power_w.to_bits() == nom_gpu.to_bits() {
+                        self.nominal_power_w = None;
+                        self.active_profiles.remove("sudden_load_step");
+                    } else if let Some(AdversarialProfile::SuddenLoadStep { cpu_power_w, .. }) =
+                        self.active_profiles.get_mut("sudden_load_step")
+                    {
+                        *cpu_power_w = w;
+                    }
+                } else {
+                    self.active_profiles.remove("sudden_load_step");
                 }
-                self.active_profiles.remove("sudden_load_step");
             }
             ActuatorChange::GpuPowerW(w) => {
                 self.gpu_power_w = w;
-                if let Some((_, ref mut nom_gpu)) = self.nominal_power_w {
+                if let Some((nom_cpu, ref mut nom_gpu)) = self.nominal_power_w {
                     *nom_gpu = w;
+                    if self.cpu_power_w.to_bits() == nom_cpu.to_bits() {
+                        self.nominal_power_w = None;
+                        self.active_profiles.remove("sudden_load_step");
+                    } else if let Some(AdversarialProfile::SuddenLoadStep { gpu_power_w, .. }) =
+                        self.active_profiles.get_mut("sudden_load_step")
+                    {
+                        *gpu_power_w = w;
+                    }
+                } else {
+                    self.active_profiles.remove("sudden_load_step");
                 }
-                self.active_profiles.remove("sudden_load_step");
             }
             ActuatorChange::AmbientTempC(t) => {
                 self.ambient_temp_c = t;
@@ -2123,5 +2141,48 @@ mod tests {
             "post-step magnitude h*d1_inf in rounding floor must prevent false-safe: {report:?}"
         );
         assert!(report.thermal_margin_s <= 1e-6);
+    }
+
+    #[test]
+    fn sudden_load_step_single_and_dual_channel_overrides() {
+        let mut plant = AdversarialPlantEnvelope::default();
+        let orig_cpu = plant.cpu_power_w;
+        let orig_gpu = plant.gpu_power_w;
+        plant.apply_change(&ActuatorChange::ApplyProfile(
+            AdversarialProfile::SuddenLoadStep {
+                cpu_power_w: 95.0,
+                gpu_power_w: 110.0,
+            },
+        ));
+        assert!(plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, Some((orig_cpu, orig_gpu)));
+
+        // Overriding only CPU keeps sudden_load_step active for GPU.
+        plant.apply_change(&ActuatorChange::CpuPowerW(45.0));
+        assert!(plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, Some((45.0, orig_gpu)));
+        assert_eq!(plant.cpu_power_w, 45.0);
+        assert_eq!(plant.gpu_power_w, 110.0);
+
+        // Resetting restores GPU to orig_gpu while preserving overridden CPU power.
+        plant.reset_profiles();
+        assert!(!plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, None);
+        assert_eq!(plant.cpu_power_w, 45.0);
+        assert_eq!(plant.gpu_power_w, orig_gpu);
+
+        // Overriding both channels clears both nominal_power_w and sudden_load_step.
+        plant.apply_change(&ActuatorChange::ApplyProfile(
+            AdversarialProfile::SuddenLoadStep {
+                cpu_power_w: 95.0,
+                gpu_power_w: 110.0,
+            },
+        ));
+        plant.apply_change(&ActuatorChange::CpuPowerW(50.0));
+        plant.apply_change(&ActuatorChange::GpuPowerW(60.0));
+        assert!(!plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, None);
+        assert_eq!(plant.cpu_power_w, 50.0);
+        assert_eq!(plant.gpu_power_w, 60.0);
     }
 }

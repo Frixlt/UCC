@@ -421,6 +421,18 @@ impl ProfileTxController {
         }
 
         if !need_compensation {
+            let has_durability_unknown = diagnostics
+                .iter()
+                .any(|d| matches!(d, TxDiagnostic::OutcomeUnknown { .. }));
+            let fan_mode_durability_unknown = diagnostics.iter().any(|d| {
+                matches!(
+                    d,
+                    TxDiagnostic::OutcomeUnknown {
+                        resource: ResourceKey::FanMode,
+                        ..
+                    }
+                )
+            });
             for entry in &entries {
                 if let Some(slot) = self.state.desired_state.get_mut(&entry.resource) {
                     if *slot != entry.target_value {
@@ -436,23 +448,28 @@ impl ProfileTxController {
                         ThermalSafetyState::Unknown
                     } else if ports.hardware.deadman_tripped {
                         ThermalSafetyState::FailsafeVerified
+                    } else if fan_mode_durability_unknown {
+                        ThermalSafetyState::Unknown
                     } else {
-                        match &entry.target_value {
-                            ResourceValue::Text(mode) if mode == "auto" => {
-                                ThermalSafetyState::AutoVerified
+                        match ports.read_resource(&ResourceKey::FanMode) {
+                            Some(live) if live.thermal_override_active => {
+                                ThermalSafetyState::Unknown
                             }
-                            ResourceValue::Text(mode) if mode == "manual" => {
-                                ThermalSafetyState::ManualArmed
-                            }
+                            Some(live) if live.value == entry.target_value => match &live.value {
+                                ResourceValue::Text(mode) if mode == "auto" => {
+                                    ThermalSafetyState::AutoVerified
+                                }
+                                ResourceValue::Text(mode) if mode == "manual" => {
+                                    ThermalSafetyState::ManualArmed
+                                }
+                                _ => ThermalSafetyState::Unknown,
+                            },
                             _ => ThermalSafetyState::Unknown,
                         }
                     };
                 }
                 self.state.drifted_resources.remove(&entry.resource);
             }
-            let has_durability_unknown = diagnostics
-                .iter()
-                .any(|d| matches!(d, TxDiagnostic::OutcomeUnknown { .. }));
             if has_durability_unknown {
                 for d in &diagnostics {
                     if let TxDiagnostic::OutcomeUnknown { resource, .. } = d {
@@ -818,9 +835,10 @@ impl ProfileTxController {
             self.state.desired_state.insert(key, val);
         }
         for (key, slot) in &mut ports.hardware.resources {
-            if matches!(key, ResourceKey::FanDuty(_)) {
-                slot.thermal_override_active = false;
-            }
+            slot.thermal_override_active = false;
+            self.state
+                .desired_state
+                .insert(key.clone(), slot.value.clone());
         }
 
         self.state.drifted_resources.clear();
@@ -1102,5 +1120,154 @@ impl FanSafetyController {
             ownership: ports.execution.ownership,
             thermal_state: controller.state.thermal_state,
         }
+    }
+}
+
+#[cfg(test)]
+mod w21_regression_tests {
+    use super::*;
+    use crate::clock::{AwakeInstant, OpDeadline, SimClock};
+    use crate::fault::{FaultEngine, FaultKind, FaultPoint};
+    use crate::ports::AuthToken;
+
+    fn test_auth() -> AuthToken {
+        AuthToken {
+            principal: "test".to_owned(),
+            owner_generation: 1,
+            authorized: true,
+        }
+    }
+
+    fn test_clock() -> SimClock {
+        SimClock::new([1u8; 16], 1_000_000, 1_000_000, 1_700_000_000_000_000_000)
+    }
+
+    fn test_deadline() -> OpDeadline {
+        OpDeadline::Awake(AwakeInstant(10_000_000_000))
+    }
+
+    #[test]
+    fn ec_override_to_baseline_still_triggers_compensation_conflict() {
+        let mut ports = SimExecutionPorts::default();
+        let mut ctrl = ProfileTxController::new();
+        let clock = test_clock();
+        let auth = test_auth();
+        let mut faults = FaultEngine::default();
+
+        ports.hardware.resources.insert(
+            ResourceKey::CpuTdp(0),
+            crate::ports::ResourceSlot {
+                value: ResourceValue::Int(45),
+                rev: 1,
+                last_origin: WriteOrigin::SafeReset,
+                cas_supported: true,
+                thermal_override_active: false,
+            },
+        );
+        faults.add_rule(
+            Some(ResourceKey::CpuTdp(0).canonical_label().into_owned()),
+            FaultPoint::AfterAckBeforeDurability,
+            FaultKind::EcThermalOverride { override_value: 45 },
+            Some(1),
+        );
+        faults.add_rule(
+            Some(ResourceKey::FanMode.canonical_label().into_owned()),
+            FaultPoint::BeforeStart,
+            FaultKind::Enospc,
+            Some(1),
+        );
+
+        let steps = vec![
+            ProfileTxStep {
+                resource: ResourceKey::CpuTdp(0),
+                target_value: ResourceValue::Int(65),
+            },
+            ProfileTxStep {
+                resource: ResourceKey::FanMode,
+                target_value: ResourceValue::Text("manual".to_owned()),
+            },
+        ];
+        let report = ctrl.execute_tx(
+            &steps,
+            &auth,
+            test_deadline(),
+            &mut ports,
+            &clock,
+            &mut faults,
+        );
+        assert_ne!(report.outcome, TxOutcome::RolledBack);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| matches!(d, TxDiagnostic::CompensationConflict { .. })),
+            "expected CompensationConflict diagnostic, got {:?}",
+            report.diagnostics
+        );
+        assert!(matches!(
+            ctrl.state.health,
+            ControllerHealth::Degraded {
+                has_compensation_conflict: true,
+                ..
+            }
+        ));
+        assert!(
+            ports
+                .read_resource(&ResourceKey::CpuTdp(0))
+                .is_some_and(|s| s.thermal_override_active),
+            "thermal_override_active must remain set until explicit degraded exit"
+        );
+    }
+
+    #[test]
+    fn commit_after_ack_ec_override_on_fan_mode_marks_thermal_state_unknown() {
+        let mut ports = SimExecutionPorts::default();
+        let mut ctrl = ProfileTxController::new();
+        let clock = test_clock();
+        let auth = test_auth();
+        let mut faults = FaultEngine::default();
+
+        faults.add_rule(
+            Some(ResourceKey::FanMode.canonical_label().into_owned()),
+            FaultPoint::AfterAckBeforeDurability,
+            FaultKind::EcThermalOverride { override_value: 1 },
+            Some(1),
+        );
+        let steps = vec![ProfileTxStep {
+            resource: ResourceKey::FanMode,
+            target_value: ResourceValue::Text("manual".to_owned()),
+        }];
+        let _report = ctrl.execute_tx(
+            &steps,
+            &auth,
+            test_deadline(),
+            &mut ports,
+            &clock,
+            &mut faults,
+        );
+        assert_eq!(ctrl.state.thermal_state, ThermalSafetyState::Unknown);
+    }
+
+    #[test]
+    fn exit_degraded_abort_safe_auto_clears_non_fan_overrides_and_resyncs_desired() {
+        let mut ports = SimExecutionPorts::default();
+        let mut ctrl = ProfileTxController::new();
+        ctrl.state
+            .desired_state
+            .insert(ResourceKey::CpuTdp(0), ResourceValue::Int(65));
+        ports.inject_ec_autonomous_write(&ResourceKey::CpuTdp(0), ResourceValue::Int(30));
+        ctrl.state.health = ControllerHealth::Degraded {
+            has_compensation_conflict: true,
+            mode_reapply_pending: false,
+        };
+
+        let health = ctrl.exit_degraded_abort_safe_auto(&mut ports, false);
+        assert_eq!(health, ControllerHealth::Healthy);
+        let slot = ports.read_resource(&ResourceKey::CpuTdp(0)).unwrap();
+        assert!(!slot.thermal_override_active);
+        assert_eq!(
+            ctrl.state.desired_state.get(&ResourceKey::CpuTdp(0)),
+            Some(&ResourceValue::Int(30))
+        );
     }
 }

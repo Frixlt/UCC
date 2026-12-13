@@ -642,8 +642,13 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         out.push((FsmAction::TxRollbackFailed, n));
     }
 
-    // 12c. TxRollbackSuperseded (newer host tx superseded resource rev -> terminal Superseded)
-    if s.tx == TxPhase::RollingBack && s.owner_gen > 0 {
+    // 12c. TxRollbackSuperseded (newer host tx superseded resource rev -> terminal Superseded;
+    //      WriteState::can_transition_to permits Superseded from ConfirmedApplied or OutcomeUnknown)
+    if s.lifecycle == LifecyclePhase::Running
+        && matches!(s.tx, TxPhase::Applied | TxPhase::OutcomeUnknown)
+        && s.owner_gen > 0
+        && s.write_state.can_transition_to(CoreWriteState::Superseded)
+    {
         let mut n = s;
         n.tx = TxPhase::OutcomeUnknown;
         n.write_state = CoreWriteState::Superseded;

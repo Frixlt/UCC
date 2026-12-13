@@ -98,10 +98,14 @@ static int read_full(int fd, void *buf, size_t len)
 	return 0;
 }
 
-static void waitpid_retry(pid_t pid, int *status)
+static int waitpid_retry(pid_t pid, int *status)
 {
-	while (waitpid(pid, status, 0) < 0 && errno == EINTR)
-		;
+	while (waitpid(pid, status, 0) < 0) {
+		if (errno == EINTR)
+			continue;
+		return -errno;
+	}
+	return 0;
 }
 
 static int read_sysfs_str(const char *path, char *buf, size_t len)
@@ -824,7 +828,11 @@ static void test_deadman_sigkill_restore(void)
 	}
 
 	kill(pid, SIGKILL);
-	waitpid_retry(pid, &status);
+	if (waitpid_retry(pid, &status) != 0) {
+		close(obs_fd);
+		record_result("deadman_sigkill_restore", 0, "waitpid failed after SIGKILL");
+		return;
+	}
 	msleep(250);
 
 	if (ec_read_u8(obs_fd, 0x07C6, &v_c6) != 0 || (v_c6 & 0x07U) != 0U ||
@@ -1044,7 +1052,7 @@ static void test_deadman_foreign_tgid_rejected(void)
 	int fd = -1;
 	uint64_t tok = 0;
 	pid_t pid;
-	int status = 0;
+	int status = -1;
 	char detail[256] = {0};
 
 	fd = open(UWCC_DEVICE_PATH, O_RDWR);
@@ -1093,8 +1101,7 @@ static void test_deadman_foreign_tgid_rejected(void)
 		_exit(0);
 	}
 
-	waitpid_retry(pid, &status);
-	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+	if (waitpid_retry(pid, &status) != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
 		close(fd);
 		snprintf(detail, sizeof(detail),
 			 "child foreign-TGID negative check failed (status=0x%x exit=%d)",

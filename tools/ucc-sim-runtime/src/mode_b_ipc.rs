@@ -608,7 +608,7 @@ fn handle_ipc_connection(
                         schema_version: CONTRACT_VERSION,
                         idempotency_key: Some(idem_key),
                         expected_revision: None,
-                        deadline_ms: Some(5_000),
+                        deadline_ms: None,
                         payload,
                         lease: Some(LeaseSpec {
                             scope: LeaseScope::SessionBound,
@@ -709,7 +709,7 @@ fn handle_ipc_connection(
                 schema_version: CONTRACT_VERSION,
                 idempotency_key: Some(format!("post-revoke-{worker_id}-{worker_pid}")),
                 expected_revision: None,
-                deadline_ms: Some(5_000),
+                deadline_ms: None,
                 payload: post_payload,
                 lease: Some(LeaseSpec {
                     scope: LeaseScope::SessionBound,

@@ -90,7 +90,16 @@ def _open_regular_file_nonblock(
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     if nofollow and hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(str(path), flags)
+    if nofollow:
+        if not path.name or path.name in (".", ".."):
+            raise RuntimeError(f"invalid {label} path: {path}")
+        parent_fd = _open_parent_dir_nofollow(path.parent, create_missing=False)
+        try:
+            fd = os.open(path.name, flags, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+    else:
+        fd = os.open(str(path), flags)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -208,9 +217,13 @@ def discover_elf_deps(binary: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
                 paths_to_add.append(tokens[0])
         for path_part in paths_to_add:
             p = pathlib.Path(path_part)
-            if not p.is_absolute() or not p.exists():
+            if not p.is_absolute() or not p.is_file():
+                continue
+            if ".." in pathlib.PurePosixPath(path_part).parts:
                 continue
             guest_path = path_part.lstrip("/")
+            if not guest_path:
+                continue
             if guest_path not in seen_targets:
                 seen_targets.add(guest_path)
                 deps.append((p, guest_path))
@@ -290,9 +303,14 @@ def build_guest_initramfs(
         shutil.copy2(wmi_ko, rootfs / "lib" / "modules" / "wmi.ko")
     shutil.copy2(uwcc_ko, rootfs / "lib" / "modules" / "uwcc_rs.ko")
 
+    rootfs_real = rootfs.resolve()
     for bin_path in (guest_probe, busybox, mount_bin, kmod_bin):
         for src_lib, rel_dst in discover_elf_deps(bin_path):
-            dst = rootfs / rel_dst
+            if ".." in pathlib.PurePosixPath(rel_dst).parts:
+                raise RuntimeError(f"refusing unsafe initramfs dependency path: {rel_dst}")
+            dst = (rootfs / rel_dst).resolve()
+            if not dst.is_relative_to(rootfs_real):
+                raise RuntimeError(f"initramfs dependency escapes rootfs: {rel_dst}")
             if not dst.exists():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_lib, dst)
@@ -1229,11 +1247,11 @@ def _assert_no_symlink_components(path: pathlib.Path) -> None:
                 raise RuntimeError(f"refusing to write report through symlink path component: {cur}")
 
 
-def _open_parent_dir_nofollow(parent: pathlib.Path) -> int:
+def _open_parent_dir_nofollow(parent: pathlib.Path, *, create_missing: bool = True) -> int:
     abs_parent = pathlib.Path(os.path.abspath(str(parent)))
     parts = abs_parent.parts
     if not parts:
-        raise RuntimeError(f"invalid report parent directory: {parent}")
+        raise RuntimeError(f"invalid parent directory: {parent}")
     dir_flags = os.O_RDONLY
     if hasattr(os, "O_DIRECTORY"):
         dir_flags |= os.O_DIRECTORY
@@ -1248,6 +1266,8 @@ def _open_parent_dir_nofollow(parent: pathlib.Path) -> int:
                 try:
                     next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
                 except FileNotFoundError:
+                    if not create_missing:
+                        raise
                     try:
                         os.mkdir(part, 0o755, dir_fd=cur_fd)
                     except FileExistsError:
@@ -1256,7 +1276,7 @@ def _open_parent_dir_nofollow(parent: pathlib.Path) -> int:
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise RuntimeError(
-                        f"refusing to write report through symlink path component: {part}"
+                        f"refusing to traverse symlink path component: {part}"
                     ) from exc
                 raise
             old_fd = cur_fd
@@ -1361,7 +1381,7 @@ def resolve_wmi_module_path(
                     if name in ("wmi.ko", "wmi.ko.zst", "wmi.ko.xz", "wmi.ko.gz"):
                         cand = root / mod_rel
                         if _contained_file(cand, root_real):
-                            return cand
+                            return cand.resolve()
             except OSError:
                 pass
     # 2. Fallback to well-known platform/wmi and platform/x86 paths with all compression suffixes.
@@ -1378,7 +1398,7 @@ def resolve_wmi_module_path(
         raise FileNotFoundError(f"no module roots provided for kernel {kver}")
     for p, root_real in candidates:
         if _contained_file(p, root_real):
-            return p
+            return p.resolve()
     raise FileNotFoundError(f"contained wmi kernel module not found for kernel {kver}")
 
 
