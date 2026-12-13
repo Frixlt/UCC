@@ -6,17 +6,23 @@
 //! deterministic sorted-key canonical JSON encoding and bit-exact SHA-256 across runs.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::controller::ControllerState;
 use crate::fault::FaultState;
-use crate::math::{digest_to_hex, DetRng, Sha256Hasher};
+use crate::math::{canonicalize_f64, digest_to_hex, DetRng, Sha256Hasher};
 use crate::plant::{AdversarialPlantEnvelope, PLANT_SNAPSHOT_RESOURCE_KEY};
 use crate::ports::{ExecutionState, HardwareState, PersistenceState, ResourceKey};
 use crate::scheduler::SchedulerState;
 use crate::solver::Verdict;
 use crate::trace::BlackBoxRingBuffer;
+
+fn legacy_plant_resource_key() -> &'static ResourceKey {
+    static KEY: OnceLock<ResourceKey> = OnceLock::new();
+    KEY.get_or_init(|| ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()))
+}
 
 /// Legacy partial snapshot schema version supported strictly for read-only inspection / migration.
 pub const WORLD_SNAPSHOT_LEGACY_SCHEMA_VERSION: u32 = 1;
@@ -141,7 +147,7 @@ impl WorldSnapshot {
         if self
             .hardware_state
             .resources
-            .contains_key(&ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()))
+            .contains_key(legacy_plant_resource_key())
         {
             return Err(format!(
                 "v{WORLD_SNAPSHOT_SCHEMA_VERSION} WorldSnapshot must not carry legacy embedded resource key {PLANT_SNAPSHOT_RESOURCE_KEY}"
@@ -248,15 +254,22 @@ impl WorldSnapshot {
                 ));
             }
             let valid = match profile {
-                crate::plant::AdversarialProfile::Nominal
-                | crate::plant::AdversarialProfile::FanStuckZero
-                | crate::plant::AdversarialProfile::PumpFailure => true,
+                crate::plant::AdversarialProfile::Nominal => false,
+                crate::plant::AdversarialProfile::FanStuckZero => plant.fan_stuck_zero,
+                crate::plant::AdversarialProfile::PumpFailure => plant.pump_failed,
                 crate::plant::AdversarialProfile::WorstCaseAmbient { ambient_temp_c } => {
                     ambient_temp_c.is_finite()
+                        && canonicalize_f64(*ambient_temp_c).to_bits()
+                            == canonicalize_f64(plant.ambient_temp_c).to_bits()
                 }
                 crate::plant::AdversarialProfile::DustCloggedHeatsink {
                     resistance_multiplier,
-                } => resistance_multiplier.is_finite() && *resistance_multiplier >= 1.0,
+                } => {
+                    resistance_multiplier.is_finite()
+                        && *resistance_multiplier >= 1.0
+                        && canonicalize_f64(*resistance_multiplier).to_bits()
+                            == canonicalize_f64(plant.dust_resistance_multiplier).to_bits()
+                }
                 crate::plant::AdversarialProfile::SuddenLoadStep {
                     cpu_power_w,
                     gpu_power_w,
@@ -265,6 +278,10 @@ impl WorldSnapshot {
                         && *cpu_power_w >= 0.0
                         && gpu_power_w.is_finite()
                         && *gpu_power_w >= 0.0
+                        && canonicalize_f64(*cpu_power_w).to_bits()
+                            == canonicalize_f64(plant.cpu_power_w).to_bits()
+                        && canonicalize_f64(*gpu_power_w).to_bits()
+                            == canonicalize_f64(plant.gpu_power_w).to_bits()
                 }
             };
             if !valid {
@@ -323,7 +340,7 @@ impl WorldSnapshot {
                 let has_legacy_plant = snap
                     .hardware_state
                     .resources
-                    .contains_key(&ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()));
+                    .contains_key(legacy_plant_resource_key());
                 if snap.plant_state.is_none() && !has_legacy_plant {
                     missing.push("plant_state".to_owned());
                 } else if snap.plant_state.is_none() {
@@ -359,5 +376,47 @@ impl WorldSnapshot {
             .map_err(|e| format!("WorldSnapshot deserialization failed: {e}"))?;
         snap.validate_complete()?;
         Ok(snap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::plant::AdversarialProfile;
+    use crate::runtime::SimRuntime;
+
+    #[test]
+    fn validate_complete_rejects_nominal_and_desynced_active_profiles() {
+        let rt = SimRuntime::new(17, "snapshot-test");
+        let mut snap_nominal = rt.snapshot();
+        snap_nominal
+            .plant_state
+            .as_mut()
+            .expect("plant_state")
+            .active_profiles
+            .insert("nominal".to_owned(), AdversarialProfile::Nominal);
+        assert!(snap_nominal.validate_complete().is_err());
+
+        let mut snap_fan_desync = rt.snapshot();
+        let plant = snap_fan_desync.plant_state.as_mut().expect("plant_state");
+        plant.fan_stuck_zero = false;
+        plant.active_profiles.insert(
+            "fan_stuck_zero".to_owned(),
+            AdversarialProfile::FanStuckZero,
+        );
+        assert!(snap_fan_desync.validate_complete().is_err());
+
+        let mut snap_ambient_desync = rt.snapshot();
+        let plant = snap_ambient_desync
+            .plant_state
+            .as_mut()
+            .expect("plant_state");
+        plant.ambient_temp_c = 25.0;
+        plant.active_profiles.insert(
+            "worst_case_ambient".to_owned(),
+            AdversarialProfile::WorstCaseAmbient {
+                ambient_temp_c: 45.0,
+            },
+        );
+        assert!(snap_ambient_desync.validate_complete().is_err());
     }
 }

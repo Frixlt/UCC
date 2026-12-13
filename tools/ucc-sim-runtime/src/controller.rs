@@ -16,9 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::clock::{OpDeadline, SimClock};
 use crate::fault::FaultEngine;
 use crate::ports::{
-    AuthToken, CancelOutcome, CasOutcome, CommandPort, EffectCommand, ExecutionOutcome,
-    LifecycleState, OwnershipState, PersistOutcome, ResourceKey, ResourceValue, SimExecutionPorts,
-    WriteOrigin,
+    AuthToken, CancelOutcome, CasOutcome, CommandPort, ExecutionOutcome, LifecycleState,
+    OwnershipState, PersistOutcome, ResourceKey, ResourceValue, SimExecutionPorts, WriteOrigin,
 };
 
 /// Closed 11-state `WriteState` FSM (Master Plan §2.1 / Contract C04).
@@ -310,32 +309,56 @@ impl ProfileTxController {
         }
 
         // Reject duplicate ResourceKey within the same transaction up front (R6-P2-3 / R6-R2-P2-3).
-        {
-            let mut seen_keys = std::collections::BTreeSet::new();
-            for step in steps {
-                if !seen_keys.insert(&step.resource) {
-                    self.state.last_tx_entries.clear();
-                    self.state.last_tx_outcome = Some(TxOutcome::Rejected);
-                    return ProfileTxReport {
-                        tx_id,
-                        outcome: TxOutcome::Rejected,
-                        entries: Vec::new(),
-                        diagnostics: vec![TxDiagnostic::DispatchRejected {
-                            resource: step.resource.clone(),
-                            reason: "duplicate resource key in profile transaction".to_owned(),
-                        }],
-                    };
+        if steps.len() >= 2 {
+            let dup_resource = if steps.len() <= 8 {
+                let mut found = None;
+                'dup_scan: for i in 1..steps.len() {
+                    for j in 0..i {
+                        if steps[i].resource == steps[j].resource {
+                            found = Some(&steps[i].resource);
+                            break 'dup_scan;
+                        }
+                    }
                 }
+                found
+            } else {
+                let mut seen_keys = std::collections::BTreeSet::new();
+                steps.iter().find_map(|step| {
+                    if !seen_keys.insert(&step.resource) {
+                        Some(&step.resource)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(dup) = dup_resource {
+                self.state.last_tx_entries.clear();
+                self.state.last_tx_outcome = Some(TxOutcome::Rejected);
+                return ProfileTxReport {
+                    tx_id,
+                    outcome: TxOutcome::Rejected,
+                    entries: Vec::new(),
+                    diagnostics: vec![TxDiagnostic::DispatchRejected {
+                        resource: dup.clone(),
+                        reason: "duplicate resource key in profile transaction".to_owned(),
+                    }],
+                };
             }
         }
 
+        let mut was_absent = [0u64; 16];
         let mut entries: Vec<JournalEntry> = steps
             .iter()
-            .map(|step| {
-                let (baseline_value, expected_resource_rev) = ports
-                    .read_resource(&step.resource)
-                    .map(|s| (s.value.clone(), s.rev))
-                    .unwrap_or((ResourceValue::Int(0), 0));
+            .enumerate()
+            .map(|(idx, step)| {
+                let (baseline_value, expected_resource_rev) =
+                    match ports.read_resource(&step.resource) {
+                        Some(s) => (s.value.clone(), s.rev),
+                        None => {
+                            was_absent[idx >> 6] |= 1u64 << (idx & 63);
+                            (ResourceValue::Int(0), 0)
+                        }
+                    };
                 JournalEntry {
                     op_id: 0,
                     resource: step.resource.clone(),
@@ -351,32 +374,32 @@ impl ProfileTxController {
         let mut need_compensation = false;
 
         for entry in &mut entries {
-            let cmd = EffectCommand {
+            let (exec_outcome, persist_outcome) = match ports.dispatch_and_execute(
                 tx_id,
-                resource: entry.resource.clone(),
-                target_value: entry.target_value.clone(),
+                &entry.resource,
+                &entry.target_value,
                 deadline,
-                origin: WriteOrigin::Normal(tx_id),
-                lane: "profile".to_owned(),
+                WriteOrigin::Normal(tx_id),
+                "profile",
+                auth,
+                clock,
+                faults,
+            ) {
+                Ok((receipt, exec_outcome, persist_outcome)) => {
+                    entry.op_id = receipt.op_id;
+                    entry.state = WriteState::Dispatched;
+                    (exec_outcome, persist_outcome)
+                }
+                Err(reject) => {
+                    entry.state = WriteState::ConfirmedNotApplied;
+                    diagnostics.push(TxDiagnostic::DispatchRejected {
+                        resource: entry.resource.clone(),
+                        reason: format!("dispatch rejected: {reject}"),
+                    });
+                    need_compensation = true;
+                    break;
+                }
             };
-
-            let (exec_outcome, persist_outcome) =
-                match ports.dispatch_and_execute(cmd, auth, clock, faults) {
-                    Ok((receipt, exec_outcome, persist_outcome)) => {
-                        entry.op_id = receipt.op_id;
-                        entry.state = WriteState::Dispatched;
-                        (exec_outcome, persist_outcome)
-                    }
-                    Err(reject) => {
-                        entry.state = WriteState::ConfirmedNotApplied;
-                        diagnostics.push(TxDiagnostic::DispatchRejected {
-                            resource: entry.resource.clone(),
-                            reason: format!("dispatch rejected: {reject}"),
-                        });
-                        need_compensation = true;
-                        break;
-                    }
-                };
             match exec_outcome {
                 ExecutionOutcome::ConfirmedApplied { new_rev } => {
                     entry.state = WriteState::ConfirmedApplied;
@@ -413,6 +436,18 @@ impl ProfileTxController {
         }
 
         if !need_compensation {
+            let has_durability_unknown = diagnostics
+                .iter()
+                .any(|d| matches!(d, TxDiagnostic::OutcomeUnknown { .. }));
+            let fan_mode_durability_unknown = diagnostics.iter().any(|d| {
+                matches!(
+                    d,
+                    TxDiagnostic::OutcomeUnknown {
+                        resource: ResourceKey::FanMode,
+                        ..
+                    }
+                )
+            });
             for entry in &entries {
                 if let Some(slot) = self.state.desired_state.get_mut(&entry.resource) {
                     if *slot != entry.target_value {
@@ -423,11 +458,33 @@ impl ProfileTxController {
                         .desired_state
                         .insert(entry.resource.clone(), entry.target_value.clone());
                 }
+                if entry.resource == ResourceKey::FanMode {
+                    self.state.thermal_state = if self.state.health == ControllerHealth::Poisoned {
+                        ThermalSafetyState::Unknown
+                    } else if ports.hardware.deadman_tripped {
+                        ThermalSafetyState::FailsafeVerified
+                    } else if fan_mode_durability_unknown {
+                        ThermalSafetyState::Unknown
+                    } else {
+                        match ports.read_resource(&ResourceKey::FanMode) {
+                            Some(live) if live.thermal_override_active => {
+                                ThermalSafetyState::Unknown
+                            }
+                            Some(live) if live.value == entry.target_value => match &live.value {
+                                ResourceValue::Text(mode) if mode == "auto" => {
+                                    ThermalSafetyState::AutoVerified
+                                }
+                                ResourceValue::Text(mode) if mode == "manual" => {
+                                    ThermalSafetyState::ManualArmed
+                                }
+                                _ => ThermalSafetyState::Unknown,
+                            },
+                            _ => ThermalSafetyState::Unknown,
+                        }
+                    };
+                }
                 self.state.drifted_resources.remove(&entry.resource);
             }
-            let has_durability_unknown = diagnostics
-                .iter()
-                .any(|d| matches!(d, TxDiagnostic::OutcomeUnknown { .. }));
             if has_durability_unknown {
                 for d in &diagnostics {
                     if let TxDiagnostic::OutcomeUnknown { resource, .. } = d {
@@ -440,12 +497,6 @@ impl ProfileTxController {
             // Never clear Poisoned, an unresolved Degraded compensation conflict, or
             // mode_reapply_pending unless all drifted_resources and tracked desired_state keys
             // are covered by this transaction (R6-P2-2 / R6-R2-P2-2).
-            let covers_all_desired = self.state.drifted_resources.is_empty()
-                && self
-                    .state
-                    .desired_state
-                    .keys()
-                    .all(|k| entries.iter().any(|e| &e.resource == k));
             match &self.state.health {
                 ControllerHealth::Poisoned => {}
                 ControllerHealth::Degraded {
@@ -466,7 +517,17 @@ impl ProfileTxController {
                 ControllerHealth::Degraded {
                     mode_reapply_pending: true,
                     ..
-                } if !covers_all_desired => {}
+                } => {
+                    let covers_all_desired = self.state.drifted_resources.is_empty()
+                        && self
+                            .state
+                            .desired_state
+                            .keys()
+                            .all(|k| entries.iter().any(|e| &e.resource == k));
+                    if covers_all_desired && !entries.is_empty() {
+                        self.state.health = ControllerHealth::Healthy;
+                    }
+                }
                 _ => {
                     if !entries.is_empty() {
                         self.state.health = ControllerHealth::Healthy;
@@ -524,12 +585,13 @@ impl ProfileTxController {
             }
             entry.state = WriteState::CompensationPending;
 
-            let cas = ports.compare_and_compensate(
+            let cas = ports.compare_and_compensate_with_absence(
                 tx_id,
                 &entry.resource,
                 entry.expected_resource_rev,
                 &entry.target_value,
                 &entry.baseline_value,
+                (was_absent[idx >> 6] & (1u64 << (idx & 63))) != 0,
                 clock,
                 faults,
             );
@@ -594,16 +656,28 @@ impl ProfileTxController {
             // Preserve existing health; never silently clear Degraded/Poisoned on rollback.
             TxOutcome::RolledBack
         } else {
+            let mut fan_mode_uncertain = false;
             for entry in &entries {
                 if !matches!(
                     entry.state,
                     WriteState::NotStarted
                         | WriteState::ConfirmedNotApplied
                         | WriteState::Compensated
-                ) && self.state.drifted_resources.len() < 1_024
-                {
-                    self.state.drifted_resources.insert(entry.resource.clone());
+                ) {
+                    if entry.resource == ResourceKey::FanMode {
+                        fan_mode_uncertain = true;
+                    }
+                    if self.state.drifted_resources.len() < 1_024 {
+                        self.state.drifted_resources.insert(entry.resource.clone());
+                    }
                 }
+            }
+            if fan_mode_uncertain {
+                self.state.thermal_state = if ports.hardware.deadman_tripped {
+                    ThermalSafetyState::FailsafeVerified
+                } else {
+                    ThermalSafetyState::Unknown
+                };
             }
             // Never downgrade Poisoned to Degraded, and preserve sticky compensation conflict.
             match &self.state.health {
@@ -738,6 +812,7 @@ impl ProfileTxController {
                 .insert(key.clone(), slot.value.clone());
         }
         self.state.drifted_resources.clear();
+        self.state.thermal_state = ThermalSafetyState::AutoVerified;
         self.state.health = ControllerHealth::Healthy;
         Ok(ControllerHealth::Healthy)
     }
@@ -779,13 +854,18 @@ impl ProfileTxController {
             self.state.desired_state.insert(key, val);
         }
         for (key, slot) in &mut ports.hardware.resources {
-            if matches!(key, ResourceKey::FanDuty(_)) {
-                slot.thermal_override_active = false;
-            }
+            slot.thermal_override_active = false;
+            self.state
+                .desired_state
+                .insert(key.clone(), slot.value.clone());
         }
 
         self.state.drifted_resources.clear();
-        self.state.thermal_state = ThermalSafetyState::AutoVerified;
+        self.state.thermal_state = if ports.hardware.deadman_tripped {
+            ThermalSafetyState::FailsafeVerified
+        } else {
+            ThermalSafetyState::AutoVerified
+        };
         self.state.health = ControllerHealth::Healthy;
         self.state.health
     }
@@ -805,6 +885,17 @@ impl FanSafetyController {
         controller: &mut ProfileTxController,
         ports: &mut SimExecutionPorts,
     ) -> SleepPrepareReport {
+        if matches!(
+            ports.execution.lifecycle,
+            LifecycleState::ShuttingDown | LifecycleState::Stopped
+        ) {
+            return SleepPrepareReport {
+                cancelled_not_started: 0,
+                unresolved_in_flight: 0,
+                lifecycle: ports.execution.lifecycle,
+                ownership: ports.execution.ownership,
+            };
+        }
         ports.execution.lifecycle = LifecycleState::Suspending;
         let gen = ports.current_generation();
         ports.execution.ownership = OwnershipState::Revoking(gen);
@@ -881,12 +972,21 @@ impl FanSafetyController {
             (ResourceKey::Pwup, ResourceValue::Bool(false)),
             (ResourceKey::ModeEnable, ResourceValue::Bool(false)),
         ] {
-            if let Some(slot) = ports.hardware.resources.get_mut(&key) {
-                slot.value = safe_val.clone();
-                slot.rev = slot.rev.saturating_add(1);
-                slot.last_origin = WriteOrigin::SafeReset;
-                slot.thermal_override_active = false;
-            }
+            let slot = ports
+                .hardware
+                .resources
+                .entry(key.clone())
+                .or_insert_with(|| crate::ports::ResourceSlot {
+                    value: safe_val.clone(),
+                    rev: 0,
+                    last_origin: WriteOrigin::SafeReset,
+                    cas_supported: true,
+                    thermal_override_active: false,
+                });
+            slot.value = safe_val.clone();
+            slot.rev = slot.rev.saturating_add(1);
+            slot.last_origin = WriteOrigin::SafeReset;
+            slot.thermal_override_active = false;
             controller.state.desired_state.insert(key, safe_val);
         }
         for (key, slot) in &mut ports.hardware.resources {
@@ -896,6 +996,8 @@ impl FanSafetyController {
         }
         controller.state.thermal_state = if controller.state.health == ControllerHealth::Poisoned {
             ThermalSafetyState::Unknown
+        } else if ports.hardware.deadman_tripped {
+            ThermalSafetyState::FailsafeVerified
         } else {
             ThermalSafetyState::AutoVerified
         };
@@ -924,6 +1026,20 @@ impl FanSafetyController {
         clock: &SimClock,
     ) -> ResumeReconcileReport {
         let old_gen = ports.current_generation();
+        if !matches!(
+            ports.execution.lifecycle,
+            LifecycleState::Suspended | LifecycleState::Resuming
+        ) || old_gen == 0
+        {
+            return ResumeReconcileReport {
+                expired_boot_leases: 0,
+                readback_resources: 0,
+                new_generation: old_gen,
+                lifecycle: ports.execution.lifecycle,
+                ownership: ports.execution.ownership,
+                thermal_state: controller.state.thermal_state,
+            };
+        }
         ports.execution.lifecycle = LifecycleState::Resuming;
         ports.execution.ownership = OwnershipState::Fenced(old_gen);
 
@@ -1023,5 +1139,154 @@ impl FanSafetyController {
             ownership: ports.execution.ownership,
             thermal_state: controller.state.thermal_state,
         }
+    }
+}
+
+#[cfg(test)]
+mod w21_regression_tests {
+    use super::*;
+    use crate::clock::{AwakeInstant, OpDeadline, SimClock};
+    use crate::fault::{FaultEngine, FaultKind, FaultPoint};
+    use crate::ports::AuthToken;
+
+    fn test_auth() -> AuthToken {
+        AuthToken {
+            principal: "test".to_owned(),
+            owner_generation: 1,
+            authorized: true,
+        }
+    }
+
+    fn test_clock() -> SimClock {
+        SimClock::new([1u8; 16], 1_000_000, 1_000_000, 1_700_000_000_000_000_000)
+    }
+
+    fn test_deadline() -> OpDeadline {
+        OpDeadline::Awake(AwakeInstant(10_000_000_000))
+    }
+
+    #[test]
+    fn ec_override_to_baseline_still_triggers_compensation_conflict() {
+        let mut ports = SimExecutionPorts::default();
+        let mut ctrl = ProfileTxController::new();
+        let clock = test_clock();
+        let auth = test_auth();
+        let mut faults = FaultEngine::default();
+
+        ports.hardware.resources.insert(
+            ResourceKey::CpuTdp(0),
+            crate::ports::ResourceSlot {
+                value: ResourceValue::Int(45),
+                rev: 1,
+                last_origin: WriteOrigin::SafeReset,
+                cas_supported: true,
+                thermal_override_active: false,
+            },
+        );
+        faults.add_rule(
+            Some(ResourceKey::CpuTdp(0).canonical_label().into_owned()),
+            FaultPoint::AfterAckBeforeDurability,
+            FaultKind::EcThermalOverride { override_value: 45 },
+            Some(1),
+        );
+        faults.add_rule(
+            Some(ResourceKey::FanMode.canonical_label().into_owned()),
+            FaultPoint::BeforeStart,
+            FaultKind::Enospc,
+            Some(1),
+        );
+
+        let steps = vec![
+            ProfileTxStep {
+                resource: ResourceKey::CpuTdp(0),
+                target_value: ResourceValue::Int(65),
+            },
+            ProfileTxStep {
+                resource: ResourceKey::FanMode,
+                target_value: ResourceValue::Text("manual".to_owned()),
+            },
+        ];
+        let report = ctrl.execute_tx(
+            &steps,
+            &auth,
+            test_deadline(),
+            &mut ports,
+            &clock,
+            &mut faults,
+        );
+        assert_ne!(report.outcome, TxOutcome::RolledBack);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| matches!(d, TxDiagnostic::CompensationConflict { .. })),
+            "expected CompensationConflict diagnostic, got {:?}",
+            report.diagnostics
+        );
+        assert!(matches!(
+            ctrl.state.health,
+            ControllerHealth::Degraded {
+                has_compensation_conflict: true,
+                ..
+            }
+        ));
+        assert!(
+            ports
+                .read_resource(&ResourceKey::CpuTdp(0))
+                .is_some_and(|s| s.thermal_override_active),
+            "thermal_override_active must remain set until explicit degraded exit"
+        );
+    }
+
+    #[test]
+    fn commit_after_ack_ec_override_on_fan_mode_marks_thermal_state_unknown() {
+        let mut ports = SimExecutionPorts::default();
+        let mut ctrl = ProfileTxController::new();
+        let clock = test_clock();
+        let auth = test_auth();
+        let mut faults = FaultEngine::default();
+
+        faults.add_rule(
+            Some(ResourceKey::FanMode.canonical_label().into_owned()),
+            FaultPoint::AfterAckBeforeDurability,
+            FaultKind::EcThermalOverride { override_value: 1 },
+            Some(1),
+        );
+        let steps = vec![ProfileTxStep {
+            resource: ResourceKey::FanMode,
+            target_value: ResourceValue::Text("manual".to_owned()),
+        }];
+        let _report = ctrl.execute_tx(
+            &steps,
+            &auth,
+            test_deadline(),
+            &mut ports,
+            &clock,
+            &mut faults,
+        );
+        assert_eq!(ctrl.state.thermal_state, ThermalSafetyState::Unknown);
+    }
+
+    #[test]
+    fn exit_degraded_abort_safe_auto_clears_non_fan_overrides_and_resyncs_desired() {
+        let mut ports = SimExecutionPorts::default();
+        let mut ctrl = ProfileTxController::new();
+        ctrl.state
+            .desired_state
+            .insert(ResourceKey::CpuTdp(0), ResourceValue::Int(65));
+        ports.inject_ec_autonomous_write(&ResourceKey::CpuTdp(0), ResourceValue::Int(30));
+        ctrl.state.health = ControllerHealth::Degraded {
+            has_compensation_conflict: true,
+            mode_reapply_pending: false,
+        };
+
+        let health = ctrl.exit_degraded_abort_safe_auto(&mut ports, false);
+        assert_eq!(health, ControllerHealth::Healthy);
+        let slot = ports.read_resource(&ResourceKey::CpuTdp(0)).unwrap();
+        assert!(!slot.thermal_override_active);
+        assert_eq!(
+            ctrl.state.desired_state.get(&ResourceKey::CpuTdp(0)),
+            Some(&ResourceValue::Int(30))
+        );
     }
 }

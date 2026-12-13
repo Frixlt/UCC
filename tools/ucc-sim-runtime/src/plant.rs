@@ -579,14 +579,34 @@ impl AdversarialPlantEnvelope {
             }
             ActuatorChange::CpuPowerW(w) => {
                 self.cpu_power_w = w;
-                if let Some((ref mut nom_cpu, _)) = self.nominal_power_w {
+                if let Some((ref mut nom_cpu, nom_gpu)) = self.nominal_power_w {
                     *nom_cpu = w;
+                    if self.gpu_power_w.to_bits() == nom_gpu.to_bits() {
+                        self.nominal_power_w = None;
+                        self.active_profiles.remove("sudden_load_step");
+                    } else if let Some(AdversarialProfile::SuddenLoadStep { cpu_power_w, .. }) =
+                        self.active_profiles.get_mut("sudden_load_step")
+                    {
+                        *cpu_power_w = w;
+                    }
+                } else {
+                    self.active_profiles.remove("sudden_load_step");
                 }
             }
             ActuatorChange::GpuPowerW(w) => {
                 self.gpu_power_w = w;
-                if let Some((_, ref mut nom_gpu)) = self.nominal_power_w {
+                if let Some((nom_cpu, ref mut nom_gpu)) = self.nominal_power_w {
                     *nom_gpu = w;
+                    if self.cpu_power_w.to_bits() == nom_cpu.to_bits() {
+                        self.nominal_power_w = None;
+                        self.active_profiles.remove("sudden_load_step");
+                    } else if let Some(AdversarialProfile::SuddenLoadStep { gpu_power_w, .. }) =
+                        self.active_profiles.get_mut("sudden_load_step")
+                    {
+                        *gpu_power_w = w;
+                    }
+                } else {
+                    self.active_profiles.remove("sudden_load_step");
                 }
             }
             ActuatorChange::AmbientTempC(t) => {
@@ -889,19 +909,12 @@ impl AdversarialPlantEnvelope {
 
     /// Advances the coupled 3-node thermal network (CPU, dGPU, shared heatsink) by `dt_s`
     /// using an implicit Backward Euler step verified against `solver` tolerances.
-    pub fn step_dt(
+    fn step_dt_validated(
         &mut self,
         solver: &BackwardEulerSolver,
         dt_s: f64,
+        r_sink_amb: f64,
     ) -> Result<PlantStepOutput, SolverError> {
-        if !dt_s.is_finite() || dt_s <= 0.0 {
-            return Err(SolverError::SolverNonConvergence {
-                reason: format!("non-finite or non-positive dt_s={dt_s}"),
-                iter: 0,
-                residual: None,
-            });
-        }
-        let r_sink_amb = self.validate_state_and_sink_resistance(solver)?;
         let p = self.params;
         let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
         let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
@@ -937,6 +950,22 @@ impl AdversarialPlantEnvelope {
             peak_gpu_temp_c: prev_gpu.max(self.gpu_temp_c),
             substeps_executed: 1,
         })
+    }
+
+    pub fn step_dt(
+        &mut self,
+        solver: &BackwardEulerSolver,
+        dt_s: f64,
+    ) -> Result<PlantStepOutput, SolverError> {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return Err(SolverError::SolverNonConvergence {
+                reason: format!("non-finite or non-positive dt_s={dt_s}"),
+                iter: 0,
+                residual: None,
+            });
+        }
+        let r_sink_amb = self.validate_state_and_sink_resistance(solver)?;
+        self.step_dt_validated(solver, dt_s, r_sink_amb)
     }
 
     /// Multi-rate integration splitting over `[start_boot_ns, end_boot_ns]` by
@@ -1020,7 +1049,7 @@ impl AdversarialPlantEnvelope {
         }
 
         let mut next = self.clone();
-        next.validate_state(solver)?;
+        let mut r_sink_amb = next.validate_state_and_sink_resistance(solver)?;
 
         let mut cursor = start_boot_ns;
         let mut substeps_executed = 0u64;
@@ -1031,7 +1060,7 @@ impl AdversarialPlantEnvelope {
             for ev in events {
                 if ev.boot_ns > cursor {
                     let dt_s = ((ev.boot_ns - cursor) as f64) * 1e-9;
-                    let out = next.step_dt(solver, dt_s)?;
+                    let out = next.step_dt_validated(solver, dt_s, r_sink_amb)?;
                     substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
                     if out.cpu_temp_c > peak_cpu {
                         peak_cpu = out.cpu_temp_c;
@@ -1042,7 +1071,7 @@ impl AdversarialPlantEnvelope {
                     cursor = ev.boot_ns;
                 }
                 next.apply_change(&ev.change);
-                next.validate_state(solver)?;
+                r_sink_amb = next.validate_state_and_sink_resistance(solver)?;
             }
         } else {
             let mut order: Vec<usize> = (0..events.len()).collect();
@@ -1051,7 +1080,7 @@ impl AdversarialPlantEnvelope {
                 let ev = &events[idx];
                 if ev.boot_ns > cursor {
                     let dt_s = ((ev.boot_ns - cursor) as f64) * 1e-9;
-                    let out = next.step_dt(solver, dt_s)?;
+                    let out = next.step_dt_validated(solver, dt_s, r_sink_amb)?;
                     substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
                     if out.cpu_temp_c > peak_cpu {
                         peak_cpu = out.cpu_temp_c;
@@ -1062,13 +1091,13 @@ impl AdversarialPlantEnvelope {
                     cursor = ev.boot_ns;
                 }
                 next.apply_change(&ev.change);
-                next.validate_state(solver)?;
+                r_sink_amb = next.validate_state_and_sink_resistance(solver)?;
             }
         }
 
         if end_boot_ns > cursor {
             let dt_s = ((end_boot_ns - cursor) as f64) * 1e-9;
-            let out = next.step_dt(solver, dt_s)?;
+            let out = next.step_dt_validated(solver, dt_s, r_sink_amb)?;
             substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
             if out.cpu_temp_c > peak_cpu {
                 peak_cpu = out.cpu_temp_c;
@@ -1336,6 +1365,20 @@ impl AdversarialPlantEnvelope {
         let mut total_subdiv_nodes: usize = 0;
         const MAX_TOTAL_SUBDIV_NODES: usize = 32_768;
 
+        struct SubInterval {
+            t0: f64,
+            h: f64,
+            c0: f64,
+            g0: f64,
+            s0: f64,
+            err0: f64,
+            c1: f64,
+            g1: f64,
+            err1: f64,
+            depth: u8,
+        }
+        let mut stack: Vec<SubInterval> = Vec::new();
+
         for step_idx in 0..max_steps {
             let prev_cpu = probe_cpu;
             let prev_gpu = probe_gpu;
@@ -1372,20 +1415,10 @@ impl AdversarialPlantEnvelope {
                 const MAX_SUBDIV_DEPTH: u8 = 28;
                 const MIN_SUBDIV_DT_S: f64 = 1e-7;
 
-                struct SubInterval {
-                    t0: f64,
-                    h: f64,
-                    c0: f64,
-                    g0: f64,
-                    s0: f64,
-                    err0: f64,
-                    c1: f64,
-                    g1: f64,
-                    err1: f64,
-                    depth: u8,
+                stack.clear();
+                if stack.capacity() == 0 {
+                    stack.reserve(32);
                 }
-
-                let mut stack = Vec::with_capacity(64);
                 stack.push(SubInterval {
                     t0: 0.0,
                     h: dt,
@@ -2121,5 +2154,48 @@ mod tests {
             "post-step magnitude h*d1_inf in rounding floor must prevent false-safe: {report:?}"
         );
         assert!(report.thermal_margin_s <= 1e-6);
+    }
+
+    #[test]
+    fn sudden_load_step_single_and_dual_channel_overrides() {
+        let mut plant = AdversarialPlantEnvelope::default();
+        let orig_cpu = plant.cpu_power_w;
+        let orig_gpu = plant.gpu_power_w;
+        plant.apply_change(&ActuatorChange::ApplyProfile(
+            AdversarialProfile::SuddenLoadStep {
+                cpu_power_w: 95.0,
+                gpu_power_w: 110.0,
+            },
+        ));
+        assert!(plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, Some((orig_cpu, orig_gpu)));
+
+        // Overriding only CPU keeps sudden_load_step active for GPU.
+        plant.apply_change(&ActuatorChange::CpuPowerW(45.0));
+        assert!(plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, Some((45.0, orig_gpu)));
+        assert_eq!(plant.cpu_power_w, 45.0);
+        assert_eq!(plant.gpu_power_w, 110.0);
+
+        // Resetting restores GPU to orig_gpu while preserving overridden CPU power.
+        plant.reset_profiles();
+        assert!(!plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, None);
+        assert_eq!(plant.cpu_power_w, 45.0);
+        assert_eq!(plant.gpu_power_w, orig_gpu);
+
+        // Overriding both channels clears both nominal_power_w and sudden_load_step.
+        plant.apply_change(&ActuatorChange::ApplyProfile(
+            AdversarialProfile::SuddenLoadStep {
+                cpu_power_w: 95.0,
+                gpu_power_w: 110.0,
+            },
+        ));
+        plant.apply_change(&ActuatorChange::CpuPowerW(50.0));
+        plant.apply_change(&ActuatorChange::GpuPowerW(60.0));
+        assert!(!plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, None);
+        assert_eq!(plant.cpu_power_w, 50.0);
+        assert_eq!(plant.gpu_power_w, 60.0);
     }
 }

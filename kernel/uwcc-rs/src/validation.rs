@@ -264,9 +264,10 @@ pub(crate) const fn is_manual_fan_ec_addr(addr: u16) -> bool {
 /// Returns `true` if writing `val` to `addr` activates manual fan control
 /// and requires an active dead-man lease.
 ///
-/// On `0x0751`, only `BIT(6)` (`FAN_MODE_BOOST`, mask `0x40`) is gated by the
-/// dead-man switch; non-boost performance-profile writes (`(val & 0x40) == 0`)
-/// and `0x0786` (`TCC_OFFSET_C`) are outside the manual-fan dead-man domain.
+/// Per F-14, on `0x0751` only `BIT(6)` (`FAN_MODE_BOOST`, mask `0x40`) is gated by
+/// the dead-man switch; non-boost performance-profile writes (`(val & 0x40) == 0`)
+/// and `0x0786` (`TCC_OFFSET_C`) are outside the manual-fan dead-man domain, while
+/// `is_safe_fan_auto_write(0x0751, val)` (`(val & 0xF0) == 0`) identifies a full reset.
 #[allow(dead_code)]
 #[inline]
 pub(crate) const fn is_manual_fan_write(addr: u16, val: u8) -> bool {

@@ -43,7 +43,7 @@ pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {
         0x0743..=0x0746 => true, // [E6] cTGP and Dynamic Boost control registers (incl. DB_MAX_TGP)
         0x0748..=0x074B => true, // [E5] Lightbar AC control and RGB registers
         0x074E => true, // [E5] Fn Lock register (RMW BIT(4))
-        0x0751 => true, // [E6] Manual fan mode and performance control (UFME/BOOST/HIGH/TBME)
+        0x0751 => true, // [E6] Manual fan boost (BIT(6), dead-man gated per F-14) and performance control (BIT(7,5,4) UFME/HIGH/TBME)
         0x0752 => true, // [E5] Performance profile control (excludes dangerous 0x0753 VRM limit)
         0x0767 => true, // [E5] USB sleep charging and WinLock trigger
         0x0769..=0x076B => true, // [E5] Lid logo RGB registers
@@ -109,7 +109,7 @@ pub(crate) const fn is_manual_fan_ec_addr_gen(addr: u16) -> bool {
 #[inline]
 pub(crate) const fn is_safe_fan_auto_write_gen(addr: u16, val: u8) -> bool {
     match addr {
-        0x0751 => (val & 0xF0) == 0, // [E6] Clearing all writable control bits 0xF0 restores EC auto fan control safely
+        0x0751 => (val & 0xF0) == 0, // [E6] Clearing all writable control bits 0xF0 is a full safe auto-fan reset; F-14 dead-man restore clears only BIT(6) (0x40) to preserve non-boost performance-profile bits
         0x0786 => val == 0, // [E5] Resetting TCC offset 0x0786 to 0x00 is always safe without an active dead-man lease
         0x07C6 => (val & 0x07) == 0, // [E6] Clearing custom RamFan curve latch and whisper bits 0x07 restores EC auto fan control safely
         _ => false,

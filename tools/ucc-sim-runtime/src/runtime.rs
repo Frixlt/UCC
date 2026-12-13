@@ -181,7 +181,15 @@ impl SimRuntime {
 
     /// Pops and executes the next scheduled event in canonical order.
     pub fn step_next(&mut self) -> Result<Option<SimEvent>, Verdict> {
-        let next = match self.scheduler.pop_next(&mut self.clock) {
+        self.step_next_inner(None)
+    }
+
+    fn step_next_inner(&mut self, max_t_ns: Option<u64>) -> Result<Option<SimEvent>, Verdict> {
+        let next = match max_t_ns {
+            Some(limit) => self.scheduler.pop_next_if_le(&mut self.clock, limit),
+            None => self.scheduler.pop_next(&mut self.clock),
+        };
+        let next = match next {
             Ok(ev) => ev,
             Err(verdict) => {
                 self.record_non_pass_verdict(&verdict);
@@ -213,40 +221,59 @@ impl SimRuntime {
                     return Err(v);
                 }
                 let dt_s = (*dt_ns as f64) * 1e-9;
-                let noise = self
-                    .session
-                    .rng_streams
-                    .get_mut("plant")
+                let mut staged_plant_rng = self.session.rng_streams.get("plant").cloned();
+                let noise = staged_plant_rng
+                    .as_mut()
                     .map(|r| (r.next_unit_f64() - 0.5) * 0.1)
                     .unwrap_or(0.0);
-                // Stage updates on a clone so any solver failure leaves self.plant uncorrupted (R2-P1).
-                let mut next_plant = self.plant.clone();
-                next_plant.params.r_sink_to_amb_base_k_per_w =
+                // Save the 6 Copy scalars before in-place step so any solver failure restores self.plant cleanly.
+                let saved_r_sink = self.plant.params.r_sink_to_amb_base_k_per_w;
+                let saved_c_cpu = self.plant.params.c_cpu_j_per_k;
+                let saved_fan_duty = self.plant.fan_duty_pct;
+                let saved_ambient = self.plant.ambient_temp_c;
+                let saved_cpu_temp = self.plant.cpu_temp_c;
+                let saved_cpu_power = self.plant.cpu_power_w;
+
+                let has_profiles = !self.plant.active_profiles.is_empty();
+                let has_worst_case_ambient = has_profiles
+                    && self
+                        .plant
+                        .active_profiles
+                        .contains_key("worst_case_ambient");
+                let has_sudden_load_step =
+                    has_profiles && self.plant.active_profiles.contains_key("sudden_load_step");
+
+                self.plant.params.r_sink_to_amb_base_k_per_w =
                     canonicalize_f64(self.ports.hardware.r_th_base);
-                next_plant.params.c_cpu_j_per_k = canonicalize_f64(self.ports.hardware.c_th);
-                next_plant.fan_duty_pct = self.ports.current_fan_duty_pct();
-                if !next_plant
-                    .active_profiles
-                    .contains_key("worst_case_ambient")
-                {
-                    next_plant.ambient_temp_c =
+                self.plant.params.c_cpu_j_per_k = canonicalize_f64(self.ports.hardware.c_th);
+                self.plant.fan_duty_pct = self.ports.current_fan_duty_pct();
+                if !has_worst_case_ambient {
+                    self.plant.ambient_temp_c =
                         canonicalize_f64(self.ports.hardware.ambient_temp_c);
                 }
-                next_plant.cpu_temp_c = canonicalize_f64(self.ports.hardware.cpu_temp_c);
-                next_plant.cpu_power_w = canonicalize_f64((*power_w + noise).max(0.0));
-                let out = next_plant.step_dt(&self.solver, dt_s).map_err(|err| {
+                self.plant.cpu_temp_c = canonicalize_f64(self.ports.hardware.cpu_temp_c);
+                if !has_sudden_load_step {
+                    self.plant.cpu_power_w = canonicalize_f64((*power_w + noise).max(0.0));
+                }
+                let out = self.plant.step_dt(&self.solver, dt_s).map_err(|err| {
+                    self.plant.params.r_sink_to_amb_base_k_per_w = saved_r_sink;
+                    self.plant.params.c_cpu_j_per_k = saved_c_cpu;
+                    self.plant.fan_duty_pct = saved_fan_duty;
+                    self.plant.ambient_temp_c = saved_ambient;
+                    self.plant.cpu_temp_c = saved_cpu_temp;
+                    self.plant.cpu_power_w = saved_cpu_power;
                     let v = Verdict::from(err);
                     self.record_non_pass_verdict(&v);
                     v
                 })?;
-                next_plant.last_boot_ns = self.clock.boot_now().boot_ns;
-                self.plant = next_plant;
-                self.ports.set_cpu_temp(out.cpu_temp_c);
-                if self
-                    .plant
-                    .active_profiles
-                    .contains_key("worst_case_ambient")
+                if let (Some(rng), Some(slot)) =
+                    (staged_plant_rng, self.session.rng_streams.get_mut("plant"))
                 {
+                    *slot = rng;
+                }
+                self.plant.last_boot_ns = self.clock.boot_now().boot_ns;
+                self.ports.set_cpu_temp(out.cpu_temp_c);
+                if has_worst_case_ambient {
                     self.ports.hardware.ambient_temp_c =
                         canonicalize_f64(self.plant.ambient_temp_c);
                 }
@@ -281,6 +308,11 @@ impl SimRuntime {
                     FanSafetyController::prepare_for_sleep(&mut self.controller, &mut self.ports);
             }
             SimEventPayload::SuspendAdvance { sleep_duration_ns } => {
+                self.plant.validate_state(&self.solver).map_err(|err| {
+                    let v = Verdict::from(err);
+                    self.record_non_pass_verdict(&v);
+                    v
+                })?;
                 self.clock.advance_suspend(*sleep_duration_ns);
             }
             SimEventPayload::ResumeReconciliation => {
@@ -449,16 +481,12 @@ impl SimRuntime {
         if matches!(self.oracle.verdict, Verdict::InfrastructureError { .. }) {
             return self.oracle.verdict.clone();
         }
-        while self
-            .scheduler
-            .peek_next_time()
-            .is_some_and(|next_t| next_t <= end_t_ns)
-        {
-            if self.step_next().is_err() {
-                return self.oracle.verdict.clone();
+        loop {
+            match self.step_next_inner(Some(end_t_ns)) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return self.oracle.verdict.clone(),
             }
         }
-        self.oracle.verdict.clone()
     }
 
     /// Evaluates a full run-level or scoped verdict through the epistemically isolated
@@ -1023,5 +1051,130 @@ mod tests {
             Some(crate::controller::TxOutcome::Rejected)
         );
         assert!(rt.controller.state.last_tx_entries.is_empty());
+    }
+
+    #[test]
+    fn wave19_deadman_fencing_and_failsafe_fan_duty_enforced() {
+        let mut rt = SimRuntime::new(0x1901_0001, "w19_deadman_fencing");
+        rt.ports.hardware.deadman_tripped = true;
+        assert_eq!(rt.ports.current_fan_duty_pct(), 100);
+
+        let rep = rt.execute_profile_tx(
+            &[ProfileTxStep {
+                resource: ResourceKey::FanDuty(0),
+                target_value: ResourceValue::Int(20),
+            }],
+            OpDeadline::Awake(AwakeInstant(1_000_000)),
+        );
+        assert_eq!(rep.outcome, crate::controller::TxOutcome::Rejected);
+
+        let rep_mode = rt.execute_profile_tx(
+            &[ProfileTxStep {
+                resource: ResourceKey::FanMode,
+                target_value: ResourceValue::Text("manual".to_owned()),
+            }],
+            OpDeadline::Awake(AwakeInstant(1_000_000)),
+        );
+        assert_eq!(rep_mode.outcome, crate::controller::TxOutcome::Rejected);
+
+        let sleep = FanSafetyController::prepare_for_sleep(&mut rt.controller, &mut rt.ports);
+        assert_eq!(sleep.lifecycle, crate::ports::LifecycleState::Suspended);
+        assert_eq!(
+            rt.controller.state.thermal_state,
+            crate::controller::ThermalSafetyState::FailsafeVerified
+        );
+
+        let _ = rt
+            .controller
+            .exit_degraded_abort_safe_auto(&mut rt.ports, false);
+        assert_eq!(
+            rt.controller.state.thermal_state,
+            crate::controller::ThermalSafetyState::FailsafeVerified
+        );
+    }
+
+    #[test]
+    fn wave19_fan_mode_commit_updates_thermal_state_and_lifecycle_guards() {
+        let mut rt = SimRuntime::new(0x1902_0002, "w19_fanmode_lifecycle");
+        let rep = rt.execute_profile_tx(
+            &[ProfileTxStep {
+                resource: ResourceKey::FanMode,
+                target_value: ResourceValue::Text("manual".to_owned()),
+            }],
+            OpDeadline::Awake(AwakeInstant(1_000_000)),
+        );
+        assert_eq!(rep.outcome, crate::controller::TxOutcome::Committed);
+        assert_eq!(
+            rt.controller.state.thermal_state,
+            crate::controller::ThermalSafetyState::ManualArmed
+        );
+
+        // resume_reconciliation while Running must not transition or increment resume_count.
+        let before_resumes = rt.controller.state.resume_count;
+        let bad_resume = FanSafetyController::resume_reconciliation(
+            &mut rt.controller,
+            &mut rt.ports,
+            &rt.clock,
+        );
+        assert_eq!(bad_resume.lifecycle, crate::ports::LifecycleState::Running);
+        assert_eq!(rt.controller.state.resume_count, before_resumes);
+
+        // prepare_for_sleep while Stopped must not transition to Suspended.
+        rt.ports.execution.lifecycle = crate::ports::LifecycleState::Stopped;
+        let before_sleeps = rt.controller.state.sleep_count;
+        let bad_sleep = FanSafetyController::prepare_for_sleep(&mut rt.controller, &mut rt.ports);
+        assert_eq!(bad_sleep.lifecycle, crate::ports::LifecycleState::Stopped);
+        assert_eq!(rt.controller.state.sleep_count, before_sleeps);
+    }
+
+    #[test]
+    fn wave19_absent_resource_rollback_and_prng_rollback_on_solver_error() {
+        let mut rt = SimRuntime::new(0x1903_0003, "w19_absent_and_prng");
+        let absent_key = ResourceKey::Custom("temp_ephemeral".to_owned());
+        assert!(rt.ports.read_resource(&absent_key).is_none());
+
+        // Step 0 creates absent_key; Step 1 fails due to BeforeStart fault -> rollback removes absent_key.
+        rt.faults.add_rule(
+            Some(
+                ResourceKey::Custom("fail_target".to_owned())
+                    .canonical_label()
+                    .into_owned(),
+            ),
+            crate::fault::FaultPoint::BeforeStart,
+            crate::fault::FaultKind::Timeout,
+            Some(1),
+        );
+        let rep = rt.execute_profile_tx(
+            &[
+                ProfileTxStep {
+                    resource: absent_key.clone(),
+                    target_value: ResourceValue::Int(42),
+                },
+                ProfileTxStep {
+                    resource: ResourceKey::Custom("fail_target".to_owned()),
+                    target_value: ResourceValue::Int(1),
+                },
+            ],
+            OpDeadline::Awake(AwakeInstant(1_000_000)),
+        );
+        assert_eq!(rep.outcome, crate::controller::TxOutcome::RolledBack);
+        assert!(rt.ports.read_resource(&absent_key).is_none());
+
+        // PRNG state must not advance if step_dt fails.
+        let rng_before = rt.session.rng_streams.get("plant").cloned();
+        rt.plant.gpu_temp_c = f64::NAN; // triggers step_dt solver validation error after PRNG stage
+        rt.schedule(
+            10_000_000,
+            crate::scheduler::SimPhase::PlantStep,
+            0,
+            1,
+            SimEventPayload::ThermalPlantStep {
+                dt_ns: 10_000_000,
+                power_w: 35.0,
+            },
+        )
+        .expect("schedule");
+        assert!(rt.step_next().is_err());
+        assert_eq!(rt.session.rng_streams.get("plant"), rng_before.as_ref());
     }
 }

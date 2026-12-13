@@ -88,6 +88,8 @@ pub enum EcValidationError {
     InvalidChargeEnd07B9(u8),
     /// `0x07D0` charge start threshold not in `0 | 20..=95`.
     InvalidChargeStart07D0(u8),
+    /// Charge start/end pair violated `start < end` when `end > 0`.
+    InvalidChargeThresholdPair { start: u8, end: u8 },
     /// Attempted to set `0x07C5 BIT(4)` (hardware thermal protection disable).
     ThermalDisableForbidden(u8),
     /// Invalid `0x0743` cTGP/DB control write (e.g. reserved bits or `0x05` on cTGP-only).
@@ -144,6 +146,24 @@ pub const fn validate_charge_start_07d0(raw_value: u8) -> Result<u8, EcValidatio
     }
 }
 
+/// Validates a `(start, end)` charge threshold pair (`0x07D0` / `0x07B9`),
+/// enforcing individual bounds plus `start < end` whenever `end > 0`.
+pub const fn validate_charge_thresholds_pair(
+    start: u8,
+    end: u8,
+) -> Result<(u8, u8), EcValidationError> {
+    if let Err(e) = validate_charge_start_07d0(start) {
+        return Err(e);
+    }
+    if let Err(e) = validate_charge_end_07b9(end) {
+        return Err(e);
+    }
+    if end > 0 && start >= end {
+        return Err(EcValidationError::InvalidChargeThresholdPair { start, end });
+    }
+    Ok((start, end))
+}
+
 /// Validates a write to `0x07C5`: `BIT(4)` (hardware thermal disable) must NEVER be set.
 pub const fn validate_oem_byte5_07c5(new_value: u8) -> Result<u8, EcValidationError> {
     if (new_value & mask::THERMAL_DISABLE_07C5_BIT4) != 0 {
@@ -184,12 +204,13 @@ pub const fn validate_ctgp_only_0743(old: u8, new: u8) -> Result<u8, EcValidatio
     Ok(new)
 }
 
-/// Validates a `0x0743` write for general cTGP/DB register semantics.
-pub const fn validate_ctgp_db_0743(value: u8) -> Result<u8, EcValidationError> {
-    if (value & !mask::CTGP_DB_VALID_BITS) != 0 {
-        return Err(EcValidationError::InvalidCtgpDb0743(value));
+/// Validates a `0x0743` write for general cTGP/DB register semantics:
+/// upper reserved bits `BITS(7:3)` must be preserved unchanged from `old` to `new`.
+pub const fn validate_ctgp_db_0743(old: u8, new: u8) -> Result<u8, EcValidationError> {
+    if ((old ^ new) & !mask::CTGP_DB_VALID_BITS) != 0 {
+        return Err(EcValidationError::InvalidCtgpDb0743(new));
     }
-    Ok(value)
+    Ok(new)
 }
 
 /// Validates `PWBT` (Base TGP) in `1/8 W` units (`0..=2400`).
@@ -216,5 +237,24 @@ pub const fn validate_pwup(index: u8) -> Result<u8, EcValidationError> {
         Ok(index)
     } else {
         Err(EcValidationError::PwupOutOfRange(index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_ctgp_db_0743_preserves_upper_bits_and_rejects_clobber() {
+        assert_eq!(validate_ctgp_db_0743(0xA0, 0xA7), Ok(0xA7));
+        assert_eq!(validate_ctgp_db_0743(0xF8, 0xFB), Ok(0xFB));
+        assert_eq!(
+            validate_ctgp_db_0743(0xA0, 0x20),
+            Err(EcValidationError::InvalidCtgpDb0743(0x20))
+        );
+        assert_eq!(
+            validate_ctgp_db_0743(0x00, 0x08),
+            Err(EcValidationError::InvalidCtgpDb0743(0x08))
+        );
     }
 }

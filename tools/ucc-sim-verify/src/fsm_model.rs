@@ -274,7 +274,7 @@ impl FsmState {
     }
 }
 
-/// All 19 declared FSM transitions across the 4 subsystems.
+/// All 21 declared FSM transitions across the 4 subsystems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FsmAction {
     AcquireOwnership,
@@ -289,6 +289,8 @@ pub enum FsmAction {
     TxBeginRollback,
     TxRollbackAck,
     TxRollbackConflict,
+    TxRollbackFailed,
+    TxRollbackSuperseded,
     ReconcileRetry,
     ReconcileEscalateSafeAuto,
     LifecycleSuspendBegin,
@@ -299,7 +301,7 @@ pub enum FsmAction {
 }
 
 impl FsmAction {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 21] = [
         Self::AcquireOwnership,
         Self::ReleaseOwnership,
         Self::DeadmanArm,
@@ -312,6 +314,8 @@ impl FsmAction {
         Self::TxBeginRollback,
         Self::TxRollbackAck,
         Self::TxRollbackConflict,
+        Self::TxRollbackFailed,
+        Self::TxRollbackSuperseded,
         Self::ReconcileRetry,
         Self::ReconcileEscalateSafeAuto,
         Self::LifecycleSuspendBegin,
@@ -321,7 +325,7 @@ impl FsmAction {
         Self::LifecycleReboot,
     ];
 
-    /// Returns a dense `0..19` bit index for bitmask tracking.
+    /// Returns a dense `0..21` bit index for bitmask tracking.
     #[must_use]
     pub const fn index(self) -> u32 {
         self as u32
@@ -628,6 +632,31 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         out.push((FsmAction::TxRollbackConflict, n));
     }
 
+    // 12b. TxRollbackFailed (compensation I/O failure -> terminal CompensationFailed)
+    if s.tx == TxPhase::RollingBack {
+        let mut n = s;
+        n.tx = TxPhase::OutcomeUnknown;
+        n.write_state = CoreWriteState::CompensationFailed;
+        n.tx_had_uncertain = true;
+        n.reconcile_attempts = 0;
+        out.push((FsmAction::TxRollbackFailed, n));
+    }
+
+    // 12c. TxRollbackSuperseded (newer host tx superseded resource rev -> terminal Superseded;
+    //      WriteState::can_transition_to permits Superseded from ConfirmedApplied or OutcomeUnknown)
+    if s.lifecycle == LifecyclePhase::Running
+        && matches!(s.tx, TxPhase::Applied | TxPhase::OutcomeUnknown)
+        && s.owner_gen > 0
+        && s.write_state.can_transition_to(CoreWriteState::Superseded)
+    {
+        let mut n = s;
+        n.tx = TxPhase::OutcomeUnknown;
+        n.write_state = CoreWriteState::Superseded;
+        n.tx_had_uncertain = true;
+        n.reconcile_attempts = 0;
+        out.push((FsmAction::TxRollbackSuperseded, n));
+    }
+
     // 13. ReconcileRetry (C04: clean model allows bounded retries only when Running & OutcomeUnknown, never CompensationConflict)
     if s.lifecycle == LifecyclePhase::Running
         && ((matches!(s.tx, TxPhase::OutcomeUnknown) && !s.write_state.is_terminal())
@@ -774,6 +803,7 @@ pub struct ModelCheckReport {
     pub total_transitions: usize,
     pub max_depth: usize,
     pub covered_actions: BTreeSet<FsmAction>,
+    pub covered_write_states_mask: u16,
     pub witnesses: WitnessSummary,
     pub violations: Vec<InvariantViolation>,
 }
@@ -806,6 +836,7 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
         VecDeque::with_capacity(if stop_on_first_violation { 64 } else { 1024 });
     let mut buf: Vec<(FsmAction, FsmState)> = Vec::with_capacity(FsmAction::ALL.len());
     let mut covered_mask: u32 = 0;
+    let mut covered_ws_mask: u16 = 1u16 << encode_core_write_state(init.write_state);
     let mut witnesses = WitnessSummary::default();
     let mut violations = Vec::new();
     let mut total_transitions = 0usize;
@@ -826,6 +857,7 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
                     total_transitions,
                     max_depth,
                     covered_actions: covered_actions_from_mask(covered_mask),
+                    covered_write_states_mask: covered_ws_mask,
                     witnesses,
                     violations,
                 };
@@ -836,6 +868,7 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
 
     while let Some((state_key, depth_u32)) = queue.pop_front() {
         let state = FsmState::unpack(state_key);
+        covered_ws_mask |= 1u16 << encode_core_write_state(state.write_state);
         let depth = depth_u32 as usize;
         if depth > max_depth {
             max_depth = depth;
@@ -909,6 +942,7 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
                                 total_transitions,
                                 max_depth,
                                 covered_actions: covered_actions_from_mask(covered_mask),
+                                covered_write_states_mask: covered_ws_mask,
                                 witnesses,
                                 violations,
                             };
@@ -925,6 +959,7 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
         total_transitions,
         max_depth,
         covered_actions: covered_actions_from_mask(covered_mask),
+        covered_write_states_mask: covered_ws_mask,
         witnesses,
         violations,
     }

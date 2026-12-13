@@ -98,10 +98,51 @@ static int read_full(int fd, void *buf, size_t len)
 	return 0;
 }
 
-static void waitpid_retry(pid_t pid, int *status)
+static int waitpid_retry(pid_t pid, int *status)
 {
-	while (waitpid(pid, status, 0) < 0 && errno == EINTR)
-		;
+	while (waitpid(pid, status, 0) < 0) {
+		if (errno == EINTR)
+			continue;
+		return -errno;
+	}
+	return 0;
+}
+
+static int poll_retry(struct pollfd *pfd, nfds_t nfds, int timeout_ms)
+{
+	struct timespec start, now;
+	int remaining = timeout_ms;
+	if (timeout_ms > 0) {
+		if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+			return -1;
+	}
+	for (;;) {
+		int rc = poll(pfd, nfds, remaining);
+		if (rc >= 0 || errno != EINTR)
+			return rc;
+		if (timeout_ms < 0)
+			continue;
+		if (timeout_ms == 0)
+			continue;
+		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+			return -1;
+		int64_t elapsed_ms = (int64_t)(now.tv_sec - start.tv_sec) * 1000LL +
+				     (int64_t)(now.tv_nsec - start.tv_nsec) / 1000000LL;
+		if (elapsed_ms < 0)
+			elapsed_ms = 0;
+		if (elapsed_ms >= (int64_t)timeout_ms)
+			return 0;
+		remaining = (int)((int64_t)timeout_ms - elapsed_ms);
+	}
+}
+
+static ssize_t read_retry(int fd, void *buf, size_t len)
+{
+	ssize_t n;
+	do {
+		n = read(fd, buf, len);
+	} while (n < 0 && errno == EINTR);
+	return n;
 }
 
 static int read_sysfs_str(const char *path, char *buf, size_t len)
@@ -113,9 +154,7 @@ static int read_sysfs_str(const char *path, char *buf, size_t len)
 	fd = open(path, O_RDONLY);
 	if (fd < 0)
 		return -errno;
-	do {
-		n = read(fd, buf, len - 1);
-	} while (n < 0 && errno == EINTR);
+	n = read_retry(fd, buf, len - 1);
 	if (n < 0) {
 		int saved_errno = errno;
 		close(fd);
@@ -443,11 +482,11 @@ static void test_ioctl_ec_smrw_pwup_wmi_gpu_mux(void)
 	pfd.fd = ro_fd;
 	pfd.events = POLLIN;
 	pfd.revents = 0;
-	if (poll(&pfd, 1, 0) != 0) {
+	if (poll_retry(&pfd, 1, 0) != 0) {
 		snprintf(detail, sizeof(detail), "initial WMI poll not empty");
 		goto fail;
 	}
-	if (read(ro_fd, &ev1, sizeof(ev1)) >= 0 || errno != EAGAIN) {
+	if (read_retry(ro_fd, &ev1, sizeof(ev1)) >= 0 || errno != EAGAIN) {
 		snprintf(detail, sizeof(detail), "initial nonblocking WMI read expected EAGAIN");
 		goto fail;
 	}
@@ -484,11 +523,11 @@ static void test_ioctl_ec_smrw_pwup_wmi_gpu_mux(void)
 		goto fail;
 	}
 	pfd.revents = 0;
-	if (poll(&pfd, 1, 2000) <= 0 || (pfd.revents & POLLIN) == 0) {
+	if (poll_retry(&pfd, 1, 2000) <= 0 || (pfd.revents & POLLIN) == 0) {
 		snprintf(detail, sizeof(detail), "WMI poll after PWUP(1,3) timed out");
 		goto fail;
 	}
-	if (read(ro_fd, &ev1, sizeof(ev1)) != (ssize_t)sizeof(ev1) ||
+	if (read_retry(ro_fd, &ev1, sizeof(ev1)) != (ssize_t)sizeof(ev1) ||
 	    ev1.code != 0xC3U || ev1.timestamp_ns == 0) {
 		snprintf(detail, sizeof(detail), "WMI event 1 mismatch code=0x%x ts=%llu",
 			 ev1.code, (unsigned long long)ev1.timestamp_ns);
@@ -507,11 +546,11 @@ static void test_ioctl_ec_smrw_pwup_wmi_gpu_mux(void)
 		goto fail;
 	}
 	pfd.revents = 0;
-	if (poll(&pfd, 1, 2000) <= 0 || (pfd.revents & POLLIN) == 0) {
+	if (poll_retry(&pfd, 1, 2000) <= 0 || (pfd.revents & POLLIN) == 0) {
 		snprintf(detail, sizeof(detail), "WMI poll after PWUP(0,0) timed out");
 		goto fail;
 	}
-	if (read(ro_fd, &ev2, sizeof(ev2)) != (ssize_t)sizeof(ev2) ||
+	if (read_retry(ro_fd, &ev2, sizeof(ev2)) != (ssize_t)sizeof(ev2) ||
 	    ev2.code != 0xC0U || ev2.timestamp_ns < ev1.timestamp_ns) {
 		snprintf(detail, sizeof(detail), "WMI event 2 mismatch code=0x%x", ev2.code);
 		goto fail;
@@ -824,7 +863,11 @@ static void test_deadman_sigkill_restore(void)
 	}
 
 	kill(pid, SIGKILL);
-	waitpid_retry(pid, &status);
+	if (waitpid_retry(pid, &status) != 0 || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+		close(obs_fd);
+		record_result("deadman_sigkill_restore", 0, "waitpid failed or child not killed by SIGKILL");
+		return;
+	}
 	msleep(250);
 
 	if (ec_read_u8(obs_fd, 0x07C6, &v_c6) != 0 || (v_c6 & 0x07U) != 0U ||
@@ -1044,7 +1087,7 @@ static void test_deadman_foreign_tgid_rejected(void)
 	int fd = -1;
 	uint64_t tok = 0;
 	pid_t pid;
-	int status = 0;
+	int status = -1;
 	char detail[256] = {0};
 
 	fd = open(UWCC_DEVICE_PATH, O_RDWR);
@@ -1093,8 +1136,7 @@ static void test_deadman_foreign_tgid_rejected(void)
 		_exit(0);
 	}
 
-	waitpid_retry(pid, &status);
-	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+	if (waitpid_retry(pid, &status) != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
 		close(fd);
 		snprintf(detail, sizeof(detail),
 			 "child foreign-TGID negative check failed (status=0x%x exit=%d)",

@@ -176,6 +176,8 @@ pub enum DispatchReject {
     Resuming,
     #[error("runtime is shutting down")]
     RuntimeShuttingDown,
+    #[error("dead-man failsafe tripped; unsafe fan/power mutation blocked")]
+    DeadmanFailsafe,
 }
 
 /// Receipt returned on successful `CommandPort::dispatch`.
@@ -469,22 +471,100 @@ impl SimExecutionPorts {
         }
     }
 
-    /// Synchronously admits and executes an operation without transient `pending_ops` BTree churn.
+    /// Synchronously admits and executes an operation without transient `pending_ops` BTree churn
+    /// or redundant queued-op re-checks / command cloning.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dispatch_and_execute(
         &mut self,
-        cmd: EffectCommand,
+        tx_id: u64,
+        resource: &ResourceKey,
+        target_value: &ResourceValue,
+        deadline: OpDeadline,
+        origin: WriteOrigin,
+        lane: &str,
         auth: &AuthToken,
         clock: &SimClock,
         faults: &mut FaultEngine,
     ) -> Result<(OpReceipt, ExecutionOutcome, PersistOutcome), DispatchReject> {
-        let op = self.admit_pending_op(cmd, auth)?;
+        let op_id = self.admit_op_id(resource, target_value, lane, auth)?;
         let receipt = OpReceipt {
-            op_id: op.op_id,
-            owner_generation: op.owner_generation,
-            deadline: op.command.deadline,
+            op_id,
+            owner_generation: auth.owner_generation,
+            deadline,
         };
-        let (exec_outcome, persist_outcome) = self.execute_pending_op(op, clock, faults);
+        let (exec_outcome, persist_outcome) = self.execute_admitted_op(
+            op_id,
+            tx_id,
+            resource,
+            target_value,
+            &deadline,
+            origin,
+            clock,
+            faults,
+        );
         Ok((receipt, exec_outcome, persist_outcome))
+    }
+
+    fn admit_op_id(
+        &mut self,
+        resource: &ResourceKey,
+        target_value: &ResourceValue,
+        lane: &str,
+        auth: &AuthToken,
+    ) -> Result<u64, DispatchReject> {
+        if !auth.authorized {
+            return Err(DispatchReject::Unauthorized);
+        }
+        match self.execution.lifecycle {
+            LifecycleState::Suspending | LifecycleState::Suspended => {
+                return Err(DispatchReject::Suspending);
+            }
+            LifecycleState::Resuming => {
+                return Err(DispatchReject::Resuming);
+            }
+            LifecycleState::ShuttingDown | LifecycleState::Stopped => {
+                return Err(DispatchReject::RuntimeShuttingDown);
+            }
+            LifecycleState::Starting | LifecycleState::Running => {}
+        }
+
+        let actual_gen = self.current_generation();
+        match self.execution.ownership {
+            OwnershipState::Claimed(g) if g > 0 && g == auth.owner_generation => {}
+            _ => {
+                return Err(DispatchReject::StaleGeneration {
+                    expected: auth.owner_generation,
+                    actual: actual_gen,
+                });
+            }
+        }
+
+        if self.is_blocked_by_deadman(resource, target_value) {
+            return Err(DispatchReject::DeadmanFailsafe);
+        }
+
+        if self.execution.pending_ops.len() >= self.execution.max_in_flight {
+            return Err(DispatchReject::Backpressure {
+                lane: lane.to_owned(),
+                limit: self.execution.max_in_flight,
+            });
+        }
+
+        let op_id = self.execution.next_op_id;
+        let Some(next_id) = op_id.checked_add(1) else {
+            return Err(DispatchReject::Backpressure {
+                lane: lane.to_owned(),
+                limit: self.execution.max_in_flight,
+            });
+        };
+        if self.execution.pending_ops.contains_key(&op_id) {
+            return Err(DispatchReject::Backpressure {
+                lane: lane.to_owned(),
+                limit: self.execution.max_in_flight,
+            });
+        }
+        self.execution.next_op_id = next_id;
+        Ok(op_id)
     }
 
     fn admit_pending_op(
@@ -517,6 +597,10 @@ impl SimExecutionPorts {
                     actual: actual_gen,
                 });
             }
+        }
+
+        if self.is_blocked_by_deadman(&cmd.resource, &cmd.target_value) {
+            return Err(DispatchReject::DeadmanFailsafe);
         }
 
         if self.execution.pending_ops.len() >= self.execution.max_in_flight {
@@ -569,11 +653,10 @@ impl SimExecutionPorts {
 
     fn execute_pending_op(
         &mut self,
-        mut op: PendingOp,
+        op: PendingOp,
         clock: &SimClock,
         faults: &mut FaultEngine,
     ) -> (ExecutionOutcome, PersistOutcome) {
-        let op_id = op.op_id;
         if op.retired {
             return (
                 ExecutionOutcome::ConfirmedNotApplied {
@@ -619,8 +702,55 @@ impl SimExecutionPorts {
                 PersistOutcome::NotApplied,
             );
         }
+        if self.is_blocked_by_deadman(&op.command.resource, &op.command.target_value) {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: "dead-man failsafe tripped; unsafe fan/power mutation blocked"
+                        .to_owned(),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
+        self.execute_admitted_op(
+            op.op_id,
+            op.command.tx_id,
+            &op.command.resource,
+            &op.command.target_value,
+            &op.command.deadline,
+            op.command.origin,
+            clock,
+            faults,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_admitted_op(
+        &mut self,
+        op_id: u64,
+        tx_id: u64,
+        resource: &ResourceKey,
+        target_value: &ResourceValue,
+        deadline: &OpDeadline,
+        origin: WriteOrigin,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> (ExecutionOutcome, PersistOutcome) {
+        if matches!(origin, WriteOrigin::Normal(_))
+            && self
+                .hardware
+                .resources
+                .get(resource)
+                .is_some_and(|slot| slot.thermal_override_active)
+        {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: "resource locked by active EC thermal override".to_owned(),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
         // Check deadline before start.
-        if clock.is_expired(&op.command.deadline) {
+        if clock.is_expired(deadline) {
             return (
                 ExecutionOutcome::ConfirmedNotApplied {
                     reason: "deadline expired before start".to_owned(),
@@ -630,10 +760,17 @@ impl SimExecutionPorts {
         }
 
         let t_ns = clock.awake_now().as_nanos();
-        let res_label = op.command.resource.canonical_label();
+        let res_label = if faults.has_active_rules() {
+            Some(resource.canonical_label())
+        } else {
+            None
+        };
 
         // FaultPoint::BeforeStart
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::BeforeStart, t_ns) {
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::BeforeStart, t_ns))
+        {
             return match kind {
                 FaultKind::Timeout => (
                     ExecutionOutcome::ConfirmedNotApplied {
@@ -674,10 +811,7 @@ impl SimExecutionPorts {
                     PersistOutcome::NotApplied,
                 ),
                 FaultKind::EcThermalOverride { override_value } => {
-                    self.inject_ec_autonomous_write(
-                        &op.command.resource,
-                        ResourceValue::Int(override_value),
-                    );
+                    self.inject_ec_autonomous_write(resource, ResourceValue::Int(override_value));
                     (
                         ExecutionOutcome::ConfirmedNotApplied {
                             reason: "EC thermal override preempted start".to_owned(),
@@ -688,10 +822,10 @@ impl SimExecutionPorts {
             };
         }
 
-        op.started = true;
-
         // FaultPoint::AfterStartBeforeEffect
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterStartBeforeEffect, t_ns)
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::AfterStartBeforeEffect, t_ns))
         {
             return match kind {
                 FaultKind::Timeout => (
@@ -713,10 +847,7 @@ impl SimExecutionPorts {
                     PersistOutcome::NotApplied,
                 ),
                 FaultKind::EcThermalOverride { override_value } => {
-                    self.inject_ec_autonomous_write(
-                        &op.command.resource,
-                        ResourceValue::Int(override_value),
-                    );
+                    self.inject_ec_autonomous_write(resource, ResourceValue::Int(override_value));
                     (
                         ExecutionOutcome::OutcomeUnknown {
                             reason: "EC thermal override during in-flight start".to_owned(),
@@ -747,20 +878,20 @@ impl SimExecutionPorts {
             };
         }
 
-        // Apply hardware effect without redundant key/value cloning.
-        let new_rev = if let Some(slot) = self.hardware.resources.get_mut(&op.command.resource) {
-            slot.value = op.command.target_value;
+        // Apply hardware effect reusing existing slot buffer where possible.
+        let new_rev = if let Some(slot) = self.hardware.resources.get_mut(resource) {
+            slot.value.clone_from(target_value);
             slot.rev = slot.rev.saturating_add(1);
-            slot.last_origin = op.command.origin;
+            slot.last_origin = origin;
             slot.thermal_override_active = false;
             slot.rev
         } else {
             self.hardware.resources.insert(
-                op.command.resource.clone(),
+                resource.clone(),
                 ResourceSlot {
-                    value: op.command.target_value,
+                    value: target_value.clone(),
                     rev: 1,
-                    last_origin: op.command.origin,
+                    last_origin: origin,
                     cas_supported: true,
                     thermal_override_active: false,
                 },
@@ -769,13 +900,13 @@ impl SimExecutionPorts {
         };
 
         // FaultPoint::AfterEffectBeforeAck (hardware WAS mutated, ack lost / EC overrode!)
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterEffectBeforeAck, t_ns) {
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::AfterEffectBeforeAck, t_ns))
+        {
             return match kind {
                 FaultKind::EcThermalOverride { override_value } => {
-                    self.inject_ec_autonomous_write(
-                        &op.command.resource,
-                        ResourceValue::Int(override_value),
-                    );
+                    self.inject_ec_autonomous_write(resource, ResourceValue::Int(override_value));
                     (
                         ExecutionOutcome::OutcomeUnknown {
                             reason: "EC thermal override after hardware effect before ack"
@@ -827,8 +958,9 @@ impl SimExecutionPorts {
 
         // FaultPoint::AfterAckBeforeDurability (hardware acked, journal fsync/durability fault)
         let boot = clock.boot_now();
-        let persist_outcome = if let Some(kind) =
-            faults.check_fault(&res_label, FaultPoint::AfterAckBeforeDurability, t_ns)
+        let persist_outcome = if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::AfterAckBeforeDurability, t_ns))
         {
             match kind {
                 FaultKind::Enospc => {
@@ -849,9 +981,9 @@ impl SimExecutionPorts {
                         }
                         self.persistence.records.push(DurableJournalRecord {
                             seq,
-                            tx_id: op.command.tx_id,
+                            tx_id,
                             op_id,
-                            resource: op.command.resource,
+                            resource: resource.clone(),
                             boot_id: boot.boot_id,
                             boot_ns: boot.boot_ns,
                             outcome: PersistOutcome::AppliedDurabilityUnknown,
@@ -861,10 +993,7 @@ impl SimExecutionPorts {
                     PersistOutcome::AppliedDurabilityUnknown
                 }
                 FaultKind::EcThermalOverride { override_value } => {
-                    self.inject_ec_autonomous_write(
-                        &op.command.resource,
-                        ResourceValue::Int(override_value),
-                    );
+                    self.inject_ec_autonomous_write(resource, ResourceValue::Int(override_value));
                     PersistOutcome::AppliedDurabilityUnknown
                 }
                 FaultKind::Timeout | FaultKind::AlreadyInFlight | FaultKind::OutcomeUnknown => {
@@ -882,9 +1011,9 @@ impl SimExecutionPorts {
                 }
                 self.persistence.records.push(DurableJournalRecord {
                     seq,
-                    tx_id: op.command.tx_id,
+                    tx_id,
                     op_id,
-                    resource: op.command.resource,
+                    resource: resource.clone(),
                     boot_id: boot.boot_id,
                     boot_ns: boot.boot_ns,
                     outcome: PersistOutcome::AppliedDurable,
@@ -933,6 +1062,26 @@ impl SimExecutionPorts {
     /// - If `live == baseline_value` → `AlreadyBaseline`.
     /// - If `live == target_value` → swaps to `baseline_value` with `WriteOrigin::Compensation(tx_id)`.
     /// - Otherwise (`live != target && live != baseline`) → `Conflict { observed }` with 0 writes!
+    pub(crate) fn is_blocked_by_deadman(
+        &self,
+        resource: &ResourceKey,
+        target_value: &ResourceValue,
+    ) -> bool {
+        if !self.hardware.deadman_tripped {
+            return false;
+        }
+        match resource {
+            ResourceKey::FanDuty(_) => true,
+            ResourceKey::FanMode => {
+                !matches!(target_value, ResourceValue::Text(mode) if mode == "auto")
+            }
+            ResourceKey::Pwup | ResourceKey::ModeEnable => {
+                !matches!(target_value, ResourceValue::Bool(false))
+            }
+            _ => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn compare_and_compensate(
         &mut self,
@@ -944,10 +1093,71 @@ impl SimExecutionPorts {
         clock: &SimClock,
         faults: &mut FaultEngine,
     ) -> CasOutcome {
-        let t_ns = clock.awake_now().as_nanos();
-        let res_label = resource.canonical_label();
+        self.compare_and_compensate_inner(
+            tx_id,
+            resource,
+            expected_resource_rev,
+            target_value,
+            baseline_value,
+            false,
+            clock,
+            faults,
+        )
+    }
 
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::BeforeStart, t_ns) {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compare_and_compensate_with_absence(
+        &mut self,
+        tx_id: u64,
+        resource: &ResourceKey,
+        expected_resource_rev: u64,
+        target_value: &ResourceValue,
+        baseline_value: &ResourceValue,
+        was_absent: bool,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> CasOutcome {
+        self.compare_and_compensate_inner(
+            tx_id,
+            resource,
+            expected_resource_rev,
+            target_value,
+            baseline_value,
+            was_absent,
+            clock,
+            faults,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_and_compensate_inner(
+        &mut self,
+        tx_id: u64,
+        resource: &ResourceKey,
+        expected_resource_rev: u64,
+        target_value: &ResourceValue,
+        baseline_value: &ResourceValue,
+        was_absent: bool,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> CasOutcome {
+        if !was_absent && self.is_blocked_by_deadman(resource, baseline_value) {
+            return CasOutcome::Failed {
+                reason: "dead-man failsafe tripped; unsafe compensation write blocked".to_owned(),
+                unknown: false,
+            };
+        }
+        let t_ns = clock.awake_now().as_nanos();
+        let res_label = if faults.has_active_rules() {
+            Some(resource.canonical_label())
+        } else {
+            None
+        };
+
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::BeforeStart, t_ns))
+        {
             return match kind {
                 FaultKind::EcThermalOverride { override_value } => {
                     let obs = ResourceValue::Int(override_value);
@@ -980,6 +1190,9 @@ impl SimExecutionPorts {
         }
 
         let Some(slot) = self.hardware.resources.get(resource) else {
+            if was_absent {
+                return CasOutcome::AlreadyBaseline;
+            }
             return CasOutcome::Failed {
                 reason: "resource not found".to_owned(),
                 unknown: false,
@@ -987,8 +1200,8 @@ impl SimExecutionPorts {
         };
 
         // External EC autonomous override yields CompensationConflict (0 compensating writes),
-        // including the ABA case where EC autonomously wrote the same value as `target_value`.
-        if slot.thermal_override_active && slot.value != *baseline_value {
+        // including ABA cases where EC wrote either `target_value` or `baseline_value`.
+        if slot.thermal_override_active {
             return CasOutcome::Conflict {
                 observed: slot.value.clone(),
             };
@@ -1016,7 +1229,7 @@ impl SimExecutionPorts {
             };
         }
 
-        if slot.value == *baseline_value {
+        if !was_absent && slot.value == *baseline_value {
             return CasOutcome::AlreadyBaseline;
         }
 
@@ -1027,7 +1240,9 @@ impl SimExecutionPorts {
         }
 
         // Live == target_value: perform atomic swap to baseline_value.
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterStartBeforeEffect, t_ns)
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::AfterStartBeforeEffect, t_ns))
         {
             return match kind {
                 FaultKind::EcThermalOverride { override_value } => {
@@ -1058,7 +1273,10 @@ impl SimExecutionPorts {
             };
         }
 
-        let new_rev = {
+        let new_rev = if was_absent {
+            self.hardware.resources.remove(resource);
+            0
+        } else {
             let entry = self
                 .hardware
                 .resources
@@ -1071,7 +1289,10 @@ impl SimExecutionPorts {
             entry.rev
         };
 
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterEffectBeforeAck, t_ns) {
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::AfterEffectBeforeAck, t_ns))
+        {
             match kind {
                 FaultKind::EcThermalOverride { override_value } => {
                     let obs = ResourceValue::Int(override_value);
@@ -1108,6 +1329,9 @@ impl SimExecutionPorts {
     /// returns a deterministic safe auto-cooling curve driven by `cpu_temp_c` so restoring
     /// auto mode causally restores cooling even if `FanDuty(0)` was previously `0`.
     pub fn current_fan_duty_pct(&self) -> u8 {
+        if self.hardware.deadman_tripped {
+            return 100;
+        }
         if let Some(mode_slot) = self.hardware.resources.get(&ResourceKey::FanMode) {
             if matches!(&mode_slot.value, ResourceValue::Text(mode) if mode == "auto") {
                 let t = self.hardware.cpu_temp_c;

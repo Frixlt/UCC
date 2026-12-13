@@ -568,11 +568,25 @@ fn initial_heatsink_temp_qss(
     Ok(canonicalize_f64(t_sink_qss.clamp(lo, hi)))
 }
 
+struct MetricsScratch {
+    errs: Vec<(f64, f64)>,
+    deriv_errs: Vec<f64>,
+}
+
+impl MetricsScratch {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            errs: Vec::with_capacity(cap),
+            deriv_errs: Vec::with_capacity(cap),
+        }
+    }
+}
+
 fn evaluate_trajectory_into(
     params: &ThermalPlantParams,
     samples: &[ThermalObservation],
     mut preds_out: Option<&mut Vec<(f64, f64)>>,
-    mut errs_scratch: Option<&mut Vec<(f64, f64)>>,
+    mut metrics_scratch: Option<&mut MetricsScratch>,
 ) -> Result<Option<TrajectoryMetrics>, CalibrationError> {
     let solver = BackwardEulerSolver::default();
     let first = samples[0];
@@ -596,10 +610,11 @@ fn evaluate_trajectory_into(
         preds.reserve(samples.len());
         preds.push((plant.cpu_temp_c, plant.gpu_temp_c));
     }
-    let compute_metrics = errs_scratch.is_some();
-    if let Some(errs) = errs_scratch.as_deref_mut() {
-        errs.clear();
-        errs.reserve(samples.len() - 1);
+    if let Some(scratch) = metrics_scratch.as_deref_mut() {
+        scratch.errs.clear();
+        scratch.errs.reserve(samples.len() - 1);
+        scratch.deriv_errs.clear();
+        scratch.deriv_errs.reserve(samples.len() - 1);
     }
     let mut max_abs = 0.0f64;
     let mut max_under_cpu = 0.0f64;
@@ -607,11 +622,6 @@ fn evaluate_trajectory_into(
     let mut pred_peak_cpu = plant.cpu_temp_c;
     let mut obs_peak_cpu = samples[0].observed_cpu_temp_c;
     let mut prev_pred_cpu = plant.cpu_temp_c;
-    let mut deriv_errs = if compute_metrics {
-        Vec::with_capacity(samples.len().saturating_sub(1))
-    } else {
-        Vec::new()
-    };
     let mut max_abs_deriv = 0.0f64;
 
     for win in samples.windows(2) {
@@ -632,7 +642,8 @@ fn evaluate_trajectory_into(
             preds.push((pred_cpu, pred_gpu));
         }
 
-        if let Some(errs) = errs_scratch.as_deref_mut() {
+        if let Some(scratch) = metrics_scratch.as_deref_mut() {
+            let errs = &mut scratch.errs;
             let signed_cpu = pred_cpu - cur.observed_cpu_temp_c;
             let signed_gpu = pred_gpu - cur.observed_gpu_temp_c;
             let err_cpu = signed_cpu.abs();
@@ -662,16 +673,17 @@ fn evaluate_trajectory_into(
                     ));
                 }
                 max_abs_deriv = max_abs_deriv.max(de);
-                deriv_errs.push(de);
+                scratch.deriv_errs.push(de);
             }
             prev_pred_cpu = pred_cpu;
         }
     }
 
-    if !compute_metrics {
+    let Some(scratch) = metrics_scratch.as_deref() else {
         return Ok(None);
-    }
-    let errs = errs_scratch.as_deref().map_or(&[][..], Vec::as_slice);
+    };
+    let errs = scratch.errs.as_slice();
+    let deriv_errs = scratch.deriv_errs.as_slice();
     let n = (samples.len() - 1) as f64;
     let (rmse_cpu_c, rmse_gpu_c, combined_rmse_c, mae_cpu_c, mae_gpu_c, bias_cpu_c, bias_gpu_c) =
         if max_abs == 0.0 {
@@ -707,7 +719,7 @@ fn evaluate_trajectory_into(
         0.0
     } else {
         let mut sq_d = 0.0f64;
-        for &de in &deriv_errs {
+        for &de in deriv_errs {
             let sd = de / max_abs_deriv;
             sq_d += sd * sd;
         }
@@ -756,8 +768,8 @@ pub fn evaluate_trajectory(
 ) -> Result<(TrajectoryMetrics, Vec<(f64, f64)>), CalibrationError> {
     validate_split("trajectory", samples)?;
     let mut preds = Vec::with_capacity(samples.len());
-    let mut errs = Vec::with_capacity(samples.len() - 1);
-    let metrics = evaluate_trajectory_into(params, samples, Some(&mut preds), Some(&mut errs))?
+    let mut scratch = MetricsScratch::with_capacity(samples.len() - 1);
+    let metrics = evaluate_trajectory_into(params, samples, Some(&mut preds), Some(&mut scratch))?
         .expect("metrics requested");
     Ok((metrics, preds))
 }
@@ -990,13 +1002,31 @@ pub fn calibrate_thermal_plant(
 ) -> Result<CalibrationReport, CalibrationError> {
     validate_split("train", &dataset.train)?;
     validate_split("holdout", &dataset.holdout)?;
+    calibrate_thermal_plant_validated(
+        &dataset.train,
+        &dataset.holdout,
+        initial,
+        bounds,
+        thresholds,
+        max_iters,
+    )
+}
+
+fn calibrate_thermal_plant_validated(
+    train: &[ThermalObservation],
+    holdout: &[ThermalObservation],
+    initial: ThermalPlantParams,
+    bounds: ParameterBounds,
+    thresholds: CalibrationThresholds,
+    max_iters: usize,
+) -> Result<CalibrationReport, CalibrationError> {
     validate_bounds_and_params(&initial, &bounds, false)?;
     validate_thresholds(&thresholds)?;
     {
-        let train_start = dataset.train[0].boot_ns;
-        let train_end = dataset.train[dataset.train.len() - 1].boot_ns;
-        let hold_start = dataset.holdout[0].boot_ns;
-        let hold_end = dataset.holdout[dataset.holdout.len() - 1].boot_ns;
+        let train_start = train[0].boot_ns;
+        let train_end = train[train.len() - 1].boot_ns;
+        let hold_start = holdout[0].boot_ns;
+        let hold_end = holdout[holdout.len() - 1].boot_ns;
         if train_start <= hold_end && hold_start <= train_end {
             return Err(CalibrationError::SplitTimestampOverlap {
                 boot_ns: train_start.max(hold_start),
@@ -1011,14 +1041,10 @@ pub fn calibrate_thermal_plant(
         cur[i] = cur[i].clamp(min_arr[i], max_arr[i]);
     }
 
-    let mut errs_scratch = Vec::with_capacity(dataset.train.len().max(dataset.holdout.len()));
-    let mut best_train = evaluate_trajectory_into(
-        &array_to_params(cur),
-        &dataset.train,
-        None,
-        Some(&mut errs_scratch),
-    )?
-    .expect("metrics requested");
+    let mut scratch = MetricsScratch::with_capacity(train.len().max(holdout.len()));
+    let mut best_train =
+        evaluate_trajectory_into(&array_to_params(cur), train, None, Some(&mut scratch))?
+            .expect("metrics requested");
     let mut step_frac = 0.20f64;
     let mut iterations = 0usize;
 
@@ -1037,9 +1063,9 @@ pub fn calibrate_thermal_plant(
                 cand[i] = cand_val;
                 let metrics = evaluate_trajectory_into(
                     &array_to_params(cand),
-                    &dataset.train,
+                    train,
                     None,
-                    Some(&mut errs_scratch),
+                    Some(&mut scratch),
                 )?
                 .expect("metrics requested");
                 if metrics.combined_rmse_c + 1e-9 < best_train.combined_rmse_c {
@@ -1059,17 +1085,13 @@ pub fn calibrate_thermal_plant(
     }
 
     let calibrated_params = array_to_params(cur);
-    let holdout_metrics = evaluate_trajectory_into(
-        &calibrated_params,
-        &dataset.holdout,
-        None,
-        Some(&mut errs_scratch),
-    )?
-    .expect("metrics requested");
+    let holdout_metrics =
+        evaluate_trajectory_into(&calibrated_params, holdout, None, Some(&mut scratch))?
+            .expect("metrics requested");
     let identifiability = assess_identifiability_validated(
         &calibrated_params,
         &bounds,
-        &dataset.train,
+        train,
         thresholds.min_parameter_sensitivity,
     )?;
 
@@ -1145,11 +1167,10 @@ pub fn compute_series_source_digest_sha256(
 
 /// Computes a timestamp-rebase-invariant SHA-256 digest over `(raw_units, dt_from_start_ns, channels)` so
 /// shifting the same trajectory to different absolute timestamps is detected (`A3-RC-002`).
-#[must_use]
-pub fn compute_relative_trajectory_digest_sha256(
+fn compute_relative_trajectory_digest_bytes(
     samples: &[ThermalObservation],
     raw_units: &RawUnits,
-) -> String {
+) -> [u8; 32] {
     let mut h = Sha256Hasher::new();
     for field in [
         raw_units.time_unit.as_str(),
@@ -1180,7 +1201,17 @@ pub fn compute_relative_trajectory_digest_sha256(
                 .to_le_bytes(),
         );
     }
-    digest_to_hex(&h.finalize())
+    h.finalize()
+}
+
+#[must_use]
+pub fn compute_relative_trajectory_digest_sha256(
+    samples: &[ThermalObservation],
+    raw_units: &RawUnits,
+) -> String {
+    digest_to_hex(&compute_relative_trajectory_digest_bytes(
+        samples, raw_units,
+    ))
 }
 
 /// Rebases a trajectory's `boot_ns` timestamps to start at `new_start_boot_ns` while strictly
@@ -1253,7 +1284,17 @@ fn validate_series_provenance(
         )));
     }
     let computed = if let Some(orig_start_ns) = prov.rebased_from_start_ns {
-        let mut reconstructed = Vec::with_capacity(samples.len());
+        let mut h = Sha256Hasher::new();
+        for field in [
+            prov.raw_units.time_unit.as_str(),
+            prov.raw_units.power_unit.as_str(),
+            prov.raw_units.temp_unit.as_str(),
+            prov.raw_units.duty_unit.as_str(),
+        ] {
+            h.update(&(field.len() as u64).to_le_bytes());
+            h.update(field.as_bytes());
+        }
+        h.update(&(samples.len() as u64).to_le_bytes());
         for s in samples {
             let offset = s.boot_ns.checked_sub(first_ns).ok_or_else(|| {
                 CalibrationError::InvalidProvenance(format!(
@@ -1265,11 +1306,23 @@ fn validate_series_provenance(
                     "{split} reconstructed original timestamp overflow"
                 ))
             })?;
-            let mut copy = *s;
-            copy.boot_ns = orig_boot_ns;
-            reconstructed.push(copy);
+            h.update(&orig_boot_ns.to_le_bytes());
+            h.update(&canonicalize_f64(s.cpu_power_w).to_bits().to_le_bytes());
+            h.update(&canonicalize_f64(s.gpu_power_w).to_bits().to_le_bytes());
+            h.update(&canonicalize_f64(s.ambient_temp_c).to_bits().to_le_bytes());
+            h.update(&[s.fan_duty_pct, s.pump_duty_pct]);
+            h.update(
+                &canonicalize_f64(s.observed_cpu_temp_c)
+                    .to_bits()
+                    .to_le_bytes(),
+            );
+            h.update(
+                &canonicalize_f64(s.observed_gpu_temp_c)
+                    .to_bits()
+                    .to_le_bytes(),
+            );
         }
-        compute_series_source_digest_sha256(&reconstructed, &prov.raw_units)
+        digest_to_hex(&h.finalize())
     } else {
         compute_series_source_digest_sha256(samples, &prov.raw_units)
     };
@@ -1361,11 +1414,11 @@ pub fn calibrate_thermal_plant_with_mode(
                 "train and holdout share identical immutable source_digest_sha256".to_owned(),
             ));
         }
-        let rel_train = compute_relative_trajectory_digest_sha256(
+        let rel_train = compute_relative_trajectory_digest_bytes(
             &dataset.train,
             &dataset.train_provenance.raw_units,
         );
-        let rel_holdout = compute_relative_trajectory_digest_sha256(
+        let rel_holdout = compute_relative_trajectory_digest_bytes(
             &dataset.holdout,
             &dataset.holdout_provenance.raw_units,
         );
@@ -1397,10 +1450,11 @@ pub fn calibrate_thermal_plant_with_mode(
         };
         let win_k = 4usize.min(dataset.train.len()).min(dataset.holdout.len());
         if win_k >= 2 {
-            let mut train_windows = std::collections::BTreeSet::new();
+            let mut train_windows: std::collections::BTreeSet<[u8; 32]> =
+                std::collections::BTreeSet::new();
             for w in dataset.train.windows(win_k) {
                 if is_non_trivial_window(w) {
-                    train_windows.insert(compute_relative_trajectory_digest_sha256(
+                    train_windows.insert(compute_relative_trajectory_digest_bytes(
                         w,
                         &dataset.train_provenance.raw_units,
                     ));
@@ -1410,7 +1464,7 @@ pub fn calibrate_thermal_plant_with_mode(
                 if !is_non_trivial_window(w) {
                     continue;
                 }
-                let hw = compute_relative_trajectory_digest_sha256(
+                let hw = compute_relative_trajectory_digest_bytes(
                     w,
                     &dataset.holdout_provenance.raw_units,
                 );
@@ -1424,11 +1478,14 @@ pub fn calibrate_thermal_plant_with_mode(
         }
     }
 
-    let plain = CalibrationDataset {
-        train: dataset.train.clone(),
-        holdout: dataset.holdout.clone(),
-    };
-    let mut report = calibrate_thermal_plant(&plain, initial, bounds, thresholds, max_iterations)?;
+    let mut report = calibrate_thermal_plant_validated(
+        &dataset.train,
+        &dataset.holdout,
+        initial,
+        bounds,
+        thresholds,
+        max_iterations,
+    )?;
     if mode == CalibrationMode::Certification {
         report.holdout_independence_verified = true;
         report.status = if report.thresholds_met {

@@ -717,18 +717,23 @@ class CausalVmRestoreTests(unittest.TestCase):
         import gzip
         import tempfile
 
-        with tempfile.TemporaryDirectory() as tmp:
-            big_raw = pathlib.Path(tmp) / "wmi.ko"
-            with big_raw.open("wb") as fh:
-                fh.truncate(RUNNER.MAX_KERNEL_MODULE_BYTES + 1)
-            with self.assertRaisesRegex(RuntimeError, "safety bound"):
-                RUNNER.decompress_kernel_module(big_raw)
+        orig_cap = RUNNER.MAX_KERNEL_MODULE_BYTES
+        try:
+            RUNNER.MAX_KERNEL_MODULE_BYTES = 64 * 1024
+            with tempfile.TemporaryDirectory() as tmp:
+                big_raw = pathlib.Path(tmp) / "wmi.ko"
+                with big_raw.open("wb") as fh:
+                    fh.truncate(RUNNER.MAX_KERNEL_MODULE_BYTES + 1)
+                with self.assertRaisesRegex(RuntimeError, "safety bound"):
+                    RUNNER.decompress_kernel_module(big_raw)
 
-            bomb_gz = pathlib.Path(tmp) / "wmi.ko.gz"
-            with gzip.open(bomb_gz, "wb") as gz_fh:
-                gz_fh.write(b"\x00" * (RUNNER.MAX_KERNEL_MODULE_BYTES + 1024))
-            with self.assertRaisesRegex(RuntimeError, "safety bound"):
-                RUNNER.decompress_kernel_module(bomb_gz)
+                bomb_gz = pathlib.Path(tmp) / "wmi.ko.gz"
+                with gzip.open(bomb_gz, "wb") as gz_fh:
+                    gz_fh.write(b"\x00" * (RUNNER.MAX_KERNEL_MODULE_BYTES + 1024))
+                with self.assertRaisesRegex(RuntimeError, "safety bound"):
+                    RUNNER.decompress_kernel_module(bomb_gz)
+        finally:
+            RUNNER.MAX_KERNEL_MODULE_BYTES = orig_cap
 
     def test_resolve_wmi_module_path_rejects_oversized_modules_dep(self) -> None:
         import tempfile
@@ -832,7 +837,7 @@ class CausalVmRestoreTests(unittest.TestCase):
             RUNNER._decompress_cmd_bounded(
                 [sys.executable, "-c", "import time; time.sleep(5)"],
                 fake_mod,
-                timeout_s=0.3,
+                timeout_s=0.1,
             )
 
     def test_qmp_watcher_suspend_wakeup_quit_and_buffer_cap(self) -> None:
@@ -890,7 +895,7 @@ class CausalVmRestoreTests(unittest.TestCase):
                 stop_ev = threading.Event()
                 wt = threading.Thread(
                     target=RUNNER.qmp_suspend_wakeup_watcher,
-                    args=(sock_path, stop_ev, state, lock, 5.0),
+                    args=(sock_path, stop_ev, state, lock, 5.0, 0.01),
                     daemon=True,
                 )
                 wt.start()
@@ -1022,7 +1027,7 @@ class CausalVmRestoreTests(unittest.TestCase):
                     pathlib.Path("/dev/null"),
                     input_bytes=b"payload" * 128,
                     max_bytes=16,
-                    timeout_s=0.2,
+                    timeout_s=0.1,
                 )
             gc.collect()
 
@@ -1205,6 +1210,232 @@ class CausalVmRestoreTests(unittest.TestCase):
             self.assertEqual(len(opened_fds), 1)
             self.assertNotIn(opened_fds[0], closed_fds)
             self.assertEqual(list(pathlib.Path(td).iterdir()), [])
+
+
+    def test_resolve_qemu_empty_explicit_fails_closed_and_share_decoupled(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "must not be empty"):
+            RUNNER.resolve_qemu("")
+        with tempfile.TemporaryDirectory() as td:
+            prefix = pathlib.Path(td) / "bundled_qemu"
+            bin_dir = prefix / "bin"
+            share_dir = prefix / "share" / "qemu"
+            bin_dir.mkdir(parents=True)
+            share_dir.mkdir(parents=True)
+            fake_qemu = bin_dir / "qemu-system-x86_64"
+            fake_qemu.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_qemu.chmod(0o755)
+            # No lib/ directory exists, yet share/qemu must still be wired via -L.
+            cand, _env, extra = RUNNER.resolve_qemu(str(fake_qemu))
+            self.assertEqual(cand, fake_qemu)
+            self.assertEqual(extra, ["-L", str(share_dir)])
+            with unittest.mock.patch.dict(os.environ, {"QEMU_BIN": str(fake_qemu)}, clear=False):
+                cand2, _env2, extra2 = RUNNER.resolve_qemu(None)
+                self.assertEqual(cand2, fake_qemu)
+                self.assertEqual(extra2, ["-L", str(share_dir)])
+
+    def test_discover_elf_deps_uses_c_locale_and_strips_ld_vars(self) -> None:
+        import subprocess
+        captured_env: dict[str, str] = {}
+
+        def _fake_run(cmd, *, capture_output, text, timeout, env=None):
+            nonlocal captured_env
+            captured_env = dict(env or {})
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="\tnot a dynamic executable\n", stderr=""
+            )
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {
+                "LC_ALL": "fr_FR.UTF-8",
+                "LANG": "de_DE.UTF-8",
+                "LD_PRELOAD": "/tmp/evil.so",
+                "LD_LIBRARY_PATH": "/tmp/evil_lib",
+                "LD_AUDIT": "/tmp/audit.so",
+            },
+            clear=False,
+        ), unittest.mock.patch.object(RUNNER.subprocess, "run", side_effect=_fake_run):
+            deps = RUNNER.discover_elf_deps(pathlib.Path("/bin/true"))
+        self.assertEqual(deps, [])
+        self.assertEqual(captured_env.get("LC_ALL"), "C")
+        self.assertEqual(captured_env.get("LANG"), "C")
+        self.assertNotIn("LD_PRELOAD", captured_env)
+        self.assertNotIn("LD_LIBRARY_PATH", captured_env)
+        self.assertNotIn("LD_AUDIT", captured_env)
+
+    def test_is_wmi_builtin_detects_modules_builtin_and_kconfig(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mod_root = pathlib.Path(td) / "6.12.0-builtin"
+            mod_root.mkdir()
+            (mod_root / "modules.builtin").write_text(
+                "kernel/drivers/platform/x86/wmi.ko\n", encoding="utf-8"
+            )
+            self.assertTrue(RUNNER.is_wmi_builtin("6.12.0-builtin", module_roots=(mod_root,)))
+
+            mod_root2 = pathlib.Path(td) / "6.12.0-kcfg"
+            kdir2 = mod_root2 / "build"
+            kdir2.mkdir(parents=True)
+            (kdir2 / ".config").write_text("CONFIG_ACPI_WMI=y\n", encoding="utf-8")
+            self.assertTrue(
+                RUNNER.is_wmi_builtin("6.12.0-kcfg", module_roots=(mod_root2,), kdir=kdir2)
+            )
+            self.assertFalse(
+                RUNNER.is_wmi_builtin("6.12.0-none", module_roots=(pathlib.Path(td) / "missing",))
+            )
+
+    def test_build_guest_initramfs_supports_loadable_and_builtin_wmi(self) -> None:
+        for with_wmi in (True, False):
+            with tempfile.TemporaryDirectory() as td:
+                wd = pathlib.Path(td)
+                fake_bin = wd / "fake_bin"
+                fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                fake_bin.chmod(0o755)
+                uwcc_ko = wd / "uwcc_rs.ko"
+                uwcc_ko.write_bytes(b"UWCC")
+                wmi_ko = wd / "wmi.ko" if with_wmi else None
+                if wmi_ko is not None:
+                    wmi_ko.write_bytes(b"WMI")
+
+                with unittest.mock.patch.object(RUNNER, "resolve_busybox", return_value=fake_bin), \
+                     unittest.mock.patch.object(RUNNER.shutil, "which", return_value=str(fake_bin)), \
+                     unittest.mock.patch.object(RUNNER, "discover_elf_deps", return_value=[]), \
+                     unittest.mock.patch.object(RUNNER, "create_cpio_newc", side_effect=lambda _s, out: out.write_bytes(b"cpio")):
+                    out = RUNNER.build_guest_initramfs(wd, uwcc_ko, wmi_ko, fake_bin)
+                self.assertTrue(out.is_file())
+                init_text = (wd / "initramfs_root" / "init").read_text(encoding="utf-8")
+                if with_wmi:
+                    self.assertTrue((wd / "initramfs_root" / "lib" / "modules" / "wmi.ko").is_file())
+                    self.assertIn("insmod /lib/modules/wmi.ko", init_text)
+                else:
+                    self.assertFalse((wd / "initramfs_root" / "lib" / "modules" / "wmi.ko").exists())
+                    self.assertIn("[ -d /sys/bus/wmi ]", init_text)
+
+    def test_check_dmesg_and_serial_tail_searches_end_marker_after_begin(self) -> None:
+        serial_ok = (
+            "===UWCC_DRIVER_VM_DMESG_END=== stray before begin\n"
+            "===UWCC_DRIVER_VM_DMESG_BEGIN===\n"
+            "clean kernel log\n"
+            "===UWCC_DRIVER_VM_DMESG_END===\n"
+            "clean shutdown\n"
+        )
+        self.assertIn("clean kernel log", RUNNER.check_dmesg_and_serial_tail(serial_ok))
+        serial_bad_tail = (
+            "===UWCC_DRIVER_VM_DMESG_END=== stray\n"
+            "===UWCC_DRIVER_VM_DMESG_BEGIN===\n"
+            "clean kernel log\n"
+            "===UWCC_DRIVER_VM_DMESG_END===\n"
+            "Kernel panic - not syncing\n"
+        )
+        with self.assertRaisesRegex(RuntimeError, "serial tail"):
+            RUNNER.check_dmesg_and_serial_tail(serial_bad_tail)
+
+    def test_parse_guest_report_rejects_malformed_duplicates_and_extra_failures(self) -> None:
+        import json
+        with self.assertRaisesRegex(RuntimeError, "JSON object"):
+            RUNNER.parse_guest_report("[]")
+        with self.assertRaisesRegex(RuntimeError, "not an object"):
+            RUNNER.parse_guest_report(json.dumps({"all_passed": True, "tests": ["bad"]}))
+        valid_tests = [{"name": n, "passed": True} for n in RUNNER.EXPECTED_GUEST_TESTS]
+        parsed = RUNNER.parse_guest_report(json.dumps({"all_passed": True, "tests": valid_tests}))
+        self.assertTrue(parsed["all_passed"])
+        dup_tests = valid_tests + [{"name": RUNNER.EXPECTED_GUEST_TESTS[0], "passed": True}]
+        with self.assertRaisesRegex(RuntimeError, "duplicate test name"):
+            RUNNER.parse_guest_report(json.dumps({"all_passed": True, "tests": dup_tests}))
+        extra_fail = valid_tests + [{"name": "unexpected_extra_test", "passed": False}]
+        with self.assertRaisesRegex(RuntimeError, "guest test failed"):
+            RUNNER.parse_guest_report(json.dumps({"all_passed": True, "tests": extra_fail}))
+
+    def test_resolve_wmi_module_path_rejects_intra_root_symlink(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_root = pathlib.Path(tmp) / "modules" / "6.12.0-test"
+            wmi_dir = mod_root / "kernel" / "drivers" / "platform" / "wmi"
+            wmi_dir.mkdir(parents=True)
+            real_mod = wmi_dir / "real_wmi.ko"
+            real_mod.write_bytes(b"real")
+            (wmi_dir / "wmi.ko").symlink_to(real_mod)
+            (mod_root / "modules.dep").write_text(
+                "kernel/drivers/platform/wmi/wmi.ko:\n", encoding="utf-8"
+            )
+            with self.assertRaises(FileNotFoundError):
+                RUNNER.resolve_wmi_module_path("6.12.0-test", module_roots=(mod_root,))
+
+    def test_discover_elf_deps_handles_malformed_arrow_lines(self) -> None:
+        fake_res = unittest.mock.Mock(
+            returncode=0,
+            stdout="\tlibfoo.so => \n\t => \n\t => /nonexistent/libbar.so (0x1234)\n",
+            stderr="",
+        )
+        with unittest.mock.patch.object(RUNNER.subprocess, "run", return_value=fake_res):
+            deps = RUNNER.discover_elf_deps(pathlib.Path("/bin/true"))
+        self.assertEqual(deps, [])
+
+
+    def test_discover_elf_deps_rejects_traversal_and_directories(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            real_so = tmp_dir / "libok.so"
+            real_so.write_bytes(b"ELF")
+            traversal = f"{tmp_dir}/sub/../libok.so"
+            (tmp_dir / "sub").mkdir()
+            fake_res = unittest.mock.Mock(
+                returncode=0,
+                stdout=(
+                    f"\tlibbad.so => {traversal} (0x1)\n"
+                    f"\tlibdir.so => {tmp_dir} (0x2)\n"
+                    f"\tlibok.so => {real_so} (0x3)\n"
+                ),
+                stderr="",
+            )
+            with unittest.mock.patch.object(RUNNER.subprocess, "run", return_value=fake_res):
+                deps = RUNNER.discover_elf_deps(pathlib.Path("/bin/true"))
+            self.assertEqual(deps, [(real_so, str(real_so).lstrip("/"))])
+
+    def test_decompress_kernel_module_rejects_intermediate_dir_symlink(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp).resolve()
+            real_dir = tmp_path / "real"
+            real_dir.mkdir()
+            ko = real_dir / "wmi.ko"
+            ko.write_bytes(b"ELF_MOD")
+            link_dir = tmp_path / "link_dir"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaises(RuntimeError):
+                RUNNER.decompress_kernel_module(link_dir / "wmi.ko")
+
+    def test_usrmerge_symlinked_module_root_resolves_wmi_and_builtin(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp).resolve()
+            usr_lib = base / "usr" / "lib" / "modules" / "6.12.0-usrmerge"
+            wmi_dir = usr_lib / "kernel" / "drivers" / "platform" / "wmi"
+            wmi_dir.mkdir(parents=True)
+            ko = wmi_dir / "wmi.ko"
+            ko.write_bytes(b"ELF_WMI")
+            (usr_lib / "modules.dep").write_text(
+                "kernel/drivers/platform/wmi/wmi.ko:\n", encoding="utf-8"
+            )
+            (usr_lib / "modules.builtin").write_text(
+                "kernel/drivers/platform/wmi/wmi.ko\n", encoding="utf-8"
+            )
+            # Simulate usrmerge /lib -> usr/lib symlink
+            (base / "lib").symlink_to(base / "usr" / "lib")
+            symlinked_root = base / "lib" / "modules" / "6.12.0-usrmerge"
+            resolved = RUNNER.resolve_wmi_module_path(
+                "6.12.0-usrmerge", module_roots=(symlinked_root,)
+            )
+            self.assertEqual(resolved, ko.resolve())
+            self.assertTrue(
+                RUNNER.is_wmi_builtin(
+                    "6.12.0-usrmerge", module_roots=(symlinked_root,)
+                )
+            )
 
 
 if __name__ == "__main__":

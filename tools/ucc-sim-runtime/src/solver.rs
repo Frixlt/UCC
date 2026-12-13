@@ -250,7 +250,7 @@ impl BackwardEulerSolver {
                     });
                 }
                 let final_g = (y - y_prev - dt * final_f).abs();
-                let final_tol = tol * 10.0;
+                let final_tol = self.abs_tol + self.rel_tol * y.abs().max(y_prev.abs());
                 if !final_g.is_finite() || !final_tol.is_finite() {
                     return Err(SolverError::SolverNonConvergence {
                         reason: "non-finite converged residual or tolerance overflow".to_owned(),
@@ -344,6 +344,18 @@ impl BackwardEulerSolver {
             });
         }
 
+        let rhs = (power_w - (temp_next - ambient_c) / r_eff) / c_th;
+        let residual = ((temp_next - temp_prev_c) - dt_s * rhs).abs();
+        let scale = temp_next.abs().max(temp_prev_c.abs());
+        let tol = self.abs_tol + self.rel_tol * scale;
+        if !residual.is_finite() || !tol.is_finite() || residual > tol {
+            return Err(SolverError::SolverNonConvergence {
+                reason: "thermal plant step residual exceeded tolerance".to_owned(),
+                iter: 1,
+                residual: finite_residual(residual),
+            });
+        }
+
         Ok(canonicalize_f64(temp_next))
     }
 }
@@ -370,5 +382,33 @@ mod tests {
             err2,
             Err(SolverError::SolverNonConvergence { iter: 0, .. })
         ));
+    }
+
+    #[test]
+    fn step_thermal_plant_rejects_overflowing_tolerance() {
+        let solver = BackwardEulerSolver {
+            abs_tol: f64::MAX,
+            rel_tol: f64::MAX,
+            ..Default::default()
+        };
+        let err = solver.step_thermal_plant(0.1, 40.0, 25.0, 50.0, 1.0, 10.0, 50, 0.1);
+        assert!(matches!(
+            err,
+            Err(SolverError::SolverNonConvergence { iter: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn step_thermal_plant_verifies_residual_against_tolerance() {
+        let ultra_tight = BackwardEulerSolver {
+            abs_tol: f64::MIN_POSITIVE,
+            rel_tol: f64::MIN_POSITIVE,
+            max_iters: 16,
+        };
+        let err = ultra_tight.step_thermal_plant(1.0, 50.0, 25.0, 1e12, 0.35, 18.0, 50, 0.1);
+        assert!(
+            matches!(err, Err(SolverError::SolverNonConvergence { iter: 1, .. })),
+            "expected residual non-convergence error, got {err:?}"
+        );
     }
 }

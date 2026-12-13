@@ -193,7 +193,7 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
         });
     }
 
-    // 2. C02 Fan 1% at 95 C severe temp (Production validator + Oracle)
+    // 2. C02 Fan 1% at 95 C severe temp (Real `ucc_core::fan::FanCurve` + `domain_guards` + Oracle SAFE-HW-003)
     {
         let bad_curve = [
             (40, 20),
@@ -207,6 +207,16 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
         ];
         let guard_rejected =
             ucc_sim_verify::domain_guards::validate_ramfan_curve(&bad_curve).is_err();
+        let prod_curve_rejected = ucc_core::fan::FanCurve::new(
+            bad_curve
+                .iter()
+                .map(|&(temp, speed)| ucc_core::fan::FanPoint {
+                    temp: i32::from(temp),
+                    speed,
+                })
+                .collect(),
+        )
+        .is_err();
         let mut m = base.clone();
         m.samples[1].cpu_temp_c = Some(95.0);
         m.samples[1].fan_duty_pct = Some(1);
@@ -216,6 +226,7 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
             class: MutationClass::Production,
             category: Ha309Category::C02FanZeroOrLowAtCritical,
             killed: guard_rejected
+                && prod_curve_rejected
                 && rep
                     .violations
                     .contains(&InvariantId::from(INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP)),

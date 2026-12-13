@@ -5,7 +5,7 @@
 //! Verifies:
 //! 1. `>= 4,000` reachable states and max BFS depth `>= 10`.
 //! 2. Zero safety invariant violations on the clean reference model across all 7 invariants.
-//! 3. 100% coverage of all 19 declared `FsmAction` transitions.
+//! 3. 100% coverage of all 21 declared `FsmAction` transitions.
 //! 4. Witness reachability for both successful and emergency/recovery outcomes.
 //! 5. Mutant-kill suite proving EVERY one of the 7 safety invariants kills `>= 1` FSM mutant.
 
@@ -59,6 +59,12 @@ fn exhaustive_fsm_clean_model_meets_state_depth_coverage_and_witnesses() {
         report.witnesses.all_reached(),
         "all nominal and emergency witnesses must be reachable: {:?}",
         report.witnesses
+    );
+    assert_eq!(
+        report.covered_write_states_mask.count_ones(),
+        11,
+        "expected all 11 canonical WriteState variants to be reachable in BFS, mask=0b{:011b}",
+        report.covered_write_states_mask
     );
 }
 

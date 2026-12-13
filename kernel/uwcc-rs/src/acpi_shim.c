@@ -43,6 +43,7 @@
 #include <linux/printk.h>
 #include <linux/ratelimit.h>
 #include <linux/reboot.h>
+#include <linux/security.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -277,6 +278,11 @@ static bool uwcc_ec_reg_affects_fan_cache(u16 addr)
 	       addr == 0x1804U || addr == 0x1809U;
 }
 
+/*
+ * F-14: On 0x0751 only BIT(6) (FAN_MODE_BOOST, mask 0x40) is gated by the
+ * dead-man switch; BIT(7,5,4) performance-profile writes stay outside the
+ * manual-fan dead-man domain.
+ */
 static bool uwcc_ec_write_is_manual_fan(u16 addr, u8 val)
 {
 	if (addr == 0x0751U)
@@ -602,11 +608,14 @@ int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
 	 * Pre-read fast-fail avoids issuing an unnecessary blocking ECRR when
 	 * authority is already stale; uwcc_ec_write_locked re-enforces the same
 	 * fence at every ECRW dispatch frontier after ECRR and before each retry.
+	 * Full-byte writes skip ECRR entirely, so the dispatch frontier suffices.
 	 */
-	ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
-	if (ret) {
-		mutex_unlock(&uwcc_ec_lock);
-		return ret;
+	if ((u8)(write_mask | force_clear_mask) != 0xFFU) {
+		ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
+		if (ret) {
+			mutex_unlock(&uwcc_ec_lock);
+			return ret;
+		}
 	}
 
 	ret = uwcc_ec_rmw_locked(&fence, addr, write_mask, force_clear_mask, val);
@@ -895,7 +904,7 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 		rem = wait_event_timeout(uwcc_bounded_restore_wq,
 					 atomic64_read(&uwcc_bounded_restore_seq) != start_seq,
 					 budget);
-		if (rem == 0 || queued)
+		if (rem == 0)
 			break;
 
 		spin_lock(&uwcc_deadman_lock);
@@ -905,12 +914,16 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 		}
 		spin_unlock(&uwcc_deadman_lock);
 	}
-	if (rem == 0) {
-		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore timed out after %lu ms\n",
-				    timeout_ms);
-	}
 
 	spin_lock(&uwcc_deadman_lock);
+	if (rem == 0 || uwcc_deadman.restore_pending) {
+		bool still_pending = uwcc_deadman.restore_pending;
+
+		spin_unlock(&uwcc_deadman_lock);
+		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore incomplete after %lu ms (pending=%d)\n",
+				    timeout_ms, still_pending ? 1 : 0);
+		spin_lock(&uwcc_deadman_lock);
+	}
 	if (uwcc_deadman.restore_pending &&
 	    !uwcc_deadman.shutting_down &&
 	    !uwcc_deadman.suspending)
@@ -1116,11 +1129,9 @@ static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_g
 					   u16 addr, u8 val)
 {
 	struct pid *old_pid = NULL;
-	ktime_t now;
 	int ret = 0;
 
 	spin_lock(&uwcc_deadman_lock);
-	now = ktime_get_boottime();
 	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (!uwcc_ec_write_is_manual_fan(addr, val) ||
@@ -1135,7 +1146,7 @@ static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_g
 		ret = -EBUSY;
 	} else if (uwcc_deadman.owner_generation != expected_gen) {
 		ret = -ESTALE;
-	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
+	} else if (!ktime_before(ktime_get_boottime(), uwcc_deadman.deadline)) {
 		old_pid = uwcc_deadman_clear_owner_locked();
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
@@ -1151,14 +1162,12 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 					       u64 *out_owner_gen)
 {
 	struct pid *old_pid = NULL;
-	ktime_t now;
 	int ret = 0;
 
 	if (out_owner_gen)
 		*out_owner_gen = 0ULL;
 
 	spin_lock(&uwcc_deadman_lock);
-	now = ktime_get_boottime();
 	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
@@ -1170,7 +1179,7 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 	} else if (uwcc_deadman.owner_ctx != ctx ||
 		   uwcc_deadman.owner_tgid != task_tgid(current)) {
 		ret = -EBUSY;
-	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
+	} else if (!ktime_before(ktime_get_boottime(), uwcc_deadman.deadline)) {
 		old_pid = uwcc_deadman_clear_owner_locked();
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
@@ -1648,6 +1657,12 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 		void __iomem *tpnv;
 		u16 mem_vend;
 		u8 mem_dpmf;
+
+		if (security_locked_down(LOCKDOWN_DEVMEM) ||
+		    security_locked_down(LOCKDOWN_IOPORT)) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -EPERM;
+		}
 
 		if (!uwcc_vend_handle || !uwcc_dpmf_handle || !uwcc_sdmf_handle ||
 		    !uwcc_tpnv_phys || uwcc_tpnv_len < UWCC_TPNV_MIN_LEN) {
@@ -2680,13 +2695,18 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 		acpi_handle h_tpnb = NULL, h_tpnl = NULL, h_ssmp = NULL;
 		acpi_handle h_vend = NULL, h_dpmf = NULL, h_sdmf = NULL, h_blsc = NULL;
 		unsigned long long tpnb = 0, tpnl = 0, vend = 0, dpmf = 0, sdmf = 0;
+		acpi_object_type ssmp_type = ACPI_TYPE_ANY;
 
-		if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNB", &h_tpnb)) &&
+		if (!security_locked_down(LOCKDOWN_DEVMEM) &&
+		    !security_locked_down(LOCKDOWN_IOPORT) &&
+		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNB", &h_tpnb)) &&
 		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNL", &h_tpnl)) &&
 		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\VEND", &h_vend)) &&
 		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\DPMF", &h_dpmf)) &&
 		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\SDMF", &h_sdmf)) &&
 		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\SSMP", &h_ssmp)) &&
+		    ACPI_SUCCESS(acpi_get_type(h_ssmp, &ssmp_type)) &&
+		    ssmp_type == ACPI_TYPE_LOCAL_REGION_FIELD &&
 		    ACPI_SUCCESS(acpi_evaluate_integer(h_tpnb, NULL, NULL, &tpnb)) &&
 		    ACPI_SUCCESS(acpi_evaluate_integer(h_tpnl, NULL, NULL, &tpnl)) &&
 		    ACPI_SUCCESS(acpi_evaluate_integer(h_vend, NULL, NULL, &vend)) &&

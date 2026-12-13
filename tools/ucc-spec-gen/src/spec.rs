@@ -104,7 +104,7 @@ pub(crate) const fn linux_nofollow_nonblock_flags() -> Option<i32> {
 fn is_disallowed_spec_control_char(c: char) -> bool {
     let is_bidi = matches!(
         c,
-        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     );
     is_bidi || (c != '\t' && c != '\n' && c != '\r' && c.is_control())
 }
@@ -240,6 +240,59 @@ pub struct ForbiddenRegisterRange {
     pub end: u16,
     pub evidence: EvidenceLevel,
     pub reason: String,
+}
+
+/// Zero-allocation view over an already-sorted slice, falling back to an owned sorted pointer `Vec`.
+pub(crate) enum SortedView<'a, T> {
+    Borrowed(&'a [T]),
+    Owned(Vec<&'a T>),
+}
+
+impl<'a, T> SortedView<'a, T> {
+    pub(crate) fn new<K: Ord, F: FnMut(&T) -> K>(slice: &'a [T], mut key: F) -> Self {
+        if slice.is_sorted_by_key(&mut key) {
+            Self::Borrowed(slice)
+        } else {
+            let mut v: Vec<&'a T> = slice.iter().collect();
+            v.sort_by_key(|item| key(*item));
+            Self::Owned(v)
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(s) => s.len(),
+            Self::Owned(v) => v.len(),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> SortedViewIter<'_, 'a, T> {
+        match self {
+            Self::Borrowed(s) => SortedViewIter::Borrowed(s.iter()),
+            Self::Owned(v) => SortedViewIter::Owned(v.iter()),
+        }
+    }
+}
+
+pub(crate) enum SortedViewIter<'b, 'a, T> {
+    Borrowed(std::slice::Iter<'a, T>),
+    Owned(std::slice::Iter<'b, &'a T>),
+}
+
+impl<'a, T> Iterator for SortedViewIter<'_, 'a, T> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Borrowed(it) => it.next(),
+            Self::Owned(it) => it.next().copied(),
+        }
+    }
 }
 
 /// Complete validated SSOT `HardwareSpec`.
@@ -968,16 +1021,12 @@ impl HardwareSpec {
         let _ = writeln!(out, "deadman_claim_flag = {}", l.deadman_claim_flag);
         let _ = writeln!(out, "deadman_max_gen_jump = {}", l.deadman_max_gen_jump);
 
-        let mut write_ranges: Vec<_> = self.ec_write_ranges.iter().collect();
-        write_ranges.sort_by_key(|r| (r.start, r.end));
-        let mut rmw_rules: Vec<_> = self.ec_rmw_rules.iter().collect();
-        rmw_rules.sort_by_key(|r| r.addr);
-        let mut safe_auto_rules: Vec<_> = self.safe_fan_auto_rules.iter().collect();
-        safe_auto_rules.sort_by_key(|r| r.addr);
-        let mut forbidden_regs: Vec<_> = self.forbidden_registers.iter().collect();
-        forbidden_regs.sort_by_key(|f| (f.start, f.end));
+        let write_ranges = SortedView::new(&self.ec_write_ranges, |r| (r.start, r.end));
+        let rmw_rules = SortedView::new(&self.ec_rmw_rules, |r| r.addr);
+        let safe_auto_rules = SortedView::new(&self.safe_fan_auto_rules, |r| r.addr);
+        let forbidden_regs = SortedView::new(&self.forbidden_registers, |f| (f.start, f.end));
 
-        for r in write_ranges {
+        for r in write_ranges.iter() {
             let _ = writeln!(out);
             let _ = writeln!(out, "[[ec_write_range]]");
             let _ = writeln!(out, "start = 0x{:04X}", r.start);
@@ -987,7 +1036,7 @@ impl HardwareSpec {
             let _ = writeln!(out, "description = {}", QuotedToml(&r.description));
         }
 
-        for r in rmw_rules {
+        for r in rmw_rules.iter() {
             let _ = writeln!(out);
             let _ = writeln!(out, "[[ec_rmw_rule]]");
             let _ = writeln!(out, "addr = 0x{:04X}", r.addr);
@@ -998,7 +1047,7 @@ impl HardwareSpec {
             let _ = writeln!(out, "notes = {}", QuotedToml(&r.notes));
         }
 
-        for r in safe_auto_rules {
+        for r in safe_auto_rules.iter() {
             let _ = writeln!(out);
             let _ = writeln!(out, "[[safe_fan_auto_rule]]");
             let _ = writeln!(out, "addr = 0x{:04X}", r.addr);
@@ -1007,7 +1056,7 @@ impl HardwareSpec {
             let _ = writeln!(out, "notes = {}", QuotedToml(&r.notes));
         }
 
-        for f in forbidden_regs {
+        for f in forbidden_regs.iter() {
             let _ = writeln!(out);
             let _ = writeln!(out, "[[forbidden_register]]");
             let _ = writeln!(out, "start = 0x{:04X}", f.start);
@@ -1317,4 +1366,17 @@ fn take_u64(
 ) -> Result<u64, SpecError> {
     let (line, raw) = take_raw(map, section, key)?;
     parse_u64_lit(raw, line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unicode_line_and_paragraph_separators() {
+        assert!(is_disallowed_spec_control_char('\u{2028}'));
+        assert!(is_disallowed_spec_control_char('\u{2029}'));
+        assert!(validate_non_empty_clean_text(format_args!("notes"), "line\u{2028}sep").is_err());
+        assert!(validate_non_empty_clean_text(format_args!("notes"), "para\u{2029}sep").is_err());
+    }
 }

@@ -393,8 +393,7 @@ impl Tier1EcModel {
             let trig = if addr == ec_reg::RAMFAN_FACTORY_TRIGGER {
                 effective_next
             } else {
-                self.pending_ramfan_trigger
-                    .unwrap_or_else(|| self.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_TRIGGER))
+                self.pending_ramfan_trigger.unwrap_or(0)
             };
             m0_ready && m1_ready && (1..=7).contains(&trig)
         };
@@ -405,9 +404,11 @@ impl Tier1EcModel {
             (self.read_reg_unchecked(ec_reg::AP_OEM_6) & ec_bits::RAMFAN_LATCH_BIT) != 0;
         let is_latched_factory_trigger = ramfan_latched
             && !completes_factory_reload
-            && (self.pending_ramfan_magic_0 || self.pending_ramfan_magic_1)
             && addr == ec_reg::RAMFAN_FACTORY_TRIGGER
-            && (1..=7).contains(&effective_next);
+            && (1..=7).contains(&effective_next)
+            && (self.pending_ramfan_magic_0
+                || self.pending_ramfan_magic_1
+                || self.ramfan_table.gpu.up_temp_c[15] >= 90);
         if ramfan_latched
             && !completes_factory_reload
             && !is_factory_magic
@@ -443,18 +444,32 @@ impl Tier1EcModel {
         }
 
         if addr == ec_reg::RAMFAN_FACTORY_MAGIC_0 {
-            self.pending_ramfan_magic_0 = effective_next == 0xFD;
-            if !self.pending_ramfan_magic_0 && !self.pending_ramfan_magic_1 {
+            if effective_next == 0xFD {
+                self.pending_ramfan_magic_0 = true;
+            } else {
+                self.pending_ramfan_magic_0 = false;
+                self.pending_ramfan_magic_1 = false;
                 self.pending_ramfan_trigger = None;
             }
         } else if addr == ec_reg::RAMFAN_FACTORY_MAGIC_1 {
-            self.pending_ramfan_magic_1 = effective_next == 0xC9;
-            if !self.pending_ramfan_magic_0 && !self.pending_ramfan_magic_1 {
+            if effective_next == 0xC9 {
+                self.pending_ramfan_magic_1 = true;
+            } else {
+                self.pending_ramfan_magic_0 = false;
+                self.pending_ramfan_magic_1 = false;
                 self.pending_ramfan_trigger = None;
             }
-        } else if is_latched_factory_trigger {
-            self.pending_ramfan_trigger = Some(effective_next);
         } else if addr == ec_reg::RAMFAN_FACTORY_TRIGGER {
+            if (1..=7).contains(&effective_next) {
+                self.pending_ramfan_trigger = Some(effective_next);
+            } else {
+                self.pending_ramfan_magic_0 = false;
+                self.pending_ramfan_magic_1 = false;
+                self.pending_ramfan_trigger = None;
+            }
+        } else if (ec_reg::RAMFAN_CPU_UP_BASE..ec_reg::RAMFAN_FACTORY_MAGIC_0).contains(&addr) {
+            self.pending_ramfan_magic_0 = false;
+            self.pending_ramfan_magic_1 = false;
             self.pending_ramfan_trigger = None;
         }
         if !is_factory_magic && !is_latched_factory_trigger {
@@ -1763,5 +1778,89 @@ mod tests {
         assert_eq!(ec.read_reg(ec_reg::RAMFAN_CPU_DUTY_BASE).unwrap(), 180);
         assert_eq!(ec.observe().cpu_fan_duty_raw, 180);
         assert!(evs.is_empty());
+    }
+
+    #[test]
+    fn latched_ramfan_factory_reload_trigger_first_order_succeeds_without_corrupting_duty() {
+        let mut ec = Tier1EcModel::new();
+        let mut custom = RamFanTable::default();
+        custom.cpu.duty_raw[0] = 66;
+        custom.gpu.duty_raw[15] = 190;
+        ec.write_ramfan_table_internal(&custom)
+            .expect("write table");
+        ec.write_host_reg(ec_reg::AP_OEM_6, ec_bits::RAMFAN_LATCH_BIT, 200)
+            .expect("latch ramfan");
+
+        // Trigger-first order while latched: 0x0F5F = 1 before 0x0F5D / 0x0F5E.
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_TRIGGER, 1, 300)
+            .expect("trigger first while latched must stage without UnsafeHighTempFanDuty");
+        assert_eq!(ec.ramfan_table.gpu.duty_raw[15], 190);
+
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_0, 0xFD, 400)
+            .expect("magic 0");
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_1, 0xC9, 500)
+            .expect("magic 1 completes reload");
+        assert_eq!(ec.ramfan_table, RamFanTable::default());
+    }
+
+    #[test]
+    fn aborted_ramfan_factory_handshake_does_not_retrigger_from_stale_xram() {
+        let mut ec = Tier1EcModel::new();
+        let mut custom = RamFanTable::default();
+        custom.cpu.duty_raw[0] = 77;
+        ec.write_ramfan_table_internal(&custom)
+            .expect("write table");
+
+        // Unlatched trigger write sets XRAM[0x0F5F] = 2 and stages pending_ramfan_trigger.
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_TRIGGER, 2, 200)
+            .expect("stage trigger");
+        // Aborting write to 0x0F5D clears pending_ramfan_trigger.
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_0, 0x00, 300)
+            .expect("abort magic 0");
+        // Subsequent magic bytes without a fresh trigger must NOT reload from stale XRAM[0x0F5F].
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_0, 0xFD, 400)
+            .expect("magic 0");
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_1, 0xC9, 500)
+            .expect("magic 1");
+        assert_eq!(ec.ramfan_table.cpu.duty_raw[0], 77);
+    }
+
+    #[test]
+    fn ramfan_factory_handshake_aborted_clears_all_three_latches() {
+        let mut ec = Tier1EcModel::new();
+        // Stage magic 0 and magic 1, then abort with an unrelated RamFan table write.
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_0, 0xFD, 1_000)
+            .unwrap();
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_1, 0xC9, 2_000)
+            .unwrap();
+        ec.write_host_reg(ec_reg::RAMFAN_CPU_UP_BASE, 55, 3_000)
+            .unwrap();
+        // Writing trigger 1 now must NOT complete a stale factory reload.
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_CPU_UP_BASE), 55);
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_TRIGGER, 1, 4_000)
+            .unwrap();
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_CPU_UP_BASE), 55);
+    }
+
+    #[test]
+    fn ramfan_latched_low_duty_at_0f5f_not_swallowed_when_step15_below_90c() {
+        let mut ec = Tier1EcModel::new();
+        // Build a valid table where GPU step 15 has up_temp_c = 85 (< 90) and an earlier step has >= 90.
+        let mut table = RamFanTable::default();
+        // Build a valid 16-step GPU table with up_temp_c[15] = 85 (< 90).
+        for i in 0..16 {
+            table.gpu.up_temp_c[i] = 40 + (i as u8) * 3;
+            table.gpu.down_temp_c[i] = 35 + (i as u8) * 3;
+            table.gpu.duty_raw[i] = 40 + (i as u8) * 6;
+        }
+        ec.write_ramfan_table_internal(&table).unwrap();
+        ec.write_host_reg(ec_reg::AP_OEM_6, ec_bits::RAMFAN_LATCH_BIT, 2_000)
+            .unwrap();
+        // Writing duty = 5 to 0x0F5F with no magic pending and up_temp_c[15] < 90 must persist.
+        let events = ec
+            .write_host_reg(ec_reg::RAMFAN_FACTORY_TRIGGER, 5, 3_000)
+            .unwrap();
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_TRIGGER), 5);
+        assert!(!events.is_empty());
     }
 }

@@ -138,8 +138,20 @@ impl WriteStateMachine {
         }
     }
 
+    fn compute_single_outcome(&self) -> TxOutcome {
+        let entry = JournalEntry {
+            op_id: OpId(self.steps_executed as u64),
+            resource: ResourceKey(String::new()),
+            expected_resource_rev: 1,
+            baseline_value: ResourceValue::U64(30),
+            target_value: ResourceValue::U64(75),
+            state: self.state,
+        };
+        compute_tx_outcome(&[entry])
+    }
+
     fn refresh_outcome(&mut self) {
-        self.tx_outcome = compute_tx_outcome(&[self.journal_entry()]);
+        self.tx_outcome = self.compute_single_outcome();
     }
 
     /// Transitions within the current transaction epoch, enforcing `WriteState::can_transition_to`.
@@ -312,7 +324,7 @@ impl WriteStateMachine {
                 self.state
             ));
         }
-        let expected_outcome = compute_tx_outcome(&[self.journal_entry()]);
+        let expected_outcome = self.compute_single_outcome();
         if self.tx_outcome != expected_outcome {
             return Err(format!(
                 "tx_outcome mismatch: stored {:?} != compute_tx_outcome {:?}",
