@@ -262,10 +262,10 @@ fn rewrite_manifest(rel: &str, text: &str, ver: &str) -> Result<String, String> 
         "package.nix" => set_q(&mut ls, |l| l.contains("version ? \""), ver),
         "debian/changelog" => ls
             .iter_mut()
-            .find(|l| l.starts_with("ucc (1:") && l.contains(')'))
-            .map(|l| {
-                let tail = l.split_once(')').unwrap().1;
+            .find_map(|l| {
+                let tail = l.starts_with("ucc (1:").then(|| l.split_once(')'))??.1;
                 *l = format!("ucc (1:{}){tail}", ver.replace('-', "~"));
+                Some(())
             })
             .is_some(),
         "kernel/uwcc-rs/dkms.conf" => set_pfx(&mut ls, "PACKAGE_VERSION=", &format!("\"{ver}\"")),

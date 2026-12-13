@@ -46,7 +46,9 @@ fn write_man(p: &Path) -> io::Result<()> {
 }
 fn install_runtime(dest: &Path, bins: &Path, root: &Path) -> Result<(), BoxErr> {
     for spec in BINS.split_whitespace() {
-        let (sub, name) = spec.split_once(':').unwrap();
+        let (sub, name) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("malformed binary spec: {spec}"))?;
         let f = format!("{name}{}", env::consts::EXE_SUFFIX);
         let src = bins.join(&f);
         if !src.is_file() {
@@ -65,7 +67,9 @@ fn install_runtime(dest: &Path, bins: &Path, root: &Path) -> Result<(), BoxErr> 
 fn stage_dist(dest: &Path, root: &Path) -> Result<(), BoxErr> {
     let files = "uccd.8:share/man/man8 uccd.service:lib/systemd/system uccd-sleep.service:lib/systemd/system com.uniwill.uccd.conf:share/dbus-1/system.d com.uniwill.uccd.service:share/dbus-1/system-services com.uniwill.uccd.policy:share/polkit-1/actions";
     for pair in files.split_whitespace() {
-        let (f, d) = pair.split_once(':').unwrap();
+        let (f, d) = pair
+            .split_once(':')
+            .ok_or_else(|| format!("malformed staged file spec: {pair}"))?;
         cp(&root.join("uccd").join(f), &dest.join(d).join(f), 0o644)?;
     }
     let sl = dest.join("lib/systemd/system/uccd-pre-sleep.service");
@@ -74,7 +78,9 @@ fn stage_dist(dest: &Path, root: &Path) -> Result<(), BoxErr> {
     let ver = &release::read_versions_in_root(root)?[0].1;
     let mut bins = Vec::new();
     for spec in BINS.split_whitespace() {
-        let (sub, n) = spec.split_once(':').unwrap();
+        let (sub, n) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("malformed binary spec: {spec}"))?;
         let rel = format!("{sub}/{n}{}", env::consts::EXE_SUFFIX);
         let p = dest.join(&rel);
         let sha = xtask::sha256_reader(&mut fs::File::open(&p)?)?;
@@ -199,7 +205,7 @@ fn main() -> Result<(), BoxErr> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
-        .unwrap()
+        .ok_or("cannot resolve workspace root from CARGO_MANIFEST_DIR")?
         .to_path_buf();
     macro_rules! gate_cmd {
         ($f:expr, $msg:expr) => {{
