@@ -463,7 +463,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
     {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
         uccd_state.lock().unwrap().lb_notify_calls,
         0,
@@ -489,7 +489,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         uccd_state.lock().unwrap().lightbar_settings_calls > lb_calls_before,
         "timed out waiting for failing GetLightbarSettingsJSON call"
     );
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
 
     // 3. Uncached path + UnknownMethod + legacy TriggerLightbarAnimation failure (line 2767).
     {
@@ -505,6 +505,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(uccd_state.lock().unwrap().lb_anim_calls >= 1);
+    tokio::time::sleep(Duration::from_millis(150)).await;
 
     // 4. Uncached path + TriggerLightbarNotification Ok(true) (line 2773).
     {
@@ -523,6 +524,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         uccd_state.lock().unwrap().lb_notify_calls > notify_before,
         "timed out waiting for TriggerLightbarNotification Ok(true) call"
     );
+    tokio::time::sleep(Duration::from_millis(150)).await;
 
     // 5. Write RPC timeout on TriggerLightbarNotification (line 864).
     {

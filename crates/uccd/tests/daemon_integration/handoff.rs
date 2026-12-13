@@ -314,7 +314,10 @@ async fn m8_handoff_predecessor_cannot_write_fan_auto_after_successor_handoff_ti
         "successor must remain blocked while predecessor still holds set_fans_auto()"
     );
     let _ = release.send(());
-    let next_rt = next_task.await.unwrap();
+    let next_rt = tokio::time::timeout(Duration::from_secs(15), next_task)
+        .await
+        .expect("successor startup timed out after predecessor gate release")
+        .unwrap();
     platform.clear_journal();
     // Deterministically wait until the predecessor's set_fans_auto() cleanup call has finished
     // before inspecting the journal for any late SetFansAuto writes.
