@@ -2766,3 +2766,26 @@ fn r10_3_partial_apply_fan_profiles_preserves_existing_temporary_cpu_curve() {
     assert!(backend.revert_fan_profiles());
     backend.shutdown();
 }
+
+#[test]
+fn a4_p1_thermal_watchdog_fences_when_cpu_sensor_dead_from_boot_with_live_gpu() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::new(MockSysfs::new()));
+    backend.activate_hardware();
+
+    // Simulate a multi-fan laptop where CPU sensor (fan 0) is unreadable from boot
+    // (0 C -> invalid), while GPU sensor (fan 1) reports a valid 45 C.
+    platform.set_fan_temp(0, 0);
+    platform.set_fan_temp(1, 45);
+
+    let _ = backend.tick_fans_once();
+    // Advance beyond the 3s sensor watchdog window while CPU remains dead and GPU stays valid.
+    std::thread::sleep(std::time::Duration::from_millis(3_150));
+    let _ = backend.tick_fans_once();
+
+    assert!(
+        backend.facade().is_manual_thermal_override_blocked(),
+        "thermal watchdog must fail closed (block manual thermal overrides) when CPU sensor is dead from boot even if GPU sensor is valid"
+    );
+    backend.shutdown();
+}

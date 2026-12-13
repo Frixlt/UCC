@@ -318,6 +318,7 @@ namespace ucc
     bool m_profileChanged = false;
     quint64 m_profileDirtyGen = 0;
     QString m_currentLoadedProfile;
+    bool m_loadedProfileWaterCoolerEnabled = true;
     QString m_currentFanProfile;
     bool m_loadedFanProfileHasWaterCooler = false;
     AsyncOpSlot m_saveOp;

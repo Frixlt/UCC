@@ -5,7 +5,7 @@
 use super::{DbusSignalEvent, LiveUccdBackend};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -848,6 +848,65 @@ impl LiveUccdBackend {
         fp
     }
 
+    fn fan_profile_from_owned_fan_control(&self, fan: ucc_core::ProfileFanControl) -> FanProfile {
+        let fp_key = fan.fan_profile.trim().to_string();
+        let mut fp = FanProfile::new(&fan.fan_profile, &fan.fan_profile);
+        if !fp_key.is_empty() {
+            if let Some(custom) = self.resolve_custom_fan_profile(&fp_key) {
+                fp.table_cpu = if custom.table_cpu.is_empty() {
+                    fan.table_cpu
+                } else {
+                    custom.table_cpu
+                };
+                fp.table_gpu = if custom.table_gpu.is_empty() {
+                    fan.table_gpu
+                } else {
+                    custom.table_gpu
+                };
+                fp.table_water_cooler_fan = if custom.table_water_cooler_fan.is_empty() {
+                    fan.table_water_cooler_fan
+                } else {
+                    custom.table_water_cooler_fan
+                };
+                fp.table_pump = if custom.table_pump.is_empty() {
+                    fan.table_pump
+                } else {
+                    custom.table_pump
+                };
+                return fp;
+            }
+        }
+        fp.table_cpu = fan.table_cpu;
+        fp.table_gpu = fan.table_gpu;
+        fp.table_pump = fan.table_pump;
+        fp.table_water_cooler_fan = fan.table_water_cooler_fan;
+        if fp_key.is_empty() {
+            return fp;
+        }
+        if fp.table_cpu.is_empty()
+            || fp.table_gpu.is_empty()
+            || fp.table_water_cooler_fan.is_empty()
+            || fp.table_pump.is_empty()
+        {
+            if let Some(preset) = self.resolve_named_fan_profile(&fp_key) {
+                if !preset.table_cpu.is_empty() && fp.table_cpu.is_empty() {
+                    fp.table_cpu = preset.table_cpu;
+                }
+                if !preset.table_gpu.is_empty() && fp.table_gpu.is_empty() {
+                    fp.table_gpu = preset.table_gpu;
+                }
+                if !preset.table_water_cooler_fan.is_empty() && fp.table_water_cooler_fan.is_empty()
+                {
+                    fp.table_water_cooler_fan = preset.table_water_cooler_fan;
+                }
+                if !preset.table_pump.is_empty() && fp.table_pump.is_empty() {
+                    fp.table_pump = preset.table_pump;
+                }
+            }
+        }
+        fp
+    }
+
     pub(super) fn parse_fan_points_json(points_json: &str) -> Option<Vec<FanPoint>> {
         let mut val: Value = serde_json::from_str(points_json).ok()?;
         let arr = val.as_array_mut()?;
@@ -1128,8 +1187,13 @@ impl LiveUccdBackend {
 
         let cpu_temp_c = tick.temps_c.first().copied().flatten().map(f64::from);
         let gpu_temp_c = tick.temps_c.get(1).copied().flatten().map(f64::from);
-        if cpu_temp_c.is_some() || gpu_temp_c.is_some() {
-            self.facade.record_thermal_sample(cpu_temp_c, gpu_temp_c);
+        let reported_cpu = if self.capabilities.device.number_of_fans > 0 {
+            Some(cpu_temp_c.unwrap_or(f64::NAN))
+        } else {
+            cpu_temp_c
+        };
+        if reported_cpu.is_some() || gpu_temp_c.is_some() {
+            self.facade.record_thermal_sample(reported_cpu, gpu_temp_c);
         }
         let thermal_safety = self.facade.evaluate_sensor_watchdog_with(|| {
             let mut fc = self.lock_mutex(&self.fan_controller);
@@ -1414,7 +1478,7 @@ impl LiveUccdBackend {
             };
             if let Some(max_temp) = max_temp {
                 let active_fan = self.read_rw(&self.active_profile).fan.clone();
-                let fan_profile = self.effective_fan_profile_for_fan_control(&active_fan);
+                let fan_profile = self.effective_fan_profile_from_owned_fan_control(active_fan);
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 if !self.shutting_down.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -1576,11 +1640,10 @@ impl LiveUccdBackend {
         {
             return 0;
         }
-        let (has_tick, fallback_auto, primary_cpu_unreadable, tick_temp) = {
+        let (fallback_auto, primary_cpu_unreadable, tick_temp) = {
             let latest = self.read_rw(&self.latest_fans);
             match latest.as_ref() {
                 Some(tick) => (
-                    true,
                     tick.fallback_auto,
                     self.capabilities.device.number_of_fans > 0
                         && tick
@@ -1596,7 +1659,7 @@ impl LiveUccdBackend {
                         .filter(|t| *t >= 1)
                         .max(),
                 ),
-                None => (false, false, false, None),
+                None => (false, false, None),
             }
         };
         if (fallback_auto
@@ -1609,39 +1672,31 @@ impl LiveUccdBackend {
         if let Some(temp) = tick_temp {
             return temp;
         }
-        if self.capabilities.device.number_of_fans > 0
-            && !self.is_ec_poisoned()
-            && !self.cooler_suspending.load(Ordering::SeqCst)
-        {
-            let cpu_live = self.platform.read_fan_temp(0).ok().filter(|t| *t >= 1);
-            if cpu_live.is_none() {
-                return if has_tick { 0 } else { 50 };
+        if self.capabilities.device.number_of_fans > 0 {
+            if !self.is_ec_poisoned() && !self.cooler_suspending.load(Ordering::SeqCst) {
+                let cpu_live = self.platform.read_fan_temp(0).ok().filter(|t| *t >= 1);
+                if cpu_live.is_none() {
+                    return 0;
+                }
+                if let Some(live_temp) = (1..self.capabilities.device.number_of_fans)
+                    .filter_map(|i| self.platform.read_fan_temp(i).ok())
+                    .filter(|t| *t >= 1)
+                    .chain(cpu_live)
+                    .max()
+                {
+                    return live_temp;
+                }
             }
-            if let Some(live_temp) = (1..self.capabilities.device.number_of_fans)
-                .filter_map(|i| self.platform.read_fan_temp(i).ok())
-                .filter(|t| *t >= 1)
-                .chain(cpu_live)
-                .max()
-            {
-                return live_temp;
-            }
+            return 0;
         }
-        if has_tick && self.capabilities.device.number_of_fans > 0 {
-            0
-        } else {
-            50
-        }
+        50
     }
 
     fn effective_fan_profile_for_ucc_profile(&self, profile: &UccProfile) -> FanProfile {
         self.effective_fan_profile_for_fan_control(&profile.fan)
     }
 
-    fn effective_fan_profile_for_fan_control(
-        &self,
-        fan: &ucc_core::ProfileFanControl,
-    ) -> FanProfile {
-        let mut fan_profile = self.fan_profile_from_fan_control(fan);
+    fn apply_temporary_fan_curves(&self, fan_profile: &mut FanProfile) {
         if let Some(ref curves) = *self.lock_mutex(&self.temporary_fan_curves) {
             if !curves.cpu.is_empty() {
                 fan_profile.table_cpu = curves.cpu.clone();
@@ -1656,6 +1711,23 @@ impl LiveUccdBackend {
                 fan_profile.table_pump = curves.pump.clone();
             }
         }
+    }
+
+    fn effective_fan_profile_for_fan_control(
+        &self,
+        fan: &ucc_core::ProfileFanControl,
+    ) -> FanProfile {
+        let mut fan_profile = self.fan_profile_from_fan_control(fan);
+        self.apply_temporary_fan_curves(&mut fan_profile);
+        fan_profile
+    }
+
+    fn effective_fan_profile_from_owned_fan_control(
+        &self,
+        fan: ucc_core::ProfileFanControl,
+    ) -> FanProfile {
+        let mut fan_profile = self.fan_profile_from_owned_fan_control(fan);
+        self.apply_temporary_fan_curves(&mut fan_profile);
         fan_profile
     }
 
@@ -2426,7 +2498,9 @@ impl LiveUccdBackend {
         };
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_tx_journal_blocked()
+            || !self.allows_runtime_mutation()
             || json_str.len() > 1024 * 1024
         {
             return false;
@@ -2454,6 +2528,12 @@ impl LiveUccdBackend {
         if self
             .update_settings_with_commit(
                 |s| {
+                    if self.is_tx_journal_blocked()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || !self.allows_runtime_mutation()
+                    {
+                        return None;
+                    }
                     let map = s.custom_fan_profiles.get_or_insert_with(HashMap::new);
                     if !map.contains_key(id) && map.len() >= MAX_CUSTOM_FAN_PROFILES {
                         warn!(
@@ -2494,6 +2574,7 @@ impl LiveUccdBackend {
             return false;
         }
 
+        let mut live_update_aborted = false;
         let should_tick = {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
@@ -2501,6 +2582,26 @@ impl LiveUccdBackend {
                 || self.is_tx_journal_blocked()
                 || !self.allows_runtime_mutation()
             {
+                let affects_active = {
+                    let active = self.read_rw(&self.active_profile);
+                    let key = active.fan.fan_profile.trim();
+                    key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name)
+                };
+                if affects_active {
+                    live_update_aborted = true;
+                    self.set_mode_reapply_pending(true);
+                    let _ = self
+                        .facade
+                        .state_store()
+                        .try_commit_transition_result(None, |st| {
+                            st.applied.mode_reapply_pending = true;
+                            if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                                *st.transition_status =
+                                    ucc_daemon_core::TransitionStatus::PartialDegraded;
+                            }
+                            Ok::<_, ()>(())
+                        });
+                }
                 false
             } else {
                 let lease_active = self.has_active_temp_fan_curves_lease();
@@ -2571,7 +2672,7 @@ impl LiveUccdBackend {
         if self.facade.needs_temp_fan_curves_reconcile() {
             self.notify_power_event();
         }
-        !self.is_tx_journal_blocked()
+        !live_update_aborted && !self.is_tx_journal_blocked()
     }
 
     pub(super) fn delete_custom_fan_profile_impl(&self, id: &str) -> bool {
@@ -2581,13 +2682,21 @@ impl LiveUccdBackend {
         };
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_tx_journal_blocked()
+            || !self.allows_runtime_mutation()
         {
             return false;
         }
         if self
             .update_settings_with_commit(
                 |s| {
+                    if self.is_tx_journal_blocked()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || !self.allows_runtime_mutation()
+                    {
+                        return None;
+                    }
                     s.custom_fan_profiles
                         .as_mut()
                         .and_then(|m| m.remove(id))
@@ -2740,9 +2849,13 @@ impl LiveUccdBackend {
         sink.packets()
     }
 
-    /// Atomically checks `is_overheat_override_active()` and drains emergency failsafe packets
-    /// under a single `cooler_controller` lock acquisition (`R23-R7-04`).
-    fn drain_emergency_cooler_commands(&self) -> Vec<[u8; 8]> {
+    /// Atomically checks `is_overheat_override_active()` and drains ready packets
+    /// under a single `cooler_controller` lock acquisition (`R23-R7-04`, `R2-R4-01`).
+    ///
+    /// Returns all ready packets without dropping non-emergency ones; the BLE worker's
+    /// [`BlePendingPacketQueue`] retains non-emergency packets until runtime admission
+    /// resumes while immediately emitting emergency failsafe packets.
+    fn drain_cooler_commands_if_overheat(&self) -> Vec<[u8; 8]> {
         let now = self.clock.now();
         let mut cooler = self.lock_mutex(&self.cooler_controller);
         if !cooler.is_overheat_override_active() || cooler.pending_len() == 0 {
@@ -2751,9 +2864,6 @@ impl LiveUccdBackend {
         let sink = MockBleTransport::new(true);
         let _ = cooler.flush_ready(&sink, now);
         sink.packets()
-            .into_iter()
-            .filter(is_emergency_wc_packet)
-            .collect()
     }
 }
 
@@ -2801,6 +2911,62 @@ fn is_emergency_wc_packet(pkt: &[u8; 8]) -> bool {
     Some(*pkt) == fan_100 || Some(*pkt) == pump_v11
 }
 
+/// Local BLE worker buffer that preserves drained packets across transient admission
+/// aborts and overheat emergency-only filtering (`R2-R4-01`).
+///
+/// Coalesces by the LCT command opcode (`pkt[1]`) so newer target state for a subsystem
+/// supersedes older queued packets while unrelated subsystems remain preserved.
+#[derive(Default)]
+struct BlePendingPacketQueue {
+    packets: VecDeque<[u8; 8]>,
+}
+
+impl BlePendingPacketQueue {
+    fn push_coalesced(&mut self, pkt: [u8; 8]) {
+        let opcode = pkt[1];
+        self.packets.retain(|existing| existing[1] != opcode);
+        self.packets.push_back(pkt);
+    }
+
+    fn extend_coalesced(&mut self, packets: impl IntoIterator<Item = [u8; 8]>) {
+        for pkt in packets {
+            self.push_coalesced(pkt);
+        }
+    }
+
+    fn requeue_front(&mut self, pkt: [u8; 8]) {
+        let opcode = pkt[1];
+        if !self.packets.iter().any(|existing| existing[1] == opcode) {
+            self.packets.push_front(pkt);
+        }
+    }
+
+    fn pop_next(&mut self, allow_runtime: bool, allow_emergency: bool) -> Option<[u8; 8]> {
+        if allow_runtime {
+            self.packets.pop_front()
+        } else if allow_emergency {
+            let idx = self.packets.iter().position(is_emergency_wc_packet)?;
+            self.packets.remove(idx)
+        } else {
+            None
+        }
+    }
+
+    fn has_eligible(&self, allow_runtime: bool, allow_emergency: bool) -> bool {
+        if allow_runtime {
+            !self.packets.is_empty()
+        } else if allow_emergency {
+            self.packets.iter().any(is_emergency_wc_packet)
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.packets.clear();
+    }
+}
+
 /// Asynchronous BlueZ BLE GATT worker loop for external liquid coolers (`ISSUE-02`).
 pub async fn run_water_cooler_ble_loop(
     connection: zbus::Connection,
@@ -2817,6 +2983,7 @@ pub async fn run_water_cooler_ble_loop(
     let mut backoff_idx: usize = 0;
     let mut last_wc_enabled = backend.water_cooler_enabled.load(Ordering::SeqCst);
     let mut sig_rx = backend.subscribe_signals();
+    let mut pending_ble_packets = BlePendingPacketQueue::default();
 
     loop {
         if *stop_rx.borrow() || backend.shutting_down.load(Ordering::SeqCst) {
@@ -2833,6 +3000,7 @@ pub async fn run_water_cooler_ble_loop(
             disconnect_since = None;
             last_conn_check = None;
             last_ble_write_done = None;
+            pending_ble_packets.clear();
             backoff_idx = 0;
             {
                 let mut cooler = backend.lock_mutex(&backend.cooler_controller);
@@ -2874,6 +3042,7 @@ pub async fn run_water_cooler_ble_loop(
             disconnect_since = None;
             last_conn_check = None;
             last_ble_write_done = None;
+            pending_ble_packets.clear();
             {
                 let mut cooler = backend.lock_mutex(&backend.cooler_controller);
                 if had_session || cooler.state() != CoolerState::Disconnected {
@@ -2892,69 +3061,91 @@ pub async fn run_water_cooler_ble_loop(
             && backend.allows_runtime_mutation()
             && !backend.is_tx_journal_blocked()
         {
-            let saved = crate::orchestrator::run_detached_blocking_value("uccd-wc-cfg", || {
-                load_saved_cooler_identity(&default_aquaris_config_path())
-            })
-            .await
-            .unwrap_or_else(|err| {
-                warn!("load_saved_cooler_identity blocking task failed: {err}");
-                None
+            let debounce_remaining = disconnect_since.and_then(|since| {
+                backend
+                    .water_cooler_connected
+                    .load(Ordering::SeqCst)
+                    .then(|| {
+                        WC_DISCONNECT_DEBOUNCE.saturating_sub(backend.clock.elapsed_since(since))
+                    })
             });
-            let connect_res = tokio::select! {
-                biased;
-                changed = stop_rx.changed() => {
-                    if changed.is_err()
-                        || *stop_rx.borrow()
-                        || backend.shutting_down.load(Ordering::SeqCst)
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                res = tokio::time::timeout(
-                    BLE_DISCOVER_CONNECT_TIMEOUT,
-                    client.discover_and_connect(saved.as_ref(), 4, Duration::from_millis(250)),
-                ) => res,
+            let connect_timeout = match debounce_remaining {
+                Some(rem) if rem.is_zero() => None,
+                Some(rem) => Some(BLE_DISCOVER_CONNECT_TIMEOUT.min(rem)),
+                None => Some(BLE_DISCOVER_CONNECT_TIMEOUT),
             };
-            match connect_res {
-                Ok(Ok((chosen, sess))) => {
-                    if backend.cooler_suspending.load(Ordering::SeqCst)
-                        || !backend.water_cooler_enabled.load(Ordering::SeqCst)
-                        || !backend.allows_runtime_mutation()
-                        || backend.is_tx_journal_blocked()
-                        || *stop_rx.borrow()
-                        || backend.shutting_down.load(Ordering::SeqCst)
-                    {
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(3), sess.disconnect()).await;
+            if let Some(connect_timeout) = connect_timeout {
+                let saved = crate::orchestrator::run_detached_blocking_value("uccd-wc-cfg", || {
+                    load_saved_cooler_identity(&default_aquaris_config_path())
+                })
+                .await
+                .unwrap_or_else(|err| {
+                    warn!("load_saved_cooler_identity blocking task failed: {err}");
+                    None
+                });
+                let connect_res = tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err()
+                            || *stop_rx.borrow()
+                            || backend.shutting_down.load(Ordering::SeqCst)
+                        {
+                            break;
+                        }
                         continue;
                     }
-                    active_session = Some(sess);
-                    disconnect_since = None;
-                    connect_since.get_or_insert_with(|| backend.clock.now());
-                    last_conn_check = None;
-                    last_ble_write_done = None;
-                    had_activity = true;
-                    {
-                        let mut cooler = backend.lock_mutex(&backend.cooler_controller);
-                        backend.apply_lid_blank_to_wc_if_closed_locked(&mut cooler);
-                        cooler.on_connected();
+                    res = tokio::time::timeout(
+                        connect_timeout,
+                        client.discover_and_connect(saved.as_ref(), 4, Duration::from_millis(250)),
+                    ) => res,
+                };
+                match connect_res {
+                    Ok(Ok((chosen, sess))) => {
+                        if backend.cooler_suspending.load(Ordering::SeqCst)
+                            || !backend.water_cooler_enabled.load(Ordering::SeqCst)
+                            || !backend.allows_runtime_mutation()
+                            || backend.is_tx_journal_blocked()
+                            || *stop_rx.borrow()
+                            || backend.shutting_down.load(Ordering::SeqCst)
+                        {
+                            let _ = tokio::time::timeout(Duration::from_secs(3), sess.disconnect())
+                                .await;
+                            continue;
+                        }
+                        active_session = Some(sess);
+                        disconnect_since = None;
+                        connect_since.get_or_insert_with(|| backend.clock.now());
+                        last_conn_check = None;
+                        last_ble_write_done = None;
+                        had_activity = true;
+                        {
+                            let mut cooler = backend.lock_mutex(&backend.cooler_controller);
+                            backend.apply_lid_blank_to_wc_if_closed_locked(&mut cooler);
+                            cooler.on_connected();
+                        }
+                        debug!("Connected to BLE water cooler {}", chosen.name);
                     }
-                    debug!("Connected to BLE water cooler {}", chosen.name);
-                }
-                Ok(Err(ucc_hardware::CoolerError::NotConnected)) => {
-                    connect_since = None;
-                }
-                Ok(Err(e)) => {
-                    warn!("BLE water cooler discover_and_connect failed: {e}");
-                    connect_since = None;
-                }
-                Err(_) => {
-                    warn!(
-                        "BLE water cooler discover_and_connect timed out after {}s",
-                        BLE_DISCOVER_CONNECT_TIMEOUT.as_secs()
-                    );
-                    connect_since = None;
+                    Ok(Err(ucc_hardware::CoolerError::NotConnected)) => {
+                        connect_since = None;
+                    }
+                    Ok(Err(e)) => {
+                        warn!("BLE water cooler discover_and_connect failed: {e}");
+                        connect_since = None;
+                    }
+                    Err(_) => {
+                        if debounce_remaining.is_some() {
+                            debug!(
+                            "BLE water cooler reconnect paused at disconnect debounce deadline ({}ms)",
+                            connect_timeout.as_millis()
+                        );
+                        } else {
+                            warn!(
+                                "BLE water cooler discover_and_connect timed out after {}s",
+                                connect_timeout.as_secs()
+                            );
+                        }
+                        connect_since = None;
+                    }
                 }
             }
         } else if active_session.is_some() {
@@ -2997,6 +3188,7 @@ pub async fn run_water_cooler_ble_loop(
                 connect_since = None;
                 last_conn_check = None;
                 last_ble_write_done = None;
+                pending_ble_packets.clear();
                 disconnect_since.get_or_insert_with(|| backend.clock.now());
                 backend
                     .lock_mutex(&backend.cooler_controller)
@@ -3032,19 +3224,34 @@ pub async fn run_water_cooler_ble_loop(
 
                 let allow_runtime =
                     backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
-                let packets = if allow_runtime {
-                    backend.drain_cooler_commands()
+                if allow_runtime {
+                    pending_ble_packets.extend_coalesced(backend.drain_cooler_commands());
                 } else {
-                    // R7-P1 #2 / R21-R7-02 / R23-R7-04: Without runtime mutation admission
-                    // (e.g. watchdog-fenced or journal-blocked during overheat), atomically verify
-                    // `is_overheat_override_active()` under the same `cooler_controller` lock and
-                    // admit only emergency failsafe packets (100% fan / 11V pump).
-                    backend.drain_emergency_cooler_commands()
-                };
+                    // R7-P1 #2 / R21-R7-02 / R23-R7-04 / R2-R4-01: Without runtime mutation
+                    // admission (e.g. watchdog-fenced or journal-blocked during overheat),
+                    // atomically verify `is_overheat_override_active()` under the same
+                    // `cooler_controller` lock, buffer all drained packets without losing
+                    // non-emergency commands, and admit only emergency failsafe packets
+                    // (100% fan / 11V pump) while blocked.
+                    pending_ble_packets
+                        .extend_coalesced(backend.drain_cooler_commands_if_overheat());
+                }
                 let mut failed = false;
                 let mut aborted = false;
                 if let Some(ref sess) = active_session {
-                    for pkt in packets {
+                    loop {
+                        let pop_runtime =
+                            backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
+                        let pop_emergency = !pop_runtime
+                            && (backend.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                                || backend.facade.is_manual_thermal_override_blocked()
+                                || backend
+                                    .lock_mutex(&backend.cooler_controller)
+                                    .is_overheat_override_active());
+                        let Some(pkt) = pending_ble_packets.pop_next(pop_runtime, pop_emergency)
+                        else {
+                            break;
+                        };
                         if let Some(prev_done) = last_ble_write_done {
                             let wait = ucc_hardware::BLE_WRITE_GAP
                                 .saturating_sub(backend.clock.elapsed_since(prev_done));
@@ -3052,6 +3259,7 @@ pub async fn run_water_cooler_ble_loop(
                                 tokio::select! {
                                     biased;
                                     _ = stop_rx.changed() => {
+                                        pending_ble_packets.requeue_front(pkt);
                                         aborted = true;
                                         break;
                                     }
@@ -3074,6 +3282,7 @@ pub async fn run_water_cooler_ble_loop(
                             || *stop_rx.borrow()
                             || backend.shutting_down.load(Ordering::SeqCst)
                         {
+                            pending_ble_packets.requeue_front(pkt);
                             aborted = true;
                             break;
                         }
@@ -3097,6 +3306,7 @@ pub async fn run_water_cooler_ble_loop(
                     connect_since = None;
                     last_conn_check = None;
                     last_ble_write_done = None;
+                    pending_ble_packets.clear();
                     disconnect_since.get_or_insert_with(|| backend.clock.now());
                     backend
                         .lock_mutex(&backend.cooler_controller)
@@ -3126,10 +3336,21 @@ pub async fn run_water_cooler_ble_loop(
                 backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
             if active_session.is_some() {
                 let cooler = backend.lock_mutex(&backend.cooler_controller);
-                if cooler.pending_len() > 0
-                    && (allow_runtime_sleep || cooler.is_overheat_override_active())
+                let emergency_sleep_allowed = !allow_runtime_sleep
+                    && (backend.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                        || backend.facade.is_manual_thermal_override_blocked()
+                        || cooler.is_overheat_override_active());
+                let has_local_eligible =
+                    pending_ble_packets.has_eligible(allow_runtime_sleep, emergency_sleep_allowed);
+                if has_local_eligible
+                    || (cooler.pending_len() > 0
+                        && (allow_runtime_sleep || cooler.is_overheat_override_active()))
                 {
-                    let flush_delay = cooler.next_flush_delay_at(backend.clock.now());
+                    let flush_delay = if has_local_eligible {
+                        Duration::ZERO
+                    } else {
+                        cooler.next_flush_delay_at(backend.clock.now())
+                    };
                     let gap_delay = last_ble_write_done
                         .map(|t| {
                             ucc_hardware::BLE_WRITE_GAP
@@ -3184,5 +3405,57 @@ pub async fn run_water_cooler_ble_loop(
 
     if let Some(sess) = active_session {
         let _ = tokio::time::timeout(Duration::from_secs(2), sess.disconnect()).await;
+    }
+}
+
+#[cfg(test)]
+mod ble_pending_queue_tests {
+    use super::*;
+
+    #[test]
+    fn r2_r4_01_emergency_filter_preserves_non_emergency_packets_for_later_flush() {
+        let mut q = BlePendingPacketQueue::default();
+        let led_pkt = ucc_hardware::CoolerPacketEncoder::rgb(0x10, 0x20, 0x30, RgbState::Static);
+        let fan_40 = ucc_hardware::CoolerPacketEncoder::fan_speed(40).unwrap();
+        let fan_100 = ucc_hardware::CoolerPacketEncoder::fan_speed(100).unwrap();
+        let pump_11 = ucc_hardware::CoolerPacketEncoder::pump_voltage(PumpVoltage::V11).unwrap();
+
+        q.extend_coalesced([led_pkt, fan_40, fan_100, pump_11]);
+
+        // While runtime is blocked and only emergency packets are admitted, emit only
+        // 100% fan and 11V pump while preserving the non-emergency LED packet.
+        assert!(q.has_eligible(false, true));
+        assert_eq!(q.pop_next(false, true), Some(fan_100));
+        assert_eq!(q.pop_next(false, true), Some(pump_11));
+        assert_eq!(q.pop_next(false, true), None);
+        assert!(!q.has_eligible(false, true));
+
+        // Once runtime admission resumes, the preserved LED packet is still eligible and flushed.
+        assert!(q.has_eligible(true, false));
+        assert_eq!(q.pop_next(true, false), Some(led_pkt));
+        assert_eq!(q.pop_next(true, false), None);
+    }
+
+    #[test]
+    fn r2_r4_01_requeue_front_preserves_aborted_packet_and_coalesces_newer_opcode() {
+        let mut q = BlePendingPacketQueue::default();
+        let led_old = ucc_hardware::CoolerPacketEncoder::rgb(1, 2, 3, RgbState::Static);
+        let led_new = ucc_hardware::CoolerPacketEncoder::rgb(4, 5, 6, RgbState::Breathe);
+        let fan_60 = ucc_hardware::CoolerPacketEncoder::fan_speed(60).unwrap();
+
+        q.extend_coalesced([led_old, fan_60]);
+
+        // Simulate popping led_old and aborting before BLE write because gate flipped.
+        let popped = q.pop_next(true, false).unwrap();
+        assert_eq!(popped, led_old);
+        q.requeue_front(popped);
+        assert!(!q.has_eligible(false, false));
+        assert!(q.has_eligible(true, false));
+
+        // Newer LED command supersedes the older queued LED packet while keeping fan_60.
+        q.push_coalesced(led_new);
+        assert_eq!(q.pop_next(true, false), Some(fan_60));
+        assert_eq!(q.pop_next(true, false), Some(led_new));
+        assert_eq!(q.pop_next(true, false), None);
     }
 }

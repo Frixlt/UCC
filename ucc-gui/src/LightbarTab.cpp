@@ -80,7 +80,7 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
       const QPointer<LightbarTab> self(this);
       const QColor initial=m_modes[static_cast<size_t>(i)].rgb;
       const auto picked=QColorDialog::getColor(initial,this,"Lightbar color");
-      if(!self || self->m_op.busy) return;
+      if(!self || self->m_op.busy || !self->m_client || !self->m_client->isConnected() || !self->m_available) return;
       if(picked.isValid()) {
         auto &current=self->m_modes[static_cast<size_t>(i)];
         current.rgb=picked;
@@ -354,7 +354,7 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
     const QPointer<LogoTab> self(this);
     const QColor initial=m_rgb;
     const auto picked=QColorDialog::getColor(initial,this,"Lid logo color");
-    if(!self || self->m_op.busy) return;
+    if(!self || self->m_op.busy || !self->m_client || !self->m_client->isConnected() || !self->m_hasLidLogo) return;
     if(picked.isValid()) {
       self->m_rgb=picked;
       self->m_colorButton->setText("Color: "+picked.name());

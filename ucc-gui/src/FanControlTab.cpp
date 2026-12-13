@@ -30,6 +30,9 @@
 #include <QDebug>
 #include "AsyncRead.hpp"
 #include <QSignalBlocker>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <cmath>
 
 namespace ucc
 {
@@ -75,17 +78,77 @@ void FanControlTab::pollWaterCoolerStatus()
 {
   if (!m_waterCoolerSupported || !isVisible() || !isWaterCoolerSubTabActive() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || (m_uccdClient && !m_uccdClient->isConnected()) || m_waterCoolerReadOp.busy || m_wcPumpOp.busy || m_wcFanOp.busy) return;
   const quint64 gen = m_waterCoolerReadOp.begin();
+  const quint64 startLedGen = m_wcLedOp.gen;
   static const QStringList kWcPollMethods = {
     QStringLiteral("GetWaterCoolerConnected"),
     QStringLiteral("GetWaterCoolerPumpLevel"),
-    QStringLiteral("GetWaterCoolerFanSpeed")
+    QStringLiteral("GetWaterCoolerFanSpeed"),
+    QStringLiteral("GetSettingsJSON")
   };
   readUccdBatch(this, kWcPollMethods,
-    [this, gen](const QVariantMap &values) {
+    [this, gen, startLedGen](const QVariantMap &values) {
       if (!m_waterCoolerReadOp.isCurrent(gen)) return;
       m_waterCoolerReadOp.finish(gen);
       if (!m_waterCoolerSupported || !isVisible() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() ||
           (m_uccdClient && !m_uccdClient->isConnected()) || m_wcPumpOp.busy || m_wcFanOp.busy || !values.contains("GetWaterCoolerConnected")) return;
+      // Hydrate persisted waterCoolerLed settings whenever no LED mutation raced with this poll.
+      if (!m_wcLedOp.busy && m_wcLedOp.gen == startLedGen && values.contains("GetSettingsJSON")) {
+        const QJsonDocument doc = QJsonDocument::fromJson(values.value("GetSettingsJSON").toString().toUtf8());
+        const QJsonValue ledVal = doc.isObject() ? doc.object().value(QStringLiteral("waterCoolerLed")) : QJsonValue();
+        if (ledVal.isObject()) {
+          const QJsonObject led = ledVal.toObject();
+          const auto validIntRange = [](const QJsonValue &v, int lo, int hi, int &out) -> bool {
+            if (!v.isDouble()) return false;
+            const double d = v.toDouble();
+            if (!std::isfinite(d) || std::floor(d) != d || d < lo || d > hi) return false;
+            out = static_cast<int>(d);
+            return true;
+          };
+          int r = 0, g = 0, b = 0, modeInt = 0;
+          const bool hasRgb = validIntRange(led.value(QStringLiteral("red")), 0, 255, r)
+                           && validIntRange(led.value(QStringLiteral("green")), 0, 255, g)
+                           && validIntRange(led.value(QStringLiteral("blue")), 0, 255, b);
+          const bool hasMode = validIntRange(led.value(QStringLiteral("ledMode")), 0, 3, modeInt);
+          const bool isOff = led.value(QStringLiteral("off")).isBool() && led.value(QStringLiteral("off")).toBool();
+          if (isOff || (hasRgb && hasMode)) {
+            const bool ledEnabled = !isOff;
+            if (hasRgb) {
+              const bool rgbChanged = (r != m_currentRed || g != m_currentGreen || b != m_currentBlue);
+              m_currentRed = r;
+              m_currentGreen = g;
+              m_currentBlue = b;
+              if (m_colorPickerButton && (rgbChanged || m_colorPickerButton->styleSheet().isEmpty())) {
+                const QString style =
+                  QStringLiteral("QPushButton { border-left: 4px solid rgb(%1, %2, %3); }").arg(r).arg(g).arg(b);
+                if (m_colorPickerButton->styleSheet() != style) {
+                  m_colorPickerButton->setStyleSheet(style);
+                }
+              }
+            }
+            if (hasMode && m_ledModeCombo && !m_ledModeCombo->hasFocus()) {
+              // F-18: RGBState::Temperature maps to D-Bus mode 0 (Static); preserve the
+              // user's Temperature selection when daemon reports mode 0 on poll.
+              const bool keepTemperatureUiMode =
+                modeInt == static_cast<int>(RGBState::Static)
+                && m_ledModeCombo->currentData().toInt() == static_cast<int>(RGBState::Temperature);
+              if (!keepTemperatureUiMode) {
+                const int modeIdx = m_ledModeCombo->findData(QVariant::fromValue(static_cast<RGBState>(modeInt)));
+                if (modeIdx >= 0) {
+                  const QSignalBlocker blocked(m_ledModeCombo);
+                  m_ledModeCombo->setCurrentIndex(modeIdx);
+                  m_lastAppliedLedModeIndex = modeIdx;
+                }
+              }
+            }
+            if (m_ledOnOffCheckBox && !m_ledOnOffCheckBox->hasFocus()) {
+              const QSignalBlocker blocked(m_ledOnOffCheckBox);
+              m_ledOnOffCheckBox->setChecked(ledEnabled);
+              m_lastAppliedLedEnabled = ledEnabled;
+            }
+            updateColorButtonState();
+          }
+        }
+      }
       if (!values.value("GetWaterCoolerConnected").toBool()) { onDisconnected(); return; }
       onConnected();
       // Reflect the running cooler; never send commands while hydrating the UI.
@@ -1007,12 +1070,13 @@ void FanControlTab::onLEDModeChanged( int index )
 void FanControlTab::onColorPickerClicked()
 {
   if ( readOnlyPreview || m_wcLedOp.busy ) return;
-  const int prevR = m_currentRed, prevG = m_currentGreen, prevB = m_currentBlue;
-  QColor currentColor( prevR, prevG, prevB );
+  QColor currentColor( m_currentRed, m_currentGreen, m_currentBlue );
   QPointer< FanControlTab > self( this );
   QColor color = QColorDialog::getColor( currentColor, this, "Choose LED Color", QColorDialog::DontUseNativeDialog );
   if ( !self || !color.isValid() || m_wcLedOp.busy ) return;
   if ( m_uccdClient && !m_uccdClient->isConnected() ) return;
+  // R8-R10-01: capture rollback baseline after modal dialog returns so fresh poll state is preserved.
+  const int prevR = m_currentRed, prevG = m_currentGreen, prevB = m_currentBlue;
   const int r = color.red(), g = color.green(), b = color.blue();
   const auto applyButtonColor = [this]( int cr, int cg, int cb ) {
     if ( m_colorPickerButton )
@@ -1024,45 +1088,31 @@ void FanControlTab::onColorPickerClicked()
     : RGBState::Static;
   if ( m_ledOnOffCheckBox && m_ledOnOffCheckBox->isChecked() && m_uccdClient )
   {
+    // R8-R10-02: call SetWaterCoolerLEDColor directly (matching onLEDOnOffChanged / onLEDModeChanged)
+    // to avoid TOCTOU or silent local mutation on a transient GetWaterCoolerConnected failure.
     const int modeInt = dbusLedModeForState( mode );
     const quint64 gen = m_wcLedOp.begin();
     updateColorButtonState();
-    readUccdAsync( this, QStringLiteral( "GetWaterCoolerConnected" ), {},
-      [this, r, g, b, prevR, prevG, prevB, modeInt, gen, applyButtonColor]( std::optional< QVariant > connected ) {
+    m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
+      { r, g, b, modeInt }, this,
+      [this, r, g, b, prevR, prevG, prevB, gen, applyButtonColor]( bool ok, const QString & ) {
         if ( !m_wcLedOp.isCurrent( gen ) ) return;
-        if ( connected && connected->toBool() && m_uccdClient )
+        m_wcLedOp.finish( gen );
+        if ( ok )
         {
-          m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
-            { r, g, b, modeInt }, this,
-            [this, r, g, b, prevR, prevG, prevB, gen, applyButtonColor]( bool ok, const QString & ) {
-              if ( !m_wcLedOp.isCurrent( gen ) ) return;
-              m_wcLedOp.finish( gen );
-              if ( ok )
-              {
-                m_currentRed = r;
-                m_currentGreen = g;
-                m_currentBlue = b;
-                applyButtonColor( r, g, b );
-              }
-              else
-              {
-                m_currentRed = prevR;
-                m_currentGreen = prevG;
-                m_currentBlue = prevB;
-                applyButtonColor( prevR, prevG, prevB );
-              }
-              updateColorButtonState();
-            } );
-        }
-        else
-        {
-          m_wcLedOp.finish( gen );
           m_currentRed = r;
           m_currentGreen = g;
           m_currentBlue = b;
           applyButtonColor( r, g, b );
-          updateColorButtonState();
         }
+        else
+        {
+          m_currentRed = prevR;
+          m_currentGreen = prevG;
+          m_currentBlue = prevB;
+          applyButtonColor( prevR, prevG, prevB );
+        }
+        updateColorButtonState();
       } );
     return;
   }

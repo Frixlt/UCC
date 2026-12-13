@@ -317,7 +317,10 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_mode_reapply_pending(&self, pending: bool) {
-        let prev = self.mode_reapply_pending.swap(pending, Ordering::SeqCst);
+        self.mode_reapply_pending.store(pending, Ordering::SeqCst);
+        let prev = self
+            .mode_reapply_notice_pending
+            .swap(pending, Ordering::SeqCst);
         if prev != pending {
             self.emit_signal(DbusSignalEvent::ModeReapplyPendingChanged { pending });
         }
@@ -1581,7 +1584,7 @@ impl LiveUccdBackend {
                 let mut rollback_hw_failed = false;
                 if let (Some(snap), Some(seq)) = (prev_kb, my_seq) {
                     match self.restore_keyboard_rollback_if_seq(snap.clone(), seq) {
-                        KeyboardRollbackOutcome::Restored => {
+                        KeyboardRollbackOutcome::Restored | KeyboardRollbackOutcome::Superseded => {
                             for (_, existing) in
                                 self.lock_mutex(&self.in_flight_kb_baselines).iter_mut()
                             {
@@ -1594,7 +1597,6 @@ impl LiveUccdBackend {
                         | KeyboardRollbackOutcome::Aborted => {
                             rollback_hw_failed = true;
                         }
-                        KeyboardRollbackOutcome::Superseded => {}
                     }
                 } else if !passive_mode && !ucc_config::is_read_only_preview() {
                     rollback_hw_failed = true;
@@ -1757,7 +1759,7 @@ impl LiveUccdBackend {
         // `update_settings` so concurrent front-lightbar and lid-logo saves serialize cleanly,
         // never observe an unpersisted failed state, and preserve all omitted fields.
         let mut rollback_failed = false;
-        let Some(()) = ({
+        let Some(()) = ('apply: {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
@@ -1792,8 +1794,37 @@ impl LiveUccdBackend {
                 let res = lb.configure(&normalized_json);
                 if let Err(ref err) = res {
                     if !matches!(err, ucc_lighting::LightingError::Unavailable) {
-                        lb.restore_config_preserving_error(prev_cfg);
-                        return false;
+                        if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                            && !self.is_ec_poisoned()
+                            && self.allows_runtime_mutation()
+                        {
+                            let persisted_json = self.read_rw(&self.settings).lightbar.clone();
+                            let rollback_json =
+                                persisted_json.unwrap_or_else(|| prev_cfg.to_json());
+                            if let Err(rb_err) = lb.configure(&rollback_json) {
+                                if !matches!(rb_err, ucc_lighting::LightingError::Unavailable) {
+                                    rollback_failed = true;
+                                    lb.restore_config_preserving_error(prev_cfg);
+                                    tracing::warn!(
+                                        error = %rb_err,
+                                        "Lightbar hardware rollback failed after partial configure error"
+                                    );
+                                }
+                            }
+                            self.set_lightbar_animating(
+                                !self.write_aborted_by_shutdown() && lb.is_animating(),
+                            );
+                        } else {
+                            if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                            {
+                                rollback_failed = true;
+                            }
+                            lb.restore_config_preserving_error(prev_cfg);
+                            self.set_lightbar_animating(false);
+                        }
+                        break 'apply None;
                     }
                 }
                 self.set_lightbar_animating(lb.is_animating());

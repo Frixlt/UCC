@@ -670,7 +670,7 @@ impl UccdBackend for LiveUccdBackend {
             {
                 return false;
             }
-            let prev_hw = self.platform.read_webcam().ok();
+            let prev_hw = self.snapshot_unmanaged_webcam_baseline(0);
             if self
                 .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                 .is_err()
@@ -707,6 +707,23 @@ impl UccdBackend for LiveUccdBackend {
                 } else {
                     true
                 };
+                {
+                    let mut baselines = self.lock_mutex(&self.in_flight_webcam_baselines);
+                    *self.lock_mutex(&self.last_direct_webcam) =
+                        if !rollback_failed { prev_hw } else { None };
+                    self.webcam_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
+                    if !rollback_failed {
+                        if let Some(prev) = prev_hw {
+                            for (_, base) in baselines.iter_mut() {
+                                *base = prev;
+                            }
+                        } else {
+                            baselines.clear();
+                        }
+                    } else {
+                        baselines.clear();
+                    }
+                }
                 drop(_reconcile_guard);
                 if rollback_failed
                     && !self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -740,6 +757,8 @@ impl UccdBackend for LiveUccdBackend {
             }
             {
                 let mut baselines = self.lock_mutex(&self.in_flight_webcam_baselines);
+                *self.lock_mutex(&self.last_direct_webcam) = Some(enabled);
+                self.webcam_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
                 for (_, base) in baselines.iter_mut() {
                     *base = enabled;
                 }
@@ -799,6 +818,9 @@ impl UccdBackend for LiveUccdBackend {
                 }
                 {
                     let mut baselines = self.lock_mutex(&self.in_flight_brightness_baselines);
+                    *self.lock_mutex(&self.last_direct_brightness) = Some(brightness);
+                    self.brightness_direct_commit_seq
+                        .fetch_add(1, Ordering::SeqCst);
                     for (_, base) in baselines.iter_mut() {
                         *base = brightness;
                     }
@@ -877,7 +899,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn consume_mode_reapply_pending(&self) -> bool {
-        let prev = self.mode_reapply_pending.swap(false, Ordering::SeqCst);
+        let prev = self
+            .mode_reapply_notice_pending
+            .swap(false, Ordering::SeqCst);
         if prev {
             self.emit_signal(DbusSignalEvent::ModeReapplyPendingChanged { pending: false });
         }
@@ -1549,25 +1573,47 @@ impl UccdBackend for LiveUccdBackend {
             };
             let key = parsed.as_str().to_string();
             if profile_id.trim().is_empty() {
+                let mut base_changed = false;
                 let cleared = self
-                    .update_settings(|s| {
-                        if self.is_tx_journal_blocked()
-                            || self.cooler_suspending.load(Ordering::SeqCst)
-                            || !self.allows_runtime_mutation()
-                        {
-                            return None;
-                        }
-                        s.state_map.remove(&key);
-                        Some(())
-                    })
+                    .update_settings_with_commit(
+                        |s| {
+                            if self.is_tx_journal_blocked()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                                || !self.allows_runtime_mutation()
+                            {
+                                return None;
+                            }
+                            s.state_map.remove(&key);
+                            Some(())
+                        },
+                        || {
+                            let next_base = self.base_profile_id_for_current_power_state();
+                            let pre_snap = self.facade.state_store().load();
+                            base_changed = next_base != pre_snap.desired.base_profile_id;
+                            let has_active_override =
+                                self.facade.active_temp_profile_lease_target().is_some()
+                                    || self.read_rw(&self.temp_profile_name).is_some()
+                                    || pre_snap.desired.active_profile_id
+                                        != pre_snap.desired.base_profile_id;
+                            if base_changed && has_active_override && !self.is_tx_journal_blocked()
+                            {
+                                self.facade.state_store().commit_transition(|st| {
+                                    st.desired.base_profile_id = next_base.clone();
+                                    if let Some(live_lease) =
+                                        self.facade.active_temp_profile_lease_target()
+                                    {
+                                        st.desired.active_profile_id = live_lease;
+                                    }
+                                });
+                            }
+                        },
+                    )
                     .is_some();
                 if cleared {
                     if self.expire_due_power_requests() {
                         self.notify_power_event();
                     }
                     let dec = self.current_decision();
-                    let base_changed = self.base_profile_id_for_current_power_state()
-                        != self.facade.state_store().load().desired.base_profile_id;
                     if base_changed
                         || dec.profile_state.as_str() == key.as_str()
                         || dec.effective.as_str() == key.as_str()
@@ -1610,23 +1656,46 @@ impl UccdBackend for LiveUccdBackend {
                         | ApplyOutcome::OutcomeUnknown => return false,
                     }
                 } else {
+                    let mut base_changed = false;
                     let updated = self
-                        .update_settings(|s| {
-                            if self.is_tx_journal_blocked()
-                                || self.cooler_suspending.load(Ordering::SeqCst)
-                                || !self.allows_runtime_mutation()
-                                || !s.profiles.contains_key(&prof.id)
-                            {
-                                return None;
-                            }
-                            s.state_map.insert(key.clone(), prof.id.clone());
-                            Some(())
-                        })
+                        .update_settings_with_commit(
+                            |s| {
+                                if self.is_tx_journal_blocked()
+                                    || self.cooler_suspending.load(Ordering::SeqCst)
+                                    || !self.allows_runtime_mutation()
+                                    || !s.profiles.contains_key(&prof.id)
+                                {
+                                    return None;
+                                }
+                                s.state_map.insert(key.clone(), prof.id.clone());
+                                Some(())
+                            },
+                            || {
+                                let next_base = self.base_profile_id_for_current_power_state();
+                                let pre_snap = self.facade.state_store().load();
+                                base_changed = next_base != pre_snap.desired.base_profile_id;
+                                let has_active_override =
+                                    self.facade.active_temp_profile_lease_target().is_some()
+                                        || self.read_rw(&self.temp_profile_name).is_some()
+                                        || pre_snap.desired.active_profile_id
+                                            != pre_snap.desired.base_profile_id;
+                                if base_changed
+                                    && has_active_override
+                                    && !self.is_tx_journal_blocked()
+                                {
+                                    self.facade.state_store().commit_transition(|st| {
+                                        st.desired.base_profile_id = next_base.clone();
+                                        if let Some(live_lease) =
+                                            self.facade.active_temp_profile_lease_target()
+                                        {
+                                            st.desired.active_profile_id = live_lease;
+                                        }
+                                    });
+                                }
+                            },
+                        )
                         .is_some();
-                    if updated
-                        && self.base_profile_id_for_current_power_state()
-                            != self.facade.state_store().load().desired.base_profile_id
-                    {
+                    if updated && base_changed {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                         self.notify_power_event();
                     }
@@ -1739,26 +1808,52 @@ impl UccdBackend for LiveUccdBackend {
                         | ApplyOutcome::OutcomeUnknown => return false,
                     }
                 } else {
+                    let mut base_changed = false;
                     let updated = self
-                        .update_settings(|s| {
-                            if self.is_tx_journal_blocked()
-                                || self.cooler_suspending.load(Ordering::SeqCst)
-                                || !self.allows_runtime_mutation()
-                                || updates.iter().any(|(_, prof_id)| {
-                                    !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
-                                })
-                            {
-                                return None;
-                            }
-                            for (k, prof_id) in &updates {
-                                if prof_id.is_empty() {
-                                    s.state_map.remove(k);
-                                } else {
-                                    s.state_map.insert(k.clone(), prof_id.clone());
+                        .update_settings_with_commit(
+                            |s| {
+                                if self.is_tx_journal_blocked()
+                                    || self.cooler_suspending.load(Ordering::SeqCst)
+                                    || !self.allows_runtime_mutation()
+                                    || updates.iter().any(|(_, prof_id)| {
+                                        !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
+                                    })
+                                {
+                                    return None;
                                 }
-                            }
-                            Some(())
-                        })
+                                for (k, prof_id) in &updates {
+                                    if prof_id.is_empty() {
+                                        s.state_map.remove(k);
+                                    } else {
+                                        s.state_map.insert(k.clone(), prof_id.clone());
+                                    }
+                                }
+                                Some(())
+                            },
+                            || {
+                                let next_base = self.base_profile_id_for_current_power_state();
+                                let pre_snap = self.facade.state_store().load();
+                                base_changed = next_base != pre_snap.desired.base_profile_id;
+                                let has_active_override =
+                                    self.facade.active_temp_profile_lease_target().is_some()
+                                        || self.read_rw(&self.temp_profile_name).is_some()
+                                        || pre_snap.desired.active_profile_id
+                                            != pre_snap.desired.base_profile_id;
+                                if base_changed
+                                    && has_active_override
+                                    && !self.is_tx_journal_blocked()
+                                {
+                                    self.facade.state_store().commit_transition(|st| {
+                                        st.desired.base_profile_id = next_base.clone();
+                                        if let Some(live_lease) =
+                                            self.facade.active_temp_profile_lease_target()
+                                        {
+                                            st.desired.active_profile_id = live_lease;
+                                        }
+                                    });
+                                }
+                            },
+                        )
                         .is_some();
                     if updated {
                         let dec = self.current_decision();
@@ -1768,8 +1863,6 @@ impl UccdBackend for LiveUccdBackend {
                                     || k.as_str() == dec.profile_state.as_str()
                                     || k.as_str() == dec.effective.as_str())
                         });
-                        let base_changed = self.base_profile_id_for_current_power_state()
-                            != self.facade.state_store().load().desired.base_profile_id;
                         if cleared_active || base_changed {
                             *self.lock_mutex(&self.last_applied_profile_state) = None;
                             self.notify_power_event();
@@ -3021,7 +3114,18 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_capabilities_json(&self) -> String {
-        let raw = self.facade.get_capabilities_json();
+        let mut raw = self.facade.get_capabilities_json();
+        if raw.starts_with('{')
+            && raw.ends_with('}')
+            && !raw.contains("\"displayRefreshRateSupported\"")
+        {
+            raw.pop();
+            if raw.len() > 1 {
+                raw.push(',');
+            }
+            raw.push_str("\"displayRefreshRateSupported\":false}");
+            return raw;
+        }
         if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
             if let Some(obj) = val.as_object_mut() {
                 obj.entry("displayRefreshRateSupported".to_string())
@@ -3272,6 +3376,28 @@ impl UccdBackend for LiveUccdBackend {
             };
             return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
         }
+        let req_idempotency_key = env.request.idempotency_key.clone();
+        if !is_named_pipe && acquires_session_bound {
+            if let Some(ref key) = req_idempotency_key {
+                let was_revoked = self
+                    .lock_mutex(&self.disconnected_senders)
+                    .revoked_session_idempotency_keys
+                    .iter()
+                    .any(|(c, k)| c == caller && k == key);
+                if was_revoked {
+                    drop(pre_registered_tracker);
+                    let dto = ExecuteActionResponseDto {
+                        contract_version: CONTRACT_VERSION,
+                        correlation_id: env.correlation_id,
+                        outcome: ActionOutcome::Rejected(ActionError::non_retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            "prior SessionBound lease for this idempotency_key was revoked after D-Bus disconnect watcher state changed; retry with a new idempotency_key",
+                        )),
+                    };
+                    return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                }
+            }
+        }
         let in_flight_disconnect_tracker = if acquires_session_bound {
             pre_registered_tracker
         } else {
@@ -3497,10 +3623,34 @@ impl UccdBackend for LiveUccdBackend {
             if !self.write_aborted_by_shutdown() {
                 self.reconcile_expired_temp_profile_leases();
             }
-            dto.outcome = ActionOutcome::Rejected(ActionError::retryable(
-                ActionErrorCode::HardwareUnavailable,
-                "D-Bus disconnect watcher state changed during SessionBound lease execution; lease revoked",
-            ));
+            let had_idem_key = if let Some(ref key) = req_idempotency_key {
+                let mut ds = self.lock_mutex(&self.disconnected_senders);
+                if !ds
+                    .revoked_session_idempotency_keys
+                    .iter()
+                    .any(|(c, k)| c == caller && k == key)
+                {
+                    if ds.revoked_session_idempotency_keys.len() >= 256 {
+                        ds.revoked_session_idempotency_keys.pop_front();
+                    }
+                    ds.revoked_session_idempotency_keys
+                        .push_back((caller.to_string(), key.clone()));
+                }
+                true
+            } else {
+                false
+            };
+            dto.outcome = ActionOutcome::Rejected(if had_idem_key {
+                ActionError::non_retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "D-Bus disconnect watcher state changed during SessionBound lease execution; lease revoked — retry with a new idempotency_key",
+                )
+            } else {
+                ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "D-Bus disconnect watcher state changed during SessionBound lease execution; lease revoked",
+                )
+            });
             revoked_disconnected_caller = true;
         }
 

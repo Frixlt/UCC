@@ -333,16 +333,25 @@ pub async fn run_profile(
                 let interrupted_code = {
                     let sleep = tokio::time::sleep(*dur);
                     tokio::pin!(sleep);
+                    let (ctrl_c_tx, mut ctrl_c_rx) = tokio::sync::oneshot::channel::<()>();
+                    let ctrl_c_task = tokio::spawn(async move {
+                        if tokio::signal::ctrl_c().await.is_ok() {
+                            let _ = ctrl_c_tx.send(());
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    });
                     let mut keepalive =
                         tokio::time::interval(CliClient::SESSION_LEASE_KEEPALIVE_INTERVAL);
                     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     // Consume the immediate first tick so the first keepalive fires after 120s.
                     keepalive.tick().await;
                     let mut keepalive_active = true;
-                    loop {
+                    let code = loop {
                         tokio::select! {
+                            biased;
+                            _ = &mut ctrl_c_rx => break Some(130),
                             _ = &mut sleep => break None,
-                            _ = tokio::signal::ctrl_c() => break Some(130),
                             _ = keepalive.tick(), if keepalive_active => {
                                 if let Err(err) = client.keepalive_session_lease().await {
                                     keepalive_active = false;
@@ -352,7 +361,9 @@ pub async fn run_profile(
                                 }
                             }
                         }
-                    }
+                    };
+                    ctrl_c_task.abort();
+                    code
                 };
 
                 // Release our specific SessionBound TempProfile lease (or clear legacy temp profile)
