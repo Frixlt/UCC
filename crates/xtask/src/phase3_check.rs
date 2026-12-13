@@ -1338,27 +1338,6 @@ struct ToolsHygieneFindings {
     has_unsafe_code: bool,
 }
 
-struct CfgAttrArgs {
-    attrs: syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>,
-}
-
-impl syn::parse::Parse for CfgAttrArgs {
-    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
-        if input.peek(syn::LitBool) {
-            let _pred: syn::LitBool = input.parse()?;
-        } else {
-            let _pred: syn::Meta = input.parse()?;
-        }
-        let attrs = if input.peek(syn::Token![,]) {
-            let _comma: syn::Token![,] = input.parse()?;
-            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated(input)?
-        } else {
-            syn::punctuated::Punctuated::new()
-        };
-        Ok(Self { attrs })
-    }
-}
-
 fn check_tools_lint_meta(meta: &syn::Meta, findings: &mut ToolsHygieneFindings) {
     let syn::Meta::List(list) = meta else {
         return;
@@ -1366,7 +1345,7 @@ fn check_tools_lint_meta(meta: &syn::Meta, findings: &mut ToolsHygieneFindings) 
     let attr_name = path_unraw_string(&list.path);
     match attr_name.as_str() {
         "cfg_attr" => {
-            if let Ok(args) = list.parse_args::<CfgAttrArgs>() {
+            if let Ok(args) = list.parse_args::<crate::arch_check::CfgAttrArgs>() {
                 for nested in &args.attrs {
                     check_tools_lint_meta(nested, findings);
                 }

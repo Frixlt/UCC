@@ -13,9 +13,9 @@ use syn::{Attribute, Expr, ExprStruct, Item, ItemType, ItemUse, Lit, UseTree};
 use toml_edit::{Document, Item as TomlItem, TableLike, Value as TomlValue};
 
 use super::rust_ast::{
-    attr_has_path_override, collect_cfg_test_only_files, expr_is_cfg_test, has_cfg_test_attr,
-    impl_item_attrs, item_attrs, meta_has_path_override, meta_is_cfg_test, normalize_lexical_path,
-    path_is_unraw_ident, stmt_is_cfg_test, trait_item_attrs, unraw_ident,
+    attr_has_path_override, cfg_pred_is_test, collect_cfg_test_only_files, expr_is_cfg_test,
+    has_cfg_test_attr, impl_item_attrs, item_attrs, meta_has_path_override, normalize_lexical_path,
+    path_is_unraw_ident, stmt_is_cfg_test, trait_item_attrs, unraw_ident, CfgAttrArgs,
 };
 use super::{
     check_path_no_symlinks, collect_all_rs_files, Phase2GateReport, FORBIDDEN_SAFETY_CONTRACT_DEPS,
@@ -738,11 +738,9 @@ impl<'a> IsolationVisitor<'a> {
 
     fn visit_cfg_attr_list(&mut self, list: &syn::MetaList) {
         if path_is_unraw_ident(&list.path, "cfg_attr") {
-            if let Ok(items) = list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            ) {
-                if items.first().is_some_and(|pred| !meta_is_cfg_test(pred)) {
-                    for nested in items.iter().skip(1) {
+            if let Ok(args) = list.parse_args::<CfgAttrArgs>() {
+                if !cfg_pred_is_test(&args.pred) {
+                    for nested in &args.attrs {
                         self.visit_meta(nested);
                     }
                 }
@@ -1024,26 +1022,81 @@ impl<'ast> Visit<'ast> for IsolationVisitor<'_> {
     }
 }
 
+fn type_head_ident(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(tp) => tp.path.segments.last().map(|s| unraw_ident(&s.ident)),
+        syn::Type::Paren(p) => type_head_ident(&p.elem),
+        syn::Type::Group(g) => type_head_ident(&g.elem),
+        syn::Type::Reference(r) => type_head_ident(&r.elem),
+        _ => None,
+    }
+}
+
+fn qself_or_path_matches_assoc(
+    qself: Option<&syn::QSelf>,
+    path: &syn::Path,
+    assoc_types: &BTreeSet<(String, String)>,
+) -> bool {
+    let Some(last_seg) = path.segments.last() else {
+        return false;
+    };
+    let assoc = unraw_ident(&last_seg.ident);
+    if let Some(q) = qself {
+        if let Some(self_qual) = type_head_ident(&q.ty) {
+            if assoc_types.contains(&(self_qual, assoc.clone())) {
+                return true;
+            }
+        }
+        if q.position > 0 {
+            if let Some(trait_seg) = path.segments.iter().nth(q.position - 1) {
+                let trait_qual = unraw_ident(&trait_seg.ident);
+                if assoc_types.contains(&(trait_qual, assoc)) {
+                    return true;
+                }
+            }
+        }
+        false
+    } else if path.segments.len() >= 2 {
+        let qual = unraw_ident(&path.segments[path.segments.len() - 2].ident);
+        assoc_types.contains(&(qual, assoc))
+    } else {
+        false
+    }
+}
+
 fn type_matches_invariant_names(
     ty: &syn::Type,
     invariant_names: &BTreeSet<String>,
+    invariant_assoc_types: &BTreeSet<(String, String)>,
     self_is_invariant: bool,
 ) -> bool {
     match ty {
         syn::Type::Path(tp) => {
             tp.qself.as_ref().is_some_and(|q| {
-                type_matches_invariant_names(&q.ty, invariant_names, self_is_invariant)
-            }) || tp.path.segments.last().is_some_and(|s| {
-                let name = unraw_ident(&s.ident);
-                invariant_names.contains(&name) || (self_is_invariant && name == "Self")
-            })
+                type_matches_invariant_names(
+                    &q.ty,
+                    invariant_names,
+                    invariant_assoc_types,
+                    self_is_invariant,
+                )
+            }) || qself_or_path_matches_assoc(tp.qself.as_ref(), &tp.path, invariant_assoc_types)
+                || tp.path.segments.last().is_some_and(|s| {
+                    let name = unraw_ident(&s.ident);
+                    invariant_names.contains(&name) || (self_is_invariant && name == "Self")
+                })
         }
-        syn::Type::Paren(p) => {
-            type_matches_invariant_names(&p.elem, invariant_names, self_is_invariant)
-        }
-        syn::Type::Group(g) => {
-            type_matches_invariant_names(&g.elem, invariant_names, self_is_invariant)
-        }
+        syn::Type::Paren(p) => type_matches_invariant_names(
+            &p.elem,
+            invariant_names,
+            invariant_assoc_types,
+            self_is_invariant,
+        ),
+        syn::Type::Group(g) => type_matches_invariant_names(
+            &g.elem,
+            invariant_names,
+            invariant_assoc_types,
+            self_is_invariant,
+        ),
         _ => false,
     }
 }
@@ -1078,9 +1131,46 @@ fn collect_use_citation_aliases(
     }
 }
 
+fn collect_impl_citation_assoc_types(
+    item: &syn::ItemImpl,
+    invariant_names: &BTreeSet<String>,
+    invariant_assoc_types: &mut BTreeSet<(String, String)>,
+) {
+    let self_qual = type_head_ident(&item.self_ty);
+    let trait_qual = item
+        .trait_
+        .as_ref()
+        .and_then(|(_, path, _)| path.segments.last())
+        .map(|s| unraw_ident(&s.ident));
+    let self_is_inv =
+        type_matches_invariant_names(&item.self_ty, invariant_names, invariant_assoc_types, false);
+    for ii in &item.items {
+        if has_cfg_test_attr(impl_item_attrs(ii)) {
+            continue;
+        }
+        if let syn::ImplItem::Type(t) = ii {
+            if type_matches_invariant_names(
+                &t.ty,
+                invariant_names,
+                invariant_assoc_types,
+                self_is_inv,
+            ) {
+                let assoc = unraw_ident(&t.ident);
+                if let Some(q) = &self_qual {
+                    invariant_assoc_types.insert((q.clone(), assoc.clone()));
+                }
+                if let Some(q) = &trait_qual {
+                    invariant_assoc_types.insert((q.clone(), assoc));
+                }
+            }
+        }
+    }
+}
+
 fn collect_module_citation_aliases(
     items: &[Item],
     invariant_names: &mut BTreeSet<String>,
+    invariant_assoc_types: &mut BTreeSet<(String, String)>,
     forbidden_macro_aliases: &mut BTreeSet<String>,
     recurse_mods: bool,
 ) {
@@ -1093,15 +1183,24 @@ fn collect_module_citation_aliases(
                 collect_use_citation_aliases(&u.tree, invariant_names, forbidden_macro_aliases);
             }
             Item::Type(t) => {
-                if type_matches_invariant_names(&t.ty, invariant_names, false) {
+                if type_matches_invariant_names(
+                    &t.ty,
+                    invariant_names,
+                    invariant_assoc_types,
+                    false,
+                ) {
                     invariant_names.insert(unraw_ident(&t.ident));
                 }
+            }
+            Item::Impl(imp) => {
+                collect_impl_citation_assoc_types(imp, invariant_names, invariant_assoc_types);
             }
             Item::Mod(m) if recurse_mods => {
                 if let Some((_, inner)) = &m.content {
                     collect_module_citation_aliases(
                         inner,
                         invariant_names,
+                        invariant_assoc_types,
                         forbidden_macro_aliases,
                         true,
                     );
@@ -1112,12 +1211,20 @@ fn collect_module_citation_aliases(
     }
 }
 
-fn collect_crate_citation_aliases(files: &[&syn::File]) -> (BTreeSet<String>, BTreeSet<String>) {
+type CrateCitationAliases = (
+    BTreeSet<String>,
+    BTreeSet<(String, String)>,
+    BTreeSet<String>,
+);
+
+fn collect_crate_citation_aliases(files: &[&syn::File]) -> CrateCitationAliases {
     let mut invariant_names = BTreeSet::new();
     invariant_names.insert("SafetyInvariant".to_string());
+    let mut invariant_assoc_types = BTreeSet::new();
     let mut forbidden_macro_aliases = BTreeSet::new();
     loop {
-        let before = invariant_names.len() + forbidden_macro_aliases.len();
+        let before =
+            invariant_names.len() + invariant_assoc_types.len() + forbidden_macro_aliases.len();
         for file in files {
             if has_cfg_test_attr(&file.attrs) {
                 continue;
@@ -1125,15 +1232,22 @@ fn collect_crate_citation_aliases(files: &[&syn::File]) -> (BTreeSet<String>, BT
             collect_module_citation_aliases(
                 &file.items,
                 &mut invariant_names,
+                &mut invariant_assoc_types,
                 &mut forbidden_macro_aliases,
                 true,
             );
         }
-        if invariant_names.len() + forbidden_macro_aliases.len() == before {
+        if invariant_names.len() + invariant_assoc_types.len() + forbidden_macro_aliases.len()
+            == before
+        {
             break;
         }
     }
-    (invariant_names, forbidden_macro_aliases)
+    (
+        invariant_names,
+        invariant_assoc_types,
+        forbidden_macro_aliases,
+    )
 }
 
 /// Gate 2: Verifies every `SafetyInvariant` literal in `tools/ucc-safety-contract/src`
@@ -1172,13 +1286,15 @@ pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
     }
 
     let file_refs: Vec<&syn::File> = parsed_files.iter().map(|(_, f)| f).collect();
-    let (crate_invariant_names, crate_macro_aliases) = collect_crate_citation_aliases(&file_refs);
+    let (crate_invariant_names, crate_invariant_assoc_types, crate_macro_aliases) =
+        collect_crate_citation_aliases(&file_refs);
 
     let mut citation_count = 0usize;
     for (rel, file) in &parsed_files {
         let mut visitor = CitationVisitor::with_aliases(
             rel,
             crate_invariant_names.clone(),
+            crate_invariant_assoc_types.clone(),
             crate_macro_aliases.clone(),
             &mut violations,
         );
@@ -1196,6 +1312,7 @@ pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
 struct CitationVisitor<'a> {
     rel: &'a str,
     invariant_names: BTreeSet<String>,
+    invariant_assoc_types: BTreeSet<(String, String)>,
     forbidden_macro_aliases: BTreeSet<String>,
     in_invariant_impl: bool,
     in_macro_body: usize,
@@ -1208,18 +1325,26 @@ impl<'a> CitationVisitor<'a> {
     fn new(rel: &'a str, violations: &'a mut Vec<String>) -> Self {
         let mut invariant_names = BTreeSet::new();
         invariant_names.insert("SafetyInvariant".to_string());
-        Self::with_aliases(rel, invariant_names, BTreeSet::new(), violations)
+        Self::with_aliases(
+            rel,
+            invariant_names,
+            BTreeSet::new(),
+            BTreeSet::new(),
+            violations,
+        )
     }
 
     fn with_aliases(
         rel: &'a str,
         invariant_names: BTreeSet<String>,
+        invariant_assoc_types: BTreeSet<(String, String)>,
         forbidden_macro_aliases: BTreeSet<String>,
         violations: &'a mut Vec<String>,
     ) -> Self {
         Self {
             rel,
             invariant_names,
+            invariant_assoc_types,
             forbidden_macro_aliases,
             in_invariant_impl: false,
             in_macro_body: 0,
@@ -1230,14 +1355,21 @@ impl<'a> CitationVisitor<'a> {
 
     fn collect_scope_items_aliases(&mut self, items: &[Item], recurse_mods: bool) {
         loop {
-            let before = self.invariant_names.len() + self.forbidden_macro_aliases.len();
+            let before = self.invariant_names.len()
+                + self.invariant_assoc_types.len()
+                + self.forbidden_macro_aliases.len();
             collect_module_citation_aliases(
                 items,
                 &mut self.invariant_names,
+                &mut self.invariant_assoc_types,
                 &mut self.forbidden_macro_aliases,
                 recurse_mods,
             );
-            if self.invariant_names.len() + self.forbidden_macro_aliases.len() == before {
+            if self.invariant_names.len()
+                + self.invariant_assoc_types.len()
+                + self.forbidden_macro_aliases.len()
+                == before
+            {
                 break;
             }
         }
@@ -1284,7 +1416,24 @@ impl<'a> CitationVisitor<'a> {
     }
 
     fn type_is_invariant(&self, ty: &syn::Type) -> bool {
-        type_matches_invariant_names(ty, &self.invariant_names, self.in_invariant_impl)
+        type_matches_invariant_names(
+            ty,
+            &self.invariant_names,
+            &self.invariant_assoc_types,
+            self.in_invariant_impl,
+        )
+    }
+
+    fn expr_struct_is_invariant(&self, es: &ExprStruct) -> bool {
+        es.qself
+            .as_ref()
+            .is_some_and(|q| self.type_is_invariant(&q.ty))
+            || qself_or_path_matches_assoc(es.qself.as_ref(), &es.path, &self.invariant_assoc_types)
+            || es
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| self.name_is_invariant(&unraw_ident(&s.ident)))
     }
 
     fn collect_type(&mut self, t: &ItemType) {
@@ -1356,17 +1505,20 @@ impl<'a> CitationVisitor<'a> {
         }
         if let Ok(file) = syn::parse2::<syn::File>(ts.clone()) {
             let saved = self.invariant_names.clone();
+            let saved_assoc = self.invariant_assoc_types.clone();
             let saved_mac = self.forbidden_macro_aliases.clone();
             if !has_cfg_test_attr(&file.attrs) {
                 self.collect_scope_items_aliases(&file.items, false);
                 self.visit_file(&file);
             }
             self.invariant_names = saved;
+            self.invariant_assoc_types = saved_assoc;
             self.forbidden_macro_aliases = saved_mac;
             return;
         }
 
         let saved = self.invariant_names.clone();
+        let saved_assoc = self.invariant_assoc_types.clone();
         let saved_mac = self.forbidden_macro_aliases.clone();
         let tokens: Vec<proc_macro2::TokenTree> = ts.into_iter().collect();
         let mut i = 0usize;
@@ -1379,6 +1531,93 @@ impl<'a> CitationVisitor<'a> {
                             self.rel,
                             p.span().start().line
                         ));
+                    }
+                    i += 1;
+                }
+                proc_macro2::TokenTree::Punct(p) if p.as_char() == '<' => {
+                    let mut depth = 1usize;
+                    let mut j = i + 1;
+                    while j < tokens.len() && depth > 0 {
+                        if let proc_macro2::TokenTree::Punct(q) = &tokens[j] {
+                            if q.as_char() == '<' {
+                                depth += 1;
+                            } else if q.as_char() == '>' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 {
+                        let mut k = j + 1;
+                        let mut saw_segment = false;
+                        while k + 2 < tokens.len()
+                            && matches!(
+                                &tokens[k],
+                                proc_macro2::TokenTree::Punct(q) if q.as_char() == ':'
+                            )
+                            && matches!(
+                                &tokens[k + 1],
+                                proc_macro2::TokenTree::Punct(q) if q.as_char() == ':'
+                            )
+                            && matches!(&tokens[k + 2], proc_macro2::TokenTree::Ident(_))
+                        {
+                            saw_segment = true;
+                            k += 3;
+                            if k + 2 < tokens.len()
+                                && matches!(
+                                    &tokens[k],
+                                    proc_macro2::TokenTree::Punct(q) if q.as_char() == ':'
+                                )
+                                && matches!(
+                                    &tokens[k + 1],
+                                    proc_macro2::TokenTree::Punct(q) if q.as_char() == ':'
+                                )
+                                && matches!(
+                                    &tokens[k + 2],
+                                    proc_macro2::TokenTree::Punct(q) if q.as_char() == '<'
+                                )
+                            {
+                                let mut td = 1usize;
+                                let mut m = k + 3;
+                                while m < tokens.len() && td > 0 {
+                                    if let proc_macro2::TokenTree::Punct(q) = &tokens[m] {
+                                        if q.as_char() == '<' {
+                                            td += 1;
+                                        } else if q.as_char() == '>' {
+                                            td -= 1;
+                                            if td == 0 {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    m += 1;
+                                }
+                                if td == 0 {
+                                    k = m + 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if saw_segment {
+                            if let Some(proc_macro2::TokenTree::Group(g)) = tokens.get(k) {
+                                if g.delimiter() == proc_macro2::Delimiter::Brace {
+                                    let slice_ts: proc_macro2::TokenStream =
+                                        tokens[i..=k].iter().cloned().collect();
+                                    if let Ok(es) = syn::parse2::<ExprStruct>(slice_ts) {
+                                        if self.expr_struct_is_invariant(&es) {
+                                            self.check_invariant_struct(&es, p.span().start().line);
+                                            visit::visit_expr_struct(self, &es);
+                                            i = k + 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     i += 1;
                 }
@@ -1439,14 +1678,29 @@ impl<'a> CitationVisitor<'a> {
                                     "struct" | "enum" | "trait" | "union" | "impl" | "mod"
                                 )
                         );
-                    if !prev_is_decl_kw && self.name_is_invariant(&name) {
+                    let is_assoc_inv = i >= 3
+                        && matches!(
+                            &tokens[i - 1],
+                            proc_macro2::TokenTree::Punct(p) if p.as_char() == ':'
+                        )
+                        && matches!(
+                            &tokens[i - 2],
+                            proc_macro2::TokenTree::Punct(p) if p.as_char() == ':'
+                        )
+                        && matches!(
+                            &tokens[i - 3],
+                            proc_macro2::TokenTree::Ident(q)
+                                if self
+                                    .invariant_assoc_types
+                                    .contains(&(unraw_ident(q), name.clone()))
+                        );
+                    if !prev_is_decl_kw && (self.name_is_invariant(&name) || is_assoc_inv) {
+                        let start_idx = if is_assoc_inv { i - 3 } else { i };
                         if let Some(proc_macro2::TokenTree::Group(g)) = tokens.get(i + 1) {
                             if g.delimiter() == proc_macro2::Delimiter::Brace {
-                                let pair: proc_macro2::TokenStream =
-                                    [tokens[i].clone(), tokens[i + 1].clone()]
-                                        .into_iter()
-                                        .collect();
-                                if let Ok(es) = syn::parse2::<ExprStruct>(pair) {
+                                let slice_ts: proc_macro2::TokenStream =
+                                    tokens[start_idx..=i + 1].iter().cloned().collect();
+                                if let Ok(es) = syn::parse2::<ExprStruct>(slice_ts) {
                                     self.check_invariant_struct(&es, id.span().start().line);
                                     visit::visit_expr_struct(self, &es);
                                     i += 2;
@@ -1482,7 +1736,7 @@ impl<'a> CitationVisitor<'a> {
                                 if let Some(proc_macro2::TokenTree::Group(g)) = tokens.get(j + 1) {
                                     if g.delimiter() == proc_macro2::Delimiter::Brace {
                                         let slice_ts: proc_macro2::TokenStream =
-                                            tokens[i..=j + 1].iter().cloned().collect();
+                                            tokens[start_idx..=j + 1].iter().cloned().collect();
                                         if let Ok(es) = syn::parse2::<ExprStruct>(slice_ts) {
                                             self.check_invariant_struct(
                                                 &es,
@@ -1509,16 +1763,15 @@ impl<'a> CitationVisitor<'a> {
             }
         }
         self.invariant_names = saved;
+        self.invariant_assoc_types = saved_assoc;
         self.forbidden_macro_aliases = saved_mac;
     }
 
     fn visit_cfg_attr_list(&mut self, list: &syn::MetaList) {
         if path_is_unraw_ident(&list.path, "cfg_attr") {
-            if let Ok(items) = list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            ) {
-                if items.first().is_some_and(|pred| !meta_is_cfg_test(pred)) {
-                    for nested in items.iter().skip(1) {
+            if let Ok(args) = list.parse_args::<CfgAttrArgs>() {
+                if !cfg_pred_is_test(&args.pred) {
+                    for nested in &args.attrs {
                         self.visit_meta(nested);
                     }
                 }
@@ -1545,12 +1798,14 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
             return;
         }
         let saved = self.invariant_names.clone();
+        let saved_assoc = self.invariant_assoc_types.clone();
         let saved_mac = self.forbidden_macro_aliases.clone();
         if let Some((_, inner)) = &item.content {
             self.collect_scope_items_aliases(inner, false);
         }
         visit::visit_item_mod(self, item);
         self.invariant_names = saved;
+        self.invariant_assoc_types = saved_assoc;
         self.forbidden_macro_aliases = saved_mac;
     }
 
@@ -1632,9 +1887,12 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
         let saved = self.invariant_names.clone();
+        let saved_assoc = self.invariant_assoc_types.clone();
         let saved_mac = self.forbidden_macro_aliases.clone();
         loop {
-            let before = self.invariant_names.len() + self.forbidden_macro_aliases.len();
+            let before = self.invariant_names.len()
+                + self.invariant_assoc_types.len()
+                + self.forbidden_macro_aliases.len();
             for stmt in &block.stmts {
                 if stmt_is_cfg_test(stmt) {
                     continue;
@@ -1643,16 +1901,28 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
                     match item {
                         Item::Use(u) => self.collect_use(&u.tree),
                         Item::Type(t) => self.collect_type(t),
+                        Item::Impl(imp) => {
+                            collect_impl_citation_assoc_types(
+                                imp,
+                                &self.invariant_names,
+                                &mut self.invariant_assoc_types,
+                            );
+                        }
                         _ => {}
                     }
                 }
             }
-            if self.invariant_names.len() + self.forbidden_macro_aliases.len() == before {
+            if self.invariant_names.len()
+                + self.invariant_assoc_types.len()
+                + self.forbidden_macro_aliases.len()
+                == before
+            {
                 break;
             }
         }
         visit::visit_block(self, block);
         self.invariant_names = saved;
+        self.invariant_assoc_types = saved_assoc;
         self.forbidden_macro_aliases = saved_mac;
     }
 
@@ -1710,16 +1980,7 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
     }
 
     fn visit_expr_struct(&mut self, es: &'ast ExprStruct) {
-        let is_inv = es
-            .qself
-            .as_ref()
-            .is_some_and(|q| self.type_is_invariant(&q.ty))
-            || es
-                .path
-                .segments
-                .last()
-                .is_some_and(|s| self.name_is_invariant(&unraw_ident(&s.ident)));
-        if is_inv {
+        if self.expr_struct_is_invariant(es) {
             self.check_invariant_struct(es, es.span().start().line);
         }
         visit::visit_expr_struct(self, es);
@@ -2799,6 +3060,116 @@ pub fn bad_test() -> SafetyInvariant { SafetyInvariant { citation: "" } }
         assert!(
             ok_violations.is_empty(),
             "expected valid <SafetyInvariant as Id>::This citation to pass, got: {ok_violations:?}"
+        );
+    }
+
+    #[test]
+    fn r13_r10_01_cfg_attr_true_doc_include_str_flagged_by_both_visitors() {
+        let code = r#"
+            #[cfg_attr(true, doc = include_str!("../../../crates/ucc-hardware/src/lib.rs"))]
+            pub const X: u32 = 1;
+        "#;
+        let file = syn::parse_file(code).unwrap();
+
+        let mut iso_violations = Vec::new();
+        let mut iv =
+            IsolationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut iso_violations);
+        iv.visit_file(&file);
+        assert!(
+            iso_violations
+                .iter()
+                .any(|m| m.contains("forbidden `include_str!` macro")),
+            "IsolationVisitor must flag #[cfg_attr(true, doc = include_str!(...))], got: {iso_violations:?}"
+        );
+
+        let mut cit_violations = Vec::new();
+        let mut cv =
+            CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut cit_violations);
+        cv.collect_aliases(&file);
+        cv.visit_file(&file);
+        assert!(
+            cit_violations
+                .iter()
+                .any(|m| m.contains("forbidden `include_str!` macro")),
+            "CitationVisitor must flag #[cfg_attr(true, doc = include_str!(...))], got: {cit_violations:?}"
+        );
+    }
+
+    #[test]
+    fn r13_r2_03_macro_qself_struct_literal_flagged() {
+        let code = r#"
+            pub struct SafetyInvariant { pub citation: &'static str }
+            trait Id { type This; }
+            impl Id for SafetyInvariant { type This = Self; }
+            fn f() {
+                let _ = serde_json::json!({
+                    "inv": <SafetyInvariant as Id>::This { citation: "" }
+                });
+            }
+        "#;
+        let file = syn::parse_file(code).unwrap();
+        let mut violations = Vec::new();
+        let mut cv = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        cv.collect_aliases(&file);
+        cv.visit_file(&file);
+        assert_eq!(
+            cv.citation_count, 1,
+            "expected <SafetyInvariant as Id>::This inside serde_json::json! to be counted, got: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("must be a non-empty string literal")),
+            "expected empty citation violation inside serde_json::json!, got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn r13_r2_04_qualified_associated_type_invariant_tracked_outside_impl() {
+        let bad_code = r#"
+            pub struct SafetyInvariant { pub citation: &'static str }
+            struct Helper;
+            trait Maker { type Out; }
+            impl Maker for Helper { type Out = SafetyInvariant; }
+            pub const BAD: SafetyInvariant = <Helper as Maker>::Out { citation: "" };
+        "#;
+        let bad_file = syn::parse_file(bad_code).unwrap();
+        let mut violations = Vec::new();
+        let mut cv = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        cv.collect_aliases(&bad_file);
+        cv.visit_file(&bad_file);
+        assert_eq!(
+            cv.citation_count, 1,
+            "expected <Helper as Maker>::Out struct literal to be counted, got: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("must be a non-empty string literal")),
+            "expected empty citation violation on <Helper as Maker>::Out, got: {violations:?}"
+        );
+
+        let ok_code = r#"
+            pub struct SafetyInvariant { pub citation: &'static str }
+            struct Helper;
+            trait Maker { type Out; }
+            impl Maker for Helper { type Out = SafetyInvariant; }
+            struct Out { pub citation: &'static str }
+            pub const UNRELATED: Out = Out { citation: "" };
+        "#;
+        let ok_file = syn::parse_file(ok_code).unwrap();
+        let mut ok_violations = Vec::new();
+        let mut ok_cv =
+            CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut ok_violations);
+        ok_cv.collect_aliases(&ok_file);
+        ok_cv.visit_file(&ok_file);
+        assert_eq!(
+            ok_cv.citation_count, 0,
+            "unqualified Out struct literal must not be falsely flagged, got: {ok_violations:?}"
+        );
+        assert!(
+            ok_violations.is_empty(),
+            "unqualified Out struct literal must not trigger violations, got: {ok_violations:?}"
         );
     }
 }

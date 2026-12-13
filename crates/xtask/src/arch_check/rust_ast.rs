@@ -18,16 +18,58 @@ pub(crate) fn unraw_ident(ident: &syn::Ident) -> String {
     s.strip_prefix("r#").map(str::to_owned).unwrap_or(s)
 }
 
+/// A `cfg(...)` / `cfg_attr(...)` predicate, supporting Rust 1.88+ boolean
+/// literals (`true` / `false`) in addition to standard `syn::Meta` predicates.
+pub(crate) enum CfgPred {
+    Bool(bool),
+    Meta(Box<syn::Meta>),
+}
+
+impl syn::parse::Parse for CfgPred {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        if input.peek(syn::LitBool) {
+            let lit: syn::LitBool = input.parse()?;
+            Ok(Self::Bool(lit.value()))
+        } else {
+            Ok(Self::Meta(Box::new(input.parse()?)))
+        }
+    }
+}
+
+/// Parsed arguments of `#[cfg_attr(<pred>, <attr1>, ...)]`.
+pub(crate) struct CfgAttrArgs {
+    pub pred: CfgPred,
+    pub attrs: syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>,
+}
+
+impl syn::parse::Parse for CfgAttrArgs {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let pred: CfgPred = input.parse()?;
+        let attrs = if input.peek(syn::Token![,]) {
+            let _comma: syn::Token![,] = input.parse()?;
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated(input)?
+        } else {
+            syn::punctuated::Punctuated::new()
+        };
+        Ok(Self { pred, attrs })
+    }
+}
+
+pub(crate) fn cfg_pred_is_test(pred: &CfgPred) -> bool {
+    match pred {
+        CfgPred::Bool(_) => false,
+        CfgPred::Meta(m) => meta_is_cfg_test(m),
+    }
+}
+
 pub(crate) fn meta_has_path_override(meta: &syn::Meta) -> bool {
     if path_is_unraw_ident(meta.path(), "path") {
         true
     } else if path_is_unraw_ident(meta.path(), "cfg_attr") {
         match meta {
             syn::Meta::List(list) => list
-                .parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                )
-                .map(|items| items.iter().skip(1).any(meta_has_path_override))
+                .parse_args::<CfgAttrArgs>()
+                .map(|args| args.attrs.iter().any(meta_has_path_override))
                 .unwrap_or(true),
             _ => false,
         }
@@ -55,8 +97,8 @@ pub(crate) fn path_is_unraw_ident(path: &syn::Path, expected: &str) -> bool {
 fn is_cfg_test_attribute(attr_body: &str) -> bool {
     match syn::parse_str::<syn::Meta>(attr_body.trim()) {
         Ok(syn::Meta::List(list)) if path_is_unraw_ident(&list.path, "cfg") => {
-            syn::parse2::<syn::Meta>(list.tokens)
-                .map(|m| meta_is_cfg_test(&m))
+            syn::parse2::<CfgPred>(list.tokens)
+                .map(|p| cfg_pred_is_test(&p))
                 .unwrap_or(false)
         }
         _ => false,
@@ -68,15 +110,21 @@ pub(crate) fn meta_is_cfg_test(meta: &syn::Meta) -> bool {
         syn::Meta::Path(p) => path_is_unraw_ident(p, "test"),
         syn::Meta::List(list) if path_is_unraw_ident(&list.path, "all") => list
             .parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                syn::punctuated::Punctuated::<CfgPred, syn::Token![,]>::parse_terminated,
             )
-            .map(|items| items.iter().any(meta_is_cfg_test))
+            .map(|preds| preds.iter().any(cfg_pred_is_test))
             .unwrap_or(false),
         syn::Meta::List(list) if path_is_unraw_ident(&list.path, "any") => list
             .parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                syn::punctuated::Punctuated::<CfgPred, syn::Token![,]>::parse_terminated,
             )
-            .map(|items| !items.is_empty() && items.iter().all(meta_is_cfg_test))
+            .map(|preds| {
+                !preds.is_empty()
+                    && preds
+                        .iter()
+                        .all(|p| matches!(p, CfgPred::Bool(false)) || cfg_pred_is_test(p))
+                    && preds.iter().any(cfg_pred_is_test)
+            })
             .unwrap_or(false),
         _ => false,
     }
@@ -89,8 +137,8 @@ pub(crate) fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
             && matches!(
                 &attr.meta,
                 syn::Meta::List(list)
-                    if syn::parse2::<syn::Meta>(list.tokens.clone())
-                        .map(|m| meta_is_cfg_test(&m))
+                    if syn::parse2::<CfgPred>(list.tokens.clone())
+                        .map(|p| cfg_pred_is_test(&p))
                         .unwrap_or(false)
             )
     })
@@ -528,11 +576,9 @@ fn collect_meta_path_attrs(
         }
     } else if path_is_unraw_ident(meta.path(), "cfg_attr") {
         if let syn::Meta::List(list) = meta {
-            if let Ok(items) = list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            ) {
-                let pred_is_test = items.first().is_some_and(meta_is_cfg_test);
-                for nested in items.iter().skip(1) {
+            if let Ok(args) = list.parse_args::<CfgAttrArgs>() {
+                let pred_is_test = cfg_pred_is_test(&args.pred);
+                for nested in &args.attrs {
                     collect_meta_path_attrs(nested, true, in_cfg_test || pred_is_test, out);
                 }
             }
@@ -768,7 +814,15 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
                 )
                 && unraw_ident(&mac.path.segments[1].ident) == "include");
         if is_include {
-            if let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
+            let parsed_lit = syn::parse::Parser::parse2(
+                |input: syn::parse::ParseStream<'_>| {
+                    let lit: syn::LitStr = input.parse()?;
+                    let _comma: Option<syn::Token![,]> = input.parse()?;
+                    Ok(lit)
+                },
+                mac.tokens.clone(),
+            );
+            if let Ok(lit) = parsed_lit {
                 let parent_dir = self.parent_path.parent().unwrap_or_else(|| Path::new(""));
                 let target = normalize_lexical_path(&parent_dir.join(lit.value()));
                 let target_dir_root = self.parent_is_dir_root || is_named_dir_root(&target);
@@ -788,11 +842,9 @@ fn meta_has_prod_no_main(meta: &syn::Meta) -> bool {
         true
     } else if path_is_unraw_ident(meta.path(), "cfg_attr") {
         if let syn::Meta::List(list) = meta {
-            if let Ok(items) = list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            ) {
-                return !items.first().is_some_and(meta_is_cfg_test)
-                    && items.iter().skip(1).any(meta_has_prod_no_main);
+            if let Ok(args) = list.parse_args::<CfgAttrArgs>() {
+                return !cfg_pred_is_test(&args.pred)
+                    && args.attrs.iter().any(meta_has_prod_no_main);
             }
         }
         false
@@ -956,62 +1008,96 @@ fn compute_cfg_test_only_set<'a>(
         .cloned()
         .collect();
     if !unvisited.is_empty() {
+        // Probe which `unvisited` files are transitively reachable via `#[cfg(test)]`
+        // edges from other `unvisited` files (ignoring direct self-edges). Keep this
+        // probe separate from `test_reachable_files` so pure cycles with no external
+        // production entry are not falsely marked `cfg_test_only`.
+        let mut probe_visited: BTreeSet<(PathBuf, bool)> = BTreeSet::new();
+        let mut probe_reachable: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut probe_queue: VecDeque<(PathBuf, bool)> = VecDeque::new();
         for p in &unvisited {
             let node = (p.clone(), is_named_dir_root(p));
             if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
                 for target in &edges.test_targets {
-                    if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone()) {
-                        test_queue.push_back(target.clone());
+                    if target.0 != *p
+                        && parsed_map.contains_key(&target.0)
+                        && probe_visited.insert(target.clone())
+                    {
+                        probe_queue.push_back(target.clone());
                     }
                 }
             }
         }
-        while let Some(node) = test_queue.pop_front() {
-            test_reachable_files.insert(node.0.clone());
+        while let Some(node) = probe_queue.pop_front() {
+            probe_reachable.insert(node.0.clone());
             if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
                 for target in edges.prod_targets.iter().chain(edges.test_targets.iter()) {
-                    if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone()) {
-                        test_queue.push_back(target.clone());
+                    if parsed_map.contains_key(&target.0) && probe_visited.insert(target.clone()) {
+                        probe_queue.push_back(target.clone());
                     }
                 }
             }
         }
+
         for p in &unvisited {
-            if !test_reachable_files.contains(p) {
+            if file_has_prod_main_or_no_main(parsed_map[p]) || !probe_reachable.contains(p) {
                 let node = (p.clone(), is_named_dir_root(p));
                 if prod_visited.insert(node.clone()) {
                     prod_queue.push_back(node);
                 }
             }
         }
-        while let Some(node) = prod_queue.pop_front() {
-            prod_reachable_files.insert(node.0.clone());
-            if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
-                for target in &edges.prod_targets {
-                    if !parsed_map.contains_key(&target.0) {
-                        continue;
-                    }
-                    if inner_cfg_test_files.contains(&target.0) {
-                        if test_visited.insert(target.clone()) {
-                            test_queue.push_back(target.clone());
+
+        // Run prod + test BFS from seeded roots; if any `unvisited` files remain
+        // completely uncovered (e.g., a pure cycle of length >= 2 with no external
+        // entry), fail closed by seeding them into `prod_queue` and re-running.
+        for pass in 0..2 {
+            if pass == 1 {
+                let mut seeded_cycle = false;
+                for p in &unvisited {
+                    if !prod_reachable_files.contains(p) && !test_reachable_files.contains(p) {
+                        let node = (p.clone(), is_named_dir_root(p));
+                        if prod_visited.insert(node.clone()) {
+                            prod_queue.push_back(node);
+                            seeded_cycle = true;
                         }
-                    } else if prod_visited.insert(target.clone()) {
-                        prod_queue.push_back(target.clone());
                     }
                 }
-                for target in &edges.test_targets {
-                    if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone()) {
-                        test_queue.push_back(target.clone());
+                if !seeded_cycle {
+                    break;
+                }
+            }
+            while let Some(node) = prod_queue.pop_front() {
+                prod_reachable_files.insert(node.0.clone());
+                if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
+                    for target in &edges.prod_targets {
+                        if !parsed_map.contains_key(&target.0) {
+                            continue;
+                        }
+                        if inner_cfg_test_files.contains(&target.0) {
+                            if test_visited.insert(target.clone()) {
+                                test_queue.push_back(target.clone());
+                            }
+                        } else if prod_visited.insert(target.clone()) {
+                            prod_queue.push_back(target.clone());
+                        }
+                    }
+                    for target in &edges.test_targets {
+                        if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone())
+                        {
+                            test_queue.push_back(target.clone());
+                        }
                     }
                 }
             }
-        }
-        while let Some(node) = test_queue.pop_front() {
-            test_reachable_files.insert(node.0.clone());
-            if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
-                for target in edges.prod_targets.iter().chain(edges.test_targets.iter()) {
-                    if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone()) {
-                        test_queue.push_back(target.clone());
+            while let Some(node) = test_queue.pop_front() {
+                test_reachable_files.insert(node.0.clone());
+                if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
+                    for target in edges.prod_targets.iter().chain(edges.test_targets.iter()) {
+                        if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone())
+                        {
+                            test_queue.push_back(target.clone());
+                        }
                     }
                 }
             }
@@ -2306,6 +2392,169 @@ mod test_only_sub;
         assert!(
             excluded.contains(&normalize_lexical_path(&src.join("entry/sub.rs"))),
             "entry/sub.rs must not gain a phantom non-dir-root prod edge from #[path]-only entry.rs: {excluded:?}"
+        );
+    }
+
+    #[test]
+    fn r13_r10_01_cfg_pred_bool_literals_in_cfg_and_cfg_attr() {
+        // `#[cfg(all(true, test))]` and `#[cfg(any(false, test))]` are cfg(test).
+        assert!(is_cfg_test_attribute("cfg(all(true, test))"));
+        assert!(is_cfg_test_attribute("cfg(any(false, test))"));
+        assert!(!is_cfg_test_attribute("cfg(any(true, test))"));
+        assert!(!is_cfg_test_attribute("cfg(any(false, false))"));
+        assert!(!is_cfg_test_attribute("cfg(true)"));
+
+        // `#[cfg_attr(true, path = "shared.rs")]` vs `#[cfg_attr(true, doc = "x")]`.
+        let path_meta: syn::Meta = syn::parse_str(r#"cfg_attr(true, path = "shared.rs")"#).unwrap();
+        assert!(meta_has_path_override(&path_meta));
+
+        let doc_meta: syn::Meta = syn::parse_str(r#"cfg_attr(true, doc = "x")"#).unwrap();
+        assert!(
+            !meta_has_path_override(&doc_meta),
+            "cfg_attr(true, doc = \"x\") must not be falsely flagged as path override"
+        );
+
+        // `#![cfg_attr(true, no_main)]` is a production no_main; `#![cfg_attr(test, no_main)]` is not.
+        let prod_no_main = syn::parse_file("#![cfg_attr(true, no_main)]\n").unwrap();
+        assert!(file_has_prod_main_or_no_main(&prod_no_main));
+        let test_no_main = syn::parse_file("#![cfg_attr(test, no_main)]\n").unwrap();
+        assert!(!file_has_prod_main_or_no_main(&test_no_main));
+
+        // `#[cfg_attr(true, path = "shared.rs")]` marks `shared.rs` as prod-reachable.
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+#[cfg_attr(true, path = "shared.rs")]
+mod shared_mod;
+
+#[cfg(test)]
+#[path = "shared.rs"]
+mod test_shadow;
+"#,
+        )
+        .unwrap();
+        fs::write(src.join("shared.rs"), "pub fn prod() -> i32 { 0o400000 }\n").unwrap();
+
+        let excluded =
+            collect_cfg_test_only_files(&[src.join("lib.rs"), src.join("shared.rs")]).unwrap();
+        assert!(
+            !excluded.contains(&normalize_lexical_path(&src.join("shared.rs"))),
+            "shared.rs loaded via #[cfg_attr(true, path = \"shared.rs\")] must not be cfg_test_only: {excluded:?}"
+        );
+    }
+
+    #[test]
+    fn r13_r1_01_unvisited_self_ref_and_cycle_do_not_bypass_prod() {
+        // 1-file self-reference in `unvisited` (custom `[lib]` path).
+        let tmp1 = TempDir::new().unwrap();
+        let src1 = tmp1.path().join("crates/demo/src");
+        fs::create_dir_all(&src1).unwrap();
+        fs::write(
+            src1.join("custom_lib.rs"),
+            r#"
+#[cfg(test)]
+#[path = "custom_lib.rs"]
+mod self_ref;
+pub fn prod() -> i32 { 0o400000 }
+"#,
+        )
+        .unwrap();
+        let excluded1 = collect_cfg_test_only_files(&[src1.join("custom_lib.rs")]).unwrap();
+        assert!(
+            !excluded1.contains(&normalize_lexical_path(&src1.join("custom_lib.rs"))),
+            "1-file self-ref in unvisited must not be marked cfg_test_only: {excluded1:?}"
+        );
+
+        // 2-file cycle in `unvisited`: custom_lib.rs --test--> t.rs --prod--> custom_lib.rs.
+        let tmp2 = TempDir::new().unwrap();
+        let src2 = tmp2.path().join("crates/demo/src");
+        fs::create_dir_all(&src2).unwrap();
+        fs::write(
+            src2.join("custom_lib.rs"),
+            r#"
+#[cfg(test)]
+#[path = "t.rs"]
+mod t;
+pub fn prod() -> i32 { 0o400000 }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src2.join("t.rs"),
+            r#"
+#[path = "custom_lib.rs"]
+mod back;
+"#,
+        )
+        .unwrap();
+        let excluded2 =
+            collect_cfg_test_only_files(&[src2.join("custom_lib.rs"), src2.join("t.rs")]).unwrap();
+        assert!(
+            !excluded2.contains(&normalize_lexical_path(&src2.join("custom_lib.rs"))),
+            "2-file cycle in unvisited must not mark custom_lib.rs cfg_test_only: {excluded2:?}"
+        );
+
+        // Genuine `#[cfg(test)] mod t;` in `unvisited` still marks `t.rs` as cfg_test_only.
+        let tmp3 = TempDir::new().unwrap();
+        let src3 = tmp3.path().join("crates/demo/src");
+        fs::create_dir_all(&src3).unwrap();
+        fs::write(
+            src3.join("custom_lib.rs"),
+            r#"
+#[cfg(test)]
+#[path = "t.rs"]
+mod t;
+pub fn prod() -> i32 { 1 }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src3.join("t.rs"),
+            "pub fn only_test() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+        let excluded3 =
+            collect_cfg_test_only_files(&[src3.join("custom_lib.rs"), src3.join("t.rs")]).unwrap();
+        assert!(
+            !excluded3.contains(&normalize_lexical_path(&src3.join("custom_lib.rs"))),
+            "custom_lib.rs must remain prod: {excluded3:?}"
+        );
+        assert!(
+            excluded3.contains(&normalize_lexical_path(&src3.join("t.rs"))),
+            "genuine #[cfg(test)] t.rs must remain cfg_test_only: {excluded3:?}"
+        );
+    }
+
+    #[test]
+    fn r13_r1_02_include_macro_with_trailing_comma_tracks_prod_target() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+include!("prod_inc.rs",);
+
+#[cfg(test)]
+#[path = "prod_inc.rs"]
+mod shadow;
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("prod_inc.rs"),
+            "pub fn prod() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+
+        let excluded =
+            collect_cfg_test_only_files(&[src.join("lib.rs"), src.join("prod_inc.rs")]).unwrap();
+        assert!(
+            !excluded.contains(&normalize_lexical_path(&src.join("prod_inc.rs"))),
+            "prod_inc.rs loaded via include!(\"prod_inc.rs\",) must not be cfg_test_only: {excluded:?}"
         );
     }
 }
