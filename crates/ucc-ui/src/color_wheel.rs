@@ -94,3 +94,55 @@ pub fn marker_pos(r: u8, g: u8, b: u8) -> (f32, f32) {
         (0.5 + s * frac * rad.sin()).clamp(0.0, 1.0),
     )
 }
+
+pub fn sv_square_image(hue: f32) -> Image {
+    const W: u32 = 128;
+    const H: u32 = 80;
+    let hue = hue.rem_euclid(360.0);
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(W, H);
+    let pixels = buffer.make_mut_slice();
+    for y in 0..H {
+        let val = 1.0 - (y as f32 / (H - 1) as f32);
+        for x in 0..W {
+            let sat = x as f32 / (W - 1) as f32;
+            let [r, g, b] = hsv_to_rgb(hue, sat, val);
+            pixels[(y * W + x) as usize] = Rgba8Pixel::new(r, g, b, 255);
+        }
+    }
+    Image::from_rgba8(buffer)
+}
+
+pub fn hue_bar_image() -> Image {
+    const W: u32 = 180;
+    const H: u32 = 8;
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(W, H);
+    let pixels = buffer.make_mut_slice();
+    for x in 0..W {
+        let hue = (x as f32 / (W - 1) as f32) * 360.0;
+        let [r, g, b] = hsv_to_rgb(hue, 1.0, 1.0);
+        for y in 0..H {
+            pixels[(y * W + x) as usize] = Rgba8Pixel::new(r, g, b, 255);
+        }
+    }
+    Image::from_rgba8(buffer)
+}
+
+pub fn pick_sv(nx: f32, ny: f32, hue: f32) -> Option<[u8; 3]> {
+    if !nx.is_finite() || !ny.is_finite() || !hue.is_finite() {
+        return None;
+    }
+    let sat = nx.clamp(0.0, 1.0);
+    let val = (1.0 - ny).clamp(0.0, 1.0);
+    Some(hsv_to_rgb(hue.rem_euclid(360.0), sat, val))
+}
+
+pub fn pick_hue(nx: f32, sat: f32, val: f32) -> Option<(f32, [u8; 3])> {
+    if !nx.is_finite() || !sat.is_finite() || !val.is_finite() {
+        return None;
+    }
+    let hue = nx.clamp(0.0, 1.0) * 360.0;
+    Some((
+        hue,
+        hsv_to_rgb(hue, sat.clamp(0.0, 1.0), val.clamp(0.0, 1.0)),
+    ))
+}

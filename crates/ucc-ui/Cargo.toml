@@ -13,6 +13,7 @@ publish = false
 
 [features]
 render-png = ["dep:png"]
+gpu-skia = ["i-slint-backend-winit/renderer-skia-opengl"]
 
 [dependencies]
 ucc-i18n = { path = "../ucc-i18n" }

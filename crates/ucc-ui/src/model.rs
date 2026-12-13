@@ -138,6 +138,12 @@ impl Draft {
                     .unwrap_or_default(),
             );
         }
+        self.fields.insert(
+            "ctgp".into(),
+            p.nvidia_ctgp_offset
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
         self.profile = Some(p);
     }
 
@@ -190,6 +196,14 @@ impl Draft {
                 return None;
             }
             p.odm_power_limits.push(text.parse().ok()?);
+        }
+        let ctgp_text = self.value("ctgp");
+        if ctgp_text.is_empty() {
+            p.nvidia_ctgp_offset = None;
+        } else {
+            let offset: i32 = ctgp_text.parse().ok()?;
+            ucc_core::profile::validate_nvidia_ctgp_offset(offset).ok()?;
+            p.nvidia_ctgp_offset = Some(offset);
         }
         p.validate().ok()?;
         Some(p)
@@ -246,12 +260,23 @@ pub struct Vm {
     pub horizon: i64,
     pub pending: bool,
     pub color_wheel_open: bool,
+    pub picker_hue: f32,
     pub curve_undo: Vec<FanProfile>,
     pub curve_redo: Vec<FanProfile>,
+    pub ctrl_held: bool,
+    pub changes_open: bool,
+    pub new_profile_open: bool,
+    pub new_profile_base: String,
+    pub new_fan_base: String,
+    pub system_dark: bool,
+    pub active_renderer: &'static str,
+    pub about_doc_open: String,
+    pub about_pkg_query: String,
 }
 
 impl Vm {
-    pub fn new(pref: Preferences) -> Self {
+    pub fn new(mut pref: Preferences) -> Self {
+        pref.normalize_home();
         let mut selected_threads = BTreeSet::new();
         selected_threads.insert(0);
         selected_threads.insert(8);
@@ -296,9 +321,52 @@ impl Vm {
             horizon: 5,
             pending: false,
             color_wheel_open: false,
+            picker_hue: 168.0,
             curve_undo: Vec::new(),
             curve_redo: Vec::new(),
+            ctrl_held: false,
+            changes_open: false,
+            new_profile_open: false,
+            new_profile_base: String::new(),
+            new_fan_base: "Balanced".into(),
+            system_dark: true,
+            active_renderer: "CPU",
+            about_doc_open: String::new(),
+            about_pkg_query: String::new(),
         }
+    }
+
+    pub fn hw_power_limits(&self) -> [u32; 3] {
+        let mut out = [210u32, 210, 420];
+        let arr = array(self.get("ODMPowerLimitsJSON"));
+        for (i, slot) in out.iter_mut().enumerate() {
+            if let Some(val) = arr
+                .get(i)
+                .and_then(|v| v["max"].as_u64().or_else(|| v.as_u64()))
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| (15..=500).contains(&n))
+            {
+                *slot = val;
+            }
+        }
+        out
+    }
+
+    pub fn gpu_ctgp_range(&self) -> Option<(i32, i32, i32)> {
+        if self.get("GetCTGPAdjustmentSupported") != true
+            || self.get("GetNVIDIAPowerCTRLAvailable") != true
+        {
+            return None;
+        }
+        let def_w =
+            i32::try_from(self.get("GetNVIDIAPowerCTRLDefaultPowerLimit").as_i64()?).ok()?;
+        let max_hw = i32::try_from(self.get("GetNVIDIAPowerCTRLMaxPowerLimit").as_i64()?).ok()?;
+        if def_w <= 0 || max_hw < def_w {
+            return None;
+        }
+        let min_w = (def_w + ucc_core::profile::NVIDIA_CTGP_OFFSET_MIN).max(0);
+        let max_w = (def_w + ucc_core::profile::NVIDIA_CTGP_OFFSET_MAX).min(max_hw);
+        (min_w < max_w).then_some((def_w, min_w, max_w))
     }
 
     pub fn lang(&self) -> Language {
@@ -353,6 +421,7 @@ impl Vm {
             "search" => self.search = Some(v),
             "profile-search" => self.profile_search = v,
             "lang-filter" => self.lang_filter = v,
+            "about-pkg-query" => self.about_pkg_query = v,
             "rgb-hex" => {
                 let k = crate::keyboard::suffix(self);
                 self.draft.fields.insert(format!("rgb{k}"), v);
@@ -360,7 +429,7 @@ impl Vm {
             }
             _ => {
                 self.draft.fields.insert(key.into(), v);
-                if !matches!(key, "path" | "qt") {
+                if !matches!(key, "path" | "qt" | "new-profile-name" | "fan-name") {
                     self.draft.mark(self.route.0)
                 }
             }
@@ -377,7 +446,7 @@ impl Vm {
         match self.route {
             Route(0, 1) if self.paused => None,
             Route(0, 1) => Some(self.pref.interval_ms(true)),
-            Route(0, _) | Route(3, 1) => Some(2000),
+            Route(0, _) | Route(3, 2) => Some(2000),
             _ => Some(5000),
         }
     }
@@ -751,10 +820,82 @@ impl Vm {
                 self.draft.mark(2);
             }
         } else {
-            let level = (y.clamp(0., 1.) * if self.channel == 3 { 3. } else { 100. }).round() as u8;
+            let level = if self.channel == 3 {
+                (y.clamp(0., 1.) * 3.).round() as u8
+            } else if self.ctrl_held {
+                let raw = y.clamp(0., 1.) * 100.0;
+                if raw > f32::from(old) + 0.4 {
+                    if old == 0 && self.channel < 2 {
+                        25
+                    } else {
+                        ((raw / 5.0).ceil() as u8).saturating_mul(5).min(100)
+                    }
+                } else if raw < f32::from(old) - 0.4 {
+                    if old <= 25 && self.channel < 2 {
+                        0
+                    } else {
+                        ((raw / 5.0).floor() as u8).saturating_mul(5)
+                    }
+                } else {
+                    return;
+                }
+            } else {
+                (y.clamp(0., 1.) * 100.).round() as u8
+            };
             if old != level {
                 self.set_point(idx, level);
             }
+        }
+    }
+
+    pub fn wheel_curve(&mut self, index: i32, dir: i32, ctrl: bool) {
+        if !self.online || self.route.0 != 2 || dir == 0 {
+            return;
+        }
+        let step5 = ctrl || self.ctrl_held;
+        let points = self.points();
+        if points.is_empty() {
+            return;
+        }
+        let idx = usize::try_from(index)
+            .ok()
+            .filter(|&i| i < points.len())
+            .unwrap_or_else(|| self.selected.min(points.len() - 1));
+        let cur = points[idx].1;
+        let next_lvl = if self.channel == 3 {
+            if dir > 0 {
+                cur.saturating_add(1).min(3)
+            } else {
+                cur.saturating_sub(1)
+            }
+        } else if step5 {
+            if dir > 0 {
+                if cur == 0 && self.channel < 2 {
+                    25
+                } else {
+                    ((cur / 5) + 1).saturating_mul(5).min(100)
+                }
+            } else if cur <= 25 && self.channel < 2 {
+                0
+            } else if cur.is_multiple_of(5) {
+                cur.saturating_sub(5)
+            } else {
+                (cur / 5) * 5
+            }
+        } else if dir > 0 {
+            if cur == 0 && self.channel < 2 {
+                25
+            } else {
+                cur.saturating_add(1).min(100)
+            }
+        } else if cur <= 25 && self.channel < 2 {
+            0
+        } else {
+            cur.saturating_sub(1)
+        };
+        self.selected = idx;
+        if next_lvl != cur {
+            self.set_point(idx, next_lvl);
         }
     }
 

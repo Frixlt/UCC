@@ -194,6 +194,8 @@ export component OverviewSummaryView inherits VerticalLayout {
     in property <bool> online;
     in property <bool> modular;
     in property <bool> compact;
+    in property <int> anim-tick: 0;
+    in property <bool> anim-active: false;
     in property <string> profile-caption;
     in property <string> profile-name;
     in property <string> profile-detail;
@@ -219,9 +221,38 @@ export component OverviewSummaryView inherits VerticalLayout {
 
     spacing: 14px;
 
-    if !root.modular: VerticalLayout {
+    if root.home-editing: Card {
+        dense: true;
+        highlighted: true;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.t.edit-dashboard; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                ActionButton { text: root.t.reset-default; compact: true; clicked => { root.action("home-reset"); } }
+                ActionButton { text: root.t.done-word; primary: true; compact: true; clicked => { root.action("home-edit"); } }
+            }
+            for m[idx] in root.home-modules: HorizontalLayout {
+                spacing: 8px;
+                Text { text: m.title; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                ActionButton { text: "↑"; compact: true; disabled: idx == 0; clicked => { root.action("home-move:" + idx + ":up"); } }
+                ActionButton { text: "↓"; compact: true; disabled: idx + 1 >= root.home-modules.length; clicked => { root.action("home-move:" + idx + ":down"); } }
+                ToggleSwitch {
+                    checked: m.visible;
+                    on-text: root.t.on;
+                    off-text: root.t.off;
+                    toggled => { root.action("home-toggle:" + m.id); }
+                }
+            }
+        }
+    }
+
+    for mod in root.home-modules: VerticalLayout {
         spacing: 14px;
-        if root.online && root.profile-name != "": ProfileHeroCard {
+
+        // Module 0: Active profile hero
+        if mod.visible && mod.id == 0 && root.online && root.profile-name != "": ProfileHeroCard {
             t: root.t;
             online: root.online;
             profile-caption: root.profile-caption;
@@ -233,7 +264,8 @@ export component OverviewSummaryView inherits VerticalLayout {
             action(a) => { root.action(a); }
         }
 
-        if root.metrics.length > 0: HorizontalLayout {
+        // Module 1: 3 Metrics tiles
+        if mod.visible && mod.id == 1 && root.metrics.length > 0: HorizontalLayout {
             spacing: 14px;
             for item in root.metrics: MetricTile {
                 horizontal-stretch: 1;
@@ -241,7 +273,8 @@ export component OverviewSummaryView inherits VerticalLayout {
             }
         }
 
-        if root.online: HorizontalLayout {
+        // Module 2: Temperature chart & Cooling status
+        if mod.visible && mod.id == 2 && root.online: HorizontalLayout {
             spacing: 14px;
             TimeSeriesChart {
                 bounds: root.chart-bounds;
@@ -283,7 +316,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                             VerticalLayout {
                                 alignment: center;
                                 Icon {
-                                    d: Icons.fan;
+                                    d: root.anim-active && meter.duty > 0 ? Style.fan-path(Math.mod(root.anim-tick * max(1, round(meter.duty / 10)), 90)) : Icons.fan;
                                     size: 16px;
                                     tint: meter.is-gpu ? Style.p.gpu : Style.p.accent;
                                 }
@@ -321,9 +354,17 @@ export component OverviewSummaryView inherits VerticalLayout {
 
                     HorizontalLayout {
                         spacing: 8px;
-                        VerticalLayout {
-                            alignment: center;
-                            Icon { d: Icons.drop; size: 17px; tint: Style.p.accent; }
+                        Rectangle {
+                            width: 17px;
+                            height: 20px;
+                            background: transparent;
+                            Icon {
+                                x: 0px;
+                                y: root.anim-active ? 1.5px + 1.5px * Math.sin(root.anim-tick * 18deg) : 1.5px;
+                                d: Icons.drop;
+                                size: 17px;
+                                tint: Style.p.accent;
+                            }
                         }
                         Text {
                             text: root.t.ble-word + " · " + root.wc-status;
@@ -343,177 +384,98 @@ export component OverviewSummaryView inherits VerticalLayout {
             }
         }
 
-        if root.leases.length > 0: Card {
+        // Module 3: Charge limit quick widget
+        if mod.visible && mod.id == 3: Card {
             dense: true;
-            VerticalLayout {
-                padding: 16px;
-                spacing: 8px;
-                Text { text: root.t.leases; font-size: 15px; font-weight: 600; color: Style.p.ink; }
-                for l in root.leases: HorizontalLayout {
-                    spacing: 10px;
-                    Text { text: l.resource; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
-                    Text { text: l.priority + " · " + l.principal; font-size: 12px; color: Style.p.sub; }
-                }
-            }
-        }
-    }
-
-    // Modular Control Center (Concept B/C)
-    if root.modular: VerticalLayout {
-        spacing: 14px;
-
-        if root.home-editing: Card {
-            dense: true;
-            highlighted: true;
             VerticalLayout {
                 padding: 16px;
                 spacing: 10px;
                 HorizontalLayout {
-                    Text { text: root.t.edit-dashboard; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
-                    ActionButton { text: root.t.close; compact: true; clicked => { root.action("home-edit"); } }
+                    Text { text: root.t.charge-limit; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("hub:3"); } }
                 }
-                for m[idx] in root.home-modules: HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: m.title; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                    ActionButton { text: "↑"; compact: true; disabled: idx == 0; clicked => { root.action("home-move:" + idx + ":up"); } }
-                    ActionButton { text: "↓"; compact: true; disabled: idx + 1 >= root.home-modules.length; clicked => { root.action("home-move:" + idx + ":down"); } }
-                    ToggleSwitch {
-                        checked: m.visible;
-                        on-text: root.t.on;
-                        off-text: root.t.off;
-                        toggled => { root.action("home-toggle:" + m.id); }
-                    }
+                if root.charge-limit-choices.length > 0: SegmentedControl {
+                    items: root.charge-limit-choices;
+                    selected(id) => { root.action(id); }
+                }
+                if root.charge-limit-choices.length == 0: Text {
+                    text: root.t.unsupported;
+                    font-size: 12px;
+                    color: Style.p.mut-fg;
                 }
             }
         }
 
-        if root.online && root.profile-name != "": ProfileHeroCard {
-            t: root.t;
-            online: root.online;
-            profile-caption: root.profile-caption;
-            profile-name: root.profile-name;
-            profile-detail: root.profile-detail;
-            threads: root.threads;
-            phase: root.phase;
-            quick-profiles: root.quick-profiles;
-            action(a) => { root.action(a); }
-        }
-
-        if root.metrics.length > 0: HorizontalLayout {
-            spacing: 14px;
-            for item in root.metrics: MetricTile {
-                horizontal-stretch: 1;
-                item: item;
+        // Module 4: Fan boost quick widget
+        if mod.visible && mod.id == 4: Card {
+            dense: true;
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: root.t.fan-boost; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                Text { text: root.fan-boost-on ? root.t.on + " · 100%" : root.t.auto-word; font-size: 13px; color: Style.p.sub; vertical-alignment: center; }
+                ToggleSwitch {
+                    checked: root.fan-boost-on;
+                    on-text: root.t.on;
+                    off-text: root.t.off;
+                    disabled: !root.online;
+                    toggled => { root.action("home-boost"); }
+                }
+                ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("hub:2"); } }
             }
         }
 
-        // 2x2 grid of modular widgets
-        for row-idx in 2: HorizontalLayout {
-            spacing: 14px;
-            for col-idx in 2: Rectangle {
-                horizontal-stretch: 1;
-                height: 118px;
-                background: transparent;
-                property <int> mod-slot: row-idx * 2 + col-idx;
-                property <int> mod-id: mod-slot < root.home-modules.length ? root.home-modules[mod-slot].id : mod-slot;
-                property <bool> mod-visible: mod-slot < root.home-modules.length ? root.home-modules[mod-slot].visible : true;
-                if mod-visible: Card {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    height: parent.height;
-                    VerticalLayout {
-                        padding: 16px;
-                        spacing: 12px;
-                        HorizontalLayout {
-                            Text {
-                                text: mod-id == 0 ? root.t.charge-limit
-                                    : mod-id == 1 ? root.t.fan-boost
-                                    : mod-id == 2 ? root.t.lighting-word
-                                    : root.t.display-brightness;
-                                font-size: 14px;
-                                font-weight: 600;
-                                color: Style.p.ink;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                            }
-                            ActionButton {
-                                text: root.t.configure;
-                                flat: true;
-                                compact: true;
-                                icon-right: true;
-                                icon-d: Icons.arrow;
-                                clicked => {
-                                    root.action(
-                                        mod-id == 0 ? "hub:3"
-                                        : mod-id == 1 ? "hub:2"
-                                        : mod-id == 2 ? "hub:4"
-                                        : "hub:1"
-                                    );
-                                }
-                            }
-                        }
-
-                        if mod-id == 0 && root.charge-limit-choices.length > 0: SegmentedControl {
-                            items: root.charge-limit-choices;
-                            selected(id) => { root.action(id); }
-                        }
-                        if mod-id == 0 && root.charge-limit-choices.length == 0: Text {
-                            text: root.t.unsupported;
-                            font-size: 12px;
-                            color: Style.p.mut-fg;
-                        }
-
-                        if mod-id == 1: HorizontalLayout {
-                            Text {
-                                text: root.fan-boost-on ? root.t.on + " · 100%" : root.t.auto-word;
-                                font-size: 13px;
-                                color: Style.p.sub;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            ToggleSwitch {
-                                checked: root.fan-boost-on;
-                                on-text: root.t.on;
-                                off-text: root.t.off;
-                                disabled: !root.online;
-                                toggled => { root.action("home-boost"); }
-                            }
-                        }
-
-                        if mod-id == 2: HorizontalLayout {
-                            Text {
-                                text: root.rgb-summary;
-                                font-size: 13px;
-                                color: Style.p.sub;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            ToggleSwitch {
-                                checked: root.rgb-on;
-                                on-text: root.t.on;
-                                off-text: root.t.off;
-                                disabled: !root.online;
-                                toggled => { root.action("home-rgb"); }
-                            }
-                        }
-
-                        if mod-id == 3: HorizontalLayout {
-                            RangeSlider {
-                                horizontal-stretch: 1;
-                                label: root.t.display-brightness;
-                                low: 0;
-                                high: 100;
-                                value: root.display-brightness;
-                                suffix: "%";
-                                disabled: !root.online;
-                                bar-width: 140px;
-                                changed(v) => { root.action("display-slider:" + v); }
-                            }
-                        }
-                    }
+        // Module 5: Backlight quick widget
+        if mod.visible && mod.id == 5: Card {
+            dense: true;
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: root.t.lighting-word; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                Text { text: root.rgb-summary; font-size: 13px; color: Style.p.sub; vertical-alignment: center; }
+                ToggleSwitch {
+                    checked: root.rgb-on;
+                    on-text: root.t.on;
+                    off-text: root.t.off;
+                    disabled: !root.online;
+                    toggled => { root.action("home-rgb"); }
                 }
+                ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("hub:4"); } }
+            }
+        }
+
+        // Module 6: Display brightness quick widget
+        if mod.visible && mod.id == 6: Card {
+            dense: true;
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: root.t.display-brightness; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                RangeSlider {
+                    label: root.t.display-brightness;
+                    low: 0;
+                    high: 100;
+                    value: root.display-brightness;
+                    suffix: "%";
+                    disabled: !root.online;
+                    bar-width: 180px;
+                    changed(v) => { root.action("display-slider:" + v); }
+                }
+                ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("hub:1"); } }
+            }
+        }
+    }
+
+    if root.leases.length > 0: Card {
+        dense: true;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+            Text { text: root.t.leases; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+            for l in root.leases: HorizontalLayout {
+                spacing: 10px;
+                Text { text: l.resource; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                Text { text: l.priority + " · " + l.principal; font-size: 12px; color: Style.p.sub; }
             }
         }
     }

@@ -64,6 +64,9 @@ component ChartTip inherits Rectangle {
     background: Style.p.solid;
     border-width: 1px;
     border-color: Style.p.strong;
+    drop-shadow-blur: 10px;
+    drop-shadow-color: #00000028;
+    drop-shadow-offset-y: 2px;
 }
 
 export component TimeSeriesChart inherits Card {
@@ -259,7 +262,7 @@ export component TimeSeriesChart inherits Card {
                     anchor-y: plot-area.mouse-y;
                     plot-width: plot-box.width;
                     plot-height: plot-box.height;
-                    tip-width: 166px;
+                    tip-width: 184px;
                     height: 32px + root.chart.series.length * 16px;
                     VerticalLayout {
                         padding: 7px;
@@ -281,7 +284,7 @@ export component TimeSeriesChart inherits Card {
                             }
                             Text {
                                 property <ChartSample> point: Style.sample-at(s.samples, root.cursor-ms);
-                                text: point.value < 0 ? "—" : "" + round(point.value);
+                                text: point.value < 0 ? "—" : round(point.value) + s.unit;
                                 font-size: 11px;
                                 font-weight: 600;
                                 color: Style.p.ink;
@@ -374,6 +377,7 @@ export component CurveEditorCard inherits Card {
     in property <[Choice]> pump-choices;
     in property <[CurveKnot]> knots;
     in property <int> sensor-temp: -1;
+    in property <bool> ctrl-held: false;
     callback plot(int, bool, float, float);
     callback action(string);
 
@@ -654,6 +658,15 @@ export component CurveEditorCard inherits Card {
                             root.plot(abs(self.target) - 1, self.target < 0, self.frac,
                                 clamp((138 - 140 * self.mouse-y / max(1px, self.height)) / 134, 0, 1));
                         }
+                    }
+                    scroll-event(e) => {
+                        if !root.readonly && !root.pump-mode && e.delta-y != 0px {
+                            root.action("curve-wheel:" + (self.hit > 0 ? self.hit - 1 : -1)
+                                + ":" + (e.delta-y > 0px ? 1 : -1)
+                                + ":" + (root.ctrl-held ? 1 : 0));
+                            return accept;
+                        }
+                        reject
                     }
                 }
             }

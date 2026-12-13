@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import {
+    AboutDocItem,
+    AboutPackageRow,
     Choice,
     DiagPair,
     Icon,
@@ -9,6 +11,7 @@ import {
     SearchHit,
     Style,
 } from "../theme.slint";
+import { ScrollView } from "std-widgets.slint";
 import { ActionButton, Badge, Card, InputBox, SegmentedControl } from "../widgets.slint";
 
 export component ExtensionsPage inherits Card {
@@ -66,10 +69,17 @@ export component DiagnosticsPage inherits VerticalLayout {
     in property <int> about-tab;
     in property <string> model-name;
     in property <string> cpu-name;
+    in property <string> igpu-name;
     in property <string> gpu-name;
     in property <string> driver-status;
+    in property <[AboutDocItem]> license-docs;
+    in property <[AboutDocItem]> credit-docs;
+    in-out property <string> pkg-query;
+    in property <int> pkg-total;
+    in property <[AboutPackageRow]> packages;
 
     callback action(string);
+    callback edit(string, string);
 
     spacing: 14px;
 
@@ -164,7 +174,7 @@ export component DiagnosticsPage inherits VerticalLayout {
         }
     }
 
-    // Tab 1: About UCC (matches HTML aboutPage with 4 sub-tabs)
+    // Tab 1: About UCC (matches HTML aboutPage with 4 sub-tabs 1:1)
     if root.tab == 1: Card {
         dense: true;
         VerticalLayout {
@@ -178,7 +188,7 @@ export component DiagnosticsPage inherits VerticalLayout {
                     horizontal-stretch: 1;
                     spacing: 2px;
                     Text { text: "Uniwill Control Center"; font-size: 18px; font-weight: 600; color: Style.p.ink; }
-                    Text { text: "UCC · Frixlt/UCC · 1.2.0 / 1.3 β"; font-size: 12px; color: Style.p.mut-fg; }
+                    Text { text: "UCC · Frixlt/UCC · © 2026 Frixit · 1.2.0 / 1.3 β"; font-size: 12px; color: Style.p.mut-fg; }
                 }
                 SegmentedControl {
                     compact: true;
@@ -194,36 +204,180 @@ export component DiagnosticsPage inherits VerticalLayout {
 
             Rectangle { height: 1px; background: Style.p.line; }
 
+            // Overview subtab
             if root.about-tab == 0: VerticalLayout {
                 spacing: 10px;
-                HorizontalLayout { Text { text: "UI"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "Rust · Slint Software · GPL-3.0-or-later"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
+                HorizontalLayout { Text { text: root.t.service-version; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "1.2.0 · Frixlt/UCC"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
+                HorizontalLayout { Text { text: "UI"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "Rust · Slint 1.19 · GPL-3.0-or-later"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
                 HorizontalLayout { Text { text: "uwcc-rs"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "Linux Kernel Driver · GPL-2.0-only (" + root.driver-status + ")"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
-                HorizontalLayout { Text { text: "Model"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.model-name; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
-                if root.cpu-name != "": HorizontalLayout { Text { text: "CPU"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.cpu-name; font-size: 13px; color: Style.p.ink; } }
-                if root.gpu-name != "": HorizontalLayout { Text { text: "dGPU"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.gpu-name; font-size: 13px; color: Style.p.ink; } }
+                HorizontalLayout { Text { text: root.t.model-word; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.model-name != "" ? root.model-name : "—"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
+                HorizontalLayout { Text { text: "CPU"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.cpu-name != "" ? root.cpu-name : "—"; font-size: 13px; color: Style.p.ink; } }
+                if root.igpu-name != "": HorizontalLayout { Text { text: "iGPU"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.igpu-name; font-size: 13px; color: Style.p.ink; } }
+                HorizontalLayout { Text { text: "dGPU"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.gpu-name != "" ? root.gpu-name : "—"; font-size: 13px; color: Style.p.ink; } }
+                Rectangle { height: 1px; background: Style.p.line; }
                 Text { text: root.t.no-warranty; font-size: 12px; color: Style.p.mut-fg; wrap: word-wrap; }
+                Text { text: root.t.source-code + ": https://github.com/Frixlt/UCC"; font-size: 12px; font-weight: 600; color: Style.p.accent; }
             }
 
+            // Licenses subtab (expandable bundled LICENSE / COPYING / uwcc-rs / THIRD_PARTY.md)
             if root.about-tab == 1: VerticalLayout {
                 spacing: 10px;
-                Text { text: "UCC Userspace Suite · GNU GPL v3.0 or later"; font-size: 14px; font-weight: 600; color: Style.p.ink; }
-                Text { text: "uwcc-rs Kernel Module · GNU GPL v2.0 only (UAPI header: GPL-2.0-only WITH Linux-syscall-note)"; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
-                Text { text: "Runtime / Crate Dependencies: Slint (GPL-3.0 / Royalty-free), ICU4X (Unicode-3.0), zbus / serde / tokio (MIT / Apache-2.0), BlueZ / Polkit / systemd (GPL / LGPL), NVML dynamically loaded at runtime only when active."; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+                Text { text: "UCC Userspace Suite · GNU GPL v3.0 or later  |  uwcc-rs · GNU GPL v2.0 only"; font-size: 13px; font-weight: 600; color: Style.p.ink; wrap: word-wrap; }
+                for doc in root.license-docs: Rectangle {
+                    border-radius: 8px;
+                    background: Style.p.solid;
+                    border-width: 1px;
+                    border-color: doc.expanded ? Style.p.accent : Style.p.line;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: doc.title; font-size: 13px; font-weight: 600; color: doc.expanded ? Style.p.accent : Style.p.ink; }
+                                Text { text: doc.summary; font-size: 11px; color: Style.p.mut-fg; }
+                            }
+                            Icon { d: doc.expanded ? Icons.up : Icons.down; size: 15px; tint: Style.p.sub; }
+                        }
+                        if doc.expanded: Rectangle {
+                            height: 210px;
+                            border-radius: 6px;
+                            background: Style.p.window;
+                            border-width: 1px;
+                            border-color: Style.p.line;
+                            ScrollView {
+                                width: 100%;
+                                height: 100%;
+                                Text {
+                                    width: parent.visible-width - 16px;
+                                    x: 8px;
+                                    y: 8px;
+                                    text: doc.body;
+                                    font-size: 11px;
+                                    color: Style.p.sub;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                    TouchArea {
+                        height: 46px;
+                        y: 0px;
+                        mouse-cursor: pointer;
+                        clicked => { root.action("about-doc:" + doc.id); }
+                    }
+                }
             }
 
+            // Packages subtab (live searchable Cargo.lock inventory)
             if root.about-tab == 2: VerticalLayout {
-                spacing: 8px;
-                Text { text: "Cargo Crates (1.2.0)"; font-size: 14px; font-weight: 600; color: Style.p.ink; }
-                Text { text: "uccd · ucc-core · ucc-contracts · ucc-config · ucc-daemon-core · ucc-hardware · ucc-dbus · ucc-lighting · ucc-desktop · ucc-cli · ucc-session-agent · ucc-ui · ucc-i18n"; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.t.packages-word + " · " + root.packages.length + " / " + root.pkg-total;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Style.p.ink;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                    InputBox {
+                        width: 240px;
+                        value: root.pkg-query;
+                        placeholder: root.t.pkg-search-hint;
+                        search-icon: true;
+                        edited(s) => { root.edit("about-pkg-query", s); }
+                    }
+                }
+                Rectangle {
+                    height: 310px;
+                    border-radius: 8px;
+                    background: Style.p.solid;
+                    border-width: 1px;
+                    border-color: Style.p.line;
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        VerticalLayout {
+                            width: parent.visible-width - 12px;
+                            padding: 8px;
+                            spacing: 4px;
+                            for pkg in root.packages: Rectangle {
+                                height: 28px;
+                                border-radius: 6px;
+                                background: Style.p.card;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+                                    Text { text: pkg.name; font-size: 12px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                    Text { text: pkg.version; font-size: 11px; color: Style.p.sub; vertical-alignment: center; }
+                                    Text { text: pkg.license; font-size: 11px; color: Style.p.accent; vertical-alignment: center; }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
+            // Credits subtab + bundled PROJECT_ORIGINS.md & THIRD_PARTY.md
             if root.about-tab == 3: VerticalLayout {
                 spacing: 10px;
                 Text { text: "Frixit · github.com/Frixlt/UCC"; font-size: 14px; font-weight: 600; color: Style.p.accent; }
-                Text { text: "Power & device policies, calibrated per-key RGB, lightbar integration, Rust migration & 1.3 β Slint UI."; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
-                Text { text: "noteMASTER11 · UCC Revorked / Mechrevo-Yaoshi-Linux"; font-size: 14px; font-weight: 600; color: Style.p.ink; }
-                Text { text: "nanomatters · Uniwill Control Center"; font-size: 14px; font-weight: 600; color: Style.p.ink; }
-                Text { text: "TUXEDO Computers · TUXEDO Control Center IO UAPI"; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+                Text { text: "Power & device policies, calibrated per-key RGB, lightbar integration, Rust migration & 1.3 β Slint UI."; font-size: 12px; color: Style.p.sub; wrap: word-wrap; }
+                Text { text: "noteMASTER11 · UCC Revorked / Mechrevo-Yaoshi-Linux"; font-size: 13px; font-weight: 600; color: Style.p.ink; }
+                Text { text: "nanomatters · Uniwill Control Center"; font-size: 13px; font-weight: 600; color: Style.p.ink; }
+                Text { text: "TUXEDO Computers · TUXEDO Control Center IO UAPI"; font-size: 13px; font-weight: 600; color: Style.p.ink; }
+                Rectangle { height: 1px; background: Style.p.line; }
+                for doc in root.credit-docs: Rectangle {
+                    border-radius: 8px;
+                    background: Style.p.solid;
+                    border-width: 1px;
+                    border-color: doc.expanded ? Style.p.accent : Style.p.line;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: doc.title; font-size: 13px; font-weight: 600; color: doc.expanded ? Style.p.accent : Style.p.ink; }
+                                Text { text: doc.summary; font-size: 11px; color: Style.p.mut-fg; }
+                            }
+                            Icon { d: doc.expanded ? Icons.up : Icons.down; size: 15px; tint: Style.p.sub; }
+                        }
+                        if doc.expanded: Rectangle {
+                            height: 210px;
+                            border-radius: 6px;
+                            background: Style.p.window;
+                            border-width: 1px;
+                            border-color: Style.p.line;
+                            ScrollView {
+                                width: 100%;
+                                height: 100%;
+                                Text {
+                                    width: parent.visible-width - 16px;
+                                    x: 8px;
+                                    y: 8px;
+                                    text: doc.body;
+                                    font-size: 11px;
+                                    color: Style.p.sub;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                    TouchArea {
+                        height: 46px;
+                        y: 0px;
+                        mouse-cursor: pointer;
+                        clicked => { root.action("about-doc:" + doc.id); }
+                    }
+                }
             }
         }
     }

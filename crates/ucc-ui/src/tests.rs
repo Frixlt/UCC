@@ -289,13 +289,15 @@ fn sleeping_gpu_has_a_gap_and_no_info_request() {
 
 #[test]
 fn process_scan_only_on_devices_and_pid_reuse_invalidates_confirmation() {
-    let mut v = vm(3, 1);
-    assert!(!view::valid_route(Route(3, 2)));
+    let mut v = vm(3, 2);
+    assert!(view::valid_route(Route(3, 2)));
+    assert!(!view::valid_route(Route(3, 3)));
     for route in [
         Route(0, 0),
         Route(1, 0),
         Route(3, 0),
         Route(3, 1),
+        Route(3, 2),
         Route(7, 0),
     ] {
         v.change(route);
@@ -303,10 +305,10 @@ fn process_scan_only_on_devices_and_pid_reuse_invalidates_confirmation() {
         v.apply(ipc::collect(&mut m, job(&v, None)));
         assert_eq!(
             m.calls.iter().any(|c| matches!(c, Call::Session(true))),
-            route == Route(3, 1)
+            route == Route(3, 2)
         );
     }
-    v.change(Route(3, 1));
+    v.change(Route(3, 2));
     assert_eq!(v.poll(true), Some(2000));
     assert!(v.command("stop:2480:168").is_none());
     v.data.insert(
@@ -662,6 +664,7 @@ fn curve_clamp_undo_redo_and_explicit_dropdown_actions() {
         id: 10,
         label: "CPU avg".into(),
         value: "20%".into(),
+        unit: "%".into(),
         color_kind: 0,
         path: Default::default(),
         dashed: false,
@@ -678,6 +681,7 @@ fn curve_clamp_undo_redo_and_explicit_dropdown_actions() {
             id: 100 + i,
             label: format!("C{i:02}").into(),
             value: "".into(),
+            unit: "%".into(),
             color_kind: 1,
             path: Default::default(),
             dashed: false,
@@ -690,6 +694,140 @@ fn curve_clamp_undo_redo_and_explicit_dropdown_actions() {
     );
     assert_eq!(rows.row_count(), 7);
     assert_eq!(rows.row_data(0).map(|r| r.label), Some("CPU avg".into()));
+    assert_eq!(rows.row_data(0).map(|r| r.value), Some("20%".into()));
     assert_eq!(rows.row_data(1).map(|r| r.label), Some("C11".into()));
     assert_eq!(rows.row_data(6).map(|r| r.label), Some("+7 · below".into()));
+}
+
+#[test]
+fn hardware_limits_ctgp_wheel_snap_dashboard_and_hsv_popover() -> Result<()> {
+    // Hardware CPU limits from ODMPowerLimitsJSON & cTGP offset
+    let mut v = vm(1, 0);
+    assert_eq!(v.hw_power_limits(), [210, 210, 420]);
+    v.command("toggle-pl");
+    v.command("pl-slider:2:490");
+    assert_eq!(v.draft.value("pl2"), "420");
+    assert_eq!(v.gpu_ctgp_range(), Some((125, 75, 175)));
+    v.command("toggle-ctgp");
+    v.command("ctgp-slider:145");
+    assert_eq!(v.draft.value("ctgp"), "20");
+    let built = v.draft.build_profile().ok_or("built")?;
+    assert_eq!(built.nvidia_ctgp_offset, Some(20));
+
+    // Wheel step ±1% vs Ctrl ±5% directional snapping + Ctrl drag
+    let mut vc = vm(2, 0);
+    vc.edit_curve(4, false, 0.0, 0.56);
+    assert_eq!(vc.points()[4].1, 56);
+    vc.command("curve-wheel:4:1:1");
+    assert_eq!(vc.points()[4].1, 60);
+    vc.command("curve-wheel:4:1:1");
+    assert_eq!(vc.points()[4].1, 65);
+    vc.command("curve-wheel:4:-1:0");
+    assert_eq!(vc.points()[4].1, 64);
+    vc.command("curve-wheel:4:-1:1");
+    assert_eq!(vc.points()[4].1, 60);
+    vc.ctrl_held = true;
+    vc.edit_curve(4, false, 0.0, 0.62);
+    assert_eq!(vc.points()[4].1, 65);
+
+    // Inheritance create + built-in delete & restore
+    let mut vp_create = vm(1, 0);
+    vp_create.edit("new-profile-name", "Inherited Custom".into());
+    vp_create.command("set-profile-base:quiet");
+    let create_cmd = vp_create.command("create-profile");
+    assert!(matches!(
+        create_cmd,
+        Some(Call::Profile {
+            method: "SaveCustomProfile",
+            ..
+        })
+    ));
+    vp_create.command("pick:office");
+    assert!(vp_create.command("delete-profile").is_none()); // hides built-in locally
+    assert!(vp_create
+        .pref
+        .hidden_builtin_profiles
+        .contains(&"office".to_string()));
+    vp_create.command("restore-builtin-profiles");
+    assert!(vp_create.pref.hidden_builtin_profiles.is_empty());
+
+    // Unified 7-module home dashboard toggle, reorder & reset
+    let mut vh = vm(0, 0);
+    assert_eq!(
+        vh.pref.home_modules,
+        vec![true, true, true, false, false, false, false]
+    );
+    vh.command("home-toggle:3");
+    assert!(vh.pref.home_modules[3]);
+    vh.command("home-move:1:up");
+    assert_eq!(vh.pref.home_order[0], 1);
+    vh.command("home-reset");
+    assert_eq!(vh.pref.home_order, vec![0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        vh.pref.home_modules,
+        vec![true, true, true, false, false, false, false]
+    );
+
+    // HSV SV + Hue bar preserve hue across black/white
+    let mut vp = vm(4, 0);
+    vp.command("hue-pick:0.5");
+    let saved_hue = vp.picker_hue;
+    assert!((saved_hue - 180.0).abs() < 2.0);
+    vp.command("sv-pick:0.0:1.0");
+    assert_eq!(keyboard::current(&vp).0, "#000000");
+    assert!((vp.picker_hue - 180.0).abs() < 2.0);
+
+    // Theme Auto cycle: Dark -> Light -> Auto -> Dark
+    let mut vt = vm(6, 0);
+    assert!(!vt.pref.theme_auto && vt.pref.theme == 0);
+    vt.command("theme-toggle");
+    assert!(!vt.pref.theme_auto && vt.pref.theme == 1);
+    vt.command("theme-toggle");
+    assert!(vt.pref.theme_auto);
+    vt.system_dark = false;
+    assert_eq!(vt.pref.effective_theme(vt.system_dark), 1);
+    vt.command("theme-toggle");
+    assert!(!vt.pref.theme_auto && vt.pref.theme == 0);
+    vt.command("theme:4");
+    assert!(vt.pref.theme_auto);
+
+    // Renderer selection matrix: CPU / Prefer iGPU / dGPU / battery eco
+    assert_eq!(
+        crate::settings::resolve_renderer(1, true, false, true, true),
+        ("skia-opengl", "iGPU")
+    );
+    assert_eq!(
+        crate::settings::resolve_renderer(1, true, false, false, true),
+        ("software", "CPU")
+    );
+    assert_eq!(
+        crate::settings::resolve_renderer(2, true, true, true, true),
+        ("skia-opengl", "iGPU")
+    );
+    assert_eq!(
+        crate::settings::resolve_renderer(2, false, true, true, true),
+        ("skia-opengl", "dGPU")
+    );
+    assert_eq!(
+        crate::settings::resolve_renderer(2, false, false, true, false),
+        ("software", "CPU")
+    );
+
+    // Auto-switching dropdown dispatch (SetStateMap with empty or profile id)
+    let mut va = vm(1, 2);
+    assert!(matches!(
+        va.command("state:bat:office"),
+        Some(Call::Pair("SetStateMap", k, v)) if k == "bat" && v == "office"
+    ));
+    assert!(matches!(
+        va.command("state:bat:"),
+        Some(Call::Pair("SetStateMap", k, v)) if k == "bat" && v.is_empty()
+    ));
+
+    // About Cargo.lock package inventory & search filter
+    let (total, filtered) = crate::about_docs::packages("slint");
+    assert!(total > 20 && !filtered.is_empty());
+    assert!(!crate::about_docs::license_docs().is_empty());
+    assert!(!crate::about_docs::credit_docs().is_empty());
+    Ok(())
 }

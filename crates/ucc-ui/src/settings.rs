@@ -32,6 +32,9 @@ pub struct Preferences {
     pub rail: bool,
     pub modular: bool,
     pub theme: i32,
+    pub theme_auto: bool,
+    pub renderer_mode: i32,
+    pub renderer_battery_eco: bool,
     pub window: i32,
     pub side: i32,
     pub linked_side: bool,
@@ -47,10 +50,22 @@ pub struct Preferences {
     pub interval: usize,
     pub fast: bool,
     pub iso: bool,
-    pub home_modules: [bool; 4],
-    pub home_order: [u8; 4],
+    pub home_modules: Vec<bool>,
+    pub home_order: Vec<u8>,
     pub pinned_profiles: Vec<String>,
     pub custom_colors: Vec<String>,
+    pub hidden_builtin_profiles: Vec<String>,
+    pub hidden_builtin_fan_profiles: Vec<String>,
+}
+
+pub const HOME_MODULE_COUNT: usize = 7;
+
+pub fn default_home_modules() -> Vec<bool> {
+    vec![true, true, true, false, false, false, false]
+}
+
+pub fn default_home_order() -> Vec<u8> {
+    vec![0, 1, 2, 3, 4, 5, 6]
 }
 
 impl Default for Preferences {
@@ -60,6 +75,9 @@ impl Default for Preferences {
             rail: false,
             modular: false,
             theme: 0,
+            theme_auto: false,
+            renderer_mode: 0,
+            renderer_battery_eco: true,
             window: 85,
             side: 75,
             linked_side: true,
@@ -73,15 +91,29 @@ impl Default for Preferences {
             interval: 2,
             fast: false,
             iso: false,
-            home_modules: [true; 4],
-            home_order: [0, 1, 2, 3],
+            home_modules: default_home_modules(),
+            home_order: default_home_order(),
             pinned_profiles: vec!["quiet".into(), "office".into(), "turbo".into()],
             custom_colors: Vec::new(),
+            hidden_builtin_profiles: Vec::new(),
+            hidden_builtin_fan_profiles: Vec::new(),
         }
     }
 }
 
 impl Preferences {
+    pub fn effective_theme(&self, system_dark: bool) -> i32 {
+        if self.theme_auto {
+            if system_dark {
+                0
+            } else {
+                1
+            }
+        } else {
+            self.theme.clamp(0, 3)
+        }
+    }
+
     pub fn effective_side(&self) -> i32 {
         if self.linked_side {
             (self.window - 10).clamp(55, 100)
@@ -122,12 +154,36 @@ impl Preferences {
         Some(root.join("ucc-ui").join("appearance.json"))
     }
 
+    pub fn normalize_home(&mut self) {
+        if self.home_modules.len() == 4 {
+            let old = self.home_modules.clone();
+            self.home_modules = vec![true, true, true, old[0], old[1], old[2], old[3]];
+        }
+        while self.home_modules.len() < HOME_MODULE_COUNT {
+            self.home_modules.push(false);
+        }
+        self.home_modules.truncate(HOME_MODULE_COUNT);
+
+        let valid_order = self.home_order.len() == HOME_MODULE_COUNT
+            && (0..HOME_MODULE_COUNT as u8).all(|id| self.home_order.contains(&id));
+        if !valid_order {
+            if self.home_order.len() == 4 && (0..4u8).all(|id| self.home_order.contains(&id)) {
+                let mut next = vec![0, 1, 2];
+                next.extend(self.home_order.iter().map(|id| id + 3));
+                self.home_order = next;
+            } else {
+                self.home_order = default_home_order();
+            }
+        }
+    }
+
     pub fn load() -> Self {
         let mut v = Self::file()
             .and_then(|p| fs::read(p).ok())
             .and_then(|s| serde_json::from_slice::<Self>(&s).ok())
             .unwrap_or_default();
         v.theme = v.theme.clamp(0, 3);
+        v.renderer_mode = v.renderer_mode.clamp(0, 2);
         v.motion = v.motion.clamp(0, 2);
         v.window = v.window.clamp(60, 100);
         v.side = v.side.clamp(55, 100);
@@ -135,9 +191,7 @@ impl Preferences {
         v.tint = v.tint.clamp(0, 2);
         v.blur_mode = v.blur_mode.clamp(0, 2);
         v.interval = v.interval.min(INTERVALS.len() - 1);
-        if v.home_order.iter().any(|&i| i >= 4) {
-            v.home_order = [0, 1, 2, 3];
-        }
+        v.normalize_home();
         v
     }
 
@@ -189,5 +243,26 @@ impl Preferences {
             changed = true;
         }
         changed
+    }
+}
+
+pub fn resolve_renderer(
+    mode: i32,
+    battery_eco: bool,
+    on_battery: bool,
+    has_igpu: bool,
+    has_gpu_backend: bool,
+) -> (&'static str, &'static str) {
+    if !has_gpu_backend || mode == 0 {
+        return ("software", "CPU");
+    }
+    if mode == 1 || (mode == 2 && battery_eco && on_battery) {
+        if has_igpu {
+            ("skia-opengl", "iGPU")
+        } else {
+            ("software", "CPU")
+        }
+    } else {
+        ("skia-opengl", "dGPU")
     }
 }

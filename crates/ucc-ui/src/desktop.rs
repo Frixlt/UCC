@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
-    ipc::{self, Update, Work},
+    ipc::{self, Route, Update, Work},
     model::Vm,
-    settings::Preferences,
+    settings::{resolve_renderer, Preferences},
     view::View,
     Result, FRAME_MS,
 };
@@ -167,7 +167,12 @@ impl Desktop {
                 },
             );
         }
-        if self.power_stale.get() || !(vm.pref.animate(vm.power, self.visible()) && ui.get_hero()) {
+        if self.power_stale.get()
+            || !(vm.pref.animate(vm.power, self.visible())
+                && (ui.get_hero()
+                    || vm.route == Route(0, 0)
+                    || matches!(vm.route, Route(2, 0 | 2))))
+        {
             self.wave.stop()
         } else if !self.wave.running() {
             let weak = self.weak.clone();
@@ -177,6 +182,7 @@ impl Desktop {
                 move || {
                     if let Some(ui) = weak.upgrade() {
                         crate::advance(&ui);
+                        crate::advance_icons(&ui);
                     }
                 },
             );
@@ -188,6 +194,8 @@ impl Desktop {
                 self.power_stale.set(true);
                 self.focused.set(*on);
                 self.mods.set(ModifiersState::empty());
+                self.vm.borrow_mut().ctrl_held = false;
+                ui.set_ctrl_held(false);
                 if *on {
                     self.request(true, None)
                 } else {
@@ -211,7 +219,12 @@ impl Desktop {
                 }
                 self.schedule(ui);
             }
-            WindowEvent::ModifiersChanged(m) => self.mods.set(m.state()),
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods.set(m.state());
+                let ctrl = m.state().control_key();
+                self.vm.borrow_mut().ctrl_held = ctrl;
+                ui.set_ctrl_held(ctrl);
+            }
             WindowEvent::KeyboardInput { event: key, .. }
                 if key.state == ElementState::Pressed && !key.repeat =>
             {
@@ -340,6 +353,13 @@ impl Desktop {
                     | "default-key"
                     | "home-toggle"
                     | "home-move"
+                    | "home-reset"
+                    | "renderer"
+                    | "renderer-battery"
+                    | "delete-profile"
+                    | "restore-builtin-profiles"
+                    | "delete-fan"
+                    | "restore-builtin-fans"
                     | "pin"
                     | "save-swatch"
                     | "remove-swatch"
@@ -367,21 +387,92 @@ impl Desktop {
         self.schedule(ui);
     }
 }
+fn detect_system_dark() -> bool {
+    if let Ok(t) = std::env::var("GTK_THEME") {
+        if t.to_ascii_lowercase().contains("dark") {
+            return true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let kde = std::path::PathBuf::from(home).join(".config/kdeglobals");
+            if let Ok(text) = std::fs::read_to_string(kde) {
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("breezelight") || lower.contains("colorscheme=breeze\n") {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn detect_igpu_available() -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !s.starts_with("card") || s.contains('-') {
+                continue;
+            }
+            if let Ok(vendor) = std::fs::read_to_string(entry.path().join("device/vendor")) {
+                let v = vendor.trim().to_ascii_lowercase();
+                if v == "0x8086" || v == "0x1002" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()> {
     let preferences = if mock {
         Preferences::default()
     } else {
         Preferences::load()
     };
-    let glass = !compositor().is_empty() && !preferences.opaque && preferences.theme < 2;
-    let backend = Backend::builder()
-        .with_renderer_name("software")
+    let system_dark = detect_system_dark();
+    let eff_theme = preferences.effective_theme(system_dark);
+    let glass = !compositor().is_empty() && !preferences.opaque && eff_theme < 2;
+    let on_battery = !mock && live.backup_power().unwrap_or(false);
+    let has_igpu = detect_igpu_available();
+    let has_gpu_backend = cfg!(feature = "gpu-skia");
+    let (chosen_renderer, active_label) = resolve_renderer(
+        preferences.renderer_mode,
+        preferences.renderer_battery_eco,
+        on_battery,
+        has_igpu,
+        has_gpu_backend,
+    );
+    if active_label == "iGPU" {
+        std::env::set_var("DRI_PRIME", "0");
+        std::env::set_var("__GLX_VENDOR_LIBRARY_NAME", "mesa");
+    }
+    let (backend, active_renderer) = match Backend::builder()
+        .with_renderer_name(chosen_renderer)
         .with_window_attributes_hook(move |a| {
             a.with_decorations(true)
                 .with_transparent(glass)
                 .with_blur(glass)
         })
-        .build()?;
+        .build()
+    {
+        Ok(b) => (b, active_label),
+        Err(_) => (
+            Backend::builder()
+                .with_renderer_name("software")
+                .with_window_attributes_hook(move |a| {
+                    a.with_decorations(true)
+                        .with_transparent(glass)
+                        .with_blur(glass)
+                })
+                .build()?,
+            "CPU",
+        ),
+    };
     slint::platform::set_platform(Box::new(backend))?;
     let ui = Shell::new()?;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -406,8 +497,11 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
                 }
             }
         })?;
+    let mut vm_init = Vm::new(preferences);
+    vm_init.system_dark = system_dark;
+    vm_init.active_renderer = active_renderer;
     let controller = Rc::new(Desktop {
-        vm: RefCell::new(Vm::new(preferences)),
+        vm: RefCell::new(vm_init),
         view: RefCell::new(View::new(compositor())?),
         weak: ui.as_weak(),
         sender: tx,
@@ -460,7 +554,15 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
         if k == "search" {
             c.paint(&ui);
             ui.invoke_top()
-        } else if matches!(k.as_str(), "profile-search" | "lang-filter" | "rgb-hex") {
+        } else if matches!(
+            k.as_str(),
+            "profile-search"
+                | "lang-filter"
+                | "rgb-hex"
+                | "about-pkg-query"
+                | "new-profile-name"
+                | "fan-name"
+        ) {
             c.paint(&ui);
         }
     });

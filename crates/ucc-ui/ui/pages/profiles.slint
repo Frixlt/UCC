@@ -45,10 +45,26 @@ export component ProfilesPage inherits VerticalLayout {
     in property <bool> kb-brightness-on;
     in property <int> kb-brightness-val;
     in property <int> kb-brightness-max;
+    in property <int> kb-pct;
     in property <bool> has-pl;
     in property <int> pl1-val;
     in property <int> pl2-val;
     in property <int> pl4-val;
+    in property <int> pl1-max: 210;
+    in property <int> pl2-max: 210;
+    in property <int> pl4-max: 420;
+    in property <bool> ctgp-supported;
+    in property <int> ctgp-base: 140;
+    in property <int> ctgp-min: 90;
+    in property <int> ctgp-max: 175;
+    in property <int> ctgp-val: 140;
+    in property <bool> ctgp-active;
+    in property <bool> new-profile-open;
+    in property <string> new-profile-name;
+    in property <string> base-profile-name;
+    in property <[Choice]> base-profile-choices;
+    in property <bool> can-delete;
+    in property <bool> has-hidden-builtins;
     in property <string> governor-val;
     in property <[Choice]> governor-choices;
     in property <string> epp-val;
@@ -70,6 +86,10 @@ export component ProfilesPage inherits VerticalLayout {
     in property <string> assign-wc;
     in property <string> assign-now-source;
     in property <string> assign-now-profile;
+    in property <[Choice]> assign-ac-choices;
+    in property <[Choice]> assign-tc-choices;
+    in property <[Choice]> assign-bat-choices;
+    in property <[Choice]> assign-wc-choices;
     in property <[string]> compare-headers;
     in property <[string]> compare-govs;
     in property <[string]> compare-epps;
@@ -81,28 +101,73 @@ export component ProfilesPage inherits VerticalLayout {
 
     callback action(string);
     callback edit(string, string);
+    callback hovered-tip(bool, string, length, length);
 
     spacing: 14px;
 
-    // Tab 0: Catalog (30% / 70%)
+    // Tab 0: Catalog (fixed readable catalog width + flexible editor)
     if root.tab == 0: HorizontalLayout {
         spacing: 12px;
         alignment: stretch;
 
-        // Left Catalog Column (30%)
+        // Left Catalog Column
         Card {
-            horizontal-stretch: 3;
+            width: 244px;
+            horizontal-stretch: 0;
             dense: true;
             VerticalLayout {
                 padding: 12px;
-                spacing: 10px;
+                spacing: 8px;
                 ActionButton {
                     text: "+ " + root.t.new-profile;
                     primary: true;
+                    chosen: root.new-profile-open;
                     height: 36px;
                     horizontal-stretch: 1;
                     disabled: !root.online;
-                    clicked => { root.action("clone"); }
+                    clicked => { root.action("new-profile-toggle"); }
+                    hovered(on) => {
+                        root.hovered-tip(on, root.t.new-profile, self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 6px);
+                    }
+                }
+                if root.new-profile-open: Rectangle {
+                    border-radius: 8px;
+                    background: Style.p.solid;
+                    border-width: 1px;
+                    border-color: Style.p.accent;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        InputBox {
+                            value: root.new-profile-name;
+                            placeholder: root.t.profile-name;
+                            edited(s) => { root.edit("new-profile-name", s); }
+                        }
+                        Text { text: root.t.based-on; font-size: 11px; color: Style.p.mut-fg; }
+                        DropdownPicker {
+                            compact: true;
+                            value: root.base-profile-name;
+                            options: root.base-profile-choices;
+                            picked(id) => { root.action(id); }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ActionButton {
+                                text: root.t.close;
+                                compact: true;
+                                horizontal-stretch: 1;
+                                clicked => { root.action("new-profile-toggle"); }
+                            }
+                            ActionButton {
+                                text: root.t.create-word;
+                                primary: true;
+                                compact: true;
+                                horizontal-stretch: 1;
+                                disabled: root.new-profile-name == "";
+                                clicked => { root.action("create-profile"); }
+                            }
+                        }
+                    }
                 }
                 HorizontalLayout {
                     Text { text: root.t.catalog; font-size: 12px; color: Style.p.mut-fg; horizontal-stretch: 1; }
@@ -142,16 +207,24 @@ export component ProfilesPage inherits VerticalLayout {
                         item-area := TouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.action("pick:" + item.id); }
+                            changed has-hover => {
+                                root.hovered-tip(self.has-hover, item.name + " · " + item.sub, parent.absolute-position.x + parent.width + 8px, parent.absolute-position.y + parent.height / 2);
+                            }
                         }
                     }
                 }
                 Rectangle { vertical-stretch: 1; }
+                if root.has-hidden-builtins: ActionButton {
+                    text: root.t.restore-builtins;
+                    compact: true;
+                    clicked => { root.action("restore-builtin-profiles"); }
+                }
             }
         }
 
-        // Right Editor Column (70%)
+        // Right Editor Column
         Card {
-            horizontal-stretch: 7;
+            horizontal-stretch: 1;
             dense: true;
             VerticalLayout {
                 padding: 18px;
@@ -187,6 +260,12 @@ export component ProfilesPage inherits VerticalLayout {
                         text: root.t.duplicate;
                         disabled: !root.online;
                         clicked => { root.action("clone"); }
+                    }
+                    ActionButton {
+                        text: root.t.delete-word;
+                        danger: true;
+                        disabled: !root.online || !root.can-delete;
+                        clicked => { root.action("delete-profile"); }
                     }
                     Rectangle { horizontal-stretch: 1; }
                 }
@@ -231,7 +310,7 @@ export component ProfilesPage inherits VerticalLayout {
                         }
                     }
 
-                    // Cooling preset chips + Manage ->
+                    // Cooling preset selector + Manage ->
                     Rectangle { height: 1px; background: Style.p.line; }
                     HorizontalLayout {
                         Text { text: root.t.cooling-preset; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
@@ -241,18 +320,15 @@ export component ProfilesPage inherits VerticalLayout {
                             compact: true;
                             icon-right: true;
                             icon-d: Icons.arrow;
-                            clicked => { root.action("hub:2"); }
+                            clicked => { root.action("jump:2:1"); }
                         }
                     }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        for fp in root.fan-preset-choices: ActionButton {
-                            text: fp.title;
-                            chosen: fp.active;
-                            compact: true;
-                            disabled: root.edit-builtin || !root.online;
-                            clicked => { root.action(fp.id); }
-                        }
+                    DropdownPicker {
+                        value: root.fan-preset-name;
+                        options: root.fan-preset-choices;
+                        disabled: root.edit-builtin || !root.online;
+                        menu-min-width: 240px;
+                        picked(id) => { root.action(id); }
                     }
 
                     Rectangle { height: 1px; background: Style.p.line; }
@@ -292,14 +368,17 @@ export component ProfilesPage inherits VerticalLayout {
                     }
 
                     if root.kb-brightness-on && root.kb-brightness-max > 0: HorizontalLayout {
-                        Text { text: "RGB"; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                        spacing: 12px;
+                        Text { text: root.t.brightness-colon; font-size: 13px; color: Style.p.sub; vertical-alignment: center; }
                         RangeSlider {
+                            horizontal-stretch: 1;
+                            bar-width: 220px;
                             low: 0;
-                            high: root.kb-brightness-max;
-                            value: root.kb-brightness-val;
-                            suffix: "";
+                            high: 100;
+                            value: root.kb-pct;
+                            suffix: "%";
                             disabled: root.edit-builtin;
-                            changed(v) => { root.edit("keys", "" + v); }
+                            changed(v) => { root.action("keys-pct:" + v); }
                         }
                     }
 
@@ -318,16 +397,46 @@ export component ProfilesPage inherits VerticalLayout {
                         if root.has-pl: VerticalLayout {
                             spacing: 8px;
                             HorizontalLayout {
-                                Text { text: "PL1"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; }
-                                RangeSlider { low: 5; high: 250; value: root.pl1-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:0:" + v); } }
+                                Text { text: "PL1"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                                RangeSlider { low: 5; high: root.pl1-max; value: root.pl1-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:0:" + v); } }
                             }
                             HorizontalLayout {
-                                Text { text: "PL2"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; }
-                                RangeSlider { low: 5; high: 350; value: root.pl2-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:1:" + v); } }
+                                Text { text: "PL2"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                                RangeSlider { low: 5; high: root.pl2-max; value: root.pl2-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:1:" + v); } }
                             }
                             HorizontalLayout {
-                                Text { text: "PL4"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; }
-                                RangeSlider { low: 5; high: 500; value: root.pl4-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:2:" + v); } }
+                                Text { text: "PL4"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                                RangeSlider { low: 5; high: root.pl4-max; value: root.pl4-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:2:" + v); } }
+                            }
+                        }
+
+                        if root.ctgp-supported: VerticalLayout {
+                            spacing: 8px;
+                            Rectangle { height: 1px; background: Style.p.line; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    Text { text: root.t.gpu-tdp-title; font-size: 13px; font-weight: 600; color: Style.p.ink; }
+                                    Text { text: root.t.gpu-base-label + ": " + root.ctgp-base + " W"; font-size: 11px; color: Style.p.mut-fg; }
+                                }
+                                if !root.edit-builtin: ActionButton {
+                                    text: root.ctgp-active ? root.t.reset : root.t.customize;
+                                    compact: true;
+                                    clicked => { root.action("toggle-ctgp"); }
+                                }
+                            }
+                            if root.ctgp-active: HorizontalLayout {
+                                Text { text: "cTGP"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                                RangeSlider {
+                                    low: root.ctgp-min;
+                                    high: root.ctgp-max;
+                                    value: root.ctgp-val;
+                                    suffix: " W";
+                                    disabled: root.edit-builtin;
+                                    changed(v) => { root.action("ctgp-slider:" + v); }
+                                }
                             }
                         }
                     }
@@ -337,9 +446,10 @@ export component ProfilesPage inherits VerticalLayout {
                 if root.editor-subtab == 1: VerticalLayout {
                     spacing: 12px;
                     HorizontalLayout {
+                        spacing: 12px;
                         Text { text: "Governor"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         DropdownPicker {
-                            width: 210px;
+                            width: 240px;
                             value: root.governor-val;
                             options: root.governor-choices;
                             disabled: root.edit-builtin;
@@ -348,9 +458,10 @@ export component ProfilesPage inherits VerticalLayout {
                         }
                     }
                     HorizontalLayout {
+                        spacing: 12px;
                         Text { text: "EPP"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         DropdownPicker {
-                            width: 210px;
+                            width: 240px;
                             value: root.epp-val;
                             options: root.epp-choices;
                             disabled: root.edit-builtin;
@@ -370,17 +481,17 @@ export component ProfilesPage inherits VerticalLayout {
                         }
                         HorizontalLayout {
                             spacing: 6px;
-                            Text { text: ""; horizontal-stretch: 1; }
-                            Text { text: "AC"; width: 124px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; color: root.active-power-col == "ac" ? Style.p.accent : Style.p.sub; }
-                            Text { text: "Type-C"; width: 124px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; color: root.active-power-col == "type_c" ? Style.p.accent : Style.p.sub; }
-                            Text { text: root.t.battery-word; width: 124px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; color: root.active-power-col == "bat" ? Style.p.accent : Style.p.sub; }
+                            Text { text: ""; horizontal-stretch: 1; vertical-alignment: center; }
+                            Text { text: "AC"; width: 132px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; vertical-alignment: center; color: root.active-power-col == "ac" ? Style.p.accent : Style.p.sub; }
+                            Text { text: "Type-C"; width: 132px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; vertical-alignment: center; color: root.active-power-col == "type_c" ? Style.p.accent : Style.p.sub; }
+                            Text { text: root.t.battery-word; width: 132px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; vertical-alignment: center; color: root.active-power-col == "bat" ? Style.p.accent : Style.p.sub; }
                         }
                         for r in root.cpu-policy-rows: HorizontalLayout {
                             spacing: 6px;
                             Text { text: r.label; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
-                            DropdownPicker { width: 124px; horizontal-stretch: 0; compact: true; value: r.val-ac; options: r.opts-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } picked(id) => { root.action(id); } }
-                            DropdownPicker { width: 124px; horizontal-stretch: 0; compact: true; value: r.val-tc; options: r.opts-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } picked(id) => { root.action(id); } }
-                            DropdownPicker { width: 124px; horizontal-stretch: 0; compact: true; value: r.val-bat; options: r.opts-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } picked(id) => { root.action(id); } }
+                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-ac; options: r.opts-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } picked(id) => { root.action(id); } }
+                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-tc; options: r.opts-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } picked(id) => { root.action(id); } }
+                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-bat; options: r.opts-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } picked(id) => { root.action(id); } }
                         }
                     }
 
@@ -536,29 +647,33 @@ export component ProfilesPage inherits VerticalLayout {
                 spacing: 12px;
                 Text { text: root.t.on-source-change; font-size: 16px; font-weight: 600; color: Style.p.ink; }
                 HorizontalLayout {
-                    spacing: 14px;
+                    spacing: 16px;
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 10px;
                         HorizontalLayout {
-                            Text { text: "AC"; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                            DropdownPicker { value: root.assign-ac; disabled: !root.online; clicked => { root.action("cycle-state:ac"); } }
+                            spacing: 10px;
+                            Text { text: "AC"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                            DropdownPicker { horizontal-stretch: 1; value: root.assign-ac; options: root.assign-ac-choices; disabled: !root.online; clicked => { root.action("cycle-state:ac"); } picked(id) => { root.action(id); } }
                         }
                         HorizontalLayout {
-                            Text { text: "Type-C"; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                            DropdownPicker { value: root.assign-tc; disabled: !root.online; clicked => { root.action("cycle-state:type_c"); } }
+                            spacing: 10px;
+                            Text { text: "Type-C"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                            DropdownPicker { horizontal-stretch: 1; value: root.assign-tc; options: root.assign-tc-choices; disabled: !root.online; clicked => { root.action("cycle-state:type_c"); } picked(id) => { root.action(id); } }
                         }
                     }
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 10px;
                         HorizontalLayout {
-                            Text { text: root.t.source; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                            DropdownPicker { value: root.assign-bat; disabled: !root.online; clicked => { root.action("cycle-state:bat"); } }
+                            spacing: 10px;
+                            Text { text: root.t.battery-word; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                            DropdownPicker { horizontal-stretch: 1; value: root.assign-bat; options: root.assign-bat-choices; disabled: !root.online; clicked => { root.action("cycle-state:bat"); } picked(id) => { root.action(id); } }
                         }
                         HorizontalLayout {
-                            Text { text: root.t.ble-word + " · BLE"; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                            DropdownPicker { value: root.assign-wc; disabled: !root.online; clicked => { root.action("cycle-state:wc"); } }
+                            spacing: 10px;
+                            Text { text: root.t.ble-word + " · BLE"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                            DropdownPicker { horizontal-stretch: 1; value: root.assign-wc; options: root.assign-wc-choices; disabled: !root.online; clicked => { root.action("cycle-state:wc"); } picked(id) => { root.action(id); } }
                         }
                     }
                 }
@@ -579,27 +694,27 @@ export component ProfilesPage inherits VerticalLayout {
                 Text { text: root.t.compare-assigned; font-size: 16px; font-weight: 600; color: Style.p.ink; }
                 HorizontalLayout {
                     Text { text: ""; width: 176px; }
-                    for h in root.compare-headers: Text { horizontal-stretch: 1; text: h; font-size: 12px; font-weight: 600; color: Style.p.accent; }
+                    for h in root.compare-headers: Text { horizontal-stretch: 1; preferred-width: 0px; overflow: elide; text: h; font-size: 12px; font-weight: 600; color: Style.p.accent; }
                 }
                 Rectangle { height: 1px; background: Style.p.line; }
                 HorizontalLayout {
                     Text { text: "Governor"; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
-                    for v in root.compare-govs: Text { horizontal-stretch: 1; text: v; font-size: 13px; color: Style.p.ink; }
+                    for v in root.compare-govs: Text { horizontal-stretch: 1; preferred-width: 0px; overflow: elide; text: v; font-size: 13px; color: Style.p.ink; }
                 }
                 Rectangle { height: 1px; background: Style.p.line; }
                 HorizontalLayout {
                     Text { text: "EPP"; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
-                    for v in root.compare-epps: Text { horizontal-stretch: 1; text: v; font-size: 13px; color: Style.p.ink; }
+                    for v in root.compare-epps: Text { horizontal-stretch: 1; preferred-width: 0px; overflow: elide; text: v; font-size: 13px; color: Style.p.ink; }
                 }
                 Rectangle { height: 1px; background: Style.p.line; }
                 HorizontalLayout {
                     Text { text: root.t.cooling-preset; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
-                    for v in root.compare-fans: Text { horizontal-stretch: 1; text: v; font-size: 13px; color: Style.p.ink; }
+                    for v in root.compare-fans: Text { horizontal-stretch: 1; preferred-width: 0px; overflow: elide; text: v; font-size: 13px; color: Style.p.ink; }
                 }
                 Rectangle { height: 1px; background: Style.p.line; }
                 HorizontalLayout {
                     Text { text: root.t.display-brightness; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
-                    for v in root.compare-displays: Text { horizontal-stretch: 1; text: v; font-size: 13px; color: Style.p.ink; }
+                    for v in root.compare-displays: Text { horizontal-stretch: 1; preferred-width: 0px; overflow: elide; text: v; font-size: 13px; color: Style.p.ink; }
                 }
             }
         }

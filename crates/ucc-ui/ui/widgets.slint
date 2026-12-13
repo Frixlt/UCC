@@ -12,6 +12,7 @@ export component ActionButton inherits Rectangle {
     in property <bool> icon-right: false;
     in property <bool> compact: false;
     callback clicked();
+    callback hovered(bool);
 
     horizontal-stretch: 0;
     vertical-stretch: 0;
@@ -83,6 +84,7 @@ export component ActionButton inherits Rectangle {
         enabled: !root.disabled;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+        changed has-hover => { root.hovered(self.has-hover); }
     }
 }
 
@@ -140,7 +142,7 @@ export component SegmentedControl inherits Rectangle {
 
             if seg-area.has-hover && item.tip != "": Rectangle {
                 x: clamp((parent.width - self.width) / 2, -16px, 240px);
-                y: parent.height + 6px;
+                y: -self.height - 6px;
                 z: 40;
                 width: min(260px, max(160px, tip-lbl.preferred-width + 20px));
                 height: tip-lbl.preferred-height + 12px;
@@ -148,6 +150,9 @@ export component SegmentedControl inherits Rectangle {
                 background: Style.p.solid;
                 border-width: 1px;
                 border-color: Style.p.strong;
+                drop-shadow-blur: 10px;
+                drop-shadow-color: #00000033;
+                drop-shadow-offset-y: 2px;
                 tip-lbl := Text {
                     x: 10px;
                     y: 6px;
@@ -255,7 +260,8 @@ export component RangeSlider inherits Rectangle {
         spacing: 10px;
         alignment: end;
         track-wrap := Rectangle {
-            width: root.bar-width;
+            min-width: root.bar-width;
+            horizontal-stretch: 1;
             height: 26px;
             background: transparent;
             Rectangle {
@@ -324,9 +330,13 @@ export component DropdownPicker inherits Rectangle {
     in property <bool> disabled: false;
     in property <bool> dirty: false;
     in property <bool> compact: false;
+    in property <length> menu-min-width: 0px;
     in property <[Choice]> options;
     callback clicked();
+    callback hovered(bool);
     callback picked(string);
+
+    private property <bool> menu-open: false;
 
     min-height: root.compact ? 29px : 34px;
     min-width: root.compact ? 84px : 140px;
@@ -335,8 +345,9 @@ export component DropdownPicker inherits Rectangle {
     border-width: root.dirty ? 2px : 1px;
     border-color: root.dirty ? Style.p.warn
         : root.disabled ? Style.p.strong
-        : area.has-hover ? Style.p.accent
+        : (root.menu-open || area.has-hover) ? Style.p.accent
         : Style.p.strong;
+    animate border-color { duration: 150ms; easing: ease-out; }
 
     accessible-role: combobox;
     accessible-value: root.value;
@@ -350,7 +361,9 @@ export component DropdownPicker inherits Rectangle {
             text: root.value;
             font-size: root.compact ? 12px : 13px;
             font-weight: 500;
-            color: root.disabled ? Style.p.mut-fg : (area.has-hover ? Style.p.accent : Style.p.ink);
+            color: root.disabled ? Style.p.mut-fg
+                : (root.menu-open || area.has-hover) ? Style.p.accent
+                : Style.p.ink;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
@@ -358,62 +371,95 @@ export component DropdownPicker inherits Rectangle {
         VerticalLayout {
             alignment: center;
             Icon {
-                d: Icons.down;
+                d: root.menu-open ? Icons.up : Icons.down;
                 size: 14px;
-                tint: root.disabled ? Style.p.mut-fg : (area.has-hover ? Style.p.accent : Style.p.sub);
+                tint: root.disabled ? Style.p.mut-fg
+                    : (root.menu-open || area.has-hover) ? Style.p.accent
+                    : Style.p.sub;
             }
         }
     }
 
     menu := PopupWindow {
         x: 0px;
-        y: root.height + 4px;
-        width: max(root.width, 168px);
+        y: root.height + 2px;
+        width: max(root.width, root.menu-min-width);
         close-policy: close-on-click-outside;
 
-        Rectangle {
-            width: parent.width;
-            background: Style.p.solid;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Style.p.strong;
+        menu-focus := FocusScope {
+            init => { self.focus(); }
+            changed has-focus => {
+                if !self.has-focus {
+                    root.menu-open = false;
+                }
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.menu-open = false;
+                    menu.close();
+                    return accept;
+                }
+                reject
+            }
 
-            VerticalLayout {
-                padding: 4px;
-                spacing: 2px;
-                for opt in root.options: Rectangle {
-                    height: 28px;
-                    border-radius: 6px;
-                    background: opt.active ? Style.p.accent.with-alpha(0.16)
-                        : opt-area.has-hover && !opt.disabled ? Style.p.card
-                        : transparent;
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        spacing: 6px;
-                        Text {
-                            text: opt.title;
-                            font-size: 12px;
-                            font-weight: opt.active ? 600 : 400;
-                            color: opt.disabled ? Style.p.mut-fg
-                                : opt.active ? Style.p.accent
-                                : Style.p.ink;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                        }
-                        if opt.active: Icon {
-                            d: Icons.check;
-                            size: 13px;
-                            tint: Style.p.accent;
-                        }
-                    }
-                    opt-area := TouchArea {
-                        enabled: !opt.disabled;
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.picked(opt.id);
-                            menu.close();
+            Rectangle {
+                width: max(root.width, root.menu-min-width);
+                height: min(252px, root.options.length * 30px + 8px);
+                background: Style.p.solid;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Style.p.strong;
+                drop-shadow-blur: 12px;
+                drop-shadow-color: #00000033;
+                drop-shadow-offset-y: 3px;
+                clip: true;
+
+                Flickable {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    content-height: root.options.length * 30px + 8px;
+
+                    VerticalLayout {
+                        padding: 4px;
+                        spacing: 2px;
+                        for opt in root.options: Rectangle {
+                            height: 28px;
+                            border-radius: 6px;
+                            background: opt.active ? Style.p.accent.with-alpha(0.16)
+                                : opt-area.has-hover && !opt.disabled ? Style.p.card
+                                : transparent;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 6px;
+                                Text {
+                                    text: opt.title;
+                                    font-size: 12px;
+                                    font-weight: opt.active ? 600 : 400;
+                                    color: opt.disabled ? Style.p.mut-fg
+                                        : opt.active ? Style.p.accent
+                                        : Style.p.ink;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                if opt.active: Icon {
+                                    d: Icons.check;
+                                    size: 13px;
+                                    tint: Style.p.accent;
+                                }
+                            }
+                            opt-area := TouchArea {
+                                enabled: !opt.disabled;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.menu-open = false;
+                                    root.picked(opt.id);
+                                    menu.close();
+                                }
+                            }
                         }
                     }
                 }
@@ -426,7 +472,13 @@ export component DropdownPicker inherits Rectangle {
         mouse-cursor: pointer;
         clicked => {
             if root.options.length > 0 {
-                menu.show();
+                if root.menu-open {
+                    root.menu-open = false;
+                    menu.close();
+                } else {
+                    root.menu-open = true;
+                    menu.show();
+                }
             } else {
                 root.clicked();
             }

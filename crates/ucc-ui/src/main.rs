@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
+mod about_docs;
 mod actions;
 mod color_wheel;
 mod device_policy;
@@ -17,6 +18,10 @@ mod render;
 const FRAME_MS: u64 = 80;
 fn advance(ui: &ucc_ui::Shell) {
     ui.set_phase((ui.get_phase() + 2) % threads::PERIOD as i32);
+}
+
+fn advance_icons(ui: &ucc_ui::Shell) {
+    ui.set_anim_tick((ui.get_anim_tick() + 1) % 3600);
 }
 fn main() -> Result<()> {
     match std::env::args_os().nth(1) {

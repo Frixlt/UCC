@@ -89,6 +89,14 @@ impl Vm {
                 self.about_tab = num()?.min(3);
                 return Some(());
             }
+            "about-doc" => {
+                if self.about_doc_open == arg {
+                    self.about_doc_open.clear();
+                } else {
+                    self.about_doc_open = arg.to_string();
+                }
+                return Some(());
+            }
             "back" => {
                 if self.search.is_some() {
                     self.search = None;
@@ -117,8 +125,29 @@ impl Vm {
             "discard-policy" => self.restore(3),
             "nav" => self.pref.rail = flag,
             "home" => self.pref.modular = flag,
-            "theme" => self.pref.theme = num()?.min(3) as i32,
-            "theme-toggle" => self.pref.theme = if self.pref.theme == 1 { 0 } else { 1 },
+            "theme" => {
+                let idx = num()?;
+                if idx == 4 {
+                    self.pref.theme_auto = true;
+                } else if idx <= 3 {
+                    self.pref.theme_auto = false;
+                    self.pref.theme = idx as i32;
+                } else {
+                    return None;
+                }
+            }
+            "theme-toggle" => {
+                if self.pref.theme_auto {
+                    self.pref.theme_auto = false;
+                    self.pref.theme = 0;
+                } else if self.pref.theme == 0 || self.pref.theme == 2 {
+                    self.pref.theme = 1;
+                } else {
+                    self.pref.theme_auto = true;
+                }
+            }
+            "renderer" => self.pref.renderer_mode = num()?.min(2) as i32,
+            "renderer-battery" => self.pref.renderer_battery_eco = !self.pref.renderer_battery_eco,
             "opaque" => {
                 self.pref.opaque = !flag;
                 self.pref.blur_mode = if self.pref.opaque { 2 } else { 0 };
@@ -179,25 +208,37 @@ impl Vm {
                 self.monitor_mode = 2;
             }
             "home-edit" => self.home_editing = !self.home_editing,
+            "edit-home-from-settings" => {
+                route = Route(0, 0);
+                self.home_editing = true;
+            }
             "home-toggle" => {
+                self.pref.normalize_home();
                 let id = num()?;
-                if id < 4 {
+                if id < crate::settings::HOME_MODULE_COUNT {
                     self.pref.home_modules[id] = !self.pref.home_modules[id];
                 } else {
                     return None;
                 }
             }
             "home-move" => {
+                self.pref.normalize_home();
                 let (pos_s, dir) = idx()?;
                 let pos = pos_s.parse::<usize>().ok()?;
-                if pos >= 4 {
+                if pos >= crate::settings::HOME_MODULE_COUNT {
                     return None;
                 }
                 match dir {
                     "up" if pos > 0 => self.pref.home_order.swap(pos, pos - 1),
-                    "down" if pos < 3 => self.pref.home_order.swap(pos, pos + 1),
+                    "down" if pos + 1 < crate::settings::HOME_MODULE_COUNT => {
+                        self.pref.home_order.swap(pos, pos + 1)
+                    }
                     _ => return None,
                 }
+            }
+            "home-reset" => {
+                self.pref.home_modules = crate::settings::default_home_modules();
+                self.pref.home_order = crate::settings::default_home_order();
             }
             "home-boost" => {
                 if self.fan_boost {
@@ -323,6 +364,165 @@ impl Vm {
                 }
                 self.draft.load_profile(p);
             }
+            "new-profile-toggle" => {
+                self.new_profile_open = !self.new_profile_open;
+                if self.new_profile_open {
+                    if self.new_profile_base.is_empty() {
+                        self.new_profile_base = self
+                            .draft
+                            .profile
+                            .as_ref()
+                            .map(|p| p.id.clone())
+                            .or_else(|| {
+                                array(self.get("GetProfilesJSON"))
+                                    .first()
+                                    .and_then(|p| p["id"].as_str())
+                                    .map(String::from)
+                            })
+                            .unwrap_or_default();
+                    }
+                    if self.draft.value("new-profile-name").is_empty() {
+                        let base_name = array(self.get("GetProfilesJSON"))
+                            .iter()
+                            .find(|p| p["id"] == self.new_profile_base)
+                            .and_then(|p| p["name"].as_str())
+                            .or_else(|| self.draft.profile.as_ref().map(|p| p.name.as_str()))
+                            .unwrap_or("Profile");
+                        self.draft
+                            .fields
+                            .insert("new-profile-name".into(), format!("{base_name} +"));
+                    }
+                }
+            }
+            "set-profile-base" => {
+                self.new_profile_base = arg.to_string();
+                let base_name = array(self.get("GetProfilesJSON"))
+                    .iter()
+                    .find(|p| p["id"] == arg)
+                    .and_then(|p| p["name"].as_str())
+                    .unwrap_or(arg);
+                self.draft
+                    .fields
+                    .insert("new-profile-name".into(), format!("{base_name} +"));
+            }
+            "create-profile" => {
+                if self.draft.dirty.contains(&1) {
+                    self.message = Some(Protect);
+                    return None;
+                }
+                let base_id = if self.new_profile_base.is_empty() {
+                    self.draft
+                        .profile
+                        .as_ref()
+                        .map(|p| p.id.clone())
+                        .unwrap_or_default()
+                } else {
+                    self.new_profile_base.clone()
+                };
+                let mut p: ucc_core::UccProfile = array(self.get("GetProfilesJSON"))
+                    .iter()
+                    .find(|p| p["id"] == base_id)
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .or_else(|| self.draft.build_profile())?;
+                p.id = fresh_id();
+                let custom_name = self.draft.value("new-profile-name").trim();
+                if !custom_name.is_empty() {
+                    p.name = custom_name.to_string();
+                } else {
+                    p.name = format!("{} +", p.name);
+                }
+                let s = serde_json::to_string(&p).ok()?;
+                ucc_dbus::validate_profile_json(&s).ok()?;
+                self.new_profile_open = false;
+                self.draft.fields.remove("new-profile-name");
+                self.draft.load_profile(p);
+                *call = Some(Call::Profile {
+                    method: "SaveCustomProfile",
+                    json: s,
+                    keys: None,
+                });
+            }
+            "delete-profile" => {
+                let target_id = if arg.is_empty() {
+                    self.draft.profile.as_ref()?.id.clone()
+                } else {
+                    arg.to_string()
+                };
+                let all = array(self.get("GetProfilesJSON")).to_vec();
+                let custom_ids: Vec<String> = array(self.get("GetCustomProfilesJSON"))
+                    .iter()
+                    .filter_map(|p| p["id"].as_str().map(String::from))
+                    .collect();
+                let is_custom = custom_ids.iter().any(|id| id == &target_id);
+                let remaining: Vec<&Value> = all
+                    .iter()
+                    .filter(|p| {
+                        let id = p["id"].as_str().unwrap_or("");
+                        id != target_id
+                            && (custom_ids.iter().any(|c| c == id)
+                                || !self.pref.hidden_builtin_profiles.iter().any(|h| h == id))
+                    })
+                    .collect();
+                let next_p_opt = remaining
+                    .first()
+                    .copied()
+                    .or_else(|| all.iter().find(|p| p["id"] != target_id))
+                    .and_then(|v| serde_json::from_value::<ucc_core::UccProfile>(v.clone()).ok());
+                let fallback_template = all
+                    .iter()
+                    .find(|p| p["id"] == "office")
+                    .or_else(|| all.first())
+                    .and_then(|v| serde_json::from_value::<ucc_core::UccProfile>(v.clone()).ok());
+                if is_custom {
+                    if remaining.is_empty() {
+                        if let Some(restored) = self.pref.hidden_builtin_profiles.first().cloned() {
+                            self.pref.hidden_builtin_profiles.retain(|h| h != &restored);
+                        }
+                    }
+                    *call = Some(Call::Text(
+                        "DeleteCustomProfile",
+                        "profileId",
+                        target_id.clone(),
+                    ));
+                    if let Some(next_p) = next_p_opt {
+                        self.draft.dirty.remove(&1);
+                        self.draft.load_profile(next_p);
+                    }
+                } else {
+                    if !self
+                        .pref
+                        .hidden_builtin_profiles
+                        .iter()
+                        .any(|h| h == &target_id)
+                    {
+                        self.pref.hidden_builtin_profiles.push(target_id.clone());
+                    }
+                    if !remaining.is_empty() {
+                        if let Some(next_p) = next_p_opt {
+                            self.draft.dirty.remove(&1);
+                            self.draft.load_profile(next_p);
+                        }
+                    } else {
+                        let mut fallback = fallback_template?;
+                        fallback.id = fresh_id();
+                        fallback.name = if self.pref.english {
+                            "Default".into()
+                        } else {
+                            "Базовый".into()
+                        };
+                        let s = serde_json::to_string(&fallback).ok()?;
+                        ucc_dbus::validate_profile_json(&s).ok()?;
+                        self.draft.dirty.remove(&1);
+                        self.draft.load_profile(fallback);
+                        *call = Some(Call::Profile {
+                            method: "SaveCustomProfile",
+                            json: s,
+                            keys: None,
+                        });
+                    }
+                }
+            }
+            "restore-builtin-profiles" => self.pref.hidden_builtin_profiles.clear(),
             "toggle-wc" => {
                 let p = self.draft.profile.as_mut()?;
                 p.fan.auto_control_wc = !p.fan.auto_control_wc;
@@ -330,27 +530,72 @@ impl Vm {
             }
             "toggle-profile-kb" => {
                 if self.draft.value("keys").is_empty() {
-                    self.draft.fields.insert("keys".into(), "120".into());
+                    let cap = keyboard::max_brightness(self);
+                    self.draft
+                        .fields
+                        .insert("keys".into(), ((cap * 50) / 100).to_string());
                 } else {
                     self.draft.fields.insert("keys".into(), String::new());
                 }
                 self.draft.mark(1);
             }
+            "keys-pct" => {
+                let pct = num()?.min(100) as i32;
+                let max = self.get("GetKeyboardBacklightCapabilitiesJSON")["maxBrightness"]
+                    .as_i64()
+                    .unwrap_or(255)
+                    .clamp(1, 255) as i32;
+                let raw = (pct * max + 50) / 100;
+                self.draft.fields.insert("keys".into(), raw.to_string());
+                self.draft.mark(1);
+            }
+            "toggle-ctgp" => {
+                self.draft.profile.as_ref()?;
+                if self.draft.value("ctgp").is_empty() {
+                    self.draft.fields.insert("ctgp".into(), "0".into());
+                    if let Some(p) = self.draft.profile.as_mut() {
+                        p.nvidia_ctgp_offset = Some(0);
+                    }
+                } else {
+                    self.draft.fields.insert("ctgp".into(), String::new());
+                    if let Some(p) = self.draft.profile.as_mut() {
+                        p.nvidia_ctgp_offset = None;
+                    }
+                }
+                self.draft.mark(1);
+            }
+            "ctgp-slider" => {
+                let target_w = arg.parse::<i32>().ok()?;
+                let (def_w, min_w, max_w) = self.gpu_ctgp_range()?;
+                let clamped_w = target_w.clamp(min_w, max_w);
+                let offset = (clamped_w - def_w).clamp(
+                    ucc_core::profile::NVIDIA_CTGP_OFFSET_MIN,
+                    ucc_core::profile::NVIDIA_CTGP_OFFSET_MAX,
+                );
+                self.draft.fields.insert("ctgp".into(), offset.to_string());
+                if let Some(p) = self.draft.profile.as_mut() {
+                    p.nvidia_ctgp_offset = Some(offset);
+                }
+                self.draft.mark(1);
+            }
             "toggle-pl" => {
+                let hw = self.hw_power_limits();
                 let p = self.draft.profile.as_ref()?;
                 if p.odm_power_limits.is_empty() {
-                    self.draft.fields.insert("pl0".into(), "45".into());
-                    self.draft.fields.insert("pl1".into(), "75".into());
-                    self.draft.fields.insert("pl2".into(), "115".into());
+                    let v0 = 45u32.min(hw[0]);
+                    let v1 = 75u32.max(v0).min(hw[1]);
+                    let v2 = 115u32.max(v1).min(hw[2]);
+                    self.draft.fields.insert("pl0".into(), v0.to_string());
+                    self.draft.fields.insert("pl1".into(), v1.to_string());
+                    self.draft.fields.insert("pl2".into(), v2.to_string());
+                    if let Some(pm) = self.draft.profile.as_mut() {
+                        pm.odm_power_limits = vec![v0, v1, v2];
+                    }
                 } else {
                     self.draft.fields.insert("pl0".into(), String::new());
                     self.draft.fields.insert("pl1".into(), String::new());
                     self.draft.fields.insert("pl2".into(), String::new());
-                }
-                if let Some(pm) = self.draft.profile.as_mut() {
-                    if pm.odm_power_limits.is_empty() {
-                        pm.odm_power_limits = vec![45, 75, 115];
-                    } else {
+                    if let Some(pm) = self.draft.profile.as_mut() {
                         pm.odm_power_limits.clear();
                     }
                 }
@@ -359,21 +604,34 @@ impl Vm {
             "pl-slider" => {
                 let (i_str, val_s) = idx()?;
                 let i = i_str.parse::<usize>().ok()?;
-                let v = val_s.parse::<u32>().ok()?.clamp(5, 500);
+                let hw = self.hw_power_limits();
                 if i >= 3 {
                     return None;
                 }
+                let v = val_s.parse::<u32>().ok()?.clamp(5, hw[i]);
                 let mut vals = [
-                    self.draft.value("pl0").parse::<u32>().unwrap_or(45),
-                    self.draft.value("pl1").parse::<u32>().unwrap_or(75),
-                    self.draft.value("pl2").parse::<u32>().unwrap_or(115),
+                    self.draft
+                        .value("pl0")
+                        .parse::<u32>()
+                        .unwrap_or(45)
+                        .min(hw[0]),
+                    self.draft
+                        .value("pl1")
+                        .parse::<u32>()
+                        .unwrap_or(75)
+                        .min(hw[1]),
+                    self.draft
+                        .value("pl2")
+                        .parse::<u32>()
+                        .unwrap_or(115)
+                        .min(hw[2]),
                 ];
                 vals[i] = v;
-                for item in vals.iter_mut().take(i) {
-                    *item = (*item).min(v);
+                for j in (0..i).rev() {
+                    vals[j] = vals[j].min(vals[j + 1]).min(hw[j]);
                 }
-                for item in &mut vals[(i + 1)..] {
-                    *item = (*item).max(v);
+                for j in (i + 1)..3 {
+                    vals[j] = vals[j].max(vals[j - 1]).min(hw[j]);
                 }
                 for (j, val) in vals.iter().enumerate() {
                     self.draft.fields.insert(format!("pl{j}"), val.to_string());
@@ -603,6 +861,151 @@ impl Vm {
                     return None;
                 }
             }
+            "curve-wheel" => {
+                let mut parts = arg.split(':');
+                let point_idx = parts.next()?.parse::<i32>().ok()?;
+                let dir = parts.next()?.parse::<i32>().ok()?;
+                let ctrl = parts.next() == Some("1");
+                self.wheel_curve(point_idx, dir, ctrl);
+            }
+            "set-fan-base" => self.new_fan_base = arg.to_string(),
+            "create-fan" => {
+                let name = self.draft.value("fan-name").trim().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                let base = if self.new_fan_base.is_empty() {
+                    "Balanced"
+                } else {
+                    self.new_fan_base.as_str()
+                };
+                let custom_json = array(self.get("GetCustomFanProfilesJSON"))
+                    .iter()
+                    .find(|f| f["id"] == base || f["name"] == base)
+                    .and_then(|f| f["json"].as_str().map(String::from));
+                let json = if let Some(raw) = custom_json {
+                    ucc_dbus::ipc::validate_fan_profile_pump_table(&raw).ok()?;
+                    raw
+                } else {
+                    let (cpu, gpu, wc) = view::builtin_preset_curves(base);
+                    let pts = |arr: &[u8; 17]| -> Vec<ucc_core::FanPoint> {
+                        arr.iter()
+                            .enumerate()
+                            .map(|(i, &s)| ucc_core::FanPoint::new(20 + i as i32 * 5, s))
+                            .collect()
+                    };
+                    let pump: Vec<ucc_core::PumpPoint> = (0..17)
+                        .map(|i| {
+                            let t = 20 + i * 5;
+                            let lvl = if t < 40 {
+                                0
+                            } else if t < 60 {
+                                1
+                            } else if t < 80 {
+                                2
+                            } else {
+                                3
+                            };
+                            ucc_core::PumpPoint::new(t, lvl)
+                        })
+                        .collect();
+                    let payload = json!({
+                        "tableCPU": pts(&cpu),
+                        "tableGPU": pts(&gpu),
+                        "tableWaterCoolerFan": pts(&wc),
+                        "tablePump": pump,
+                    })
+                    .to_string();
+                    ucc_dbus::ipc::validate_fan_profile_pump_table(&payload).ok()?;
+                    payload
+                };
+                self.draft.fields.remove("fan-name");
+                *call = Some(Call::SaveFan(fresh_id(), name, json));
+            }
+            "delete-fan" => {
+                let builtins = array(self.get("GetFanProfileNames"));
+                let customs = array(self.get("GetCustomFanProfilesJSON"));
+                let is_custom = customs.iter().any(|f| f["id"] == arg);
+                let visible_after: Vec<String> = builtins
+                    .iter()
+                    .filter_map(|f| f["id"].as_str())
+                    .filter(|id| {
+                        *id != arg
+                            && !self
+                                .pref
+                                .hidden_builtin_fan_profiles
+                                .iter()
+                                .any(|h| h == id)
+                    })
+                    .chain(
+                        customs
+                            .iter()
+                            .filter_map(|f| f["id"].as_str())
+                            .filter(|id| *id != arg),
+                    )
+                    .map(String::from)
+                    .collect();
+                if is_custom {
+                    if visible_after.is_empty() {
+                        self.pref
+                            .hidden_builtin_fan_profiles
+                            .retain(|h| h != "Balanced");
+                    }
+                    *call = Some(Call::Text("DeleteCustomFanProfile", "id", arg.to_string()));
+                } else {
+                    if !self
+                        .pref
+                        .hidden_builtin_fan_profiles
+                        .iter()
+                        .any(|h| h == arg)
+                    {
+                        self.pref.hidden_builtin_fan_profiles.push(arg.to_string());
+                    }
+                    if visible_after.is_empty() {
+                        let (cpu, gpu, wc) = view::builtin_preset_curves("Balanced");
+                        let pts = |arr: &[u8; 17]| -> Vec<ucc_core::FanPoint> {
+                            arr.iter()
+                                .enumerate()
+                                .map(|(i, &s)| ucc_core::FanPoint::new(20 + i as i32 * 5, s))
+                                .collect()
+                        };
+                        let pump: Vec<ucc_core::PumpPoint> = (0..17)
+                            .map(|i| ucc_core::PumpPoint::new(20 + i * 5, (i / 4).min(3) as u8))
+                            .collect();
+                        let payload = json!({
+                            "tableCPU": pts(&cpu),
+                            "tableGPU": pts(&gpu),
+                            "tableWaterCoolerFan": pts(&wc),
+                            "tablePump": pump,
+                        })
+                        .to_string();
+                        ucc_dbus::ipc::validate_fan_profile_pump_table(&payload).ok()?;
+                        let name = if self.pref.english {
+                            "Default".into()
+                        } else {
+                            "Базовый".into()
+                        };
+                        *call = Some(Call::SaveFan(fresh_id(), name, payload));
+                    }
+                }
+            }
+            "restore-builtin-fans" => self.pref.hidden_builtin_fan_profiles.clear(),
+            "toggle-changes" => self.changes_open = !self.changes_open,
+            "discard-hub" => {
+                let h = num()?;
+                self.restore(h);
+                if self.draft.dirty.is_empty() {
+                    self.changes_open = false;
+                }
+            }
+            "discard-all" => {
+                for h in [1usize, 2, 3, 4] {
+                    if self.draft.dirty.contains(&h) {
+                        self.restore(h);
+                    }
+                }
+                self.changes_open = false;
+            }
             "apply-fan" | "save-fan" => *call = Some(self.cooling_call(k == "save-fan")?),
             "revert" => *call = Some(Call::Read("RevertFanProfiles")),
             "ble" => {
@@ -819,7 +1222,7 @@ impl Vm {
                 if op == "stop" {
                     let (pid, start) = s.split_once(':')?;
                     let (pid, start) = (pid.parse::<i64>().ok()?, start.parse::<u64>().ok()?);
-                    if self.route != Route(3, 1)
+                    if self.route != Route(3, 2)
                         || !array(&self.get("session")["processes"])
                             .iter()
                             .any(|p| p["pid"] == pid && p["startTime"] == start)
@@ -895,6 +1298,32 @@ impl Vm {
                 let (_, _, cur_v) = crate::color_wheel::rgb_to_hsv(cur[0], cur[1], cur[2]);
                 let v = if cur_v < 0.15 { 1.0 } else { cur_v };
                 let [r, g, b] = crate::color_wheel::pick_at(nx, ny, v)?;
+                self.picker_hue = crate::color_wheel::rgb_to_hsv(r, g, b).0;
+                let suffix = keyboard::suffix(self);
+                self.draft
+                    .fields
+                    .insert(format!("rgb{suffix}"), format!("#{r:02X}{g:02X}{b:02X}"));
+                self.draft.mark(4);
+            }
+            "sv-pick" => {
+                let (xs, ys) = idx()?;
+                let (nx, ny) = (xs.parse::<f32>().ok()?, ys.parse::<f32>().ok()?);
+                let [r, g, b] = crate::color_wheel::pick_sv(nx, ny, self.picker_hue)?;
+                let suffix = keyboard::suffix(self);
+                self.draft
+                    .fields
+                    .insert(format!("rgb{suffix}"), format!("#{r:02X}{g:02X}{b:02X}"));
+                self.draft.mark(4);
+            }
+            "hue-pick" => {
+                let nx = arg.parse::<f32>().ok()?;
+                let cur =
+                    keyboard::parse_rgb(&keyboard::current(self).0).unwrap_or([102, 238, 209]);
+                let (_, s, v) = crate::color_wheel::rgb_to_hsv(cur[0], cur[1], cur[2]);
+                let sat = if s < 0.02 { 1.0 } else { s };
+                let val = if v < 0.02 { 1.0 } else { v };
+                let (hue, [r, g, b]) = crate::color_wheel::pick_hue(nx, sat, val)?;
+                self.picker_hue = hue;
                 let suffix = keyboard::suffix(self);
                 self.draft
                     .fields

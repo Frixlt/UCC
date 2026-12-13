@@ -210,7 +210,12 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
             "GetDriverHealthJSON",
         ]);
         match w.route.0 {
-            0 => gets.extend(["GetSystemInfoJSON", "GetProfilesJSON", "GetCpuTopologyJSON"]),
+            0 => gets.extend([
+                "GetSystemInfoJSON",
+                "GetProfilesJSON",
+                "GetCpuTopologyJSON",
+                "GetCustomFanProfilesJSON",
+            ]),
             1 => gets.extend([
                 "GetProfilesJSON",
                 "GetCustomProfilesJSON",
@@ -221,6 +226,11 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetKeyboardBacklightCapabilitiesJSON",
                 "GetKeyboardBacklightStatesJSON",
                 "GetCustomKeyboardProfilesJSON",
+                "ODMPowerLimitsJSON",
+                "GetCTGPAdjustmentSupported",
+                "GetNVIDIAPowerCTRLAvailable",
+                "GetNVIDIAPowerCTRLDefaultPowerLimit",
+                "GetNVIDIAPowerCTRLMaxPowerLimit",
                 "GetPowerDeviceSettingsJSON",
                 "GetAvailableGovernors",
                 "GetAvailableEPPs",
@@ -234,6 +244,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "HasTemporaryFanCurves",
             ]),
             3 => gets.extend([
+                "GetSystemInfoJSON",
                 "GetPowerDeviceSettingsJSON",
                 "GetPowerDeviceStatusJSON",
                 "GetAvailableGovernors",
@@ -281,7 +292,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
     }
     let mut calls: Vec<_> = gets.into_iter().map(Read).collect();
     if w.route.0 == 0 || w.route.0 == 3 {
-        if let Ok(session) = Call::Session(w.route == Route(3, 1)).checked(client) {
+        if let Ok(session) = Call::Session(w.route == Route(3, 2)).checked(client) {
             out.data.insert("session", session);
         }
         if w.route == Route(0, 0) {
@@ -294,10 +305,10 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 calls.push(Read("GetFanDataGPU1"));
             }
         }
+        if (w.route.0 == 0 || w.route == Route(3, 2)) && !sleeping(&out.data) {
+            calls.push(Read("GetDGpuInfoValuesJSON"))
+        }
         if w.route.0 == 0 {
-            if !sleeping(&out.data) {
-                calls.push(Read("GetDGpuInfoValuesJSON"))
-            }
             calls.push(Call::History(w.since));
         }
     }
@@ -442,7 +453,9 @@ impl Live {
                     | "GetChargeEndThreshold"
                     | "GetCpuFrequencyMHz"
                     | "GetWaterCoolerPumpLevel"
-                    | "GetWaterCoolerFanSpeed",
+                    | "GetWaterCoolerFanSpeed"
+                    | "GetNVIDIAPowerCTRLDefaultPowerLimit"
+                    | "GetNVIDIAPowerCTRLMaxPowerLimit",
                 ) => invoke!(i32, ()),
                 Call::Read(
                     "IsWaterCoolerEnabled"
@@ -450,6 +463,8 @@ impl Live {
                     | "GetWaterCoolerSupported"
                     | "IsWaterCoolerAutoControlEnabled"
                     | "HasTemporaryFanCurves"
+                    | "GetCTGPAdjustmentSupported"
+                    | "GetNVIDIAPowerCTRLAvailable"
                     | "ScanPowerDevices"
                     | "RevertFanProfiles",
                 ) => invoke!(bool, ()),

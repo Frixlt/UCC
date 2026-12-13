@@ -31,6 +31,9 @@ export component CoolingPage inherits VerticalLayout {
     // Presets & toolbar
     in property <string> current-fan-name;
     in property <string> new-fan-name;
+    in property <string> fan-base-name;
+    in property <[Choice]> fan-base-choices;
+    in property <bool> has-hidden-builtins;
     in property <bool> temp-override-active;
     in property <[Choice]> preset-choices;
     in property <[CoolPresetTileData]> presets;
@@ -65,34 +68,30 @@ export component CoolingPage inherits VerticalLayout {
     callback action(string);
     callback edit(string, string);
     in property <int> sensor-temp: -1;
+    in property <bool> ctrl-held: false;
+    in property <int> anim-tick: 0;
+    in property <bool> anim-active: false;
     callback plot(int, bool, float, float);
 
     spacing: 14px;
 
-    // Shared cooling toolbar
-    Card {
+    // Shared cooling toolbar (only on Fans & Water Cooler tabs)
+    if root.tab != 1: Card {
         dense: true;
         VerticalLayout {
             padding: 14px;
             spacing: 10px;
             HorizontalLayout {
                 spacing: 10px;
-                if root.tab == 1: Text {
-                    text: root.current-fan-name + (root.dirty ? " *" : "");
-                    font-size: 14px;
-                    font-weight: 600;
-                    color: Style.p.ink;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-                if root.tab != 1: DropdownPicker {
+                DropdownPicker {
                     value: root.current-fan-name + (root.dirty ? " *" : "");
                     options: root.preset-choices;
+                    menu-min-width: 220px;
                     disabled: !root.online;
                     clicked => { root.action("cycle-fan-preset"); }
                     picked(id) => { root.action(id); }
                 }
-                if root.tab != 1: Rectangle { horizontal-stretch: 1; }
+                Rectangle { horizontal-stretch: 1; }
                 ActionButton {
                     text: root.t.apply-temporarily;
                     primary: true;
@@ -151,6 +150,7 @@ export component CoolingPage inherits VerticalLayout {
             redo-label: root.t.redo-word;
             hint-text: root.t.curve-hint-short;
             knots: root.knots;
+            ctrl-held: root.ctrl-held;
             plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
             action(a) => { root.action(a); }
         }
@@ -170,11 +170,19 @@ export component CoolingPage inherits VerticalLayout {
                     placeholder: root.t.new-profile;
                     edited(s) => { root.edit("fan-name", s); }
                 }
+                Text { text: root.t.based-on; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
+                DropdownPicker {
+                    width: 170px;
+                    value: root.fan-base-name;
+                    options: root.fan-base-choices;
+                    disabled: !root.online;
+                    picked(id) => { root.action(id); }
+                }
                 ActionButton {
-                    text: root.t.save;
+                    text: root.t.create-word;
                     primary: true;
                     disabled: !root.online || root.new-fan-name == "";
-                    clicked => { root.action("save-fan"); }
+                    clicked => { root.action("create-fan"); }
                 }
             }
         }
@@ -198,8 +206,11 @@ export component CoolingPage inherits VerticalLayout {
                 Text { text: root.t.ble-word; font-size: 12px; font-weight: 600; color: Style.p.warn; }
             }
             Rectangle { horizontal-stretch: 1; }
-            ActionButton { text: root.t.fan-word; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("tab:0"); } }
-            ActionButton { text: root.t.pump-word; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("tab:2"); } }
+            if root.has-hidden-builtins: ActionButton {
+                text: root.t.restore-builtins;
+                compact: true;
+                clicked => { root.action("restore-builtin-fans"); }
+            }
         }
 
         // 3-column grid of preset tiles
@@ -223,14 +234,18 @@ export component CoolingPage inherits VerticalLayout {
                         padding: 14px;
                         spacing: 7px;
                         HorizontalLayout {
+                            spacing: 6px;
                             Text {
                                 text: root.presets[idx].name;
                                 font-size: 14px;
                                 font-weight: 600;
                                 color: root.presets[idx].selected ? Style.p.accent : Style.p.ink;
                                 horizontal-stretch: 1;
+                                overflow: elide;
+                                vertical-alignment: center;
                             }
                             if root.presets[idx].selected: Icon { d: Icons.check; size: 16px; tint: Style.p.accent; }
+                            Rectangle { width: 24px; height: 24px; }
                         }
                         MiniCurvePreview {
                             path-cpu: root.presets[idx].path-cpu;
@@ -247,6 +262,28 @@ export component CoolingPage inherits VerticalLayout {
                     p-area := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.action("fan:" + root.presets[idx].id); }
+                    }
+                    del-btn := Rectangle {
+                        x: parent.width - 34px;
+                        y: 10px;
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 6px;
+                        background: del-area.has-hover ? Style.p.bad.with-alpha(0.16) : transparent;
+                        border-width: del-area.has-hover ? 1px : 0px;
+                        border-color: Style.p.bad;
+                        Icon {
+                            x: 5px;
+                            y: 5px;
+                            d: Icons.close;
+                            size: 14px;
+                            tint: del-area.has-hover ? Style.p.bad : Style.p.mut-fg;
+                        }
+                        del-area := TouchArea {
+                            enabled: root.online;
+                            mouse-cursor: pointer;
+                            clicked => { root.action("delete-fan:" + root.presets[idx].id); }
+                        }
                     }
                 }
             }
@@ -286,8 +323,19 @@ export component CoolingPage inherits VerticalLayout {
                     spacing: 12px;
                     HorizontalLayout {
                         spacing: 10px;
-                        Icon { d: Icons.drop; size: 18px; tint: Style.p.accent; }
-                        Text { text: "Watercool BLE"; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                        Rectangle {
+                            width: 18px;
+                            height: 22px;
+                            background: transparent;
+                            Icon {
+                                x: 0px;
+                                y: root.anim-active && root.wc-connected ? 2px + 1.6px * Math.sin(root.anim-tick * 18deg) : 2px;
+                                d: Icons.drop;
+                                size: 18px;
+                                tint: Style.p.accent;
+                            }
+                        }
+                        Text { text: "Watercool BLE"; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         Badge {
                             text: root.wc-connected ? root.t.connected : root.t.offline;
                             tone: root.wc-connected ? 2 : 3;

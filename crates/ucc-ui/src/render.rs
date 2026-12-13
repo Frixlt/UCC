@@ -118,6 +118,10 @@ impl Client for Mock {
                 "GetWaterCoolerFanSpeed" => json!(45),
                 "GetFanProfileNames" => json!(["Silent", "Quiet", "Balanced", "Cool", "Freezy"]
                     .map(|n| json!({"id":n,"name":n}))),
+                "ODMPowerLimitsJSON" => json!([{"max":210},{"max":210},{"max":420}]),
+                "GetCTGPAdjustmentSupported" | "GetNVIDIAPowerCTRLAvailable" => json!(true),
+                "GetNVIDIAPowerCTRLDefaultPowerLimit" => json!(125),
+                "GetNVIDIAPowerCTRLMaxPowerLimit" => json!(175),
                 "GetPowerDeviceSettingsJSON" => json!({
                     "enabled": true,
                     "cpu": {
@@ -152,13 +156,25 @@ impl Client for Mock {
                     "power_settings":{"ac":{"brightness_val":150,"color_mode":[68,182,239]}},
                     "lid_logo":{"enabled":true,"color":[98,228,190],"brightness":170}
                 }),
-                "GetDriverHealthJSON" => json!({"available":true,"driver":"uwcc-rs"}),
+                "GetDriverHealthJSON" => json!({
+                    "healthy":true,
+                    "platformBackend":"uwcc",
+                    "kernel":"6.18.0-arch1-1",
+                    "deadman_status":"supported"
+                }),
                 "GetSystemInfoJSON" => json!({
                     "boardName":"YAOSHI Series-X6AR55xY",
-                    "CPU":"Intel Core Ultra 9 275HX",
-                    "dGPU":"GeForce RTX 5080 Laptop GPU"
+                    "cpuModel":"Intel Core Ultra 9 275HX",
+                    "iGpuModel":"Intel Graphics (Arrow Lake)",
+                    "dGpuModel":"NVIDIA GeForce RTX 5080 Laptop GPU",
+                    "platformBackend":"uwcc"
                 }),
-                "GetDiagnosticsJSON" => json!({"lifecycle":"running","contract":"M16"}),
+                "GetDiagnosticsJSON" => json!({
+                    "lifecycle":"Running",
+                    "contract_version":{"major":1,"minor":0,"patch":0},
+                    "thermal_safety":"Normal",
+                    "transition_status":"Converged"
+                }),
                 "GetMuxStateJSON" => {
                     json!({"writable":true,"supportedModes":["mshybrid","dgpu_only","igpu_only"],"bootMode":"mshybrid"})
                 }
@@ -166,6 +182,7 @@ impl Client for Mock {
                 "UccdVersion" => json!("1.2.0 · DEMO"),
                 _ => Value::Null,
             },
+            Call::Text("DeleteCustomProfile" | "DeleteCustomFanProfile", ..) => json!(true),
             Call::Session(processes) => {
                 let mut cores = serde_json::Map::new();
                 for id in 0..24usize {
