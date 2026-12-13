@@ -763,25 +763,39 @@ impl SessionState {
     }
 }
 
+const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
+const MAX_HEALTH_POLL_MS: u64 = 3_600_000;
+
+fn parse_rpc_timeout_duration(raw: Option<&str>) -> Duration {
+    if let Some(raw) = raw {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return Duration::from_millis(ms.clamp(50, MAX_RPC_TIMEOUT_MS));
+        }
+    }
+    Duration::from_secs(12)
+}
+
 fn rpc_timeout_duration() -> Duration {
     static CACHED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
-        if let Ok(raw) = std::env::var("UCC_DBUS_TIMEOUT_MS") {
-            if let Ok(ms) = raw.trim().parse::<u64>() {
-                return Duration::from_millis(ms.max(50));
-            }
-        }
-        Duration::from_secs(12)
+        parse_rpc_timeout_duration(std::env::var("UCC_DBUS_TIMEOUT_MS").ok().as_deref())
     })
 }
 
 fn parse_write_rpc_timeout_duration(raw: Option<&str>) -> Duration {
     if let Some(raw) = raw {
         if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.max(50));
+            return Duration::from_millis(ms.clamp(50, MAX_RPC_TIMEOUT_MS));
         }
     }
     Duration::from_secs(45)
+}
+
+fn parse_health_poll_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms >= 50)
+        .map(|ms| ms.min(MAX_HEALTH_POLL_MS))
+        .unwrap_or(10_000)
 }
 
 fn write_rpc_timeout_duration() -> Duration {
@@ -1883,11 +1897,7 @@ async fn main() {
         state.schedule_refresh_check(&comp_tx);
     }
 
-    let health_poll_ms = std::env::var("UCC_HEALTH_POLL_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&ms| ms >= 50)
-        .unwrap_or(10_000);
+    let health_poll_ms = parse_health_poll_ms(std::env::var("UCC_HEALTH_POLL_MS").ok().as_deref());
     let mut health_tick = tokio::time::interval(Duration::from_millis(health_poll_ms));
     health_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut state_tick = tokio::time::interval_at(
@@ -3443,5 +3453,26 @@ mod tests {
             state.last_notified_refresh.is_none(),
             "last_notified_refresh must be cleared when no apply candidates exist"
         );
+    }
+
+    #[test]
+    fn env_timeouts_and_health_poll_are_clamped_to_upper_bounds() {
+        assert_eq!(
+            crate::parse_rpc_timeout_duration(Some(&u64::MAX.to_string())),
+            Duration::from_millis(crate::MAX_RPC_TIMEOUT_MS)
+        );
+        assert_eq!(
+            crate::parse_rpc_timeout_duration(Some("1")),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            parse_write_rpc_timeout_duration(Some(&u64::MAX.to_string())),
+            Duration::from_millis(crate::MAX_RPC_TIMEOUT_MS)
+        );
+        assert_eq!(
+            crate::parse_health_poll_ms(Some(&u64::MAX.to_string())),
+            crate::MAX_HEALTH_POLL_MS
+        );
+        assert_eq!(crate::parse_health_poll_ms(Some("10")), 10_000);
     }
 }

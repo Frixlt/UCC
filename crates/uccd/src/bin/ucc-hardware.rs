@@ -14,12 +14,17 @@ use ucc_config::ConfigManager;
 use ucc_hardware::{DmiInfo, PlatformError, RealSysfs, Sysfs};
 use uccd::{select_platform_backend, ENV_PLATFORM_BACKEND};
 
+fn write_stderr_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
 fn write_stdout_line(line: &str) {
     use std::io::Write;
     let mut stdout = std::io::stdout().lock();
     if let Err(err) = writeln!(stdout, "{line}") {
         if err.kind() != std::io::ErrorKind::BrokenPipe {
-            eprintln!("ucc-hardware: failed writing to stdout: {err}");
+            write_stderr_line(&format!("ucc-hardware: failed writing to stdout: {err}"));
         }
     }
 }
@@ -27,7 +32,7 @@ fn write_stdout_line(line: &str) {
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 2 || (args[1] != "--audit" && args[1] != "--fan-auto") {
-        eprintln!("Usage: ucc-hardware --audit | --fan-auto");
+        write_stderr_line("Usage: ucc-hardware --audit | --fan-auto");
         return 2;
     }
 
@@ -58,21 +63,25 @@ fn run() -> i32 {
         match backend.set_pwup(false, 0) {
             Ok(()) | Err(PlatformError::Unsupported(_)) => {}
             Err(err) => {
-                eprintln!("ucc-hardware: failed to disable PWUP during --fan-auto: {err}");
+                write_stderr_line(&format!(
+                    "ucc-hardware: failed to disable PWUP during --fan-auto: {err}"
+                ));
                 ok = false;
             }
         }
         match backend.set_mode_enable(false) {
             Ok(()) | Err(PlatformError::Unsupported(_)) => {}
             Err(err) => {
-                eprintln!(
+                write_stderr_line(&format!(
                     "ucc-hardware: failed to disable EC mode-enable (0x0741 BIT(0)) during --fan-auto: {err}"
-                );
+                ));
                 ok = false;
             }
         }
         if let Err(err) = backend.set_fans_auto() {
-            eprintln!("ucc-hardware: failed to restore firmware fan auto control: {err}");
+            write_stderr_line(&format!(
+                "ucc-hardware: failed to restore firmware fan auto control: {err}"
+            ));
             ok = false;
         }
         write_stdout_line(&format!(

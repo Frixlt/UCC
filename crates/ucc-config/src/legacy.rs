@@ -167,15 +167,23 @@ impl SettingsManager {
             Some(serde_json::Value::Array(arr)) => {
                 for v in arr {
                     let obj = v.as_object()?;
-                    let id = obj
-                        .get("id")
-                        .and_then(|id| id.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())?;
+                    let raw_id = obj.get("id").and_then(|id| id.as_str())?;
+                    let id = raw_id.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
                     validate_legacy_fan_profile_pump_safety(id, v, 0).ok()?;
+                    let serialized = if raw_id != id {
+                        let mut normalized = obj.clone();
+                        normalized
+                            .insert("id".to_string(), serde_json::Value::String(id.to_string()));
+                        serde_json::Value::Object(normalized).to_string()
+                    } else {
+                        v.to_string()
+                    };
                     settings
                         .custom_fan_profiles
-                        .insert(id.to_string(), v.to_string());
+                        .insert(id.to_string(), serialized);
                 }
             }
             Some(_) => return None,

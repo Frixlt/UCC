@@ -1034,21 +1034,69 @@ impl UccdFacade {
             })
     }
 
-    /// Returns the effective `profile_id` of any currently active (non-expired) `TempProfile`
-    /// lease, or `None` if no temporary-profile lease is active (`#55`).
+    /// Returns the effective `(profile_id, priority)` of any currently active (non-expired)
+    /// `TempProfile` lease, or `None` if no temporary-profile lease is active (`R16-R3-01`).
     #[must_use]
-    pub fn active_temp_profile_lease_target(&self) -> Option<String> {
+    pub fn active_temp_profile_lease_target_with_priority(
+        &self,
+    ) -> Option<(String, ucc_contracts::LeasePriority)> {
         let now_ns = self.clock.awake_now().as_nanos();
         let now_boot = self.clock.boot_now();
         self.lease_manager
             .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
             .and_then(|h| {
-                h.payload
+                let target = h
+                    .payload
                     .get("profile_id")
                     .and_then(serde_json::Value::as_str)
                     .filter(|s| !s.trim().is_empty())
-                    .map(ToOwned::to_owned)
+                    .map(ToOwned::to_owned)?;
+                Some((target, h.priority))
             })
+    }
+
+    /// Returns `true` if any active (non-expired) `LeasePriority::Safety` `TempProfile` lease
+    /// targets `profile_id` or `profile_name` (trimmed, ASCII case-insensitive) (`R16-R3-01`).
+    #[must_use]
+    pub fn has_active_safety_temp_profile_lease_for(
+        &self,
+        profile_id: &str,
+        profile_name: Option<&str>,
+    ) -> bool {
+        let target_id = Some(profile_id.trim()).filter(|s| !s.is_empty());
+        let target_name = profile_name.map(str::trim).filter(|s| !s.is_empty());
+        if target_id.is_none() && target_name.is_none() {
+            return false;
+        }
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        self.lease_manager
+            .active_leases_dual(now_ns, now_boot)
+            .1
+            .into_iter()
+            .any(|h| {
+                if h.resource != LeaseResource::TempProfile
+                    || h.priority != ucc_contracts::LeasePriority::Safety
+                {
+                    return false;
+                }
+                h.payload
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|raw| {
+                        target_id.is_some_and(|id| raw.eq_ignore_ascii_case(id))
+                            || target_name.is_some_and(|n| raw.eq_ignore_ascii_case(n))
+                    })
+            })
+    }
+
+    /// Returns the effective `profile_id` of any currently active (non-expired) `TempProfile`
+    /// lease, or `None` if no temporary-profile lease is active (`#55`).
+    #[must_use]
+    pub fn active_temp_profile_lease_target(&self) -> Option<String> {
+        self.active_temp_profile_lease_target_with_priority()
+            .map(|(target, _)| target)
     }
 
     /// Expires due leases and computes the target profile ID if `StateStore` differs from the
@@ -1111,6 +1159,13 @@ impl UccdFacade {
             }
             let base_id = base_profile_id_fn();
             return Some((lease_target, base_id));
+        }
+        if !lease_expired_cleanup
+            && converged_without_reapply
+            && !snap.desired.base_profile_id.is_empty()
+            && *cur == snap.desired.base_profile_id
+        {
+            return None;
         }
         let base_id = base_profile_id_fn();
         if !lease_expired_cleanup

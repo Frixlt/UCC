@@ -564,7 +564,8 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
             let had_hw_mutation = prev_mutated
                 || matches!(
                     rec.entry.state,
-                    ucc_contracts::WriteState::ConfirmedApplied
+                    ucc_contracts::WriteState::Dispatched
+                        | ucc_contracts::WriteState::ConfirmedApplied
                         | ucc_contracts::WriteState::OutcomeUnknown
                 );
             ops.insert(rec.entry.op_id.0, (rec.entry, had_hw_mutation));
@@ -1155,18 +1156,27 @@ where
     };
     #[cfg(not(unix))]
     let (status, interrupted_code) = {
+        let (ctrl_c_tx, mut ctrl_c_rx) = tokio::sync::oneshot::channel::<()>();
+        let ctrl_c_task = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                let _ = ctrl_c_tx.send(());
+            } else {
+                std::future::pending::<()>().await;
+            }
+        });
         let mut keepalive = tokio::time::interval(CliClient::SESSION_LEASE_KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Consume the immediate first tick so the first keepalive fires after 120s.
         keepalive.tick().await;
         let mut keepalive_active = active_client.is_some();
-        loop {
+        let result = loop {
             tokio::select! {
-                res = child.wait() => break (res, None),
-                _ = tokio::signal::ctrl_c() => {
+                biased;
+                _ = &mut ctrl_c_rx => {
                     let _ = child.start_kill();
                     break (child.wait().await, Some(130));
                 }
+                res = child.wait() => break (res, None),
                 _ = keepalive.tick(), if keepalive_active => {
                     if let Some((client, _, profile_id)) = active_client.as_ref() {
                         if let Err(err) = client.keepalive_session_lease().await {
@@ -1180,7 +1190,9 @@ where
                     }
                 }
             }
-        }
+        };
+        ctrl_c_task.abort();
+        result
     };
 
     let mut restore_failure: Option<(i32, String)> = None;
@@ -1438,6 +1450,30 @@ mod tests {
             JournalCheckOutcome::Torn(_)
         ));
         let _ = std::fs::remove_file(&p_dag);
+
+        // R8-R7-01: Dispatched -> Superseded without compensation must be treated as Torn.
+        let p_disp = tmp_dir.join("tx_journal_dispatched_superseded.jsonl");
+        let content_disp = format!(
+            "{}\n{}\n",
+            make_line(
+                9,
+                b1,
+                "11111111111111111111111111111111",
+                ucc_contracts::WriteState::Dispatched
+            ),
+            make_line(
+                9,
+                b1,
+                "11111111111111111111111111111111",
+                ucc_contracts::WriteState::Superseded
+            ),
+        );
+        std::fs::write(&p_disp, content_disp).unwrap();
+        assert!(matches!(
+            inspect_journal_paths(std::slice::from_ref(&p_disp)),
+            JournalCheckOutcome::Torn(_)
+        ));
+        let _ = std::fs::remove_file(&p_disp);
         let _ = std::fs::remove_dir(&tmp_dir);
 
         let mut tampered = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();

@@ -1862,12 +1862,19 @@ async fn main() {
                                 }
                             }
                         },
-                        WriteRpcOutcome::ToggleFanAuto { res, .. } => match res {
+                        WriteRpcOutcome::ToggleFanAuto {
+                            target_fan_auto,
+                            res,
+                        } => match res {
                             None => break,
                             Some(Ok(true)) => {
                                 info!(
                                     "ToggleFanAuto completed after newer snapshot; refreshing from daemon"
                                 );
+                                if snapshot_cache.has_temp_fan_curves_unsupported {
+                                    fan_auto = target_fan_auto;
+                                    update_fan_auto(&handle, fan_auto).await;
+                                }
                                 refresh_from_proxy!();
                             }
                             Some(Ok(false)) => {

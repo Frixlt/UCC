@@ -268,6 +268,8 @@ void MainWindow::updateMonitoringActivity()
   const int index = m_tabs->currentIndex();
   const int fanIndex = m_fanControlTab ? m_tabs->indexOf(m_fanControlTab) : -1;
   m_systemMonitor->setMonitoringActive(visible && (index == 0 || index == fanIndex));
+  if (m_dashboardTab)
+    m_dashboardTab->setActive(visible && index == 0);
   if (m_monitorTab)
     m_monitorTab->setMonitoringActive(visible && index == m_tabs->indexOf(m_monitorTab));
   if(auto *processes=findChild<SessionProcessesWidget*>()) {
@@ -1424,7 +1426,22 @@ void MainWindow::connectSignals()
     if ( m_initializing || m_profileChanged || m_saveOp.busy ) return;  // defer to init or preserve in-progress edits
     qDebug() << "activeProfileChanged signal received, updating UI";
     const QString activeId = m_profileManager->activeProfileId();
+    if ( m_profileCombo && !activeId.isEmpty() )
+    {
+      const int idx = m_profileCombo->findData( activeId );
+      if ( idx >= 0 )
+      {
+        if ( m_profileCombo->currentIndex() != idx )
+        {
+          m_profileCombo->blockSignals( true );
+          m_profileCombo->setCurrentIndex( idx );
+          m_profileCombo->blockSignals( false );
+        }
+        m_selectedProfileIndex = idx;
+      }
+    }
     loadProfileDetails( activeId );
+    updateButtonStates();
     if ( !activeId.isEmpty() )
     {
       const QString liveKbId = m_profileManager->activeKeyboardProfileId();
@@ -1479,7 +1496,8 @@ void MainWindow::connectSignals()
           updateFanEditorFromProfile( liveFpId );
       }
     }
-    if ( m_currentFanProfile.isEmpty()
+    if ( !isFanMutationBusy() && !m_fanApplyOp.busy
+         && m_currentFanProfile.isEmpty()
          && m_fanControlTab
          && m_fanControlTab->fanProfileCombo()
          && m_fanControlTab->fanProfileCombo()->count() > 0 )
@@ -1659,6 +1677,8 @@ void MainWindow::connectSignals()
   connect( m_profileFanProfileCombo, QOverload< int >::of( &QComboBox::currentIndexChanged ),
            this, [this](int index) {
              markChanged();
+             if ( isFanMutationBusy() || m_fanApplyOp.busy )
+               return;
              const QString fpId = m_profileFanProfileCombo->itemData(index).toString();
              // Update fan profile tab to match profile tab selection when visible in current filter
              m_fanControlTab->fanProfileCombo()->blockSignals(true);
@@ -1677,11 +1697,6 @@ void MainWindow::connectSignals()
 
   connect( m_autoWaterControlCheckBox, &QCheckBox::toggled,
            this, &MainWindow::markChanged );
-  connect( m_autoWaterControlCheckBox, &QCheckBox::toggled,
-           this, [this]( bool autoControl ) {
-             if ( m_fanControlTab )
-               m_fanControlTab->setWaterCoolerAutoControl( autoControl );
-           } );
 
   connect( m_cpuCoresSlider, &QSlider::valueChanged,
            this, [this]() { markChanged(); } );
@@ -1741,6 +1756,9 @@ void MainWindow::connectSignals()
              markChanged();
              // Keep the keyboard tab combo in sync by profile ID (not raw index),
              // without applying to hardware until the profile is saved/applied.
+             // Do not clobber the active keyboard selection while edits are dirty or in flight.
+             if ( m_keyboardProfileDirty || m_keyboardMutationOp.busy )
+               return;
              const QString selectedId = m_profileKeyboardProfileCombo->itemData(index).toString();
              if (!selectedId.isEmpty())
                selectComboByData(m_keyboardProfileCombo, selectedId);
@@ -2497,6 +2515,9 @@ void MainWindow::onAllProfilesChanged()
 {
   const QString prevId = m_profileCombo ? m_profileCombo->currentData().toString() : QString();
   const bool keepUnsavedEdits = ( m_saveOp.busy || m_profileChanged ) && !prevId.isEmpty();
+  const QString prevEditText = ( keepUnsavedEdits && m_profileCombo && m_profileCombo->lineEdit() )
+    ? m_profileCombo->lineEdit()->text()
+    : QString();
 
   // Block combo signals to prevent cascading loadProfileDetails calls
   // while we repopulate the list.
@@ -2522,6 +2543,12 @@ void MainWindow::onAllProfilesChanged()
   if ( targetIdx < 0 && m_profileCombo->count() > 0 )
     targetIdx = 0;
   m_profileCombo->setCurrentIndex( targetIdx );
+  if ( keepUnsavedEdits && targetIdx >= 0
+       && m_profileCombo->itemData( targetIdx ).toString() == prevId
+       && !prevEditText.isEmpty() && m_profileCombo->isEditable() )
+  {
+    m_profileCombo->setEditText( prevEditText );
+  }
   m_profileCombo->blockSignals( false );
   m_selectedProfileIndex = targetIdx;
 
@@ -2761,6 +2788,9 @@ void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfile
 
 void MainWindow::updateFanEditorFromProfile( const QString &fanProfileId )
 {
+  if ( isFanMutationBusy() || m_fanApplyOp.busy )
+    return;
+
   const bool selectedInTab = m_fanControlTab
       && selectComboByData( m_fanControlTab->fanProfileCombo(), fanProfileId );
   if ( !m_profileChanged && !m_saveOp.busy
@@ -2810,6 +2840,27 @@ void MainWindow::onCpuMaxTempChanged( int value )
 
 void MainWindow::loadProfileDetails( const QString &profileId )
 {
+  if ( profileId.isEmpty() )
+  {
+    ++m_profileLoadGen;
+    m_profileChanged = false;
+    m_currentLoadedProfile.clear();
+    updateButtonStates();
+    return;
+  }
+
+  // Validate profile existence before mutating m_currentLoadedProfile/m_profileChanged
+  // so unknown or temporary profile IDs never desynchronize state from the rendered form.
+  if ( !m_profileManager )
+  {
+    return;
+  }
+  const auto objOpt = m_profileManager->profileObjectById( profileId );
+  if ( !objOpt )
+  {
+    return;
+  }
+
   // Increment generation counter so stale async replies from earlier clicks are discarded
   const quint64 loadGen = ++m_profileLoadGen;
 
@@ -2817,19 +2868,6 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   m_profileChanged = false;
   m_currentLoadedProfile = profileId;
   updateButtonStates();
-
-
-  if ( profileId.isEmpty() )
-  {
-    return;
-  }
-
-  // Get the profile object from ProfileManager using the profile ID
-  const auto objOpt = m_profileManager->profileObjectById( profileId );
-  if ( !objOpt )
-  {
-    return;
-  }
 
   const QJsonObject &obj = *objOpt;
   const bool isActiveProfile = ( profileId == m_profileManager->activeProfileId() );
@@ -2840,9 +2878,14 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     const quint64 wcAutoGen = ++m_wcAutoControlReadGen;
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
       [this, loadGen, wcAutoGen]( std::optional< QVariant > value ) {
-        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value )
+        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value
+             || !m_profileManager || m_currentLoadedProfile != m_profileManager->activeProfileId() )
           return;
-        const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
+        const auto runtimeObj = QJsonDocument::fromJson( value->toString().toUtf8() ).object();
+        const QString runtimeId = runtimeObj["id"].toString();
+        if ( !runtimeId.isEmpty() && runtimeId != m_currentLoadedProfile )
+          return;
+        const auto runtimeFan = runtimeObj["fan"].toObject();
         if ( runtimeFan.contains( "autoControlWC" ) )
         {
           const bool autoControl = runtimeFan["autoControlWC"].toBool( true );
@@ -2928,9 +2971,8 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   const bool defaultAutoControl = cachedAutoControlWC.value_or( true );
   if ( m_autoWaterControlCheckBox )
     m_autoWaterControlCheckBox->setChecked( defaultAutoControl );
-  if ( m_fanControlTab )
-    m_fanControlTab->setWaterCoolerAutoControl( defaultAutoControl );
 
+  const bool fanTabBusy = isFanMutationBusy() || m_fanApplyOp.busy;
   if ( obj.contains( "fan" ) && obj["fan"].isObject() )
   {
     QJsonObject fanObj = obj["fan"].toObject();
@@ -2943,11 +2985,14 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       if ( idx >= 0 )
       {
         m_profileFanProfileCombo->setCurrentIndex( idx );
-        const int tabIdx = m_fanControlTab->fanProfileCombo()->findData( fanProfileRef );
-        if ( tabIdx >= 0 )
+        if ( !fanTabBusy )
         {
-          m_fanControlTab->fanProfileCombo()->setCurrentIndex( tabIdx );
-          loadedFanProfile = m_profileFanProfileCombo->itemData( idx ).toString();
+          const int tabIdx = m_fanControlTab->fanProfileCombo()->findData( fanProfileRef );
+          if ( tabIdx >= 0 )
+          {
+            m_fanControlTab->fanProfileCombo()->setCurrentIndex( tabIdx );
+            loadedFanProfile = m_profileFanProfileCombo->itemData( idx ).toString();
+          }
         }
       }
       else
@@ -2967,38 +3012,50 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     const bool autoControl = cachedAutoControlWC.value_or(
       fanObj.contains( "autoControlWC" ) ? fanObj["autoControlWC"].toBool( true ) : true );
     m_autoWaterControlCheckBox->setChecked( autoControl );
-    if ( m_fanControlTab )
-      m_fanControlTab->setWaterCoolerAutoControl( autoControl );
 
-    // Apply profile value immediately, then refresh runtime water-cooler enable state asynchronously
+    // Track the loaded profile's enableWaterCooler value separately so viewing an inactive profile
+    // never mutates live water-cooler controls or gets clobbered by live daemon state.
     const bool profileWcEnable = fanObj["enableWaterCooler"].toBool( true );
-    if ( !( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() ) )
+    m_loadedProfileWaterCoolerEnabled = profileWcEnable;
+    const bool isActiveProfile = !m_profileManager || m_profileManager->activeProfileId().isEmpty()
+                                 || profileId == m_profileManager->activeProfileId();
+    if ( isActiveProfile )
     {
-      if ( m_fanControlTab )
-        m_fanControlTab->setWaterCoolerEnabled( profileWcEnable );
-      if ( m_dashboardTab )
-        m_dashboardTab->setWaterCoolerEnabled( profileWcEnable );
-    }
-    if ( m_waterCoolerSupported && m_UccdClient && m_UccdClient->isConnected() )
-    {
-      const quint64 wcGen = ++m_wcEnableReadGen;
-      readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {},
-        [this, loadGen, wcGen]( std::optional< QVariant > value ) {
-          if ( m_closing || loadGen != m_profileLoadGen || wcGen != m_wcEnableReadGen || !value )
-            return;
-          if ( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() )
-            return;
-          const bool wcEnable = value->toBool();
-          if ( m_fanControlTab )
-            m_fanControlTab->setWaterCoolerEnabled( wcEnable );
-          if ( m_dashboardTab )
-            m_dashboardTab->setWaterCoolerEnabled( wcEnable );
-        } );
+      if ( !( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() ) )
+      {
+        if ( m_fanControlTab )
+          m_fanControlTab->setWaterCoolerEnabled( profileWcEnable );
+        if ( m_dashboardTab )
+          m_dashboardTab->setWaterCoolerEnabled( profileWcEnable );
+      }
+      if ( m_waterCoolerSupported && m_UccdClient && m_UccdClient->isConnected() )
+      {
+        const quint64 wcGen = ++m_wcEnableReadGen;
+        readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {},
+          [this, loadGen, wcGen, profileId]( std::optional< QVariant > value ) {
+            if ( m_closing || loadGen != m_profileLoadGen || wcGen != m_wcEnableReadGen || !value )
+              return;
+            if ( m_profileManager && !m_profileManager->activeProfileId().isEmpty()
+                 && profileId != m_profileManager->activeProfileId() )
+              return;
+            if ( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() )
+              return;
+            const bool wcEnable = value->toBool();
+            m_loadedProfileWaterCoolerEnabled = wcEnable;
+            if ( m_fanControlTab )
+              m_fanControlTab->setWaterCoolerEnabled( wcEnable );
+            if ( m_dashboardTab )
+              m_dashboardTab->setWaterCoolerEnabled( wcEnable );
+          } );
+      }
     }
   }
   else
   {
-    if ( !( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() ) )
+    m_loadedProfileWaterCoolerEnabled = true;
+    const bool isActiveProfile = !m_profileManager || m_profileManager->activeProfileId().isEmpty()
+                                 || profileId == m_profileManager->activeProfileId();
+    if ( isActiveProfile && !( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() ) )
     {
       if ( m_fanControlTab )
         m_fanControlTab->setWaterCoolerEnabled( true );
@@ -3009,8 +3066,6 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     {
       if ( m_autoWaterControlCheckBox )
         m_autoWaterControlCheckBox->setChecked( *cachedAutoControlWC );
-      if ( m_fanControlTab )
-        m_fanControlTab->setWaterCoolerAutoControl( *cachedAutoControlWC );
     }
   }
 
@@ -3033,6 +3088,10 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
     m_maxFrequencySlider->setValue( m_cpuMaxFreqKHz );
   }
+  if ( m_governorCombo && m_governorCombo->count() > 0 )
+    m_governorCombo->setCurrentIndex( 0 );
+  if ( m_eppCombo && m_eppCombo->count() > 0 )
+    m_eppCombo->setCurrentIndex( 0 );
 
   if ( obj.contains( "cpu" ) && obj["cpu"].isObject() )
   {
@@ -3231,7 +3290,9 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     m_ctgpValueLabel->setText( QString::number( m_ctgpSlider->value() ) + " W" );
   }
 
-  // Load Keyboard settings - check for embedded keyboard profile name
+  // Load Keyboard settings - reset to default before checking embedded keyboard profile name
+  if ( m_profileKeyboardProfileCombo && m_profileKeyboardProfileCombo->count() > 0 )
+    m_profileKeyboardProfileCombo->setCurrentIndex( 0 );
   if ( obj.contains( "selectedKeyboardProfile" ) )
   {
     const QString keyboardProfileId = obj["selectedKeyboardProfile"].toString();
@@ -3239,7 +3300,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     if ( idx >= 0 )
     {
       m_profileKeyboardProfileCombo->setCurrentIndex( idx );
-      if ( m_keyboardProfileCombo )
+      if ( m_keyboardProfileCombo && !m_keyboardProfileDirty && !m_keyboardMutationOp.busy )
       {
         const int kbIdx = m_keyboardProfileCombo->findData( keyboardProfileId );
         if ( kbIdx >= 0 )
@@ -3315,8 +3376,10 @@ void MainWindow::loadProfileDetails( const QString &profileId )
 
   } // QSignalBlockers release here
 
-  // Set initial auto control state for water cooler
-  if ( m_fanControlTab && m_autoWaterControlCheckBox )
+  // Set initial auto control state for water cooler only when viewing the active profile
+  const bool isActiveForLiveWc = !m_profileManager || m_profileManager->activeProfileId().isEmpty()
+                                 || profileId == m_profileManager->activeProfileId();
+  if ( isActiveForLiveWc && m_fanControlTab && m_autoWaterControlCheckBox )
     m_fanControlTab->setWaterCoolerAutoControl( m_autoWaterControlCheckBox->isChecked() );
 
   // Trigger label updates by calling the slots directly
@@ -3331,14 +3394,17 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   // Trigger fan profile change if one was loaded (loads fan curve data for display only).
   // If the system profile's fan profile was filtered out (e.g., air-only profile in Watercool mode),
   // fall back to the active FanControlTab combo entry so editors stay in sync after reloadFanProfiles(false).
-  if ( loadedFanProfile.isEmpty() && m_fanControlTab && m_fanControlTab->fanProfileCombo() &&
-       m_fanControlTab->fanProfileCombo()->count() > 0 )
+  if ( !isFanMutationBusy() && !m_fanApplyOp.busy )
   {
-    loadedFanProfile = m_fanControlTab->fanProfileCombo()->currentData().toString();
-  }
-  if ( !loadedFanProfile.isEmpty() )
-  {
-    onFanProfileChanged( loadedFanProfile );
+    if ( loadedFanProfile.isEmpty() && m_fanControlTab && m_fanControlTab->fanProfileCombo() &&
+         m_fanControlTab->fanProfileCombo()->count() > 0 )
+    {
+      loadedFanProfile = m_fanControlTab->fanProfileCombo()->currentData().toString();
+    }
+    if ( !loadedFanProfile.isEmpty() )
+    {
+      onFanProfileChanged( loadedFanProfile );
+    }
   }
 
   // Load keyboard profile for display only - must NOT write to hardware.
@@ -3493,9 +3559,14 @@ void MainWindow::applyWaterCoolerSupported( bool supported )
     const quint64 wcAutoGen = ++m_wcAutoControlReadGen;
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
       [this, loadGen, wcAutoGen]( std::optional< QVariant > value ) {
-        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value )
+        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value
+             || !m_profileManager || m_currentLoadedProfile != m_profileManager->activeProfileId() )
           return;
-        const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
+        const auto runtimeObj = QJsonDocument::fromJson( value->toString().toUtf8() ).object();
+        const QString runtimeId = runtimeObj["id"].toString();
+        if ( !runtimeId.isEmpty() && runtimeId != m_currentLoadedProfile )
+          return;
+        const auto runtimeFan = runtimeObj["fan"].toObject();
         if ( runtimeFan.contains( "autoControlWC" ) )
         {
           const bool autoControl = runtimeFan["autoControlWC"].toBool( true );
@@ -4077,7 +4148,11 @@ QString MainWindow::buildProfileJSON() const
   fanObj["fanProfile"]       = fanProfileId;
   fanObj["sameSpeed"]        = m_sameFanSpeedCheckBox   ? m_sameFanSpeedCheckBox->isChecked()   : true;
   fanObj["autoControlWC"]    = m_autoWaterControlCheckBox ? m_autoWaterControlCheckBox->isChecked() : true;
-  fanObj["enableWaterCooler"] = m_fanControlTab          ? m_fanControlTab->isWaterCoolerEnabled() : true;
+  const bool isActiveForWc = !m_profileManager || m_profileManager->activeProfileId().isEmpty()
+                             || m_currentLoadedProfile == m_profileManager->activeProfileId();
+  fanObj["enableWaterCooler"] = ( isActiveForWc && m_fanControlTab )
+                                  ? m_fanControlTab->isWaterCoolerEnabled()
+                                  : m_loadedProfileWaterCoolerEnabled;
   profileObj["fan"] = fanObj;
 
   // CPU
@@ -4099,14 +4174,25 @@ QString MainWindow::buildProfileJSON() const
   cpuObj["energyPerformancePreference"] = selectedEpp.isEmpty()
                                             ? existingCpu.value( "energyPerformancePreference" ).toString()
                                             : selectedEpp;
-  const int cpuMinFreqKHz = std::min( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
-  const int cpuMaxFreqKHz = std::max( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
-  const int scalingMinFreq = std::clamp( m_minFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz );
-  const int scalingMaxFreq = std::max(
-      scalingMinFreq,
-      std::clamp( m_maxFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz ) );
-  cpuObj["scalingMinFrequency"]         = scalingMinFreq;
-  cpuObj["scalingMaxFrequency"]         = scalingMaxFreq;
+  if ( !m_cpuFreqLimitsLoaded
+       && ( existingCpu.contains( "scalingMinFrequency" ) || existingCpu.contains( "scalingMaxFrequency" ) ) )
+  {
+    if ( existingCpu.contains( "scalingMinFrequency" ) )
+      cpuObj["scalingMinFrequency"] = existingCpu.value( "scalingMinFrequency" );
+    if ( existingCpu.contains( "scalingMaxFrequency" ) )
+      cpuObj["scalingMaxFrequency"] = existingCpu.value( "scalingMaxFrequency" );
+  }
+  else
+  {
+    const int cpuMinFreqKHz = std::min( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
+    const int cpuMaxFreqKHz = std::max( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
+    const int scalingMinFreq = std::clamp( m_minFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz );
+    const int scalingMaxFreq = std::max(
+        scalingMinFreq,
+        std::clamp( m_maxFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz ) );
+    cpuObj["scalingMinFrequency"]         = scalingMinFreq;
+    cpuObj["scalingMaxFrequency"]         = scalingMaxFreq;
+  }
   if ( m_hwpDynamicBoostCheckBox && m_hwpDynamicBoostSupported )
   {
     cpuObj["hwpDynamicBoost"]           = m_hwpDynamicBoostCheckBox->isChecked();
@@ -4140,6 +4226,12 @@ QString MainWindow::buildProfileJSON() const
   const std::size_t supportedTdpCount = std::min< std::size_t >( hardwareLimits.size(), 3 );
   if ( supportedTdpCount > 0 )
   {
+    std::vector< int > effMax( supportedTdpCount, 500 );
+    for ( std::size_t i = supportedTdpCount; i-- > 0; )
+    {
+      const int hwMax = std::clamp( hardwareLimits[i], 1, 500 );
+      effMax[i] = ( i + 1 < supportedTdpCount ) ? std::min( hwMax, effMax[i + 1] ) : hwMax;
+    }
     QJsonArray tdpArray;
     int prevTdp = 0;
     for ( std::size_t i = 0; i < supportedTdpCount; ++i )
@@ -4149,11 +4241,10 @@ QString MainWindow::buildProfileJSON() const
       const int rawVal = tdpSliders[i]->value();
       if ( rawVal <= 0 )
         break;
-      const int hwMax = std::clamp( hardwareLimits[i], 1, 500 );
-      int clamped = std::clamp( rawVal, 1, hwMax );
+      int clamped = std::clamp( rawVal, 1, effMax[i] );
       if ( prevTdp > 0 && clamped < prevTdp )
         clamped = prevTdp;
-      clamped = std::clamp( clamped, 1, 500 );
+      clamped = std::clamp( clamped, 1, effMax[i] );
       tdpArray.append( clamped );
       prevTdp = clamped;
     }
@@ -4229,6 +4320,11 @@ void MainWindow::onApplyClicked()
     return;
 
   const QString appliedName = m_profileCombo->currentText();
+  const bool isActiveForWc = !m_profileManager || m_profileManager->activeProfileId().isEmpty()
+                             || m_currentLoadedProfile == m_profileManager->activeProfileId();
+  const bool targetWcEnable = ( isActiveForWc && m_fanControlTab )
+                                ? m_fanControlTab->isWaterCoolerEnabled()
+                                : m_loadedProfileWaterCoolerEnabled;
   const QString profileJSON = buildProfileJSON();
   if ( m_applyButton )
     m_applyButton->setEnabled( false );
@@ -4238,7 +4334,7 @@ void MainWindow::onApplyClicked()
   m_pendingApplyWatcher = m_profileManager->getClient()->applyProfileAsync(
     profileJSON.toStdString(),
     this,
-    [this, appliedName, applyGen]( bool ok, const QString &err ) {
+    [this, appliedName, applyGen, targetWcEnable]( bool ok, const QString &err ) {
       if ( m_closing || !m_applyOp.isCurrent( applyGen ) )
         return;
       m_applyOp.finish( applyGen );
@@ -4273,8 +4369,8 @@ void MainWindow::onApplyClicked()
 
       // Only re-send water cooler enable state if the target state differs from the current applied state.
       if ( m_waterCoolerSupported && m_fanControlTab && !m_fanControlTab->isWaterCoolerEnableBusy()
-           && m_fanControlTab->isWaterCoolerEnabled() != m_fanControlTab->lastAppliedWaterCoolerEnabled() )
-        m_fanControlTab->sendWaterCoolerEnable( m_fanControlTab->isWaterCoolerEnabled() );
+           && targetWcEnable != m_fanControlTab->lastAppliedWaterCoolerEnabled() )
+        m_fanControlTab->sendWaterCoolerEnable( targetWcEnable );
 
       statusBar()->showMessage( QStringLiteral( "Profile applied: " ) + appliedName );
     } );
@@ -4535,6 +4631,13 @@ void MainWindow::onProfileComboRenamed()
   }
   obj["name"] = newName;
 
+  {
+    const QSignalBlocker blocker( m_profileCombo );
+    m_profileCombo->setEditText( newName );
+    if ( auto *le = m_profileCombo->lineEdit() )
+      le->setModified( false );
+  }
+
   const quint64 saveGen = m_saveOp.begin();
   updateButtonStates();
 
@@ -4553,8 +4656,13 @@ void MainWindow::onProfileComboRenamed()
       }
       if ( m_profileCombo ) {
         int newIdx = m_profileCombo->findData( profileId );
-        if ( newIdx != -1 && m_profileCombo->currentData().toString() == profileId )
+        if ( newIdx != -1 && m_profileCombo->currentData().toString() == profileId ) {
+          const QSignalBlocker blocker( m_profileCombo );
           m_profileCombo->setCurrentIndex( newIdx );
+          m_profileCombo->setEditText( newName );
+          if ( auto *le = m_profileCombo->lineEdit() )
+            le->setModified( false );
+        }
       }
       statusBar()->showMessage( QString("Profile renamed from '%1' to '%2'").arg( oldName, newName ) );
     } );
@@ -4835,8 +4943,10 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
 
 void MainWindow::reloadFanProfiles( bool notifyCurrent )
 {
+  const bool fanTabBusy = isFanMutationBusy() || m_fanApplyOp.busy;
   // Delegate to FanControlTab which owns the fan-control combo and builtin list
-  m_fanControlTab->reloadFanProfiles();
+  if ( !fanTabBusy )
+    m_fanControlTab->reloadFanProfiles();
 
   // Populate the Profiles page combo with ALL built-in + custom fan profiles regardless of Watercool filter
   if ( m_profileFanProfileCombo )
@@ -4871,7 +4981,7 @@ void MainWindow::reloadFanProfiles( bool notifyCurrent )
   }
 
   // Trigger change handler to update editors/buttons
-  if ( notifyCurrent )
+  if ( notifyCurrent && !fanTabBusy )
   {
     if ( m_fanControlTab->fanProfileCombo() && m_fanControlTab->fanProfileCombo()->count() > 0 )
       onFanProfileChanged( m_fanControlTab->fanProfileCombo()->currentData().toString() );

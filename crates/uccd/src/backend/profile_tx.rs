@@ -468,7 +468,16 @@ impl LiveUccdBackend {
                     ..
                 }
             );
+            let mut active_changed_in_publish = false;
             self.facade.state_store().commit_transition(|st| {
+                if allow_clear_degraded && self.facade.active_temp_profile_lease_target().is_none()
+                {
+                    if st.desired.active_profile_id != committed_profile.id {
+                        active_changed_in_publish = true;
+                    }
+                    st.desired.active_profile_id = committed_profile.id.clone();
+                    st.applied.committed_profile_id = Some(committed_profile.id.clone());
+                }
                 st.applied.mode_reapply_pending = reapply_pending;
                 if reapply_pending {
                     if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
@@ -486,6 +495,25 @@ impl LiveUccdBackend {
                     *st.transition_status = ucc_daemon_core::TransitionStatus::Converged;
                 }
             });
+            if allow_clear_degraded
+                && self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
+                && self.facade.active_temp_profile_lease_target().is_none()
+                && (active_changed_in_publish || tx_committed_active_rev.is_some())
+            {
+                let post_sync_snap = self.facade.state_store().load();
+                if post_sync_snap.desired.active_profile_id == committed_profile.id {
+                    self.facade.event_bus().emit_state(
+                        ucc_contracts::SystemEvent::ProfileApplied {
+                            profile_id: committed_profile.id.clone(),
+                            keyboard_profile_id: String::new(),
+                            fan_profile_id: String::new(),
+                            generation: post_sync_snap
+                                .published_revision
+                                .max(tx_committed_active_rev.unwrap_or(0)),
+                        },
+                    );
+                }
+            }
         }
         if emit_signal {
             self.emit_profile_changed(committed_profile);
@@ -595,29 +623,63 @@ impl LiveUccdBackend {
         // State-map / profile-catalog updates persist in software and update desired base_profile_id
         // without touching hardware; direct non-persisting legacy applies are rejected.
         if !is_lease_apply {
-            if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+            if let Some(del_id) = delete_profile_id {
+                let del_name = self
+                    .read_rw(&self.settings)
+                    .profiles
+                    .get(del_id)
+                    .map(|p| p.name.clone());
+                if self
+                    .facade
+                    .has_active_safety_temp_profile_lease_for(del_id, del_name.as_deref())
+                {
+                    return ApplyOutcome::Failed;
+                }
+            }
+            if let Some((lease_target, lease_priority)) =
+                self.facade.active_temp_profile_lease_target_with_priority()
+            {
+                let is_safety_lease = lease_priority == ucc_contracts::LeasePriority::Safety;
                 let resolved_lease_id = self.resolve_temp_profile_alias(&lease_target);
-                let updating_same_leased_profile =
-                    persist_profile_update.is_some() && committed_profile.id == resolved_lease_id;
-                let deleting_leased_profile = delete_profile_id == Some(resolved_lease_id.as_str());
+                let updating_same_leased_profile = !is_safety_lease
+                    && persist_profile_update.is_some()
+                    && committed_profile.id == resolved_lease_id;
+                let deleting_leased_profile =
+                    !is_safety_lease && delete_profile_id == Some(resolved_lease_id.as_str());
                 if !updating_same_leased_profile && !deleting_leased_profile {
                     if persist_state_updates.is_some()
                         || persist_profile_update.is_some()
                         || delete_profile_id.is_some()
                     {
                         let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                        if let Some(del_id) = delete_profile_id {
+                            let del_name = self
+                                .read_rw(&self.settings)
+                                .profiles
+                                .get(del_id)
+                                .map(|p| p.name.clone());
+                            if self.facade.has_active_safety_temp_profile_lease_for(
+                                del_id,
+                                del_name.as_deref(),
+                            ) {
+                                return ApplyOutcome::Failed;
+                            }
+                        }
                         // R5-R3-03: Re-verify active TempProfile lease under hw_reconcile_lock
                         // before committing the software-only fast-path.
                         let lease_still_defers = self
                             .facade
-                            .active_temp_profile_lease_target()
-                            .is_some_and(|live_lease_target| {
+                            .active_temp_profile_lease_target_with_priority()
+                            .is_some_and(|(live_lease_target, live_priority)| {
+                                let live_is_safety =
+                                    live_priority == ucc_contracts::LeasePriority::Safety;
                                 let live_resolved_id =
                                     self.resolve_temp_profile_alias(&live_lease_target);
-                                let live_updating_same = persist_profile_update.is_some()
+                                let live_updating_same = !live_is_safety
+                                    && persist_profile_update.is_some()
                                     && committed_profile.id == live_resolved_id;
-                                let live_deleting_leased =
-                                    delete_profile_id == Some(live_resolved_id.as_str());
+                                let live_deleting_leased = !live_is_safety
+                                    && delete_profile_id == Some(live_resolved_id.as_str());
                                 !live_updating_same && !live_deleting_leased
                             });
                         if lease_still_defers {
@@ -651,73 +713,98 @@ impl LiveUccdBackend {
                             }
                             let mut stale_err = false;
                             let mut deleted_name: Option<String> = None;
-                            let updated = self.update_settings(|s| {
-                                if let Some(expected) = expected_stored_profile {
-                                    match s.profiles.get(&expected.id) {
-                                        None => return None,
-                                        Some(current) if current != expected => {
-                                            stale_err = true;
+                            let mut updates_base = false;
+                            let updated = self.update_settings_with_commit(
+                                |s| {
+                                    if let Some(expected) = expected_stored_profile {
+                                        match s.profiles.get(&expected.id) {
+                                            None => return None,
+                                            Some(current) if current != expected => {
+                                                stale_err = true;
+                                                return None;
+                                            }
+                                            Some(_) => {}
+                                        }
+                                    }
+                                    if let Some((updated_prof, require_existing)) =
+                                        persist_profile_update
+                                    {
+                                        if super::profile_readback::is_builtin_profile_id(
+                                            &updated_prof.id,
+                                        ) || (require_existing
+                                            && !s.profiles.contains_key(&updated_prof.id))
+                                        {
                                             return None;
                                         }
-                                        Some(_) => {}
+                                        if !s.profiles.contains_key(&updated_prof.id) {
+                                            let custom_count = s
+                                                .profiles
+                                                .keys()
+                                                .filter(|id| {
+                                                    !super::profile_readback::is_builtin_profile_id(
+                                                        id,
+                                                    )
+                                                })
+                                                .count();
+                                            if custom_count >= MAX_CUSTOM_PROFILES {
+                                                return None;
+                                            }
+                                        }
+                                        s.profiles
+                                            .insert(updated_prof.id.clone(), updated_prof.clone());
                                     }
-                                }
-                                if let Some((updated_prof, require_existing)) =
-                                    persist_profile_update
-                                {
-                                    if super::profile_readback::is_builtin_profile_id(
-                                        &updated_prof.id,
-                                    ) || (require_existing
-                                        && !s.profiles.contains_key(&updated_prof.id))
-                                    {
-                                        return None;
-                                    }
-                                    if !s.profiles.contains_key(&updated_prof.id) {
-                                        let custom_count = s
-                                            .profiles
-                                            .keys()
-                                            .filter(|id| {
-                                                !super::profile_readback::is_builtin_profile_id(id)
-                                            })
-                                            .count();
-                                        if custom_count >= MAX_CUSTOM_PROFILES {
+                                    if let Some(del_id) = delete_profile_id {
+                                        if super::profile_readback::is_builtin_profile_id(del_id)
+                                            || del_id == committed_profile.id
+                                        {
                                             return None;
                                         }
-                                    }
-                                    s.profiles
-                                        .insert(updated_prof.id.clone(), updated_prof.clone());
-                                }
-                                if let Some(del_id) = delete_profile_id {
-                                    if super::profile_readback::is_builtin_profile_id(del_id)
-                                        || del_id == committed_profile.id
-                                    {
-                                        return None;
-                                    }
-                                    let removed = s.profiles.remove(del_id)?;
-                                    deleted_name = Some(removed.name);
-                                    let fallback_id = default_office_profile().id;
-                                    for target in s.state_map.values_mut() {
-                                        if target == del_id {
-                                            *target = fallback_id.clone();
+                                        let removed = s.profiles.remove(del_id)?;
+                                        deleted_name = Some(removed.name);
+                                        let fallback_id = default_office_profile().id;
+                                        for target in s.state_map.values_mut() {
+                                            if target == del_id {
+                                                *target = fallback_id.clone();
+                                            }
                                         }
                                     }
-                                }
-                                if let Some(updates) = persist_state_updates {
-                                    if updates.iter().any(|(_, pid)| {
-                                        !pid.is_empty() && !s.profiles.contains_key(pid)
-                                    }) {
-                                        return None;
-                                    }
-                                    for (k, pid) in updates {
-                                        if pid.is_empty() {
-                                            s.state_map.remove(k);
-                                        } else {
-                                            s.state_map.insert(k.clone(), pid.clone());
+                                    if let Some(updates) = persist_state_updates {
+                                        if updates.iter().any(|(_, pid)| {
+                                            !pid.is_empty() && !s.profiles.contains_key(pid)
+                                        }) {
+                                            return None;
+                                        }
+                                        for (k, pid) in updates {
+                                            if pid.is_empty() {
+                                                s.state_map.remove(k);
+                                            } else {
+                                                s.state_map.insert(k.clone(), pid.clone());
+                                            }
                                         }
                                     }
-                                }
-                                Some(())
-                            });
+                                    Some(())
+                                },
+                                || {
+                                    updates_base = self.txn_updates_base_profile(
+                                        temp_profile_op,
+                                        persist_state_updates,
+                                        delete_profile_id,
+                                        target_state_key,
+                                    );
+                                    if updates_base && !self.is_tx_journal_blocked() {
+                                        let next_base =
+                                            self.base_profile_id_for_current_power_state();
+                                        self.facade.state_store().commit_transition(|st| {
+                                            st.desired.base_profile_id = next_base.clone();
+                                            if let Some(live_lease) =
+                                                self.facade.active_temp_profile_lease_target()
+                                            {
+                                                st.desired.active_profile_id = live_lease;
+                                            }
+                                        });
+                                    }
+                                },
+                            );
                             if updated.is_none() {
                                 if let Some(jg) = journal_tx_guard.as_mut() {
                                     if !jg.finish(ucc_contracts::WriteState::ConfirmedNotApplied) {
@@ -736,21 +823,7 @@ impl LiveUccdBackend {
                             if let Some(slot) = deleted_profile_name_out.as_deref_mut() {
                                 *slot = deleted_name;
                             }
-                            let updates_base = self.txn_updates_base_profile(
-                                temp_profile_op,
-                                persist_state_updates,
-                                delete_profile_id,
-                                target_state_key,
-                            );
                             if updates_base {
-                                self.facade.state_store().commit_transition(|st| {
-                                    st.desired.base_profile_id = committed_profile.id.clone();
-                                    if let Some(live_lease) =
-                                        self.facade.active_temp_profile_lease_target()
-                                    {
-                                        st.desired.active_profile_id = live_lease;
-                                    }
-                                });
                                 *self.lock_mutex(&self.last_applied_profile_state) = None;
                             }
                             return ApplyOutcome::Committed;
@@ -789,12 +862,30 @@ impl LiveUccdBackend {
                         ..
                     }
                 ) {
-                    if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+                    if let Some(del_id) = delete_profile_id {
+                        let del_name = self
+                            .read_rw(&self.settings)
+                            .profiles
+                            .get(del_id)
+                            .map(|p| p.name.clone());
+                        if self
+                            .facade
+                            .has_active_safety_temp_profile_lease_for(del_id, del_name.as_deref())
+                        {
+                            return ApplyOutcome::Failed;
+                        }
+                    }
+                    if let Some((lease_target, lease_priority)) =
+                        self.facade.active_temp_profile_lease_target_with_priority()
+                    {
+                        let is_safety_lease =
+                            lease_priority == ucc_contracts::LeasePriority::Safety;
                         let resolved_lease_id = self.resolve_temp_profile_alias(&lease_target);
-                        let updating_same_leased_profile = persist_profile_update.is_some()
+                        let updating_same_leased_profile = !is_safety_lease
+                            && persist_profile_update.is_some()
                             && committed_profile.id == resolved_lease_id;
-                        let deleting_leased_profile =
-                            delete_profile_id == Some(resolved_lease_id.as_str());
+                        let deleting_leased_profile = !is_safety_lease
+                            && delete_profile_id == Some(resolved_lease_id.as_str());
                         if !updating_same_leased_profile && !deleting_leased_profile {
                             return ApplyOutcome::StaleRevision;
                         }
@@ -1129,11 +1220,14 @@ impl LiveUccdBackend {
             undo.prev_dynamic_boost_w = self.snapshot_unmanaged_dynamic_boost_baseline(tx_id);
         }
 
+        undo.pre_brightness_direct_commit_seq =
+            self.brightness_direct_commit_seq.load(Ordering::SeqCst);
         undo.prev_brightness = profile
             .display
             .use_brightness
             .then(|| self.snapshot_unmanaged_brightness_baseline(tx_id))
             .flatten();
+        undo.pre_webcam_direct_commit_seq = self.webcam_direct_commit_seq.load(Ordering::SeqCst);
         undo.prev_webcam = profile
             .webcam
             .use_status
@@ -1589,8 +1683,44 @@ impl LiveUccdBackend {
         let mut applied_brightness: Option<i32> = None;
         let mut post_phase2_brightness_seq = self.brightness_write_seq.load(Ordering::SeqCst);
         if profile.display.use_brightness && self.discover_backlight_device().is_some() {
-            if let Some(prev_br) = undo.prev_brightness {
-                self.record_in_flight_brightness_baseline(tx_id, prev_br);
+            let mut br_baseline_recorded = undo.prev_brightness.is_none();
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    undo.pre_brightness_direct_commit_seq =
+                        self.brightness_direct_commit_seq.load(Ordering::SeqCst);
+                    undo.prev_brightness = self.snapshot_unmanaged_brightness_baseline(tx_id);
+                }
+                let Some(prev_br) = undo.prev_brightness else {
+                    br_baseline_recorded = true;
+                    break;
+                };
+                if self.record_in_flight_brightness_baseline(
+                    tx_id,
+                    prev_br,
+                    undo.pre_brightness_direct_commit_seq,
+                ) {
+                    br_baseline_recorded = true;
+                    break;
+                }
+            }
+            if !br_baseline_recorded {
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
+                }
+                if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
+                    if matches!(
+                        self.reconcile_latest_recording(undo, rollback_failed),
+                        ApplyOutcome::Failed
+                    ) {
+                        warn!(profile_id = %profile.id, "Profile reconciliation after brightness baseline race reported incomplete restoration");
+                    }
+                    return ApplyOutcome::Failed;
+                }
+                if !self.rollback_tx(undo, Some(start_epoch)) {
+                    *rollback_failed = true;
+                    warn!(profile_id = %profile.id, "Profile transaction rollback after brightness baseline race reported incomplete restoration");
+                }
+                return ApplyOutcome::Failed;
             }
             let pre_brightness_seq = self.brightness_write_seq.load(Ordering::SeqCst);
             let (br_ok, br_own_writes) =
@@ -1630,8 +1760,44 @@ impl LiveUccdBackend {
         let mut applied_webcam: Option<bool> = None;
         let mut post_phase2_webcam_seq = self.webcam_write_seq.load(Ordering::SeqCst);
         if profile.webcam.use_status && self.webcam_sw_available_impl() {
-            if let Some(prev_wc) = undo.prev_webcam {
-                self.record_in_flight_webcam_baseline(tx_id, prev_wc);
+            let mut wc_baseline_recorded = undo.prev_webcam.is_none();
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    undo.pre_webcam_direct_commit_seq =
+                        self.webcam_direct_commit_seq.load(Ordering::SeqCst);
+                    undo.prev_webcam = self.snapshot_unmanaged_webcam_baseline(tx_id);
+                }
+                let Some(prev_wc) = undo.prev_webcam else {
+                    wc_baseline_recorded = true;
+                    break;
+                };
+                if self.record_in_flight_webcam_baseline(
+                    tx_id,
+                    prev_wc,
+                    undo.pre_webcam_direct_commit_seq,
+                ) {
+                    wc_baseline_recorded = true;
+                    break;
+                }
+            }
+            if !wc_baseline_recorded {
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
+                }
+                if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
+                    if matches!(
+                        self.reconcile_latest_recording(undo, rollback_failed),
+                        ApplyOutcome::Failed
+                    ) {
+                        warn!(profile_id = %profile.id, "Profile reconciliation after webcam baseline race reported incomplete restoration");
+                    }
+                    return ApplyOutcome::Failed;
+                }
+                if !self.rollback_tx(undo, Some(start_epoch)) {
+                    *rollback_failed = true;
+                    warn!(profile_id = %profile.id, "Profile transaction rollback after webcam baseline race reported incomplete restoration");
+                }
+                return ApplyOutcome::Failed;
             }
             let pre_webcam_seq = self.webcam_write_seq.load(Ordering::SeqCst);
             if !self.set_webcam_internal(profile.webcam.status) {
@@ -2992,12 +3158,46 @@ impl LiveUccdBackend {
             }
 
             if !is_lease_apply {
-                if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+                if let Some(del_id) = delete_profile_id {
+                    let del_name = self
+                        .read_rw(&self.settings)
+                        .profiles
+                        .get(del_id)
+                        .map(|p| p.name.clone());
+                    if self
+                        .facade
+                        .has_active_safety_temp_profile_lease_for(del_id, del_name.as_deref())
+                    {
+                        warn!(
+                            profile_id = %del_id,
+                            "Rolling back profile delete tx: Safety TempProfile lease targets profile"
+                        );
+                        drop(cfg_mgr_guard);
+                        if let Some(aborted) = self.check_phase3_abort_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        ) {
+                            return aborted;
+                        }
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
+                        return ApplyOutcome::Failed;
+                    }
+                }
+                if let Some((lease_target, lease_priority)) =
+                    self.facade.active_temp_profile_lease_target_with_priority()
+                {
+                    let is_safety_lease = lease_priority == ucc_contracts::LeasePriority::Safety;
                     let resolved_lease_id = self.resolve_temp_profile_alias(&lease_target);
-                    let updating_same_leased_profile = persist_profile_update.is_some()
+                    let updating_same_leased_profile = !is_safety_lease
+                        && persist_profile_update.is_some()
                         && committed_profile.id == resolved_lease_id;
                     let deleting_leased_profile =
-                        delete_profile_id == Some(resolved_lease_id.as_str());
+                        !is_safety_lease && delete_profile_id == Some(resolved_lease_id.as_str());
                     if !updating_same_leased_profile && !deleting_leased_profile {
                         warn!(
                             profile_id = %committed_profile.id,
@@ -3029,6 +3229,12 @@ impl LiveUccdBackend {
             // replacement on a durable unresolved `Dispatched` journal fence, and only record
             // terminal `ConfirmedApplied` AFTER both `renameat` and parent-directory `fsync`
             // succeed.
+            let pre_tx_profile_name = self
+                .read_rw(&self.settings)
+                .profiles
+                .values()
+                .find(|p| p.id == committed_profile.id)
+                .map(|p| p.name.clone());
             let pre_tx_snap = self.facade.state_store().load();
             let updates_base_profile = self.txn_updates_base_profile(
                 temp_profile_op,
@@ -3160,19 +3366,45 @@ impl LiveUccdBackend {
             });
             let mut tx_committed_active_rev: Option<u64> = None;
             let mut deferred_by_active_lease = false;
+            let resolve_lease_target_post_tx = |lease_target: &str| -> String {
+                if delete_profile_id == Some(lease_target) || lease_target == committed_profile.id {
+                    return lease_target.to_string();
+                }
+                if self
+                    .read_rw(&self.settings)
+                    .profiles
+                    .values()
+                    .any(|p| p.id == lease_target)
+                {
+                    return lease_target.to_string();
+                }
+                if let (Some(del_id), Some(del_name)) =
+                    (delete_profile_id, pending_deleted_name.as_deref())
+                {
+                    if del_name.eq_ignore_ascii_case(lease_target) {
+                        return del_id.to_string();
+                    }
+                }
+                if let Some(old_name) = pre_tx_profile_name.as_deref() {
+                    if old_name.eq_ignore_ascii_case(lease_target) {
+                        return committed_profile.id.clone();
+                    }
+                }
+                self.resolve_temp_profile_alias(lease_target)
+            };
             match tx_report.outcome {
                 ucc_contracts::TxOutcome::Committed => {
                     if !updates_base_profile {
                         // R4-W5-2: Restore only fields written by this tx_generation and consult
                         // live TempProfile leases so concurrent M16 ActionExecutor transitions are
                         // never clobbered by a stale `pre_tx_snap`.
+                        let mut deleting_leased_profile = false;
                         if !is_lease_apply {
                             if let Some(lease_target) =
                                 self.facade.active_temp_profile_lease_target()
                             {
-                                let resolved_lease_id =
-                                    self.resolve_temp_profile_alias(&lease_target);
-                                let deleting_leased_profile =
+                                let resolved_lease_id = resolve_lease_target_post_tx(&lease_target);
+                                deleting_leased_profile =
                                     delete_profile_id == Some(resolved_lease_id.as_str());
                                 if committed_profile.id != resolved_lease_id
                                     && !deleting_leased_profile
@@ -3181,57 +3413,92 @@ impl LiveUccdBackend {
                                 }
                             }
                         }
+                        let revert_active_to_pre_tx = is_lease_apply || deferred_by_active_lease;
                         self.facade.state_store().commit_transition(|st| {
-                            let live_lease_target = self.facade.active_temp_profile_lease_target();
+                            let live_lease_target = if deleting_leased_profile {
+                                None
+                            } else {
+                                self.facade.active_temp_profile_lease_target()
+                            };
                             if st.desired.revisions.profile_gen == tx_generation {
                                 if st.desired.base_profile_id == committed_profile.id {
                                     st.desired.base_profile_id =
                                         pre_tx_snap.desired.base_profile_id.clone();
                                 }
-                                if st.desired.active_profile_id == committed_profile.id {
+                                if revert_active_to_pre_tx
+                                    && !deleting_leased_profile
+                                    && st.desired.active_profile_id == committed_profile.id
+                                {
                                     st.desired.active_profile_id =
                                         live_lease_target.clone().unwrap_or_else(|| {
                                             pre_tx_snap.desired.active_profile_id.clone()
                                         });
                                 }
                             }
-                            if st.applied.committed_profile_gen == tx_generation
+                            if deferred_by_active_lease
+                                && !deleting_leased_profile
+                                && st.applied.committed_profile_gen == tx_generation
                                 && st.applied.committed_profile_id.as_deref()
                                     == Some(committed_profile.id.as_str())
                             {
-                                st.applied.committed_profile_id = live_lease_target
-                                    .or_else(|| pre_tx_snap.applied.committed_profile_id.clone());
+                                st.applied.committed_profile_id =
+                                    pre_tx_snap.applied.committed_profile_id.clone();
                             }
                         });
+                        if !revert_active_to_pre_tx {
+                            let post_tx_snap = self.facade.state_store().load();
+                            if post_tx_snap.desired.active_profile_id == committed_profile.id
+                                && pre_tx_snap.desired.active_profile_id != committed_profile.id
+                            {
+                                tx_committed_active_rev = Some(post_tx_snap.published_revision);
+                            }
+                        }
                     } else if let Some(lease_target) =
                         self.facade.active_temp_profile_lease_target()
                     {
+                        let mut deleting_leased_profile = false;
                         if !is_lease_apply {
-                            let resolved_lease_id = self.resolve_temp_profile_alias(&lease_target);
-                            let deleting_leased_profile =
+                            let resolved_lease_id = resolve_lease_target_post_tx(&lease_target);
+                            deleting_leased_profile =
                                 delete_profile_id == Some(resolved_lease_id.as_str());
                             if committed_profile.id != resolved_lease_id && !deleting_leased_profile
                             {
                                 deferred_by_active_lease = true;
                             }
                         }
-                        self.facade.state_store().commit_transition(|st| {
-                            let effective_lease = self
-                                .facade
-                                .active_temp_profile_lease_target()
-                                .unwrap_or(lease_target);
-                            if st.desired.revisions.profile_gen == tx_generation
-                                && st.desired.active_profile_id == committed_profile.id
+                        if deleting_leased_profile {
+                            let post_tx_snap = self.facade.state_store().load();
+                            if post_tx_snap.desired.active_profile_id == committed_profile.id
+                                && pre_tx_snap.desired.active_profile_id != committed_profile.id
                             {
-                                st.desired.active_profile_id = effective_lease.clone();
+                                tx_committed_active_rev = Some(post_tx_snap.published_revision);
                             }
-                            if st.applied.committed_profile_gen == tx_generation
-                                && st.applied.committed_profile_id.as_deref()
-                                    == Some(committed_profile.id.as_str())
-                            {
-                                st.applied.committed_profile_id = Some(effective_lease);
-                            }
-                        });
+                        } else {
+                            let synced_base_profile_id = deferred_by_active_lease
+                                .then(|| self.base_profile_id_for_current_power_state());
+                            self.facade.state_store().commit_transition(|st| {
+                                let effective_lease = self
+                                    .facade
+                                    .active_temp_profile_lease_target()
+                                    .unwrap_or(lease_target);
+                                if st.desired.revisions.profile_gen == tx_generation {
+                                    if let Some(ref base_id) = synced_base_profile_id {
+                                        st.desired.base_profile_id = base_id.clone();
+                                    }
+                                    if st.desired.active_profile_id == committed_profile.id {
+                                        st.desired.active_profile_id = effective_lease.clone();
+                                    }
+                                }
+                                if deferred_by_active_lease
+                                    && st.applied.committed_profile_gen == tx_generation
+                                    && st.applied.committed_profile_id.as_deref()
+                                        == Some(committed_profile.id.as_str())
+                                {
+                                    st.applied.committed_profile_id =
+                                        pre_tx_snap.applied.committed_profile_id.clone();
+                                }
+                            });
+                        }
                     } else {
                         let post_tx_snap = self.facade.state_store().load();
                         if post_tx_snap.desired.active_profile_id == committed_profile.id
@@ -3374,74 +3641,119 @@ impl LiveUccdBackend {
 
             // UCC-05: Restore default TDPs inside the same transaction boundary (before terminal
             // journal commit and commit publication) when deleting an active profile with custom
-            // TDP limits in favor of a fallback profile without explicit TDP limits.
+            // TDP limits in favor of a fallback profile without explicit TDP limits, and retain
+            // any unfinished channels across `mode_reapply_pending` retries until restored or
+            // overwritten by a profile with explicit TDP limits.
             let mut tdp_restore_ok = true;
-            let mut tdp_restored_any = false;
-            if let Some(prev_active) = prev_active_for_delete {
-                if committed_profile.odm_power_limits.is_empty() && self.platform.is_available() {
-                    if self.write_aborted_by_shutdown()
-                        || self.cooler_suspending.load(Ordering::SeqCst)
-                        || self.is_ec_poisoned()
-                        || !txn_lifecycle_ok()
+            let mut restored_tdp_channels = vec![false; self.capabilities.tdp_channels];
+            let mut pending_tdp_channels: Vec<Option<u32>> = {
+                let mut pending = self.lock_mutex(&self.pending_delete_tdp_restore);
+                let mut merged = pending.take().unwrap_or_default();
+                if let Some(prev_active) = prev_active_for_delete {
+                    let channels = prev_active
+                        .odm_power_limits
+                        .len()
+                        .min(self.capabilities.tdp_channels);
+                    if merged.len() < channels {
+                        merged.resize(channels, None);
+                    }
+                    for (idx, &limit_w) in prev_active
+                        .odm_power_limits
+                        .iter()
+                        .take(channels)
+                        .enumerate()
                     {
-                        tdp_restore_ok = false;
-                    } else {
-                        let init_tdps = self.lock_mutex(&self.initial_tdp_defaults).clone();
-                        let channels = prev_active
-                            .odm_power_limits
-                            .len()
-                            .min(self.capabilities.tdp_channels);
-                        for idx in 0..channels {
-                            if self.write_aborted_by_shutdown()
-                                || self.cooler_suspending.load(Ordering::SeqCst)
-                                || self.is_ec_poisoned()
-                                || !txn_lifecycle_ok()
-                            {
-                                tdp_restore_ok = false;
-                                break;
+                        merged[idx] = Some(limit_w);
+                    }
+                }
+                if !committed_profile.odm_power_limits.is_empty() {
+                    for slot in merged
+                        .iter_mut()
+                        .take(committed_profile.odm_power_limits.len())
+                    {
+                        *slot = None;
+                    }
+                }
+                merged
+            };
+            if pending_tdp_channels.iter().any(Option::is_some) {
+                if !self.platform.is_available() {
+                    pending_tdp_channels.clear();
+                } else if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !txn_lifecycle_ok()
+                {
+                    tdp_restore_ok = false;
+                } else {
+                    let init_tdps = self.lock_mutex(&self.initial_tdp_defaults).clone();
+                    let channels = pending_tdp_channels
+                        .len()
+                        .min(self.capabilities.tdp_channels);
+                    for (idx, pending_limit) in
+                        pending_tdp_channels.iter_mut().take(channels).enumerate()
+                    {
+                        let Some(old_limit) = *pending_limit else {
+                            continue;
+                        };
+                        if self.write_aborted_by_shutdown()
+                            || self.cooler_suspending.load(Ordering::SeqCst)
+                            || self.is_ec_poisoned()
+                            || !txn_lifecycle_ok()
+                        {
+                            tdp_restore_ok = false;
+                            break;
+                        }
+                        // If fallback applied an ODM profile and the EC already reset
+                        // this channel away from the deleted profile's custom wattage,
+                        // preserve the ODM firmware default instead of clobbering it.
+                        if committed_profile.odm_profile_name.is_some() {
+                            let prev_w = i32::try_from(old_limit).ok();
+                            if matches!(
+                                (self.platform.read_tdp(idx).ok(), prev_w),
+                                (Some(actual), Some(old_w)) if actual != old_w
+                            ) {
+                                *pending_limit = None;
+                                continue;
                             }
-                            // If fallback applied an ODM profile and the EC already reset
-                            // this channel away from the deleted profile's custom wattage,
-                            // preserve the ODM firmware default instead of clobbering it.
-                            if committed_profile.odm_profile_name.is_some() {
-                                let prev_w = i32::try_from(prev_active.odm_power_limits[idx]).ok();
-                                if matches!(
-                                    (self.platform.read_tdp(idx).ok(), prev_w),
-                                    (Some(actual), Some(old_w)) if actual != old_w
-                                ) {
-                                    continue;
-                                }
-                            }
-                            let fallback_w = init_tdps
-                                .as_ref()
-                                .and_then(|v| v.get(idx).copied().flatten())
-                                .or_else(|| {
-                                    self.platform.read_tdp_limits(idx).ok().map(|(_, max)| max)
-                                });
-                            if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
-                                tdp_restore_ok = false;
-                                break;
-                            }
-                            if let Some(default_w) = fallback_w {
-                                if self.write_tdp_verified(idx, default_w) {
-                                    tdp_restored_any = true;
-                                } else {
-                                    warn!(
-                                        channel = idx,
-                                        default_w,
-                                        "apply_profile_txn_inner: failed restoring default TDP during active profile delete"
-                                    );
-                                    tdp_restore_ok = false;
+                        }
+                        let fallback_w = init_tdps
+                            .as_ref()
+                            .and_then(|v| v.get(idx).copied().flatten())
+                            .or_else(|| {
+                                self.platform.read_tdp_limits(idx).ok().map(|(_, max)| max)
+                            });
+                        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                            tdp_restore_ok = false;
+                            break;
+                        }
+                        if let Some(default_w) = fallback_w {
+                            let wrote = self.write_tdp_verified(idx, default_w);
+                            expected_post_odm_tdp_seq = expected_post_odm_tdp_seq.wrapping_add(2);
+                            if wrote {
+                                *pending_limit = None;
+                                if let Some(slot) = restored_tdp_channels.get_mut(idx) {
+                                    *slot = true;
                                 }
                             } else {
                                 warn!(
                                     channel = idx,
-                                    "apply_profile_txn_inner: unable to determine default TDP fallback during active profile delete"
+                                    default_w,
+                                    "apply_profile_txn_inner: failed restoring default TDP during active profile delete"
                                 );
                                 tdp_restore_ok = false;
                             }
+                        } else {
+                            warn!(
+                                channel = idx,
+                                "apply_profile_txn_inner: unable to determine default TDP fallback during active profile delete"
+                            );
+                            tdp_restore_ok = false;
                         }
                     }
+                }
+                if pending_tdp_channels.iter().any(Option::is_some) {
+                    *self.lock_mutex(&self.pending_delete_tdp_restore) = Some(pending_tdp_channels);
                 }
             }
 
@@ -3492,49 +3804,48 @@ impl LiveUccdBackend {
             let allow_baseline_hw_reads = !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
                 && !self.write_aborted_by_shutdown();
-            let hw_tdps = if tdp_restored_any {
-                if allow_baseline_hw_reads {
-                    (0..self.capabilities.tdp_channels)
-                        .map(|idx| self.platform.read_tdp(idx).ok())
-                        .collect()
-                } else {
-                    vec![None; self.capabilities.tdp_channels]
-                }
-            } else {
-                (0..self.capabilities.tdp_channels)
-                    .map(|idx| {
-                        if idx < target_tdps.len() {
-                            let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
-                            inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
-                            drop(inflight);
-                            Some(target_tdps[idx])
-                        } else if target_odm_code.is_some() {
-                            let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
-                            inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
-                            drop(inflight);
-                            if allow_baseline_hw_reads
-                                && self.tdp_write_seq.load(Ordering::SeqCst)
-                                    == expected_post_odm_tdp_seq
-                            {
-                                let val = self.platform.read_tdp(idx).ok();
-                                if self.tdp_write_seq.load(Ordering::SeqCst)
-                                    == expected_post_odm_tdp_seq
-                                {
-                                    val
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else if allow_baseline_hw_reads {
-                            self.snapshot_unmanaged_tdp_baseline(tx_id, idx)
+            let hw_tdps = (0..self.capabilities.tdp_channels)
+                .map(|idx| {
+                    if restored_tdp_channels.get(idx).copied().unwrap_or(false) {
+                        let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
+                        inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
+                        drop(inflight);
+                        if allow_baseline_hw_reads {
+                            self.platform.read_tdp(idx).ok()
                         } else {
                             None
                         }
-                    })
-                    .collect()
-            };
+                    } else if idx < target_tdps.len() {
+                        let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
+                        inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
+                        drop(inflight);
+                        Some(target_tdps[idx])
+                    } else if target_odm_code.is_some() {
+                        let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
+                        inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
+                        drop(inflight);
+                        if allow_baseline_hw_reads
+                            && self.tdp_write_seq.load(Ordering::SeqCst)
+                                == expected_post_odm_tdp_seq
+                        {
+                            let val = self.platform.read_tdp(idx).ok();
+                            if self.tdp_write_seq.load(Ordering::SeqCst)
+                                == expected_post_odm_tdp_seq
+                            {
+                                val
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else if allow_baseline_hw_reads {
+                        self.snapshot_unmanaged_tdp_baseline(tx_id, idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             let hw_odm = if let Some(code) = target_odm_code {
                 let mut inflight = self.lock_mutex(&self.in_flight_odm_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
@@ -4335,7 +4646,13 @@ impl LiveUccdBackend {
             return false;
         }
         let prof = match serde_json::from_str::<UccProfile>(profile_json) {
-            Ok(p) => p,
+            Ok(mut p) => {
+                if !require_existing && p.id.trim().is_empty() {
+                    let seq = self.next_custom_profile_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.id = format!("custom_{}_{}", unix_ms(), seq);
+                }
+                p
+            }
             Err(_) if !require_existing => {
                 let Ok(mut val) = serde_json::from_str::<serde_json::Value>(profile_json) else {
                     return false;
@@ -4570,15 +4887,50 @@ impl LiveUccdBackend {
             if self.read_rw(&self.active_profile).id == profile_id {
                 continue;
             }
-            let removed_name = self.update_settings(|s| {
-                let removed = s.profiles.remove(profile_id)?;
-                for target in s.state_map.values_mut() {
-                    if target == profile_id {
-                        *target = fallback_id.clone();
-                    }
+            {
+                let stored_name = self
+                    .read_rw(&self.settings)
+                    .profiles
+                    .get(profile_id)
+                    .map(|p| p.name.clone());
+                if self
+                    .facade
+                    .has_active_safety_temp_profile_lease_for(profile_id, stored_name.as_deref())
+                {
+                    return (false, false);
                 }
-                Some(removed.name)
-            });
+            }
+            let mut base_changed = false;
+            let removed_name = self.update_settings_with_commit(
+                |s| {
+                    let removed = s.profiles.remove(profile_id)?;
+                    for target in s.state_map.values_mut() {
+                        if target == profile_id {
+                            *target = fallback_id.clone();
+                        }
+                    }
+                    Some(removed.name)
+                },
+                || {
+                    let next_base = self.base_profile_id_for_current_power_state();
+                    let pre_snap = self.facade.state_store().load();
+                    base_changed = next_base != pre_snap.desired.base_profile_id;
+                    let has_active_override =
+                        self.facade.active_temp_profile_lease_target().is_some()
+                            || self.read_rw(&self.temp_profile_name).is_some()
+                            || pre_snap.desired.active_profile_id
+                                != pre_snap.desired.base_profile_id;
+                    if base_changed && has_active_override && !self.is_tx_journal_blocked() {
+                        self.facade.state_store().commit_transition(|st| {
+                            st.desired.base_profile_id = next_base.clone();
+                            if let Some(live_lease) = self.facade.active_temp_profile_lease_target()
+                            {
+                                st.desired.active_profile_id = live_lease;
+                            }
+                        });
+                    }
+                },
+            );
             if self.is_tx_journal_blocked() {
                 return (false, false);
             }
@@ -4592,9 +4944,7 @@ impl LiveUccdBackend {
                 if self.expire_due_power_requests() {
                     self.notify_power_event();
                 }
-                if self.base_profile_id_for_current_power_state()
-                    != self.facade.state_store().load().desired.base_profile_id
-                {
+                if base_changed {
                     *self.lock_mutex(&self.last_applied_profile_state) = None;
                 }
                 let revoked_leases = self.facade.revoke_temp_profile_leases_for_profile(
