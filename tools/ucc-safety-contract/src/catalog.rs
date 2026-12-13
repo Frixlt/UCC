@@ -283,12 +283,24 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
 ];
 
 fn contains_forbidden_firmware_provenance(text: &str) -> bool {
-    let collapsed: String = text
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    collapsed.contains("firmwaredisassembly")
+    // Needle's first byte b'f' does not recur in NEEDLE[1..], so KMP prefix function is 0 everywhere.
+    const NEEDLE: &[u8] = b"firmwaredisassembly";
+    let mut matched = 0usize;
+    for byte in text.bytes() {
+        if !byte.is_ascii_alphanumeric() {
+            continue;
+        }
+        let b = byte.to_ascii_lowercase();
+        if b == NEEDLE[matched] {
+            matched += 1;
+            if matched == NEEDLE.len() {
+                return true;
+            }
+        } else {
+            matched = usize::from(b == NEEDLE[0]);
+        }
+    }
+    false
 }
 
 /// Validates a slice of [`SafetyInvariant`] definitions against B6 / C11 provenance rules.

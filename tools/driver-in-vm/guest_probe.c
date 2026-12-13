@@ -123,7 +123,7 @@ static int poll_retry(struct pollfd *pfd, nfds_t nfds, int timeout_ms)
 		if (timeout_ms < 0)
 			continue;
 		if (timeout_ms == 0)
-			return 0;
+			continue;
 		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
 			return -1;
 		int64_t elapsed_ms = (int64_t)(now.tv_sec - start.tv_sec) * 1000LL +
@@ -136,6 +136,15 @@ static int poll_retry(struct pollfd *pfd, nfds_t nfds, int timeout_ms)
 	}
 }
 
+static ssize_t read_retry(int fd, void *buf, size_t len)
+{
+	ssize_t n;
+	do {
+		n = read(fd, buf, len);
+	} while (n < 0 && errno == EINTR);
+	return n;
+}
+
 static int read_sysfs_str(const char *path, char *buf, size_t len)
 {
 	int fd;
@@ -145,9 +154,7 @@ static int read_sysfs_str(const char *path, char *buf, size_t len)
 	fd = open(path, O_RDONLY);
 	if (fd < 0)
 		return -errno;
-	do {
-		n = read(fd, buf, len - 1);
-	} while (n < 0 && errno == EINTR);
+	n = read_retry(fd, buf, len - 1);
 	if (n < 0) {
 		int saved_errno = errno;
 		close(fd);
@@ -475,11 +482,11 @@ static void test_ioctl_ec_smrw_pwup_wmi_gpu_mux(void)
 	pfd.fd = ro_fd;
 	pfd.events = POLLIN;
 	pfd.revents = 0;
-	if (poll(&pfd, 1, 0) != 0) {
+	if (poll_retry(&pfd, 1, 0) != 0) {
 		snprintf(detail, sizeof(detail), "initial WMI poll not empty");
 		goto fail;
 	}
-	if (read(ro_fd, &ev1, sizeof(ev1)) >= 0 || errno != EAGAIN) {
+	if (read_retry(ro_fd, &ev1, sizeof(ev1)) >= 0 || errno != EAGAIN) {
 		snprintf(detail, sizeof(detail), "initial nonblocking WMI read expected EAGAIN");
 		goto fail;
 	}
@@ -520,7 +527,7 @@ static void test_ioctl_ec_smrw_pwup_wmi_gpu_mux(void)
 		snprintf(detail, sizeof(detail), "WMI poll after PWUP(1,3) timed out");
 		goto fail;
 	}
-	if (read(ro_fd, &ev1, sizeof(ev1)) != (ssize_t)sizeof(ev1) ||
+	if (read_retry(ro_fd, &ev1, sizeof(ev1)) != (ssize_t)sizeof(ev1) ||
 	    ev1.code != 0xC3U || ev1.timestamp_ns == 0) {
 		snprintf(detail, sizeof(detail), "WMI event 1 mismatch code=0x%x ts=%llu",
 			 ev1.code, (unsigned long long)ev1.timestamp_ns);
@@ -543,7 +550,7 @@ static void test_ioctl_ec_smrw_pwup_wmi_gpu_mux(void)
 		snprintf(detail, sizeof(detail), "WMI poll after PWUP(0,0) timed out");
 		goto fail;
 	}
-	if (read(ro_fd, &ev2, sizeof(ev2)) != (ssize_t)sizeof(ev2) ||
+	if (read_retry(ro_fd, &ev2, sizeof(ev2)) != (ssize_t)sizeof(ev2) ||
 	    ev2.code != 0xC0U || ev2.timestamp_ns < ev1.timestamp_ns) {
 		snprintf(detail, sizeof(detail), "WMI event 2 mismatch code=0x%x", ev2.code);
 		goto fail;

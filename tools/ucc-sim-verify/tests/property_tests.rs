@@ -3,8 +3,6 @@
 //! Phase 0a-Clock & Phase 1 Property-Based Tests (`>= 512` cases per property)
 //! with deterministic shrinking and regression replay.
 
-use std::collections::BTreeSet;
-
 use ucc_sim_verify::ec_regs::{
     limits, mask, rmw_charge_mode_07a6, rmw_ctgp_only_0743, rmw_dynamic_boost_0743,
     validate_charge_end_07b9, validate_charge_mode_07a6_transition, validate_ctgp_db_0743,
@@ -243,7 +241,7 @@ fn prop_write_state_11_states_closed_and_no_false_rolled_back() {
     assert_eq!(WriteState::ALL.len(), 11);
 
     let cfg = PropConfig::new(0x57A7_E006_0000_0006, DEFAULT_PROP_CASES);
-    let mut visited_states: BTreeSet<usize> = BTreeSet::new();
+    let mut visited_mask: u16 = 0;
 
     let ran = run_property(
         cfg,
@@ -253,12 +251,12 @@ fn prop_write_state_11_states_closed_and_no_false_rolled_back() {
                 return Ok(());
             }
             let mut sm = WriteStateMachine::new();
-            visited_states.insert(write_state_index(sm.state));
+            visited_mask |= 1u16 << write_state_index(sm.state);
 
             for &op in ops {
                 let prev = sm.state;
                 let next = sm.apply(op);
-                visited_states.insert(write_state_index(next));
+                visited_mask |= 1u16 << write_state_index(next);
                 sm.check_invariants()?;
 
                 if sm.tx_outcome == TxOutcome::RolledBack && !next.allows_rolled_back_outcome() {
@@ -275,9 +273,9 @@ fn prop_write_state_11_states_closed_and_no_false_rolled_back() {
     assert!(ran >= 512);
     // Confirm all 11 canonical ucc_core::execution::WriteState variants are exercised.
     assert_eq!(
-        visited_states.len(),
+        visited_mask.count_ones() as usize,
         WriteState::ALL.len(),
-        "expected all 11 canonical WriteState variants to be exercised, visited indices: {visited_states:?}"
+        "expected all 11 canonical WriteState variants to be exercised, visited mask: 0b{visited_mask:011b}"
     );
 
     // Explicitly verify C04 witness: OutcomeUnknown -> CompensationPending -> Compensated -> TxOutcome::RolledBack.
@@ -506,6 +504,7 @@ fn prop_production_config_and_hardware_validators_agree_on_bounds() {
     use ucc_hardware::{RamFanCurve, RamFanPoint};
 
     let cfg = PropConfig::new(0xC0AF_1607_0000_0007, DEFAULT_PROP_CASES);
+    let mut settings = UccSettings::default();
     let ran = run_property(
         cfg,
         |rng| PairU8(rng.next_u8(), rng.next_u8()),
@@ -523,11 +522,8 @@ fn prop_production_config_and_hardware_validators_agree_on_bounds() {
                 ));
             }
 
-            let settings = UccSettings {
-                charge_start_threshold: Some(start),
-                charge_end_threshold: Some(end),
-                ..UccSettings::default()
-            };
+            settings.charge_start_threshold = Some(start);
+            settings.charge_end_threshold = Some(end);
             let settings_ok = ConfigManager::validate_settings(&settings).is_ok();
             if settings_ok != expected_policy_ok {
                 return Err(format!(

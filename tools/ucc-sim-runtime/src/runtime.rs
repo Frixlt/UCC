@@ -181,7 +181,15 @@ impl SimRuntime {
 
     /// Pops and executes the next scheduled event in canonical order.
     pub fn step_next(&mut self) -> Result<Option<SimEvent>, Verdict> {
-        let next = match self.scheduler.pop_next(&mut self.clock) {
+        self.step_next_inner(None)
+    }
+
+    fn step_next_inner(&mut self, max_t_ns: Option<u64>) -> Result<Option<SimEvent>, Verdict> {
+        let next = match max_t_ns {
+            Some(limit) => self.scheduler.pop_next_if_le(&mut self.clock, limit),
+            None => self.scheduler.pop_next(&mut self.clock),
+        };
+        let next = match next {
             Ok(ev) => ev,
             Err(verdict) => {
                 self.record_non_pass_verdict(&verdict);
@@ -218,39 +226,54 @@ impl SimRuntime {
                     .as_mut()
                     .map(|r| (r.next_unit_f64() - 0.5) * 0.1)
                     .unwrap_or(0.0);
-                // Stage updates on a clone so any solver failure leaves self.plant and PRNG uncorrupted.
-                let mut next_plant = self.plant.clone();
-                next_plant.params.r_sink_to_amb_base_k_per_w =
+                // Save the 6 Copy scalars before in-place step so any solver failure restores self.plant cleanly.
+                let saved_r_sink = self.plant.params.r_sink_to_amb_base_k_per_w;
+                let saved_c_cpu = self.plant.params.c_cpu_j_per_k;
+                let saved_fan_duty = self.plant.fan_duty_pct;
+                let saved_ambient = self.plant.ambient_temp_c;
+                let saved_cpu_temp = self.plant.cpu_temp_c;
+                let saved_cpu_power = self.plant.cpu_power_w;
+
+                let has_profiles = !self.plant.active_profiles.is_empty();
+                let has_worst_case_ambient = has_profiles
+                    && self
+                        .plant
+                        .active_profiles
+                        .contains_key("worst_case_ambient");
+                let has_sudden_load_step =
+                    has_profiles && self.plant.active_profiles.contains_key("sudden_load_step");
+
+                self.plant.params.r_sink_to_amb_base_k_per_w =
                     canonicalize_f64(self.ports.hardware.r_th_base);
-                next_plant.params.c_cpu_j_per_k = canonicalize_f64(self.ports.hardware.c_th);
-                next_plant.fan_duty_pct = self.ports.current_fan_duty_pct();
-                if !next_plant
-                    .active_profiles
-                    .contains_key("worst_case_ambient")
-                {
-                    next_plant.ambient_temp_c =
+                self.plant.params.c_cpu_j_per_k = canonicalize_f64(self.ports.hardware.c_th);
+                self.plant.fan_duty_pct = self.ports.current_fan_duty_pct();
+                if !has_worst_case_ambient {
+                    self.plant.ambient_temp_c =
                         canonicalize_f64(self.ports.hardware.ambient_temp_c);
                 }
-                next_plant.cpu_temp_c = canonicalize_f64(self.ports.hardware.cpu_temp_c);
-                if !next_plant.active_profiles.contains_key("sudden_load_step") {
-                    next_plant.cpu_power_w = canonicalize_f64((*power_w + noise).max(0.0));
+                self.plant.cpu_temp_c = canonicalize_f64(self.ports.hardware.cpu_temp_c);
+                if !has_sudden_load_step {
+                    self.plant.cpu_power_w = canonicalize_f64((*power_w + noise).max(0.0));
                 }
-                let out = next_plant.step_dt(&self.solver, dt_s).map_err(|err| {
+                let out = self.plant.step_dt(&self.solver, dt_s).map_err(|err| {
+                    self.plant.params.r_sink_to_amb_base_k_per_w = saved_r_sink;
+                    self.plant.params.c_cpu_j_per_k = saved_c_cpu;
+                    self.plant.fan_duty_pct = saved_fan_duty;
+                    self.plant.ambient_temp_c = saved_ambient;
+                    self.plant.cpu_temp_c = saved_cpu_temp;
+                    self.plant.cpu_power_w = saved_cpu_power;
                     let v = Verdict::from(err);
                     self.record_non_pass_verdict(&v);
                     v
                 })?;
-                if let Some(rng) = staged_plant_rng {
-                    self.session.rng_streams.insert("plant".to_owned(), rng);
-                }
-                next_plant.last_boot_ns = self.clock.boot_now().boot_ns;
-                self.plant = next_plant;
-                self.ports.set_cpu_temp(out.cpu_temp_c);
-                if self
-                    .plant
-                    .active_profiles
-                    .contains_key("worst_case_ambient")
+                if let (Some(rng), Some(slot)) =
+                    (staged_plant_rng, self.session.rng_streams.get_mut("plant"))
                 {
+                    *slot = rng;
+                }
+                self.plant.last_boot_ns = self.clock.boot_now().boot_ns;
+                self.ports.set_cpu_temp(out.cpu_temp_c);
+                if has_worst_case_ambient {
                     self.ports.hardware.ambient_temp_c =
                         canonicalize_f64(self.plant.ambient_temp_c);
                 }
@@ -458,16 +481,12 @@ impl SimRuntime {
         if matches!(self.oracle.verdict, Verdict::InfrastructureError { .. }) {
             return self.oracle.verdict.clone();
         }
-        while self
-            .scheduler
-            .peek_next_time()
-            .is_some_and(|next_t| next_t <= end_t_ns)
-        {
-            if self.step_next().is_err() {
-                return self.oracle.verdict.clone();
+        loop {
+            match self.step_next_inner(Some(end_t_ns)) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return self.oracle.verdict.clone(),
             }
         }
-        self.oracle.verdict.clone()
     }
 
     /// Evaluates a full run-level or scoped verdict through the epistemically isolated

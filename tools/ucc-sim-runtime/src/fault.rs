@@ -181,11 +181,17 @@ pub struct FaultEngine {
     fired_log: Vec<FiredFault>,
     next_fired_seq: u64,
     active_by_point: [ActivePointIndex; 4],
+    active_points_mask: u8,
 }
 
 impl FaultEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    pub const fn has_active_rules(&self) -> bool {
+        self.active_points_mask != 0
     }
 
     /// Registers a fault rule fail-closed without overwriting existing rules on `u64::MAX` exhaustion.
@@ -205,7 +211,9 @@ impl FaultEngine {
         }
         self.next_rule_id = next_id;
         if remaining_triggers != Some(0) {
-            self.active_by_point[point as usize].insert(resource.as_deref(), rule_id);
+            let point_idx = point as usize;
+            self.active_by_point[point_idx].insert(resource.as_deref(), rule_id);
+            self.active_points_mask |= 1u8 << point_idx;
         }
         self.rules.insert(
             rule_id,
@@ -235,7 +243,11 @@ impl FaultEngine {
     /// Removes a fault rule by `rule_id`.
     pub fn remove_rule(&mut self, rule_id: u64) -> Option<FaultRule> {
         let removed = self.rules.remove(&rule_id)?;
-        self.active_by_point[removed.point as usize].remove(removed.resource.as_deref(), rule_id);
+        let point_idx = removed.point as usize;
+        self.active_by_point[point_idx].remove(removed.resource.as_deref(), rule_id);
+        if self.active_by_point[point_idx].is_empty() {
+            self.active_points_mask &= !(1u8 << point_idx);
+        }
         Some(removed)
     }
 
@@ -247,12 +259,12 @@ impl FaultEngine {
         point: FaultPoint,
         t_ns: u64,
     ) -> Option<FaultKind> {
-        let bucket = &self.active_by_point[point as usize];
-        if bucket.is_empty() {
+        let point_idx = point as usize;
+        if (self.active_points_mask & (1u8 << point_idx)) == 0 {
             return None;
         }
-        let rule_id = bucket.first_matching(resource)?;
-        let (kind, exhausted_resource) = {
+        let rule_id = self.active_by_point[point_idx].first_matching(resource)?;
+        let (kind, exhausted_is_wildcard) = {
             let rule = self.rules.get_mut(&rule_id)?;
             if let Some(ref mut rem) = rule.remaining_triggers {
                 *rem = rem.saturating_sub(1);
@@ -261,14 +273,18 @@ impl FaultEngine {
             (
                 rule.kind,
                 if exhausted {
-                    Some(rule.resource.clone())
+                    Some(rule.resource.is_none())
                 } else {
                     None
                 },
             )
         };
-        if let Some(res_opt) = exhausted_resource {
-            self.active_by_point[point as usize].remove(res_opt.as_deref(), rule_id);
+        if let Some(is_wildcard) = exhausted_is_wildcard {
+            self.active_by_point[point_idx]
+                .remove(if is_wildcard { None } else { Some(resource) }, rule_id);
+            if self.active_by_point[point_idx].is_empty() {
+                self.active_points_mask &= !(1u8 << point_idx);
+            }
         }
         if let Some(next_seq) = self.next_fired_seq.checked_add(1) {
             let seq = self.next_fired_seq;
@@ -302,9 +318,12 @@ impl FaultEngine {
 
     pub fn from_state(state: &FaultState) -> Self {
         let mut active_by_point: [ActivePointIndex; 4] = Default::default();
+        let mut active_points_mask = 0u8;
         for (&rule_id, rule) in &state.rules {
             if rule.remaining_triggers != Some(0) {
-                active_by_point[rule.point as usize].insert(rule.resource.as_deref(), rule_id);
+                let point_idx = rule.point as usize;
+                active_by_point[point_idx].insert(rule.resource.as_deref(), rule_id);
+                active_points_mask |= 1u8 << point_idx;
             }
         }
         let next_fired_seq = state
@@ -317,6 +336,7 @@ impl FaultEngine {
             fired_log: state.fired_log.clone(),
             next_fired_seq,
             active_by_point,
+            active_points_mask,
         }
     }
 }

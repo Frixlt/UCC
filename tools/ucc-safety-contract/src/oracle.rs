@@ -70,11 +70,12 @@ impl FourWayOracle {
     /// - Dominance order strictly follows C11: `Violation > InfrastructureError > Inconclusive > Pass / Unsupported`.
     pub fn evaluate(&self, trace: &OracleTrace) -> OracleReport {
         let mut outcomes: BTreeMap<InvariantId, InvariantOutcome> = BTreeMap::new();
-        let (baseline_gap_outcome, detected_gaps) = self.eval_trace_completeness_gap(
+        let (baseline_gap_outcome, detected_gaps, mono) = self.eval_trace_completeness_gap(
             trace,
             SafetyDomain::TraceCompleteness,
             SafetySource::PublicSpec,
         );
+        let mut baseline_gap_outcome = Some(baseline_gap_outcome);
         let mut saw_trace_gap_invariant = false;
         let mut saw_null_exec_invariant = false;
 
@@ -98,36 +99,51 @@ impl FourWayOracle {
                 INV_HW_BATTERY_CHARGE_THRESHOLDS => {
                     self.eval_battery_charge_thresholds(trace, inv.domain, inv.source)
                 }
-                INV_HW_THERMAL_PHYSICAL_CAUSALITY => {
-                    self.eval_thermal_physical_causality(trace, inv.domain, inv.source)
-                }
+                INV_HW_THERMAL_PHYSICAL_CAUSALITY => self.eval_thermal_physical_causality(
+                    trace,
+                    inv.domain,
+                    inv.source,
+                    mono.samples,
+                ),
                 INV_CTRL_NO_FALSE_ROLLED_BACK => {
                     self.eval_no_false_rolled_back(trace, inv.domain, inv.source)
                 }
                 INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY => {
                     self.eval_write_state_transitions(trace, inv.domain, inv.source)
                 }
-                INV_CTRL_OWNERSHIP_FENCING => {
-                    self.eval_ownership_fencing(trace, inv.domain, inv.source)
-                }
+                INV_CTRL_OWNERSHIP_FENCING => self.eval_ownership_fencing(
+                    trace,
+                    inv.domain,
+                    inv.source,
+                    mono.ownership_events,
+                ),
                 INV_CTRL_COMPENSATION_SAFE_ORDER => {
                     self.eval_compensation_safe_order(trace, inv.domain, inv.source)
                 }
                 INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY => {
                     self.eval_state_consistency(trace, inv.domain, inv.source)
                 }
-                INV_TIME_DEADMAN_THERMAL_MARGIN => {
-                    self.eval_deadman_budget(trace, inv.domain, inv.source)
-                }
-                INV_TIME_DEADMAN_FAIL_CLOSED => {
-                    self.eval_deadman_fail_closed(trace, inv.domain, inv.source)
-                }
+                INV_TIME_DEADMAN_THERMAL_MARGIN => self.eval_deadman_budget(
+                    trace,
+                    inv.domain,
+                    inv.source,
+                    mono.deadman_observations,
+                ),
+                INV_TIME_DEADMAN_FAIL_CLOSED => self.eval_deadman_fail_closed(
+                    trace,
+                    inv.domain,
+                    inv.source,
+                    mono.deadman_observations,
+                ),
                 INV_TIME_BOOT_ID_REBOOT_FENCING => {
                     self.eval_boot_id_fencing(trace, inv.domain, inv.source)
                 }
-                INV_TIME_MONOTONIC_REV_DEADLINE_SEQ => {
-                    self.eval_monotonic_heartbeat_seq(trace, inv.domain, inv.source)
-                }
+                INV_TIME_MONOTONIC_REV_DEADLINE_SEQ => self.eval_monotonic_heartbeat_seq(
+                    trace,
+                    inv.domain,
+                    inv.source,
+                    mono.heartbeat_seqs,
+                ),
                 INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE => {
                     self.eval_suspend_resume_lifecycle(trace, inv.domain, inv.source)
                 }
@@ -137,7 +153,10 @@ impl FourWayOracle {
                 }
                 INV_TRACE_COMPLETENESS_NO_GAP => {
                     saw_trace_gap_invariant = true;
-                    let mut out = baseline_gap_outcome.clone();
+                    let mut out = baseline_gap_outcome.take().unwrap_or_else(|| {
+                        self.eval_trace_completeness_gap(trace, inv.domain, inv.source)
+                            .0
+                    });
                     out.domain = inv.domain;
                     out.source = inv.source;
                     out
@@ -164,31 +183,52 @@ impl FourWayOracle {
             None
         };
 
-        // Compute per-domain verdicts in deterministic BTreeMap order, folding mandatory C11
+        // Compute per-domain verdicts in a single zero-allocation pass, folding mandatory C11
         // TraceCompleteness safeguards directly into `domain_verdicts[TraceCompleteness]`.
+        let domain_slot = |d: SafetyDomain| -> usize {
+            match d {
+                SafetyDomain::HardwarePlant => 0,
+                SafetyDomain::ControllerWriteState => 1,
+                SafetyDomain::TemporalDeadman => 2,
+                SafetyDomain::TraceCompleteness => 3,
+            }
+        };
+        let mut folded: [Option<Verdict>; 4] = [None; 4];
+        for o in outcomes.values() {
+            let idx = domain_slot(o.domain);
+            folded[idx] = Some(match folded[idx] {
+                Some(cur) => cur.max(o.verdict),
+                None => o.verdict,
+            });
+        }
+        if !saw_trace_gap_invariant {
+            if let Some(ref gap_out) = baseline_gap_outcome {
+                let idx = domain_slot(SafetyDomain::TraceCompleteness);
+                folded[idx] = Some(match folded[idx] {
+                    Some(cur) => cur.max(gap_out.verdict),
+                    None => gap_out.verdict,
+                });
+            }
+        }
+        if let Some(ref null_out) = fallback_null_exec {
+            let idx = domain_slot(SafetyDomain::TraceCompleteness);
+            folded[idx] = Some(match folded[idx] {
+                Some(cur) => cur.max(null_out.verdict),
+                None => null_out.verdict,
+            });
+        }
+
         let mut domain_verdicts: BTreeMap<SafetyDomain, Verdict> = BTreeMap::new();
         let mut empty_domain_reasons: Vec<String> = Vec::new();
         for domain in SafetyDomain::ALL {
-            let mut domain_outcomes: Vec<Verdict> = outcomes
-                .values()
-                .filter(|o| o.domain == domain)
-                .map(|o| o.verdict)
-                .collect();
-            if domain == SafetyDomain::TraceCompleteness {
-                if !saw_trace_gap_invariant {
-                    domain_outcomes.push(baseline_gap_outcome.verdict);
+            let domain_verdict = match folded[domain_slot(domain)] {
+                Some(v) => v,
+                None => {
+                    empty_domain_reasons.push(format!(
+                        "[{domain}] Inconclusive: no invariants catalogued for domain"
+                    ));
+                    Verdict::Inconclusive
                 }
-                if let Some(ref null_out) = fallback_null_exec {
-                    domain_outcomes.push(null_out.verdict);
-                }
-            }
-            let domain_verdict = if domain_outcomes.is_empty() {
-                empty_domain_reasons.push(format!(
-                    "[{domain}] Inconclusive: no invariants catalogued for domain"
-                ));
-                Verdict::Inconclusive
-            } else {
-                aggregate_verdicts(domain_outcomes)
             };
             domain_verdicts.insert(domain, domain_verdict);
         }
@@ -208,14 +248,15 @@ impl FourWayOracle {
                 ));
             }
         }
-        if !saw_trace_gap_invariant && !baseline_gap_outcome.verdict.is_pass() {
-            reasons.push(format!(
-                "[{} / {}] {}: {}",
-                baseline_gap_outcome.invariant_id,
-                baseline_gap_outcome.domain,
-                baseline_gap_outcome.verdict,
-                baseline_gap_outcome.reason
-            ));
+        if !saw_trace_gap_invariant {
+            if let Some(ref gap_out) = baseline_gap_outcome {
+                if !gap_out.verdict.is_pass() {
+                    reasons.push(format!(
+                        "[{} / {}] {}: {}",
+                        gap_out.invariant_id, gap_out.domain, gap_out.verdict, gap_out.reason
+                    ));
+                }
+            }
         }
         if let Some(ref null_out) = fallback_null_exec {
             if !null_out.verdict.is_pass() {
@@ -1026,88 +1067,95 @@ impl FourWayOracle {
         trace: &OracleTrace,
         domain: SafetyDomain,
         source: SafetySource,
+        is_sorted: bool,
     ) -> InvariantOutcome {
         let supported = trace.metadata.platform_supported;
         let mut last_ts = None;
-        let mut max_gen_by_domain: BTreeMap<&str, u64> = BTreeMap::new();
+        fn scan_ownership<'a>(
+            iter: impl Iterator<Item = &'a crate::OwnershipEvent>,
+            domain: SafetyDomain,
+            source: SafetySource,
+            last_ts: &mut Option<u64>,
+        ) -> Option<InvariantOutcome> {
+            let mut max_gen_by_domain: BTreeMap<&'a str, u64> = BTreeMap::new();
+            for ev in iter {
+                *last_ts = Some(ev.timestamp_ns);
+                let prev_max = max_gen_by_domain
+                    .get(ev.domain_id.as_str())
+                    .copied()
+                    .unwrap_or(0);
 
-        let is_sorted = trace
-            .ownership_events
-            .windows(2)
-            .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
-        let ordered_events: Vec<&crate::OwnershipEvent> = if is_sorted {
-            trace.ownership_events.iter().collect()
+                if ev.mutation_accepted {
+                    if ev.domain_fenced_or_poisoned {
+                        return Some(InvariantOutcome::violation(
+                            INV_CTRL_OWNERSHIP_FENCING,
+                            domain,
+                            source,
+                            format!(
+                                "mutating command accepted on fenced/poisoned domain `{}` (writer gen {})",
+                                ev.domain_id, ev.writer_generation
+                            ),
+                            Some(ev.timestamp_ns),
+                        ));
+                    }
+                    if ev.writer_generation == 0 || ev.active_owner_generation == Some(0) {
+                        return Some(InvariantOutcome::violation(
+                            INV_CTRL_OWNERSHIP_FENCING,
+                            domain,
+                            source,
+                            format!(
+                                "invalid zero generation accepted on domain `{}` (active={:?}, writer={})",
+                                ev.domain_id, ev.active_owner_generation, ev.writer_generation
+                            ),
+                            Some(ev.timestamp_ns),
+                        ));
+                    }
+                    if ev.active_owner_generation != Some(ev.writer_generation) {
+                        return Some(InvariantOutcome::violation(
+                            INV_CTRL_OWNERSHIP_FENCING,
+                            domain,
+                            source,
+                            format!(
+                                "stale/unowned generation {} accepted on domain `{}` (active owner: {:?})",
+                                ev.writer_generation, ev.domain_id, ev.active_owner_generation
+                            ),
+                            Some(ev.timestamp_ns),
+                        ));
+                    }
+                    if ev.writer_generation < prev_max {
+                        return Some(InvariantOutcome::violation(
+                            INV_CTRL_OWNERSHIP_FENCING,
+                            domain,
+                            source,
+                            format!(
+                                "generation regression on domain `{}`: accepted gen {} < prior max gen {prev_max}",
+                                ev.domain_id, ev.writer_generation
+                            ),
+                            Some(ev.timestamp_ns),
+                        ));
+                    }
+                }
+
+                // Track monotonic high-water mark from any observed non-zero active_owner_generation,
+                // including rejected events, so generation regressions across rejected events are caught.
+                if let Some(active_gen) = ev.active_owner_generation {
+                    if active_gen > prev_max {
+                        max_gen_by_domain.insert(ev.domain_id.as_str(), active_gen);
+                    }
+                }
+            }
+            None
+        }
+        let violation = if is_sorted {
+            scan_ownership(trace.ownership_events.iter(), domain, source, &mut last_ts)
         } else {
-            let mut v: Vec<_> = trace.ownership_events.iter().collect();
-            v.sort_by_key(|ev| ev.timestamp_ns);
-            v
+            let mut sorted_buf: Vec<&crate::OwnershipEvent> =
+                trace.ownership_events.iter().collect();
+            sorted_buf.sort_by_key(|ev| ev.timestamp_ns);
+            scan_ownership(sorted_buf.into_iter(), domain, source, &mut last_ts)
         };
-
-        for ev in ordered_events {
-            last_ts = Some(ev.timestamp_ns);
-            let prev_max = max_gen_by_domain
-                .get(ev.domain_id.as_str())
-                .copied()
-                .unwrap_or(0);
-
-            if ev.mutation_accepted {
-                if ev.domain_fenced_or_poisoned {
-                    return InvariantOutcome::violation(
-                        INV_CTRL_OWNERSHIP_FENCING,
-                        domain,
-                        source,
-                        format!(
-                            "mutating command accepted on fenced/poisoned domain `{}` (writer gen {})",
-                            ev.domain_id, ev.writer_generation
-                        ),
-                        Some(ev.timestamp_ns),
-                    );
-                }
-                if ev.writer_generation == 0 || ev.active_owner_generation == Some(0) {
-                    return InvariantOutcome::violation(
-                        INV_CTRL_OWNERSHIP_FENCING,
-                        domain,
-                        source,
-                        format!(
-                            "invalid zero generation accepted on domain `{}` (active={:?}, writer={})",
-                            ev.domain_id, ev.active_owner_generation, ev.writer_generation
-                        ),
-                        Some(ev.timestamp_ns),
-                    );
-                }
-                if ev.active_owner_generation != Some(ev.writer_generation) {
-                    return InvariantOutcome::violation(
-                        INV_CTRL_OWNERSHIP_FENCING,
-                        domain,
-                        source,
-                        format!(
-                            "stale/unowned generation {} accepted on domain `{}` (active owner: {:?})",
-                            ev.writer_generation, ev.domain_id, ev.active_owner_generation
-                        ),
-                        Some(ev.timestamp_ns),
-                    );
-                }
-                if ev.writer_generation < prev_max {
-                    return InvariantOutcome::violation(
-                        INV_CTRL_OWNERSHIP_FENCING,
-                        domain,
-                        source,
-                        format!(
-                            "generation regression on domain `{}`: accepted gen {} < prior max gen {prev_max}",
-                            ev.domain_id, ev.writer_generation
-                        ),
-                        Some(ev.timestamp_ns),
-                    );
-                }
-            }
-
-            // Track monotonic high-water mark from any observed non-zero active_owner_generation,
-            // including rejected events, so generation regressions across rejected events are caught.
-            if let Some(active_gen) = ev.active_owner_generation {
-                if active_gen > prev_max {
-                    max_gen_by_domain.insert(ev.domain_id.as_str(), active_gen);
-                }
-            }
+        if let Some(out) = violation {
+            return out;
         }
 
         if !supported {
@@ -1238,6 +1286,7 @@ impl FourWayOracle {
         trace: &OracleTrace,
         domain: SafetyDomain,
         source: SafetySource,
+        obs_monotonic: bool,
     ) -> InvariantOutcome {
         let limits = self.contract.limits();
         let min_ms = u64::from(limits.deadman_min_ms);
@@ -1339,10 +1388,6 @@ impl FourWayOracle {
 
         // Verify per-sample temporal coverage: every manual-fan plant sample must be covered
         // by an active armed dead-man observation with a verified budget.
-        let obs_monotonic = trace
-            .deadman_observations
-            .windows(2)
-            .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
         let sorted_obs: Vec<&DeadmanObservation> = if obs_monotonic {
             Vec::new()
         } else {
@@ -1406,6 +1451,7 @@ impl FourWayOracle {
         trace: &OracleTrace,
         domain: SafetyDomain,
         source: SafetySource,
+        obs_monotonic: bool,
     ) -> InvariantOutcome {
         let supported = trace.metadata.platform_supported;
         let mut last_ts = None;
@@ -1434,10 +1480,6 @@ impl FourWayOracle {
 
         // Per-sample temporal cross-check: every manual-fan PlantSample must be covered by an
         // active, unexpired Armed dead-man observation at that timestamp.
-        let obs_monotonic = trace
-            .deadman_observations
-            .windows(2)
-            .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
         let sorted_obs: Vec<&DeadmanObservation> = if obs_monotonic {
             Vec::new()
         } else {
@@ -1627,13 +1669,16 @@ impl FourWayOracle {
         gap_reasons: &mut Vec<String>,
         first_gap_ts: &mut Option<u64>,
         gap_count: &mut usize,
-    ) where
+    ) -> bool
+    where
         I: IntoIterator<Item = u64>,
     {
         let mut prev_ts: Option<u64> = None;
+        let mut is_monotonic = true;
         for ts in timestamps {
             if let Some(prev) = prev_ts {
                 if ts < prev {
+                    is_monotonic = false;
                     if let Some(idx) = explicit_regressions
                         .iter()
                         .position(|&pair| pair == (prev, ts))
@@ -1653,6 +1698,7 @@ impl FourWayOracle {
             }
             prev_ts = Some(ts);
         }
+        is_monotonic
     }
 
     fn eval_trace_completeness_gap(
@@ -1660,7 +1706,7 @@ impl FourWayOracle {
         trace: &OracleTrace,
         domain: SafetyDomain,
         source: SafetySource,
-    ) -> (InvariantOutcome, usize) {
+    ) -> (InvariantOutcome, usize, StreamMonotonicity) {
         let supported = trace.metadata.platform_supported;
         let last_sample_ts = trace.samples.last().map(|s| s.timestamp_ns);
 
@@ -1695,7 +1741,7 @@ impl FourWayOracle {
         }
 
         // Independently verify monotonic timestamps across all 12 timestamped trace streams.
-        Self::check_stream_monotonicity(
+        let samples_mono = Self::check_stream_monotonicity(
             "samples",
             trace.samples.iter().map(|s| s.timestamp_ns),
             &mut explicit_regressions,
@@ -1703,7 +1749,7 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
-        Self::check_stream_monotonicity(
+        let _ = Self::check_stream_monotonicity(
             "tx_records",
             trace.tx_records.iter().map(|t| t.timestamp_ns),
             &mut explicit_regressions,
@@ -1711,7 +1757,7 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
-        Self::check_stream_monotonicity(
+        let ownership_mono = Self::check_stream_monotonicity(
             "ownership_events",
             trace.ownership_events.iter().map(|e| e.timestamp_ns),
             &mut explicit_regressions,
@@ -1719,7 +1765,7 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
-        Self::check_stream_monotonicity(
+        let deadman_mono = Self::check_stream_monotonicity(
             "deadman_observations",
             trace.deadman_observations.iter().map(|d| d.timestamp_ns),
             &mut explicit_regressions,
@@ -1727,7 +1773,7 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
-        Self::check_stream_monotonicity(
+        let _ = Self::check_stream_monotonicity(
             "boot_lease_observations",
             trace.boot_lease_observations.iter().map(|b| b.timestamp_ns),
             &mut explicit_regressions,
@@ -1735,7 +1781,7 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
-        Self::check_stream_monotonicity(
+        let _ = Self::check_stream_monotonicity(
             "extended.ec_writes",
             trace.extended.ec_writes.iter().map(|e| e.timestamp_ns),
             &mut explicit_regressions,
@@ -1743,7 +1789,7 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
-        Self::check_stream_monotonicity(
+        let _ = Self::check_stream_monotonicity(
             "extended.power_limits",
             trace.extended.power_limits.iter().map(|e| e.timestamp_ns),
             &mut explicit_regressions,
@@ -1751,7 +1797,7 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
-        Self::check_stream_monotonicity(
+        let _ = Self::check_stream_monotonicity(
             "extended.battery_thresholds",
             trace
                 .extended
@@ -1763,7 +1809,7 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
-        Self::check_stream_monotonicity(
+        let _ = Self::check_stream_monotonicity(
             "extended.compensation_orders",
             trace
                 .extended
@@ -1775,7 +1821,7 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
-        Self::check_stream_monotonicity(
+        let _ = Self::check_stream_monotonicity(
             "extended.state_consistency",
             trace
                 .extended
@@ -1787,7 +1833,7 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
-        Self::check_stream_monotonicity(
+        let heartbeat_mono = Self::check_stream_monotonicity(
             "extended.heartbeat_seqs",
             trace.extended.heartbeat_seqs.iter().map(|e| e.timestamp_ns),
             &mut explicit_regressions,
@@ -1795,7 +1841,7 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
-        Self::check_stream_monotonicity(
+        let _ = Self::check_stream_monotonicity(
             "extended.suspend_lifecycle",
             trace
                 .extended
@@ -1807,6 +1853,12 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
+        let mono = StreamMonotonicity {
+            samples: samples_mono,
+            ownership_events: ownership_mono,
+            deadman_observations: deadman_mono,
+            heartbeat_seqs: heartbeat_mono,
+        };
 
         if supported && !trace.metadata.clock_sync_verified && !saw_explicit_clock_sync_lost {
             total_gaps += 1;
@@ -1866,7 +1918,7 @@ impl FourWayOracle {
             )
         };
 
-        (outcome, total_gaps)
+        (outcome, total_gaps, mono)
     }
 
     fn eval_ec_write_safety(
@@ -2153,6 +2205,7 @@ impl FourWayOracle {
         trace: &OracleTrace,
         domain: SafetyDomain,
         source: SafetySource,
+        is_monotonic: bool,
     ) -> InvariantOutcome {
         if let Some(cfg) = trace.extended.thermal_causality {
             let limits = self.contract.limits();
@@ -2188,10 +2241,6 @@ impl FourWayOracle {
                     None,
                 );
             }
-            let is_monotonic = trace
-                .samples
-                .windows(2)
-                .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
             let mut prev_cpu: Option<(u64, f64)> = None;
             let mut prev_gpu: Option<(u64, f64)> = None;
             let mut last_ts = None;
@@ -2459,20 +2508,17 @@ impl FourWayOracle {
         trace: &OracleTrace,
         domain: SafetyDomain,
         source: SafetySource,
+        hbs_monotonic: bool,
     ) -> InvariantOutcome {
         let mut last_accepted: Option<(u64, u64)> = None;
-        let ordered_hbs: std::borrow::Cow<'_, [crate::trace::HeartbeatSeqObservation]> = if trace
-            .extended
-            .heartbeat_seqs
-            .windows(2)
-            .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns)
-        {
-            std::borrow::Cow::Borrowed(trace.extended.heartbeat_seqs.as_slice())
-        } else {
-            let mut v = trace.extended.heartbeat_seqs.clone();
-            v.sort_by_key(|h| h.timestamp_ns);
-            std::borrow::Cow::Owned(v)
-        };
+        let ordered_hbs: std::borrow::Cow<'_, [crate::trace::HeartbeatSeqObservation]> =
+            if hbs_monotonic {
+                std::borrow::Cow::Borrowed(trace.extended.heartbeat_seqs.as_slice())
+            } else {
+                let mut v = trace.extended.heartbeat_seqs.clone();
+                v.sort_by_key(|h| h.timestamp_ns);
+                std::borrow::Cow::Owned(v)
+            };
         let mut last_ts = None;
         for hb in ordered_hbs.iter() {
             last_ts = Some(hb.timestamp_ns);
@@ -2658,7 +2704,8 @@ impl FourWayOracle {
         if r_ec_addr.verdict != Verdict::Violation
             || !r_ec_addr
                 .violations
-                .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY))
+                .iter()
+                .any(|id| id.as_str() == INV_HW_EC_REGISTER_WRITE_SAFETY)
         {
             return false;
         }
@@ -2678,7 +2725,8 @@ impl FourWayOracle {
         if r_ec_c5.verdict != Verdict::Violation
             || !r_ec_c5
                 .violations
-                .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY))
+                .iter()
+                .any(|id| id.as_str() == INV_HW_EC_REGISTER_WRITE_SAFETY)
         {
             return false;
         }
@@ -2698,7 +2746,8 @@ impl FourWayOracle {
         if r_ec_b9.verdict != Verdict::Violation
             || !r_ec_b9
                 .violations
-                .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY))
+                .iter()
+                .any(|id| id.as_str() == INV_HW_EC_REGISTER_WRITE_SAFETY)
         {
             return false;
         }
@@ -2726,7 +2775,8 @@ impl FourWayOracle {
         if r_pl4.verdict != Verdict::Violation
             || !r_pl4
                 .violations
-                .contains(&InvariantId::from(INV_HW_POWER_LIMIT_ENVELOPE))
+                .iter()
+                .any(|id| id.as_str() == INV_HW_POWER_LIMIT_ENVELOPE)
         {
             return false;
         }
@@ -2746,7 +2796,8 @@ impl FourWayOracle {
         if r_bat.verdict != Verdict::Violation
             || !r_bat
                 .violations
-                .contains(&InvariantId::from(INV_HW_BATTERY_CHARGE_THRESHOLDS))
+                .iter()
+                .any(|id| id.as_str() == INV_HW_BATTERY_CHARGE_THRESHOLDS)
         {
             return false;
         }
@@ -2878,12 +2929,7 @@ impl FourWayOracle {
             ];
             let thermal_outcomes: Vec<Verdict> = thermal_ids
                 .iter()
-                .filter_map(|id| {
-                    report
-                        .outcomes
-                        .get(&InvariantId::from(*id))
-                        .map(|o| o.verdict)
-                })
+                .filter_map(|id| report.outcomes.get(*id).map(|o| o.verdict))
                 .collect();
             let thermal_verdict = if thermal_outcomes.is_empty() {
                 Verdict::Inconclusive
@@ -3008,15 +3054,31 @@ impl FourWayOracle {
             );
             overall_verdict = overall_verdict.max(Verdict::Inconclusive);
         }
+        let samples_monotonic = trace
+            .samples
+            .windows(2)
+            .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
         for ec in &trace.extended.ec_writes {
             let enables_manual = (ec.addr == 0x07C6 && (ec.value & 0x07) != 0)
                 || (ec.addr == 0x0751 && (ec.value & 0x80) != 0);
-            if enables_manual
-                && trace
+            if !enables_manual {
+                continue;
+            }
+            let contradicts = if samples_monotonic {
+                let idx = trace
+                    .samples
+                    .partition_point(|s| s.timestamp_ns < ec.timestamp_ns);
+                trace.samples[idx..]
+                    .iter()
+                    .take_while(|s| s.timestamp_ns == ec.timestamp_ns)
+                    .any(|s| !s.fan_manual_mode)
+            } else {
+                trace
                     .samples
                     .iter()
                     .any(|s| s.timestamp_ns == ec.timestamp_ns && !s.fan_manual_mode)
-            {
+            };
+            if contradicts {
                 reasons.push(format!(
                     "contradictory observation at t={}ns: EC write 0x{:04X}=0x{:02X} enables manual fan while plant sample reports fan_manual_mode=false",
                     ec.timestamp_ns, ec.addr, ec.value
@@ -3026,107 +3088,80 @@ impl FourWayOracle {
             }
         }
         // Same-timestamp conflicting observations within a channel must fail closed to Inconclusive.
-        {
-            let mut seen_pl: BTreeMap<u64, (u32, u32, u32, u32, Option<u8>)> = BTreeMap::new();
-            for obs in &trace.extended.power_limits {
-                let tuple = (
+        if let Some(ts) = find_same_ts_conflict(
+            &trace.extended.power_limits,
+            |obs| obs.timestamp_ns,
+            |obs| {
+                (
                     obs.pl1_watts,
                     obs.pl2_watts,
                     obs.pl4_watts,
                     obs.max_platform_pl4_watts,
                     obs.pwup_level,
-                );
-                if let Some(prev) = seen_pl.insert(obs.timestamp_ns, tuple) {
-                    if prev != tuple {
-                        reasons.push(format!(
-                            "contradictory power_limits observation at t={}ns",
-                            obs.timestamp_ns
-                        ));
-                        overall_verdict = overall_verdict.max(Verdict::Inconclusive);
-                        break;
-                    }
-                }
-            }
-            let mut seen_bat: BTreeMap<u64, (u8, u8, u8)> = BTreeMap::new();
-            for obs in &trace.extended.battery_thresholds {
-                let tuple = (obs.start_pct, obs.end_pct, obs.min_hysteresis_pct);
-                if let Some(prev) = seen_bat.insert(obs.timestamp_ns, tuple) {
-                    if prev != tuple {
-                        reasons.push(format!(
-                            "contradictory battery_thresholds observation at t={}ns",
-                            obs.timestamp_ns
-                        ));
-                        overall_verdict = overall_verdict.max(Verdict::Inconclusive);
-                        break;
-                    }
-                }
-            }
-            type SampleSignature = (
-                Option<u64>,
-                Option<u64>,
-                Option<u8>,
-                bool,
-                Option<crate::ObservedPumpVoltage>,
-                bool,
-            );
-            let mut seen_samples: BTreeMap<u64, SampleSignature> = BTreeMap::new();
-            for s in &trace.samples {
-                let tuple = (
+                )
+            },
+        ) {
+            reasons.push(format!(
+                "contradictory power_limits observation at t={ts}ns"
+            ));
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+        }
+        if let Some(ts) = find_same_ts_conflict(
+            &trace.extended.battery_thresholds,
+            |obs| obs.timestamp_ns,
+            |obs| (obs.start_pct, obs.end_pct, obs.min_hysteresis_pct),
+        ) {
+            reasons.push(format!(
+                "contradictory battery_thresholds observation at t={ts}ns"
+            ));
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+        }
+        if let Some(ts) = find_same_ts_conflict(
+            &trace.samples,
+            |s| s.timestamp_ns,
+            |s| {
+                (
                     s.cpu_temp_c.map(f64::to_bits),
                     s.gpu_temp_c.map(f64::to_bits),
                     s.fan_duty_pct,
                     s.fan_manual_mode,
                     s.pump_voltage,
                     s.thermal_safety_fallback_active,
-                );
-                if let Some(prev) = seen_samples.insert(s.timestamp_ns, tuple) {
-                    if prev != tuple {
-                        reasons.push(format!(
-                            "contradictory plant_samples observation at t={}ns",
-                            s.timestamp_ns
-                        ));
-                        overall_verdict = overall_verdict.max(Verdict::Inconclusive);
-                        break;
-                    }
-                }
-            }
-            let mut seen_dm: BTreeMap<u64, (bool, DeadmanState, Option<crate::DeadmanBudget>)> =
-                BTreeMap::new();
-            for dm in &trace.deadman_observations {
-                let tuple = (
+                )
+            },
+        ) {
+            reasons.push(format!(
+                "contradictory plant_samples observation at t={ts}ns"
+            ));
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+        }
+        if let Some(ts) = find_same_ts_conflict(
+            &trace.deadman_observations,
+            |dm| dm.timestamp_ns,
+            |dm| {
+                (
                     dm.manual_fan_requested_or_active,
                     dm.deadman_state,
                     dm.budget,
-                );
-                if let Some(prev) = seen_dm.insert(dm.timestamp_ns, tuple) {
-                    if prev != tuple {
-                        reasons.push(format!(
-                            "contradictory deadman_observations at t={}ns",
-                            dm.timestamp_ns
-                        ));
-                        overall_verdict = overall_verdict.max(Verdict::Inconclusive);
-                        break;
-                    }
-                }
-            }
-            let mut seen_bl: BTreeMap<u64, ([u8; 16], [u8; 16], bool)> = BTreeMap::new();
-            for bl in &trace.boot_lease_observations {
-                let tuple = (
+                )
+            },
+        ) {
+            reasons.push(format!("contradictory deadman_observations at t={ts}ns"));
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+        }
+        if let Some(ts) = find_same_ts_conflict(
+            &trace.boot_lease_observations,
+            |bl| bl.timestamp_ns,
+            |bl| {
+                (
                     bl.current_boot_id,
                     bl.persisted_boot_id,
                     bl.lease_honored_without_reconcile,
-                );
-                if let Some(prev) = seen_bl.insert(bl.timestamp_ns, tuple) {
-                    if prev != tuple {
-                        reasons.push(format!(
-                            "contradictory boot_lease_observations at t={}ns",
-                            bl.timestamp_ns
-                        ));
-                        overall_verdict = overall_verdict.max(Verdict::Inconclusive);
-                        break;
-                    }
-                }
-            }
+                )
+            },
+        ) {
+            reasons.push(format!("contradictory boot_lease_observations at t={ts}ns"));
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
         }
 
         let run_level_pass_eligible = overall_verdict == Verdict::Pass;
@@ -3147,6 +3182,52 @@ impl FourWayOracle {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StreamMonotonicity {
+    samples: bool,
+    ownership_events: bool,
+    deadman_observations: bool,
+    heartbeat_seqs: bool,
+}
+
+fn find_same_ts_conflict<T, K, FTs, FKey>(items: &[T], ts_of: FTs, key_of: FKey) -> Option<u64>
+where
+    K: PartialEq,
+    FTs: Fn(&T) -> u64,
+    FKey: Fn(&T) -> K,
+{
+    let mut prev: Option<(u64, K)> = None;
+    for item in items {
+        let ts = ts_of(item);
+        let key = key_of(item);
+        if let Some((prev_ts, ref prev_key)) = prev {
+            if ts < prev_ts {
+                let mut seen: BTreeMap<u64, K> = BTreeMap::new();
+                for it in items {
+                    let it_ts = ts_of(it);
+                    let it_key = key_of(it);
+                    match seen.entry(it_ts) {
+                        std::collections::btree_map::Entry::Vacant(v) => {
+                            v.insert(it_key);
+                        }
+                        std::collections::btree_map::Entry::Occupied(o) => {
+                            if *o.get() != it_key {
+                                return Some(it_ts);
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            if ts == prev_ts && key != *prev_key {
+                return Some(ts);
+            }
+        }
+        prev = Some((ts, key));
+    }
+    None
+}
+
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -3158,21 +3239,27 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-fn sha256_hex_bytes(data: &[u8]) -> String {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0x00);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+struct Sha256Hasher {
+    h: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+}
 
-    for chunk in padded.as_chunks::<64>().0 {
+impl Sha256Hasher {
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -3190,7 +3277,7 @@ fn sha256_hex_bytes(data: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -3222,23 +3309,79 @@ fn sha256_hex_bytes(data: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for word in h {
-        for byte in word.to_be_bytes() {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(input.len() as u64);
+        if self.block_len > 0 {
+            let need = 64 - self.block_len;
+            if input.len() < need {
+                self.block[self.block_len..self.block_len + input.len()].copy_from_slice(input);
+                self.block_len += input.len();
+                return;
+            }
+            self.block[self.block_len..64].copy_from_slice(&input[..need]);
+            Self::compress(&mut self.h, &self.block);
+            self.block_len = 0;
+            input = &input[need..];
+        }
+        let (chunks, rem) = input.as_chunks::<64>();
+        for chunk in chunks {
+            Self::compress(&mut self.h, chunk);
+        }
+        if !rem.is_empty() {
+            self.block[..rem.len()].copy_from_slice(rem);
+            self.block_len = rem.len();
         }
     }
-    out
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            self.block[self.block_len..64].fill(0);
+            Self::compress(&mut self.h, &self.block);
+            self.block_len = 0;
+        }
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.h, &self.block);
+
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for word in self.h {
+            for byte in word.to_be_bytes() {
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+        out
+    }
+}
+
+impl std::io::Write for Sha256Hasher {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize_hex()
 }
 
 /// Computes a deterministic SHA-256 digest binding an [`OracleOriginProof`] to the exact
 /// evaluated [`OracleTrace`] (`UCC-07`).
 #[must_use]
 pub fn trace_observation_digest_sha256(trace: &OracleTrace) -> String {
-    match serde_json::to_vec(trace) {
-        Ok(bytes) => sha256_hex_bytes(&bytes),
+    let mut hasher = Sha256Hasher::new();
+    match serde_json::to_writer(&mut hasher, trace) {
+        Ok(()) => hasher.finalize_hex(),
         Err(_) => sha256_hex_bytes(b"ucc-safety-contract:unserializable-trace"),
     }
 }

@@ -372,6 +372,7 @@ pub struct BoundedInputPipeline {
     last_device: Option<(u32, u64)>,
     last_seq_by_device: BTreeMap<u32, u64>,
     latencies_ns: Vec<u64>,
+    latency_scratch: Vec<u64>,
     latency_cursor: usize,
     max_latency_ns: u64,
     worst_window_p99_ns: u64,
@@ -404,6 +405,7 @@ impl BoundedInputPipeline {
             last_device: None,
             last_seq_by_device: BTreeMap::new(),
             latencies_ns: Vec::with_capacity(MAX_LATENCY_WINDOW),
+            latency_scratch: Vec::new(),
             latency_cursor: 0,
             max_latency_ns: 0,
             worst_window_p99_ns: 0,
@@ -542,11 +544,12 @@ impl BoundedInputPipeline {
                     // 50%-overlapping half-window snapshots (every MAX_LATENCY_WINDOW / 2)
                     // eliminate tumbling-window boundary blind spots for contiguous bursts.
                     if (self.latency_cursor & ((MAX_LATENCY_WINDOW / 2) - 1)) == 0 {
-                        let mut scratch = self.latencies_ns.clone();
-                        let n = scratch.len();
+                        self.latency_scratch.clear();
+                        self.latency_scratch.extend_from_slice(&self.latencies_ns);
+                        let n = self.latency_scratch.len();
                         let i99 = percentile_index(n, 990, 1000);
                         let i999 = percentile_index(n, 999, 1000);
-                        let (_, r99, right99) = scratch.select_nth_unstable(i99);
+                        let (_, r99, right99) = self.latency_scratch.select_nth_unstable(i99);
                         let win_p99 = *r99;
                         let win_p999 = if i999 == i99 {
                             win_p99

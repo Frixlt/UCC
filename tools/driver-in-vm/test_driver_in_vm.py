@@ -717,18 +717,23 @@ class CausalVmRestoreTests(unittest.TestCase):
         import gzip
         import tempfile
 
-        with tempfile.TemporaryDirectory() as tmp:
-            big_raw = pathlib.Path(tmp) / "wmi.ko"
-            with big_raw.open("wb") as fh:
-                fh.truncate(RUNNER.MAX_KERNEL_MODULE_BYTES + 1)
-            with self.assertRaisesRegex(RuntimeError, "safety bound"):
-                RUNNER.decompress_kernel_module(big_raw)
+        orig_cap = RUNNER.MAX_KERNEL_MODULE_BYTES
+        try:
+            RUNNER.MAX_KERNEL_MODULE_BYTES = 64 * 1024
+            with tempfile.TemporaryDirectory() as tmp:
+                big_raw = pathlib.Path(tmp) / "wmi.ko"
+                with big_raw.open("wb") as fh:
+                    fh.truncate(RUNNER.MAX_KERNEL_MODULE_BYTES + 1)
+                with self.assertRaisesRegex(RuntimeError, "safety bound"):
+                    RUNNER.decompress_kernel_module(big_raw)
 
-            bomb_gz = pathlib.Path(tmp) / "wmi.ko.gz"
-            with gzip.open(bomb_gz, "wb") as gz_fh:
-                gz_fh.write(b"\x00" * (RUNNER.MAX_KERNEL_MODULE_BYTES + 1024))
-            with self.assertRaisesRegex(RuntimeError, "safety bound"):
-                RUNNER.decompress_kernel_module(bomb_gz)
+                bomb_gz = pathlib.Path(tmp) / "wmi.ko.gz"
+                with gzip.open(bomb_gz, "wb") as gz_fh:
+                    gz_fh.write(b"\x00" * (RUNNER.MAX_KERNEL_MODULE_BYTES + 1024))
+                with self.assertRaisesRegex(RuntimeError, "safety bound"):
+                    RUNNER.decompress_kernel_module(bomb_gz)
+        finally:
+            RUNNER.MAX_KERNEL_MODULE_BYTES = orig_cap
 
     def test_resolve_wmi_module_path_rejects_oversized_modules_dep(self) -> None:
         import tempfile
@@ -832,7 +837,7 @@ class CausalVmRestoreTests(unittest.TestCase):
             RUNNER._decompress_cmd_bounded(
                 [sys.executable, "-c", "import time; time.sleep(5)"],
                 fake_mod,
-                timeout_s=0.3,
+                timeout_s=0.1,
             )
 
     def test_qmp_watcher_suspend_wakeup_quit_and_buffer_cap(self) -> None:
@@ -890,7 +895,7 @@ class CausalVmRestoreTests(unittest.TestCase):
                 stop_ev = threading.Event()
                 wt = threading.Thread(
                     target=RUNNER.qmp_suspend_wakeup_watcher,
-                    args=(sock_path, stop_ev, state, lock, 5.0),
+                    args=(sock_path, stop_ev, state, lock, 5.0, 0.01),
                     daemon=True,
                 )
                 wt.start()
@@ -1022,7 +1027,7 @@ class CausalVmRestoreTests(unittest.TestCase):
                     pathlib.Path("/dev/null"),
                     input_bytes=b"payload" * 128,
                     max_bytes=16,
-                    timeout_s=0.2,
+                    timeout_s=0.1,
                 )
             gc.collect()
 

@@ -348,21 +348,27 @@ impl DeterministicScheduler {
         clock: &mut SimClock,
         max_t_ns: u64,
     ) -> Result<Option<SimEvent>, Verdict> {
-        let Some((&first_key, _)) = self.queue.first_key_value() else {
-            return Ok(None);
-        };
-        if first_key.t_ns > max_t_ns {
-            return Ok(None);
-        }
-        self.pop_next(clock)
+        self.pop_next_inner(clock, Some(max_t_ns))
     }
 
     /// Pops the next event in canonical `(t_ns, phase, microstep, source_id, seq)` order,
     /// advancing `clock` deterministically and enforcing the same-time microstep limit.
     pub fn pop_next(&mut self, clock: &mut SimClock) -> Result<Option<SimEvent>, Verdict> {
-        let Some((&key, _)) = self.queue.first_key_value() else {
+        self.pop_next_inner(clock, None)
+    }
+
+    fn pop_next_inner(
+        &mut self,
+        clock: &mut SimClock,
+        max_t_ns: Option<u64>,
+    ) -> Result<Option<SimEvent>, Verdict> {
+        let Some(entry) = self.queue.first_entry() else {
             return Ok(None);
         };
+        let key = *entry.key();
+        if max_t_ns.is_some_and(|limit| key.t_ns > limit) {
+            return Ok(None);
+        }
 
         let next_same_time_count = if let Some(frontier) = self.causal_frontier {
             if key <= frontier {
@@ -392,9 +398,7 @@ impl DeterministicScheduler {
             0
         };
 
-        let Some((key, payload)) = self.queue.pop_first() else {
-            return Ok(None);
-        };
+        let (key, payload) = entry.remove_entry();
         self.same_time_count = next_same_time_count;
 
         let cur_awake = clock.awake_now().as_nanos();

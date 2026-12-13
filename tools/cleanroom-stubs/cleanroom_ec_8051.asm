@@ -7,9 +7,11 @@ ORG 0x0000
     LJMP MAIN
 
 MAIN:
+    ; init fan_out
     MOV DPTR, #0x0421
     MOV A, #0x40
     MOVX @DPTR, A
+    ; zero pw_out & cnt
     CLR A
     MOV DPTR, #0x0431
     MOVX @DPTR, A
@@ -18,49 +20,45 @@ MAIN:
     NOP
 
 LOOP:
+    ; read temp
     MOV DPTR, #0x0410
     MOVX A, @DPTR
-    MOV R0, A
-
-    MOV DPTR, #0x0420
-    MOVX A, @DPTR
-    CJNE A, #0xC8, CHK_MAX
-    SJMP SAVE_FAN
-
-CHK_MAX:
-    JC SAVE_FAN
-    MOV A, #0xC8
-
-SAVE_FAN:
-    MOV R1, A
-
-    MOV A, R0
+    ; temp >= 85C?
     CJNE A, #0x55, CHK_HOT
-    SJMP FORCE_MAX
 
 CHK_HOT:
-    JC USE_REQ
+    JNC FORCE_MAX
+
+    ; read fan_req
+    MOV DPTR, #0x0420
+    MOVX A, @DPTR
+    ; fan_req < 200?
+    CJNE A, #0xC8, CHK_MAX
+
+CHK_MAX:
+    JC APPLY_FAN
 
 FORCE_MAX:
+    ; cap at 0xC8
     MOV A, #0xC8
-    SJMP APPLY_FAN
-
-USE_REQ:
-    MOV A, R1
 
 APPLY_FAN:
+    ; write fan_out
     MOV DPTR, #0x0421
     MOVX @DPTR, A
 
+    ; mask pwup -> pw_out
     MOV DPTR, #0x0430
     MOVX A, @DPTR
     ANL A, #0x07
-    MOV DPTR, #0x0431
+    INC DPTR
     MOVX @DPTR, A
 
+    ; inc heartbeat
     MOV DPTR, #0x0440
     MOVX A, @DPTR
     INC A
     MOVX @DPTR, A
 
+    ; next iter
     SJMP LOOP

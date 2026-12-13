@@ -16,9 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::clock::{OpDeadline, SimClock};
 use crate::fault::FaultEngine;
 use crate::ports::{
-    AuthToken, CancelOutcome, CasOutcome, CommandPort, EffectCommand, ExecutionOutcome,
-    LifecycleState, OwnershipState, PersistOutcome, ResourceKey, ResourceValue, SimExecutionPorts,
-    WriteOrigin,
+    AuthToken, CancelOutcome, CasOutcome, CommandPort, ExecutionOutcome, LifecycleState,
+    OwnershipState, PersistOutcome, ResourceKey, ResourceValue, SimExecutionPorts, WriteOrigin,
 };
 
 /// Closed 11-state `WriteState` FSM (Master Plan §2.1 / Contract C04).
@@ -310,37 +309,53 @@ impl ProfileTxController {
         }
 
         // Reject duplicate ResourceKey within the same transaction up front (R6-P2-3 / R6-R2-P2-3).
-        {
-            let mut seen_keys = std::collections::BTreeSet::new();
-            for step in steps {
-                if !seen_keys.insert(&step.resource) {
-                    self.state.last_tx_entries.clear();
-                    self.state.last_tx_outcome = Some(TxOutcome::Rejected);
-                    return ProfileTxReport {
-                        tx_id,
-                        outcome: TxOutcome::Rejected,
-                        entries: Vec::new(),
-                        diagnostics: vec![TxDiagnostic::DispatchRejected {
-                            resource: step.resource.clone(),
-                            reason: "duplicate resource key in profile transaction".to_owned(),
-                        }],
-                    };
+        if steps.len() >= 2 {
+            let dup_resource = if steps.len() <= 8 {
+                let mut found = None;
+                'dup_scan: for i in 1..steps.len() {
+                    for j in 0..i {
+                        if steps[i].resource == steps[j].resource {
+                            found = Some(&steps[i].resource);
+                            break 'dup_scan;
+                        }
+                    }
                 }
+                found
+            } else {
+                let mut seen_keys = std::collections::BTreeSet::new();
+                steps.iter().find_map(|step| {
+                    if !seen_keys.insert(&step.resource) {
+                        Some(&step.resource)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(dup) = dup_resource {
+                self.state.last_tx_entries.clear();
+                self.state.last_tx_outcome = Some(TxOutcome::Rejected);
+                return ProfileTxReport {
+                    tx_id,
+                    outcome: TxOutcome::Rejected,
+                    entries: Vec::new(),
+                    diagnostics: vec![TxDiagnostic::DispatchRejected {
+                        resource: dup.clone(),
+                        reason: "duplicate resource key in profile transaction".to_owned(),
+                    }],
+                };
             }
         }
 
-        let mut was_absent: Vec<bool> = Vec::with_capacity(steps.len());
+        let mut was_absent = [0u64; 16];
         let mut entries: Vec<JournalEntry> = steps
             .iter()
-            .map(|step| {
+            .enumerate()
+            .map(|(idx, step)| {
                 let (baseline_value, expected_resource_rev) =
                     match ports.read_resource(&step.resource) {
-                        Some(s) => {
-                            was_absent.push(false);
-                            (s.value.clone(), s.rev)
-                        }
+                        Some(s) => (s.value.clone(), s.rev),
                         None => {
-                            was_absent.push(true);
+                            was_absent[idx >> 6] |= 1u64 << (idx & 63);
                             (ResourceValue::Int(0), 0)
                         }
                     };
@@ -359,32 +374,32 @@ impl ProfileTxController {
         let mut need_compensation = false;
 
         for entry in &mut entries {
-            let cmd = EffectCommand {
+            let (exec_outcome, persist_outcome) = match ports.dispatch_and_execute(
                 tx_id,
-                resource: entry.resource.clone(),
-                target_value: entry.target_value.clone(),
+                &entry.resource,
+                &entry.target_value,
                 deadline,
-                origin: WriteOrigin::Normal(tx_id),
-                lane: "profile".to_owned(),
+                WriteOrigin::Normal(tx_id),
+                "profile",
+                auth,
+                clock,
+                faults,
+            ) {
+                Ok((receipt, exec_outcome, persist_outcome)) => {
+                    entry.op_id = receipt.op_id;
+                    entry.state = WriteState::Dispatched;
+                    (exec_outcome, persist_outcome)
+                }
+                Err(reject) => {
+                    entry.state = WriteState::ConfirmedNotApplied;
+                    diagnostics.push(TxDiagnostic::DispatchRejected {
+                        resource: entry.resource.clone(),
+                        reason: format!("dispatch rejected: {reject}"),
+                    });
+                    need_compensation = true;
+                    break;
+                }
             };
-
-            let (exec_outcome, persist_outcome) =
-                match ports.dispatch_and_execute(cmd, auth, clock, faults) {
-                    Ok((receipt, exec_outcome, persist_outcome)) => {
-                        entry.op_id = receipt.op_id;
-                        entry.state = WriteState::Dispatched;
-                        (exec_outcome, persist_outcome)
-                    }
-                    Err(reject) => {
-                        entry.state = WriteState::ConfirmedNotApplied;
-                        diagnostics.push(TxDiagnostic::DispatchRejected {
-                            resource: entry.resource.clone(),
-                            reason: format!("dispatch rejected: {reject}"),
-                        });
-                        need_compensation = true;
-                        break;
-                    }
-                };
             match exec_outcome {
                 ExecutionOutcome::ConfirmedApplied { new_rev } => {
                     entry.state = WriteState::ConfirmedApplied;
@@ -482,12 +497,6 @@ impl ProfileTxController {
             // Never clear Poisoned, an unresolved Degraded compensation conflict, or
             // mode_reapply_pending unless all drifted_resources and tracked desired_state keys
             // are covered by this transaction (R6-P2-2 / R6-R2-P2-2).
-            let covers_all_desired = self.state.drifted_resources.is_empty()
-                && self
-                    .state
-                    .desired_state
-                    .keys()
-                    .all(|k| entries.iter().any(|e| &e.resource == k));
             match &self.state.health {
                 ControllerHealth::Poisoned => {}
                 ControllerHealth::Degraded {
@@ -508,7 +517,17 @@ impl ProfileTxController {
                 ControllerHealth::Degraded {
                     mode_reapply_pending: true,
                     ..
-                } if !covers_all_desired => {}
+                } => {
+                    let covers_all_desired = self.state.drifted_resources.is_empty()
+                        && self
+                            .state
+                            .desired_state
+                            .keys()
+                            .all(|k| entries.iter().any(|e| &e.resource == k));
+                    if covers_all_desired && !entries.is_empty() {
+                        self.state.health = ControllerHealth::Healthy;
+                    }
+                }
                 _ => {
                     if !entries.is_empty() {
                         self.state.health = ControllerHealth::Healthy;
@@ -572,7 +591,7 @@ impl ProfileTxController {
                 entry.expected_resource_rev,
                 &entry.target_value,
                 &entry.baseline_value,
-                was_absent[idx],
+                (was_absent[idx >> 6] & (1u64 << (idx & 63))) != 0,
                 clock,
                 faults,
             );

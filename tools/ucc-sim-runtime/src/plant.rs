@@ -909,19 +909,12 @@ impl AdversarialPlantEnvelope {
 
     /// Advances the coupled 3-node thermal network (CPU, dGPU, shared heatsink) by `dt_s`
     /// using an implicit Backward Euler step verified against `solver` tolerances.
-    pub fn step_dt(
+    fn step_dt_validated(
         &mut self,
         solver: &BackwardEulerSolver,
         dt_s: f64,
+        r_sink_amb: f64,
     ) -> Result<PlantStepOutput, SolverError> {
-        if !dt_s.is_finite() || dt_s <= 0.0 {
-            return Err(SolverError::SolverNonConvergence {
-                reason: format!("non-finite or non-positive dt_s={dt_s}"),
-                iter: 0,
-                residual: None,
-            });
-        }
-        let r_sink_amb = self.validate_state_and_sink_resistance(solver)?;
         let p = self.params;
         let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
         let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
@@ -957,6 +950,22 @@ impl AdversarialPlantEnvelope {
             peak_gpu_temp_c: prev_gpu.max(self.gpu_temp_c),
             substeps_executed: 1,
         })
+    }
+
+    pub fn step_dt(
+        &mut self,
+        solver: &BackwardEulerSolver,
+        dt_s: f64,
+    ) -> Result<PlantStepOutput, SolverError> {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return Err(SolverError::SolverNonConvergence {
+                reason: format!("non-finite or non-positive dt_s={dt_s}"),
+                iter: 0,
+                residual: None,
+            });
+        }
+        let r_sink_amb = self.validate_state_and_sink_resistance(solver)?;
+        self.step_dt_validated(solver, dt_s, r_sink_amb)
     }
 
     /// Multi-rate integration splitting over `[start_boot_ns, end_boot_ns]` by
@@ -1040,7 +1049,7 @@ impl AdversarialPlantEnvelope {
         }
 
         let mut next = self.clone();
-        next.validate_state(solver)?;
+        let mut r_sink_amb = next.validate_state_and_sink_resistance(solver)?;
 
         let mut cursor = start_boot_ns;
         let mut substeps_executed = 0u64;
@@ -1051,7 +1060,7 @@ impl AdversarialPlantEnvelope {
             for ev in events {
                 if ev.boot_ns > cursor {
                     let dt_s = ((ev.boot_ns - cursor) as f64) * 1e-9;
-                    let out = next.step_dt(solver, dt_s)?;
+                    let out = next.step_dt_validated(solver, dt_s, r_sink_amb)?;
                     substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
                     if out.cpu_temp_c > peak_cpu {
                         peak_cpu = out.cpu_temp_c;
@@ -1062,7 +1071,7 @@ impl AdversarialPlantEnvelope {
                     cursor = ev.boot_ns;
                 }
                 next.apply_change(&ev.change);
-                next.validate_state(solver)?;
+                r_sink_amb = next.validate_state_and_sink_resistance(solver)?;
             }
         } else {
             let mut order: Vec<usize> = (0..events.len()).collect();
@@ -1071,7 +1080,7 @@ impl AdversarialPlantEnvelope {
                 let ev = &events[idx];
                 if ev.boot_ns > cursor {
                     let dt_s = ((ev.boot_ns - cursor) as f64) * 1e-9;
-                    let out = next.step_dt(solver, dt_s)?;
+                    let out = next.step_dt_validated(solver, dt_s, r_sink_amb)?;
                     substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
                     if out.cpu_temp_c > peak_cpu {
                         peak_cpu = out.cpu_temp_c;
@@ -1082,13 +1091,13 @@ impl AdversarialPlantEnvelope {
                     cursor = ev.boot_ns;
                 }
                 next.apply_change(&ev.change);
-                next.validate_state(solver)?;
+                r_sink_amb = next.validate_state_and_sink_resistance(solver)?;
             }
         }
 
         if end_boot_ns > cursor {
             let dt_s = ((end_boot_ns - cursor) as f64) * 1e-9;
-            let out = next.step_dt(solver, dt_s)?;
+            let out = next.step_dt_validated(solver, dt_s, r_sink_amb)?;
             substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
             if out.cpu_temp_c > peak_cpu {
                 peak_cpu = out.cpu_temp_c;
@@ -1356,6 +1365,20 @@ impl AdversarialPlantEnvelope {
         let mut total_subdiv_nodes: usize = 0;
         const MAX_TOTAL_SUBDIV_NODES: usize = 32_768;
 
+        struct SubInterval {
+            t0: f64,
+            h: f64,
+            c0: f64,
+            g0: f64,
+            s0: f64,
+            err0: f64,
+            c1: f64,
+            g1: f64,
+            err1: f64,
+            depth: u8,
+        }
+        let mut stack: Vec<SubInterval> = Vec::new();
+
         for step_idx in 0..max_steps {
             let prev_cpu = probe_cpu;
             let prev_gpu = probe_gpu;
@@ -1392,20 +1415,10 @@ impl AdversarialPlantEnvelope {
                 const MAX_SUBDIV_DEPTH: u8 = 28;
                 const MIN_SUBDIV_DT_S: f64 = 1e-7;
 
-                struct SubInterval {
-                    t0: f64,
-                    h: f64,
-                    c0: f64,
-                    g0: f64,
-                    s0: f64,
-                    err0: f64,
-                    c1: f64,
-                    g1: f64,
-                    err1: f64,
-                    depth: u8,
+                stack.clear();
+                if stack.capacity() == 0 {
+                    stack.reserve(32);
                 }
-
-                let mut stack = Vec::with_capacity(64);
                 stack.push(SubInterval {
                     t0: 0.0,
                     h: dt,

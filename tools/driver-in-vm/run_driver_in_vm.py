@@ -80,6 +80,7 @@ DMESG_BAD_PATTERNS = [
     "BUG: unable to handle",
     "NULL pointer dereference",
 ]
+DMESG_BAD_RE = re.compile("|".join(re.escape(p) for p in DMESG_BAD_PATTERNS))
 MAX_QMP_BUF_BYTES = 1024 * 1024
 MAX_QMP_MESSAGES = 1000
 
@@ -182,9 +183,7 @@ def resolve_busybox() -> pathlib.Path:
 
 
 def discover_elf_deps(binary: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
-    ldd_env = os.environ.copy()
-    for var in ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"):
-        ldd_env.pop(var, None)
+    ldd_env = {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
     ldd_env["LC_ALL"] = "C"
     ldd_env["LANG"] = "C"
     res = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, timeout=15, env=ldd_env)
@@ -254,7 +253,7 @@ def create_cpio_newc(staging: pathlib.Path, out_gz: pathlib.Path) -> None:
         timeout=60,
     )
     with out_gz.open("wb") as raw_f:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=1, mtime=0) as gz:
             gz.write(cpio_bytes)
 
 
@@ -322,8 +321,7 @@ def build_guest_initramfs(
         else '[ -d /sys/bus/wmi ] || { echo "WMI_BUS_MISSING"; poweroff -f; }'
     )
     init_script = rootfs / "init"
-    init_script.write_text(
-        """#!/bin/sh
+    init_template = """#!/bin/sh
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
@@ -354,11 +352,9 @@ if [ "$PROBE_RC" -ne 0 ] || [ "$RMMOD_RC" -ne 0 ] || [ "$DEV_GONE" -ne 1 ]; then
 fi
 echo "===UWCC_DRIVER_VM_INIT_DONE:rc=$FINAL_RC==="
 poweroff -f
-""",
-        encoding="utf-8",
-    )
+"""
     init_script.write_text(
-        init_script.read_text(encoding="utf-8").replace("__WMI_INIT_CMD__", wmi_init_cmd),
+        init_template.replace("__WMI_INIT_CMD__", wmi_init_cmd),
         encoding="utf-8",
     )
     init_script.chmod(0o755)
@@ -400,6 +396,7 @@ def verify_causal_vm_restore(
     - absence of physical manual->auto EC state progress.
     """
     tuples = [(e["tag"], e["addr"], e["val"]) for e in events]
+    tuple_set = set(tuples)
     for required in (
         ("P", "0000", "0003"),
         ("Q", "0000", "00C3"),
@@ -417,7 +414,7 @@ def verify_causal_vm_restore(
         ("W", "0786", "000A"),
         ("W", "0786", "0000"),
     ):
-        if required not in tuples:
+        if required not in tuple_set:
             raise RuntimeError(f"host observer missing expected event {required}; saw {tuples}")
 
     # Track physical EC state transitions and causal manual->auto restore episodes.
@@ -706,6 +703,7 @@ def qmp_suspend_wakeup_watcher(
     qmp_state: dict[str, Any],
     state_lock: threading.Lock,
     connect_timeout_s: float = 30.0,
+    wakeup_delay_s: float = 0.5,
 ) -> None:
     deadline = time.monotonic() + connect_timeout_s
     sock: socket.socket | None = None
@@ -801,7 +799,7 @@ def qmp_suspend_wakeup_watcher(
                     if ev == "SUSPEND":
                         with state_lock:
                             qmp_state["suspend_observed"] = True
-                        if stop_ev.wait(0.5):
+                        if stop_ev.wait(wakeup_delay_s):
                             break
                         sock.sendall(b'{"execute":"system_wakeup"}\n')
                     elif ev == "WAKEUP":
@@ -818,18 +816,24 @@ def qmp_suspend_wakeup_watcher(
 def check_dmesg_and_serial_tail(serial_out: str) -> str:
     begin_marker = "===UWCC_DRIVER_VM_DMESG_BEGIN==="
     end_marker = "===UWCC_DRIVER_VM_DMESG_END==="
-    dmesg_text = extract_between(serial_out, begin_marker, end_marker)
-    bad_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in dmesg_text]
-    if bad_hits:
-        raise RuntimeError(f"kernel dmesg reported unsafe diagnostics {bad_hits}:\n{dmesg_text}")
     begin_pos = serial_out.find(begin_marker)
-    end_pos = serial_out.find(end_marker, begin_pos + len(begin_marker)) if begin_pos != -1 else -1
-    tail_text = serial_out[end_pos + len(end_marker) :] if end_pos != -1 else ""
-    tail_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in tail_text]
-    if tail_hits:
-        raise RuntimeError(
-            f"serial tail after {end_marker} reported unsafe diagnostics {tail_hits}:\n{tail_text}"
-        )
+    if begin_pos == -1:
+        raise RuntimeError(f"missing markers {begin_marker} .. {end_marker} in guest serial output")
+    end_pos = serial_out.find(end_marker, begin_pos + len(begin_marker))
+    if end_pos == -1 or end_pos <= begin_pos:
+        raise RuntimeError(f"missing markers {begin_marker} .. {end_marker} in guest serial output")
+    dmesg_text = serial_out[begin_pos + len(begin_marker) : end_pos].strip()
+    if DMESG_BAD_RE.search(dmesg_text):
+        bad_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in dmesg_text]
+        if bad_hits:
+            raise RuntimeError(f"kernel dmesg reported unsafe diagnostics {bad_hits}:\n{dmesg_text}")
+    tail_text = serial_out[end_pos + len(end_marker) :]
+    if DMESG_BAD_RE.search(tail_text):
+        tail_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in tail_text]
+        if tail_hits:
+            raise RuntimeError(
+                f"serial tail after {end_marker} reported unsafe diagnostics {tail_hits}:\n{tail_text}"
+            )
     return dmesg_text
 
 
@@ -1076,15 +1080,19 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
                         break
                     window = carry + ln
                     carry = "" if ln.endswith("\n") else window[-64:]
+                    if not saw_init_done and "===UWCC_DRIVER_VM_INIT_DONE:" in window:
+                        saw_init_done = True
+                    if not saw_power_down and "reboot: Power down" in window:
+                        saw_power_down = True
+                    ln_bytes = 0 if serial_truncated else len(ln.encode("utf-8", errors="replace"))
                     with state_lock:
-                        if "===UWCC_DRIVER_VM_INIT_DONE:" in window:
-                            saw_init_done = True
-                        if "reboot: Power down" in window:
-                            saw_power_down = True
                         if saw_init_done and saw_power_down and done_seen_at is None:
                             done_seen_at = time.monotonic()
-                        ln_bytes = len(ln.encode("utf-8", errors="replace"))
-                        if len(serial_lines) < MAX_SERIAL_LINES and serial_bytes + ln_bytes <= MAX_SERIAL_BYTES:
+                        if (
+                            not serial_truncated
+                            and len(serial_lines) < MAX_SERIAL_LINES
+                            and serial_bytes + ln_bytes <= MAX_SERIAL_BYTES
+                        ):
                             serial_lines.append(ln)
                             serial_bytes += ln_bytes
                         else:
@@ -1095,7 +1103,11 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             deadline = time.monotonic() + float(args.timeout)
             while proc.poll() is None:
                 now = time.monotonic()
-                if obs_log.exists() and obs_log.stat().st_size > MAX_OBS_LOG_BYTES:
+                try:
+                    obs_size = obs_log.stat().st_size
+                except FileNotFoundError:
+                    obs_size = 0
+                if obs_size > MAX_OBS_LOG_BYTES:
                     proc.kill()
                     try:
                         proc.wait(timeout=5)
@@ -1453,9 +1465,17 @@ def is_wmi_builtin(
         cfg_dirs.append(kdir)
     for root in roots:
         cfg_dirs.append(root / "build")
+    seen_cfg_dirs: set[pathlib.Path] = set()
     for cfg_dir in cfg_dirs:
+        try:
+            cfg_real = cfg_dir.resolve()
+        except OSError:
+            continue
+        if cfg_real in seen_cfg_dirs:
+            continue
+        seen_cfg_dirs.add(cfg_real)
         for rel in (".config", "include/config/auto.conf"):
-            cfg_path = cfg_dir / rel
+            cfg_path = cfg_real / rel
             if not cfg_path.is_file():
                 continue
             try:

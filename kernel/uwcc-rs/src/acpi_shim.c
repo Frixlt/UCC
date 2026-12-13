@@ -608,11 +608,14 @@ int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
 	 * Pre-read fast-fail avoids issuing an unnecessary blocking ECRR when
 	 * authority is already stale; uwcc_ec_write_locked re-enforces the same
 	 * fence at every ECRW dispatch frontier after ECRR and before each retry.
+	 * Full-byte writes skip ECRR entirely, so the dispatch frontier suffices.
 	 */
-	ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
-	if (ret) {
-		mutex_unlock(&uwcc_ec_lock);
-		return ret;
+	if ((u8)(write_mask | force_clear_mask) != 0xFFU) {
+		ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
+		if (ret) {
+			mutex_unlock(&uwcc_ec_lock);
+			return ret;
+		}
 	}
 
 	ret = uwcc_ec_rmw_locked(&fence, addr, write_mask, force_clear_mask, val);
@@ -1126,11 +1129,9 @@ static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_g
 					   u16 addr, u8 val)
 {
 	struct pid *old_pid = NULL;
-	ktime_t now;
 	int ret = 0;
 
 	spin_lock(&uwcc_deadman_lock);
-	now = ktime_get_boottime();
 	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (!uwcc_ec_write_is_manual_fan(addr, val) ||
@@ -1145,7 +1146,7 @@ static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_g
 		ret = -EBUSY;
 	} else if (uwcc_deadman.owner_generation != expected_gen) {
 		ret = -ESTALE;
-	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
+	} else if (!ktime_before(ktime_get_boottime(), uwcc_deadman.deadline)) {
 		old_pid = uwcc_deadman_clear_owner_locked();
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
@@ -1161,14 +1162,12 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 					       u64 *out_owner_gen)
 {
 	struct pid *old_pid = NULL;
-	ktime_t now;
 	int ret = 0;
 
 	if (out_owner_gen)
 		*out_owner_gen = 0ULL;
 
 	spin_lock(&uwcc_deadman_lock);
-	now = ktime_get_boottime();
 	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
@@ -1180,7 +1179,7 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 	} else if (uwcc_deadman.owner_ctx != ctx ||
 		   uwcc_deadman.owner_tgid != task_tgid(current)) {
 		ret = -EBUSY;
-	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
+	} else if (!ktime_before(ktime_get_boottime(), uwcc_deadman.deadline)) {
 		old_pid = uwcc_deadman_clear_owner_locked();
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;

@@ -166,13 +166,16 @@ impl It5571BoardConfig {
 }
 
 /// Clean-room full 255-opcode banked 8051 / ITE IT5571 virtual machine.
+const XRAM_WINDOW_SIZE: usize = 0x0C00;
+const MMIO_WINDOW_SIZE: usize = 0x1_0000 - MMIO_GCTRL_EFLASH_BASE as usize;
+
 #[derive(Debug, Clone)]
 pub struct Tier2It5571Vm {
     rom: Vec<u8>,
     config: It5571BoardConfig,
     iram: [u8; 256],
     sfr: [u8; 128],
-    xdata: Vec<u8>,
+    xdata: Box<[u8; XDATA_SIZE]>,
     pc: u16,
     boot_ns: u64,
     total_instructions: u64,
@@ -182,8 +185,8 @@ pub struct Tier2It5571Vm {
     irq_count: u64,
     visited_banks: BTreeSet<u8>,
     visited_banks_mask: u8,
-    xram_write_counts: Vec<u64>,
-    mmio_read_counts: Vec<u64>,
+    xram_write_counts: Box<[u64; XRAM_WINDOW_SIZE]>,
+    mmio_read_counts: Box<[u64; MMIO_WINDOW_SIZE]>,
     pc_sample_counts: Vec<u64>,
     smfi_spi_cmd: u8,
     smfi_spi_byte_idx: u8,
@@ -211,7 +214,10 @@ impl Tier2It5571Vm {
             config,
             iram: [0u8; 256],
             sfr: [0u8; 128],
-            xdata: vec![0u8; XDATA_SIZE],
+            xdata: vec![0u8; XDATA_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .expect("XDATA_SIZE matches"),
             pc: 0x0000,
             boot_ns: 0,
             total_instructions: 0,
@@ -221,8 +227,14 @@ impl Tier2It5571Vm {
             irq_count: 0,
             visited_banks: BTreeSet::new(),
             visited_banks_mask: 0,
-            xram_write_counts: vec![0u64; 0x0C00],
-            mmio_read_counts: vec![0u64; 0x1_0000 - usize::from(MMIO_GCTRL_EFLASH_BASE)],
+            xram_write_counts: vec![0u64; XRAM_WINDOW_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .expect("XRAM_WINDOW_SIZE matches"),
+            mmio_read_counts: vec![0u64; MMIO_WINDOW_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .expect("MMIO_WINDOW_SIZE matches"),
             pc_sample_counts: vec![0u64; rom_len],
             smfi_spi_cmd: 0,
             smfi_spi_byte_idx: 0,
@@ -433,7 +445,11 @@ impl Tier2It5571Vm {
         let ns_per_cycle = self.config.ns_per_cycle;
 
         while executed_instructions < max_instructions {
-            if self.irq_inhibit_next || (self.sfr_raw(SFR_IE) & 0x80) != 0 {
+            if self.irq_inhibit_next {
+                self.irq_inhibit_next = false;
+            } else if (self.sfr_raw(SFR_IE) & 0x80) != 0
+                && ((self.sfr_raw(SFR_TCON) & 0xA0) | (self.sfr_raw(SFR_T2CON) & 0x80)) != 0
+            {
                 let irq_cycles = self.maybe_service_interrupts();
                 if irq_cycles > 0 {
                     executed_cycles = executed_cycles.saturating_add(irq_cycles);

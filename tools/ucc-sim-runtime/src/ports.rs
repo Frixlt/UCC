@@ -471,22 +471,100 @@ impl SimExecutionPorts {
         }
     }
 
-    /// Synchronously admits and executes an operation without transient `pending_ops` BTree churn.
+    /// Synchronously admits and executes an operation without transient `pending_ops` BTree churn
+    /// or redundant queued-op re-checks / command cloning.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dispatch_and_execute(
         &mut self,
-        cmd: EffectCommand,
+        tx_id: u64,
+        resource: &ResourceKey,
+        target_value: &ResourceValue,
+        deadline: OpDeadline,
+        origin: WriteOrigin,
+        lane: &str,
         auth: &AuthToken,
         clock: &SimClock,
         faults: &mut FaultEngine,
     ) -> Result<(OpReceipt, ExecutionOutcome, PersistOutcome), DispatchReject> {
-        let op = self.admit_pending_op(cmd, auth)?;
+        let op_id = self.admit_op_id(resource, target_value, lane, auth)?;
         let receipt = OpReceipt {
-            op_id: op.op_id,
-            owner_generation: op.owner_generation,
-            deadline: op.command.deadline,
+            op_id,
+            owner_generation: auth.owner_generation,
+            deadline,
         };
-        let (exec_outcome, persist_outcome) = self.execute_pending_op(op, clock, faults);
+        let (exec_outcome, persist_outcome) = self.execute_admitted_op(
+            op_id,
+            tx_id,
+            resource,
+            target_value,
+            &deadline,
+            origin,
+            clock,
+            faults,
+        );
         Ok((receipt, exec_outcome, persist_outcome))
+    }
+
+    fn admit_op_id(
+        &mut self,
+        resource: &ResourceKey,
+        target_value: &ResourceValue,
+        lane: &str,
+        auth: &AuthToken,
+    ) -> Result<u64, DispatchReject> {
+        if !auth.authorized {
+            return Err(DispatchReject::Unauthorized);
+        }
+        match self.execution.lifecycle {
+            LifecycleState::Suspending | LifecycleState::Suspended => {
+                return Err(DispatchReject::Suspending);
+            }
+            LifecycleState::Resuming => {
+                return Err(DispatchReject::Resuming);
+            }
+            LifecycleState::ShuttingDown | LifecycleState::Stopped => {
+                return Err(DispatchReject::RuntimeShuttingDown);
+            }
+            LifecycleState::Starting | LifecycleState::Running => {}
+        }
+
+        let actual_gen = self.current_generation();
+        match self.execution.ownership {
+            OwnershipState::Claimed(g) if g > 0 && g == auth.owner_generation => {}
+            _ => {
+                return Err(DispatchReject::StaleGeneration {
+                    expected: auth.owner_generation,
+                    actual: actual_gen,
+                });
+            }
+        }
+
+        if self.is_blocked_by_deadman(resource, target_value) {
+            return Err(DispatchReject::DeadmanFailsafe);
+        }
+
+        if self.execution.pending_ops.len() >= self.execution.max_in_flight {
+            return Err(DispatchReject::Backpressure {
+                lane: lane.to_owned(),
+                limit: self.execution.max_in_flight,
+            });
+        }
+
+        let op_id = self.execution.next_op_id;
+        let Some(next_id) = op_id.checked_add(1) else {
+            return Err(DispatchReject::Backpressure {
+                lane: lane.to_owned(),
+                limit: self.execution.max_in_flight,
+            });
+        };
+        if self.execution.pending_ops.contains_key(&op_id) {
+            return Err(DispatchReject::Backpressure {
+                lane: lane.to_owned(),
+                limit: self.execution.max_in_flight,
+            });
+        }
+        self.execution.next_op_id = next_id;
+        Ok(op_id)
     }
 
     fn admit_pending_op(
@@ -575,11 +653,10 @@ impl SimExecutionPorts {
 
     fn execute_pending_op(
         &mut self,
-        mut op: PendingOp,
+        op: PendingOp,
         clock: &SimClock,
         faults: &mut FaultEngine,
     ) -> (ExecutionOutcome, PersistOutcome) {
-        let op_id = op.op_id;
         if op.retired {
             return (
                 ExecutionOutcome::ConfirmedNotApplied {
@@ -634,11 +711,35 @@ impl SimExecutionPorts {
                 PersistOutcome::NotApplied,
             );
         }
-        if matches!(op.command.origin, WriteOrigin::Normal(_))
+        self.execute_admitted_op(
+            op.op_id,
+            op.command.tx_id,
+            &op.command.resource,
+            &op.command.target_value,
+            &op.command.deadline,
+            op.command.origin,
+            clock,
+            faults,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_admitted_op(
+        &mut self,
+        op_id: u64,
+        tx_id: u64,
+        resource: &ResourceKey,
+        target_value: &ResourceValue,
+        deadline: &OpDeadline,
+        origin: WriteOrigin,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> (ExecutionOutcome, PersistOutcome) {
+        if matches!(origin, WriteOrigin::Normal(_))
             && self
                 .hardware
                 .resources
-                .get(&op.command.resource)
+                .get(resource)
                 .is_some_and(|slot| slot.thermal_override_active)
         {
             return (
@@ -649,7 +750,7 @@ impl SimExecutionPorts {
             );
         }
         // Check deadline before start.
-        if clock.is_expired(&op.command.deadline) {
+        if clock.is_expired(deadline) {
             return (
                 ExecutionOutcome::ConfirmedNotApplied {
                     reason: "deadline expired before start".to_owned(),
@@ -659,10 +760,17 @@ impl SimExecutionPorts {
         }
 
         let t_ns = clock.awake_now().as_nanos();
-        let res_label = op.command.resource.canonical_label();
+        let res_label = if faults.has_active_rules() {
+            Some(resource.canonical_label())
+        } else {
+            None
+        };
 
         // FaultPoint::BeforeStart
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::BeforeStart, t_ns) {
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::BeforeStart, t_ns))
+        {
             return match kind {
                 FaultKind::Timeout => (
                     ExecutionOutcome::ConfirmedNotApplied {
@@ -703,10 +811,7 @@ impl SimExecutionPorts {
                     PersistOutcome::NotApplied,
                 ),
                 FaultKind::EcThermalOverride { override_value } => {
-                    self.inject_ec_autonomous_write(
-                        &op.command.resource,
-                        ResourceValue::Int(override_value),
-                    );
+                    self.inject_ec_autonomous_write(resource, ResourceValue::Int(override_value));
                     (
                         ExecutionOutcome::ConfirmedNotApplied {
                             reason: "EC thermal override preempted start".to_owned(),
@@ -717,10 +822,10 @@ impl SimExecutionPorts {
             };
         }
 
-        op.started = true;
-
         // FaultPoint::AfterStartBeforeEffect
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterStartBeforeEffect, t_ns)
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::AfterStartBeforeEffect, t_ns))
         {
             return match kind {
                 FaultKind::Timeout => (
@@ -742,10 +847,7 @@ impl SimExecutionPorts {
                     PersistOutcome::NotApplied,
                 ),
                 FaultKind::EcThermalOverride { override_value } => {
-                    self.inject_ec_autonomous_write(
-                        &op.command.resource,
-                        ResourceValue::Int(override_value),
-                    );
+                    self.inject_ec_autonomous_write(resource, ResourceValue::Int(override_value));
                     (
                         ExecutionOutcome::OutcomeUnknown {
                             reason: "EC thermal override during in-flight start".to_owned(),
@@ -776,20 +878,20 @@ impl SimExecutionPorts {
             };
         }
 
-        // Apply hardware effect without redundant key/value cloning.
-        let new_rev = if let Some(slot) = self.hardware.resources.get_mut(&op.command.resource) {
-            slot.value = op.command.target_value;
+        // Apply hardware effect reusing existing slot buffer where possible.
+        let new_rev = if let Some(slot) = self.hardware.resources.get_mut(resource) {
+            slot.value.clone_from(target_value);
             slot.rev = slot.rev.saturating_add(1);
-            slot.last_origin = op.command.origin;
+            slot.last_origin = origin;
             slot.thermal_override_active = false;
             slot.rev
         } else {
             self.hardware.resources.insert(
-                op.command.resource.clone(),
+                resource.clone(),
                 ResourceSlot {
-                    value: op.command.target_value,
+                    value: target_value.clone(),
                     rev: 1,
-                    last_origin: op.command.origin,
+                    last_origin: origin,
                     cas_supported: true,
                     thermal_override_active: false,
                 },
@@ -798,13 +900,13 @@ impl SimExecutionPorts {
         };
 
         // FaultPoint::AfterEffectBeforeAck (hardware WAS mutated, ack lost / EC overrode!)
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterEffectBeforeAck, t_ns) {
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::AfterEffectBeforeAck, t_ns))
+        {
             return match kind {
                 FaultKind::EcThermalOverride { override_value } => {
-                    self.inject_ec_autonomous_write(
-                        &op.command.resource,
-                        ResourceValue::Int(override_value),
-                    );
+                    self.inject_ec_autonomous_write(resource, ResourceValue::Int(override_value));
                     (
                         ExecutionOutcome::OutcomeUnknown {
                             reason: "EC thermal override after hardware effect before ack"
@@ -856,8 +958,9 @@ impl SimExecutionPorts {
 
         // FaultPoint::AfterAckBeforeDurability (hardware acked, journal fsync/durability fault)
         let boot = clock.boot_now();
-        let persist_outcome = if let Some(kind) =
-            faults.check_fault(&res_label, FaultPoint::AfterAckBeforeDurability, t_ns)
+        let persist_outcome = if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::AfterAckBeforeDurability, t_ns))
         {
             match kind {
                 FaultKind::Enospc => {
@@ -878,9 +981,9 @@ impl SimExecutionPorts {
                         }
                         self.persistence.records.push(DurableJournalRecord {
                             seq,
-                            tx_id: op.command.tx_id,
+                            tx_id,
                             op_id,
-                            resource: op.command.resource,
+                            resource: resource.clone(),
                             boot_id: boot.boot_id,
                             boot_ns: boot.boot_ns,
                             outcome: PersistOutcome::AppliedDurabilityUnknown,
@@ -890,10 +993,7 @@ impl SimExecutionPorts {
                     PersistOutcome::AppliedDurabilityUnknown
                 }
                 FaultKind::EcThermalOverride { override_value } => {
-                    self.inject_ec_autonomous_write(
-                        &op.command.resource,
-                        ResourceValue::Int(override_value),
-                    );
+                    self.inject_ec_autonomous_write(resource, ResourceValue::Int(override_value));
                     PersistOutcome::AppliedDurabilityUnknown
                 }
                 FaultKind::Timeout | FaultKind::AlreadyInFlight | FaultKind::OutcomeUnknown => {
@@ -911,9 +1011,9 @@ impl SimExecutionPorts {
                 }
                 self.persistence.records.push(DurableJournalRecord {
                     seq,
-                    tx_id: op.command.tx_id,
+                    tx_id,
                     op_id,
-                    resource: op.command.resource,
+                    resource: resource.clone(),
                     boot_id: boot.boot_id,
                     boot_ns: boot.boot_ns,
                     outcome: PersistOutcome::AppliedDurable,
@@ -1048,9 +1148,16 @@ impl SimExecutionPorts {
             };
         }
         let t_ns = clock.awake_now().as_nanos();
-        let res_label = resource.canonical_label();
+        let res_label = if faults.has_active_rules() {
+            Some(resource.canonical_label())
+        } else {
+            None
+        };
 
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::BeforeStart, t_ns) {
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::BeforeStart, t_ns))
+        {
             return match kind {
                 FaultKind::EcThermalOverride { override_value } => {
                     let obs = ResourceValue::Int(override_value);
@@ -1133,7 +1240,9 @@ impl SimExecutionPorts {
         }
 
         // Live == target_value: perform atomic swap to baseline_value.
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterStartBeforeEffect, t_ns)
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::AfterStartBeforeEffect, t_ns))
         {
             return match kind {
                 FaultKind::EcThermalOverride { override_value } => {
@@ -1180,7 +1289,10 @@ impl SimExecutionPorts {
             entry.rev
         };
 
-        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterEffectBeforeAck, t_ns) {
+        if let Some(kind) = res_label
+            .as_deref()
+            .and_then(|lbl| faults.check_fault(lbl, FaultPoint::AfterEffectBeforeAck, t_ns))
+        {
             match kind {
                 FaultKind::EcThermalOverride { override_value } => {
                     let obs = ResourceValue::Int(override_value);

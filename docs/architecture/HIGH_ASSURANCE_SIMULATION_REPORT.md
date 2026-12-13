@@ -181,9 +181,9 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 
 ---
 
-## 15. External Audit Release-Blocker Remediation (`UCC-06`, `UCC-07`, `UCC-17`)
+## 15. External Audit Release-Blocker Remediation (`UCC-06`, `UCC-07`, `UCC-17`, `UCC-02`, `UCC-14`)
 
-Synchronized `polish/v1.2.1-agent3` with `origin/polish/1.2.0` (`d11df4ee`, baseline audit SHA `ecf8b6ee60a8bab8d5b9b81a805463e05115a358`) and remediated all 3 Agent 3 release blockers:
+Synchronized `polish/v1.2.1-agent3` with `origin/polish/1.2.0` (`d11df4ee`, baseline audit SHA `ecf8b6ee60a8bab8d5b9b81a805463e05115a358`) and addressed all 5 Agent 3 external-audit items (`UCC-06`, `UCC-07`, `UCC-17`, `UCC-02`, `UCC-14`):
 
 1. **`UCC-06` (`kernel/uwcc-rs/src/acpi_shim.c`) — Write-Dispatch Authority Frontier & `OutcomeUnknown` Accounting**:
    - Added `uwcc_ec_write_dispatch_frontier_locked()` under `uwcc_ec_lock`, executed **after** any blocking RMW read (`uwcc_ec_read_locked`) and **immediately before every `acpi_evaluate_object(uwcc_ecrw_handle, ...)` attempt** (including retries).

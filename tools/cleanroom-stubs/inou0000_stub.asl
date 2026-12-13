@@ -116,28 +116,29 @@ Scope (\_SB)
                 Return (Buffer (0x00) {})
             }
 
-            Local1 = Buffer (0x10) { 0x00 }
             If (SMOP == 0xBB)
             {
                 Acquire (ECMX, 0xFFFF)
                 Local0 = DerefOf (SMTB [SMAD])
                 Release (ECMX)
-                Local1 [0x00] = 0xBB
-                Local1 [0x01] = SMAD
-                Local1 [0x02] = Local0
-                Return (Local1)
             }
             ElseIf (SMOP == 0xCC)
             {
+                Local0 = SMVL
                 Acquire (ECMX, 0xFFFF)
-                SMTB [SMAD] = SMVL
+                SMTB [SMAD] = Local0
                 Release (ECMX)
-                Local1 [0x00] = 0xCC
-                Local1 [0x01] = SMAD
-                Local1 [0x02] = SMVL
-                Return (Local1)
             }
-            Return (Buffer (0x00) {})
+            Else
+            {
+                Return (Buffer (0x00) {})
+            }
+
+            Local1 = Buffer (0x10) { 0x00 }
+            Local1 [0x00] = SMOP
+            Local1 [0x01] = SMAD
+            Local1 [0x02] = Local0
+            Return (Local1)
         }
 
         /* PWUP(Arg0: level 0..=7) -> applied level; updates 0x07C7 BIT(4:2) & 0x0431 */
@@ -165,86 +166,24 @@ Scope (\_SB)
          * Placed on Device (INOU) as directly invocable test stubs because C07 leak-guard
          * excludes vendor EC device trees from this clean-room fixture.
          */
-        Method (_Q10, 0, NotSerialized)
+        Method (WMEV, 1, NotSerialized)
         {
             Acquire (ECMX, 0xFFFF)
-            WMIE = 0xAB
-            XRAM [0x0032] = 0xAB
+            WMIE = Arg0
+            XRAM [0x0032] = Arg0
             Release (ECMX)
             Notify (\_SB.WMID, 0xD0)
         }
 
-        Method (_Q11, 0, NotSerialized)
-        {
-            Acquire (ECMX, 0xFFFF)
-            WMIE = 0xAE
-            XRAM [0x0032] = 0xAE
-            Release (ECMX)
-            Notify (\_SB.WMID, 0xD0)
-        }
-
-        Method (_Q40, 0, NotSerialized)
-        {
-            Acquire (ECMX, 0xFFFF)
-            WMIE = 0xC2
-            XRAM [0x0032] = 0xC2
-            Release (ECMX)
-            Notify (\_SB.WMID, 0xD0)
-        }
-
-        Method (_Q66, 0, NotSerialized)
-        {
-            Acquire (ECMX, 0xFFFF)
-            WMIE = 0xBB
-            XRAM [0x0032] = 0xBB
-            Release (ECMX)
-            Notify (\_SB.WMID, 0xD0)
-        }
-
-        Method (_QA7, 0, NotSerialized)
-        {
-            Acquire (ECMX, 0xFFFF)
-            WMIE = 0xA7
-            XRAM [0x0032] = 0xA7
-            Release (ECMX)
-            Notify (\_SB.WMID, 0xD0)
-        }
-
-        Method (_QAB, 0, NotSerialized)
-        {
-            Acquire (ECMX, 0xFFFF)
-            WMIE = 0xAB
-            XRAM [0x0032] = 0xAB
-            Release (ECMX)
-            Notify (\_SB.WMID, 0xD0)
-        }
-
-        Method (_QAC, 0, NotSerialized)
-        {
-            Acquire (ECMX, 0xFFFF)
-            WMIE = 0xAC
-            XRAM [0x0032] = 0xAC
-            Release (ECMX)
-            Notify (\_SB.WMID, 0xD0)
-        }
-
-        Method (_QB0, 0, NotSerialized)
-        {
-            Acquire (ECMX, 0xFFFF)
-            WMIE = 0xB0
-            XRAM [0x0032] = 0xB0
-            Release (ECMX)
-            Notify (\_SB.WMID, 0xD0)
-        }
-
-        Method (_QC8, 0, NotSerialized)
-        {
-            Acquire (ECMX, 0xFFFF)
-            WMIE = 0xC8
-            XRAM [0x0032] = 0xC8
-            Release (ECMX)
-            Notify (\_SB.WMID, 0xD0)
-        }
+        Method (_Q10, 0, NotSerialized) { WMEV (0xAB) }
+        Method (_Q11, 0, NotSerialized) { WMEV (0xAE) }
+        Method (_Q40, 0, NotSerialized) { WMEV (0xC2) }
+        Method (_Q66, 0, NotSerialized) { WMEV (0xBB) }
+        Method (_QA7, 0, NotSerialized) { WMEV (0xA7) }
+        Method (_QAB, 0, NotSerialized) { WMEV (0xAB) }
+        Method (_QAC, 0, NotSerialized) { WMEV (0xAC) }
+        Method (_QB0, 0, NotSerialized) { WMEV (0xB0) }
+        Method (_QC8, 0, NotSerialized) { WMEV (0xC8) }
     }
 
     /* Clean-room WMI device exposing GUIDs ABBC0F6F (method) and ABBC0F72 (event) */
@@ -266,12 +205,7 @@ Scope (\_SB)
 
         Method (WMAA, 3, NotSerialized)
         {
-            If (Arg0 != 0x00)
-            {
-                Return (0xFFFFFFFF)
-            }
-            Local0 = Arg1
-            If (Local0 == 0x00)
+            If ((Arg0 != 0x00) || (Arg1 == 0x00))
             {
                 Return (0xFFFFFFFF)
             }
