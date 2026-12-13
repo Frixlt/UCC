@@ -447,9 +447,10 @@ export component ProfilesPage inherits VerticalLayout {
                     spacing: 12px;
                     HorizontalLayout {
                         spacing: 12px;
-                        Text { text: "Governor"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        Text { text: "Governor"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; preferred-width: 0px; overflow: elide; vertical-alignment: center; }
                         DropdownPicker {
                             width: 240px;
+                            horizontal-stretch: 0;
                             value: root.governor-val;
                             options: root.governor-choices;
                             disabled: root.edit-builtin;
@@ -459,9 +460,10 @@ export component ProfilesPage inherits VerticalLayout {
                     }
                     HorizontalLayout {
                         spacing: 12px;
-                        Text { text: "EPP"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        Text { text: "EPP"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; preferred-width: 0px; overflow: elide; vertical-alignment: center; }
                         DropdownPicker {
                             width: 240px;
+                            horizontal-stretch: 0;
                             value: root.epp-val;
                             options: root.epp-choices;
                             disabled: root.edit-builtin;
@@ -739,11 +741,11 @@ export component ProfilesPage inherits VerticalLayout {
                     spacing: 8px;
                     HorizontalLayout {
                         Text { text: "RAPL Thermal PID"; font-size: 18px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
-                        Badge { text: root.gate-status; tone: 3; }
+                        Badge { text: "WIP"; tone: 3; }
                     }
-                    Text { text: root.t.coming-v2; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+                    Text { text: "WIP · " + root.t.coming-v2; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
                     Rectangle { height: 1px; background: Style.p.line; }
-                    Text { text: "RAPL · v2.0 · " + root.t.coming-hint; font-size: 12px; color: Style.p.mut-fg; }
+                    Text { text: "WIP · RAPL · v2.0 · " + root.t.coming-hint; font-size: 12px; color: Style.p.mut-fg; }
                 }
             }
         }

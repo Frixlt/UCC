@@ -232,7 +232,7 @@ pub fn labels(lang: Language) -> Labels {
         file_path: t(Path),
         yes_no_on: t(On),
         no_warranty: t(NoWarranty),
-        extensions_20: "2.0".into(),
+        extensions_20: "WIP".into(),
     }
 }
 

@@ -84,6 +84,8 @@ export component CoolingPage inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 10px;
                 DropdownPicker {
+                    width: 240px;
+                    horizontal-stretch: 0;
                     value: root.current-fan-name + (root.dirty ? " *" : "");
                     options: root.preset-choices;
                     menu-min-width: 220px;
@@ -173,6 +175,7 @@ export component CoolingPage inherits VerticalLayout {
                 Text { text: root.t.based-on; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
                 DropdownPicker {
                     width: 170px;
+                    horizontal-stretch: 0;
                     value: root.fan-base-name;
                     options: root.fan-base-choices;
                     disabled: !root.online;

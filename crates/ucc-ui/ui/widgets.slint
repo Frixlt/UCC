@@ -141,10 +141,13 @@ export component SegmentedControl inherits Rectangle {
             }
 
             if seg-area.has-hover && item.tip != "": Rectangle {
-                x: clamp((parent.width - self.width) / 2, -16px, 240px);
+                private property <length> tip-w: min(260px, max(160px, tip-lbl.preferred-width + 20px));
+                x: root.width >= self.tip-w
+                    ? clamp((parent.width - self.tip-w) / 2, -seg-chip.x, root.width - seg-chip.x - self.tip-w)
+                    : root.width - seg-chip.x - self.tip-w;
                 y: -self.height - 6px;
                 z: 40;
-                width: min(260px, max(160px, tip-lbl.preferred-width + 20px));
+                width: self.tip-w;
                 height: tip-lbl.preferred-height + 12px;
                 border-radius: 8px;
                 background: Style.p.solid;
@@ -337,6 +340,8 @@ export component DropdownPicker inherits Rectangle {
     callback picked(string);
 
     private property <bool> menu-open: false;
+    private property <length> menu-w: max(root.width, root.menu-min-width);
+    private property <length> menu-h: min(252px, root.options.length * 30px + 8px);
 
     min-height: root.compact ? 29px : 34px;
     min-width: root.compact ? 84px : 140px;
@@ -382,11 +387,16 @@ export component DropdownPicker inherits Rectangle {
 
     menu := PopupWindow {
         x: 0px;
-        y: root.height + 2px;
-        width: max(root.width, root.menu-min-width);
+        y: root.height + 4px;
+        width: root.menu-w;
+        height: root.menu-h;
         close-policy: close-on-click-outside;
 
         menu-focus := FocusScope {
+            x: 0px;
+            y: 0px;
+            width: root.menu-w;
+            height: root.menu-h;
             init => { self.focus(); }
             changed has-focus => {
                 if !self.has-focus {
@@ -403,8 +413,10 @@ export component DropdownPicker inherits Rectangle {
             }
 
             Rectangle {
-                width: max(root.width, root.menu-min-width);
-                height: min(252px, root.options.length * 30px + 8px);
+                x: 0px;
+                y: 0px;
+                width: root.menu-w;
+                height: root.menu-h;
                 background: Style.p.solid;
                 border-radius: 8px;
                 border-width: 1px;
@@ -417,11 +429,14 @@ export component DropdownPicker inherits Rectangle {
                 Flickable {
                     x: 0px;
                     y: 0px;
-                    width: parent.width;
-                    height: parent.height;
+                    width: root.menu-w;
+                    height: root.menu-h;
                     content-height: root.options.length * 30px + 8px;
 
                     VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: root.menu-w;
                         padding: 4px;
                         spacing: 2px;
                         for opt in root.options: Rectangle {

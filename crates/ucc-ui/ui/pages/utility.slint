@@ -44,12 +44,12 @@ export component ExtensionsPage inherits Card {
                         color: Style.p.ink;
                         horizontal-stretch: 1;
                     }
-                    Badge { text: root.gate-status; tone: 3; }
+                    Badge { text: "WIP"; tone: 3; }
                 }
-                Text { text: root.t.coming-v2; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+                Text { text: "WIP · " + root.t.coming-v2; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
                 Rectangle { height: 1px; background: Style.p.line; }
                 Text {
-                    text: (root.tab == 0 ? "M17" : root.tab == 1 ? "M18" : "M19") + " · v2.0 · " + root.t.coming-hint;
+                    text: "WIP · " + (root.tab == 0 ? "M17" : root.tab == 1 ? "M18" : "M19") + " · v2.0 · " + root.t.coming-hint;
                     font-size: 12px;
                     color: Style.p.mut-fg;
                 }
