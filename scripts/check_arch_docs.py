@@ -33,7 +33,7 @@ TRACEABILITY_REL = "docs/architecture/REQUIREMENTS_TRACEABILITY.toml"
 CONTRACTS_REL = "docs/architecture/ARCHITECTURE_CONTRACTS.md"
 ROADMAP_REL = "docs/architecture/FINAL_ROADMAP.md"
 AUDIT_REGISTRY_REL = "docs/architecture/CONSISTENCY_AUDIT_REGISTRY.md"
-XTASK_MAIN_REL = "crates/xtask/src/main.rs"
+XTASK_MAIN_REL = "crates/xtask/src/arch_check/mod.rs"
 OLD_PLAN_NAME = "UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md"
 
 MANDATORY_FILES = (
@@ -344,22 +344,39 @@ def find_duplicate_roadmap_gates(roadmap_text: str) -> list[str]:
 
 
 def parse_versioned_manifests_count(xtask_text: str) -> int:
-    """Dynamically parse the VERSIONED_MANIFESTS count from crates/xtask/src/main.rs."""
+    """Dynamically parse the VERSIONED_MANIFESTS / VERSIONED_MANIFEST_REL_PATHS count."""
     match = re.search(
         r"const\s+VERSIONED_MANIFESTS\s*:\s*\[[^\]]*;\s*(\d+)\s*\]\s*=\s*\[(.*?)\];",
         xtask_text,
         flags=re.DOTALL,
     )
-    if not match:
-        raise ValueError(f"Could not locate `const VERSIONED_MANIFESTS` in {XTASK_MAIN_REL}.")
-    declared = int(match.group(1))
-    body_no_comments = re.sub(r"//[^\r\n]*|/\*.*?\*/", "", match.group(2), flags=re.DOTALL)
-    entries = re.findall(r"ManifestKind::[A-Za-z0-9_]+", body_no_comments)
-    if declared == 0 or len(entries) != declared:
-        raise ValueError(
-            f"VERSIONED_MANIFESTS declared length ({declared}) != entries ({len(entries)}) in {XTASK_MAIN_REL}."
+    if match:
+        declared = int(match.group(1))
+        body_no_comments = re.sub(r"//[^\r\n]*|/\*.*?\*/", "", match.group(2), flags=re.DOTALL)
+        entries = re.findall(r"ManifestKind::[A-Za-z0-9_]+", body_no_comments)
+        if declared == 0 or len(entries) != declared:
+            raise ValueError(
+                f"VERSIONED_MANIFESTS declared length ({declared}) != entries ({len(entries)}) in {XTASK_MAIN_REL}."
+            )
+        return declared
+
+    slice_match = re.search(
+        r"const\s+VERSIONED_MANIFEST_REL_PATHS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+        xtask_text,
+        flags=re.DOTALL,
+    )
+    if slice_match:
+        body_no_comments = re.sub(
+            r"//[^\r\n]*|/\*.*?\*/", "", slice_match.group(1), flags=re.DOTALL
         )
-    return declared
+        entries = re.findall(r'"[^"\r\n]+"', body_no_comments)
+        if not entries:
+            raise ValueError(
+                f"VERSIONED_MANIFEST_REL_PATHS must contain at least one entry in {XTASK_MAIN_REL}."
+            )
+        return len(entries)
+
+    raise ValueError(f"Could not locate `const VERSIONED_MANIFESTS` in {XTASK_MAIN_REL}.")
 
 
 def parse_writestate_variants(plan_text: str) -> set[str]:
