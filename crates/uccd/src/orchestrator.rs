@@ -485,6 +485,182 @@ async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignal
     }
 }
 
+struct EarlyStartupTasksGuard {
+    stop_tx: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+    disarmed: bool,
+}
+
+impl EarlyStartupTasksGuard {
+    fn disarm(&mut self) -> Vec<JoinHandle<()>> {
+        self.disarmed = true;
+        std::mem::take(&mut self.tasks)
+    }
+}
+
+impl Drop for EarlyStartupTasksGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.stop_tx.send(true);
+            for task in self.tasks.drain(..) {
+                task.abort();
+            }
+        }
+    }
+}
+
+fn spawn_noc_watcher_task(
+    noc_conn: zbus::Connection,
+    b_noc: Arc<LiveUccdBackend>,
+    mut rx_noc_stop: watch::Receiver<bool>,
+    mut current_stream: Option<zbus::fdo::NameOwnerChangedStream>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+        const MAX_BACKOFF: Duration = Duration::from_secs(5);
+        const NOC_DBUS_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+        let mut backoff = INITIAL_BACKOFF;
+
+        loop {
+            if let Some(stream) = current_stream.take() {
+                let mut noc_stream = std::pin::pin!(stream);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = rx_noc_stop.changed() => return,
+                        maybe_msg = std::future::poll_fn(|cx| noc_stream.as_mut().poll_next(cx)) => {
+                            let Some(msg) = maybe_msg else {
+                                b_noc.set_dbus_watcher_state(DbusWatcherState::Degraded);
+                                warn!(
+                                    "NameOwnerChanged watcher stream hit EOF; entering degraded mode and attempting resubscribe"
+                                );
+                                break;
+                            };
+                            if let Ok(args) = msg.args() {
+                                let name = args.name.as_str();
+                                let old_owner = args.old_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
+                                let new_owner = args.new_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
+                                if name.starts_with(':')
+                                    && name == old_owner
+                                    && new_owner.is_empty()
+                                    && b_noc.record_dbus_client_disconnected(old_owner)
+                                {
+                                    b_noc.notify_disconnect_reconcile();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if *rx_noc_stop.borrow() {
+                return;
+            }
+
+            let resub_result = tokio::select! {
+                biased;
+                _ = rx_noc_stop.changed() => return,
+                res = async {
+                    let dbus_proxy = tokio::time::timeout(
+                        NOC_DBUS_RPC_TIMEOUT,
+                        zbus::fdo::DBusProxy::new(&noc_conn),
+                    )
+                    .await
+                    .map_err(|_| "DBusProxy::new timed out".to_string())?
+                    .map_err(|err| err.to_string())?;
+                    let stream = tokio::time::timeout(
+                        NOC_DBUS_RPC_TIMEOUT,
+                        dbus_proxy.receive_name_owner_changed_with_args(&[(2, "")]),
+                    )
+                    .await
+                    .map_err(|_| {
+                        "receive_name_owner_changed_with_args timed out".to_string()
+                    })?
+                    .map_err(|err| err.to_string())?;
+                    Ok::<_, String>((dbus_proxy, stream))
+                } => res,
+            };
+
+            let mut recovered = false;
+            match resub_result {
+                Ok((dbus_proxy, new_stream)) => {
+                    let owners = b_noc.active_dbus_session_owners();
+                    let mut reconcile_ok = true;
+                    let mut any_revoked = false;
+                    for owner in owners {
+                        let Ok(bus_name) = zbus::names::BusName::try_from(owner.as_str()) else {
+                            if b_noc.record_dbus_client_disconnected(&owner) {
+                                any_revoked = true;
+                            }
+                            continue;
+                        };
+                        let has_owner_res = tokio::select! {
+                            biased;
+                            _ = rx_noc_stop.changed() => return,
+                            res = tokio::time::timeout(
+                                NOC_DBUS_RPC_TIMEOUT,
+                                dbus_proxy.name_has_owner(bus_name),
+                            ) => res,
+                        };
+                        match has_owner_res {
+                            Ok(Ok(true)) => {}
+                            Ok(Ok(false)) => {
+                                if b_noc.record_dbus_client_disconnected(&owner) {
+                                    any_revoked = true;
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                warn!(
+                                    owner = %owner,
+                                    error = %err,
+                                    "NameHasOwner check failed during NameOwnerChanged watcher recovery"
+                                );
+                                reconcile_ok = false;
+                                break;
+                            }
+                            Err(_) => {
+                                warn!(
+                                    owner = %owner,
+                                    timeout_secs = NOC_DBUS_RPC_TIMEOUT.as_secs(),
+                                    "NameHasOwner check timed out during NameOwnerChanged watcher recovery"
+                                );
+                                reconcile_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if any_revoked {
+                        b_noc.notify_disconnect_reconcile();
+                    }
+                    if reconcile_ok {
+                        b_noc.set_dbus_watcher_state(DbusWatcherState::Healthy);
+                        backoff = INITIAL_BACKOFF;
+                        current_stream = Some(new_stream);
+                        recovered = true;
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Failed to resubscribe to NameOwnerChanged; revoking D-Bus SessionBound leases fail-closed"
+                    );
+                }
+            }
+
+            if !recovered {
+                b_noc.set_dbus_watcher_state(DbusWatcherState::Degraded);
+                let _ = b_noc.revoke_all_dbus_session_leases_fail_closed();
+                tokio::select! {
+                    biased;
+                    _ = rx_noc_stop.changed() => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+            }
+        }
+    })
+}
+
 impl DaemonRuntime {
     /// Starts `LiveUccdBackend` on `connection` obeying `Type=dbus` readiness order (`M8.2`):
     ///
@@ -722,9 +898,19 @@ impl DaemonRuntime {
         // SessionBound leases until NameOwnerChanged subscription is active (`UCC-27`).
         backend.set_dbus_watcher_state(DbusWatcherState::Degraded);
 
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut early_tasks = EarlyStartupTasksGuard {
+            stop_tx: stop_tx.clone(),
+            tasks: Vec::new(),
+            disarmed: false,
+        };
+        let mut noc_task_spawned = false;
+
         // Subscribe to NameOwnerChanged BEFORE exporting D-Bus objects or acquiring bus names
         // so any client that acquires a SessionBound lease or power request during startup
-        // cannot disconnect before the bus match rule is installed.
+        // cannot disconnect before the bus match rule is installed. Start draining the stream
+        // immediately so >64 bus signals during startup cannot fill zbus's bounded queue and
+        // stall socket-reader for subsequent NameHasOwner / RequestName calls.
         let early_noc_stream = match zbus::fdo::DBusProxy::new(&connection).await {
             Err(err) => {
                 warn!("Failed to create DBusProxy for NameOwnerChanged watcher: {err}");
@@ -746,6 +932,16 @@ impl DaemonRuntime {
                 }
             },
         };
+        if let Some(stream) = early_noc_stream {
+            early_tasks.tasks.push(spawn_noc_watcher_task(
+                connection.clone(),
+                Arc::clone(&backend),
+                stop_rx.clone(),
+                Some(stream),
+            ));
+            noc_task_spawned = true;
+            tokio::task::yield_now().await;
+        }
 
         if let Err(err) = register_uccd_service(&connection, Arc::clone(&backend), authorizer).await
         {
@@ -903,10 +1099,9 @@ impl DaemonRuntime {
             }
         }
 
-        let (stop_tx, stop_rx) = watch::channel(false);
         let worker_stop = Arc::new((Mutex::new(false), Condvar::new()));
         let mut wmi_action_queue: Option<WmiActionQueue> = None;
-        let mut tasks = Vec::new();
+        let mut tasks = early_tasks.disarm();
         let mut os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)> = Vec::new();
 
         // Always dispatch D-Bus signals emitted by backend methods (even when periodic workers are off).
@@ -973,159 +1168,14 @@ impl DaemonRuntime {
             }
         }));
 
-        // Drain the NameOwnerChanged stream subscribed before object export (`M8-RECHECK-10`, `M8-LIFE-01`, `UCC-27`).
-        // On EOF or initial subscription failure, immediately enter `Degraded`, attempt to
-        // resubscribe and reconcile active D-Bus session owners via `NameHasOwner`, or fail-closed
-        // revoke all D-Bus `SessionBound` leases and retry recovery with bounded backoff.
-        {
-            let noc_conn = connection.clone();
-            let b_noc = Arc::clone(&backend);
-            let mut rx_noc_stop = stop_rx.clone();
-            tasks.push(tokio::spawn(async move {
-                const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
-                const MAX_BACKOFF: Duration = Duration::from_secs(5);
-                const NOC_DBUS_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-                let mut current_stream = early_noc_stream;
-                let mut backoff = INITIAL_BACKOFF;
-
-                loop {
-                    if let Some(stream) = current_stream.take() {
-                        let mut noc_stream = std::pin::pin!(stream);
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = rx_noc_stop.changed() => return,
-                                maybe_msg = std::future::poll_fn(|cx| noc_stream.as_mut().poll_next(cx)) => {
-                                    let Some(msg) = maybe_msg else {
-                                        b_noc.set_dbus_watcher_state(DbusWatcherState::Degraded);
-                                        warn!(
-                                            "NameOwnerChanged watcher stream hit EOF; entering degraded mode and attempting resubscribe"
-                                        );
-                                        break;
-                                    };
-                                    if let Ok(args) = msg.args() {
-                                        let name = args.name.as_str();
-                                        let old_owner = args.old_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
-                                        let new_owner = args.new_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
-                                        if name.starts_with(':')
-                                            && name == old_owner
-                                            && new_owner.is_empty()
-                                            && b_noc.record_dbus_client_disconnected(old_owner)
-                                        {
-                                            b_noc.notify_disconnect_reconcile();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if *rx_noc_stop.borrow() {
-                        return;
-                    }
-
-                    let resub_result = tokio::select! {
-                        biased;
-                        _ = rx_noc_stop.changed() => return,
-                        res = async {
-                            let dbus_proxy = tokio::time::timeout(
-                                NOC_DBUS_RPC_TIMEOUT,
-                                zbus::fdo::DBusProxy::new(&noc_conn),
-                            )
-                            .await
-                            .map_err(|_| "DBusProxy::new timed out".to_string())?
-                            .map_err(|err| err.to_string())?;
-                            let stream = tokio::time::timeout(
-                                NOC_DBUS_RPC_TIMEOUT,
-                                dbus_proxy.receive_name_owner_changed_with_args(&[(2, "")]),
-                            )
-                            .await
-                            .map_err(|_| {
-                                "receive_name_owner_changed_with_args timed out".to_string()
-                            })?
-                            .map_err(|err| err.to_string())?;
-                            Ok::<_, String>((dbus_proxy, stream))
-                        } => res,
-                    };
-
-                    let mut recovered = false;
-                    match resub_result {
-                        Ok((dbus_proxy, new_stream)) => {
-                            let owners = b_noc.active_dbus_session_owners();
-                            let mut reconcile_ok = true;
-                            let mut any_revoked = false;
-                            for owner in owners {
-                                let Ok(bus_name) = zbus::names::BusName::try_from(owner.as_str()) else {
-                                    if b_noc.record_dbus_client_disconnected(&owner) {
-                                        any_revoked = true;
-                                    }
-                                    continue;
-                                };
-                                let has_owner_res = tokio::select! {
-                                    biased;
-                                    _ = rx_noc_stop.changed() => return,
-                                    res = tokio::time::timeout(
-                                        NOC_DBUS_RPC_TIMEOUT,
-                                        dbus_proxy.name_has_owner(bus_name),
-                                    ) => res,
-                                };
-                                match has_owner_res {
-                                    Ok(Ok(true)) => {}
-                                    Ok(Ok(false)) => {
-                                        if b_noc.record_dbus_client_disconnected(&owner) {
-                                            any_revoked = true;
-                                        }
-                                    }
-                                    Ok(Err(err)) => {
-                                        warn!(
-                                            owner = %owner,
-                                            error = %err,
-                                            "NameHasOwner check failed during NameOwnerChanged watcher recovery"
-                                        );
-                                        reconcile_ok = false;
-                                        break;
-                                    }
-                                    Err(_) => {
-                                        warn!(
-                                            owner = %owner,
-                                            timeout_secs = NOC_DBUS_RPC_TIMEOUT.as_secs(),
-                                            "NameHasOwner check timed out during NameOwnerChanged watcher recovery"
-                                        );
-                                        reconcile_ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if any_revoked {
-                                b_noc.notify_disconnect_reconcile();
-                            }
-                            if reconcile_ok {
-                                b_noc.set_dbus_watcher_state(DbusWatcherState::Healthy);
-                                backoff = INITIAL_BACKOFF;
-                                current_stream = Some(new_stream);
-                                recovered = true;
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                error = %err,
-                                "Failed to resubscribe to NameOwnerChanged; revoking D-Bus SessionBound leases fail-closed"
-                            );
-                        }
-                    }
-
-                    if !recovered {
-                        b_noc.set_dbus_watcher_state(DbusWatcherState::Degraded);
-                        let _ = b_noc.revoke_all_dbus_session_leases_fail_closed();
-                        tokio::select! {
-                            biased;
-                            _ = rx_noc_stop.changed() => return,
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
-                        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
-                    }
-                }
-            }));
+        // Ensure NameOwnerChanged watcher is running even if the initial pre-export subscribe failed.
+        if !noc_task_spawned {
+            tasks.push(spawn_noc_watcher_task(
+                connection.clone(),
+                Arc::clone(&backend),
+                stop_rx.clone(),
+                None,
+            ));
         }
 
         #[cfg(target_os = "linux")]
