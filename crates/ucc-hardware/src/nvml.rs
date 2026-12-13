@@ -713,6 +713,14 @@ impl NvidiaPowerGuard {
 
     /// Checks the runtime PM status of an NVIDIA device
     pub fn get_runtime_status(&self, device_path: &Path) -> GpuRuntimeStatus {
+        if self.has_windows_probe() {
+            let Some(bdf) = device_path.file_name().and_then(|n| n.to_str()) else {
+                return GpuRuntimeStatus::Unknown;
+            };
+            return self
+                .get_windows_status_by_bdf(bdf)
+                .unwrap_or(GpuRuntimeStatus::Unknown);
+        }
         if device_path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
