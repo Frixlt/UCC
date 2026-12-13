@@ -126,7 +126,10 @@ impl Call {
             {
                 return serde_json::from_str(s).map_err(|e| e.to_string());
             }
-        } else if serde_json::to_vec(&v).map_err(|e| e.to_string())?.len() > MAX {
+        } else if !matches!(self, Self::History(_))
+            && serde_json::to_vec(&v).map_err(|e| e.to_string())?.len() > MAX
+        {
+            // History is checked on the actual binary frame in decode(), before JSON expansion.
             return Err("IPC payload".into());
         }
         if matches!(
@@ -207,7 +210,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
             "GetDriverHealthJSON",
         ]);
         match w.route.0 {
-            0 => gets.extend(["GetSystemInfoJSON", "GetProfilesJSON"]),
+            0 => gets.extend(["GetSystemInfoJSON", "GetProfilesJSON", "GetCpuTopologyJSON"]),
             1 => gets.extend([
                 "GetProfilesJSON",
                 "GetCustomProfilesJSON",
@@ -223,11 +226,8 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetFanProfileNames",
                 "GetCustomFanProfilesJSON",
                 "GetWaterCoolerSupported",
-                "GetWaterCoolerConnected",
                 "IsWaterCoolerEnabled",
                 "IsWaterCoolerAutoControlEnabled",
-                "GetWaterCoolerPumpLevel",
-                "GetWaterCoolerFanSpeed",
                 "HasTemporaryFanCurves",
             ]),
             3 => gets.extend([
@@ -266,10 +266,30 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
             gets.extend(["GetActiveProfileJSON", "GetActiveLeasesJSON"]);
         }
     }
+    if matches!(w.route, Route(2, 0 | 2)) {
+        gets.extend([
+            "GetFanDataCPU",
+            "GetFanDataGPU1",
+            "GetFanDataGPU2",
+            "GetWaterCoolerConnected",
+            "GetWaterCoolerPumpLevel",
+            "GetWaterCoolerFanSpeed",
+        ]);
+    }
     let mut calls: Vec<_> = gets.into_iter().map(Read).collect();
     if w.route.0 == 0 || w.route.0 == 3 {
         if let Ok(session) = Call::Session(w.route == Route(3, 1)).checked(client) {
             out.data.insert("session", session);
+        }
+        if w.route == Route(0, 0) {
+            calls.extend([
+                Read("GetFanDataCPU"),
+                Read("GetWaterCoolerConnected"),
+                Read("GetWaterCoolerFanSpeed"),
+            ]);
+            if !sleeping(&out.data) {
+                calls.push(Read("GetFanDataGPU1"));
+            }
         }
         if w.route.0 == 0 {
             if !sleeping(&out.data) {
@@ -279,7 +299,22 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
         }
     }
     for req in calls {
-        match req.checked(client) {
+        let mut reply = req.checked(client);
+        if let Call::History(since) = req {
+            // A since-only endpoint cannot page backwards. Retry just the recent tail
+            // if the daemon has accumulated more than the transport limit.
+            if reply.as_ref().is_err_and(|e| e.contains("IPC payload")) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                let tail = now.saturating_sub(60_000);
+                if tail > since {
+                    reply = Call::History(tail).checked(client);
+                }
+            }
+        }
+        match reply {
             Ok(v) => {
                 out.data.insert(req.name(), v);
             }
@@ -294,19 +329,101 @@ pub fn sleeping(data: &Data) -> bool {
         Some("suspended" | "D3cold")
     )
 }
+#[derive(Clone, Debug, Default)]
+pub struct CpuStatSnapshot {
+    pub total: Option<(u64, u64)>,
+    pub cores: BTreeMap<usize, (u64, u64)>,
+}
+
+pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
+    let mut total = None;
+    let mut cores = BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else {
+            continue;
+        };
+        if !tag.starts_with("cpu") {
+            continue;
+        }
+        let nums: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
+        if nums.len() < 4 {
+            continue;
+        }
+        let sum: u64 = nums.iter().copied().sum();
+        let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
+        let busy = sum.saturating_sub(idle);
+        let suffix = &tag[3..];
+        if suffix.is_empty() {
+            total = Some((busy, sum));
+        } else if let Ok(id) = suffix.parse::<usize>() {
+            cores.insert(id, (busy, sum));
+        }
+    }
+    CpuStatSnapshot { total, cores }
+}
+
+pub fn cpu_load_percent(prev: Option<(u64, u64)>, cur: (u64, u64)) -> i32 {
+    let pct = match prev {
+        Some((pb, pt)) if cur.1 > pt => {
+            let db = cur.0.saturating_sub(pb);
+            let dt = cur.1 - pt;
+            ((db * 100 + dt / 2) / dt).min(100)
+        }
+        Some(_) => 0,
+        None if cur.1 > 0 => ((cur.0 * 100 + cur.1 / 2) / cur.1).min(100),
+        None => 0,
+    };
+    pct as i32
+}
+
+pub fn compute_cpu_load_json(
+    prev: Option<&CpuStatSnapshot>,
+    text: &str,
+    now_ms: i64,
+) -> (CpuStatSnapshot, Value) {
+    let snap = parse_proc_stat(text);
+    let prev_total = prev.and_then(|s| s.total);
+    let mut core_map = serde_json::Map::new();
+    let mut sum_pct = 0i64;
+    let mut cnt = 0i64;
+    for (&id, &cur) in &snap.cores {
+        let prev_core = prev.and_then(|s| s.cores.get(&id).copied());
+        let pct = cpu_load_percent(prev_core, cur);
+        sum_pct += i64::from(pct);
+        cnt += 1;
+        core_map.insert(id.to_string(), json!(pct));
+    }
+    let avg = match snap.total {
+        Some(cur) => cpu_load_percent(prev_total, cur),
+        None if cnt > 0 => (sum_pct / cnt) as i32,
+        None => 0,
+    };
+    let val = json!({
+        "t": now_ms,
+        "avg": avg,
+        "cores": core_map,
+    });
+    (snap, val)
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Default)]
-pub struct Live(Option<zbus::blocking::Connection>, bool);
+pub struct Live {
+    bus: Option<zbus::blocking::Connection>,
+    alt: bool,
+    cpu_prev: Option<CpuStatSnapshot>,
+}
 #[cfg(target_os = "linux")]
 impl Live {
     fn query(&self, q: &Call) -> Reply {
         use ucc_dbus::*;
-        let (service, path, interface) = if self.1 {
+        let (service, path, interface) = if self.alt {
             (DBUS_SERVICE_ALT, DBUS_PATH_ALT, DBUS_INTERFACE_ALT)
         } else {
             (DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE)
         };
-        let bus = self.0.as_ref().ok_or("bus")?;
+        let bus = self.bus.as_ref().ok_or("bus")?;
         let run = || -> zbus::Result<Value> {
             let p = zbus::blocking::Proxy::new(bus, service, path, interface)?;
             let n = q.name();
@@ -333,6 +450,27 @@ impl Live {
                     | "ScanPowerDevices"
                     | "RevertFanProfiles",
                 ) => invoke!(bool, ()),
+                Call::Read("GetFanDataCPU" | "GetFanDataGPU1" | "GetFanDataGPU2") => {
+                    let fields: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
+                        p.call(n, &())?;
+                    let mut sample = json!({});
+                    for (key, value) in fields {
+                        if let Ok(data) = i32::try_from(&value) {
+                            sample[key] = json!(data);
+                        } else if let Ok(nested) = std::collections::HashMap::<
+                            String,
+                            zbus::zvariant::OwnedValue,
+                        >::try_from(value)
+                        {
+                            if let Some(data) =
+                                nested.get("data").and_then(|v| i32::try_from(v).ok())
+                            {
+                                sample[key] = json!(data);
+                            }
+                        }
+                    }
+                    sample
+                }
                 Call::Read(_) => invoke!(String, ()),
                 Call::Fan(v) => invoke!(String, (v,)),
                 Call::Text(_, _, v) => invoke!(bool, (v,)),
@@ -343,7 +481,7 @@ impl Live {
                 Call::History(since) => {
                     let bytes: Vec<u8> = p.call(n, &(since,))?;
                     if bytes.len() > MAX {
-                        return Err(zbus::Error::Failure(n.into()));
+                        return Err(zbus::Error::Failure("IPC payload".into()));
                     }
                     decode(&bytes).map_err(zbus::Error::Failure)?
                 }
@@ -371,10 +509,21 @@ impl Client for Live {
     fn call(&mut self, q: &Call) -> Reply {
         use ucc_desktop::{ProcessTerminator, SessionReader, TerminationTarget};
         if let Call::Session(processes) = q {
-            return serde_json::to_value(
-                SessionReader::new(Default::default()).snapshot(*processes),
-            )
-            .map_err(|e| e.to_string());
+            let mut val =
+                serde_json::to_value(SessionReader::new(Default::default()).snapshot(*processes))
+                    .map_err(|e| e.to_string())?;
+            if let Ok(raw) = std::fs::read_to_string("/proc/stat") {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                let (snap, load) = compute_cpu_load_json(self.cpu_prev.as_ref(), &raw, now_ms);
+                self.cpu_prev = Some(snap);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("cpuLoad".into(), load);
+                }
+            }
+            return Ok(val);
         }
         if let Call::Terminate(pid, start_time) = q {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -391,8 +540,8 @@ impl Client for Live {
                 report.errors.is_empty() && report.terminated + report.killed > 0
             ));
         }
-        if self.0.is_none() {
-            self.0 = Some(
+        if self.bus.is_none() {
+            self.bus = Some(
                 zbus::blocking::connection::Builder::system()
                     .map_err(|e| e.to_string())?
                     .method_timeout(std::time::Duration::from_secs(35))
@@ -402,10 +551,10 @@ impl Client for Live {
         }
         let mut v = self.query(q);
         if v.is_err() && matches!(q, Call::Read("GetPowerPolicyJSON")) {
-            self.1 = !self.1;
+            self.alt = !self.alt;
             v = self.query(q);
             if v.is_err() {
-                self.0 = None;
+                self.bus = None;
             }
         }
         v

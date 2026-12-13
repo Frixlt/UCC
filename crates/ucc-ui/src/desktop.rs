@@ -132,11 +132,7 @@ impl Desktop {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        let since = vm
-            .history
-            .back()
-            .and_then(|v| v["t"].as_i64())
-            .unwrap_or(now - 60000);
+        let since = vm.history_since(now, full || !vm.online);
         let work = Work {
             light_mode: if vm.route == ipc::Route(4, 1) {
                 vm.selected.min(2)
@@ -322,7 +318,9 @@ impl Desktop {
         }
         let open = vm.search.is_some();
         drop(vm);
-        if write.is_some() || cmd == "refresh" || navigate && !open {
+        let reload_history =
+            (cmd.starts_with("history:") || cmd == "pause") && !self.vm.borrow().paused;
+        if write.is_some() || cmd == "refresh" || navigate && !open || reload_history {
             self.request(true, write)
         }
         self.paint(ui);
@@ -400,22 +398,14 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
                 || result.result.is_some()
                 || result.failed.iter().any(|k| vm.data.contains_key(k))
                 || result.data.iter().any(|(key, value)| {
-                    if *key == "GetMonitorDataSince" {
-                        value
-                            .as_array()
-                            .and_then(|a| a.last())
-                            .and_then(|row| row["t"].as_i64())
-                            > vm.history.back().and_then(|row| row["t"].as_i64())
-                    } else {
-                        vm.data.get(key) != Some(value)
-                    }
+                    *key != "GetMonitorDataSince" && vm.data.get(key) != Some(value)
                 });
             let prev = vm.power;
-            vm.apply(result);
+            let chart_changed = vm.apply(result);
             if !c.refresh.get() {
                 c.power_stale.set(false);
             }
-            let redraw = redraw || prev != vm.power;
+            let redraw = redraw || chart_changed || prev != vm.power;
             drop(vm);
             if c.visible() {
                 if redraw && c.vm.borrow().search.is_none() {
@@ -443,19 +433,8 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
         }
     });
     let c = controller.clone();
-    ui.on_plot(move |x, y| {
-        let mut v = c.vm.borrow_mut();
-        let temp = 20. + 80. * x;
-        if let Some((idx, _)) = v
-            .points()
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, p)| ((p.0 as f32 - temp).abs() * 100.) as i32)
-        {
-            let level = (y.clamp(0., 1.) * if v.channel == 3 { 3. } else { 100. }).round() as u8;
-            v.set_point(idx, level);
-        }
-        drop(v);
+    ui.on_plot(move |idx, horizontal, x, y| {
+        c.vm.borrow_mut().edit_curve(idx, horizontal, x, y);
         if let Some(ui) = c.weak.upgrade() {
             c.paint(&ui)
         }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import {
+    ChartBounds,
     ChartCardData,
     Choice,
     FanMeterData,
@@ -188,6 +189,7 @@ export component ProfileHeroCard inherits Card {
 }
 
 export component OverviewSummaryView inherits VerticalLayout {
+    in property <ChartBounds> chart-bounds;
     in property <Labels> t;
     in property <bool> online;
     in property <bool> modular;
@@ -242,6 +244,7 @@ export component OverviewSummaryView inherits VerticalLayout {
         if root.online: HorizontalLayout {
             spacing: 14px;
             TimeSeriesChart {
+                bounds: root.chart-bounds;
                 horizontal-stretch: 1.8;
                 chart: root.overview-chart;
                 link-label: root.t.monitor;
@@ -294,7 +297,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                                 horizontal-stretch: 1;
                             }
                             Text {
-                                text: meter.rpm + " · " + meter.duty + "%";
+                                text: meter.rpm + (meter.duty >= 0 ? " · " + meter.duty + "%" : "");
                                 font-size: 12px;
                                 color: Style.p.mut-fg;
                                 vertical-alignment: center;
@@ -517,6 +520,8 @@ export component OverviewSummaryView inherits VerticalLayout {
 }
 
 export component MonitorView inherits VerticalLayout {
+    in property <bool> narrow;
+    in property <ChartBounds> chart-bounds;
     in property <Labels> t;
     in property <bool> online;
     in property <bool> paused;
@@ -527,6 +532,10 @@ export component MonitorView inherits VerticalLayout {
     in property <[Choice]> rate-choices;
     in property <[MetricFilterItem]> filter-items;
     in property <[ChartCardData]> charts;
+    in property <[Choice]> thread-group-choices;
+    in property <string> thread-avg-label;
+    in property <bool> show-cores-card;
+    in property <string> threads-title;
     in property <string> threads-summary;
     in property <[ThreadTileData]> p-threads;
     in property <[ThreadTileData]> e-threads;
@@ -548,7 +557,14 @@ export component MonitorView inherits VerticalLayout {
                     selected(id) => { root.action(id); }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                Badge {
+                if root.narrow: ToggleSwitch {
+                    checked: root.fast-focused;
+                    label: root.t.fast-focused;
+                    on-text: root.t.fast-focused;
+                    off-text: root.t.fast-focused;
+                    toggled => { root.action("fast"); }
+                }
+                if !root.narrow: Badge {
                     text: !root.online ? root.t.offline : root.paused ? root.t.pause : "● Live";
                     tone: !root.online ? 3 : root.paused ? 3 : 2;
                 }
@@ -567,7 +583,7 @@ export component MonitorView inherits VerticalLayout {
                     selected(id) => { root.action(id); }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                Text {
+                if !root.narrow: Text {
                     text: root.t.refresh-rate;
                     font-size: 12px;
                     color: Style.p.mut-fg;
@@ -578,7 +594,7 @@ export component MonitorView inherits VerticalLayout {
                     items: root.rate-choices;
                     selected(id) => { root.action(id); }
                 }
-                ToggleSwitch {
+                if !root.narrow: ToggleSwitch {
                     checked: root.fast-focused;
                     label: root.t.fast-focused;
                     on-text: root.t.fast-focused;
@@ -591,60 +607,38 @@ export component MonitorView inherits VerticalLayout {
 
     HorizontalLayout {
         spacing: 12px;
-        // Sticky left metrics checkbox sidebar (unless threads view)
-        if root.monitor-mode != 2: Card {
+        if root.monitor-mode != 2: VerticalLayout {
             width: 196px;
-            dense: true;
-            VerticalLayout {
-                padding: 14px;
-                spacing: 6px;
+            vertical-stretch: 0;
+            Card {
+                width: 196px;
+                dense: true;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 5px;
+                    alignment: start;
                 Text { text: root.t.metrics-title; font-size: 14px; font-weight: 600; color: Style.p.ink; }
-                Text { text: "CPU"; font-size: 12px; font-weight: 600; color: Style.p.accent; }
-                for item in root.filter-items: Rectangle {
-                    if item.group == 0: Rectangle {
-                        height: 24px;
-                        HorizontalLayout {
-                            spacing: 7px;
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 14px;
-                                    height: 14px;
-                                    border-radius: 3px;
-                                    border-width: 1px;
-                                    border-color: item.checked ? Style.p.accent : Style.p.strong;
-                                    background: item.checked ? Style.p.accent : transparent;
-                                    if item.checked: Icon { d: Icons.check; size: 12px; tint: Style.p.on; }
-                                }
-                            }
-                            Text {
-                                text: item.label;
-                                font-size: 12px;
-                                color: item.checked ? Style.p.ink : Style.p.mut-fg;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 14px;
-                                    height: 3px;
-                                    background: Style.p.accent;
-                                }
-                            }
-                        }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.action("monitor-series:" + item.id); }
-                        }
+                for item in root.filter-items: VerticalLayout {
+                    spacing: 2px;
+                    if item.id == 0 || item.id == 4: Text {
+                        text: item.group == 0 ? "CPU" : "dGPU";
+                        height: 22px;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        color: item.group == 0 ? Style.p.accent : Style.p.gpu;
                     }
-                }
-                Text { text: "dGPU"; font-size: 12px; font-weight: 600; color: Style.p.gpu; }
-                for item in root.filter-items: Rectangle {
-                    if item.group == 1: Rectangle {
-                        height: 24px;
+                    Rectangle {
+                        height: 27px;
+                        border-radius: 5px;
+                        background: hit.has-hover ? Style.p.glass : transparent;
+                        accessible-role: checkbox;
+                        accessible-label: item.label;
+                        accessible-checkable: true;
+                        accessible-checked: item.checked;
+                        accessible-action-default => { root.action("monitor-series:" + item.id); }
                         HorizontalLayout {
+                            padding-left: 3px; padding-right: 3px;
                             spacing: 7px;
                             VerticalLayout {
                                 alignment: center;
@@ -671,11 +665,11 @@ export component MonitorView inherits VerticalLayout {
                                 Rectangle {
                                     width: 14px;
                                     height: 3px;
-                                    background: item.color-kind == 2 ? Style.p.warn : Style.p.gpu;
+                                    background: Style.series-color(item.color-kind);
                                 }
                             }
                         }
-                        TouchArea {
+                        hit := TouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.action("monitor-series:" + item.id); }
                         }
@@ -688,6 +682,7 @@ export component MonitorView inherits VerticalLayout {
                     ActionButton { horizontal-stretch: 1; text: root.t.none-sel; compact: true; clicked => { root.action("monitor-none"); } }
                 }
             }
+            }
         }
 
         // Right charts + CPU load grid
@@ -695,18 +690,29 @@ export component MonitorView inherits VerticalLayout {
             horizontal-stretch: 1;
             spacing: 12px;
 
+            if root.monitor-mode != 2 && root.charts.length == 0: Text {
+                text: root.t.choose-metrics;
+                color: Style.p.sub;
+                horizontal-alignment: center;
+            }
             for c in root.charts: TimeSeriesChart {
+                bounds: root.chart-bounds;
                 chart: c;
-                tall: root.monitor-mode == 1 || root.monitor-mode == 2;
+                tall: root.monitor-mode == 1;
+                narrow: root.narrow;
+                group-choices: root.monitor-mode == 2 ? root.thread-group-choices : [];
+                thread-avg-label: root.thread-avg-label;
+                thread-hint: root.t.thread-hint;
+                action(a) => { root.action(a); }
             }
 
-            if root.p-threads.length > 0 || root.e-threads.length > 0: Card {
+            if root.show-cores-card: Card {
                 dense: true;
                 VerticalLayout {
                     padding: 16px;
                     spacing: 10px;
                     HorizontalLayout {
-                        Text { text: root.t.logical-cpus; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                        Text { text: root.threads-title; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
                         Text { text: root.threads-summary; font-size: 12px; color: Style.p.sub; }
                     }
                     if root.p-threads.length > 0: VerticalLayout {
@@ -724,12 +730,18 @@ export component MonitorView inherits VerticalLayout {
                                     border-radius: 7px;
                                     background: Style.p.card;
                                     border-width: 1px;
-                                    border-color: root.p-threads[idx].selected ? Style.p.accent : Style.p.line;
+                                    border-color: root.p-threads[idx].selected ? Style.series-color(root.p-threads[idx].color-kind) : Style.p.line;
                                     HorizontalLayout {
                                         padding-left: 8px;
                                         padding-right: 8px;
                                         spacing: 6px;
-                                        Text { text: root.p-threads[idx].label; font-size: 12px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; }
+                                        Text {
+                                            text: root.p-threads[idx].label;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: root.p-threads[idx].selected ? Style.series-color(root.p-threads[idx].color-kind) : Style.p.ink;
+                                            vertical-alignment: center;
+                                        }
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             alignment: center;
@@ -742,11 +754,11 @@ export component MonitorView inherits VerticalLayout {
                                                     width: parent.width * clamp(root.p-threads[idx].load / 100, 0, 1);
                                                     height: 100%;
                                                     border-radius: 3px;
-                                                    background: Style.p.accent;
+                                                    background: Style.series-color(root.p-threads[idx].color-kind);
                                                 }
                                             }
                                         }
-                                        Text { text: root.p-threads[idx].load + "%"; font-size: 12px; font-weight: 600; color: Style.p.sub; vertical-alignment: center; }
+                                        Text { text: root.p-threads[idx].load < 0 ? "—" : root.p-threads[idx].load + "%"; font-size: 12px; font-weight: 600; color: Style.p.sub; vertical-alignment: center; }
                                     }
                                     TouchArea {
                                         mouse-cursor: pointer;
@@ -771,12 +783,18 @@ export component MonitorView inherits VerticalLayout {
                                     border-radius: 7px;
                                     background: Style.p.card;
                                     border-width: 1px;
-                                    border-color: root.e-threads[idx].selected ? Style.p.accent : Style.p.line;
+                                    border-color: root.e-threads[idx].selected ? Style.series-color(root.e-threads[idx].color-kind) : Style.p.line;
                                     HorizontalLayout {
                                         padding-left: 8px;
                                         padding-right: 8px;
                                         spacing: 6px;
-                                        Text { text: root.e-threads[idx].label; font-size: 12px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; }
+                                        Text {
+                                            text: root.e-threads[idx].label;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: root.e-threads[idx].selected ? Style.series-color(root.e-threads[idx].color-kind) : Style.p.ink;
+                                            vertical-alignment: center;
+                                        }
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             alignment: center;
@@ -789,11 +807,11 @@ export component MonitorView inherits VerticalLayout {
                                                     width: parent.width * clamp(root.e-threads[idx].load / 100, 0, 1);
                                                     height: 100%;
                                                     border-radius: 3px;
-                                                    background: Style.p.gpu;
+                                                    background: Style.series-color(root.e-threads[idx].color-kind);
                                                 }
                                             }
                                         }
-                                        Text { text: root.e-threads[idx].load + "%"; font-size: 12px; font-weight: 600; color: Style.p.sub; vertical-alignment: center; }
+                                        Text { text: root.e-threads[idx].load < 0 ? "—" : root.e-threads[idx].load + "%"; font-size: 12px; font-weight: 600; color: Style.p.sub; vertical-alignment: center; }
                                     }
                                     TouchArea {
                                         mouse-cursor: pointer;

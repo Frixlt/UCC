@@ -102,6 +102,9 @@ impl Client for Mock {
                     .map(|id| json!({"id":id,"type":if id<8{"P"}else{"E"},"l2Id":if id<8{id}else{8+(id-8)/4},"hotpluggable":id!=0}))
                     .collect::<Vec<_>>()),
                 "GetCpuPowerValuesJSON" => json!({"powerDraw":32}),
+                "GetFanDataCPU" => json!({"temp": {"data": 63},"realRpm":{"data":2180}}),
+                "GetFanDataGPU1" => json!({"temp": 48,"realRpm":1760}),
+                "GetFanDataGPU2" => json!({"temp": -1}),
                 "GetCpuFrequencyMHz" => json!(3800),
                 "GetDGpuInfoValuesJSON" => json!({"powerDraw":18,"temp":46,"coreFrequency":1600}),
                 "GetCapabilitiesJSON" => {
@@ -163,18 +166,31 @@ impl Client for Mock {
                 "UccdVersion" => json!("1.2.0 · DEMO"),
                 _ => Value::Null,
             },
-            Call::Session(processes) => json!({
-                "gpuState":"active",
-                "batteries":[{"capacity":76,"status":"Charging"}],
-                "processes": if *processes {
-                    json!([{"pid":2480,"name":"Blender · DEMO","startTime":168}])
-                } else {
-                    json!([])
+            Call::Session(processes) => {
+                let mut cores = serde_json::Map::new();
+                for id in 0..24usize {
+                    let load = if id < 8 {
+                        28 + ((id * 9 + 7) % 44)
+                    } else {
+                        10 + ((id * 7 + 3) % 32)
+                    };
+                    cores.insert(id.to_string(), json!(load));
                 }
-            }),
+                json!({
+                    "gpuState":"active",
+                    "batteries":[{"capacity":76,"status":"Charging"}],
+                    "cpuLoad":{"t":1300000,"avg":34,"cores":cores},
+                    "processes": if *processes {
+                        json!([{"pid":2480,"name":"Blender · DEMO","startTime":168}])
+                    } else {
+                        json!([])
+                    }
+                })
+            }
             Call::History(_) => json!((0..=150)
                 .map(|i| {
                     let x = i as f64;
+                    let avg_load = (32. + (x / 6.).sin() * 14. + (x * 1.9).cos() * 6.).clamp(4., 96.);
                     let mut v = json!({
                         "t":1000000+2000*i,
                         "0":55.+(x/8.).sin()*6.+(x*4.8).cos()*3.,
@@ -184,10 +200,16 @@ impl Client for Mock {
                         "5":32.,
                         "6":18.,
                         "7":1600.,
-                        "8":800.
+                        "8":800.,
+                        "10":avg_load
                     });
                     if !(56..80).contains(&i) {
                         v["4"] = json!(46. + (x / 7.).cos() * 3. + (x * 2.7).sin() * 2.);
+                    }
+                    for core in 0..24usize {
+                        let base = if core < 8 { 38.0 } else { 22.0 };
+                        let wave = (x / (5.0 + (core % 5) as f64) + core as f64 * 0.7).sin() * 18.0;
+                        v[format!("t{core}")] = json!((base + wave).clamp(2.0, 99.0));
                     }
                     v
                 })
@@ -289,6 +311,10 @@ pub fn export(dir: &Path) -> Result<()> {
         ("overview", 0, 0),
         ("center", 0, 0),
         ("monitor", 0, 1),
+        ("unified", 0, 1),
+        ("narrow", 0, 1),
+        ("threads", 0, 1),
+        ("filtered", 0, 1),
         ("profiles", 1, 0),
         ("cores", 1, 1),
         ("auto", 1, 2),
@@ -338,6 +364,16 @@ pub fn export(dir: &Path) -> Result<()> {
             }
             s.vm.history = rows;
         }
+        if matches!(name, "unified" | "narrow") {
+            s.vm.command("monitor-mode:1");
+        }
+        if name == "threads" {
+            s.vm.command("monitor-mode:2");
+        }
+        if name == "filtered" {
+            s.vm.command("monitor-none");
+            s.vm.command("monitor-series:4");
+        }
         s.vm.pref.iso = name == "iso";
         if name == "battery" {
             s.vm.power = crate::settings::PowerSource::Battery;
@@ -355,7 +391,9 @@ pub fn export(dir: &Path) -> Result<()> {
                 json!({"gpuState":"suspended","batteries":[{"capacity":76,"status":"Charging"}]}),
             );
             for row in s.vm.history.iter_mut().rev().take(40) {
-                row["4"] = Value::Null;
+                for id in 4..10 {
+                    row[id.to_string()] = Value::Null;
+                }
             }
         }
         s.vm.pref.modular = name == "center";
@@ -377,7 +415,7 @@ pub fn export(dir: &Path) -> Result<()> {
         if name == "search" {
             s.vm.command("search");
         }
-        if name == "compact" {
+        if matches!(name, "compact" | "narrow") {
             s.pixels.resize(860 * 600, Pixel::default());
             s.window.set_size(PhysicalSize::new(860, 600));
         } else if s.pixels.len() != 1200 * 780 {
@@ -389,6 +427,27 @@ pub fn export(dir: &Path) -> Result<()> {
         s.draw();
         s.draw();
         save(&s, &dir.join(format!("{name}.png")))?;
+        if matches!(
+            name,
+            "monitor" | "unified" | "pump" | "overview" | "d3cold" | "fan" | "narrow"
+        ) {
+            s.ui.window()
+                .dispatch_event(platform::WindowEvent::PointerMoved {
+                    position: match name {
+                        "overview" => slint::LogicalPosition::new(495., 580.),
+                        "monitor" => slint::LogicalPosition::new(675., 408.),
+                        "d3cold" => slint::LogicalPosition::new(1120., 410.),
+                        "fan" => slint::LogicalPosition::new(725., 405.),
+                        "narrow" => slint::LogicalPosition::new(800., 540.),
+                        "unified" => slint::LogicalPosition::new(1145., 535.),
+                        _ => slint::LogicalPosition::new(880., 470.),
+                    },
+                });
+            s.draw();
+            save(&s, &dir.join(format!("{name}-hover.png")))?;
+            s.ui.window()
+                .dispatch_event(platform::WindowEvent::PointerExited);
+        }
     }
     Ok(())
 }
@@ -464,5 +523,118 @@ fn dirty_strip() -> Result<()> {
     s.draw();
     assert_eq!(s.ui.get_hub(), 6);
     assert_eq!(style::THEMES[0], "dark");
+    chart_interaction(&mut s, &clicked)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn chart_interaction(s: &mut Studio, clicked: &std::cell::RefCell<String>) -> Result<()> {
+    use slint::{
+        platform::{PointerEventButton, WindowEvent},
+        LogicalPosition, Model,
+    };
+    let hover = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = hover.clone();
+    s.ui.global::<ucc_ui::Style>()
+        .on_sample_at(move |samples, time| {
+            let point = crate::view::sample_at(samples, time);
+            record.borrow_mut().push((time, point.value));
+            point
+        });
+    sample(&mut s.vm, Route(0, 1));
+    s.view.update(&s.ui, &s.vm)?;
+    s.draw();
+    s.draw();
+    // Check where the tooltip is actually painted, including the right-edge flip.
+    let baseline = s.pixels.clone();
+    for (x, start) in [(525, 537), (1145, 967)] {
+        s.ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x as f32, 408.),
+        });
+        s.draw();
+        let changed = (340..461)
+            .flat_map(|y| (start..start + 166).map(move |x| y * 1200 + x))
+            .filter(|&i| s.pixels[i].red != baseline[i].red)
+            .count();
+        assert!(
+            changed > 350,
+            "tooltip not painted beside x={x}, changed={changed}"
+        );
+    }
+    let mut readouts = Vec::new();
+    for x in [675., 990.] {
+        hover.borrow_mut().clear();
+        s.ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, 408.),
+        });
+        s.draw();
+        let readings = hover.borrow().clone();
+        assert!(!readings.is_empty(), "no tooltip at x={x}");
+        readouts.push(readings[0]);
+    }
+    assert!(readouts[0].0 < readouts[1].0);
+    assert_ne!(readouts[0].1, readouts[1].1);
+    // Refresh the model while the pointer remains over the plot.
+    hover.borrow_mut().clear();
+    s.view.update(&s.ui, &s.vm)?;
+    s.draw();
+    assert!(hover.borrow().contains(&readouts[1]));
+    for (x, y, expected, count) in [
+        (310., 334., "monitor-series:0", 5),
+        (380., 176., "monitor-mode:1", 1),
+        (381., 683., "monitor-none", 0),
+        (290., 683., "monitor-all", 1),
+        (456., 176., "monitor-mode:2", 1),
+        (309., 176., "monitor-mode:0", 5),
+    ] {
+        clicked.borrow_mut().clear();
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        s.ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        s.ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        s.ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert_eq!(clicked.borrow().as_str(), expected);
+        s.vm.command(expected);
+        s.view.update(&s.ui, &s.vm)?;
+        s.draw();
+        let charts = s.ui.get_monitor_charts();
+        assert_eq!(charts.row_count(), count);
+        if expected == "monitor-series:0" {
+            let first = charts.row_data(0).ok_or("missing chart")?;
+            assert_eq!(first.series.row_count(), 1);
+            assert_eq!(first.series.row_data(0).ok_or("missing GPU")?.id, 4);
+        }
+    }
+    sample(&mut s.vm, Route(2, 2));
+    s.view.update(&s.ui, &s.vm)?;
+    s.draw();
+    let drag = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = drag.clone();
+    s.ui.on_plot(move |idx, horizontal, x, y| record.borrow_mut().push((idx, horizontal, x, y)));
+    for (y, horizontal) in [(498., false), (538., true)] {
+        let position = LogicalPosition::new(738., y);
+        let button = PointerEventButton::Left;
+        drag.borrow_mut().clear();
+        s.ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        s.ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        let position = LogicalPosition::new(806., y + 35.);
+        s.ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        s.ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        let edits = drag.borrow();
+        assert!(edits.len() >= 2, "{y} -> {edits:?}");
+        assert!(
+            edits
+                .iter()
+                .all(|(idx, h, ..)| *idx == 8 && *h == horizontal),
+            "{edits:?}"
+        );
+    }
     Ok(())
 }

@@ -79,7 +79,21 @@ export struct SleepBand {
     w: float,
 }
 
+export struct ChartBounds {
+    left: length,
+    top: length,
+    right: length,
+    bottom: length,
+}
+
+export struct ChartSample {
+    offset-ms: int,
+    value: float,
+}
+
 export struct TimeSeriesItem {
+    samples: [ChartSample],
+    scale-max: float,
     id: int,
     label: string,
     value: string,
@@ -89,6 +103,8 @@ export struct TimeSeriesItem {
 }
 
 export struct ChartCardData {
+    start-ms: int,
+    duration-ms: int,
     title: string,
     x0: string,
     x1: string,
@@ -116,6 +132,7 @@ export struct ThreadTileData {
     label: string,
     load: int,
     selected: bool,
+    color-kind: int,
 }
 
 export struct ProfileListItem {
@@ -256,7 +273,14 @@ export struct Labels {
     unified-view: string,
     threads-view: string,
     metrics-title: string,
+    choose-metrics: string,
     logical-cpus: string,
+    load-word: string,
+    cpu-average: string,
+    average-only: string,
+    average-word: string,
+    peak-word: string,
+    thread-hint: string,
     pause: string,
     resume: string,
     refresh-rate: string,
@@ -397,6 +421,15 @@ export struct Labels {
 }
 
 export global Style {
+    pure callback curve-hit([CurveKnot], bool, float, float, float, float) -> int;
+    pure callback curve-readout([CurveKnot], bool, float) -> string;
+    pure callback sample-at([ChartSample], int) -> ChartSample;
+    pure callback clock-at(int) -> string;
+    public pure function series-color(kind: int) -> color {
+        return kind == 0 ? p.accent : kind == 1 ? p.gpu : kind == 2 ? p.warn
+            : kind == 3 ? p.ok : kind == 4 ? p.info : kind == 5 ? p.light-w
+            : kind == 6 ? p.bad : kind == 7 ? p.vram : p.fan-w;
+    }
     in-out property <Palette> p: {
         window: #0C1019,
         sidebar: #0B111C,

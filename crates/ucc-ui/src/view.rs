@@ -10,10 +10,11 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 use ucc_i18n::Message::{self as M, *};
 use ucc_ui::{
-    BannerItem, ChartCardData, Choice, CoolPresetTileData, CoreClusterData, CoreSingleData,
-    CurveKnot, DevicePolicyRow, DiagPair, FanMeterData, HomeModuleData, LangOptionData,
-    LeaseRowData, MetricFilterItem, MetricTileData, PolicyTripleRow, ProcessRowData,
-    ProfileListItem, SearchHit, Shell, SleepBand, Style, ThreadTileData, TimeSeriesItem,
+    BannerItem, ChartCardData, ChartSample, Choice, CoolPresetTileData, CoreClusterData,
+    CoreSingleData, CurveKnot, DevicePolicyRow, DiagPair, FanMeterData, HomeModuleData,
+    LangOptionData, LeaseRowData, MetricFilterItem, MetricTileData, PolicyTripleRow,
+    ProcessRowData, ProfileListItem, SearchHit, Shell, SleepBand, Style, ThreadTileData,
+    TimeSeriesItem,
 };
 
 fn list<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
@@ -136,82 +137,141 @@ pub fn device_order(v: &Value) -> usize {
         .unwrap_or(4)
 }
 
-pub fn series_path(data: &[&Value], k: &str, start: i64, duration: i64, scale: f64) -> String {
+const MAX_SAMPLE_GAP_MS: i32 = 12_000;
+
+// A missing key belongs to a different sensor batch. An explicit null breaks this series.
+fn samples_for(rows: &[&Value], key: &str, start: i64) -> Vec<ChartSample> {
+    rows.iter()
+        .filter_map(|row| {
+            let v = row.get(key)?;
+            Some(ChartSample {
+                offset_ms: i32::try_from(row["t"].as_i64()?.checked_sub(start)?).ok()?,
+                value: v.as_f64().unwrap_or(-1.) as f32,
+            })
+        })
+        .collect()
+}
+
+// Binary search on per-metric timestamps keeps pointer motion independent of the IPC poll.
+// Snap to a real measurement, never across a sleep marker or a telemetry outage.
+pub(crate) fn sample_at(samples: ModelRc<ChartSample>, cursor: i32) -> ChartSample {
+    let absent = ChartSample {
+        offset_ms: cursor,
+        value: -1.,
+    };
+    let (mut lo, mut hi) = (0, samples.row_count());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if samples.row_data(mid).is_some_and(|p| p.offset_ms <= cursor) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let Some(left) = lo.checked_sub(1).and_then(|i| samples.row_data(i)) else {
+        return absent;
+    };
+    if left.value < 0. || cursor == left.offset_ms {
+        return left;
+    }
+    match samples.row_data(lo) {
+        Some(right) if right.offset_ms - left.offset_ms > MAX_SAMPLE_GAP_MS => absent,
+        Some(right) if right.value >= 0. && right.offset_ms - cursor < cursor - left.offset_ms => {
+            right
+        }
+        _ if cursor - left.offset_ms > MAX_SAMPLE_GAP_MS => absent,
+        _ => left,
+    }
+}
+
+fn series_path(samples: &[ChartSample], duration: i64, scale: f64, dashed: bool) -> String {
+    use std::fmt::Write;
     let mut path = String::new();
-    let mut prev = None;
-    let denom = duration.max(1) as f64;
-    let ymax = scale.max(1.0);
-    for r in data {
-        let Some(sample) = r.get(k) else { continue };
-        let Some(y) = sample.as_f64() else {
+    let mut prev: Option<(i32, f64, f64)> = None;
+    let mut phase: f64 = 0.;
+    for sample in samples {
+        if sample.value < 0. {
             prev = None;
             continue;
-        };
-        let time = r["t"].as_i64().unwrap_or_default();
-        let cmd = if prev.is_none_or(|t| time.saturating_sub(t) > 12_000) {
-            'M'
+        }
+        let time = sample.offset_ms;
+        let x = 800. * f64::from(time) / duration.max(1) as f64;
+        let y = 138. - 134. * (f64::from(sample.value) / scale.max(1.)).clamp(0., 1.);
+        if let Some((_, x0, y0)) = prev.filter(|(t, ..)| time - t <= MAX_SAMPLE_GAP_MS) {
+            if dashed {
+                // Split in plot space so sparsely sampled metrics don't lose entire segments.
+                let len = (x - x0).hypot(y - y0);
+                let mut pos = 0.;
+                while pos < len {
+                    let (cmd, end): (char, f64) = if phase < 8. { ('L', 8.) } else { ('M', 12.) };
+                    let step = (end - phase).min(len - pos);
+                    pos += step;
+                    phase = (phase + step) % 12.;
+                    let px = x0 + (x - x0) * pos / len;
+                    let py = y0 + (y - y0) * pos / len;
+                    let _ = write!(path, "{cmd}{px:.1} {py:.1}");
+                }
+            } else {
+                let _ = write!(path, "L{x:.1} {y:.1}");
+            }
         } else {
-            'L'
-        };
-        let x = (800.0 * (time - start) as f64 / denom).clamp(0.0, 800.0);
-        let py = (138.0 - 134.0 * (y / ymax).clamp(0.0, 1.0)).clamp(2.0, 138.0);
-        path.push_str(&format!("{cmd}{x:.1} {py:.1}"));
-        prev = Some(time);
+            phase = 0.;
+            let _ = write!(path, "M{x:.1} {y:.1}");
+        }
+        prev = Some((time, x, y));
     }
     path
 }
 
-fn dashed_path(data: &[&Value], k: &str, start: i64, duration: i64, scale: f64) -> String {
-    let mut pts: Vec<(f64, f64)> = Vec::new();
-    let mut out = String::new();
-    let mut prev_t: Option<i64> = None;
-    let denom = duration.max(1) as f64;
-    let ymax = scale.max(1.0);
-    let flush = |pts: &mut Vec<(f64, f64)>, out: &mut String| {
-        if pts.len() < 2 {
-            pts.clear();
-            return;
+// A knot changes the level. The vertical riser between pump levels moves the threshold.
+fn curve_hit(
+    knots: ModelRc<CurveKnot>,
+    pump: bool,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> i32 {
+    let mut prev = 138. / 140.;
+    let mut edge = 0;
+    let mut best = (f32::INFINITY, 0);
+    for (i, k) in knots.iter().enumerate() {
+        let dx = ((k.x - x) * width).abs();
+        let dy = ((k.y - y) * height).abs();
+        if dx <= 10. && dy <= 10. && dx + dy < best.0 {
+            best = (dx + dy, i as i32 + 1);
+        } else if pump && dx <= 7. && y > k.y && y < prev {
+            edge = -(i as i32 + 1);
         }
-        let mut draw = true;
-        let mut acc = 0.0;
-        let mut prev = pts[0];
-        out.push_str(&format!("M{:.1} {:.1}", prev.0, prev.1));
-        for &cur in &pts[1..] {
-            let dx = cur.0 - prev.0;
-            let dy = cur.1 - prev.1;
-            let seg = (dx * dx + dy * dy).sqrt();
-            acc += seg;
-            if draw {
-                out.push_str(&format!("L{:.1} {:.1}", cur.0, cur.1));
-            } else {
-                out.push_str(&format!("M{:.1} {:.1}", cur.0, cur.1));
-            }
-            if acc >= 12.0 {
-                draw = !draw;
-                acc = 0.0;
-            }
-            prev = cur;
-        }
-        pts.clear();
-    };
-    for r in data {
-        let Some(sample) = r.get(k) else { continue };
-        let Some(y) = sample.as_f64() else {
-            flush(&mut pts, &mut out);
-            prev_t = None;
-            continue;
-        };
-        let time = r["t"].as_i64().unwrap_or_default();
-        if prev_t.is_some_and(|t| time.saturating_sub(t) > 12_000) {
-            flush(&mut pts, &mut out);
-        }
-        let x = (800.0 * (time - start) as f64 / denom).clamp(0.0, 800.0);
-        let py = (138.0 - 134.0 * (y / ymax).clamp(0.0, 1.0)).clamp(2.0, 138.0);
-        pts.push((x, py));
-        prev_t = Some(time);
+        prev = k.y;
     }
-    flush(&mut pts, &mut out);
-    out
+    if best.1 != 0 {
+        best.1
+    } else {
+        edge
+    }
+}
+
+fn curve_readout(knots: ModelRc<CurveKnot>, pump: bool, x: f32) -> SharedString {
+    let temp = (20. + 80. * x).round() as i32;
+    let mut last = (20, 0.);
+    for knot in knots.iter() {
+        let t = (20. + 80. * knot.x).round() as i32;
+        let level = ((138. - knot.y * 140.) / 134.).clamp(0., 1.);
+        if temp < t {
+            if !pump && t > last.0 {
+                last.1 += (level - last.1) * (temp - last.0) as f32 / (t - last.0) as f32;
+            }
+            break;
+        }
+        last = (t, level);
+    }
+    let val = if pump {
+        ["Off", "7 V", "8 V", "11 V"][(last.1 * 3.).round() as usize].to_string()
+    } else {
+        format!("{:.0}%", last.1 * 100.)
+    };
+    format!("{temp} °C · {val}").into()
 }
 
 pub fn stepped_pump_path(points: &[(i32, u8)]) -> String {
@@ -298,10 +358,24 @@ fn fmt_hms(ms: i64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+// Unified mode uses a separate reference range for each physical unit.
+fn metric_scale(id: usize) -> f64 {
+    match id {
+        0 => 105.,
+        1 | 5 => 100.,
+        2 | 6 => 200.,
+        3 => 6000.,
+        4 => 105.,
+        7 => 3200.,
+        8 => 12000.,
+        _ => 100.,
+    }
+}
+
 fn build_chart_card(
     v: &Vm,
     title: impl Into<SharedString>,
-    series_ids: &[(usize, &str, &str, i32, bool)],
+    series_ids: &[(usize, String, String, i32, bool)],
     horizon_min: i64,
     scale_max: f64,
 ) -> ChartCardData {
@@ -317,45 +391,63 @@ fn build_chart_card(
         .iter()
         .filter(|r| r["t"].as_i64().is_some_and(|t| t >= start))
         .collect();
-    let max_val = data
-        .iter()
-        .flat_map(|r| series_ids.iter().filter_map(|(_, k, ..)| r[*k].as_f64()))
-        .fold(scale_max, f64::max);
+    let unified = v.route == Route(0, 1) && v.monitor_mode == 1;
+    let max_val = if unified {
+        100.
+    } else {
+        data.iter()
+            .flat_map(|r| {
+                series_ids
+                    .iter()
+                    .filter_map(|(_, k, ..)| r[k.as_str()].as_f64())
+            })
+            .fold(scale_max, f64::max)
+    };
     let cold = sleeping(&v.data);
     let series: Vec<TimeSeriesItem> = series_ids
         .iter()
-        .map(|&(id, key, label, color_kind, dashed)| {
-            let cur = data
-                .iter()
-                .rev()
-                .take(8)
-                .find_map(|r| r.get(key).and_then(Value::as_f64))
-                .map(|x| format!("{x:.0}"))
-                .unwrap_or_else(|| "—".into());
-            let path = if dashed {
-                dashed_path(&data, key, start, duration, max_val)
+        .map(|(id, key, label, color_kind, dashed)| {
+            let samples = samples_for(&data, key, start);
+            let scale = if unified {
+                samples
+                    .iter()
+                    .map(|p| f64::from(p.value))
+                    .fold(metric_scale(*id), f64::max)
             } else {
-                series_path(&data, key, start, duration, max_val)
+                max_val
             };
+            let cur = samples
+                .last()
+                .filter(|p| {
+                    p.value >= 0.
+                        && duration - i64::from(p.offset_ms) <= i64::from(MAX_SAMPLE_GAP_MS)
+                })
+                .map(|p| format!("{:.0}", p.value))
+                .unwrap_or_else(|| "—".into());
+            let path = series_path(&samples, duration, scale, *dashed);
             TimeSeriesItem {
-                id: id as i32,
-                label: (*label).into(),
+                samples: list(samples),
+                scale_max: scale as f32,
+                id: *id as i32,
+                label: label.as_str().into(),
                 value: cur.into(),
-                color_kind,
+                color_kind: *color_kind,
                 path: path.into(),
-                dashed,
+                dashed: *dashed,
             }
         })
         .collect();
     let bands = if series_ids
         .iter()
-        .any(|(_, k, ..)| matches!(*k, "4" | "5" | "6" | "7" | "8"))
+        .any(|(_, k, ..)| matches!(k.as_str(), "4" | "5" | "6" | "7" | "8"))
     {
         sleep_bands(&data, start, duration, cold)
     } else {
         vec![]
     };
     ChartCardData {
+        start_ms: start.rem_euclid(86_400_000) as i32,
+        duration_ms: duration as i32,
         title: title.into(),
         x0: fmt_hms(start).into(),
         x1: fmt_hms(start + duration / 4).into(),
@@ -492,7 +584,14 @@ impl View {
             pal.warn,
             pal.light_w,
         ];
-        ui.global::<Style>().set_p(pal);
+        let style = ui.global::<Style>();
+        if self.english.is_none() {
+            style.on_curve_hit(curve_hit);
+            style.on_curve_readout(curve_readout);
+            style.on_sample_at(sample_at);
+            style.on_clock_at(|ms| fmt_hms(i64::from(ms)).into());
+        }
+        style.set_p(pal);
 
         if ui.get_t().hubs.row_count() == 0 || self.english != Some(p.english) {
             ui.set_t(style::labels(v.lang()));
@@ -689,7 +788,6 @@ impl View {
 fn update_overview(view: &mut View, ui: &Shell, v: &Vm, wave_colors: [slint::Color; 6]) {
     let t = |m| v.t(m);
     let active = v.get("GetActiveProfileJSON");
-    let active_id = active["id"].as_str().unwrap_or("");
     let pl1 = active["odmPowerLimits"][0]
         .as_u64()
         .map(|w| format!("PL1 · {w} W"))
@@ -731,24 +829,42 @@ fn update_overview(view: &mut View, ui: &Shell, v: &Vm, wave_colors: [slint::Col
     set_model(ui.get_quick_profiles(), |m| ui.set_quick_profiles(m), qps);
 
     // 3 Metric Tiles
+    let end = v
+        .history
+        .back()
+        .and_then(|row| row["t"].as_i64())
+        .unwrap_or_default();
     let latest = |key: &str| {
         v.history
             .iter()
             .rev()
-            .take(8)
+            .take_while(|r| {
+                r["t"]
+                    .as_i64()
+                    .is_some_and(|t| end.saturating_sub(t) <= i64::from(MAX_SAMPLE_GAP_MS))
+            })
             .find_map(|r| r.get(key))
             .unwrap_or(&Value::Null)
     };
     let series_vals = |key: &str| -> Vec<f64> {
-        v.history
-            .iter()
-            .rev()
-            .take(40)
-            .filter_map(|r| r.get(key).and_then(Value::as_f64))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect()
+        let mut last = end;
+        let mut points = Vec::new();
+        for row in v.history.iter().rev() {
+            let Some(sample) = row.get(key) else { continue };
+            let (Some(t), Some(value)) = (row["t"].as_i64(), sample.as_f64()) else {
+                break;
+            };
+            if last.saturating_sub(t) > i64::from(MAX_SAMPLE_GAP_MS) {
+                break;
+            }
+            points.push(value);
+            last = t;
+            if points.len() == 40 {
+                break;
+            }
+        }
+        points.reverse();
+        points
     };
 
     let cpu_temp = latest("0");
@@ -774,16 +890,13 @@ fn update_overview(view: &mut View, ui: &Shell, v: &Vm, wave_colors: [slint::Col
     };
 
     let bat = &v.get("session")["batteries"][0];
-    let bat_pct = bat["capacity"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
     let bat_status = localize_battery_status(v, bat["status"].as_str().unwrap_or(""));
     let cap_limit = v
         .get("GetChargeEndThreshold")
         .as_u64()
         .map(|l| format!(" · {} {l}%", t(LimitWord)))
         .unwrap_or_default();
-    let bat_pts: Vec<f64> = (0..18)
-        .map(|i| (bat_pct - 6.0 + i as f64 * 0.35).clamp(0.0, 100.0))
-        .collect();
+    let bat_pts: Vec<f64> = v.battery_history.iter().copied().collect();
     let (bat_fill, bat_line) = spark_paths(&bat_pts, 100.0);
 
     let metrics_vec = vec![
@@ -843,49 +956,39 @@ fn update_overview(view: &mut View, ui: &Shell, v: &Vm, wave_colors: [slint::Col
         let ov_chart = build_chart_card(
             v,
             t(Thermals),
-            &[(0, "0", "CPU °C", 0, false), (4, "4", "dGPU °C", 1, true)],
+            &[
+                (0, "0".into(), "CPU °C".into(), 0, false),
+                (4, "4".into(), "dGPU °C".into(), 1, true),
+            ],
             5,
             105.0,
         );
         ui.set_overview_chart(ov_chart);
 
-        let cpu_duty = latest("1").as_f64().unwrap_or(0.0).clamp(0.0, 100.0) as i32;
-        let gpu_duty = if cold {
-            0
-        } else {
-            latest("5").as_f64().unwrap_or(0.0).clamp(0.0, 100.0) as i32
-        };
-        let cpu_rpm = if cpu_duty == 0 {
-            0
-        } else {
-            (cpu_duty as f32 * 49.0).round() as i32
-        };
-        let gpu_rpm = if gpu_duty == 0 {
-            0
-        } else {
-            (gpu_duty as f32 * 52.0).round() as i32
+        let fan_meter = |name: &str, key: &str, sensor: &str, is_gpu: bool| {
+            let asleep = is_gpu && cold;
+            let rpm = v
+                .fan_sample(key, "realRpm")
+                .filter(|_| !asleep)
+                .map_or_else(|| "—".into(), |n| format!("{n} RPM"));
+            let duty = v
+                .fan_sample(key, "speed")
+                .or_else(|| latest(sensor).as_f64().map(|n| n.round() as i32))
+                .filter(|n| !asleep && (0..=100).contains(n))
+                .unwrap_or(-1);
+            FanMeterData {
+                name: name.into(),
+                rpm: rpm.into(),
+                duty,
+                is_gpu,
+            }
         };
         set_model(
             ui.get_fan_meters(),
             |m| ui.set_fan_meters(m),
             vec![
-                FanMeterData {
-                    name: "CPU".into(),
-                    rpm: format!("{cpu_rpm} RPM").into(),
-                    duty: cpu_duty,
-                    is_gpu: false,
-                },
-                FanMeterData {
-                    name: "dGPU".into(),
-                    rpm: if cold {
-                        "—".into()
-                    } else {
-                        format!("{gpu_rpm} RPM")
-                    }
-                    .into(),
-                    duty: gpu_duty,
-                    is_gpu: true,
-                },
+                fan_meter("CPU", "GetFanDataCPU", "1", false),
+                fan_meter("dGPU", "GetFanDataGPU1", "5", true),
             ],
         );
         let wc_str = if v.get("GetWaterCoolerConnected") == true {
@@ -999,22 +1102,37 @@ fn update_overview(view: &mut View, ui: &Shell, v: &Vm, wave_colors: [slint::Col
             r_choices,
         );
 
-        let series_defs = [
-            (0usize, "0", t(Thermals), 0, 0, 105.0, false),
-            (1, "1", "CPU Fan %", 0, 0, 100.0, false),
-            (2, "2", "CPU Power W", 0, 0, 200.0, false),
-            (3, "3", "CPU Clock MHz", 0, 0, 6000.0, false),
-            (4, "4", "dGPU °C", 1, 1, 105.0, true),
-            (5, "5", "dGPU Fan %", 1, 1, 100.0, true),
-            (6, "6", "dGPU Power W", 1, 1, 200.0, true),
-            (7, "7", "dGPU Clock MHz", 1, 1, 3200.0, true),
-            (8, "8", "VRAM Clock MHz", 1, 2, 12000.0, true),
+        let mut series_defs = vec![
+            (0usize, "0", "CPU °C", 0, 0, false),
+            (1, "1", "CPU Fan %", 0, 0, false),
+            (2, "2", "CPU W", 0, 0, false),
+            (3, "3", "CPU MHz", 0, 0, false),
+            (10, "10", t(CpuLoad), 0, 0, false),
+            (4, "4", "dGPU °C", 1, 1, true),
+            (5, "5", "dGPU Fan %", 1, 1, true),
+            (6, "6", "dGPU W", 1, 1, true),
+            (7, "7", "dGPU MHz", 1, 1, true),
+            (8, "8", "VRAM MHz", 1, 2, true),
         ];
-
+        if v.monitor_mode == 1 {
+            for (id, _, _, _, color, _) in &mut series_defs {
+                *color = match *id {
+                    0 | 10 => 0,
+                    1 => 3,
+                    2 => 4,
+                    3 => 5,
+                    4 => 1,
+                    5 => 6,
+                    6 => 7,
+                    7 => 8,
+                    _ => 2,
+                };
+            }
+        }
         let filter_items: Vec<MetricFilterItem> = series_defs
             .iter()
             .map(
-                |&(id, _, label, group, color_kind, _, dashed)| MetricFilterItem {
+                |&(id, _, label, group, color_kind, dashed)| MetricFilterItem {
                     id: id as i32,
                     label: label.into(),
                     group,
@@ -1030,70 +1148,153 @@ fn update_overview(view: &mut View, ui: &Shell, v: &Vm, wave_colors: [slint::Col
             filter_items,
         );
 
+        let topo = array(v.get("GetCpuTopologyJSON"));
+        let mut all_ids = std::collections::BTreeSet::new();
+        let mut p_ids = std::collections::BTreeSet::new();
+        let mut e_ids = std::collections::BTreeSet::new();
+        for core in topo {
+            let Some(i) = core["id"].as_u64().and_then(|i| usize::try_from(i).ok()) else {
+                continue;
+            };
+            match core["type"].as_str() {
+                Some("P") => {
+                    all_ids.insert(i);
+                    p_ids.insert(i);
+                }
+                Some("E") => {
+                    all_ids.insert(i);
+                    e_ids.insert(i);
+                }
+                _ => {}
+            }
+        }
+        let total_cores = all_ids.len();
+
         let mut charts = Vec::new();
-        if v.monitor_mode == 1 {
+        if v.monitor_mode == 2 {
+            let group_idx = if total_cores > 0 && v.selected_threads == all_ids {
+                0
+            } else if !p_ids.is_empty() && v.selected_threads == p_ids {
+                1
+            } else if !e_ids.is_empty() && v.selected_threads == e_ids {
+                2
+            } else if v.selected_threads.is_empty() {
+                3
+            } else {
+                usize::MAX
+            };
+            set_model(
+                ui.get_monitor_thread_group_choices(),
+                |m| ui.set_monitor_thread_group_choices(m),
+                choices(
+                    &[t(All), "P-cores", "E-cores", t(AverageOnly)],
+                    "thread-group",
+                    group_idx,
+                ),
+            );
+            let avg_str = match v.cpu_avg_load {
+                Some(a) => format!("{} {a}%", t(CpuAverage)),
+                None => format!("{} —", t(CpuAverage)),
+            };
+            ui.set_monitor_thread_avg_label(avg_str.into());
+
+            let mut thread_series =
+                vec![(10usize, "10".into(), t(CpuAverage).to_string(), 0, false)];
+            for &id in &v.selected_threads {
+                if total_cores == 0 || all_ids.contains(&id) {
+                    thread_series.push((
+                        11 + id,
+                        format!("t{id}"),
+                        format!("C{id:02}"),
+                        1 + (id % 8) as i32,
+                        false,
+                    ));
+                }
+            }
+            let sel_count = thread_series.len().saturating_sub(1);
+            charts.push(build_chart_card(
+                v,
+                format!("{} · {sel_count}/{total_cores}", t(LoadWord)),
+                &thread_series,
+                v.horizon,
+                100.0,
+            ));
+        } else if v.monitor_mode == 1 {
             let active_defs: Vec<_> = series_defs
                 .iter()
                 .filter(|(id, ..)| !v.hidden_series.contains(id))
-                .map(|&(id, key, label, _, ckind, _, dashed)| (id, key, label, ckind, dashed))
+                .map(|&(id, key, label, _, ckind, dashed)| {
+                    (id, key.to_string(), label.to_string(), ckind, dashed)
+                })
                 .collect();
             if !active_defs.is_empty() {
                 charts.push(build_chart_card(
                     v,
-                    format!("{} · {}", t(UnifiedView), t(Monitor)),
+                    t(RelativeScale),
                     &active_defs,
                     v.horizon,
                     100.0,
                 ));
             }
-        } else if v.monitor_mode == 0 {
+        } else {
             let groups_spec = [
                 (t(Thermals).to_string(), vec![0, 4], 105.0),
                 (format!("{} · %", t(Fans)), vec![1, 5], 100.0),
                 ("Power · W".to_string(), vec![2, 6], 200.0),
                 ("Clock · MHz".to_string(), vec![3, 7, 8], 6000.0),
+                (format!("{} · %", t(LoadWord)), vec![10], 100.0),
             ];
             for (gtitle, gids, scale) in groups_spec {
                 let sdefs: Vec<_> = series_defs
                     .iter()
                     .filter(|(id, ..)| gids.contains(id) && !v.hidden_series.contains(id))
-                    .map(|&(id, key, label, _, ckind, _, dashed)| (id, key, label, ckind, dashed))
+                    .map(|&(id, key, label, _, ckind, dashed)| {
+                        (id, key.to_string(), label.to_string(), ckind, dashed)
+                    })
                     .collect();
                 if !sdefs.is_empty() {
                     charts.push(build_chart_card(v, gtitle, &sdefs, v.horizon, scale));
                 }
             }
         }
-        set_model(
-            ui.get_monitor_charts(),
-            |m| ui.set_monitor_charts(m),
-            charts,
-        );
+        // Preserve the TouchArea under a stationary mouse across live IPC updates.
+        let current = ui.get_monitor_charts();
+        if let Some(model) = current
+            .as_any()
+            .downcast_ref::<VecModel<ChartCardData>>()
+            .filter(|m| m.row_count() == charts.len())
+        {
+            for (i, card) in charts.into_iter().enumerate() {
+                model.set_row_data(i, card);
+            }
+        } else {
+            ui.set_monitor_charts(list(charts));
+        }
 
         // Threads grid
-        let topo = array(v.get("GetCpuTopologyJSON"));
-        let count = if topo.is_empty() { 24 } else { topo.len() };
         let mut p_threads = Vec::new();
         let mut e_threads = Vec::new();
-        let seed_t = v
-            .history
-            .back()
-            .and_then(|r| r["t"].as_i64())
-            .unwrap_or(1000)
-            / 1000;
-        for i in 0..count {
-            let is_p = topo
-                .get(i)
-                .and_then(|c| c["type"].as_str())
-                .map(|s| s == "P")
-                .unwrap_or(i < 8);
-            let load =
-                (((seed_t.abs() * 7 + i as i64 * 17) % 65) + if is_p { 18 } else { 8 }) as i32;
+        for core in topo {
+            let Some(i) = core["id"].as_u64().and_then(|i| usize::try_from(i).ok()) else {
+                continue;
+            };
+            let is_p = match core["type"].as_str() {
+                Some("P") => true,
+                Some("E") => false,
+                _ => continue,
+            };
+            let selected = v.monitor_mode == 2 && v.selected_threads.contains(&i);
             let tile = ThreadTileData {
                 id: i as i32,
-                label: format!("C{i:02}").into(),
-                load: load.min(100),
-                selected: v.selected_threads.contains(&i),
+                label: if selected {
+                    format!("✓ C{i:02}")
+                } else {
+                    format!("C{i:02}")
+                }
+                .into(),
+                load: v.cpu_loads.get(&i).copied().unwrap_or(-1),
+                selected,
+                color_kind: 1 + (i % 8) as i32,
             };
             if is_p {
                 p_threads.push(tile);
@@ -1101,7 +1302,26 @@ fn update_overview(view: &mut View, ui: &Shell, v: &Vm, wave_colors: [slint::Col
                 e_threads.push(tile);
             }
         }
-        ui.set_monitor_threads_summary(format!("{active_id} · {count} threads").into());
+        ui.set_monitor_show_cores(v.monitor_mode == 2 || !v.hidden_series.contains(&10));
+        ui.set_monitor_threads_title(format!("{} · {total_cores}", t(LogicalCpus)).into());
+        let summary = if !v.cpu_loads.is_empty() {
+            let (peak_id, peak_val) = v
+                .cpu_loads
+                .iter()
+                .max_by_key(|(id, load)| (*load, std::cmp::Reverse(*id)))
+                .map(|(&id, &load)| (id, load))
+                .unwrap_or((0, 0));
+            let avg = v.cpu_avg_load.unwrap_or(0);
+            format!(
+                "{}  ·  {} {avg}%  ·  {} C{peak_id:02} · {peak_val}%",
+                fmt_hms(v.cpu_load_time),
+                t(AverageWord),
+                t(PeakWord)
+            )
+        } else {
+            t(NoThreadData).into()
+        };
+        ui.set_monitor_threads_summary(summary.into());
         set_model(
             ui.get_monitor_p_threads(),
             |m| ui.set_monitor_p_threads(m),
@@ -1520,16 +1740,20 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         )
         .into(),
     );
-    ui.set_curve_right(
-        if c < 2 {
-            t(AirRange)
-        } else if c == 2 {
-            t(WaterRange)
-        } else {
-            t(Pump)
-        }
-        .into(),
-    );
+    let sensor = v.curve_temperature();
+    let sensor_label = match c {
+        0 => "CPU",
+        1 => "dGPU",
+        _ => t(SensorMax),
+    };
+    let reading = sensor.map_or_else(|| "—".into(), |temp| format!("{temp} °C"));
+    let range = match c {
+        0 | 1 => t(AirRange),
+        2 => t(WaterRange),
+        _ => "",
+    };
+    ui.set_curve_right(format!("{range}  {sensor_label} · {reading}").trim().into());
+    ui.set_sensor_temp(sensor.unwrap_or(-1));
     ui.set_curve_path(curve_path.into());
     ui.set_live_line_path(format!("M{live_x:.1} 0V140").into());
     ui.set_selected_point_label(format!("{temp} °C · {val_label}").into());
@@ -1979,6 +2203,29 @@ mod chart_tests {
     use serde_json::json;
 
     #[test]
+    fn hover_respects_each_stream_sleep_and_empty_history() {
+        let samples = [
+            json!({"t":1000,"0":48,"4":42}),
+            json!({"t":1500,"1":30}),
+            json!({"t":2000,"0":56,"4":null}),
+            json!({"t":3000,"0":60}),
+            json!({"t":4000,"0":72,"4":53}),
+            json!({"t":20000,"0":91,"4":66}),
+        ];
+        let rows = samples.iter().collect::<Vec<_>>();
+        let read = |key, cursor| sample_at(list(samples_for(&rows, key, 0)), cursor).value;
+        assert_eq!(read("4", 500), -1.);
+        assert_eq!(read("0", 1800), 56.);
+        assert_eq!(read("4", 1800), 42.);
+        assert_eq!(read("4", 3000), -1.);
+        assert_eq!(read("0", 3000), 60.);
+        assert_eq!(read("4", 4000), 53.);
+        assert_eq!(read("0", 12000), -1.);
+        assert_eq!(read("4", 20000), 66.);
+        assert_eq!(read("8", 20000), -1.);
+    }
+
+    #[test]
     fn interleaved_history_keeps_each_sensor_connected() -> crate::Result<()> {
         let mut bytes = Vec::new();
         for (id, times) in [
@@ -1997,7 +2244,7 @@ mod chart_tests {
         let history = crate::ipc::decode(&bytes)?;
         let rows = array(&history).iter().collect::<Vec<_>>();
         for (sensor, count) in [("0", 3), ("1", 3), ("4", 2), ("5", 3)] {
-            let path = series_path(&rows, sensor, 0, 5000, 100.);
+            let path = series_path(&samples_for(&rows, sensor, 0), 5000, 100., false);
             assert_eq!(path.matches('M').count(), 1, "{sensor}: {path}");
             assert_eq!(path.matches('L').count(), count - 1);
         }
@@ -2015,9 +2262,9 @@ mod chart_tests {
             json!({"t":18000,"0":68,"4":49}),
         ];
         let rows = samples.iter().collect::<Vec<_>>();
-        let gpu = series_path(&rows, "4", 0, 20000, 100.);
+        let gpu = series_path(&samples_for(&rows, "4", 0), 20000, 100., false);
         assert_eq!(gpu.matches('M').count(), 3);
-        let cpu = series_path(&rows, "0", 0, 20000, 100.);
+        let cpu = series_path(&samples_for(&rows, "0", 0), 20000, 100., false);
         assert_eq!(cpu.matches('M').count(), 1);
         assert_eq!(cpu.matches('L').count(), 5);
     }

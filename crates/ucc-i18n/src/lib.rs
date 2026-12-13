@@ -83,6 +83,17 @@ catalog! {
     SplitView: "Split", "Раздельно";
     UnifiedView: "Unified", "Единый";
     ThreadsView: "CPU threads", "Потоки CPU";
+    ChooseMetrics: "Select a metric to show its history", "Выберите метрику для отображения истории";
+    RelativeScale: "Share of each scale · %", "Доля от шкалы каждой метрики · %";
+    NoThreadData: "Waiting for /proc/stat CPU load sample…", "Ожидание замера нагрузки CPU (/proc/stat)…";
+    LoadWord: "Load", "Загрузка";
+    CpuAverage: "CPU average", "Среднее CPU";
+    AverageOnly: "Average only", "Только среднее";
+    AverageWord: "Average", "Среднее";
+    PeakWord: "Peak", "Пик";
+    ThreadHint: "Click threads below to add or remove lines.", "Нажмите на потоки ниже, чтобы добавить или убрать линии.";
+    CpuLoad: "CPU %", "Загрузка CPU %";
+    SensorMax: "Max sensor", "Макс. по датчикам";
     MetricsTitle: "Metrics", "Метрики";
     LogicalCpus: "Logical CPUs", "Логические CPU";
     NoneSel: "None", "Снять";
@@ -161,7 +172,7 @@ catalog! {
     WaterBle: "Water · BLE", "СВО · BLE";
     AutoByCurves: "Auto · curves", "Авто по кривым";
     ManualMode: "Manual", "Вручную";
-    PumpCurveNote: "Drag thresholds horizontally or use step buttons. Pump is off below the first threshold.", "Сдвигайте пороги или используйте кнопки. Ниже первого порога помпа выключена.";
+    PumpCurveNote: "Drag a dot vertically to change the voltage or a step edge horizontally to change the threshold. Below the first threshold the pump is off.", "Тяните точку вверх или вниз для выбора напряжения, а вертикальную линию ступени влево или вправо для изменения порога. Ниже первого порога помпа выключена.";
     WaterFanCurve: "Water fan curve", "Кривая вентилятора СВО";
     EditCurve: "Edit curve", "Открыть редактор";
     PowerTab: "Battery & sleep", "Батарея и сон";

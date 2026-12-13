@@ -2,6 +2,7 @@
 import { ScrollView } from "std-widgets.slint";
 import {
     BannerItem,
+    ChartBounds,
     ChartCardData,
     Choice,
     CoolPresetTileData,
@@ -255,6 +256,10 @@ export component Shell inherits Window {
     in property <[Choice]> monitor-rate-choices;
     in property <[MetricFilterItem]> monitor-filters;
     in property <[ChartCardData]> monitor-charts;
+    in property <[Choice]> monitor-thread-group-choices;
+    in property <string> monitor-thread-avg-label;
+    in property <bool> monitor-show-cores;
+    in property <string> monitor-threads-title;
     in property <string> monitor-threads-summary;
     in property <[ThreadTileData]> monitor-p-threads;
     in property <[ThreadTileData]> monitor-e-threads;
@@ -394,13 +399,20 @@ export component Shell inherits Window {
 
     callback action(string);
     callback edit(string, string);
-    callback plot(float, float);
+    in property <int> sensor-temp: -1;
+    callback plot(int, bool, float, float);
     callback received();
     callback copy-steam();
     public function focus-search() { search-overlay.focus-box(); }
     public function clear-search() { search-overlay.clear-box(); }
     public function top() { scroller.content-y = 0px; }
 
+    property <ChartBounds> chart-bounds: {
+        left: scroller.absolute-position.x + 6px,
+        top: scroller.absolute-position.y + 6px,
+        right: min(root.width, scroller.absolute-position.x + scroller.visible-width) - 8px,
+        bottom: min(root.height, scroller.absolute-position.y + scroller.visible-height) - 6px,
+    };
     property <bool> compact: root.width < 960px;
     property <length> pad: root.compact ? 16px : 24px;
     property <length> side-w: root.rail ? 70px : 218px;
@@ -810,6 +822,7 @@ export component Shell inherits Window {
 
                         // Active Hub Pages
                         if !root.search && root.hub == 0 && root.tab == 0: OverviewSummaryView {
+                            chart-bounds: root.chart-bounds;
                             t: root.t;
                             online: root.online;
                             modular: root.modular;
@@ -836,6 +849,8 @@ export component Shell inherits Window {
                         }
 
                         if !root.search && root.hub == 0 && root.tab == 1: MonitorView {
+                            narrow: root.width - root.side-w < 820px;
+                            chart-bounds: root.chart-bounds;
                             t: root.t;
                             online: root.online;
                             paused: root.monitor-paused;
@@ -846,6 +861,10 @@ export component Shell inherits Window {
                             rate-choices: root.monitor-rate-choices;
                             filter-items: root.monitor-filters;
                             charts: root.monitor-charts;
+                            thread-group-choices: root.monitor-thread-group-choices;
+                            thread-avg-label: root.monitor-thread-avg-label;
+                            show-cores-card: root.monitor-show-cores;
+                            threads-title: root.monitor-threads-title;
                             threads-summary: root.monitor-threads-summary;
                             p-threads: root.monitor-p-threads;
                             e-threads: root.monitor-e-threads;
@@ -901,6 +920,7 @@ export component Shell inherits Window {
                         }
 
                         if !root.search && root.hub == 2: CoolingPage {
+                            chart-bounds: root.chart-bounds;
                             t: root.t;
                             tab: root.tab;
                             online: root.online;
@@ -915,6 +935,7 @@ export component Shell inherits Window {
                             curve-left: root.curve-left;
                             curve-right: root.curve-right;
                             curve-path: root.curve-path;
+                            sensor-temp: root.sensor-temp;
                             live-line-path: root.live-line-path;
                             knots: root.knots;
                             selected-point-label: root.selected-point-label;
@@ -927,7 +948,7 @@ export component Shell inherits Window {
                             wc-fan-val: root.wc-fan-val;
                             action(a) => { root.action(a); }
                             edit(k, v) => { root.edit(k, v); }
-                            plot(x, y) => { root.plot(x, y); }
+                            plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
                         }
 
                         if !root.search && root.hub == 3: PowerPage {

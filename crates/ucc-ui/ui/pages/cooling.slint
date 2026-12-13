@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import {
+    ChartBounds,
     Choice,
     CoolPresetTileData,
     CurveKnot,
@@ -21,6 +22,7 @@ import {
 import { CurveEditorCard, MiniCurvePreview } from "../charts.slint";
 
 export component CoolingPage inherits VerticalLayout {
+    in property <ChartBounds> chart-bounds;
     in property <Labels> t;
     in property <int> tab;
     in property <bool> online;
@@ -54,7 +56,8 @@ export component CoolingPage inherits VerticalLayout {
 
     callback action(string);
     callback edit(string, string);
-    callback plot(float, float);
+    in property <int> sensor-temp: -1;
+    callback plot(int, bool, float, float);
 
     spacing: 14px;
 
@@ -117,15 +120,17 @@ export component CoolingPage inherits VerticalLayout {
         }
 
         if root.knots.length > 0: CurveEditorCard {
+            bounds: root.chart-bounds;
             header-left: root.curve-left;
             header-right: root.curve-right;
             pump-mode: false;
             water-channel: root.channel == 2;
             readonly: !root.online;
             curve-path: root.curve-path;
+            sensor-temp: root.sensor-temp;
             live-line-path: root.live-line-path;
             knots: root.knots;
-            plot(x, y) => { root.plot(x, y); }
+            plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
         }
 
         Card {
@@ -312,7 +317,7 @@ export component CoolingPage inherits VerticalLayout {
                             compact: true;
                             icon-right: true;
                             icon-d: Icons.arrow;
-                            clicked => { root.action("channel:2"); root.action("tab:0"); }
+                            clicked => { root.action("tab:0"); root.action("channel:2"); }
                         }
                     }
                 }
@@ -321,15 +326,17 @@ export component CoolingPage inherits VerticalLayout {
             if root.wc-auto && root.knots.length > 0: VerticalLayout {
                 spacing: 10px;
                 CurveEditorCard {
+                    bounds: root.chart-bounds;
                     header-left: root.curve-left;
                     header-right: root.curve-right;
                     pump-mode: true;
                     water-channel: true;
                     readonly: !root.online;
                     curve-path: root.curve-path;
+                    sensor-temp: root.sensor-temp;
                     live-line-path: root.live-line-path;
                     knots: root.knots;
-                    plot(x, y) => { root.plot(x, y); }
+                    plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
                 }
                 Card {
                     dense: true;

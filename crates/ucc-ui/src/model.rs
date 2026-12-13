@@ -234,6 +234,10 @@ pub struct Vm {
     pub message: Option<M>,
     pub failure: String,
     pub history: VecDeque<Value>,
+    pub cpu_loads: BTreeMap<usize, i32>,
+    pub cpu_avg_load: Option<i32>,
+    pub cpu_load_time: i64,
+    pub battery_history: VecDeque<f64>,
     pub selected: usize,
     pub channel: usize,
     pub confirmation: Option<String>,
@@ -277,6 +281,10 @@ impl Vm {
             message: None,
             failure: String::new(),
             history: VecDeque::new(),
+            cpu_loads: BTreeMap::new(),
+            cpu_avg_load: None,
+            cpu_load_time: 0,
+            battery_history: VecDeque::new(),
             selected: 0,
             channel: 0,
             confirmation: None,
@@ -368,7 +376,88 @@ impl Vm {
         }
     }
 
-    pub fn apply(&mut self, mut u: Update) {
+    pub fn history_since(&self, now: i64, full: bool) -> i64 {
+        let minutes = if self.route == Route(0, 1) {
+            self.horizon
+        } else {
+            5
+        };
+        let start = now.saturating_sub(minutes * 60_000);
+        if full {
+            return start;
+        }
+        // Fan and telemetry producers publish independently and may arrive out of order.
+        self.history
+            .back()
+            .and_then(|row| row["t"].as_i64())
+            .filter(|t| *t <= now)
+            .map_or(start, |last| last.saturating_sub(12_000).max(start))
+    }
+
+    fn merge_history(&mut self, rows: Vec<Value>, cold: bool) -> bool {
+        let mut changed = false;
+        let last = rows.last().and_then(|r| r["t"].as_i64());
+        let previous = self.history.back().and_then(|r| r["t"].as_i64());
+        let was_cold = sleeping(&self.data);
+        for mut row in rows {
+            let Some(t) = row["t"].as_i64() else { continue };
+            // D3cold describes the current snapshot, not the entire requested window.
+            if cold && (Some(t) == last || (was_cold && previous.is_some_and(|p| t > p))) {
+                for id in 4..10 {
+                    row[id.to_string()] = Value::Null;
+                }
+            }
+            if self
+                .history
+                .back()
+                .is_none_or(|last| last["t"].as_i64() < Some(t))
+            {
+                changed = true;
+                self.history.push_back(row);
+                continue;
+            }
+            match self
+                .history
+                .binary_search_by_key(&Some(t), |r| r["t"].as_i64())
+            {
+                Ok(i) => {
+                    // Preserve explicit sleep markers when a later query overlaps this row.
+                    if let (Some(target), Value::Object(fields)) =
+                        (self.history[i].as_object_mut(), row)
+                    {
+                        for (key, value) in fields {
+                            if !target
+                                .get(&key)
+                                .is_some_and(|old| old.is_null() || *old == value)
+                            {
+                                changed = true;
+                                target.insert(key, value);
+                            }
+                        }
+                    }
+                }
+                Err(i) => {
+                    self.history.insert(i, row);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(end) = self.history.back().and_then(|r| r["t"].as_i64()) {
+            while self.history.len() > 32_768
+                || self
+                    .history
+                    .front()
+                    .is_some_and(|r| r["t"].as_i64() < Some(end.saturating_sub(1_800_000)))
+            {
+                self.history.pop_front();
+            }
+        }
+        changed
+    }
+
+    /// Returns true if the chart history changed, including a late or corrected sample.
+    pub fn apply(&mut self, mut u: Update) -> bool {
+        let mut chart_changed = false;
         self.pending = false;
         self.online = u.connected;
         self.power = match u
@@ -387,6 +476,58 @@ impl Vm {
         };
         if !u.connected {
             self.data.clear();
+            self.cpu_loads.clear();
+            self.cpu_avg_load = None;
+            self.cpu_load_time = 0;
+            self.battery_history.clear();
+        }
+        if let Some(load) = u.data.get("session").and_then(|s| s.get("cpuLoad")) {
+            let avg = load["avg"].as_i64().map(|v| v.clamp(0, 100) as i32);
+            let ts = load["t"].as_i64().unwrap_or(0);
+            let mut next_cores = BTreeMap::new();
+            let mut row = serde_json::Map::new();
+            if ts > 0 {
+                row.insert("t".into(), json!(ts));
+            }
+            if let Some(a) = avg {
+                self.cpu_avg_load = Some(a);
+                row.insert("10".into(), json!(a));
+            }
+            if let Some(cores_obj) = load.get("cores").and_then(Value::as_object) {
+                for (k, v) in cores_obj {
+                    if let (Ok(id), Some(pct)) = (k.parse::<usize>(), v.as_i64()) {
+                        let pct = pct.clamp(0, 100) as i32;
+                        next_cores.insert(id, pct);
+                        row.insert(format!("t{id}"), json!(pct));
+                    }
+                }
+            }
+            if !next_cores.is_empty() {
+                self.cpu_loads = next_cores;
+            }
+            if ts > 0 {
+                self.cpu_load_time = ts;
+                if (self.route != Route(0, 1) || !self.paused)
+                    && self.merge_history(vec![Value::Object(row)], false)
+                {
+                    chart_changed = true;
+                }
+            }
+        }
+        if self.route == Route(0, 0) {
+            if let Some(cap) = u
+                .data
+                .get("session")
+                .and_then(|s| s["batteries"][0]["capacity"].as_f64())
+                .filter(|v| (0.0..=100.0).contains(v))
+            {
+                self.battery_history.push_back(cap);
+                if self.battery_history.len() > 40 {
+                    self.battery_history.pop_front();
+                }
+            } else {
+                self.battery_history.clear();
+            }
         }
         if let Some(res) = u.result {
             match res {
@@ -450,19 +591,9 @@ impl Vm {
         if sleeping(&u.data) {
             self.data.remove("GetDGpuInfoValuesJSON");
         }
-        if let Some(rows) = u.data.remove("GetMonitorDataSince") {
-            for mut row in array(&rows).iter().cloned() {
-                if sleeping(&u.data) {
-                    for id in 4..10 {
-                        row[id.to_string()] = Value::Null
-                    }
-                }
-                if row["t"].as_i64() > self.history.back().and_then(|v| v["t"].as_i64()) {
-                    self.history.push_back(row)
-                }
-            }
-            while self.history.len() > 7200 {
-                self.history.pop_front();
+        if let Some(Value::Array(rows)) = u.data.remove("GetMonitorDataSince") {
+            if self.route != Route(0, 1) || !self.paused {
+                chart_changed = self.merge_history(rows, sleeping(&u.data));
             }
         }
         self.data.append(&mut u.data);
@@ -475,6 +606,7 @@ impl Vm {
         if !self.draft.dirty.contains(&3) {
             self.restore(3)
         }
+        chart_changed
     }
 
     pub fn restore(&mut self, hub: usize) {
@@ -539,6 +671,71 @@ impl Vm {
         .iter()
         .map(|p| (p.temp, p.speed))
         .collect()
+    }
+
+    pub fn fan_sample(&self, key: &str, field: &str) -> Option<i32> {
+        let item = &self.get(key)[field];
+        item.get("data")
+            .unwrap_or(item)
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|v| *v >= 0)
+    }
+
+    pub fn curve_temperature(&self) -> Option<i32> {
+        let read = |key| {
+            self.fan_sample(key, "temp")
+                .filter(|t| (1..=150).contains(t))
+        };
+        let cpu = read("GetFanDataCPU");
+        let gpu = read("GetFanDataGPU1");
+        match self.channel {
+            0 => cpu,
+            1 => gpu,
+            _ => cpu.max(gpu).max(read("GetFanDataGPU2")),
+        }
+    }
+
+    pub fn edit_curve(&mut self, index: i32, horizontal: bool, x: f32, y: f32) {
+        let Ok(idx) = usize::try_from(index) else {
+            return;
+        };
+        if !self.online || self.route.0 != 2 || !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let Some((_, old)) = self.points().get(idx).copied() else {
+            return;
+        };
+        self.selected = idx;
+        if horizontal {
+            if self.channel != 3 {
+                return;
+            }
+            let Some(fan) = self.draft.fans.as_mut() else {
+                return;
+            };
+            let mut curve = fan.table_pump.clone();
+            let min = idx
+                .checked_sub(1)
+                .map_or(20, |i| curve[i].temp.saturating_add(1).max(20));
+            let max = curve
+                .get(idx + 1)
+                .map_or(100, |p| p.temp.saturating_sub(1).min(100));
+            if min > max {
+                return;
+            }
+            let temp = (20. + 80. * x.clamp(0., 1.)).round() as i32;
+            curve[idx].temp = temp.clamp(min, max);
+            if curve != fan.table_pump && ucc_core::PumpPoint::validate_slice(&curve).is_ok() {
+                fan.table_pump = curve;
+                self.draft.mark(2);
+            }
+        } else {
+            let level = (y.clamp(0., 1.) * if self.channel == 3 { 3. } else { 100. }).round() as u8;
+            if old != level {
+                self.set_point(idx, level);
+            }
+        }
     }
 
     pub fn set_point(&mut self, idx: usize, speed: u8) {

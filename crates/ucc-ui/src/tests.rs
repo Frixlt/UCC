@@ -280,12 +280,11 @@ fn sleeping_gpu_has_a_gap_and_no_info_request() {
         .calls
         .iter()
         .any(|c| matches!(c, Call::Read("GetDGpuInfoValuesJSON"))));
-    assert!(
-        !v.history.is_empty()
-            && v.history
-                .iter()
-                .all(|row| row["4"].is_null() && row["0"].is_number())
-    );
+    assert!(v
+        .history
+        .back()
+        .is_some_and(|row| row["4"].is_null() && row["0"].is_number()));
+    assert!(v.history.front().is_some_and(|row| row["4"].is_number()));
 }
 
 #[test]
@@ -489,4 +488,93 @@ fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
         }
     }
     assert!(methods.len() >= 70);
+}
+
+#[test]
+fn history_window_overlap_pause_and_late_metrics() {
+    let mut v = Vm::new(Preferences::default());
+    let now = 2_000_000;
+    assert_eq!(v.history_since(now, true), now - 300_000);
+    v.change(Route(0, 1));
+    v.command("history:30");
+    assert_eq!(v.history_since(now, true), now - 1_800_000);
+    let update = |rows| {
+        let mut u = Update {
+            connected: true,
+            ..Default::default()
+        };
+        u.data.insert("GetMonitorDataSince", rows);
+        u
+    };
+    assert!(v.apply(update(json!([{"t":1998000,"0":55},{"t":2000000,"1":30}]))));
+    assert!(!v.apply(update(json!([{"t":1998000,"0":55},{"t":2000000,"1":30}]))));
+    assert_eq!(v.history_since(now, false), now - 12_000);
+    v.apply(update(
+        json!([{"t":1998000,"4":42},{"t":1999000,"5":50},{"t":2000000,"1":31}]),
+    ));
+    assert_eq!(v.history.len(), 3);
+    assert_eq!(v.history[0]["0"], 55);
+    assert_eq!(v.history[0]["4"], 42);
+    assert_eq!(v.history[1]["5"], 50);
+    assert_eq!(v.history[2]["1"], 31);
+    v.command("pause");
+    v.apply(update(json!([{"t":2001000,"0":99}])));
+    assert_eq!(v.history.len(), 3);
+}
+
+#[test]
+fn pump_thresholds_and_levels_move_independently() {
+    let mut v = vm(2, 2);
+    assert_eq!(v.curve_temperature(), Some(63));
+    v.data.insert("GetFanDataGPU1", json!({"temp":76}));
+    assert_eq!(v.curve_temperature(), Some(76));
+    v.data.insert("GetFanDataGPU1", json!({"temp":-1}));
+    v.data.remove("GetFanDataCPU");
+    assert_eq!(v.curve_temperature(), None);
+    let original = v.points();
+    v.edit_curve(4, true, 1., 0.);
+    assert_eq!(v.points()[4], (original[5].0 - 1, original[4].1));
+    assert_eq!(v.points()[5], original[5]);
+    v.edit_curve(4, false, 0., 0.66);
+    assert_eq!(v.points()[4], (original[5].0 - 1, 2));
+    assert!(v.draft.dirty.contains(&2));
+    let after = v.points();
+    v.online = false;
+    v.edit_curve(4, true, 0., 1.);
+    assert_eq!(v.points(), after);
+}
+
+#[test]
+fn proc_stat_parser_and_thread_group_presets() {
+    let s1 = "cpu  100 0 50 850 0 0 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0 0 0\ncpu8 20 0 5 475 0 0 0 0 0 0\n";
+    let (snap1, v1) = ipc::compute_cpu_load_json(None, s1, 1_300_000);
+    assert_eq!(v1["avg"], 15);
+    assert_eq!(v1["cores"]["0"], 15);
+    assert_eq!(v1["cores"]["8"], 5);
+
+    let s2 = "cpu  150 0 50 900 0 0 0 0 0 0\ncpu0 90 0 25 435 0 0 0 0 0 0\ncpu8 30 0 5 515 0 0 0 0 0 0\n";
+    let (_snap2, v2) = ipc::compute_cpu_load_json(Some(&snap1), s2, 1_302_000);
+    assert_eq!(v2["avg"], 50);
+    assert_eq!(v2["cores"]["0"], 80);
+    assert_eq!(v2["cores"]["8"], 20);
+
+    let mut v = vm(0, 1);
+    assert!(v.cpu_loads.contains_key(&0));
+    assert_eq!(v.cpu_avg_load, Some(34));
+    assert!(v.history.back().and_then(|r| r["t0"].as_f64()).is_some());
+
+    v.command("thread-group:1");
+    assert_eq!(v.monitor_mode, 2);
+    assert_eq!(v.selected_threads.len(), 8);
+    assert!(v.selected_threads.contains(&0) && !v.selected_threads.contains(&8));
+
+    v.command("thread-group:2");
+    assert_eq!(v.selected_threads.len(), 16);
+    assert!(v.selected_threads.contains(&8) && !v.selected_threads.contains(&0));
+
+    v.command("thread-group:3");
+    assert!(v.selected_threads.is_empty());
+
+    v.command("thread-group:0");
+    assert_eq!(v.selected_threads.len(), 24);
 }

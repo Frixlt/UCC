@@ -157,6 +157,22 @@ impl Vm {
                     self.selected_threads.remove(&id);
                 }
             }
+            "thread-group" => {
+                let group = num()?.min(3);
+                let ids: Vec<usize> = array(self.get("GetCpuTopologyJSON"))
+                    .iter()
+                    .filter(|c| match group {
+                        0 => matches!(c["type"].as_str(), Some("P" | "E")),
+                        1 => c["type"].as_str() == Some("P"),
+                        2 => c["type"].as_str() == Some("E"),
+                        _ => false,
+                    })
+                    .filter_map(|c| c["id"].as_u64().and_then(|v| usize::try_from(v).ok()))
+                    .collect();
+                self.selected_threads.clear();
+                self.selected_threads.extend(ids);
+                self.monitor_mode = 2;
+            }
             "home-edit" => self.home_editing = !self.home_editing,
             "home-toggle" => {
                 let id = num()?;
