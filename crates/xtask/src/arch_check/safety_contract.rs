@@ -13,8 +13,9 @@ use syn::{Attribute, Expr, ExprStruct, Item, ItemType, ItemUse, Lit, UseTree};
 use toml_edit::{Document, Item as TomlItem, TableLike, Value as TomlValue};
 
 use super::rust_ast::{
-    attr_has_path_override, expr_is_cfg_test, has_cfg_test_attr, impl_item_attrs, item_attrs,
-    meta_has_path_override, stmt_is_cfg_test, trait_item_attrs, unraw_ident,
+    attr_has_path_override, collect_cfg_test_only_files, expr_is_cfg_test, has_cfg_test_attr,
+    impl_item_attrs, item_attrs, meta_has_path_override, normalize_lexical_path, stmt_is_cfg_test,
+    trait_item_attrs, unraw_ident,
 };
 use super::{
     check_path_no_symlinks, collect_all_rs_files, Phase2GateReport, FORBIDDEN_SAFETY_CONTRACT_DEPS,
@@ -359,8 +360,15 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
         Ok(f) => f,
         Err(e) => return Phase2GateReport::err(RULE, e),
     };
+    let cfg_test_only = match collect_cfg_test_only_files(&rs_files) {
+        Ok(set) => set,
+        Err(e) => return Phase2GateReport::err(RULE, e),
+    };
 
     for path in &rs_files {
+        if cfg_test_only.contains(&normalize_lexical_path(path)) {
+            continue;
+        }
         let rel = path
             .strip_prefix(repo_root)
             .unwrap_or(path)
@@ -1104,10 +1112,17 @@ pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
         Ok(f) => f,
         Err(e) => return Phase2GateReport::err(RULE, e),
     };
+    let cfg_test_only = match collect_cfg_test_only_files(&rs_files) {
+        Ok(set) => set,
+        Err(e) => return Phase2GateReport::err(RULE, e),
+    };
 
     let mut violations = Vec::new();
     let mut parsed_files: Vec<(String, syn::File)> = Vec::with_capacity(rs_files.len());
     for path in &rs_files {
+        if cfg_test_only.contains(&normalize_lexical_path(path)) {
+            continue;
+        }
         let rel = path
             .strip_prefix(repo_root)
             .unwrap_or(path)
@@ -1362,6 +1377,7 @@ impl<'a> CitationVisitor<'a> {
                                 tokens[start..=end].iter().cloned().collect();
                             if let Ok(item_type) = syn::parse2::<syn::ItemType>(slice_ts) {
                                 self.collect_type(&item_type);
+                                visit::visit_item_type(self, &item_type);
                                 i = end + 1;
                                 continue;
                             }
@@ -2471,6 +2487,113 @@ members = ["."]
                 .count(),
             2,
             "expected 2 empty citation violations (Inv and SI), got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn r2_01_citation_visitor_macro_type_const_expr_catches_empty_citation_and_include() {
+        let code = r#"
+            fn f() {
+                custom_mac!(foo => type Arr = [u8; { let _ = SafetyInvariant { citation: "" }; 1 }];);
+                custom_mac!(foo => type IncArr = [u8; { include!("evil.rs"); 1 }];);
+            }
+        "#;
+        let file = syn::parse_file(code).unwrap();
+        let mut violations = Vec::new();
+        let mut cv = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        cv.collect_aliases(&file);
+        cv.visit_file(&file);
+        let citation_count = cv.citation_count;
+
+        assert_eq!(
+            citation_count, 1,
+            "expected exactly 1 SafetyInvariant literal inside macro type const expr, got: {violations:?}"
+        );
+        assert_eq!(
+            violations
+                .iter()
+                .filter(|m| m.contains("must be a non-empty string literal"))
+                .count(),
+            1,
+            "expected empty citation violation inside macro type const expr, got: {violations:?}"
+        );
+        assert_eq!(
+            violations
+                .iter()
+                .filter(|m| m.contains("forbidden `include!` macro in macro body"))
+                .count(),
+            1,
+            "expected forbidden include! violation inside macro type const expr, got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn r10_03_safety_contract_filters_out_of_line_cfg_test_modules() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sc_dir = tmp.path().join("tools/ucc-safety-contract/src");
+        std::fs::create_dir_all(&sc_dir).unwrap();
+        std::fs::write(
+            tmp.path().join("tools/ucc-safety-contract/Cargo.toml"),
+            "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sc_dir.join("lib.rs"),
+            "#[cfg(test)]\nmod helper_tests;\npub struct SafetyInvariant { pub citation: &'static str }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sc_dir.join("helper_tests.rs"),
+            r#"
+use crate::SafetyInvariant;
+pub fn test_helper() -> SafetyInvariant {
+    let _ = std::fs::read_to_string("Cargo.toml");
+    SafetyInvariant { citation: "test-only citation" }
+}
+"#,
+        )
+        .unwrap();
+
+        let iso = check_safety_contract_isolation(tmp.path());
+        assert!(
+            iso.passed,
+            "out-of-line #[cfg(test)] mod helper_tests must not trigger isolation violations: {iso:?}"
+        );
+
+        let cit = check_safety_contract_citations(tmp.path());
+        assert!(
+            !cit.passed,
+            "out-of-line #[cfg(test)] mod helper_tests must not bypass citation_count == 0: {cit:?}"
+        );
+        assert!(
+            cit.violations
+                .iter()
+                .any(|m| m.contains("no `SafetyInvariant` citations found")),
+            "expected missing production citations violation, got: {cit:?}"
+        );
+
+        // Adding a valid production citation while test helper has an empty citation must pass.
+        std::fs::write(
+            sc_dir.join("lib.rs"),
+            r#"
+#[cfg(test)]
+mod helper_tests;
+pub struct SafetyInvariant { pub citation: &'static str }
+pub const INV: SafetyInvariant = SafetyInvariant { citation: "Spec §1.1" };
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sc_dir.join("helper_tests.rs"),
+            r#"use crate::SafetyInvariant;
+pub fn bad_test() -> SafetyInvariant { SafetyInvariant { citation: "" } }
+"#,
+        )
+        .unwrap();
+        let cit_ok = check_safety_contract_citations(tmp.path());
+        assert!(
+            cit_ok.passed,
+            "empty citation in out-of-line #[cfg(test)] file must be ignored: {cit_ok:?}"
         );
     }
 }

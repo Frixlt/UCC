@@ -613,19 +613,23 @@ pub fn cmake_stmt_insert_pos_after(content: &str, close_paren: usize) -> usize {
     let len = bytes.len();
     let mut i = close_paren.saturating_add(1).min(len);
     let mut depth = 0usize;
+    let mut at_arg_start = true;
     while i < len {
         match bytes[i] {
             b'\n' if depth == 0 => return i,
             b'#' => {
                 i = skip_cmake_comment(bytes, i);
+                at_arg_start = true;
             }
             b'(' => {
                 depth += 1;
                 i += 1;
+                at_arg_start = true;
             }
             b')' => {
                 depth = depth.saturating_sub(1);
                 i += 1;
+                at_arg_start = true;
             }
             b'"' => {
                 i += 1;
@@ -645,19 +649,27 @@ pub fn cmake_stmt_insert_pos_after(content: &str, close_paren: usize) -> usize {
                         i += 1;
                     }
                 }
+                at_arg_start = false;
             }
-            b'[' => {
+            b'[' if depth > 0 && at_arg_start => {
                 if let Some(bracket) = scan_cmake_bracket(bytes, i) {
                     i = bracket.next_pos;
                 } else {
                     i += 1;
                 }
+                at_arg_start = false;
             }
             b'\\' if depth > 0 => {
                 i = i.saturating_add(2).min(len);
+                at_arg_start = false;
+            }
+            b if b.is_ascii_whitespace() => {
+                i += 1;
+                at_arg_start = true;
             }
             _ => {
                 i += 1;
+                at_arg_start = false;
             }
         }
     }
@@ -2225,5 +2237,31 @@ mod tests {
         let s3 = "project(ucc VERSION 1.2.0) message(\n  \"hello\"\n)";
         let close3 = s3.find(')').unwrap();
         assert_eq!(cmake_stmt_insert_pos_after(s3, close3), s3.len());
+    }
+
+    #[test]
+    fn r5_01_cmake_stmt_insert_pos_after_bracket_only_at_arg_start() {
+        let mid_arg = "project(ucc VERSION 1.2.0) set(FOO a[[b)\nadd_subdirectory(src)";
+        let close_mid = mid_arg.find(')').unwrap();
+        assert_eq!(
+            cmake_stmt_insert_pos_after(mid_arg, close_mid),
+            mid_arg.find('\n').unwrap()
+        );
+
+        let valid_bracket =
+            "project(ucc VERSION 1.2.0) set(FOO [[bracket ) text]])\nadd_subdirectory(src)";
+        let close_valid = valid_bracket.find(')').unwrap();
+        assert_eq!(
+            cmake_stmt_insert_pos_after(valid_bracket, close_valid),
+            valid_bracket.find('\n').unwrap()
+        );
+
+        let valid_multiline_bracket =
+            "project(ucc VERSION 1.2.0) set(FOO [[bracket )\nstill inside]])\nadd_subdirectory(src)";
+        let close_multi = valid_multiline_bracket.find(')').unwrap();
+        assert_eq!(
+            cmake_stmt_insert_pos_after(valid_multiline_bracket, close_multi),
+            valid_multiline_bracket.rfind('\n').unwrap()
+        );
     }
 }

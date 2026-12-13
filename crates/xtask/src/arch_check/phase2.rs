@@ -360,6 +360,16 @@ impl<'ast> Visit<'ast> for ContractBoundsVisitor<'_> {
             visit::visit_expr(self, expr);
         }
     }
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if !has_cfg_test_attr(&field.attrs) {
+            visit::visit_field(self, field);
+        }
+    }
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if !has_cfg_test_attr(&variant.attrs) {
+            visit::visit_variant(self, variant);
+        }
+    }
     fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
         if !has_cfg_test_attr(&fv.attrs) {
             visit::visit_field_value(self, fv);
@@ -1226,5 +1236,57 @@ pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{ match addr {{ 0x07B9
         );
         let errs2 = validate_kernel_validation_content(&raw_match, KernelSafetyBounds::default());
         assert!(errs2.is_empty(), "raw ident match should pass: {errs2:?}");
+    }
+
+    #[test]
+    fn r10_04_contract_bounds_visitor_skips_cfg_test_fields_and_variants() {
+        let code = r#"
+            pub struct SafetyLimits { pub deadman_min_ms: u32, pub deadman_max_ms: u32 }
+            pub struct S {
+                #[cfg(test)]
+                pub test_field: [u8; {
+                    const MIN_DEADMAN_MS: u64 = 999_999;
+                    let _ = SafetyLimits { deadman_min_ms: dynamic(), deadman_max_ms: 1 };
+                    1
+                }],
+                pub prod_field: [u8; {
+                    const MIN_DEADMAN_MS: u64 = 5_000;
+                    1
+                }],
+            }
+            pub enum E {
+                #[cfg(test)]
+                TestVariant = {
+                    const MAX_DEADMAN_MS: u64 = 1;
+                    0
+                },
+                ProdVariant = {
+                    const MAX_DEADMAN_MS: u64 = 30_000;
+                    1
+                },
+            }
+        "#;
+        let file = syn::parse_file(code).unwrap();
+        let mut v = ContractBoundsVisitor::new("tools/ucc-safety-contract/src/lib.rs");
+        v.visit_file(&file);
+        assert!(
+            v.unresolved.is_empty(),
+            "#[cfg(test)] field/variant must not produce unresolved errors: {:?}",
+            v.unresolved
+        );
+        assert!(
+            v.deadman_min_fields.is_empty() && v.deadman_max_fields.is_empty(),
+            "#[cfg(test)] field struct literal must be skipped: min={:?} max={:?}",
+            v.deadman_min_fields,
+            v.deadman_max_fields
+        );
+        assert_eq!(
+            v.consts,
+            vec![
+                ("MIN_DEADMAN_MS".to_string(), 5_000),
+                ("MAX_DEADMAN_MS".to_string(), 30_000),
+            ],
+            "expected only production field/variant bound constants"
+        );
     }
 }

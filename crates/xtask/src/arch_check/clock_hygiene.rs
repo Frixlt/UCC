@@ -13,8 +13,8 @@ use syn::{
 };
 
 use super::rust_ast::{
-    expr_is_cfg_test, has_cfg_test_attr, impl_item_attrs, item_attrs, stmt_is_cfg_test,
-    trait_item_attrs, unraw_ident,
+    collect_cfg_test_only_files, expr_is_cfg_test, has_cfg_test_attr, impl_item_attrs, item_attrs,
+    normalize_lexical_path, stmt_is_cfg_test, trait_item_attrs, unraw_ident,
 };
 use super::{
     check_path_no_symlinks, collect_all_rs_files, ClockHygieneReport, ClockViolation,
@@ -56,9 +56,16 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     if rs_files.is_empty() {
         return clock_err(0, "No production .rs files found in CLOCK_HYGIENE_TARGETS");
     }
+    let cfg_test_only = match collect_cfg_test_only_files(&rs_files) {
+        Ok(set) => set,
+        Err(e) => return clock_err(0, e),
+    };
 
     let (mut files_scanned, mut violations) = (0usize, Vec::new());
     for path in &rs_files {
+        if cfg_test_only.contains(&normalize_lexical_path(path)) {
+            continue;
+        }
         let rel = path
             .strip_prefix(repo_root)
             .unwrap_or(path)
@@ -1835,6 +1842,45 @@ mod tests {
             v.len(),
             4,
             "expected exactly 4 violations (unsafe, unwrap, ?, expect), got: {v:?}"
+        );
+    }
+
+    #[test]
+    fn r10_03_clock_hygiene_skips_out_of_line_cfg_test_modules() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        for target in CLOCK_HYGIENE_TARGETS {
+            let dir = tmp.path().join(target);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        }
+        let core_src = tmp.path().join("crates/ucc-core/src");
+        std::fs::write(
+            core_src.join("lib.rs"),
+            "#[cfg(test)]\nmod helper_tests;\npub fn ok() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            core_src.join("helper_tests.rs"),
+            "pub fn helper() { let _ = std::time::Instant::now(); }\n",
+        )
+        .unwrap();
+
+        let rep = check_clock_hygiene(tmp.path());
+        assert!(
+            rep.passed && rep.error.is_none(),
+            "out-of-line #[cfg(test)] mod helper_tests must not trigger clock_hygiene violations: {rep:?}"
+        );
+
+        // If the same file is also declared in production, it must be scanned and flagged.
+        std::fs::write(
+            core_src.join("lib.rs"),
+            "mod helper_tests;\npub fn ok() {}\n",
+        )
+        .unwrap();
+        let rep_prod = check_clock_hygiene(tmp.path());
+        assert!(
+            !rep_prod.passed && rep_prod.violations.len() == 1,
+            "production mod helper_tests must be scanned and flagged: {rep_prod:?}"
         );
     }
 }

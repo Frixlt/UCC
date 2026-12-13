@@ -706,6 +706,24 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
         self.in_cfg_test = prev;
     }
 
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        let prev = self.in_cfg_test;
+        if has_cfg_test_attr(&field.attrs) {
+            self.in_cfg_test = true;
+        }
+        visit::visit_field(self, field);
+        self.in_cfg_test = prev;
+    }
+
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        let prev = self.in_cfg_test;
+        if has_cfg_test_attr(&variant.attrs) {
+            self.in_cfg_test = true;
+        }
+        visit::visit_variant(self, variant);
+        self.in_cfg_test = prev;
+    }
+
     fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
         let prev = self.in_cfg_test;
         if has_cfg_test_attr(&fv.attrs) {
@@ -1941,6 +1959,53 @@ include!("test_only_inc.rs");
         assert!(
             !file_has_prod_main_or_no_main(&nested_test_only),
             "nested cfg_attr with test predicate must not count as a production entry point"
+        );
+    }
+
+    #[test]
+    fn r10_04_external_mod_collector_guards_cfg_test_fields_and_variants() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+pub struct S {
+    #[cfg(test)]
+    pub test_field: [u8; { include!("test_field_inc.rs"); 1 }],
+    pub prod_field: [u8; { include!("prod_field_inc.rs"); 1 }],
+}
+
+pub enum E {
+    #[cfg(test)]
+    TestVariant = { include!("test_variant_inc.rs"); 1 },
+    ProdVariant = 0,
+}
+"#,
+        )
+        .unwrap();
+        fs::write(src.join("test_field_inc.rs"), "pub const A: usize = 1;\n").unwrap();
+        fs::write(src.join("prod_field_inc.rs"), "pub const B: usize = 1;\n").unwrap();
+        fs::write(src.join("test_variant_inc.rs"), "pub const C: isize = 1;\n").unwrap();
+
+        let excluded = collect_cfg_test_only_files(&[
+            src.join("lib.rs"),
+            src.join("test_field_inc.rs"),
+            src.join("prod_field_inc.rs"),
+            src.join("test_variant_inc.rs"),
+        ])
+        .unwrap();
+        assert!(
+            excluded.contains(&normalize_lexical_path(&src.join("test_field_inc.rs"))),
+            "#[cfg(test)] struct field include! target must be excluded: {excluded:?}"
+        );
+        assert!(
+            excluded.contains(&normalize_lexical_path(&src.join("test_variant_inc.rs"))),
+            "#[cfg(test)] enum variant include! target must be excluded: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&normalize_lexical_path(&src.join("prod_field_inc.rs"))),
+            "production struct field include! target must not be excluded: {excluded:?}"
         );
     }
 }

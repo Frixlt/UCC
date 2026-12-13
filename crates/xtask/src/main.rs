@@ -2433,16 +2433,12 @@ const VERSIONED_MANIFESTS: [(&str, ManifestKind); 10] = [
     ),
 ];
 
-fn has_odd_trailing_backslashes(s: &str) -> bool {
-    s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
-}
-
 fn parse_quoted_string_no_trim(trimmed: &str) -> Result<String, String> {
     if let Some(rest) = trimmed.strip_prefix('"') {
         let inner = rest
             .strip_suffix('"')
             .ok_or_else(|| format!("Unterminated double-quoted string: {trimmed}"))?;
-        if has_odd_trailing_backslashes(inner) {
+        if xtask::release::ends_with_unescaped_backslash(inner) {
             return Err(format!(
                 "Unterminated double-quoted string (escaped quote): {trimmed}"
             ));
@@ -2532,25 +2528,27 @@ where
     F: FnMut(usize, &str, usize, usize) -> Result<(), String>,
 {
     let mut tracker = xtask::release::BashLineTracker::new();
-    let mut prev_continued = false;
     for (idx, line) in content.lines().enumerate() {
+        let prev_continued = tracker.prev_line_continued();
         let Some(col_offset) = tracker.top_level_tail_offset_and_advance(line) else {
-            prev_continued = false;
             continue;
         };
         let code = xtask::release::strip_bash_comment_from(line, col_offset);
-        if !prev_continued {
-            let remainder = &code[col_offset..];
-            for (seg_start, seg_end) in xtask::release::split_bash_statements(remainder) {
-                let seg = &remainder[seg_start..seg_end];
-                for (tok_start, tok_end) in xtask::release::iter_leading_bash_assignments(seg) {
-                    let abs_start = col_offset + seg_start + tok_start;
-                    let abs_end = col_offset + seg_start + tok_end;
-                    f(idx, &line[abs_start..abs_end], abs_start, abs_end)?;
-                }
+        let remainder = &code[col_offset..];
+        for (seg_idx, (seg_start, seg_end)) in xtask::release::split_bash_statements(remainder)
+            .into_iter()
+            .enumerate()
+        {
+            if prev_continued && col_offset == 0 && seg_idx == 0 {
+                continue;
+            }
+            let seg = &remainder[seg_start..seg_end];
+            for (tok_start, tok_end) in xtask::release::iter_leading_bash_assignments(seg) {
+                let abs_start = col_offset + seg_start + tok_start;
+                let abs_end = col_offset + seg_start + tok_end;
+                f(idx, &line[abs_start..abs_end], abs_start, abs_end)?;
             }
         }
-        prev_continued = bash_line_ends_with_unescaped_backslash(code);
     }
     Ok(())
 }
@@ -3271,29 +3269,16 @@ fn rewrite_manifest_version(
     }
     Ok(out)
 }
-fn bash_line_ends_with_unescaped_backslash(line: &str) -> bool {
-    let trimmed = line.strip_suffix('\r').unwrap_or(line);
-    let bs_count = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
-    bs_count % 2 == 1
-}
-
 fn find_safe_bash_insert_idx(lines: &[String], ver_idx: usize) -> Result<usize, String> {
     let mut tracker = xtask::release::BashLineTracker::new();
-    let mut prev_continued = false;
     for (idx, line) in lines.iter().enumerate() {
+        let prev_continued = tracker.prev_line_continued();
         let offset = tracker.top_level_tail_offset_and_advance(line);
         if idx > ver_idx && offset == Some(0) && !prev_continued {
             return Ok(idx);
         }
-        prev_continued = match offset {
-            Some(col_offset) => {
-                let code = xtask::release::strip_bash_comment_from(line, col_offset);
-                bash_line_ends_with_unescaped_backslash(code)
-            }
-            None => false,
-        };
     }
-    if prev_continued {
+    if tracker.prev_line_continued() {
         return Err(
             "Cannot safely insert version assignment after trailing backslash line continuation"
                 .to_string(),
@@ -6035,5 +6020,104 @@ mod tests {
             parse_manifest_version(ManifestKind::Pkgbuild, &comment_out).unwrap(),
             "1.1.0-rc.1"
         );
+    }
+
+    #[test]
+    fn r9_r4_01_pkgbuild_distver_insert_skips_multiline_param_exp_and_arith() {
+        // 1. Multiline `${VAR:-\ndefault}` on pkgver line must not be split by `_distver=`.
+        let pk_param = concat!("pkgver=0.3.0; x=${VAR:-\n", "default}\n", "pkgrel=1\n",);
+        let out_param = rewrite_manifest_version(ManifestKind::Pkgbuild, pk_param, "1.0.0-rc.1")
+            .expect("inserting _distver= after multiline ${VAR:-...} must succeed");
+        assert_eq!(
+            out_param,
+            concat!(
+                "pkgver=1.0.0rc1; x=${VAR:-\n",
+                "default}\n",
+                "_distver=1.0.0-rc.1\n",
+                "pkgrel=1\n",
+            )
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, &out_param).unwrap(),
+            "1.0.0-rc.1"
+        );
+
+        // 2. Column-0 `}` closing `${VAR:-\n}` inside a function must not exit `in_func`.
+        let pk_func = concat!(
+            "pkgver=1.2.0\n",
+            "build() {\n",
+            "  x=${VAR:-\n",
+            "}\n",
+            "  pkgver=9.9.9\n",
+            "}\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, pk_func).unwrap(),
+            "1.2.0"
+        );
+
+        // 3. Multiline `$(( ... ))` must not produce false top-level matches or bad insert idx.
+        let pk_arith = concat!("pkgver=0.3.0; n=$(( 1 +\n", "2 ))\n", "pkgrel=1\n",);
+        let out_arith = rewrite_manifest_version(ManifestKind::Pkgbuild, pk_arith, "1.0.0-rc.1")
+            .expect("inserting _distver= after multiline $((...)) must succeed");
+        assert_eq!(
+            out_arith,
+            concat!(
+                "pkgver=1.0.0rc1; n=$(( 1 +\n",
+                "2 ))\n",
+                "_distver=1.0.0-rc.1\n",
+                "pkgrel=1\n",
+            )
+        );
+    }
+
+    #[test]
+    fn r9_r6_01_r6_02_multiline_quote_continuation_and_second_segment() {
+        // 1. R6-01: Closing a multiline quote with trailing `\` continues onto the next line.
+        let pk_quote_cont = concat!(
+            "pkgver=0.3.0; echo \"a\n",
+            "b\" \\\n",
+            "\"c\"\n",
+            "pkgrel=1\n",
+        );
+        let out_qc = rewrite_manifest_version(ManifestKind::Pkgbuild, pk_quote_cont, "1.0.0-rc.1")
+            .expect("_distver= must be inserted after multiline quote + backslash continuation");
+        assert_eq!(
+            out_qc,
+            concat!(
+                "pkgver=1.0.0rc1; echo \"a\n",
+                "b\" \\\n",
+                "\"c\"\n",
+                "_distver=1.0.0-rc.1\n",
+                "pkgrel=1\n",
+            )
+        );
+
+        let pk_quote_cont_arg =
+            concat!("pkgver=1.2.0\n", "echo \"a\n", "b\" \\\n", "pkgver=9.9.9\n",);
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, pk_quote_cont_arg).unwrap(),
+            "1.2.0"
+        );
+
+        // 2. R6-02(a): Unclosed quote ending with `\` must NOT suppress `; pkgver=1.2.0` after close.
+        let pk_unclosed_bs = concat!("msg='hello \\\n", "world'; pkgver=1.2.0\n",);
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, pk_unclosed_bs).unwrap(),
+            "1.2.0"
+        );
+        let out_ub = rewrite_manifest_version(ManifestKind::Pkgbuild, pk_unclosed_bs, "1.3.0")
+            .expect("pkgver= after multiline single quote ending in backslash must be rewritten");
+        assert_eq!(out_ub, "msg='hello \\\nworld'; pkgver=1.3.0\n");
+
+        // 3. R6-02(b): On a continuation line, only seg_idx == 0 is skipped; `; pkgver=2.0.0` is parsed.
+        let pk_cont_second_seg = concat!("echo \\\n", "  hello; pkgver=2.0.0\n",);
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, pk_cont_second_seg).unwrap(),
+            "2.0.0"
+        );
+        let out_cs = rewrite_manifest_version(ManifestKind::Pkgbuild, pk_cont_second_seg, "2.1.0")
+            .expect("second statement on continuation line must be rewritten");
+        assert_eq!(out_cs, "echo \\\n  hello; pkgver=2.1.0\n");
     }
 }

@@ -2824,7 +2824,8 @@ fn assert_job_has_no_secrets(job_block: &str) {
     }
 
     // (c) Forbid `secrets: inherit` (ignoring case and whitespace), including
-    // multiline YAML scalars and block scalars (`|`, `>`, `>-`, ...).
+    // multiline YAML scalars, block scalars (`|`, `>`, `>-`, ...), YAML tags/anchors
+    // (`!!str`, `&anchor`), and double-quoted escape sequences (`"\u0069nherit"`).
     let mut pending_secrets_indent: Option<usize> = None;
     let mut pending_secrets_is_block = false;
     for line in job_block.lines() {
@@ -2838,10 +2839,8 @@ fn assert_job_has_no_secrets(job_block: &str) {
                 pending_secrets_indent = None;
                 pending_secrets_is_block = false;
             } else {
-                if clean
-                    .trim_matches(['"', '\''])
-                    .eq_ignore_ascii_case("inherit")
-                {
+                let decoded = decode_yaml_quoted_scalar(strip_yaml_anchor(clean).trim());
+                if decoded.trim().eq_ignore_ascii_case("inherit") {
                     panic!("job must not inherit workflow secrets (`secrets: inherit`): `{clean}`");
                 }
                 if pending_secrets_is_block {
@@ -2851,18 +2850,28 @@ fn assert_job_has_no_secrets(job_block: &str) {
             }
         }
         for segment in clean.split([',', '{', '}']) {
-            if let Some((key, val)) = segment.split_once(':') {
-                let key = key.trim().trim_matches(|c| c == '"' || c == '\'');
-                let val = val.trim().trim_matches(|c| c == '"' || c == '\'');
-                if key.eq_ignore_ascii_case("secrets") && val.eq_ignore_ascii_case("inherit") {
+            if let Some((raw_key, raw_val)) =
+                yaml_key_value_split(segment).or_else(|| segment.split_once(':'))
+            {
+                let key = decode_yaml_quoted_scalar(
+                    strip_yaml_anchor(strip_yaml_explicit_key_prefix(raw_key)).trim(),
+                );
+                let val = decode_yaml_quoted_scalar(strip_yaml_anchor(raw_val).trim());
+                if key.trim().eq_ignore_ascii_case("secrets")
+                    && val.trim().eq_ignore_ascii_case("inherit")
+                {
                     panic!("job must not inherit workflow secrets (`secrets: inherit`): `{clean}`");
                 }
             }
         }
-        if let Some((key, val)) = clean.split_once(':') {
-            let key = key.trim().trim_matches(['"', '\'']);
-            let val = val.trim();
-            if key.eq_ignore_ascii_case("secrets") {
+        if let Some((raw_key, raw_val)) =
+            yaml_key_value_split(clean).or_else(|| clean.split_once(':'))
+        {
+            let key = decode_yaml_quoted_scalar(
+                strip_yaml_anchor(strip_yaml_explicit_key_prefix(raw_key)).trim(),
+            );
+            let val = strip_yaml_anchor(raw_val).trim();
+            if key.trim().eq_ignore_ascii_case("secrets") {
                 if val.is_empty() {
                     pending_secrets_indent = Some(indent);
                     pending_secrets_is_block = false;
@@ -5788,6 +5797,54 @@ fn assert_job_has_no_secrets_rejects_case_bracket_tojson_and_inherit() {
         let msg = panic_payload_msg(err.as_ref());
         assert!(
             msg.contains("job must not reference") || msg.contains("secrets: inherit"),
+            "assert_job_has_no_secrets must reject `{label}`: unexpected panic message: {msg}"
+        );
+    }
+}
+
+#[test]
+fn r9_01_assert_job_has_no_secrets_rejects_yaml_tags_anchors_and_escapes() {
+    let fixtures = [
+        (
+            "secrets: !!str inherit",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    secrets: !!str inherit\n",
+        ),
+        (
+            "secrets: &s inherit",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    secrets: &s inherit\n",
+        ),
+        (
+            "secrets: \"\\u0069nherit\"",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    secrets: \"\\u0069nherit\"\n",
+        ),
+        (
+            "\"secrets\": !!str inherit",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    \"secrets\": !!str inherit\n",
+        ),
+        (
+            "\"\\u0073ecrets\": \"\\u0069nherit\"",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    \"\\u0073ecrets\": \"\\u0069nherit\"\n",
+        ),
+        (
+            "secrets: !!str\n      inherit",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    secrets: !!str\n      inherit\n",
+        ),
+        (
+            "secrets: &s >-\n      inherit",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    secrets: &s >-\n      inherit\n",
+        ),
+        (
+            "secrets:\n      \"\\u0069nherit\"",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    secrets:\n      \"\\u0069nherit\"\n",
+        ),
+    ];
+
+    for (label, fixture) in fixtures {
+        let err = std::panic::catch_unwind(|| assert_job_has_no_secrets(fixture))
+            .expect_err(&format!("assert_job_has_no_secrets must reject `{label}`"));
+        let msg = panic_payload_msg(err.as_ref());
+        assert!(
+            msg.contains("secrets: inherit"),
             "assert_job_has_no_secrets must reject `{label}`: unexpected panic message: {msg}"
         );
     }
