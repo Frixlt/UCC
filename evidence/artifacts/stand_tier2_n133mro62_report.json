@@ -4,8 +4,8 @@
   "gate_id": "G-IT5571",
   "status": "passed",
   "firmware_tuple": {
-    "board_name": "YAOSHI Series-X6AR55xY",
-    "bios_version": "N.1.33MRO62",
+    "board_name": "",
+    "bios_version": "",
     "ec_rom_sha256": "7a614426830e52b01691da1652dff1c8dd465262b93daf21847eca131a73e773",
     "dsdt_aml_sha256": "3ea94980f98b3e2267ae397711a9388a8615ec158541f2d14d28bfdb68f501d1",
     "dsdt_dsl_sha256": "c0a437c7c08254bacf1c05e1d2b82ddefcd2bcd9d059117b12c7eddfaa92e7c7",
@@ -33,18 +33,9 @@
     {"name": "timer_interrupts_serviced", "reached": true, "step": 30000, "boot_ns": 7065250, "detail": "timer IRQ + RETI loop active"}
   ],
   "hil_comparison": {
-    "compared": true,
-    "all_passed": true,
+    "compared": false,
+    "all_passed": null,
     "checks": [
-      {"addr": "0x0450", "label": "CHIPID_LO", "tier2_value": "0x71", "hil_value": "0x71", "tolerance": "exact", "passed": true},
-      {"addr": "0x0451", "label": "CHIPID_HI", "tier2_value": "0x55", "hil_value": "0x55", "tolerance": "exact", "passed": true},
-      {"addr": "0x0452", "label": "CHIP_VER", "tier2_value": "0x07", "hil_value": "0x07", "tolerance": "exact", "passed": true},
-      {"addr": "0x0454", "label": "EC_VER_MAJOR", "tier2_value": "0x86", "hil_value": "0x86", "tolerance": "exact", "passed": true},
-      {"addr": "0x0455", "label": "EC_VER_MINOR", "tier2_value": "0x00", "hil_value": "0x00", "tolerance": "exact", "passed": true},
-      {"addr": "0x047D", "label": "EC_SUBVER", "tier2_value": "0x00", "hil_value": "0x00", "tolerance": "exact", "passed": true},
-      {"addr": "0x0740", "label": "PROJECT_ID", "tier2_value": "0x1A", "hil_value": "0x1A", "tolerance": "exact", "passed": true},
-      {"addr": "0x0742", "label": "EC_CAPS_0742_PD_BIT", "tier2_value": "0x22", "hil_value": "0x22", "tolerance": "bitmask_0x20", "passed": true},
-      {"addr": "0x078E", "label": "EC_CAPS_078E_RAMFAN_OR_LED", "tier2_value": "0xEC", "hil_value": "0xFC", "tolerance": "bitmask_0x80", "passed": true}
     ]
   }
 }

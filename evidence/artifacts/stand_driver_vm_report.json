@@ -3,11 +3,11 @@
   "requirement_id": "STAND.DRIVER",
   "isolation_layer": "L4:Driver-in-VM",
   "host_device_passthrough": false,
-  "git_revision": "a468d5155331ca6b9f09cdd80e69857b32746407",
+  "git_revision": "32a3e9d57567c5dd6bac6490bbe1c601b9ae2411",
   "guest_kernel_release": "7.3.8-1-cachyos",
   "qemu_version": "QEMU emulator version 11.1.4",
   "qemu_accel": "kvm",
-  "uwcc_rs_ko_sha256": "50c18c7a0c815f9fc89a4b68436547efa0d13aa745acb30ae8aff51d627a3985",
+  "uwcc_rs_ko_sha256": "33a39f13e5bafd8aafc6cc23c73cad459d21f1f6bc0534fc70e1843f80bcf8a5",
   "ssdt_aml_sha256": "50fa01d7e85b7fa9845a5639d0add09a718addf52984ee6d5a73d1839fe747f6",
   "unload_verified": true,
   "dmesg_clean": true,
@@ -45,9 +45,14 @@
         "detail": "tok3=3 sigkill_auto_restored=1"
       },
       {
+        "name": "deadman_foreign_tgid_rejected",
+        "passed": true,
+        "detail": "tok=4 child_heartbeat=ESTALE child_manual_fan=EBUSY"
+      },
+      {
         "name": "pm_suspend_resume_restore",
         "passed": true,
-        "detail": "tok4=4 tok5=5 acpi_s3_wake_restored=1"
+        "detail": "tok4=5 tok5=6 acpi_s3_wake_restored=1"
       },
       {
         "name": "f14_non_boost_and_tcc_no_deadman",
@@ -58,8 +63,8 @@
     "all_passed": true
   },
   "independent_host_observer": {
-    "total_events": 32,
-    "auto_fan_restore_pairs": 6,
+    "total_events": 34,
+    "auto_fan_restore_pairs": 7,
     "physical_progress_episodes": 3,
     "causal_phase_witnesses": [
       {
@@ -78,9 +83,9 @@
       },
       {
         "phase": "pm_suspend_resume_restore",
-        "c03_token": 4,
-        "manual_start_idx": 20,
-        "restore_idx": 23,
+        "c03_token": 5,
+        "manual_start_idx": 22,
+        "restore_idx": 25,
         "physical_progress": true
       }
     ],
@@ -177,6 +182,16 @@
         "tag": "W",
         "addr": "1804",
         "val": "00A0"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0080"
       },
       {
         "tag": "W",
