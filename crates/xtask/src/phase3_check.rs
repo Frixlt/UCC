@@ -23,9 +23,11 @@ use toml_edit::{
 
 use crate::arch_check::{
     self, check_dir_not_symlink, check_file_not_symlink, check_path_no_symlinks,
-    collect_all_rs_files, collect_cfg_test_only_files, load_workspace_inventory,
+    collect_all_rs_files, collect_cfg_test_only_files, compute_line_starts, expr_is_cfg_test,
+    has_cfg_test_attr, impl_item_attrs, item_attrs, load_workspace_inventory,
     normalize_lexical_path, preprocess_rust_source, run_semantic_clippy_check,
-    run_semantic_clippy_check_with_preloaded_inventory, WorkspaceInventory,
+    run_semantic_clippy_check_with_preloaded_inventory, stmt_is_cfg_test, token_stream_byte_range,
+    trait_item_attrs, unraw_ident, WorkspaceInventory,
 };
 
 const MAX_DAEMON_CORE_NON_TEST_LOC: usize = 800;
@@ -180,213 +182,6 @@ pub fn count_non_test_loc(source: &str) -> Result<usize, String> {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .count())
-}
-
-fn unraw_ident(ident: &syn::Ident) -> String {
-    let s = ident.to_string();
-    s.strip_prefix("r#").map(str::to_owned).unwrap_or(s)
-}
-
-fn meta_is_cfg_test(meta: &syn::Meta) -> bool {
-    match meta {
-        syn::Meta::Path(p) => p.get_ident().is_some_and(|id| unraw_ident(id) == "test"),
-        syn::Meta::List(list)
-            if list
-                .path
-                .get_ident()
-                .is_some_and(|id| unraw_ident(id) == "all") =>
-        {
-            list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            )
-            .map(|items| items.iter().any(meta_is_cfg_test))
-            .unwrap_or(false)
-        }
-        syn::Meta::List(list)
-            if list
-                .path
-                .get_ident()
-                .is_some_and(|id| unraw_ident(id) == "any") =>
-        {
-            list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            )
-            .map(|items| !items.is_empty() && items.iter().all(meta_is_cfg_test))
-            .unwrap_or(false)
-        }
-        _ => false,
-    }
-}
-
-fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path()
-            .get_ident()
-            .is_some_and(|id| unraw_ident(id) == "cfg")
-            && matches!(
-                &attr.meta,
-                syn::Meta::List(list)
-                    if syn::parse2::<syn::Meta>(list.tokens.clone())
-                        .map(|m| meta_is_cfg_test(&m))
-                        .unwrap_or(false)
-            )
-    })
-}
-
-fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
-    match item {
-        syn::Item::Const(i) => &i.attrs,
-        syn::Item::Enum(i) => &i.attrs,
-        syn::Item::ExternCrate(i) => &i.attrs,
-        syn::Item::Fn(i) => &i.attrs,
-        syn::Item::ForeignMod(i) => &i.attrs,
-        syn::Item::Impl(i) => &i.attrs,
-        syn::Item::Macro(i) => &i.attrs,
-        syn::Item::Mod(i) => &i.attrs,
-        syn::Item::Static(i) => &i.attrs,
-        syn::Item::Struct(i) => &i.attrs,
-        syn::Item::Trait(i) => &i.attrs,
-        syn::Item::TraitAlias(i) => &i.attrs,
-        syn::Item::Type(i) => &i.attrs,
-        syn::Item::Union(i) => &i.attrs,
-        syn::Item::Use(i) => &i.attrs,
-        _ => &[],
-    }
-}
-
-fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
-    match item {
-        syn::ImplItem::Const(i) => &i.attrs,
-        syn::ImplItem::Fn(i) => &i.attrs,
-        syn::ImplItem::Type(i) => &i.attrs,
-        syn::ImplItem::Macro(i) => &i.attrs,
-        _ => &[],
-    }
-}
-
-fn trait_item_attrs(item: &syn::TraitItem) -> &[syn::Attribute] {
-    match item {
-        syn::TraitItem::Const(i) => &i.attrs,
-        syn::TraitItem::Fn(i) => &i.attrs,
-        syn::TraitItem::Type(i) => &i.attrs,
-        syn::TraitItem::Macro(i) => &i.attrs,
-        _ => &[],
-    }
-}
-
-fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
-    match expr {
-        syn::Expr::Array(e) => &e.attrs,
-        syn::Expr::Assign(e) => &e.attrs,
-        syn::Expr::Async(e) => &e.attrs,
-        syn::Expr::Await(e) => &e.attrs,
-        syn::Expr::Binary(e) => &e.attrs,
-        syn::Expr::Block(e) => &e.attrs,
-        syn::Expr::Break(e) => &e.attrs,
-        syn::Expr::Call(e) => &e.attrs,
-        syn::Expr::Cast(e) => &e.attrs,
-        syn::Expr::Closure(e) => &e.attrs,
-        syn::Expr::Const(e) => &e.attrs,
-        syn::Expr::Continue(e) => &e.attrs,
-        syn::Expr::Field(e) => &e.attrs,
-        syn::Expr::ForLoop(e) => &e.attrs,
-        syn::Expr::Group(e) => &e.attrs,
-        syn::Expr::If(e) => &e.attrs,
-        syn::Expr::Index(e) => &e.attrs,
-        syn::Expr::Infer(e) => &e.attrs,
-        syn::Expr::Let(e) => &e.attrs,
-        syn::Expr::Lit(e) => &e.attrs,
-        syn::Expr::Loop(e) => &e.attrs,
-        syn::Expr::Macro(e) => &e.attrs,
-        syn::Expr::Match(e) => &e.attrs,
-        syn::Expr::MethodCall(e) => &e.attrs,
-        syn::Expr::Paren(e) => &e.attrs,
-        syn::Expr::Path(e) => &e.attrs,
-        syn::Expr::Range(e) => &e.attrs,
-        syn::Expr::RawAddr(e) => &e.attrs,
-        syn::Expr::Reference(e) => &e.attrs,
-        syn::Expr::Repeat(e) => &e.attrs,
-        syn::Expr::Return(e) => &e.attrs,
-        syn::Expr::Struct(e) => &e.attrs,
-        syn::Expr::Try(e) => &e.attrs,
-        syn::Expr::TryBlock(e) => &e.attrs,
-        syn::Expr::Tuple(e) => &e.attrs,
-        syn::Expr::Unary(e) => &e.attrs,
-        syn::Expr::Unsafe(e) => &e.attrs,
-        syn::Expr::While(e) => &e.attrs,
-        syn::Expr::Yield(e) => &e.attrs,
-        _ => &[],
-    }
-}
-
-fn expr_is_cfg_test(expr: &syn::Expr) -> bool {
-    has_cfg_test_attr(expr_attrs(expr))
-        || match expr {
-            syn::Expr::Assign(a) => expr_is_cfg_test(&a.left),
-            syn::Expr::Binary(b) => expr_is_cfg_test(&b.left),
-            syn::Expr::Cast(c) => expr_is_cfg_test(&c.expr),
-            syn::Expr::Range(r) => r.start.as_deref().is_some_and(expr_is_cfg_test),
-            _ => false,
-        }
-}
-
-fn stmt_is_cfg_test(stmt: &syn::Stmt) -> bool {
-    match stmt {
-        syn::Stmt::Local(l) => has_cfg_test_attr(&l.attrs),
-        syn::Stmt::Item(i) => has_cfg_test_attr(item_attrs(i)),
-        syn::Stmt::Expr(e, _) => expr_is_cfg_test(e),
-        syn::Stmt::Macro(m) => has_cfg_test_attr(&m.attrs),
-    }
-}
-
-fn compute_line_starts(src: &str) -> Vec<usize> {
-    std::iter::once(0)
-        .chain(
-            src.bytes()
-                .enumerate()
-                .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
-        )
-        .collect()
-}
-
-fn span_bytes(src: &str, ls: &[usize], sp: proc_macro2::Span) -> Option<(usize, usize)> {
-    let to_byte = |lc: proc_macro2::LineColumn| -> Option<usize> {
-        let base = *ls.get(lc.line.checked_sub(1)?)?;
-        let end = ls.get(lc.line).copied().unwrap_or(src.len());
-        src[base..end]
-            .char_indices()
-            .nth(lc.column)
-            .map(|(o, _)| base + o)
-            .or(Some(end))
-    };
-    let (s, e) = (to_byte(sp.start())?, to_byte(sp.end())?);
-    (s < e && e <= src.len()).then_some((s, e))
-}
-
-fn token_stream_byte_range(
-    src: &str,
-    ls: &[usize],
-    ts: proc_macro2::TokenStream,
-) -> Option<(usize, usize)> {
-    fn walk(src: &str, ls: &[usize], ts: proc_macro2::TokenStream, lo: &mut usize, hi: &mut usize) {
-        fn bump(src: &str, ls: &[usize], sp: proc_macro2::Span, lo: &mut usize, hi: &mut usize) {
-            if let Some((s, e)) = span_bytes(src, ls, sp) {
-                *lo = (*lo).min(s);
-                *hi = (*hi).max(e);
-            }
-        }
-        for tt in ts {
-            bump(src, ls, tt.span(), lo, hi);
-            if let proc_macro2::TokenTree::Group(g) = tt {
-                bump(src, ls, g.span_open(), lo, hi);
-                bump(src, ls, g.span_close(), lo, hi);
-                walk(src, ls, g.stream(), lo, hi);
-            }
-        }
-    }
-    let (mut lo, mut hi) = (usize::MAX, 0usize);
-    walk(src, ls, ts, &mut lo, &mut hi);
-    (lo < hi && hi <= src.len()).then_some((lo, hi))
 }
 
 fn slice_node<T: quote::ToTokens>(src: &str, ls: &[usize], node: &T) -> String {
@@ -787,6 +582,13 @@ impl<'ast> Visit<'ast> for UccdFacadeVisitor<'_> {
         visit::visit_stmt(self, stmt);
     }
 
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if has_cfg_test_attr(&arm.attrs) {
+            return;
+        }
+        visit::visit_arm(self, arm);
+    }
+
     fn visit_expr(&mut self, expr: &'ast syn::Expr) {
         if expr_is_cfg_test(expr) {
             return;
@@ -1106,6 +908,18 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                             let mut dep_files = Vec::new();
                             match collect_rs_files(&dep_src, &mut dep_files) {
                                 Ok(()) => {
+                                    let dep_cfg_test_only =
+                                        match crate::arch_check::collect_cfg_test_only_files(
+                                            &dep_files,
+                                        ) {
+                                            Ok(set) => set,
+                                            Err(err) => {
+                                                violations.push(format!(
+                                                    "{dep_rel}: failed collecting cfg(test) modules: {err}"
+                                                ));
+                                                std::collections::HashSet::new()
+                                            }
+                                        };
                                     let crate_ident = name.replace('-', "_");
                                     let entry = dep_aliases_by_crate
                                         .entry(crate_ident.clone())
@@ -1113,6 +927,10 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                                     let idents_entry =
                                         dep_idents_by_crate.entry(crate_ident).or_default();
                                     for file in &dep_files {
+                                        let norm_path = normalize_lexical_path(file);
+                                        if dep_cfg_test_only.contains(&norm_path) {
+                                            continue;
+                                        }
                                         let rel = file
                                             .strip_prefix(repo_root)
                                             .unwrap_or(file)
@@ -1518,6 +1336,9 @@ fn check_tools_lint_meta(meta: &syn::Meta, findings: &mut ToolsHygieneFindings) 
                 }
             }
         }
+        "unsafe" => {
+            findings.has_unsafe_code = true;
+        }
         _ => {}
     }
 }
@@ -1528,8 +1349,29 @@ struct ToolsHygieneVisitor {
 
 impl ToolsHygieneVisitor {
     fn scan_macro_tokens(&mut self, ts: proc_macro2::TokenStream) {
-        for tt in ts {
+        let mut iter = ts.into_iter().peekable();
+        while let Some(tt) = iter.next() {
             match tt {
+                proc_macro2::TokenTree::Punct(p) if p.as_char() == '#' => {
+                    if matches!(
+                        iter.peek(),
+                        Some(proc_macro2::TokenTree::Punct(bang)) if bang.as_char() == '!'
+                    ) {
+                        iter.next();
+                    }
+                    if matches!(
+                        iter.peek(),
+                        Some(proc_macro2::TokenTree::Group(g))
+                            if g.delimiter() == proc_macro2::Delimiter::Bracket
+                    ) {
+                        if let Some(proc_macro2::TokenTree::Group(g)) = iter.next() {
+                            if let Ok(meta) = syn::parse2::<syn::Meta>(g.stream()) {
+                                check_tools_lint_meta(&meta, &mut self.findings);
+                            }
+                            self.scan_macro_tokens(g.stream());
+                        }
+                    }
+                }
                 proc_macro2::TokenTree::Ident(id) => {
                     let name = unraw_ident(&id);
                     if name == "HashMap" || name == "HashSet" {
@@ -7167,6 +7009,8 @@ pub struct UccdFacade {
             "// SPDX-License-Identifier: GPL-3.0-or-later\npub unsafe fn f() {}\n",
             "// SPDX-License-Identifier: GPL-3.0-or-later\n#[allow(unsafe_code)]\npub fn f() {}\n",
             "// SPDX-License-Identifier: GPL-3.0-or-later\n#[cfg_attr(all(), allow(r#unsafe_code))]\npub fn f() {}\n",
+            "// SPDX-License-Identifier: GPL-3.0-or-later\n#[unsafe(no_mangle)]\npub fn f() {}\n",
+            "// SPDX-License-Identifier: GPL-3.0-or-later\n#[cfg_attr(all(), unsafe(export_name = \"x\"))]\npub fn f() {}\n",
         ] {
             fs::write(&f, case).unwrap();
             let mut violations = Vec::new();
@@ -7176,6 +7020,39 @@ pub struct UccdFacade {
                 "expected unsafe hygiene violation for `{case}`, got: {violations:?}"
             );
         }
+    }
+
+    #[test]
+    fn r8_01_tools_hygiene_scans_attributes_inside_macro_bodies() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let f = root.join("tools/demo/src/macro_attrs.rs");
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+
+        for case in [
+            "// SPDX-License-Identifier: GPL-3.0-or-later\nwrap! { #[allow(clippy::disallowed_types)] pub fn f() {} }\n",
+            "// SPDX-License-Identifier: GPL-3.0-or-later\nwrap! { #[cfg_attr(all(), expect(clippy::all))] pub fn g() {} }\n",
+        ] {
+            fs::write(&f, case).unwrap();
+            let mut violations = Vec::new();
+            check_tools_rs_file(root, &f, false, &mut violations);
+            assert!(
+                violations
+                    .iter()
+                    .any(|v| v.contains("clippy::disallowed_types")),
+                "expected disallowed_types override violation for `{case}`, got: {violations:?}"
+            );
+        }
+
+        let unsafe_macro_case =
+            "// SPDX-License-Identifier: GPL-3.0-or-later\nwrap! { #[allow(unsafe_code)] pub fn h() {} }\n";
+        fs::write(&f, unsafe_macro_case).unwrap();
+        let mut violations = Vec::new();
+        check_tools_rs_file(root, &f, false, &mut violations);
+        assert!(
+            violations.iter().any(|v| v.contains("forbidden `unsafe`")),
+            "expected unsafe_code override violation inside macro, got: {violations:?}"
+        );
     }
 
     #[test]
@@ -7201,5 +7078,64 @@ pub struct UccdFacade {
             "out-of-line #[cfg(test)] facade_tests.rs must be excluded: {report:#?}"
         );
         assert_eq!(report.items_checked, 1);
+    }
+
+    #[test]
+    fn r8_03_uccd_facade_complexity_excludes_sibling_cfg_test_only_files() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let uccd_src = root.join("crates/uccd/src");
+        let core_src = root.join("crates/ucc-daemon-core/src");
+        fs::create_dir_all(&uccd_src).unwrap();
+        fs::create_dir_all(&core_src).unwrap();
+        fs::write(
+            uccd_src.join("lib.rs"),
+            "use ucc_daemon_core::Handle;\npub struct UccdFacade { handle: Handle }\n",
+        )
+        .unwrap();
+        fs::write(
+            core_src.join("lib.rs"),
+            "#[cfg(test)]\nmod tests;\npub type Handle = u32;\n",
+        )
+        .unwrap();
+        fs::write(
+            core_src.join("tests.rs"),
+            "type Handle = std::sync::Mutex<u8>;\n",
+        )
+        .unwrap();
+
+        let report = check_uccd_facade_complexity(root);
+        assert!(
+            report.passed,
+            "sibling crate out-of-line #[cfg(test)] tests.rs must be excluded: {report:#?}"
+        );
+        assert_eq!(report.items_checked, 1);
+    }
+
+    #[test]
+    fn r8_04_uccd_facade_visitor_skips_cfg_test_match_arm() {
+        let src = r#"
+pub struct UccdFacade {
+    handle: u32,
+}
+
+pub fn dispatch(x: u8) {
+    match x {
+        #[cfg(test)]
+        0 => {
+            struct UccdFacade {
+                lock: std::sync::Mutex<u8>,
+            }
+        }
+        _ => {}
+    }
+}
+"#;
+        let violations = check_uccd_facade_struct("crates/uccd/src/lib.rs", src)
+            .expect("production UccdFacade should be detected");
+        assert!(
+            violations.is_empty(),
+            "#[cfg(test)] match arm UccdFacade must be skipped: {violations:?}"
+        );
     }
 }

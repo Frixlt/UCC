@@ -3,6 +3,9 @@
 //! Clean positive and negative invariant tests for `xtask::arch_check`
 //! (`arch-check`, `baseline-check`, and `phase2-check`).
 
+mod common;
+
+use common::repo_root;
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -27,24 +30,16 @@ fn write_file(root: &Path, rel: &str, content: &str) {
     fs::write(&path, content).expect("write fixture file");
 }
 
-fn repo_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-}
-
 #[test]
 fn live_repo_passes_arch_baseline_and_phase2_checks() {
     let root = repo_root();
-    let arch = run_arch_check(root);
+    let arch = run_arch_check(&root);
     assert!(arch.passed, "live arch-check failed: {arch:#?}");
 
-    let baseline = run_baseline_check(root);
+    let baseline = run_baseline_check(&root);
     assert!(baseline.passed, "live baseline-check failed: {baseline:#?}");
 
-    let phase2 = run_phase2_check(root);
+    let phase2 = run_phase2_check(&root);
     assert!(phase2.passed, "live phase2-check failed: {phase2:#?}");
 
     let inv = load_workspace_inventory(&root.join("Cargo.toml")).expect("workspace inventory");
@@ -212,7 +207,7 @@ fn kernel_validation_bounds_accepts_valid_and_rejects_out_of_bounds() {
     );
 
     let dir = TempDir::new().unwrap();
-    assert!(check_kernel_validation_bounds(repo_root()).passed);
+    assert!(check_kernel_validation_bounds(&repo_root()).passed);
     assert!(!check_kernel_validation_bounds(dir.path()).passed);
 }
 

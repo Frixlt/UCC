@@ -1822,6 +1822,51 @@ fn current_git_short_sha_with_env(root: &Path, env_commit: Option<&str>) -> Stri
     "unknown".to_string()
 }
 
+fn rollback_optional_file_if_changed<W>(
+    path: &Path,
+    prev: Option<&[u8]>,
+    file_mode: Option<u32>,
+    write_fn: &mut W,
+    rollback_errors: &mut Vec<String>,
+) where
+    W: FnMut(&Path, &[u8], Option<u32>) -> io::Result<()>,
+{
+    let needs_rollback =
+        match xtask::read_optional_regular_bytes_nofollow(path, xtask::MAX_REGULAR_TEXT_BYTES) {
+            Ok(current) => current.as_deref() != prev,
+            Err(read_err) => {
+                rollback_errors.push(format!(
+                    "rollback inspection of {} failed: {read_err}",
+                    path.display()
+                ));
+                false
+            }
+        };
+    if !needs_rollback {
+        return;
+    }
+    match prev {
+        Some(bytes) => {
+            if let Err(rb_err) = write_fn(path, bytes, file_mode) {
+                rollback_errors.push(format!(
+                    "rollback restore of {} failed: {rb_err}",
+                    path.display()
+                ));
+            }
+        }
+        None => match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(rb_err) if rb_err.kind() == io::ErrorKind::NotFound => {}
+            Err(rb_err) => {
+                rollback_errors.push(format!(
+                    "rollback removal of {} failed: {rb_err}",
+                    path.display()
+                ));
+            }
+        },
+    }
+}
+
 fn write_release_metadata_pair_with<W>(
     manifest_path: &Path,
     manifest_bytes: &[u8],
@@ -1839,41 +1884,13 @@ where
         xtask::read_optional_regular_bytes_nofollow(sbom_path, xtask::MAX_REGULAR_TEXT_BYTES)?;
     if let Err(err) = write_fn(manifest_path, manifest_bytes, file_mode) {
         let mut rollback_errors = Vec::new();
-        let needs_rollback = match xtask::read_optional_regular_bytes_nofollow(
+        rollback_optional_file_if_changed(
             manifest_path,
-            xtask::MAX_REGULAR_TEXT_BYTES,
-        ) {
-            Ok(current) => current != prev_manifest,
-            Err(read_err) => {
-                rollback_errors.push(format!(
-                    "rollback inspection of {} failed: {read_err}",
-                    manifest_path.display()
-                ));
-                false
-            }
-        };
-        if needs_rollback {
-            match prev_manifest.as_deref() {
-                Some(bytes) => {
-                    if let Err(rb_err) = write_fn(manifest_path, bytes, file_mode) {
-                        rollback_errors.push(format!(
-                            "rollback restore of {} failed: {rb_err}",
-                            manifest_path.display()
-                        ));
-                    }
-                }
-                None => match fs::remove_file(manifest_path) {
-                    Ok(()) => {}
-                    Err(rb_err) if rb_err.kind() == io::ErrorKind::NotFound => {}
-                    Err(rb_err) => {
-                        rollback_errors.push(format!(
-                            "rollback removal of {} failed: {rb_err}",
-                            manifest_path.display()
-                        ));
-                    }
-                },
-            }
-        }
+            prev_manifest.as_deref(),
+            file_mode,
+            &mut write_fn,
+            &mut rollback_errors,
+        );
         if rollback_errors.is_empty() {
             return Err(err.into());
         }
@@ -1890,26 +1907,13 @@ where
             (sbom_path, prev_sbom.as_deref()),
             (manifest_path, prev_manifest.as_deref()),
         ] {
-            match prev {
-                Some(bytes) => {
-                    if let Err(rb_err) = write_fn(path, bytes, file_mode) {
-                        rollback_errors.push(format!(
-                            "rollback restore of {} failed: {rb_err}",
-                            path.display()
-                        ));
-                    }
-                }
-                None => match fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(rb_err) if rb_err.kind() == io::ErrorKind::NotFound => {}
-                    Err(rb_err) => {
-                        rollback_errors.push(format!(
-                            "rollback removal of {} failed: {rb_err}",
-                            path.display()
-                        ));
-                    }
-                },
-            }
+            rollback_optional_file_if_changed(
+                path,
+                prev,
+                file_mode,
+                &mut write_fn,
+                &mut rollback_errors,
+            );
         }
         if rollback_errors.is_empty() {
             return Err(err.into());
@@ -2038,21 +2042,6 @@ fn is_executable_file(path: &Path) -> bool {
     })
 }
 
-struct CopyHashReader<R, W> {
-    reader: R,
-    writer: W,
-}
-
-impl<R: io::Read, W: io::Write> io::Read for CopyHashReader<R, W> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.reader.read(buf)?;
-        if n > 0 {
-            self.writer.write_all(&buf[..n])?;
-        }
-        Ok(n)
-    }
-}
-
 fn check_runtime_binaries_present(bins: &Path) -> io::Result<()> {
     for (name, _) in RUNTIME_BINARIES {
         let src = bins.join(bin_filename(name));
@@ -2142,10 +2131,7 @@ fn copy_and_hash_file(src: &Path, dst: &Path) -> io::Result<(u64, String)> {
     };
     xtask::atomic_write_with(dst, mode, |dst_file| {
         let mut dst_writer = io::BufWriter::with_capacity(64 * 1024, dst_file);
-        let (byte_len, digest) = sha256_reader(CopyHashReader {
-            reader: src_file,
-            writer: &mut dst_writer,
-        })?;
+        let (byte_len, digest) = sha256_reader(xtask::TeeReader::new(src_file, &mut dst_writer))?;
         dst_writer.flush()?;
         Ok((byte_len, digest))
     })
@@ -2478,10 +2464,6 @@ fn parse_quoted_string_no_trim(trimmed: &str) -> Result<String, String> {
     Err(format!("Expected quoted string, got: {trimmed}"))
 }
 
-fn parse_quoted_string_strict(raw: &str) -> Result<String, String> {
-    parse_quoted_string_no_trim(raw.trim())
-}
-
 fn parse_shell_quoted_string_strict(raw: &str) -> Result<String, String> {
     if raw.starts_with(|c: char| c.is_ascii_whitespace()) {
         return Err(format!(
@@ -2520,20 +2502,6 @@ fn parse_shell_value_strict(raw: &str) -> Result<String, String> {
     }
 }
 
-fn format_with_preserved_comment(line: &str, code: &str, replacement: String) -> String {
-    let comment_suffix = &line[code.len()..];
-    if comment_suffix.is_empty() {
-        replacement
-    } else {
-        let trailing_ws_len = code.len()
-            - code
-                .trim_end_matches(|c: char| c.is_ascii_whitespace())
-                .len();
-        let ws_before_comment = &code[code.len() - trailing_ws_len..];
-        format!("{replacement}{ws_before_comment}{comment_suffix}")
-    }
-}
-
 fn is_rpm_spec_section_boundary(line: &str) -> bool {
     let trimmed = line.trim_start();
     [
@@ -2559,194 +2527,27 @@ fn is_rpm_spec_section_boundary(line: &str) -> bool {
     })
 }
 
-/// Stateful CMake line comment scanner tracking multiline bracket comments `#[[...]]`
-/// and `#[=[...]=]` as well as ordinary `#` line comments outside double-quoted strings
-/// and bracket arguments.
-struct CmakeLineCommentScanner {
-    bracket_comment_eq: Option<usize>,
-    bracket_arg_eq: Option<usize>,
-    in_dq: bool,
-}
-
-impl CmakeLineCommentScanner {
-    fn new() -> Self {
-        Self {
-            bracket_comment_eq: None,
-            bracket_arg_eq: None,
-            in_dq: false,
+fn for_each_top_level_bash_assignment<F>(content: &str, mut f: F) -> Result<(), String>
+where
+    F: FnMut(usize, &str, usize, usize) -> Result<(), String>,
+{
+    let mut tracker = xtask::release::BashLineTracker::new();
+    for (idx, line) in content.lines().enumerate() {
+        let Some(col_offset) = tracker.top_level_tail_offset_and_advance(line) else {
+            continue;
+        };
+        let code = xtask::release::strip_bash_comment_from(line, col_offset);
+        let remainder = &code[col_offset..];
+        for (seg_start, seg_end) in xtask::release::split_bash_statements(remainder) {
+            let seg = &remainder[seg_start..seg_end];
+            for (tok_start, tok_end) in xtask::release::iter_leading_bash_assignments(seg) {
+                let abs_start = col_offset + seg_start + tok_start;
+                let abs_end = col_offset + seg_start + tok_end;
+                f(idx, &line[abs_start..abs_end], abs_start, abs_end)?;
+            }
         }
     }
-
-    fn find_bracket_close(bytes: &[u8], mut i: usize, eq_count: usize) -> Option<usize> {
-        let len = bytes.len();
-        while i < len {
-            if bytes[i] == b']' {
-                let mut k = i + 1;
-                let mut matched = 0usize;
-                while k < len && matched < eq_count && bytes[k] == b'=' {
-                    matched += 1;
-                    k += 1;
-                }
-                if matched == eq_count && k < len && bytes[k] == b']' {
-                    return Some(k + 1);
-                }
-            }
-            i += 1;
-        }
-        None
-    }
-
-    fn match_bracket_open(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-        let len = bytes.len();
-        if start >= len || bytes[start] != b'[' {
-            return None;
-        }
-        let mut eq_count = 0usize;
-        let mut j = start + 1;
-        while j < len && bytes[j] == b'=' {
-            eq_count += 1;
-            j += 1;
-        }
-        if j < len && bytes[j] == b'[' {
-            Some((eq_count, j + 1))
-        } else {
-            None
-        }
-    }
-
-    /// Returns `(code_start, code_end)` byte offsets of the uncommented code portion of `line`,
-    /// updating multiline bracket comment state across lines.
-    fn code_span(&mut self, line: &str) -> (usize, usize) {
-        let bytes = line.as_bytes();
-        let len = bytes.len();
-        let mut start = 0usize;
-
-        if let Some(eq_count) = self.bracket_comment_eq {
-            if let Some(after_close) = Self::find_bracket_close(bytes, 0, eq_count) {
-                self.bracket_comment_eq = None;
-                start = after_close;
-            } else {
-                return (len, len);
-            }
-        }
-
-        if let Some(eq_count) = self.bracket_arg_eq {
-            if let Some(after_close) = Self::find_bracket_close(bytes, 0, eq_count) {
-                self.bracket_arg_eq = None;
-                start = after_close;
-            } else {
-                return (len, len);
-            }
-        }
-
-        if self.in_dq {
-            let mut j = start;
-            let mut closed_at = None;
-            while j < len {
-                if bytes[j] == b'\\' && j + 1 < len {
-                    j += 2;
-                    continue;
-                }
-                if bytes[j] == b'"' {
-                    self.in_dq = false;
-                    closed_at = Some(j + 1);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(after_close) = closed_at {
-                start = after_close;
-            } else {
-                return (len, len);
-            }
-        }
-
-        // Skip leading whitespace and inline `#[[...]]` / `#[=[...]=]` comments before code.
-        loop {
-            let mut probe = start;
-            while probe < len && (bytes[probe] == b' ' || bytes[probe] == b'\t') {
-                probe += 1;
-            }
-            if probe < len && bytes[probe] == b'#' {
-                if let Some((eq_count, after_open)) = Self::match_bracket_open(bytes, probe + 1) {
-                    if let Some(after_close) = Self::find_bracket_close(bytes, after_open, eq_count)
-                    {
-                        start = after_close;
-                        continue;
-                    } else {
-                        self.bracket_comment_eq = Some(eq_count);
-                        return (len, len);
-                    }
-                }
-                return (start, probe);
-            }
-            break;
-        }
-
-        let mut i = start;
-        let mut code_end: Option<usize> = None;
-        while i < len {
-            if bytes[i] == b'\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            if self.in_dq {
-                if bytes[i] == b'"' {
-                    self.in_dq = false;
-                }
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                self.in_dq = true;
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'[' {
-                if let Some((inner_start, _, next_pos, closed)) =
-                    xtask::try_scan_cmake_bracket_arg(bytes, i)
-                {
-                    if !closed {
-                        self.bracket_arg_eq = Some(inner_start.saturating_sub(i + 2));
-                    }
-                    i = next_pos;
-                    continue;
-                }
-            }
-            if bytes[i] == b'#' {
-                if let Some((eq_count, after_open)) = Self::match_bracket_open(bytes, i + 1) {
-                    if let Some(after_close) = Self::find_bracket_close(bytes, after_open, eq_count)
-                    {
-                        code_end.get_or_insert(i);
-                        i = after_close;
-                        continue;
-                    }
-                    self.bracket_comment_eq = Some(eq_count);
-                    return (start, code_end.unwrap_or(i));
-                }
-                return (start, code_end.unwrap_or(i));
-            }
-            i += 1;
-        }
-        (start, code_end.unwrap_or(len))
-    }
-}
-
-/// Matches a case-insensitive CMake `set(...)` call (e.g. `set(`, `SET(`, `Set(`) and returns
-/// `(set_keyword, inner_args)`.
-fn split_cmake_set_call(trimmed: &str) -> Option<(&str, &str)> {
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 5 || !bytes[..3].eq_ignore_ascii_case(b"set") || !trimmed.ends_with(')') {
-        return None;
-    }
-    let mut i = 3usize;
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b'(' {
-        return None;
-    }
-    Some((&trimmed[..3], &trimmed[i + 1..trimmed.len() - 1]))
+    Ok(())
 }
 
 fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, String> {
@@ -2762,30 +2563,30 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
         ManifestKind::LibUccDbusCMakeLists => {
             let mut base = None;
             let mut pre = None;
-            let mut scanner = CmakeLineCommentScanner::new();
-            for line in content.lines() {
-                let (cs, ce) = scanner.code_span(line);
-                let code = line[cs..ce].trim();
-                if let Some((_, rest)) = split_cmake_set_call(code) {
-                    let inner = rest.trim();
-                    if let Some(val) = inner
-                        .strip_prefix("_ucc_dbus_ver")
-                        .filter(|v| v.starts_with(char::is_whitespace))
-                    {
-                        let parsed = parse_quoted_string_strict(val)?;
-                        if parsed != "${CMAKE_PROJECT_VERSION}" {
-                            base = Some(parsed);
-                        }
-                    } else if let Some(val) = inner
-                        .strip_prefix("_ucc_dbus_prerelease")
-                        .filter(|v| v.starts_with(char::is_whitespace))
-                    {
-                        let parsed = parse_quoted_string_strict(val)?;
-                        if parsed.is_empty() {
-                            pre = None;
-                        } else {
-                            pre = Some(parsed);
-                        }
+            for call in xtask::scan_cmake_set_calls(content) {
+                if call.var_name == "_ucc_dbus_ver" {
+                    if call.arg_count != 2 || !call.value_is_quoted {
+                        return Err(
+                            "Expected quoted string for _ucc_dbus_ver in libucc-dbus/CMakeLists.txt"
+                                .to_string(),
+                        );
+                    }
+                    let parsed = call.value.unwrap_or_default();
+                    if parsed != "${CMAKE_PROJECT_VERSION}" {
+                        base = Some(parsed);
+                    }
+                } else if call.var_name == "_ucc_dbus_prerelease" {
+                    if call.arg_count != 2 || !call.value_is_quoted {
+                        return Err(
+                            "Expected quoted string for _ucc_dbus_prerelease in libucc-dbus/CMakeLists.txt"
+                                .to_string(),
+                        );
+                    }
+                    let parsed = call.value.unwrap_or_default();
+                    if parsed.is_empty() {
+                        pre = None;
+                    } else {
+                        pre = Some(parsed);
                     }
                 }
             }
@@ -2802,19 +2603,14 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             xtask::release::validate_bash_syntax(content, "PKGBUILD")?;
             let mut pkgver = None;
             let mut distver = None;
-            let mut tracker = xtask::release::BashLineTracker::new();
-            for line in content.lines() {
-                if !tracker.is_top_level_statement_and_advance(line) {
-                    continue;
-                }
-                let code = xtask::release::strip_bash_comment(line)
-                    .trim_end_matches(|c: char| c.is_ascii_whitespace());
-                if let Some(rest) = code.strip_prefix("pkgver=") {
+            for_each_top_level_bash_assignment(content, |_, tok, _, _| {
+                if let Some(rest) = tok.strip_prefix("pkgver=") {
                     pkgver = Some(parse_shell_value_strict(rest)?);
-                } else if let Some(rest) = code.strip_prefix("_distver=") {
+                } else if let Some(rest) = tok.strip_prefix("_distver=") {
                     distver = Some(parse_shell_value_strict(rest)?);
                 }
-            }
+                Ok(())
+            })?;
             let pkgver = pkgver.ok_or_else(|| "Missing pkgver= in PKGBUILD".to_string())?;
             if let Some(dv) = distver {
                 let expected_pkgver = format_arch_pkgver(&dv);
@@ -2893,17 +2689,12 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
         ManifestKind::DkmsConf => {
             xtask::release::validate_bash_syntax(content, "dkms.conf")?;
             let mut version = None;
-            let mut tracker = xtask::release::BashLineTracker::new();
-            for line in content.lines() {
-                if !tracker.is_top_level_statement_and_advance(line) {
-                    continue;
-                }
-                let code = xtask::release::strip_bash_comment(line)
-                    .trim_end_matches(|c: char| c.is_ascii_whitespace());
-                if let Some(rest) = code.strip_prefix("PACKAGE_VERSION=") {
+            for_each_top_level_bash_assignment(content, |_, tok, _, _| {
+                if let Some(rest) = tok.strip_prefix("PACKAGE_VERSION=") {
                     version = Some(parse_shell_quoted_string_strict(rest)?);
                 }
-            }
+                Ok(())
+            })?;
             version
                 .ok_or_else(|| "Missing PACKAGE_VERSION= in kernel/uwcc-rs/dkms.conf".to_string())
         }
@@ -2911,19 +2702,14 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             xtask::release::validate_bash_syntax(content, "kernel PKGBUILD")?;
             let mut pkgver = None;
             let mut dkms_ver = None;
-            let mut tracker = xtask::release::BashLineTracker::new();
-            for line in content.lines() {
-                if !tracker.is_top_level_statement_and_advance(line) {
-                    continue;
-                }
-                let code = xtask::release::strip_bash_comment(line)
-                    .trim_end_matches(|c: char| c.is_ascii_whitespace());
-                if let Some(rest) = code.strip_prefix("pkgver=") {
+            for_each_top_level_bash_assignment(content, |_, tok, _, _| {
+                if let Some(rest) = tok.strip_prefix("pkgver=") {
                     pkgver = Some(parse_shell_value_strict(rest)?);
-                } else if let Some(rest) = code.strip_prefix("_dkms_ver=") {
+                } else if let Some(rest) = tok.strip_prefix("_dkms_ver=") {
                     dkms_ver = Some(parse_shell_value_strict(rest)?);
                 }
-            }
+                Ok(())
+            })?;
             let pkgver = pkgver.ok_or_else(|| {
                 "Missing pkgver= in kernel/uwcc-rs/packaging/arch/PKGBUILD".to_string()
             })?;
@@ -3111,6 +2897,11 @@ fn find_nix_version_value_span(content: &str) -> Result<Option<(usize, usize)>, 
                         let mut k = val_start;
                         while k < len {
                             if bytes[k] == b'\\' {
+                                if k + 1 < len && matches!(bytes[k + 1], b'\n' | b'\r') {
+                                    return Err(
+                                        "Unterminated version string in package.nix".to_string()
+                                    );
+                                }
                                 k = (k + 2).min(len);
                                 continue;
                             }
@@ -3178,10 +2969,7 @@ fn rewrite_manifest_version(
                 format!("set( UCC_PRERELEASE \"{pre_str}\" )"),
             ));
         } else if !pre_str.is_empty() {
-            let line_end = content[info.project_close_paren..]
-                .find('\n')
-                .map(|rel| info.project_close_paren + rel)
-                .unwrap_or(content.len());
+            let line_end = xtask::cmake_stmt_insert_pos_after(content, info.project_close_paren);
             edits.push((
                 line_end,
                 line_end,
@@ -3192,6 +2980,74 @@ fn rewrite_manifest_version(
         let mut out = content.to_string();
         for (start, end, replacement) in edits {
             out.replace_range(start..end, &replacement);
+        }
+        let reparsed = parse_manifest_version(kind, &out)?;
+        if reparsed != new_version {
+            return Err(format!(
+                "Post-rewrite verification failed for CMakeLists.txt: expected {new_version}, parsed {reparsed}"
+            ));
+        }
+        return Ok(out);
+    }
+    if matches!(kind, ManifestKind::LibUccDbusCMakeLists) {
+        let (base, pre) = split_semver_prerelease(new_version);
+        let pre_str = pre.unwrap_or("");
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut base_insert_after: Option<usize> = None;
+        let mut replaced_pre = false;
+        for call in xtask::scan_cmake_set_calls(content) {
+            if call.var_name == "_ucc_dbus_ver" {
+                if call.arg_count != 2 || !call.value_is_quoted {
+                    return Err(
+                        "Expected quoted string for _ucc_dbus_ver in libucc-dbus/CMakeLists.txt"
+                            .to_string(),
+                    );
+                }
+                if call.value.as_deref() != Some("${CMAKE_PROJECT_VERSION}") {
+                    edits.push((
+                        call.stmt_span.0,
+                        call.stmt_span.1,
+                        format!("{}( _ucc_dbus_ver \"{base}\" )", call.keyword),
+                    ));
+                    base_insert_after = Some(call.insert_after_pos);
+                }
+            } else if call.var_name == "_ucc_dbus_prerelease" {
+                if call.arg_count != 2 || !call.value_is_quoted {
+                    return Err(
+                        "Expected quoted string for _ucc_dbus_prerelease in libucc-dbus/CMakeLists.txt"
+                            .to_string(),
+                    );
+                }
+                edits.push((
+                    call.stmt_span.0,
+                    call.stmt_span.1,
+                    format!("{}( _ucc_dbus_prerelease \"{pre_str}\" )", call.keyword),
+                ));
+                replaced_pre = true;
+            }
+        }
+        let Some(insert_pos) = base_insert_after else {
+            return Err(
+                "Could not update fallback _ucc_dbus_ver in libucc-dbus/CMakeLists.txt".to_string(),
+            );
+        };
+        if !replaced_pre && !pre_str.is_empty() {
+            edits.push((
+                insert_pos,
+                insert_pos,
+                format!("\n  set( _ucc_dbus_prerelease \"{pre_str}\" )"),
+            ));
+        }
+        edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut out = content.to_string();
+        for (start, end, replacement) in edits {
+            out.replace_range(start..end, &replacement);
+        }
+        let reparsed = parse_manifest_version(kind, &out)?;
+        if reparsed != new_version {
+            return Err(format!(
+                "Post-rewrite verification failed for libucc-dbus/CMakeLists.txt: expected {new_version}, parsed {reparsed}"
+            ));
         }
         return Ok(out);
     }
@@ -3211,70 +3067,7 @@ fn rewrite_manifest_version(
     match kind {
         ManifestKind::CargoToml => unreachable!(),
         ManifestKind::CMakeLists => unreachable!(),
-        ManifestKind::LibUccDbusCMakeLists => {
-            let (base, pre) = split_semver_prerelease(new_version);
-            let pre_str = pre.unwrap_or("");
-            let mut replaced_base = None;
-            let mut replaced_pre = false;
-            let mut scanner = CmakeLineCommentScanner::new();
-            for (idx, line) in lines.iter_mut().enumerate() {
-                let orig = line.clone();
-                let (cs, ce) = scanner.code_span(&orig);
-                let prefix = &orig[..cs];
-                let code = &orig[cs..ce];
-                let trimmed = code.trim();
-                if let Some((set_kw, rest)) = split_cmake_set_call(trimmed) {
-                    let inner = rest.trim();
-                    if let Some(val) = inner
-                        .strip_prefix("_ucc_dbus_ver")
-                        .filter(|v| v.starts_with(char::is_whitespace))
-                    {
-                        let parsed = parse_quoted_string_strict(val)?;
-                        if parsed != "${CMAKE_PROJECT_VERSION}" {
-                            let leading_ws = &code[..code.len() - code.trim_start().len()];
-                            *line = format!(
-                                "{prefix}{}",
-                                format_with_preserved_comment(
-                                    &orig[cs..],
-                                    code,
-                                    format!("{leading_ws}{set_kw}( _ucc_dbus_ver \"{base}\" )"),
-                                )
-                            );
-                            replaced_base = Some(idx);
-                        }
-                    } else if let Some(val) = inner
-                        .strip_prefix("_ucc_dbus_prerelease")
-                        .filter(|v| v.starts_with(char::is_whitespace))
-                    {
-                        let _ = parse_quoted_string_strict(val)?;
-                        let leading_ws = &code[..code.len() - code.trim_start().len()];
-                        *line = format!(
-                            "{prefix}{}",
-                            format_with_preserved_comment(
-                                &orig[cs..],
-                                code,
-                                format!(
-                                    "{leading_ws}{set_kw}( _ucc_dbus_prerelease \"{pre_str}\" )"
-                                ),
-                            )
-                        );
-                        replaced_pre = true;
-                    }
-                }
-            }
-            let Some(base_idx) = replaced_base else {
-                return Err(
-                    "Could not update fallback _ucc_dbus_ver in libucc-dbus/CMakeLists.txt"
-                        .to_string(),
-                );
-            };
-            if !replaced_pre && !pre_str.is_empty() {
-                lines.insert(
-                    base_idx + 1,
-                    format!("  set( _ucc_dbus_prerelease \"{pre_str}\" )"),
-                );
-            }
-        }
+        ManifestKind::LibUccDbusCMakeLists => unreachable!(),
         ManifestKind::Pkgbuild => {
             xtask::release::validate_bash_syntax(content, "PKGBUILD")?;
             let version_changed = parse_manifest_version(ManifestKind::Pkgbuild, content)
@@ -3283,33 +3076,31 @@ fn rewrite_manifest_version(
             let arch_ver = format_arch_pkgver(new_version);
             let mut found_ver_idx = None;
             let mut found_distver = false;
-            let mut tracker = xtask::release::BashLineTracker::new();
-            for (idx, line) in lines.iter_mut().enumerate() {
-                let orig = line.clone();
-                if !tracker.is_top_level_statement_and_advance(&orig) {
-                    continue;
-                }
-                let code = xtask::release::strip_bash_comment(&orig);
-                let trimmed = code.trim_end_matches(|c: char| c.is_ascii_whitespace());
-                if let Some(rest) = trimmed.strip_prefix("pkgver=") {
+            let mut per_line_edits: Vec<(usize, usize, usize, String)> = Vec::new();
+            for_each_top_level_bash_assignment(content, |idx, tok, abs_start, abs_end| {
+                if let Some(rest) = tok.strip_prefix("pkgver=") {
                     let _ = parse_shell_value_strict(rest)?;
-                    *line =
-                        format_with_preserved_comment(&orig, code, format!("pkgver={arch_ver}"));
+                    per_line_edits.push((idx, abs_start, abs_end, format!("pkgver={arch_ver}")));
                     found_ver_idx = Some(idx);
-                } else if let Some(rest) = trimmed.strip_prefix("_distver=") {
+                } else if let Some(rest) = tok.strip_prefix("_distver=") {
                     let _ = parse_shell_value_strict(rest)?;
-                    *line = format_with_preserved_comment(
-                        &orig,
-                        code,
+                    per_line_edits.push((
+                        idx,
+                        abs_start,
+                        abs_end,
                         format!("_distver={new_version}"),
-                    );
+                    ));
                     found_distver = true;
-                } else if let Some(rest) = trimmed.strip_prefix("pkgrel=") {
+                } else if let Some(rest) = tok.strip_prefix("pkgrel=") {
                     let _ = parse_shell_value_strict(rest)?;
                     if version_changed {
-                        *line = format_with_preserved_comment(&orig, code, "pkgrel=1".to_string());
+                        per_line_edits.push((idx, abs_start, abs_end, "pkgrel=1".to_string()));
                     }
                 }
+                Ok(())
+            })?;
+            for (idx, start, end, repl) in per_line_edits.into_iter().rev() {
+                lines[idx].replace_range(start..end, &repl);
             }
             let Some(ver_idx) = found_ver_idx else {
                 return Err("Could not update pkgver= in PKGBUILD".to_string());
@@ -3386,23 +3177,22 @@ fn rewrite_manifest_version(
         ManifestKind::DkmsConf => {
             xtask::release::validate_bash_syntax(content, "dkms.conf")?;
             let mut found = false;
-            let mut tracker = xtask::release::BashLineTracker::new();
-            for line in &mut lines {
-                let orig = line.clone();
-                if !tracker.is_top_level_statement_and_advance(&orig) {
-                    continue;
-                }
-                let code = xtask::release::strip_bash_comment(&orig);
-                let trimmed = code.trim_end_matches(|c: char| c.is_ascii_whitespace());
-                if let Some(rest) = trimmed.strip_prefix("PACKAGE_VERSION=") {
+            let mut per_line_edits: Vec<(usize, usize, usize, String)> = Vec::new();
+            for_each_top_level_bash_assignment(content, |idx, tok, abs_start, abs_end| {
+                if let Some(rest) = tok.strip_prefix("PACKAGE_VERSION=") {
                     let _ = parse_shell_quoted_string_strict(rest)?;
-                    *line = format_with_preserved_comment(
-                        &orig,
-                        code,
+                    per_line_edits.push((
+                        idx,
+                        abs_start,
+                        abs_end,
                         format!("PACKAGE_VERSION=\"{new_version}\""),
-                    );
+                    ));
                     found = true;
                 }
+                Ok(())
+            })?;
+            for (idx, start, end, repl) in per_line_edits.into_iter().rev() {
+                lines[idx].replace_range(start..end, &repl);
             }
             if !found {
                 return Err("Could not update PACKAGE_VERSION in dkms.conf".to_string());
@@ -3416,33 +3206,31 @@ fn rewrite_manifest_version(
             let arch_ver = format_arch_pkgver(new_version);
             let mut found_ver_idx = None;
             let mut found_dkms_ver = false;
-            let mut tracker = xtask::release::BashLineTracker::new();
-            for (idx, line) in lines.iter_mut().enumerate() {
-                let orig = line.clone();
-                if !tracker.is_top_level_statement_and_advance(&orig) {
-                    continue;
-                }
-                let code = xtask::release::strip_bash_comment(&orig);
-                let trimmed = code.trim_end_matches(|c: char| c.is_ascii_whitespace());
-                if let Some(rest) = trimmed.strip_prefix("pkgver=") {
+            let mut per_line_edits: Vec<(usize, usize, usize, String)> = Vec::new();
+            for_each_top_level_bash_assignment(content, |idx, tok, abs_start, abs_end| {
+                if let Some(rest) = tok.strip_prefix("pkgver=") {
                     let _ = parse_shell_value_strict(rest)?;
-                    *line =
-                        format_with_preserved_comment(&orig, code, format!("pkgver={arch_ver}"));
+                    per_line_edits.push((idx, abs_start, abs_end, format!("pkgver={arch_ver}")));
                     found_ver_idx = Some(idx);
-                } else if let Some(rest) = trimmed.strip_prefix("_dkms_ver=") {
+                } else if let Some(rest) = tok.strip_prefix("_dkms_ver=") {
                     let _ = parse_shell_value_strict(rest)?;
-                    *line = format_with_preserved_comment(
-                        &orig,
-                        code,
+                    per_line_edits.push((
+                        idx,
+                        abs_start,
+                        abs_end,
                         format!("_dkms_ver={new_version}"),
-                    );
+                    ));
                     found_dkms_ver = true;
-                } else if let Some(rest) = trimmed.strip_prefix("pkgrel=") {
+                } else if let Some(rest) = tok.strip_prefix("pkgrel=") {
                     let _ = parse_shell_value_strict(rest)?;
                     if version_changed {
-                        *line = format_with_preserved_comment(&orig, code, "pkgrel=1".to_string());
+                        per_line_edits.push((idx, abs_start, abs_end, "pkgrel=1".to_string()));
                     }
                 }
+                Ok(())
+            })?;
+            for (idx, start, end, repl) in per_line_edits.into_iter().rev() {
+                lines[idx].replace_range(start..end, &repl);
             }
             let Some(ver_idx) = found_ver_idx else {
                 return Err("Could not update pkgver= in kernel PKGBUILD".to_string());
@@ -5411,7 +5199,8 @@ mod tests {
             "}\n",
             "PACKAGE_VERSION=\"1.2.0\" # effective\n",
         );
-        // Shell/DKMS semantics: indented conditional and function body ignored; last top-level wins.
+        // Shell/DKMS semantics: function body ignored; indented top-level assignments are updated
+        // in place with leading whitespace preserved; last top-level assignment wins.
         assert_eq!(
             parse_manifest_version(ManifestKind::DkmsConf, dkms).unwrap(),
             "1.2.0"
@@ -5431,8 +5220,8 @@ mod tests {
             "last top-level PACKAGE_VERSION must be updated:\n{rewritten}"
         );
         assert!(
-            rewritten.contains("  PACKAGE_VERSION=\"0.0.1\"\n"),
-            "indented line must be preserved with its leading whitespace:\n{rewritten}"
+            rewritten.contains("  PACKAGE_VERSION=\"1.3.0\"\n"),
+            "indented assignment must be updated while preserving its leading whitespace:\n{rewritten}"
         );
         assert!(
             rewritten.contains("function helper {\nPACKAGE_VERSION=\"0.0.2\"\n}\n"),
@@ -5749,7 +5538,7 @@ mod tests {
         assert!(!manifest_path.exists());
         assert!(!sbom_path.exists());
 
-        // Case 3: rollback itself fails -> returned error collects rollback errors.
+        // Case 3: both files mutated before sbom failure and rollback itself fails -> collects both rollback errors.
         fs::write(&manifest_path, b"prev-m").unwrap();
         fs::write(&sbom_path, b"prev-s").unwrap();
         let mut attempts3 = 0usize;
@@ -5765,6 +5554,7 @@ mod tests {
                     return xtask::atomic_write_bytes(path, bytes, mode);
                 }
                 if attempts3 == 2 {
+                    xtask::atomic_write_bytes(path, bytes, mode)?;
                     return Err(io::Error::other("primary sbom write failed"));
                 }
                 Err(io::Error::other(format!(
@@ -5866,6 +5656,40 @@ mod tests {
         );
         assert!(msg6.contains("rollback errors:"), "unexpected: {msg6}");
         assert!(msg6.contains("RELEASE_MANIFEST.json"), "unexpected: {msg6}");
+
+        // Case 7 (R6-02): pre-rename failure on sbom_path leaves untouched SBOM.json unrewritten
+        // during rollback and only rolls back RELEASE_MANIFEST.json.
+        fs::write(&manifest_path, b"prev-m-pre").unwrap();
+        fs::write(&sbom_path, b"prev-s-pre").unwrap();
+        let mut attempts7 = 0usize;
+        let mut rollback_paths: Vec<PathBuf> = Vec::new();
+        let err7 = write_release_metadata_pair_with(
+            &manifest_path,
+            b"new-m-pre",
+            &sbom_path,
+            b"new-s-pre",
+            None,
+            |path, bytes, mode| {
+                attempts7 += 1;
+                if attempts7 == 1 {
+                    return xtask::atomic_write_bytes(path, bytes, mode);
+                }
+                if attempts7 == 2 {
+                    return Err(io::Error::other("pre-rename sbom failure"));
+                }
+                rollback_paths.push(path.to_path_buf());
+                xtask::atomic_write_bytes(path, bytes, mode)
+            },
+        )
+        .unwrap_err();
+        assert!(err7.to_string().contains("pre-rename sbom failure"));
+        assert_eq!(
+            rollback_paths,
+            vec![manifest_path.clone()],
+            "untouched SBOM.json must not be rewritten during rollback"
+        );
+        assert_eq!(fs::read(&manifest_path).unwrap(), b"prev-m-pre");
+        assert_eq!(fs::read(&sbom_path).unwrap(), b"prev-s-pre");
     }
 
     #[test]
@@ -5965,5 +5789,118 @@ mod tests {
         assert!(rewritten
             .contains("set( _ucc_dbus_ver \"2.1.0\" ) #[[ inline ]] #[[ trailing multiline\n"));
         assert!(rewritten.contains("set( _ucc_dbus_prerelease \"rc.1\" )\n"));
+    }
+
+    #[test]
+    fn r10_02_bash_manifests_support_leading_spaces_semicolons_and_multiline_quote_tails() {
+        let pkgbuild = concat!(
+            "pkgname=ucc; pkgver=1.2.0; pkgrel=4 # inline\n",
+            "msg='line1\n",
+            "line2'; _distver=1.2.0\n",
+            "echo 'a\n",
+            "b' pkgver=9.9.9\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, pkgbuild).unwrap(),
+            "1.2.0"
+        );
+        let rewritten =
+            rewrite_manifest_version(ManifestKind::Pkgbuild, pkgbuild, "1.3.0-rc.1").unwrap();
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, &rewritten).unwrap(),
+            "1.3.0-rc.1"
+        );
+        assert!(rewritten.contains("pkgname=ucc; pkgver=1.3.0rc1; pkgrel=1 # inline\n"));
+        assert!(rewritten.contains("line2'; _distver=1.3.0-rc.1\n"));
+        assert!(rewritten.contains("b' pkgver=9.9.9\n"));
+
+        let dkms = "  PACKAGE_NAME=\"uwcc-rs\"; PACKAGE_VERSION=\"1.2.0\" # keep\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::DkmsConf, dkms).unwrap(),
+            "1.2.0"
+        );
+        let dkms_out = rewrite_manifest_version(ManifestKind::DkmsConf, dkms, "1.4.0").unwrap();
+        assert_eq!(
+            dkms_out,
+            "  PACKAGE_NAME=\"uwcc-rs\"; PACKAGE_VERSION=\"1.4.0\" # keep\n"
+        );
+
+        let kernel_pk = concat!(
+            "  pkgver=1.2.0; pkgrel=2\n",
+            "note='a\n",
+            "b'; _dkms_ver=1.2.0\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::KernelPkgbuild, kernel_pk).unwrap(),
+            "1.2.0"
+        );
+        let kernel_out =
+            rewrite_manifest_version(ManifestKind::KernelPkgbuild, kernel_pk, "1.5.0-beta.1")
+                .unwrap();
+        assert_eq!(
+            parse_manifest_version(ManifestKind::KernelPkgbuild, &kernel_out).unwrap(),
+            "1.5.0-beta.1"
+        );
+        assert!(kernel_out.contains("  pkgver=1.5.0beta1; pkgrel=1\n"));
+        assert!(kernel_out.contains("b'; _dkms_ver=1.5.0-beta.1\n"));
+    }
+
+    #[test]
+    fn r6_01_r10_05_cmake_multiline_set_and_trailing_bracket_comment_prerelease_insert() {
+        // Multiline set(...) + trailing multiline bracket comment when inserting _ucc_dbus_prerelease.
+        let libucc = concat!(
+            "set(\n",
+            "  _ucc_dbus_ver\n",
+            "  \"1.2.1\"\n",
+            ") #[[ trailing\n",
+            "  multiline comment\n",
+            "]]\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::LibUccDbusCMakeLists, libucc).unwrap(),
+            "1.2.1"
+        );
+        let libucc_out =
+            rewrite_manifest_version(ManifestKind::LibUccDbusCMakeLists, libucc, "1.3.0-rc.1")
+                .unwrap();
+        assert_eq!(
+            parse_manifest_version(ManifestKind::LibUccDbusCMakeLists, &libucc_out).unwrap(),
+            "1.3.0-rc.1"
+        );
+        assert!(
+            libucc_out.contains("]]\n  set( _ucc_dbus_prerelease \"rc.1\" )\n"),
+            "prerelease must be inserted after trailing bracket comment, got:\n{libucc_out}"
+        );
+
+        // Root CMakeLists.txt: trailing multiline bracket comment after project(...) closing `)`.
+        let root_cmake = concat!(
+            "cmake_minimum_required(VERSION 3.24)\n",
+            "project(ucc VERSION 1.2.1) #[[ trailing\n",
+            "  project comment\n",
+            "]]\n",
+        );
+        let root_out =
+            rewrite_manifest_version(ManifestKind::CMakeLists, root_cmake, "1.3.0-rc.1").unwrap();
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CMakeLists, &root_out).unwrap(),
+            "1.3.0-rc.1"
+        );
+        assert!(
+            root_out.contains("]]\nset( UCC_PRERELEASE \"rc.1\" )\n"),
+            "UCC_PRERELEASE must be inserted after trailing bracket comment, got:\n{root_out}"
+        );
+    }
+
+    #[test]
+    fn r6_03_nix_version_rejects_backslash_escaped_newline() {
+        let nix_lf = "{ lib, version ? \"1.2.0\\\n1.2.1\" }: {}\n";
+        let err_lf = find_nix_version_value_span(nix_lf)
+            .expect_err("backslash-LF inside package.nix version string must error");
+        assert_eq!(err_lf, "Unterminated version string in package.nix");
+
+        let nix_crlf = "{ lib, version ? \"1.2.0\\\r\n1.2.1\" }: {}\n";
+        let err_crlf = find_nix_version_value_span(nix_crlf)
+            .expect_err("backslash-CRLF inside package.nix version string must error");
+        assert_eq!(err_crlf, "Unterminated version string in package.nix");
     }
 }

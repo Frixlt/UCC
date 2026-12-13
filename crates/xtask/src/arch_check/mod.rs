@@ -29,8 +29,12 @@ pub use phase2::{
     validate_kernel_validation_content, KernelSafetyBounds,
 };
 pub use rust_ast::check_no_hardcoded_o_nofollow_octal;
+#[allow(unused_imports)]
 pub(crate) use rust_ast::{
-    collect_cfg_test_only_files, normalize_lexical_path, preprocess_rust_source,
+    collect_cfg_test_only_files, compute_line_starts, expr_attrs, expr_is_cfg_test,
+    has_cfg_test_attr, impl_item_attrs, item_attrs, meta_is_cfg_test, normalize_lexical_path,
+    path_is_unraw_ident, preprocess_rust_source, span_bytes, stmt_is_cfg_test,
+    token_stream_byte_range, trait_item_attrs, unraw_ident,
 };
 pub use safety_contract::{
     check_safety_contract_citations, check_safety_contract_isolation,

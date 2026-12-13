@@ -287,6 +287,19 @@ fn check_trusted_root_dir_meta(path: &Path, uid: u32, mode: u32) -> Result<(), S
     Ok(())
 }
 
+#[cfg(any(unix, test))]
+fn check_private_root_dir_meta(path: &Path, uid: u32, mode: u32) -> Result<(), String> {
+    check_trusted_root_dir_meta(path, uid, mode)?;
+    let perms = mode & 0o777;
+    if (perms & 0o077) != 0 {
+        return Err(format!(
+            "Refusing non-private root-owned directory {} (uid={uid}, mode={perms:04o}; expected mode without group/other bits)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_dst_dir_not_symlink(dst: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dst) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(format!(
@@ -381,21 +394,6 @@ fn file_sha256(path: &Path) -> Result<String, String> {
     let (_, digest) =
         sha256_reader(file).map_err(|e| format!("Failed to hash {}: {e}", path.display()))?;
     Ok(digest)
-}
-
-struct TeeReader<R, W> {
-    reader: R,
-    writer: W,
-}
-
-impl<R: io::Read, W: io::Write> io::Read for TeeReader<R, W> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.reader.read(buf)?;
-        if n > 0 {
-            self.writer.write_all(&buf[..n])?;
-        }
-        Ok(n)
-    }
 }
 
 fn create_private_dir(path: &Path, ctx: &str) -> Result<(), String> {
@@ -576,11 +574,53 @@ fn ensure_deployments_root(root: &Path, deployments_root: &Path) -> Result<(), S
                 canonical_deployments.display()
             )
         })?;
+        let deployments_mode = deployments_meta.permissions().mode();
         check_trusted_root_dir_meta(
             &canonical_deployments,
             deployments_meta.uid(),
-            deployments_meta.permissions().mode(),
+            deployments_mode,
         )?;
+        if (deployments_mode & 0o077) != 0 {
+            set_path_mode(&canonical_deployments, 0o700)?;
+            let tightened_meta = fs::symlink_metadata(&canonical_deployments).map_err(|e| {
+                format!(
+                    "Failed inspecting deployments directory {}: {e}",
+                    canonical_deployments.display()
+                )
+            })?;
+            check_private_root_dir_meta(
+                &canonical_deployments,
+                tightened_meta.uid(),
+                tightened_meta.permissions().mode(),
+            )?;
+        }
+    }
+
+    #[cfg(unix)]
+    if !is_real_root {
+        use std::os::unix::fs::PermissionsExt;
+        let deployments_meta = fs::symlink_metadata(deployments_root).map_err(|e| {
+            format!(
+                "Failed inspecting deployments directory {}: {e}",
+                deployments_root.display()
+            )
+        })?;
+        if (deployments_meta.permissions().mode() & 0o077) != 0 {
+            set_path_mode(deployments_root, 0o700)?;
+            let tightened_meta = fs::symlink_metadata(deployments_root).map_err(|e| {
+                format!(
+                    "Failed inspecting deployments directory {}: {e}",
+                    deployments_root.display()
+                )
+            })?;
+            let perms = tightened_meta.permissions().mode() & 0o777;
+            if (perms & 0o077) != 0 {
+                return Err(format!(
+                    "Refusing non-private deployments directory {} (mode={perms:04o}; expected mode without group/other bits)",
+                    deployments_root.display()
+                ));
+            }
+        }
     }
 
     Ok(())
@@ -628,67 +668,62 @@ fn create_unique_temp_dir(path: &Path) -> Result<PathBuf, String> {
     create_unique_temp_dir_with(path, crate::unique_temp_path)
 }
 
-struct DeploymentLockGuard(fs::File);
+struct DirLockGuard(fs::File);
 
-impl Drop for DeploymentLockGuard {
+impl Drop for DirLockGuard {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
 }
 
 /// Acquires an exclusive non-blocking inter-process `flock(LOCK_EX | LOCK_NB)` guard
-/// scoped to `deployments_root` so concurrent `install()` / `rollback()` operations cannot
-/// race or roll back another process's live installation.
-fn acquire_deployment_lock(deployments_root: &Path) -> Result<DeploymentLockGuard, String> {
+/// scoped to `dir` so concurrent operations cannot race.
+fn acquire_dir_lock(dir: &Path, label: &str) -> Result<DirLockGuard, String> {
     #[cfg(unix)]
     let (lock_path, file) = {
         use std::os::unix::fs::OpenOptionsExt;
         let mut opts = fs::OpenOptions::new();
         opts.read(true)
             .custom_flags(o_nofollow_flag() | o_nonblock_flag());
-        let dir = opts.open(deployments_root).map_err(|e| {
+        let dir_file = opts.open(dir).map_err(|e| {
             format!(
-                "Failed opening deployments directory {} for locking: {e}",
-                deployments_root.display()
+                "Failed opening {label} directory {} for locking: {e}",
+                dir.display()
             )
         })?;
-        let meta = dir.metadata().map_err(|e| {
+        let meta = dir_file.metadata().map_err(|e| {
             format!(
-                "Failed inspecting deployments directory {} for locking: {e}",
-                deployments_root.display()
+                "Failed inspecting {label} directory {} for locking: {e}",
+                dir.display()
             )
         })?;
         if !meta.is_dir() {
             return Err(format!(
-                "Deployments lock target is not a directory: {}",
-                deployments_root.display()
+                "{label} lock target is not a directory: {}",
+                dir.display()
             ));
         }
-        (deployments_root.to_path_buf(), dir)
+        (dir.to_path_buf(), dir_file)
     };
     #[cfg(not(unix))]
     let (lock_path, file) = {
-        let lock_path = deployments_root
-            .parent()
-            .unwrap_or(deployments_root)
-            .join(".ucc-deploy.lock");
+        let lock_file_name = format!(
+            ".ucc-{}.lock",
+            label.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+        );
+        let lock_path = dir.parent().unwrap_or(dir).join(lock_file_name);
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .open(&lock_path)
-            .map_err(|e| {
-                format!(
-                    "Failed opening deployment lock {}: {e}",
-                    lock_path.display()
-                )
-            })?;
+            .map_err(|e| format!("Failed opening {label} lock {}: {e}", lock_path.display()))?;
         (lock_path, file)
     };
     match file.try_lock() {
-        Ok(()) => Ok(DeploymentLockGuard(file)),
+        Ok(()) => Ok(DirLockGuard(file)),
         Err(fs::TryLockError::WouldBlock) => Err(format!(
-            "Another UCC deployment operation is already in progress (lock held: {})",
+            "Another UCC {label} operation is already in progress (lock held: {})",
             lock_path.display()
         )),
         Err(fs::TryLockError::Error(e)) => Err(format!(
@@ -709,10 +744,7 @@ fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
 fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<String, String> {
     let (src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
     crate::atomic_write_with(dst, Some(0o600), |dst_file| {
-        let tee = TeeReader {
-            reader: src_file,
-            writer: dst_file,
-        };
+        let tee = crate::TeeReader::new(src_file, dst_file);
         sha256_reader(tee).map(|(_, d)| d)
     })
     .map_err(|e| format!("Failed copying {} to {}: {e}", src.display(), dst.display()))
@@ -979,12 +1011,29 @@ fn find_xml_tag_end(xml: &str, tag_start: usize) -> Option<usize> {
     None
 }
 
+/// Matches an XML 1.0 closing tag `</{tag_name}{S?}>` starting at `xml[start..]`,
+/// returning the byte offset immediately after `>` on match.
+fn match_xml_close_tag(xml: &str, start: usize, tag_name: &str) -> Option<usize> {
+    let rest = xml.get(start..)?;
+    let after_prefix = rest.strip_prefix("</")?.strip_prefix(tag_name)?;
+    let bytes = after_prefix.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'>') {
+        Some(start + 2 + tag_name.len() + i + 1)
+    } else {
+        None
+    }
+}
+
 fn find_close_tag_skipping_special(
     xml: &str,
     start: usize,
-    close_tag: &str,
+    tag_name: &str,
     path: &Path,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<(usize, usize)>, String> {
     let mut pos = start;
     while let Some(rel) = xml[pos..].find('<') {
         let lt = pos + rel;
@@ -998,8 +1047,8 @@ fn find_close_tag_skipping_special(
                 .find("-->")
                 .ok_or_else(|| format!("Unterminated XML comment in {}", path.display()))?;
             pos = lt + 4 + end + 3;
-        } else if xml[lt..].starts_with(close_tag) {
-            return Ok(Some(lt));
+        } else if let Some(close_end) = match_xml_close_tag(xml, lt, tag_name) {
+            return Ok(Some((lt, close_end)));
         } else {
             pos = lt + 1;
         }
@@ -1039,15 +1088,15 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
             pos = tag_start + 4 + end + 3;
             continue;
         }
-        if xml[tag_start..].starts_with("</testsuites>") {
+        if let Some(close_end) = match_xml_close_tag(&xml, tag_start, "testsuites") {
             if open_testsuites == 0 {
                 return Err(format!("Unexpected </testsuites> in {}", path.display()));
             }
             open_testsuites -= 1;
-            pos = tag_start + "</testsuites>".len();
+            pos = close_end;
             continue;
         }
-        if xml[tag_start..].starts_with("</testsuite>") {
+        if let Some(close_end) = match_xml_close_tag(&xml, tag_start, "testsuite") {
             let Some((declared, observed)) = suite_stack.pop() else {
                 return Err(format!("Unexpected </testsuite> in {}", path.display()));
             };
@@ -1060,7 +1109,7 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
             if let Some(parent) = suite_stack.last_mut() {
                 parent.1 = parent.1.saturating_add(observed);
             }
-            pos = tag_start + "</testsuite>".len();
+            pos = close_end;
             continue;
         }
         if xml[tag_start..].starts_with("<testsuites") {
@@ -1132,8 +1181,8 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
         if self_closing {
             pos = open_end + 1;
         } else {
-            let close_start =
-                find_close_tag_skipping_special(&xml, open_end + 1, "</testcase>", path)?
+            let (close_start, close_end) =
+                find_close_tag_skipping_special(&xml, open_end + 1, "testcase", path)?
                     .ok_or_else(|| format!("Missing </testcase> in {}", path.display()))?;
             let body = &xml[open_end + 1..close_start];
             if has_child_tag(body, "failure") || has_child_tag(body, "error") {
@@ -1142,7 +1191,7 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
                     cur_suite.1 = cur_suite.1.saturating_add(1);
                 }
             }
-            pos = close_start + "</testcase>".len();
+            pos = close_end;
         }
     }
 
@@ -1214,6 +1263,39 @@ fn has_child_tag(body: &str, tag: &str) -> bool {
     false
 }
 
+fn decode_xml_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(tail) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
     let bytes = tag.as_bytes();
     let len = bytes.len();
@@ -1276,7 +1358,7 @@ fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
                 let val_end = i;
                 i += 1;
                 if key == attr {
-                    return Some(tag[val_start..val_end].to_string());
+                    return Some(decode_xml_entities(&tag[val_start..val_end]));
                 }
             } else {
                 break;
@@ -1570,10 +1652,7 @@ pub fn prepare_deployment(
             return Err("Some original profiles remain unresolved".to_string());
         }
 
-        let rust_target_dir = std::env::var_os("CARGO_TARGET_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| repo_root.join("target"));
+        let rust_target_dir = crate::resolve_cargo_target_dir(repo_root)?;
         let rust_release_dir = rust_target_dir.join("release");
         let cpp_import_check = build_dir.join("bin/ucc-import-check");
         let import_check_bin = if cpp_import_check.is_file() {
@@ -1830,39 +1909,44 @@ fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
     let mut found: Option<String> = None;
     let mut tracker = crate::release::BashLineTracker::new();
     for line in pkgbuild.lines() {
-        if !tracker.is_top_level_statement_and_advance(line) {
+        let Some(col_offset) = tracker.top_level_tail_offset_and_advance(line) else {
             continue;
-        }
-        let code = crate::release::strip_bash_comment(line)
-            .trim_end_matches(|c: char| c.is_ascii_whitespace());
-        if let Some(rest) = code.strip_prefix("epoch=") {
-            let trimmed = rest;
-            let unquoted = if trimmed.starts_with('"') {
-                trimmed
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .ok_or_else(|| {
-                        format!("Unterminated double-quoted epoch= in PKGBUILD: {line}")
-                    })?
-            } else if trimmed.starts_with('\'') {
-                trimmed
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''))
-                    .ok_or_else(|| {
-                        format!("Unterminated single-quoted epoch= in PKGBUILD: {line}")
-                    })?
-            } else {
-                trimmed
-            };
-            if unquoted.is_empty() || !unquoted.chars().all(|c| c.is_ascii_digit()) {
-                return Err(format!(
-                    "Invalid epoch= in PKGBUILD (expected non-negative integer): {line}"
-                ));
+        };
+        let code = crate::release::strip_bash_comment_from(line, col_offset);
+        let remainder = &code[col_offset..];
+        for (seg_start, seg_end) in crate::release::split_bash_statements(remainder) {
+            let seg = &remainder[seg_start..seg_end];
+            for (tok_start, tok_end) in crate::release::iter_leading_bash_assignments(seg) {
+                let tok = &seg[tok_start..tok_end];
+                if let Some(rest) = tok.strip_prefix("epoch=") {
+                    let unquoted = if rest.starts_with('"') {
+                        rest.strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .ok_or_else(|| {
+                                format!("Unterminated double-quoted epoch= in PKGBUILD: {line}")
+                            })?
+                    } else if rest.starts_with('\'') {
+                        rest.strip_prefix('\'')
+                            .and_then(|s| s.strip_suffix('\''))
+                            .ok_or_else(|| {
+                                format!("Unterminated single-quoted epoch= in PKGBUILD: {line}")
+                            })?
+                    } else {
+                        rest
+                    };
+                    if unquoted.is_empty() || !unquoted.chars().all(|c| c.is_ascii_digit()) {
+                        return Err(format!(
+                            "Invalid epoch= in PKGBUILD (expected non-negative integer): {line}"
+                        ));
+                    }
+                    let epoch: u64 = unquoted.parse().map_err(|_| {
+                        format!(
+                            "Invalid epoch= in PKGBUILD (expected non-negative integer): {line}"
+                        )
+                    })?;
+                    found = Some(epoch.to_string());
+                }
             }
-            let epoch: u64 = unquoted.parse().map_err(|_| {
-                format!("Invalid epoch= in PKGBUILD (expected non-negative integer): {line}")
-            })?;
-            found = Some(epoch.to_string());
         }
     }
     crate::release::validate_bash_syntax(pkgbuild, "PKGBUILD")?;
@@ -1977,7 +2061,7 @@ impl<'a> DeploymentManager<'a> {
                             canonical_deployments.display()
                         )
                     })?;
-                check_trusted_root_dir_meta(
+                check_private_root_dir_meta(
                     &canonical_deployments,
                     deployments_meta.uid(),
                     deployments_meta.permissions().mode(),
@@ -2187,7 +2271,7 @@ impl<'a> DeploymentManager<'a> {
         let short_hash: String = expected_pkg_sha.chars().take(8).collect();
         let deployments_root = self.path("/var/lib/ucc/deployments")?;
         ensure_deployments_root(&self.root, &deployments_root)?;
-        let _deploy_lock = acquire_deployment_lock(&deployments_root)?;
+        let _deploy_lock = acquire_dir_lock(&deployments_root, "deployment")?;
         self.verify_host_clean_for_first_install()?;
         let base_name = format!("{stamp}-{short_hash}");
         let mut backup = None;
@@ -2530,7 +2614,7 @@ impl<'a> DeploymentManager<'a> {
     pub fn rollback(&mut self) -> Result<(), String> {
         let deployments_root = self.path("/var/lib/ucc/deployments")?;
         ensure_deployments_root(&self.root, &deployments_root)?;
-        let _deploy_lock = acquire_deployment_lock(&deployments_root)?;
+        let _deploy_lock = acquire_dir_lock(&deployments_root, "deployment")?;
         if let Some(ref backup) = self.backup {
             let fresh: DeploymentState = read_regular_json(
                 &backup.join("state.json"),
@@ -2992,6 +3076,13 @@ impl<'a> DesktopTransition<'a> {
         }
 
         create_private_dir(&self.directory, "Failed creating state dir")?;
+        let _transition_lock = match acquire_dir_lock(&self.directory, "desktop transition") {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&self.directory);
+                return Err(err);
+            }
+        };
 
         let mut state = match self.prepare_quiesce_state(source, origins) {
             Ok(state) => state,
@@ -3014,6 +3105,7 @@ impl<'a> DesktopTransition<'a> {
     }
 
     pub fn activate(&self, preferences: &Path) -> Result<DesktopTransitionState, String> {
+        let _transition_lock = acquire_dir_lock(&self.directory, "desktop transition")?;
         self.resolve_safe_home_path(".config/autostart/control-center.desktop", "activate")?;
         for relative in DESKTOP_FILES {
             self.resolve_safe_home_path(relative, "activate")?;
@@ -3226,6 +3318,7 @@ impl<'a> DesktopTransition<'a> {
     }
 
     pub fn restore(&self) -> Result<DesktopTransitionState, String> {
+        let _transition_lock = acquire_dir_lock(&self.directory, "desktop transition")?;
         let mut state = self.load()?;
         if state.phase == "restored" {
             return Err("Desktop transition has already been restored".to_string());
@@ -3286,7 +3379,7 @@ impl<'a> DesktopTransition<'a> {
                     launch_path.display()
                 ));
             }
-            Some(launch_path.display().to_string())
+            Some(launch_path)
         } else {
             None
         };
@@ -3379,7 +3472,14 @@ impl<'a> DesktopTransition<'a> {
         run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[])?;
 
         if let Some(launch_sh) = launch_sh_to_run {
-            run_checked(self.runner, "bash", &["--", &launch_sh], &[])?;
+            let _verified = open_regular_file_nofollow(
+                &launch_sh,
+                "verifying desktop launch script before exec",
+                "execute",
+            )?;
+            drop(_verified);
+            let launch_sh_str = launch_sh.display().to_string();
+            run_checked(self.runner, "bash", &["--", &launch_sh_str], &[])?;
         }
 
         state.phase = "restored".to_string();
@@ -4999,7 +5099,7 @@ mod tests {
         .unwrap();
 
         // Hold the deployment lock in a separate guard, simulating another active process.
-        let held_lock = acquire_deployment_lock(&deployments_root).unwrap();
+        let held_lock = acquire_dir_lock(&deployments_root, "deployment").unwrap();
 
         let runner = NoopRunner {
             calls: Mutex::new(Vec::new()),
@@ -5904,10 +6004,158 @@ mod tests {
         );
         let calls = runner.calls.borrow();
         assert!(
-            !calls
-                .iter()
-                .any(|(prog, args)| prog == "sh" || args.iter().any(|a| a.contains("launch.sh"))),
+            !calls.iter().any(|(prog, args)| {
+                matches!(prog.as_str(), "bash" | "sh")
+                    || args.iter().any(|a| a.contains("launch.sh"))
+            }),
             "launch.sh must not be executed when intermediate dir is symlinked: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn r7_01_deployments_root_0755_is_tightened_and_rejected_by_private_root_check() {
+        let p = Path::new("/var/lib/ucc/deployments");
+        assert!(check_private_root_dir_meta(p, 0, 0o700).is_ok());
+        assert!(check_private_root_dir_meta(p, 0, 0o040700).is_ok());
+
+        let err_755 = check_private_root_dir_meta(p, 0, 0o755)
+            .expect_err("0o755 deployments_root must be rejected fail-closed");
+        assert!(err_755.contains("mode=0755"), "unexpected error: {err_755}");
+        assert!(check_private_root_dir_meta(p, 0, 0o750).is_err());
+        assert!(check_private_root_dir_meta(p, 0, 0o705).is_err());
+        assert!(check_private_root_dir_meta(p, 0, 0o720).is_err());
+        assert!(check_private_root_dir_meta(p, 1000, 0o700).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let sysroot = tmp.path().join("sysroot");
+            let dep_root = sysroot.join("var/lib/ucc/deployments");
+            fs::create_dir_all(&dep_root).unwrap();
+            set_path_mode(&dep_root, 0o755).unwrap();
+            assert_eq!(
+                fs::symlink_metadata(&dep_root)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+
+            ensure_deployments_root(&sysroot, &dep_root).unwrap();
+            let tightened = fs::symlink_metadata(&dep_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                tightened, 0o700,
+                "pre-existing 0o755 deployments_root must be tightened to 0o700, got {tightened:04o}"
+            );
+        }
+    }
+
+    #[test]
+    fn r10_01_desktop_transition_activate_and_restore_fail_immediately_when_locked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let source = tmp.path().join("source");
+        let prefs = tmp.path().join("prefs.json");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(&prefs, "{}").unwrap();
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::to_string_pretty(&DesktopTransitionState {
+                source: source.display().to_string(),
+                phase: "quiesced".to_string(),
+                files: BTreeMap::new(),
+                old_units: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let held_lock = acquire_dir_lock(&state_dir, "desktop transition").unwrap();
+
+        let runner = MockRunner::default();
+        let transition = DesktopTransition::new(&state_dir, &home, &runner);
+
+        let act_err = transition
+            .activate(&prefs)
+            .expect_err("activate must fail immediately while state_dir lock is held");
+        assert!(
+            act_err.contains("already in progress"),
+            "unexpected activate error: {act_err}"
+        );
+        assert!(
+            runner.calls.borrow().is_empty(),
+            "locked activate must not invoke CommandRunner: {:?}",
+            runner.calls.borrow()
+        );
+
+        let restore_err = transition
+            .restore()
+            .expect_err("restore must fail immediately while state_dir lock is held");
+        assert!(
+            restore_err.contains("already in progress"),
+            "unexpected restore error: {restore_err}"
+        );
+        assert!(
+            runner.calls.borrow().is_empty(),
+            "locked restore must not invoke CommandRunner: {:?}",
+            runner.calls.borrow()
+        );
+
+        drop(held_lock);
+    }
+
+    #[test]
+    fn r10_02_parse_pkgbuild_epoch_handles_leading_spaces_semicolon_and_multiline_tail() {
+        assert_eq!(parse_pkgbuild_epoch("  epoch=2\n").unwrap(), "2");
+        assert_eq!(parse_pkgbuild_epoch("\t epoch='4'\n").unwrap(), "4");
+        assert_eq!(parse_pkgbuild_epoch("epoch=2; pkgrel=1\n").unwrap(), "2");
+        assert_eq!(parse_pkgbuild_epoch("pkgrel=1; epoch=5\n").unwrap(), "5");
+        assert_eq!(
+            parse_pkgbuild_epoch("pkgdesc=\"a\nb\"; epoch=2\n").unwrap(),
+            "2"
+        );
+        assert_eq!(
+            parse_pkgbuild_epoch("pkgdesc='line1\nline2'; epoch=\"3\" # tail\n").unwrap(),
+            "3"
+        );
+    }
+
+    #[test]
+    fn r10_06_parse_junit_xml_handles_close_tag_whitespace_and_entities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xml_path = tmp.path().join("entities.xml");
+        fs::write(
+            &xml_path,
+            concat!(
+                "<testsuites>",
+                "<testsuite name=\"s\" failures=\"1\">",
+                "<testcase name=\"foo &amp; bar\"><failure message=\"boom\"/></testcase >",
+                "<testcase name=\"ok &lt;1&gt; &quot;q&quot; &apos;a&apos;\"></testcase\t\n>",
+                "</testsuite >",
+                "</testsuites >",
+            ),
+        )
+        .unwrap();
+
+        let summary = parse_junit_xml(&xml_path).expect("valid XML 1.0 close tags must parse");
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.failed_names, vec!["foo & bar".to_string()]);
+
+        assert_eq!(
+            extract_xml_attr(
+                r#"<testcase name="a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos; &amp;lt;"/>"#,
+                "name"
+            ),
+            Some("a & b <c> \"d\" 'e' &lt;".to_string())
         );
     }
 }

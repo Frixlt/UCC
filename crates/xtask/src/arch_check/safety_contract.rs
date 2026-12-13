@@ -165,7 +165,7 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
     let root = doc.as_table();
     let mut violations = Vec::new();
 
-    for forbidden in ["patch", "replace"] {
+    for forbidden in ["patch", "replace", "workspace"] {
         if root.contains_key(forbidden) {
             violations.push(format!(
                 "{SAFETY_CONTRACT_MANIFEST_REL_PATH}: forbidden `{forbidden}` section"
@@ -386,6 +386,7 @@ struct IsolationVisitor<'a> {
     rel: &'a str,
     std_aliases: BTreeSet<String>,
     forbidden_macro_aliases: BTreeSet<String>,
+    in_macro_body: usize,
     violations: &'a mut Vec<String>,
 }
 
@@ -397,20 +398,17 @@ impl<'a> IsolationVisitor<'a> {
             rel,
             std_aliases,
             forbidden_macro_aliases: BTreeSet::new(),
+            in_macro_body: 0,
             violations,
         }
     }
 
     fn is_std_alias_rename(&self, prefix: &[String], orig: &str) -> bool {
-        let is_path_prefix = |segs: &[String]| {
-            segs.iter()
-                .all(|s| matches!(s.as_str(), "self" | "crate" | "super"))
-        };
-        (self.std_aliases.contains(orig) && is_path_prefix(prefix))
+        self.std_aliases.contains(orig)
             || (orig == "self"
-                && prefix.split_last().is_some_and(|(last, rest)| {
-                    self.std_aliases.contains(last) && is_path_prefix(rest)
-                }))
+                && prefix
+                    .last()
+                    .is_some_and(|last| self.std_aliases.contains(last)))
     }
 
     fn collect_use_aliases(&mut self, tree: &UseTree, prefix: &mut Vec<String>) {
@@ -471,20 +469,37 @@ impl<'a> IsolationVisitor<'a> {
         self.collect_scope_items_aliases(&file.items);
     }
 
-    fn check_use_tree(&mut self, tree: &UseTree, prefix: &mut Vec<String>, line: usize) {
+    fn check_use_tree(
+        &mut self,
+        tree: &UseTree,
+        prefix: &mut Vec<String>,
+        line: usize,
+        is_pub: bool,
+    ) {
         match tree {
             UseTree::Path(p) => {
                 prefix.push(unraw_ident(&p.ident));
-                self.check_use_tree(&p.tree, prefix, line);
+                self.check_use_tree(&p.tree, prefix, line, is_pub);
                 prefix.pop();
             }
             UseTree::Group(g) => {
                 for item in &g.items {
-                    self.check_use_tree(item, prefix, line);
+                    self.check_use_tree(item, prefix, line, is_pub);
                 }
             }
             UseTree::Name(n) => {
                 let name = unraw_ident(&n.ident);
+                if is_pub && self.is_std_alias_rename(prefix, &name) {
+                    let reexported = if name == "self" {
+                        prefix.last().map(String::as_str).unwrap_or("std")
+                    } else {
+                        name.as_str()
+                    };
+                    self.violations.push(format!(
+                        "{}:{line}: forbidden `pub use` re-export of `{reexported}` in safety-contract source",
+                        self.rel
+                    ));
+                }
                 prefix.push(name.clone());
                 self.check_segments(prefix, line, true);
                 if matches!(name.as_str(), "include" | "include_str" | "include_bytes")
@@ -563,10 +578,49 @@ impl<'a> IsolationVisitor<'a> {
     }
 
     fn scan_macro_tokens(&mut self, ts: proc_macro2::TokenStream) {
+        self.in_macro_body += 1;
+        self.scan_macro_tokens_inner(ts);
+        self.in_macro_body -= 1;
+    }
+
+    fn scan_macro_tokens_inner(&mut self, ts: proc_macro2::TokenStream) {
+        if let Ok(expr) = syn::parse2::<Expr>(ts.clone()) {
+            self.visit_expr(&expr);
+            return;
+        }
+        if let Ok(exprs) = syn::parse::Parser::parse2(
+            syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
+            ts.clone(),
+        ) {
+            for expr in &exprs {
+                self.visit_expr(expr);
+            }
+            return;
+        }
+        if let Ok(stmts) = syn::parse::Parser::parse2(syn::Block::parse_within, ts.clone()) {
+            let block = syn::Block {
+                brace_token: syn::token::Brace::default(),
+                stmts,
+            };
+            self.visit_block(&block);
+            return;
+        }
+        if let Ok(file) = syn::parse2::<syn::File>(ts.clone()) {
+            let saved_std = self.std_aliases.clone();
+            let saved_mac = self.forbidden_macro_aliases.clone();
+            if !has_cfg_test_attr(&file.attrs) {
+                self.collect_file_aliases(&file);
+                self.visit_file(&file);
+            }
+            self.std_aliases = saved_std;
+            self.forbidden_macro_aliases = saved_mac;
+            return;
+        }
+
         let tokens: Vec<proc_macro2::TokenTree> = ts.into_iter().collect();
         for (i, tt) in tokens.iter().enumerate() {
             match tt {
-                proc_macro2::TokenTree::Group(g) => self.scan_macro_tokens(g.stream()),
+                proc_macro2::TokenTree::Group(g) => self.scan_macro_tokens_inner(g.stream()),
                 proc_macro2::TokenTree::Ident(id) => {
                     let id_str = unraw_ident(id);
                     let line = id.span().start().line;
@@ -727,7 +781,13 @@ impl<'ast> Visit<'ast> for IsolationVisitor<'_> {
     }
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
-        self.check_use_tree(&item.tree, &mut Vec::new(), item.span().start().line);
+        let is_pub = !matches!(item.vis, syn::Visibility::Inherited);
+        self.check_use_tree(
+            &item.tree,
+            &mut Vec::new(),
+            item.span().start().line,
+            is_pub,
+        );
     }
 
     fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
@@ -757,6 +817,13 @@ impl<'ast> Visit<'ast> for IsolationVisitor<'_> {
                     self.rel
                 ));
             }
+        } else if !matches!(item.vis, syn::Visibility::Inherited)
+            && self.std_aliases.contains(&name)
+        {
+            self.violations.push(format!(
+                "{}:{line}: forbidden `pub extern crate {name}` re-export in safety-contract source",
+                self.rel
+            ));
         }
     }
 
@@ -783,8 +850,13 @@ impl<'ast> Visit<'ast> for IsolationVisitor<'_> {
             "include" | "include_str" | "include_bytes" | "macro_rules"
         ) || self.forbidden_macro_aliases.contains(&name)
         {
+            let where_label = if self.in_macro_body > 0 {
+                "in macro body"
+            } else {
+                "in safety-contract source"
+            };
             self.violations.push(format!(
-                "{}:{}: forbidden `{name}!` macro in safety-contract source",
+                "{}:{}: forbidden `{name}!` macro {where_label}",
                 self.rel,
                 mac.span().start().line
             ));
@@ -978,6 +1050,7 @@ struct CitationVisitor<'a> {
     invariant_names: BTreeSet<String>,
     forbidden_macro_aliases: BTreeSet<String>,
     in_invariant_impl: bool,
+    in_macro_body: usize,
     violations: &'a mut Vec<String>,
     citation_count: usize,
 }
@@ -1001,6 +1074,7 @@ impl<'a> CitationVisitor<'a> {
             invariant_names,
             forbidden_macro_aliases,
             in_invariant_impl: false,
+            in_macro_body: 0,
             violations,
             citation_count: 0,
         }
@@ -1105,6 +1179,45 @@ impl<'a> CitationVisitor<'a> {
     }
 
     fn scan_macro_tokens(&mut self, ts: proc_macro2::TokenStream) {
+        self.in_macro_body += 1;
+        self.scan_macro_tokens_inner(ts);
+        self.in_macro_body -= 1;
+    }
+
+    fn scan_macro_tokens_inner(&mut self, ts: proc_macro2::TokenStream) {
+        if let Ok(expr) = syn::parse2::<Expr>(ts.clone()) {
+            self.visit_expr(&expr);
+            return;
+        }
+        if let Ok(exprs) = syn::parse::Parser::parse2(
+            syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
+            ts.clone(),
+        ) {
+            for expr in &exprs {
+                self.visit_expr(expr);
+            }
+            return;
+        }
+        if let Ok(stmts) = syn::parse::Parser::parse2(syn::Block::parse_within, ts.clone()) {
+            let block = syn::Block {
+                brace_token: syn::token::Brace::default(),
+                stmts,
+            };
+            self.visit_block(&block);
+            return;
+        }
+        if let Ok(file) = syn::parse2::<syn::File>(ts.clone()) {
+            let saved = self.invariant_names.clone();
+            let saved_mac = self.forbidden_macro_aliases.clone();
+            if !has_cfg_test_attr(&file.attrs) {
+                self.collect_scope_items_aliases(&file.items, false);
+                self.visit_file(&file);
+            }
+            self.invariant_names = saved;
+            self.forbidden_macro_aliases = saved_mac;
+            return;
+        }
+
         let tokens: Vec<proc_macro2::TokenTree> = ts.into_iter().collect();
         let mut i = 0usize;
         while i < tokens.len() {
@@ -1149,12 +1262,54 @@ impl<'a> CitationVisitor<'a> {
                                     continue;
                                 }
                             }
+                        } else if matches!(
+                            tokens.get(i + 1),
+                            Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                        ) && matches!(
+                            tokens.get(i + 2),
+                            Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                        ) && matches!(
+                            tokens.get(i + 3),
+                            Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '<'
+                        ) {
+                            let mut depth = 1usize;
+                            let mut j = i + 4;
+                            while j < tokens.len() && depth > 0 {
+                                if let proc_macro2::TokenTree::Punct(p) = &tokens[j] {
+                                    if p.as_char() == '<' {
+                                        depth += 1;
+                                    } else if p.as_char() == '>' {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                j += 1;
+                            }
+                            if depth == 0 {
+                                if let Some(proc_macro2::TokenTree::Group(g)) = tokens.get(j + 1) {
+                                    if g.delimiter() == proc_macro2::Delimiter::Brace {
+                                        let slice_ts: proc_macro2::TokenStream =
+                                            tokens[i..=j + 1].iter().cloned().collect();
+                                        if let Ok(es) = syn::parse2::<ExprStruct>(slice_ts) {
+                                            self.check_invariant_struct(
+                                                &es,
+                                                id.span().start().line,
+                                            );
+                                            visit::visit_expr_struct(self, &es);
+                                            i = j + 2;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     i += 1;
                 }
                 proc_macro2::TokenTree::Group(g) => {
-                    self.scan_macro_tokens(g.stream());
+                    self.scan_macro_tokens_inner(g.stream());
                     i += 1;
                 }
                 _ => {
@@ -1321,8 +1476,13 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
             "include" | "include_str" | "include_bytes" | "macro_rules"
         ) || self.forbidden_macro_aliases.contains(&name)
         {
+            let where_label = if self.in_macro_body > 0 {
+                "in macro body"
+            } else {
+                "in safety-contract source"
+            };
             self.violations.push(format!(
-                "{}:{}: forbidden `{name}!` macro in safety-contract source",
+                "{}:{}: forbidden `{name}!` macro {where_label}",
                 self.rel,
                 mac.span().start().line
             ));
@@ -1935,6 +2095,134 @@ pub fn bad() -> b_reexport::InvB {
                 .iter()
                 .any(|m| m.contains("forbidden `inc!` macro in macro body")),
             "expected nested aliased inc! violation: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn r2_02_manifest_forbids_root_workspace_section() {
+        let manifest = r#"
+[package]
+name = "ucc-safety-contract"
+version = "0.1.0"
+
+[workspace]
+members = ["."]
+"#;
+        let errs = check_safety_contract_manifest_content(manifest);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("forbidden `workspace` section")),
+            "expected root [workspace] section violation, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn r2_03_isolation_forbids_pub_use_std_pub_extern_crate_std_and_mod_reexport_rename() {
+        let code = r#"
+            mod m {
+                pub use std;
+            }
+            mod m2 {
+                pub extern crate std;
+            }
+            use m::std as s;
+
+            fn f() {
+                let _ = s::fs::read("a");
+            }
+        "#;
+        let file = syn::parse_file(code).unwrap();
+        let mut violations = Vec::new();
+        let mut v = IsolationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        v.collect_file_aliases(&file);
+        v.visit_file(&file);
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `pub use` re-export of `std`")),
+            "expected pub use std violation, got: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `pub extern crate std`")),
+            "expected pub extern crate std violation, got: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `std` rename/re-export to `s`")),
+            "expected m::std as s rename violation, got: {violations:?}"
+        );
+        assert!(
+            violations.iter().any(|m| m.contains("std::fs")),
+            "expected s::fs::read violation, got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn r2_04_macro_ast_parse_and_turbofish_fallback_catch_nested_bypasses() {
+        let iso_code = r#"
+            fn f() {
+                let _ = dbg!({ use std::{fs}; fs::read("a") });
+                let _ = dbg!({ use std as s; s::fs::read("b") });
+                let _ = dbg!({ #[path = "evil.rs"] mod evil; });
+            }
+        "#;
+        let iso_file = syn::parse_file(iso_code).unwrap();
+        let mut iso_violations = Vec::new();
+        let mut iv =
+            IsolationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut iso_violations);
+        iv.collect_file_aliases(&iso_file);
+        iv.visit_file(&iso_file);
+        assert!(
+            iso_violations
+                .iter()
+                .filter(|m| m.contains("std::fs"))
+                .count()
+                >= 2,
+            "expected std::fs violations from dbg! blocks, got: {iso_violations:?}"
+        );
+        assert!(
+            iso_violations
+                .iter()
+                .any(|m| m.contains("forbidden `std` rename/re-export to `s`")),
+            "expected std rename violation inside dbg!, got: {iso_violations:?}"
+        );
+        assert!(
+            iso_violations
+                .iter()
+                .any(|m| m.contains("forbidden `#[path]`")),
+            "expected #[path] violation inside dbg!, got: {iso_violations:?}"
+        );
+
+        let cit_code = r#"
+            fn f() {
+                let _ = dbg!({
+                    type Inv = SafetyInvariant;
+                    Inv { citation: "" }
+                });
+                let _ = vec![SafetyInvariant::<> { citation: "" }];
+                let _ = custom_mac!(foo => SafetyInvariant::<u8> { citation: "" });
+            }
+        "#;
+        let cit_file = syn::parse_file(cit_code).unwrap();
+        let mut cit_violations = Vec::new();
+        let mut cv =
+            CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut cit_violations);
+        cv.collect_aliases(&cit_file);
+        cv.visit_file(&cit_file);
+        assert_eq!(
+            cv.citation_count, 3,
+            "expected 3 SafetyInvariant literals counted without duplicates, got: {cit_violations:?}"
+        );
+        assert_eq!(
+            cit_violations
+                .iter()
+                .filter(|m| m.contains("must be a non-empty string literal"))
+                .count(),
+            3,
+            "expected 3 empty citation violations without duplicates, got: {cit_violations:?}"
         );
     }
 }

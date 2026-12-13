@@ -408,8 +408,9 @@ where
 }
 
 /// Flushes the parent directory of `path` on Unix after an atomic rename so directory entries are
-/// durable across crashes. Ignores `EINVAL` (`InvalidInput`) and `EROFS` (`ReadOnlyFilesystem`)
-/// for virtual filesystems that do not support directory `fsync`.
+/// durable across crashes. Ignores `EINVAL` (`InvalidInput`), `EROFS` (`ReadOnlyFilesystem`),
+/// and `EOPNOTSUPP`/`ENOSYS` (`Unsupported`) for virtual filesystems that do not support directory
+/// `fsync`.
 pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -421,7 +422,9 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
         if let Err(err) = dir.sync_all() {
             if !matches!(
                 err.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::ReadOnlyFilesystem
+                io::ErrorKind::InvalidInput
+                    | io::ErrorKind::ReadOnlyFilesystem
+                    | io::ErrorKind::Unsupported
             ) {
                 return Err(err);
             }
@@ -430,6 +433,34 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// Reader adapter that mirrors every byte read from `R` into `W`.
+pub struct TeeReader<R, W> {
+    reader: R,
+    writer: W,
+}
+
+impl<R, W> TeeReader<R, W> {
+    /// Creates a new [`TeeReader`] wrapping `reader` and `writer`.
+    pub fn new(reader: R, writer: W) -> Self {
+        Self { reader, writer }
+    }
+
+    /// Consumes the [`TeeReader`], returning the underlying `(reader, writer)` pair.
+    pub fn into_inner(self) -> (R, W) {
+        (self.reader, self.writer)
+    }
+}
+
+impl<R: io::Read, W: io::Write> io::Read for TeeReader<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        if n > 0 {
+            self.writer.write_all(&buf[..n])?;
+        }
+        Ok(n)
+    }
 }
 
 /// Atomically writes `data` to `path` via [`atomic_write_with`].
@@ -573,20 +604,67 @@ pub fn skip_cmake_comment(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Shared CMake lexer for `project(... VERSION ...)` and `set(UCC_PRERELEASE ...)`.
+/// Finds the safe line-end byte offset after a CMake command's closing `)` at `close_paren`.
 ///
-/// Properly tracks double-quoted strings (`"` and `\"` / `\\` escapes), bracket arguments
-/// (`[[...]]` / `[=[...]=]`), `#` line and `#[[...]]` / `#[=[...]=]` bracket comments outside
-/// quotes, nested parentheses depth, and multi-line arguments such as `VERSION\n  1.2.0`.
-pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
+/// Advances past any same-line whitespace and trailing `# ...` or multiline `#[[...]]` /
+/// `#[=[...]=]` bracket comments so inserting `\nset(...)` never lands inside a comment.
+pub fn cmake_stmt_insert_pos_after(content: &str, close_paren: usize) -> usize {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut i = (close_paren + 1).min(len);
+    while i < len {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' => i += 1,
+            b'\n' => return i,
+            b'#' => {
+                i = skip_cmake_comment(bytes, i);
+            }
+            _ => {
+                while i < len && bytes[i] != b'\n' {
+                    if bytes[i] == b'#' {
+                        i = skip_cmake_comment(bytes, i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                return i;
+            }
+        }
+    }
+    len
+}
+
+/// Parsed `set(VAR VALUE ...)` call from a CMake file with exact source byte spans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmakeSetCall {
+    /// Original command keyword slice (e.g. `"set"`, `"SET"`, `"Set"`).
+    pub keyword: String,
+    /// Variable name (first argument of `set(...)`).
+    pub var_name: String,
+    /// Optional value (second argument of `set(...)`, inner text if quoted/bracketed).
+    pub value: Option<String>,
+    /// Whether the value argument was quoted (`"..."`) or bracketed (`[[...]]`).
+    pub value_is_quoted: bool,
+    /// Total number of top-level arguments in `set(...)`.
+    pub arg_count: usize,
+    /// Byte span `(start, end_exclusive)` of the entire `set(...)` call.
+    pub stmt_span: (usize, usize),
+    /// Byte span `(start, end_exclusive)` of the value's inner text (if present).
+    pub value_span: Option<(usize, usize)>,
+    /// Byte index of the closing `)` of the `set(...)` call.
+    pub close_paren: usize,
+    /// Safe line-end byte offset after `close_paren` and any trailing comments (including
+    /// multiline `#[[...]]` bracket comments).
+    pub insert_after_pos: usize,
+}
+
+fn scan_cmake_commands<'a>(
+    content: &'a str,
+    mut on_cmd: impl FnMut(&'a str, usize, usize, &[CmakeToken<'a>]),
+) {
     let bytes = content.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-
-    let mut base: Option<(String, (usize, usize))> = None;
-    let mut project_close_paren: Option<usize> = None;
-    let mut prerelease: Option<String> = None;
-    let mut prerelease_stmt_span: Option<(usize, usize)> = None;
 
     while i < len {
         // Skip whitespace and `# ...` comments outside commands.
@@ -610,7 +688,7 @@ pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
             if i < len && bytes[i] == b'(' {
                 i += 1; // consume '('
                 let mut depth = 1usize;
-                let mut tokens: Vec<CmakeToken<'_>> = Vec::new();
+                let mut tokens: Vec<CmakeToken<'a>> = Vec::new();
                 let mut close_idx: Option<usize> = None;
 
                 while i < len && depth > 0 {
@@ -718,33 +796,8 @@ pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
                     }
                 }
 
-                let Some(close_paren) = close_idx else {
-                    continue;
-                };
-
-                if base.is_none() && cmd_name.eq_ignore_ascii_case("project") {
-                    for pair in tokens.windows(2) {
-                        if !pair[0].is_quoted && pair[0].raw == "VERSION" {
-                            let trimmed = pair[1].raw.trim();
-                            if !trimmed.is_empty() {
-                                base = Some((trimmed.to_string(), pair[1].inner_span));
-                                project_close_paren = Some(close_paren);
-                                break;
-                            }
-                        }
-                    }
-                } else if prerelease_stmt_span.is_none() && cmd_name.eq_ignore_ascii_case("set") {
-                    if let Some(first) = tokens.first() {
-                        if !first.is_quoted && first.raw == "UCC_PRERELEASE" {
-                            prerelease_stmt_span = Some((cmd_start, close_paren + 1));
-                            if let Some(val_tok) = tokens.get(1) {
-                                let val = val_tok.raw.trim();
-                                if !val.is_empty() {
-                                    prerelease = Some(val.to_string());
-                                }
-                            }
-                        }
-                    }
+                if let Some(close_paren) = close_idx {
+                    on_cmd(cmd_name, cmd_start, close_paren, &tokens);
                 }
                 continue;
             }
@@ -752,6 +805,76 @@ pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
         }
         i += 1;
     }
+}
+
+/// Scans all `set(VAR VALUE ...)` calls in CMake source, properly skipping `#` line comments,
+/// `#[[...]]` / `#[=[...]=]` bracket comments, multiline double-quoted strings, and bracket
+/// arguments.
+pub fn scan_cmake_set_calls(content: &str) -> Vec<CmakeSetCall> {
+    let mut calls = Vec::new();
+    scan_cmake_commands(content, |cmd_name, cmd_start, close_paren, tokens| {
+        if !cmd_name.eq_ignore_ascii_case("set") {
+            return;
+        }
+        let Some(first) = tokens.first() else {
+            return;
+        };
+        if first.is_quoted {
+            return;
+        }
+        let second = tokens.get(1);
+        calls.push(CmakeSetCall {
+            keyword: cmd_name.to_string(),
+            var_name: first.raw.to_string(),
+            value: second.map(|t| t.raw.to_string()),
+            value_is_quoted: second.is_some_and(|t| t.is_quoted),
+            arg_count: tokens.len(),
+            stmt_span: (cmd_start, close_paren + 1),
+            value_span: second.map(|t| t.inner_span),
+            close_paren,
+            insert_after_pos: cmake_stmt_insert_pos_after(content, close_paren),
+        });
+    });
+    calls
+}
+
+/// Shared CMake lexer for `project(... VERSION ...)` and `set(UCC_PRERELEASE ...)`.
+///
+/// Properly tracks double-quoted strings (`"` and `\"` / `\\` escapes), bracket arguments
+/// (`[[...]]` / `[=[...]=]`), `#` line and `#[[...]]` / `#[=[...]=]` bracket comments outside
+/// quotes, nested parentheses depth, and multi-line arguments such as `VERSION\n  1.2.0`.
+pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
+    let mut base: Option<(String, (usize, usize))> = None;
+    let mut project_close_paren: Option<usize> = None;
+    let mut prerelease: Option<String> = None;
+    let mut prerelease_stmt_span: Option<(usize, usize)> = None;
+
+    scan_cmake_commands(content, |cmd_name, cmd_start, close_paren, tokens| {
+        if base.is_none() && cmd_name.eq_ignore_ascii_case("project") {
+            for pair in tokens.get(1..).unwrap_or(&[]).windows(2) {
+                if !pair[0].is_quoted && pair[0].raw == "VERSION" {
+                    let trimmed = pair[1].raw.trim();
+                    if !trimmed.is_empty() {
+                        base = Some((trimmed.to_string(), pair[1].inner_span));
+                        project_close_paren = Some(close_paren);
+                        break;
+                    }
+                }
+            }
+        } else if prerelease_stmt_span.is_none() && cmd_name.eq_ignore_ascii_case("set") {
+            if let Some(first) = tokens.first() {
+                if !first.is_quoted && first.raw == "UCC_PRERELEASE" {
+                    prerelease_stmt_span = Some((cmd_start, close_paren + 1));
+                    if let Some(val_tok) = tokens.get(1) {
+                        let val = val_tok.raw.trim();
+                        if !val.is_empty() {
+                            prerelease = Some(val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    });
 
     let (base, base_span) =
         base.ok_or_else(|| "Missing project(ucc VERSION ...) in CMakeLists.txt".to_string())?;
@@ -1909,20 +2032,28 @@ mod tests {
 
     #[test]
     fn r10_01_resolve_cargo_target_dir_handles_unset_empty_relative_absolute_and_cwd_error() {
-        let repo_root = Path::new("/repo/root");
-        let fake_cwd = PathBuf::from("/work/cwd");
+        let repo_root = if cfg!(windows) {
+            Path::new(r"C:\repo\root")
+        } else {
+            Path::new("/repo/root")
+        };
+        let fake_cwd = if cfg!(windows) {
+            PathBuf::from(r"C:\work\dir")
+        } else {
+            PathBuf::from("/work/dir")
+        };
 
         // Unset -> repo_root/target
         let unset = resolve_cargo_target_dir_with(repo_root, None, || Ok(fake_cwd.clone()))
             .expect("unset CARGO_TARGET_DIR should default to repo_root/target");
-        assert_eq!(unset, PathBuf::from("/repo/root/target"));
+        assert_eq!(unset, repo_root.join("target"));
 
         // Empty -> repo_root/target
         let empty = resolve_cargo_target_dir_with(repo_root, Some(OsString::from("")), || {
             Ok(fake_cwd.clone())
         })
         .expect("empty CARGO_TARGET_DIR should default to repo_root/target");
-        assert_eq!(empty, PathBuf::from("/repo/root/target"));
+        assert_eq!(empty, repo_root.join("target"));
 
         // Relative -> current_dir().join(rel)
         let rel =
@@ -1930,7 +2061,7 @@ mod tests {
                 Ok(fake_cwd.clone())
             })
             .expect("relative CARGO_TARGET_DIR should join with current_dir");
-        assert_eq!(rel, PathBuf::from("/work/cwd/custom/target"));
+        assert_eq!(rel, fake_cwd.join("custom/target"));
 
         // Relative with failing current_dir -> Err
         let err =

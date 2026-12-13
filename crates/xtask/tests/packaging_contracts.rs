@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod common;
+
 use std::path::PathBuf;
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
+use common::repo_root;
 
 fn filter_hash_comment_lines(text: &str) -> String {
     text.lines()
@@ -458,9 +458,8 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         "uccd-sleep.service must restrict address families to AF_UNIX"
     );
 
-    let nixos_mod = filter_hash_comment_lines(
-        &std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap(),
-    );
+    let nixos_mod =
+        strip_nix_comments(&std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap());
     let nix_uccd = extract_balanced_nix_block(&nixos_mod, "systemd.services.uccd =");
     let nix_sleep = extract_balanced_nix_block(&nixos_mod, "systemd.services.uccd-sleep =");
 
@@ -637,6 +636,50 @@ fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
                 i += 1;
                 continue;
             }
+            if b == b'R' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+                let is_raw_prefix = (i == 0 || !is_ident(bytes[i - 1]))
+                    || (matches!(bytes[i - 1], b'L' | b'u' | b'U')
+                        && (i == 1 || !is_ident(bytes[i - 2])))
+                    || (i >= 2
+                        && bytes[i - 2] == b'u'
+                        && bytes[i - 1] == b'8'
+                        && (i == 2 || !is_ident(bytes[i - 3])));
+                if is_raw_prefix {
+                    let delim_start = i + 2;
+                    let mut j = delim_start;
+                    while j < bytes.len()
+                        && j - delim_start <= 16
+                        && !matches!(
+                            bytes[j],
+                            b'(' | b')' | b'\\' | b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c
+                        )
+                    {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'(' {
+                        let delim = &bytes[delim_start..j];
+                        let mut k = j + 1;
+                        let mut closed = false;
+                        while k < bytes.len() {
+                            if bytes[k] == b')'
+                                && k + 1 + delim.len() < bytes.len()
+                                && &bytes[k + 1..k + 1 + delim.len()] == delim
+                                && bytes[k + 1 + delim.len()] == b'"'
+                            {
+                                i = k + 1 + delim.len() + 1;
+                                closed = true;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if !closed {
+                            i = bytes.len();
+                        }
+                        continue;
+                    }
+                }
+            }
             if b == b'"' {
                 in_string = true;
                 i += 1;
@@ -670,6 +713,65 @@ fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
         out.push_str(&src[seg_start..]);
         out
     }
+
+    fn find_matching_paren(after_open: &str) -> Option<usize> {
+        let bytes = after_open.as_bytes();
+        let mut depth = 1usize;
+        let mut i = 0usize;
+        let mut in_string = false;
+        let mut in_char = false;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_char {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'\'' {
+                    in_char = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' => in_string = true,
+                b'\'' if !(i > 0 && bytes[i - 1].is_ascii_alphanumeric()) => in_char = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // Verify strip_cpp_comments preserves C++11 raw string literals containing comment tokens.
+    let raw_lit_fixture = "auto s = R\"delim(/* keep */ // keep)delim\"; // strip me\nauto t = R\"(/* keep2 */)\"; /* strip2 */";
+    let raw_lit_stripped = strip_cpp_comments(raw_lit_fixture);
+    assert!(
+        raw_lit_stripped.contains("R\"delim(/* keep */ // keep)delim\"")
+            && raw_lit_stripped.contains("R\"(/* keep2 */)\"")
+            && !raw_lit_stripped.contains("strip me")
+            && !raw_lit_stripped.contains("strip2"),
+        "strip_cpp_comments must preserve C++11 raw string literals: {raw_lit_stripped}"
+    );
 
     let root = repo_root();
     let raw_cpp = std::fs::read_to_string(root.join("libucc-dbus/UccdClient.cpp")).unwrap();
@@ -706,7 +808,22 @@ fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
         };
         if cpp[..idx].trim_end().ends_with("::") {
             let first_arg = after_paren.trim_start();
-            if !first_arg.starts_with('"') && !first_arg.starts_with("QStringLiteral(") {
+            let starts_with_cpp_type = first_arg.starts_with("const ")
+                || first_arg.starts_with("const\t")
+                || first_arg.starts_with("const\n")
+                || first_arg.starts_with("const\r");
+            let followed_by_def = find_matching_paren(after_paren).is_some_and(|close_rel| {
+                let after_close = after_paren[close_rel + 1..].trim_start();
+                after_close.starts_with('{')
+                    || after_close.strip_prefix("const").is_some_and(|rest| {
+                        rest.is_empty()
+                            || !rest
+                                .as_bytes()
+                                .first()
+                                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    })
+            });
+            if starts_with_cpp_type || followed_by_def {
                 continue;
             }
         }
@@ -744,7 +861,11 @@ fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
     let mut async_bool_methods = BTreeSet::new();
     for marker in ["callBoolAsync(", "callBoolAsyncImpl("] {
         for (idx, _) in cpp.match_indices(marker) {
-            if cpp[..idx].ends_with("::") {
+            let prev_char = cpp[..idx].chars().next_back();
+            if prev_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            if cpp[..idx].trim_end().ends_with("::") {
                 continue;
             }
             let after_paren = &cpp[idx + marker.len()..];
@@ -3111,16 +3232,17 @@ fn root_makefile_version_normalization_and_injection_guards() {
     let root = repo_root();
     let cargo_toml =
         std::fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
-    let canonical_version = cargo_toml
-        .lines()
-        .skip_while(|l| l.trim() != "[workspace.package]")
-        .skip(1)
-        .take_while(|l| !l.trim().starts_with('['))
-        .find_map(|l| {
-            let (k, v) = l.split_once('=')?;
-            (k.trim() == "version").then(|| v.trim().trim_matches('"').to_string())
-        })
-        .expect("Cargo.toml must declare [workspace.package] version");
+    let cargo_doc = toml_edit::Document::parse(cargo_toml.as_str())
+        .expect("root Cargo.toml must be valid TOML");
+    let canonical_version = cargo_doc
+        .get("workspace")
+        .and_then(|w| w.as_table_like())
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.as_table_like())
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+        .expect("Cargo.toml must declare [workspace.package] version")
+        .to_string();
 
     let print_name = std::process::Command::new("make")
         .args(["-s", "print-name"])
@@ -3280,4 +3402,31 @@ fn root_makefile_version_normalization_and_injection_guards() {
             "Makefile must not execute env `{derived_var}` payload under make -e"
         );
     }
+}
+
+#[test]
+fn strip_nix_comments_ignores_preceding_block_comment_before_service_block() {
+    let fixture = r#"
+{
+  /* systemd.services.uccd = {
+       serviceConfig = { ConfigurationDirectory = "fake"; };
+     }; */
+  systemd.services.uccd = {
+    serviceConfig = {
+      ConfigurationDirectory = "ucc";
+      RestrictAddressFamilies = [ "AF_UNIX" "AF_NETLINK" ];
+    };
+  };
+}
+"#;
+    let stripped = strip_nix_comments(fixture);
+    let block = extract_balanced_nix_block(&stripped, "systemd.services.uccd =");
+    assert!(
+        block.contains("ConfigurationDirectory = \"ucc\";"),
+        "expected real systemd.services.uccd block after stripping preceding /* ... */ comment, got: {block}"
+    );
+    assert!(
+        !block.contains("fake"),
+        "commented-out systemd.services.uccd block must not be matched: {block}"
+    );
 }

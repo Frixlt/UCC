@@ -4,100 +4,22 @@
 //! `import-offline`, `prepare-deployment`, `deploy` / rollback, `desktop-transition`,
 //! `capture-gallery`, and `parser-check`.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use common::{build_minimal_tcc_asar, repo_root, ScriptedRunner};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use xtask::maintenance::{
     capture_gallery, find_duplicate_json_keys, prepare_deployment, verify_cyclonedx_sbom_json,
-    verify_gallery_output, verify_junit_report, CaptureGalleryArgs, CmdOutput, CommandRunner,
-    DeploymentManager, DesktopTransition, PrepareDeploymentArgs, DESKTOP_ACTIVATE_UNITS,
-    DESKTOP_STOP_UNITS, GALLERY_PAGES, NEW_UNITS, OLD_UNITS, PACKAGE_NAME,
+    verify_gallery_output, verify_junit_report, CaptureGalleryArgs, CmdOutput, DeploymentManager,
+    DesktopTransition, PrepareDeploymentArgs, DESKTOP_ACTIVATE_UNITS, DESKTOP_STOP_UNITS,
+    GALLERY_PAGES, NEW_UNITS, OLD_UNITS, PACKAGE_NAME,
 };
 use xtask::sha256_hex;
-
-type RecordedCall = (String, Vec<String>, Vec<(String, String)>);
-type CallHook = Box<dyn Fn(&str, &[String], &[(&str, &str)]) -> Option<CmdOutput>>;
-
-#[derive(Default)]
-struct RecordingRunner {
-    calls: RefCell<Vec<RecordedCall>>,
-    scripted: RefCell<BTreeMap<String, VecDeque<CmdOutput>>>,
-    on_call: Option<CallHook>,
-}
-
-impl RecordingRunner {
-    fn push_reply(&self, prog: &str, reply: CmdOutput) {
-        self.scripted
-            .borrow_mut()
-            .entry(prog.to_string())
-            .or_default()
-            .push_back(reply);
-    }
-
-    fn calls(&self) -> Vec<RecordedCall> {
-        self.calls.borrow().clone()
-    }
-}
-
-impl CommandRunner for RecordingRunner {
-    fn run_with_env(
-        &self,
-        program: &str,
-        args: &[String],
-        envs: &[(&str, &str)],
-    ) -> Result<CmdOutput, String> {
-        self.calls.borrow_mut().push((
-            program.to_string(),
-            args.to_vec(),
-            envs.iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect(),
-        ));
-        if let Some(cb) = &self.on_call {
-            if let Some(res) = cb(program, args, envs) {
-                return Ok(res);
-            }
-        }
-        if let Some(queue) = self.scripted.borrow_mut().get_mut(program) {
-            if let Some(res) = queue.pop_front() {
-                return Ok(res);
-            }
-        }
-        Ok(CmdOutput::ok(""))
-    }
-}
-
-fn build_asar(path: &Path) {
-    let literal = b"export const defaultFanProfiles = [\n{name: 'Balanced', tableCPU: [{temp: 0, speed: 10}, {temp: 100, speed: 90}], tableGPU: [{temp: 0, speed: 10}, {temp: 100, speed: 90}]},\n];\n";
-    let mut tree = json!({ "size": literal.len(), "offset": "0" });
-    for part in [
-        "dist",
-        "tuxedo-control-center",
-        "service-app",
-        "common",
-        "models",
-        "TccFanTable.js",
-    ]
-    .into_iter()
-    .rev()
-    {
-        tree = json!({ "files": { (part): tree } });
-    }
-    let header = serde_json::to_vec(&tree).unwrap();
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&4_u32.to_le_bytes());
-    bytes.extend_from_slice(&((header.len() + 8) as u32).to_le_bytes());
-    bytes.extend_from_slice(&((header.len() + 4) as u32).to_le_bytes());
-    bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&header);
-    bytes.extend_from_slice(literal);
-    fs::write(path, bytes).unwrap();
-}
 
 fn write_sample_inputs(
     root: &Path,
@@ -148,7 +70,7 @@ fn write_sample_inputs(
     .unwrap();
 
     let asar = root.join("app.asar");
-    build_asar(&asar);
+    fs::write(&asar, build_minimal_tcc_asar()).unwrap();
 
     let sysfs = root.join("sys/class/leds/rgb:kbd_backlight");
     fs::create_dir_all(&sysfs).unwrap();
@@ -262,42 +184,34 @@ fn prepare_deployment_stages_package_and_validates_junit() {
     let tmp = TempDir::new().unwrap();
     let (data, tcc_dir, tcc_archive, sysfs_leds, build_dir, normal_tests, preview_tests) =
         write_sample_inputs(tmp.path());
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
+    let repo_root = repo_root();
 
-    let runner = RecordingRunner {
-        on_call: Some(Box::new(|prog, args, envs| match prog {
-            "cmake" => {
-                let dest = envs
-                    .iter()
-                    .find(|(k, _)| *k == "DESTDIR")
-                    .map(|(_, v)| PathBuf::from(v))
-                    .unwrap();
-                fs::create_dir_all(dest.join("usr/bin")).unwrap();
-                fs::write(dest.join("usr/bin/uccd"), b"elf").unwrap();
-                Some(CmdOutput::ok("installed"))
+    let runner = ScriptedRunner::with_env_hook(|prog, args, envs| match prog {
+        "cmake" => {
+            let dest = envs
+                .iter()
+                .find(|(k, _)| *k == "DESTDIR")
+                .map(|(_, v)| PathBuf::from(v))
+                .unwrap();
+            fs::create_dir_all(dest.join("usr/bin")).unwrap();
+            fs::write(dest.join("usr/bin/uccd"), b"elf").unwrap();
+            Some(CmdOutput::ok("installed"))
+        }
+        "git" => {
+            if args.iter().any(|a| a == "rev-parse") {
+                Some(CmdOutput::ok("deadbeefcafebabe\n"))
+            } else {
+                Some(CmdOutput::ok("42\n"))
             }
-            "git" => {
-                if args.iter().any(|a| a == "rev-parse") {
-                    Some(CmdOutput::ok("deadbeefcafebabe\n"))
-                } else {
-                    Some(CmdOutput::ok("42\n"))
-                }
-            }
-            "bsdtar" => {
-                let pkg_idx = args.iter().position(|a| a == "--file").unwrap() + 1;
-                fs::write(&args[pkg_idx], b"fake-zstd-pkg").unwrap();
-                Some(CmdOutput::ok(""))
-            }
-            "pacman" => Some(CmdOutput::ok("Name : ucc-rusted\n")),
-            _ => Some(CmdOutput::ok("")),
-        })),
-        ..Default::default()
-    };
+        }
+        "bsdtar" => {
+            let pkg_idx = args.iter().position(|a| a == "--file").unwrap() + 1;
+            fs::write(&args[pkg_idx], b"fake-zstd-pkg").unwrap();
+            Some(CmdOutput::ok(""))
+        }
+        "pacman" => Some(CmdOutput::ok("Name : ucc-rusted\n")),
+        _ => Some(CmdOutput::ok("")),
+    });
 
     let bundle_dir = tmp.path().join("bundle");
     let args = PrepareDeploymentArgs {
@@ -404,7 +318,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     .unwrap();
 
     // 1) Happy install + explicit rollback.
-    let runner = RecordingRunner::default();
+    let runner = ScriptedRunner::default();
     runner.push_reply("pacman", CmdOutput::fail(1, "not installed")); // -Q check
     for _ in 0..5 {
         runner.push_reply("systemctl", CmdOutput::ok("active\n"));
@@ -457,7 +371,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     // Now test explicit rollback from backup directory, including /etc/ucc retirement.
     fs::create_dir_all(root.join("etc/ucc")).unwrap();
     fs::write(root.join("etc/ucc/settings"), b"new-ucc-settings").unwrap();
-    let rb_runner = RecordingRunner::default();
+    let rb_runner = ScriptedRunner::default();
     let mut rb_mgr = DeploymentManager::from_backup(&backup, &root, &rb_runner).unwrap();
     rb_mgr.rollback().unwrap();
     assert_eq!(rb_mgr.state.as_ref().unwrap().phase, "rolled-back");
@@ -510,7 +424,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     );
 
     // 2) Auto-rollback triggered when sleep resume loses manual mode.
-    let fail_runner = RecordingRunner::default();
+    let fail_runner = ScriptedRunner::default();
     fail_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
     for _ in 0..5 {
         fail_runner.push_reply("systemctl", CmdOutput::ok("active\n"));
@@ -552,7 +466,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     // 3) Tampered source config fails both verify_bundle() and single-pass install()
     //    without leaving an orphan backup or running pacman -U / systemctl.
     fs::write(&input_file, b"tampered").unwrap();
-    let tamper_runner = RecordingRunner::default();
+    let tamper_runner = ScriptedRunner::default();
     let tamper_mgr = DeploymentManager::new(&bundle, &root, &tamper_runner);
     assert!(tamper_mgr
         .verify_bundle()
@@ -566,7 +480,7 @@ fn deployment_install_rollback_and_checksum_verification() {
         b"tampered",
     )
     .unwrap();
-    let tamper_install_runner = RecordingRunner::default();
+    let tamper_install_runner = ScriptedRunner::default();
     tamper_install_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
     let mut tamper_install_mgr =
         DeploymentManager::new(&bundle, &tamper_install_root, &tamper_install_runner);
@@ -578,7 +492,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     if tamper_deployments.is_dir() {
         assert_eq!(fs::read_dir(&tamper_deployments).unwrap().count(), 0);
     }
-    let calls = tamper_install_runner.calls.borrow();
+    let calls = tamper_install_runner.calls();
     assert!(!calls
         .iter()
         .any(|(c, a, _)| c == "pacman" && a.iter().any(|x| x == "-U")));
@@ -605,7 +519,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     .unwrap();
     let bad_sha_root = tmp.path().join("sysroot-bad-sha");
     fs::create_dir_all(&bad_sha_root).unwrap();
-    let bad_sha_runner = RecordingRunner::default();
+    let bad_sha_runner = ScriptedRunner::default();
     let mut bad_sha_mgr = DeploymentManager::new(&bad_sha_bundle, &bad_sha_root, &bad_sha_runner);
     let err = bad_sha_mgr.install().unwrap_err();
     assert!(err.contains("Invalid packageSha256"), "got {err}");
@@ -634,7 +548,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     .unwrap();
     let bad_pkg_root = tmp.path().join("sysroot-bad-pkg");
     fs::create_dir_all(&bad_pkg_root).unwrap();
-    let bad_pkg_runner = RecordingRunner::default();
+    let bad_pkg_runner = ScriptedRunner::default();
     bad_pkg_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
     let mut bad_pkg_mgr = DeploymentManager::new(&bad_pkg_bundle, &bad_pkg_root, &bad_pkg_runner);
     let err = bad_pkg_mgr.install().unwrap_err();
@@ -645,7 +559,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     if bad_pkg_deployments.is_dir() {
         assert_eq!(fs::read_dir(&bad_pkg_deployments).unwrap().count(), 0);
     }
-    let bad_pkg_calls = bad_pkg_runner.calls.borrow();
+    let bad_pkg_calls = bad_pkg_runner.calls();
     assert!(!bad_pkg_calls
         .iter()
         .any(|(c, a, _)| c == "pacman" && a.iter().any(|x| x == "-U")));
@@ -673,7 +587,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     .unwrap();
     let bad_caps_root = tmp.path().join("sysroot-bad-caps");
     fs::create_dir_all(&bad_caps_root).unwrap();
-    let bad_caps_runner = RecordingRunner::default();
+    let bad_caps_runner = ScriptedRunner::default();
     bad_caps_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
     let mut bad_caps_mgr =
         DeploymentManager::new(&bad_caps_bundle, &bad_caps_root, &bad_caps_runner);
@@ -705,7 +619,7 @@ fn desktop_transition_quiesce_activate_and_restore_follows_adr01() {
     )
     .unwrap();
 
-    let runner = RecordingRunner::default();
+    let runner = ScriptedRunner::default();
     runner.push_reply(
         "systemctl",
         CmdOutput::ok(r#"[{"unit":"tuxedo-power-tray.service","active":"active"},{"unit":"unrelated.service","active":"active"}]"#),
@@ -785,37 +699,29 @@ fn capture_gallery_verifies_all_pages_and_writes_manifest() {
     .unwrap();
 
     let output_dir = tmp.path().join("gallery");
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
+    let repo_root = repo_root();
 
-    let runner = RecordingRunner {
-        on_call: Some(Box::new(|prog, args, envs| match prog {
-            "dbus-run-session" => {
-                let dir = envs
-                    .iter()
-                    .find(|(k, _)| *k == "UCC_SCREENSHOT_DIR")
-                    .map(|(_, v)| PathBuf::from(v))
-                    .unwrap();
-                let theme = envs
-                    .iter()
-                    .find(|(k, _)| *k == "UCC_AUDIT_THEME")
-                    .map(|(_, v)| *v)
-                    .unwrap();
-                for page in GALLERY_PAGES {
-                    fs::write(dir.join(format!("{page}.png")), format!("{theme}:{page}")).unwrap();
-                }
-                Some(CmdOutput::ok(""))
+    let runner = ScriptedRunner::with_env_hook(|prog, args, envs| match prog {
+        "dbus-run-session" => {
+            let dir = envs
+                .iter()
+                .find(|(k, _)| *k == "UCC_SCREENSHOT_DIR")
+                .map(|(_, v)| PathBuf::from(v))
+                .unwrap();
+            let theme = envs
+                .iter()
+                .find(|(k, _)| *k == "UCC_AUDIT_THEME")
+                .map(|(_, v)| *v)
+                .unwrap();
+            for page in GALLERY_PAGES {
+                fs::write(dir.join(format!("{page}.png")), format!("{theme}:{page}")).unwrap();
             }
-            "git" if args.iter().any(|a| a == "rev-parse") => Some(CmdOutput::ok("cafebabe1234\n")),
-            "pkg-config" => Some(CmdOutput::ok("6.8.1\n")),
-            _ => None,
-        })),
-        ..Default::default()
-    };
+            Some(CmdOutput::ok(""))
+        }
+        "git" if args.iter().any(|a| a == "rev-parse") => Some(CmdOutput::ok("cafebabe1234\n")),
+        "pkg-config" => Some(CmdOutput::ok("6.8.1\n")),
+        _ => None,
+    });
 
     let manifest = capture_gallery(
         &CaptureGalleryArgs {
@@ -994,7 +900,7 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
         .unwrap(),
     )
     .unwrap();
-    let runner = RecordingRunner::default();
+    let runner = ScriptedRunner::default();
     let mgr = DeploymentManager::new(&traversal_bundle, &root, &runner);
     let err = mgr.verify_bundle().unwrap_err();
     assert!(
@@ -1083,7 +989,7 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
     )
     .unwrap();
 
-    let install_runner = RecordingRunner::default();
+    let install_runner = ScriptedRunner::default();
     install_runner.push_reply("pacman", CmdOutput::fail(1, "not installed")); // -Q check
     for _ in 0..5 {
         install_runner.push_reply("systemctl", CmdOutput::ok("active\n"));
@@ -1212,7 +1118,7 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
         .unwrap();
         let sym_root = tmp.path().join("sysroot-sym-caps");
         fs::create_dir_all(&sym_root).unwrap();
-        let sym_runner = RecordingRunner::default();
+        let sym_runner = ScriptedRunner::default();
         sym_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
         let mut sym_mgr = DeploymentManager::new(&sym_caps_bundle, &sym_root, &sym_runner);
         let err = sym_mgr.install().unwrap_err();
@@ -1248,7 +1154,7 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
             sym_manifest_bundle.join("deployment.json"),
         )
         .unwrap();
-        let sym_manifest_runner = RecordingRunner::default();
+        let sym_manifest_runner = ScriptedRunner::default();
         let sym_manifest_mgr =
             DeploymentManager::new(&sym_manifest_bundle, &sym_root, &sym_manifest_runner);
         let err = sym_manifest_mgr
@@ -1273,42 +1179,34 @@ fn prepare_deployment_uses_offline_manifest_and_rust_import_check_fallback() {
     // Remove C++ ucc-import-check to exercise Rust fallback.
     fs::remove_file(build_dir.join("bin/ucc-import-check")).unwrap();
 
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
+    let repo_root = repo_root();
 
-    let runner = RecordingRunner {
-        on_call: Some(Box::new(|prog, args, envs| match prog {
-            "cmake" => {
-                let dest = envs
-                    .iter()
-                    .find(|(k, _)| *k == "DESTDIR")
-                    .map(|(_, v)| PathBuf::from(v))
-                    .unwrap();
-                fs::create_dir_all(dest.join("usr/bin")).unwrap();
-                fs::write(dest.join("usr/bin/uccd"), b"elf").unwrap();
-                Some(CmdOutput::ok("installed"))
+    let runner = ScriptedRunner::with_env_hook(|prog, args, envs| match prog {
+        "cmake" => {
+            let dest = envs
+                .iter()
+                .find(|(k, _)| *k == "DESTDIR")
+                .map(|(_, v)| PathBuf::from(v))
+                .unwrap();
+            fs::create_dir_all(dest.join("usr/bin")).unwrap();
+            fs::write(dest.join("usr/bin/uccd"), b"elf").unwrap();
+            Some(CmdOutput::ok("installed"))
+        }
+        "git" => {
+            if args.iter().any(|a| a == "rev-parse") {
+                Some(CmdOutput::ok("deadbeefcafebabe\n"))
+            } else {
+                Some(CmdOutput::ok("42\n"))
             }
-            "git" => {
-                if args.iter().any(|a| a == "rev-parse") {
-                    Some(CmdOutput::ok("deadbeefcafebabe\n"))
-                } else {
-                    Some(CmdOutput::ok("42\n"))
-                }
-            }
-            "bsdtar" => {
-                let pkg_idx = args.iter().position(|a| a == "--file").unwrap() + 1;
-                fs::write(&args[pkg_idx], b"fake-zstd-pkg").unwrap();
-                Some(CmdOutput::ok(""))
-            }
-            "pacman" => Some(CmdOutput::ok("Name : ucc-rusted\n")),
-            _ => Some(CmdOutput::ok("")),
-        })),
-        ..Default::default()
-    };
+        }
+        "bsdtar" => {
+            let pkg_idx = args.iter().position(|a| a == "--file").unwrap() + 1;
+            fs::write(&args[pkg_idx], b"fake-zstd-pkg").unwrap();
+            Some(CmdOutput::ok(""))
+        }
+        "pacman" => Some(CmdOutput::ok("Name : ucc-rusted\n")),
+        _ => Some(CmdOutput::ok("")),
+    });
 
     let bundle_dir = tmp.path().join("bundle-rust-fallback");
     let args = PrepareDeploymentArgs {
@@ -1380,7 +1278,7 @@ fn desktop_transition_activate_rolls_back_on_restart_failure_and_poll_timeout() 
     fs::write(&prefs, r#"{"theme":"auto","startMinimized":false}"#).unwrap();
 
     let state_restart_fail = tmp.path().join("state-restart-fail");
-    let r1 = RecordingRunner::default();
+    let r1 = ScriptedRunner::default();
     r1.push_reply("systemctl", CmdOutput::ok("[]"));
     r1.push_reply("systemctl", CmdOutput::ok("active\n"));
     r1.push_reply("/usr/bin/ucc-gui", CmdOutput::ok(""));
@@ -1419,7 +1317,7 @@ fn desktop_transition_activate_rolls_back_on_restart_failure_and_poll_timeout() 
     );
 
     let state_timeout = tmp.path().join("state-timeout");
-    let r2 = RecordingRunner::default();
+    let r2 = ScriptedRunner::default();
     r2.push_reply("systemctl", CmdOutput::ok("[]"));
     r2.push_reply("systemctl", CmdOutput::ok("active\n"));
     r2.push_reply("/usr/bin/ucc-gui", CmdOutput::ok(""));
@@ -1489,7 +1387,7 @@ fn deployment_skips_absent_legacy_units_and_retries_partial_rollback_idempotentl
     )
     .unwrap();
 
-    let runner = RecordingRunner::default();
+    let runner = ScriptedRunner::default();
     runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
     for _ in 0..5 {
         runner.push_reply("systemctl", CmdOutput::ok("inactive\n"));
@@ -1541,7 +1439,7 @@ fn deployment_skips_absent_legacy_units_and_retries_partial_rollback_idempotentl
     fs::create_dir_all(root.join("etc/ucc")).unwrap();
     fs::write(root.join("etc/ucc/settings"), b"{\"v\":2}").unwrap();
 
-    let rb_runner = RecordingRunner::default();
+    let rb_runner = ScriptedRunner::default();
     rb_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
     let mut rb_mgr = DeploymentManager::from_backup(&backup, &root, &rb_runner).unwrap();
     rb_mgr
@@ -1606,7 +1504,7 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
     let bundle_clone = bundle.clone();
     let sysroot_clone = sysroot.clone();
     let verify_handle = std::thread::spawn(move || {
-        let runner = RecordingRunner::default();
+        let runner = ScriptedRunner::default();
         let mgr = DeploymentManager::new(&bundle_clone, &sysroot_clone, &runner);
         let res = mgr.verify_bundle();
         let _ = tx.send(res);
@@ -1652,7 +1550,7 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
     let state_dir_clone = state_dir.clone();
     let home_clone = home.clone();
     let restore_handle = std::thread::spawn(move || {
-        let runner = RecordingRunner::default();
+        let runner = ScriptedRunner::default();
         let transition =
             DesktopTransition::new(&state_dir_clone, &home_clone, &runner).without_user_unit_dir();
         let res = transition.restore();
@@ -1768,7 +1666,7 @@ fn desktop_transition_restore_rejects_intermediate_symlink_in_backup_files() {
     )
     .unwrap();
 
-    let runner = RecordingRunner::default();
+    let runner = ScriptedRunner::default();
     let transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
     let err = transition
         .restore()
@@ -1818,7 +1716,7 @@ fn desktop_transition_restore_preflight_rejects_dir_target_without_mutating_earl
     )
     .unwrap();
 
-    let runner = RecordingRunner::default();
+    let runner = ScriptedRunner::default();
     let transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
     let err = transition
         .restore()
@@ -1854,7 +1752,7 @@ fn desktop_transition_quiesce_stop_failure_preserves_quiescing_state_and_activat
     )
     .unwrap();
 
-    let runner = RecordingRunner::default();
+    let runner = ScriptedRunner::default();
     runner.push_reply(
         "systemctl",
         CmdOutput::ok(r#"[{"unit":"tuxedo-power-tray.service","active":"active"}]"#),
@@ -1900,7 +1798,7 @@ fn desktop_transition_quiesce_stop_failure_preserves_quiescing_state_and_activat
         )
         .unwrap();
 
-        let act_runner = RecordingRunner::default();
+        let act_runner = ScriptedRunner::default();
         let act_transition =
             DesktopTransition::new(&non_quiesced_dir, &home, &act_runner).without_user_unit_dir();
         let err = act_transition
@@ -1926,7 +1824,7 @@ fn desktop_transition_restore_rejects_already_restored_state() {
     fs::create_dir_all(home.join(".config/autostart")).unwrap();
     fs::create_dir_all(&source).unwrap();
 
-    let runner = RecordingRunner::default();
+    let runner = ScriptedRunner::default();
     runner.push_reply("systemctl", CmdOutput::ok("[]")); // list-units during quiesce
     runner.push_reply("systemctl", CmdOutput::ok("")); // stop DESKTOP_STOP_UNITS
     runner.push_reply("systemctl", CmdOutput::ok("")); // user daemon-reload
@@ -1958,12 +1856,7 @@ fn prepare_deployment_cleans_up_new_output_dir_on_failure_and_preserves_existing
     let tmp = TempDir::new().unwrap();
     let (data, tcc_dir, tcc_archive, sysfs_leds, build_dir, normal_tests, preview_tests) =
         write_sample_inputs(tmp.path());
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
+    let repo_root = repo_root();
 
     let base_args = PrepareDeploymentArgs {
         build_dir,
@@ -1979,13 +1872,10 @@ fn prepare_deployment_cleans_up_new_output_dir_on_failure_and_preserves_existing
 
     // 1) Newly created output_dir is removed when `cmake --install` fails.
     let cmake_fail_dir = tmp.path().join("bundle-cmake-fail");
-    let cmake_fail_runner = RecordingRunner {
-        on_call: Some(Box::new(|prog, _, _| match prog {
-            "cmake" => Some(CmdOutput::fail(1, "cmake install failed")),
-            _ => Some(CmdOutput::ok("")),
-        })),
-        ..Default::default()
-    };
+    let cmake_fail_runner = ScriptedRunner::with_env_hook(|prog, _, _| match prog {
+        "cmake" => Some(CmdOutput::fail(1, "cmake install failed")),
+        _ => Some(CmdOutput::ok("")),
+    });
     let cmake_args = PrepareDeploymentArgs {
         output_dir: cmake_fail_dir.clone(),
         ..base_args.clone()
@@ -2003,30 +1893,27 @@ fn prepare_deployment_cleans_up_new_output_dir_on_failure_and_preserves_existing
 
     // 2) Newly created output_dir is removed when `bsdtar` fails.
     let tar_fail_dir = tmp.path().join("bundle-bsdtar-fail");
-    let tar_fail_runner = RecordingRunner {
-        on_call: Some(Box::new(|prog, args, envs| match prog {
-            "cmake" => {
-                let dest = envs
-                    .iter()
-                    .find(|(k, _)| *k == "DESTDIR")
-                    .map(|(_, v)| PathBuf::from(v))
-                    .unwrap();
-                fs::create_dir_all(dest.join("usr/bin")).unwrap();
-                fs::write(dest.join("usr/bin/uccd"), b"elf").unwrap();
-                Some(CmdOutput::ok("installed"))
+    let tar_fail_runner = ScriptedRunner::with_env_hook(|prog, args, envs| match prog {
+        "cmake" => {
+            let dest = envs
+                .iter()
+                .find(|(k, _)| *k == "DESTDIR")
+                .map(|(_, v)| PathBuf::from(v))
+                .unwrap();
+            fs::create_dir_all(dest.join("usr/bin")).unwrap();
+            fs::write(dest.join("usr/bin/uccd"), b"elf").unwrap();
+            Some(CmdOutput::ok("installed"))
+        }
+        "git" => {
+            if args.iter().any(|a| a == "rev-parse") {
+                Some(CmdOutput::ok("deadbeefcafebabe\n"))
+            } else {
+                Some(CmdOutput::ok("42\n"))
             }
-            "git" => {
-                if args.iter().any(|a| a == "rev-parse") {
-                    Some(CmdOutput::ok("deadbeefcafebabe\n"))
-                } else {
-                    Some(CmdOutput::ok("42\n"))
-                }
-            }
-            "bsdtar" => Some(CmdOutput::fail(1, "bsdtar failed")),
-            _ => Some(CmdOutput::ok("")),
-        })),
-        ..Default::default()
-    };
+        }
+        "bsdtar" => Some(CmdOutput::fail(1, "bsdtar failed")),
+        _ => Some(CmdOutput::ok("")),
+    });
     let tar_args = PrepareDeploymentArgs {
         output_dir: tar_fail_dir.clone(),
         ..base_args.clone()

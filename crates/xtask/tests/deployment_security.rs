@@ -7,17 +7,12 @@
 //! - R17: `.github/workflows/release.yml` must verify git tag matches manifest version
 //! - R23: `crates/xtask/tests/build_verification.rs` must check all 12 workspace members including `ucc-session-agent`
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
+use common::repo_root as workspace_root;
 
 fn strip_inline_hash_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
@@ -396,13 +391,6 @@ fn extract_yaml_job_steps(job_block: &str) -> Vec<String> {
         steps.push(current.join("\n"));
     }
     steps
-}
-
-fn filter_slash_comment_lines(text: &str) -> String {
-    text.lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn skip_yaml_anchor_bytes(bytes: &[u8], mut i: usize) -> usize {
@@ -2809,6 +2797,47 @@ fn assert_no_secrets_in_run_expressions(workflow_name: &str, line: &str, line_no
     }
 }
 
+fn assert_job_has_no_secrets(job_block: &str) {
+    // (a) Inspect all GitHub Actions `${{ ... }}` expressions via `find_gh_expr_close`
+    // and `gh_expr_references_secrets`.
+    let mut rest = job_block;
+    while let Some(start) = rest.find("${{") {
+        let after_open = &rest[start + 3..];
+        let (expr, next) = match find_gh_expr_close(after_open) {
+            Some(end) => (&after_open[..end], &after_open[end + 2..]),
+            None => (after_open, ""),
+        };
+        assert!(
+            !gh_expr_references_secrets(expr),
+            "job must not reference secrets in GitHub Actions expression '${{{{ {expr} }}}}'"
+        );
+        rest = next;
+    }
+
+    // (b) Case-insensitively forbid `arch_repo_gpg_key` and `arch_repo_gpg_passphrase`.
+    let lower = job_block.to_ascii_lowercase();
+    for forbidden in ["arch_repo_gpg_key", "arch_repo_gpg_passphrase"] {
+        assert!(
+            !lower.contains(forbidden),
+            "job must not reference `{forbidden}` (case-insensitive)"
+        );
+    }
+
+    // (c) Forbid `secrets: inherit` (ignoring case and whitespace).
+    for line in job_block.lines() {
+        let clean = strip_yaml_comment(line).trim();
+        for segment in clean.split([',', '{', '}']) {
+            if let Some((key, val)) = segment.split_once(':') {
+                let key = key.trim().trim_matches(|c| c == '"' || c == '\'');
+                let val = val.trim().trim_matches(|c| c == '"' || c == '\'');
+                if key.eq_ignore_ascii_case("secrets") && val.eq_ignore_ascii_case("inherit") {
+                    panic!("job must not inherit workflow secrets (`secrets: inherit`): `{clean}`");
+                }
+            }
+        }
+    }
+}
+
 fn parse_semver_triple(raw: &str) -> (u64, u64, u64) {
     let base = raw
         .split(|c| ['-', '+', '~'].contains(&c))
@@ -3521,14 +3550,108 @@ fn r23_build_verification_checks_all_workspace_members_including_session_agent()
         "expected 12 workspace members in root Cargo.toml, got {workspace_members:?}"
     );
 
+    fn has_active_test_invoking_fn(source: &str, target_fn: &str) -> bool {
+        fn has_test_attr(attrs: &[syn::Attribute]) -> bool {
+            attrs.iter().any(|attr| {
+                let path = attr.path();
+                path.is_ident("test")
+                    || (path.segments.len() >= 2
+                        && path.segments.last().is_some_and(|s| s.ident == "test"))
+            })
+        }
+
+        fn has_ignore_attr(attrs: &[syn::Attribute]) -> bool {
+            attrs.iter().any(|attr| attr.path().is_ident("ignore"))
+        }
+
+        struct CallFinder<'a> {
+            target_fn: &'a str,
+            found: bool,
+        }
+
+        impl<'ast> syn::visit::Visit<'ast> for CallFinder<'_> {
+            fn visit_item(&mut self, _item: &'ast syn::Item) {
+                // Do not treat unused nested item definitions as active test calls.
+            }
+
+            fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+                if self.found {
+                    return;
+                }
+                if let syn::Expr::Path(expr_path) = &*call.func {
+                    if expr_path
+                        .path
+                        .segments
+                        .last()
+                        .is_some_and(|seg| seg.ident == self.target_fn)
+                    {
+                        self.found = true;
+                        return;
+                    }
+                }
+                syn::visit::visit_expr_call(self, call);
+            }
+        }
+
+        fn scan_items(items: &[syn::Item], target_fn: &str) -> bool {
+            for item in items {
+                match item {
+                    syn::Item::Fn(item_fn) => {
+                        if has_test_attr(&item_fn.attrs) && !has_ignore_attr(&item_fn.attrs) {
+                            let mut finder = CallFinder {
+                                target_fn,
+                                found: false,
+                            };
+                            syn::visit::visit_block(&mut finder, &item_fn.block);
+                            if finder.found {
+                                return true;
+                            }
+                        }
+                    }
+                    syn::Item::Mod(item_mod) => {
+                        if let Some((_, sub_items)) = &item_mod.content {
+                            if scan_items(sub_items, target_fn) {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+
+        let parsed = syn::parse_file(source).expect("build_verification source must be valid Rust");
+        scan_items(&parsed.items, target_fn)
+    }
+
     let bv_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/build_verification.rs");
-    let bv_src = filter_slash_comment_lines(
-        &fs::read_to_string(&bv_path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", bv_path.display())),
+    let bv_raw = fs::read_to_string(&bv_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", bv_path.display()));
+    assert!(
+        has_active_test_invoking_fn(&bv_raw, "verify_workspace_msrv_and_members"),
+        "R23: build_verification.rs must invoke the shared verify_workspace_msrv_and_members helper in an active #[test] without #[ignore]"
     );
     assert!(
-        bv_src.contains("verify_workspace_msrv_and_members"),
-        "R23: build_verification.rs must invoke the shared verify_workspace_msrv_and_members helper"
+        !has_active_test_invoking_fn(
+            "#[test]\nfn commented_only() { /* verify_workspace_msrv_and_members */ }\n",
+            "verify_workspace_msrv_and_members"
+        ),
+        "R23: block-commented verify_workspace_msrv_and_members must not satisfy AST check"
+    );
+    assert!(
+        !has_active_test_invoking_fn(
+            "#[test]\n#[ignore]\nfn ignored_test() { xtask::verify_workspace_msrv_and_members(root, \"Root\"); }\n",
+            "verify_workspace_msrv_and_members"
+        ),
+        "R23: #[test] #[ignore] function must not satisfy active test AST check"
+    );
+    assert!(
+        !has_active_test_invoking_fn(
+            "#[test]\n#[ignore = \"temporarily disabled\"]\nfn ignored_with_reason() { xtask::verify_workspace_msrv_and_members(root, \"Root\"); }\n",
+            "verify_workspace_msrv_and_members"
+        ),
+        "R23: #[test] #[ignore = \"...\"] function must not satisfy active test AST check"
     );
 
     // Exercise the real discovery helper against the live workspace and confirm all 12 members
@@ -3729,12 +3852,7 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
             && arch_block.contains("arch-packages-unsigned"),
         "release.yml arch-packages job must depend on dist, export packages_sha256, and build unsigned packages via --mode build-only"
     );
-    assert!(
-        !arch_block.contains("ARCH_REPO_GPG_KEY")
-            && !arch_block.contains("ARCH_REPO_GPG_PASSPHRASE")
-            && !arch_block.contains("secrets."),
-        "release.yml arch-packages job must not receive signing secrets"
-    );
+    assert_job_has_no_secrets(arch_block);
     assert!(
         pages_block.contains("group: arch-pacman-pages")
             && pages_block.contains("cancel-in-progress: false")
@@ -5572,6 +5690,56 @@ fn r9_02_and_r9_03_helper_regressions() {
         assert!(
             !prepare_deployment_ast_invokes_install_runtime(src),
             "R9-03: {label} must return false"
+        );
+    }
+}
+
+#[test]
+fn assert_job_has_no_secrets_rejects_case_bracket_tojson_and_inherit() {
+    let clean_job = r#"
+  arch-packages:
+    runs-on: ubuntu-24.04
+    outputs:
+      packages_sha256: ${{ steps.build.outputs.packages_sha256 }}
+    steps:
+      - run: echo "clean build"
+"#;
+    assert_job_has_no_secrets(clean_job);
+
+    let fixtures = [
+        (
+            "SECRETS.arch_repo_gpg_key",
+            "  job:\n    env:\n      KEY: ${{ SECRETS.arch_repo_gpg_key }}\n",
+        ),
+        (
+            "secrets['ARCH_REPO_GPG_KEY']",
+            "  job:\n    env:\n      KEY: ${{ secrets['ARCH_REPO_GPG_KEY'] }}\n",
+        ),
+        (
+            "toJSON(secrets)",
+            "  job:\n    env:\n      DUMP: ${{ toJSON(secrets) }}\n",
+        ),
+        (
+            "secrets: inherit",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    secrets: inherit\n",
+        ),
+        (
+            "SECRETS :  INHERIT",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    SECRETS :  INHERIT\n",
+        ),
+        (
+            "arch_repo_gpg_passphrase (mixed case)",
+            "  job:\n    env:\n      PASS: $Arch_Repo_Gpg_Passphrase\n",
+        ),
+    ];
+
+    for (label, fixture) in fixtures {
+        let err = std::panic::catch_unwind(|| assert_job_has_no_secrets(fixture))
+            .expect_err(&format!("assert_job_has_no_secrets must reject `{label}`"));
+        let msg = panic_payload_msg(err.as_ref());
+        assert!(
+            msg.contains("job must not reference") || msg.contains("secrets: inherit"),
+            "assert_job_has_no_secrets must reject `{label}`: unexpected panic message: {msg}"
         );
     }
 }

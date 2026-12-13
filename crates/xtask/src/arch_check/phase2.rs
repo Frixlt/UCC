@@ -14,7 +14,7 @@ use syn::{
 
 use super::rust_ast::{
     attr_has_path_override, expr_is_cfg_test, has_cfg_test_attr, impl_item_attrs, item_attrs,
-    stmt_is_cfg_test, trait_item_attrs, unraw_ident,
+    path_is_unraw_ident, stmt_is_cfg_test, trait_item_attrs, unraw_ident,
 };
 use super::{
     check_existing_ancestors_no_symlinks, check_path_no_symlinks, Phase2GateReport,
@@ -82,24 +82,9 @@ pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
         return Phase2GateReport::err(RULE, missing.join("; "));
     }
 
-    let target_dir = match std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        Some(raw) => {
-            let p = std::path::PathBuf::from(raw);
-            if p.is_relative() {
-                match std::env::current_dir() {
-                    Ok(cwd) => cwd.join(p),
-                    Err(e) => {
-                        return Phase2GateReport::err(
-                            RULE,
-                            format!("Failed resolving CARGO_TARGET_DIR: {e}"),
-                        )
-                    }
-                }
-            } else {
-                p
-            }
-        }
-        None => root.join("target"),
+    let target_dir = match crate::resolve_cargo_target_dir(&root) {
+        Ok(dir) => dir,
+        Err(e) => return Phase2GateReport::err(RULE, e),
     };
     if let Err(e) = check_existing_ancestors_no_symlinks(&target_dir, "target_dir") {
         return Phase2GateReport::err(RULE, e);
@@ -930,13 +915,6 @@ fn validate_ec_write_clear_mask_fn(
             "{rel_path}: `{fn_name}` missing required `0x07B9 => 0x80` mapping"
         ));
     }
-}
-
-fn path_is_unraw_ident(path: &syn::Path, name: &str) -> bool {
-    path.leading_colon.is_none()
-        && path.segments.len() == 1
-        && path.segments[0].arguments.is_none()
-        && unraw_ident(&path.segments[0].ident) == name
 }
 
 fn collect_pat_u64s(pat: &Pat, out: &mut Vec<u64>) -> bool {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![allow(dead_code)]
 
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use xtask::maintenance::{CmdOutput, CommandRunner};
@@ -9,8 +11,6 @@ use xtask::maintenance::{CmdOutput, CommandRunner};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::path::PathBuf;
 
 /// Restores file or directory permissions on drop so `TempDir` cleanup always succeeds.
 #[cfg(unix)]
@@ -31,6 +31,15 @@ impl Drop for ChmodGuard {
     fn drop(&mut self) {
         let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
     }
+}
+
+pub fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 pub fn env_is_truthy(name: &str) -> bool {
@@ -66,14 +75,30 @@ pub fn xtask_bin() -> &'static str {
     env!("CARGO_BIN_EXE_xtask")
 }
 
+pub type RecordedCall = (String, Vec<String>, Vec<(String, String)>);
 pub type RunnerFn = Box<dyn Fn(&str, &[String]) -> Result<CmdOutput, String> + Send + Sync>;
+pub type EnvCallHook =
+    Box<dyn Fn(&str, &[String], &[(&str, &str)]) -> Option<CmdOutput> + Send + Sync>;
 
 pub struct ScriptedRunner {
-    calls: Mutex<Vec<(String, Vec<String>)>>,
-    handler: RunnerFn,
+    calls: Mutex<Vec<RecordedCall>>,
+    scripted: Mutex<BTreeMap<String, VecDeque<CmdOutput>>>,
+    handler: Option<RunnerFn>,
+    on_call: Option<EnvCallHook>,
 }
 
 pub type MockRunner = ScriptedRunner;
+
+impl Default for ScriptedRunner {
+    fn default() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            scripted: Mutex::new(BTreeMap::new()),
+            handler: None,
+            on_call: None,
+        }
+    }
+}
 
 impl ScriptedRunner {
     pub fn new<F>(f: F) -> Self
@@ -82,31 +107,79 @@ impl ScriptedRunner {
     {
         Self {
             calls: Mutex::new(Vec::new()),
-            handler: Box::new(f),
+            scripted: Mutex::new(BTreeMap::new()),
+            handler: Some(Box::new(f)),
+            on_call: None,
         }
     }
 
-    pub fn recorded_calls(&self) -> Vec<(String, Vec<String>)> {
+    pub fn with_env_hook<F>(f: F) -> Self
+    where
+        F: Fn(&str, &[String], &[(&str, &str)]) -> Option<CmdOutput> + Send + Sync + 'static,
+    {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            scripted: Mutex::new(BTreeMap::new()),
+            handler: None,
+            on_call: Some(Box::new(f)),
+        }
+    }
+
+    pub fn push_reply(&self, prog: &str, reply: CmdOutput) {
+        self.scripted
+            .lock()
+            .unwrap()
+            .entry(prog.to_string())
+            .or_default()
+            .push_back(reply);
+    }
+
+    pub fn calls(&self) -> Vec<RecordedCall> {
         self.calls.lock().unwrap().clone()
+    }
+
+    pub fn recorded_calls(&self) -> Vec<(String, Vec<String>)> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(prog, args, _)| (prog.clone(), args.clone()))
+            .collect()
     }
 }
 
 impl CommandRunner for ScriptedRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<CmdOutput, String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((program.to_string(), args.to_vec()));
-        (self.handler)(program, args)
+        self.run_with_env(program, args, &[])
     }
 
     fn run_with_env(
         &self,
         program: &str,
         args: &[String],
-        _env: &[(&str, &str)],
+        envs: &[(&str, &str)],
     ) -> Result<CmdOutput, String> {
-        self.run(program, args)
+        self.calls.lock().unwrap().push((
+            program.to_string(),
+            args.to_vec(),
+            envs.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        ));
+        if let Some(cb) = &self.on_call {
+            if let Some(res) = cb(program, args, envs) {
+                return Ok(res);
+            }
+        }
+        if let Some(handler) = &self.handler {
+            return handler(program, args);
+        }
+        if let Some(queue) = self.scripted.lock().unwrap().get_mut(program) {
+            if let Some(res) = queue.pop_front() {
+                return Ok(res);
+            }
+        }
+        Ok(CmdOutput::ok(""))
     }
 }
 

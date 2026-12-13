@@ -19,10 +19,10 @@ pub(crate) fn unraw_ident(ident: &syn::Ident) -> String {
 }
 
 fn meta_has_path_override(meta: &syn::Meta) -> bool {
-    let last = meta.path().segments.last().map(|s| unraw_ident(&s.ident));
-    match last.as_deref() {
-        Some("path") => true,
-        Some("cfg_attr") => match meta {
+    if path_is_unraw_ident(meta.path(), "path") {
+        true
+    } else if path_is_unraw_ident(meta.path(), "cfg_attr") {
+        match meta {
             syn::Meta::List(list) => list
                 .parse_args_with(
                     syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
@@ -30,8 +30,9 @@ fn meta_has_path_override(meta: &syn::Meta) -> bool {
                 .map(|items| items.iter().skip(1).any(meta_has_path_override))
                 .unwrap_or(true),
             _ => false,
-        },
-        _ => false,
+        }
+    } else {
+        false
     }
 }
 
@@ -41,7 +42,7 @@ pub(crate) fn attr_has_path_override(attr: &Attribute) -> bool {
     meta_has_path_override(&attr.meta)
 }
 
-fn path_is_unraw_ident(path: &syn::Path, expected: &str) -> bool {
+pub(crate) fn path_is_unraw_ident(path: &syn::Path, expected: &str) -> bool {
     path.leading_colon.is_none()
         && path.segments.len() == 1
         && matches!(path.segments[0].arguments, syn::PathArguments::None)
@@ -62,7 +63,7 @@ fn is_cfg_test_attribute(attr_body: &str) -> bool {
     }
 }
 
-fn meta_is_cfg_test(meta: &syn::Meta) -> bool {
+pub(crate) fn meta_is_cfg_test(meta: &syn::Meta) -> bool {
     match meta {
         syn::Meta::Path(p) => path_is_unraw_ident(p, "test"),
         syn::Meta::List(list) if path_is_unraw_ident(&list.path, "all") => list
@@ -119,7 +120,7 @@ pub(crate) fn preprocess_rust_source(
     strip_rust_comments_and_strings(source, &line_starts, &skip_ranges, strip_strings)
 }
 
-fn compute_line_starts(src: &str) -> Vec<usize> {
+pub(crate) fn compute_line_starts(src: &str) -> Vec<usize> {
     std::iter::once(0)
         .chain(
             src.bytes()
@@ -135,7 +136,7 @@ struct CfgTestSpanCollector<'a> {
     ranges: Vec<(usize, usize)>,
 }
 
-fn token_stream_byte_range(
+pub(crate) fn token_stream_byte_range(
     src: &str,
     ls: &[usize],
     ts: proc_macro2::TokenStream,
@@ -250,7 +251,7 @@ impl<'ast> Visit<'ast> for CfgTestSpanCollector<'_> {
     }
 }
 
-pub(super) fn item_attrs(item: &Item) -> &[Attribute] {
+pub(crate) fn item_attrs(item: &Item) -> &[Attribute] {
     match item {
         Item::Const(i) => &i.attrs,
         Item::Enum(i) => &i.attrs,
@@ -271,7 +272,7 @@ pub(super) fn item_attrs(item: &Item) -> &[Attribute] {
     }
 }
 
-pub(super) fn impl_item_attrs(item: &syn::ImplItem) -> &[Attribute] {
+pub(crate) fn impl_item_attrs(item: &syn::ImplItem) -> &[Attribute] {
     match item {
         syn::ImplItem::Const(i) => &i.attrs,
         syn::ImplItem::Fn(i) => &i.attrs,
@@ -281,7 +282,7 @@ pub(super) fn impl_item_attrs(item: &syn::ImplItem) -> &[Attribute] {
     }
 }
 
-pub(super) fn trait_item_attrs(item: &syn::TraitItem) -> &[Attribute] {
+pub(crate) fn trait_item_attrs(item: &syn::TraitItem) -> &[Attribute] {
     match item {
         syn::TraitItem::Const(i) => &i.attrs,
         syn::TraitItem::Fn(i) => &i.attrs,
@@ -291,7 +292,7 @@ pub(super) fn trait_item_attrs(item: &syn::TraitItem) -> &[Attribute] {
     }
 }
 
-pub(super) fn expr_attrs(expr: &Expr) -> &[Attribute] {
+pub(crate) fn expr_attrs(expr: &Expr) -> &[Attribute] {
     match expr {
         Expr::Array(e) => &e.attrs,
         Expr::Assign(e) => &e.attrs,
@@ -339,7 +340,7 @@ pub(super) fn expr_attrs(expr: &Expr) -> &[Attribute] {
 /// Returns `true` if `expr` has a `#[cfg(test)]` attribute, accounting for `syn` 2.x
 /// attaching statement-level attributes on `#[cfg(test)] v = ...;` to `Expr::Assign.left`
 /// (and compound assignment `Expr::Binary.left`).
-pub(super) fn expr_is_cfg_test(expr: &Expr) -> bool {
+pub(crate) fn expr_is_cfg_test(expr: &Expr) -> bool {
     has_cfg_test_attr(expr_attrs(expr))
         || match expr {
             Expr::Assign(a) => expr_is_cfg_test(&a.left),
@@ -350,7 +351,7 @@ pub(super) fn expr_is_cfg_test(expr: &Expr) -> bool {
         }
 }
 
-pub(super) fn stmt_is_cfg_test(stmt: &syn::Stmt) -> bool {
+pub(crate) fn stmt_is_cfg_test(stmt: &syn::Stmt) -> bool {
     match stmt {
         syn::Stmt::Local(l) => has_cfg_test_attr(&l.attrs),
         syn::Stmt::Item(i) => has_cfg_test_attr(item_attrs(i)),
@@ -376,7 +377,7 @@ fn strip_rust_comments_and_strings(
     String::from_utf8(out).map_err(|e| format!("preprocessed Rust source is not valid UTF-8: {e}"))
 }
 
-fn span_bytes(src: &str, ls: &[usize], sp: proc_macro2::Span) -> Option<(usize, usize)> {
+pub(crate) fn span_bytes(src: &str, ls: &[usize], sp: proc_macro2::Span) -> Option<(usize, usize)> {
     let to_byte = |lc: proc_macro2::LineColumn| -> Option<usize> {
         let base = *ls.get(lc.line.checked_sub(1)?)?;
         let end = ls.get(lc.line).copied().unwrap_or(src.len());
@@ -504,37 +505,38 @@ pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
 }
 
 struct ExtractedPathAttrs {
-    paths: Vec<String>,
+    paths: Vec<(String, bool)>,
     has_unconditional_path: bool,
 }
 
-fn collect_meta_path_attrs(meta: &syn::Meta, conditional: bool, out: &mut ExtractedPathAttrs) {
-    let last = meta.path().segments.last().map(|s| unraw_ident(&s.ident));
-    match last.as_deref() {
-        Some("path") => {
-            if let syn::Meta::NameValue(nv) = meta {
-                if let Expr::Lit(el) = &nv.value {
-                    if let syn::Lit::Str(ls) = &el.lit {
-                        out.paths.push(ls.value());
-                        if !conditional {
-                            out.has_unconditional_path = true;
-                        }
+fn collect_meta_path_attrs(
+    meta: &syn::Meta,
+    conditional: bool,
+    in_cfg_test: bool,
+    out: &mut ExtractedPathAttrs,
+) {
+    if path_is_unraw_ident(meta.path(), "path") {
+        if let syn::Meta::NameValue(nv) = meta {
+            if let Expr::Lit(el) = &nv.value {
+                if let syn::Lit::Str(ls) = &el.lit {
+                    out.paths.push((ls.value(), in_cfg_test));
+                    if !conditional {
+                        out.has_unconditional_path = true;
                     }
                 }
             }
         }
-        Some("cfg_attr") => {
-            if let syn::Meta::List(list) = meta {
-                if let Ok(items) = list.parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                ) {
-                    for nested in items.iter().skip(1) {
-                        collect_meta_path_attrs(nested, true, out);
-                    }
+    } else if path_is_unraw_ident(meta.path(), "cfg_attr") {
+        if let syn::Meta::List(list) = meta {
+            if let Ok(items) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) {
+                let pred_is_test = items.first().is_some_and(meta_is_cfg_test);
+                for nested in items.iter().skip(1) {
+                    collect_meta_path_attrs(nested, true, in_cfg_test || pred_is_test, out);
                 }
             }
         }
-        _ => {}
     }
 }
 
@@ -544,7 +546,7 @@ fn extract_path_attrs(attrs: &[Attribute]) -> ExtractedPathAttrs {
         has_unconditional_path: false,
     };
     for attr in attrs {
-        collect_meta_path_attrs(&attr.meta, false, &mut out);
+        collect_meta_path_attrs(&attr.meta, false, false, &mut out);
     }
     out
 }
@@ -620,32 +622,37 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
         if has_cfg_test_attr(&item.attrs) {
             self.in_cfg_test = true;
         }
+        let mod_in_cfg_test = self.in_cfg_test;
         let mod_name = unraw_ident(&item.ident);
         let path_attrs = extract_path_attrs(&item.attrs);
         if item.content.is_none() {
-            let mut candidates = Vec::new();
             if !path_attrs.has_unconditional_path {
-                candidates.extend(resolve_external_mod_candidates(
+                let default_candidates = resolve_external_mod_candidates(
                     self.parent_path,
                     self.parent_is_crate_root,
                     &self.mod_stack,
                     &mod_name,
                     None,
-                ));
+                );
+                if mod_in_cfg_test {
+                    self.test_targets.extend(default_candidates);
+                } else {
+                    self.prod_targets.extend(default_candidates);
+                }
             }
-            for path_attr in &path_attrs.paths {
-                candidates.extend(resolve_external_mod_candidates(
+            for (path_attr, path_is_test) in &path_attrs.paths {
+                let candidates = resolve_external_mod_candidates(
                     self.parent_path,
                     self.parent_is_crate_root,
                     &self.mod_stack,
                     &mod_name,
                     Some(path_attr.as_str()),
-                ));
-            }
-            if self.in_cfg_test {
-                self.test_targets.extend(candidates);
-            } else {
-                self.prod_targets.extend(candidates);
+                );
+                if *path_is_test || mod_in_cfg_test {
+                    self.test_targets.extend(candidates);
+                } else {
+                    self.prod_targets.extend(candidates);
+                }
             }
         } else {
             if !path_attrs.has_unconditional_path {
@@ -653,7 +660,8 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
                 visit::visit_item_mod(self, item);
                 self.mod_stack.pop();
             }
-            for dir in path_attrs.paths {
+            for (dir, dir_is_test) in path_attrs.paths {
+                self.in_cfg_test = mod_in_cfg_test || dir_is_test;
                 self.mod_stack.push((dir, true));
                 visit::visit_item_mod(self, item);
                 self.mod_stack.pop();
@@ -715,15 +723,36 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
         visit::visit_expr(self, expr);
         self.in_cfg_test = prev;
     }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let is_include = path_is_unraw_ident(&mac.path, "include")
+            || (mac.path.segments.len() == 2
+                && matches!(
+                    unraw_ident(&mac.path.segments[0].ident).as_str(),
+                    "core" | "std"
+                )
+                && unraw_ident(&mac.path.segments[1].ident) == "include");
+        if is_include {
+            if let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
+                let parent_dir = self.parent_path.parent().unwrap_or_else(|| Path::new(""));
+                let target = normalize_lexical_path(&parent_dir.join(lit.value()));
+                if self.in_cfg_test {
+                    self.test_targets.push(target);
+                } else {
+                    self.prod_targets.push(target);
+                }
+            }
+        }
+        visit::visit_macro(self, mac);
+    }
 }
 
 fn file_has_prod_main_or_no_main(file: &syn::File) -> bool {
-    if file.attrs.iter().any(|a| {
-        a.path()
-            .segments
-            .last()
-            .is_some_and(|s| unraw_ident(&s.ident) == "no_main")
-    }) {
+    if file
+        .attrs
+        .iter()
+        .any(|a| path_is_unraw_ident(a.path(), "no_main"))
+    {
         return true;
     }
     file.items.iter().any(|item| match item {
@@ -1699,6 +1728,158 @@ mod inline_leaf_test;
                 .iter()
                 .any(|v| v.contains("failed parsing Rust AST with syn:") && v.len() > 50),
             "expected syn error details in violation, got: {rep:?}"
+        );
+    }
+
+    #[test]
+    fn r1_01_qualified_tool_path_and_no_main_attrs_are_not_misclassified() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+#[tool::path = "other.rs"]
+mod prod_mod;
+
+#[cfg(test)]
+#[path = "prod_mod.rs"]
+mod t;
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("prod_mod.rs"),
+            "pub fn bad() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+        fs::write(src.join("other.rs"), "pub fn unused() {}\n").unwrap();
+
+        let excluded = collect_cfg_test_only_files(&[
+            src.join("lib.rs"),
+            src.join("prod_mod.rs"),
+            src.join("other.rs"),
+        ])
+        .unwrap();
+        assert!(
+            !excluded.contains(&normalize_lexical_path(&src.join("prod_mod.rs"))),
+            "prod_mod.rs must remain in prod set, got excluded: {excluded:?}"
+        );
+
+        let parsed = syn::parse_file(
+            r#"
+#![tool::no_main]
+#[tool::path = "other.rs"]
+mod prod_mod;
+"#,
+        )
+        .unwrap();
+        assert!(!file_has_prod_main_or_no_main(&parsed));
+        if let Item::Mod(m) = &parsed.items[0] {
+            assert!(!attr_has_path_override(&m.attrs[0]));
+        } else {
+            panic!("expected Item::Mod");
+        }
+    }
+
+    #[test]
+    fn r1_02_cfg_attr_test_path_marks_external_and_inline_targets_as_test_only() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(src.join("m")).unwrap();
+        fs::create_dir_all(src.join("test_dir")).unwrap();
+
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+#[cfg_attr(test, path = "mock_backend.rs")]
+mod backend;
+
+#[cfg_attr(all(unix, test), path = "test_dir")]
+mod m {
+    mod leaf;
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("backend.rs"),
+            "pub fn prod() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("mock_backend.rs"),
+            "pub fn mock() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("m/leaf.rs"),
+            "pub fn prod_leaf() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("test_dir/leaf.rs"),
+            "pub fn test_leaf() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+
+        let excluded = collect_cfg_test_only_files(&[
+            src.join("lib.rs"),
+            src.join("backend.rs"),
+            src.join("mock_backend.rs"),
+            src.join("m/leaf.rs"),
+            src.join("test_dir/leaf.rs"),
+        ])
+        .unwrap();
+        assert!(excluded.contains(&normalize_lexical_path(&src.join("mock_backend.rs"))));
+        assert!(excluded.contains(&normalize_lexical_path(&src.join("test_dir/leaf.rs"))));
+        assert!(!excluded.contains(&normalize_lexical_path(&src.join("backend.rs"))));
+        assert!(!excluded.contains(&normalize_lexical_path(&src.join("m/leaf.rs"))));
+    }
+
+    #[test]
+    fn r1_03_include_macro_tracks_prod_and_cfg_test_targets() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+include!("prod_inc.rs");
+
+#[cfg(test)]
+#[path = "prod_inc.rs"]
+mod shadow_prod;
+
+#[cfg(test)]
+include!("test_only_inc.rs");
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("prod_inc.rs"),
+            "pub fn prod_inc() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("test_only_inc.rs"),
+            "pub fn test_inc() -> i32 { 0o400000 }\n",
+        )
+        .unwrap();
+
+        let excluded = collect_cfg_test_only_files(&[
+            src.join("lib.rs"),
+            src.join("prod_inc.rs"),
+            src.join("test_only_inc.rs"),
+        ])
+        .unwrap();
+        assert!(
+            !excluded.contains(&normalize_lexical_path(&src.join("prod_inc.rs"))),
+            "prod include! target must not be masked by #[cfg(test)] mod: {excluded:?}"
+        );
+        assert!(
+            excluded.contains(&normalize_lexical_path(&src.join("test_only_inc.rs"))),
+            "#[cfg(test)] include! target must be excluded: {excluded:?}"
         );
     }
 }
