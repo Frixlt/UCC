@@ -189,13 +189,30 @@ pub fn validate_bash_syntax(content: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_bash_comment_start_with_glued_at(
+    bytes: &[u8],
+    i: usize,
+    start: usize,
+    glued_at_start: bool,
+    prev_closed_word_paren: bool,
+) -> bool {
+    if i == start && glued_at_start {
+        return false;
+    }
+    if i == 0 {
+        return true;
+    }
+    if prev_closed_word_paren && bytes[i - 1] == b')' {
+        return false;
+    }
+    matches!(
+        bytes[i - 1],
+        b' ' | b'\t' | b'\r' | b'(' | b')' | b';' | b'&' | b'|' | b'<' | b'>'
+    ) && !has_odd_leading_backslashes(bytes, i - 1)
+}
+
 fn is_bash_comment_start_with_glued(bytes: &[u8], i: usize, glued_at_start: bool) -> bool {
-    (i == 0 && !glued_at_start)
-        || (i > 0
-            && matches!(
-                bytes[i - 1],
-                b' ' | b'\t' | b'\r' | b'(' | b')' | b';' | b'&' | b'|' | b'<' | b'>'
-            ))
+    is_bash_comment_start_with_glued_at(bytes, i, 0, glued_at_start, false)
 }
 
 fn is_bash_comment_start(bytes: &[u8], i: usize) -> bool {
@@ -340,8 +357,8 @@ fn step_in_dq(bytes: &[u8], i: usize, in_dq: &mut bool, stack: &mut Vec<DqEmbedK
     i + 1
 }
 
-/// Shared quote, backslash-escape, and unquoted `${...}` parameter-expansion state
-/// for single-line Bash scanners.
+/// Shared quote, backslash-escape, and unquoted `${...}` / `$(...)` / `$((...))`
+/// expansion state for single-line Bash scanners.
 #[derive(Debug, Clone, Default)]
 struct BashQuoteState {
     in_sq: bool,
@@ -349,12 +366,18 @@ struct BashQuoteState {
     in_dq: bool,
     dq_embed_stack: Vec<DqEmbedKind>,
     param_embed_stack: Vec<DqEmbedKind>,
+    last_closed_word_paren_end: Option<usize>,
 }
 
 impl BashQuoteState {
-    /// Advances past quoted characters, backslash escapes, and unquoted `${...}` expansions.
-    /// Returns `Some(next_i)` if byte `bytes[i]` was consumed by quote/escape/`${...}` state,
-    /// or `None` if `bytes[i]` is an ordinary unquoted top-level character for the caller.
+    fn just_closed_word_paren_at(&self, i: usize) -> bool {
+        self.last_closed_word_paren_end == Some(i)
+    }
+
+    /// Advances past quoted characters, backslash escapes, and unquoted `${...}` / `$(...)` /
+    /// `$((...))` expansions. Returns `Some(next_i)` if byte `bytes[i]` was consumed by
+    /// quote/escape/expansion state, or `None` if `bytes[i]` is an ordinary unquoted top-level
+    /// character for the caller.
     fn step(&mut self, bytes: &[u8], i: usize) -> Option<usize> {
         let len = bytes.len();
         let b = bytes[i];
@@ -382,7 +405,13 @@ impl BashQuoteState {
             ));
         }
         if !self.param_embed_stack.is_empty() {
-            return Some(step_embed_stack(bytes, i, &mut self.param_embed_stack));
+            let was_cmd_subst = self.param_embed_stack.len() == 1
+                && matches!(self.param_embed_stack[0], DqEmbedKind::CmdSubst { .. });
+            let next_i = step_embed_stack(bytes, i, &mut self.param_embed_stack);
+            if was_cmd_subst && self.param_embed_stack.is_empty() {
+                self.last_closed_word_paren_end = Some(next_i);
+            }
+            return Some(next_i);
         }
         if b == b'\\' && i + 1 < len {
             return Some(i + 2);
@@ -395,6 +424,11 @@ impl BashQuoteState {
             if bytes[i + 1] == b'{' {
                 self.param_embed_stack
                     .push(DqEmbedKind::ParamExp { in_dq: false });
+                return Some(i + 2);
+            }
+            if bytes[i + 1] == b'(' {
+                self.param_embed_stack
+                    .push(DqEmbedKind::CmdSubst { paren_depth: 0 });
                 return Some(i + 2);
             }
         }
@@ -412,11 +446,30 @@ impl BashQuoteState {
     }
 }
 
+fn ends_with_word_closing_paren(bytes: &[u8], start: usize, glued_at_start: bool) -> bool {
+    if bytes.last() != Some(&b')') {
+        return false;
+    }
+    if start >= bytes.len() {
+        return glued_at_start;
+    }
+    let mut qs = BashQuoteState::default();
+    let mut i = start;
+    while i < bytes.len() {
+        if let Some(next_i) = qs.step(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        i += 1;
+    }
+    qs.just_closed_word_paren_at(bytes.len())
+}
+
 /// Strips a trailing `# ...` shell comment starting from byte offset `start` outside
-/// single/ANSI-C/double quotes, unquoted `${...}` parameter expansions (including nested
-/// quotes and `$(...)`), and backslash escapes. When `glued_at_start` is `true`, a `#` at
-/// byte offset 0 is glued to the preceding line's non-whitespace token via `\<newline>` and
-/// therefore does not start a comment.
+/// single/ANSI-C/double quotes, unquoted `${...}` / `$(...)` / `$((...))` expansions,
+/// and backslash escapes. When `glued_at_start` is `true`, a `#` at byte offset `start`
+/// is glued to the preceding token (via `\<newline>` or a closing multiline `$(...)` /
+/// `$((...))`) and therefore does not start a comment.
 pub fn strip_bash_comment_from_with_glued(line: &str, start: usize, glued_at_start: bool) -> &str {
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -427,7 +480,15 @@ pub fn strip_bash_comment_from_with_glued(line: &str, start: usize, glued_at_sta
             i = next_i;
             continue;
         }
-        if bytes[i] == b'#' && is_bash_comment_start_with_glued(bytes, i, glued_at_start) {
+        if bytes[i] == b'#'
+            && is_bash_comment_start_with_glued_at(
+                bytes,
+                i,
+                start,
+                glued_at_start,
+                qs.just_closed_word_paren_at(i),
+            )
+        {
             return &line[..i];
         }
         i += 1;
@@ -514,8 +575,12 @@ pub fn is_top_level_func_end(line: &str) -> bool {
             ))
 }
 
-fn next_statement_offset_after(line: &str, after_pos: usize) -> Option<usize> {
-    let code = strip_bash_comment_from(line, after_pos);
+fn next_statement_offset_after_with_glued(
+    line: &str,
+    after_pos: usize,
+    glued_at_start: bool,
+) -> Option<usize> {
+    let code = strip_bash_comment_from_with_glued(line, after_pos, glued_at_start);
     let tail = &code[after_pos..];
     let segments = split_bash_statements(tail);
     if segments.len() >= 2 {
@@ -525,6 +590,10 @@ fn next_statement_offset_after(line: &str, after_pos: usize) -> Option<usize> {
         }
     }
     None
+}
+
+fn next_statement_offset_after(line: &str, after_pos: usize) -> Option<usize> {
+    next_statement_offset_after_with_glued(line, after_pos, false)
 }
 
 fn skip_attached_word_suffix(
@@ -553,10 +622,15 @@ fn top_level_tail_offset_after(
     line: &str,
     after_pos: usize,
     prior_in_cmd: bool,
+    glued_at_start: bool,
 ) -> Option<(usize, bool)> {
     if !prior_in_cmd {
-        let tail_start = skip_attached_word_suffix(line, after_pos, false, false);
-        let code = strip_bash_comment_from(line, tail_start);
+        let tail_start = skip_attached_word_suffix(line, after_pos, glued_at_start, false);
+        let code = strip_bash_comment_from_with_glued(
+            line,
+            tail_start,
+            tail_start == after_pos && glued_at_start,
+        );
         let tail = &code[tail_start..];
         let tail_effective = if ends_with_unescaped_backslash(tail) {
             let no_cr = tail.strip_suffix('\r').unwrap_or(tail);
@@ -568,7 +642,7 @@ fn top_level_tail_offset_after(
             return Some((tail_start, true));
         }
     }
-    next_statement_offset_after(line, after_pos).map(|off| (off, false))
+    next_statement_offset_after_with_glued(line, after_pos, glued_at_start).map(|off| (off, false))
 }
 
 /// Stateful shell manifest line tracker for PKGBUILD / kernel PKGBUILD / dkms.conf.
@@ -577,6 +651,12 @@ fn top_level_tail_offset_after(
 /// multiline single/ANSI-C/double-quoted strings, arithmetic contexts (`$(( ... ))` / `(( ... ))`),
 /// and heredocs (`<<EOF`, `<<'EOF'`, `<<-EOF`) so assignments inside strings, heredocs, or
 /// functions are never misparsed or rewritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParenKind {
+    Subshell,
+    CmdSubst,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BashLineTracker {
     in_func: bool,
@@ -586,8 +666,9 @@ pub struct BashLineTracker {
     in_dq: bool,
     dq_embed_stack: Vec<DqEmbedKind>,
     param_embed_stack: Vec<DqEmbedKind>,
-    paren_depth: usize,
-    arith_paren_depths: Vec<usize>,
+    paren_stack: Vec<ParenKind>,
+    arith_paren_depths: Vec<(usize, bool)>,
+    last_closed_word_paren: bool,
     pending_heredocs: Vec<(String, bool)>,
     prev_line_continued: bool,
     prev_line_continued_by_op: bool,
@@ -695,7 +776,7 @@ impl BashLineTracker {
     }
 
     fn in_nested_expr(&self) -> bool {
-        self.paren_depth > 0
+        !self.paren_stack.is_empty()
             || !self.param_embed_stack.is_empty()
             || !self.arith_paren_depths.is_empty()
     }
@@ -843,11 +924,17 @@ impl BashLineTracker {
                 self.prev_line_glued_token
             } else {
                 code_before_bytes.last().is_some_and(|&b| {
-                    let is_sep = matches!(b, b' ' | b'\t')
-                        || (matches!(b, b';' | b'&' | b'|')
-                            && !has_odd_leading_backslashes(
+                    let unescaped = !has_odd_leading_backslashes(
+                        code_before_bytes,
+                        code_before_bytes.len() - 1,
+                    );
+                    let is_sep = (matches!(b, b' ' | b'\t' | b';' | b'&' | b'|') && unescaped)
+                        || (b == b')'
+                            && unescaped
+                            && !ends_with_word_closing_paren(
                                 code_before_bytes,
-                                code_before_bytes.len() - 1,
+                                start,
+                                glued_at_start,
                             ));
                     !is_sep
                 })
@@ -1110,6 +1197,15 @@ impl BashLineTracker {
         let _ = self.scan_quotes_and_heredocs_until_top_level(line, start, false, false);
     }
 
+    fn scan_quotes_and_heredocs_from_with_glued(
+        &mut self,
+        line: &str,
+        start: usize,
+        glued_at_start: bool,
+    ) {
+        let _ = self.scan_quotes_and_heredocs_until_top_level(line, start, false, glued_at_start);
+    }
+
     fn scan_quotes_and_heredocs_until_top_level(
         &mut self,
         line: &str,
@@ -1120,6 +1216,8 @@ impl BashLineTracker {
         let bytes = line.as_bytes();
         let len = bytes.len();
         let mut i = start;
+        let mut last_closed_word_paren_end: Option<usize> = None;
+        self.last_closed_word_paren = false;
         while i < len {
             let b = bytes[i];
             if self.in_sq {
@@ -1170,7 +1268,7 @@ impl BashLineTracker {
             }
             // Arithmetic expansion `$(( ... ))`
             if b == b'$' && i + 2 < len && bytes[i + 1] == b'(' && bytes[i + 2] == b'(' {
-                self.arith_paren_depths.push(0);
+                self.arith_paren_depths.push((0, true));
                 i += 3;
                 continue;
             }
@@ -1180,11 +1278,11 @@ impl BashLineTracker {
                 && bytes[i + 1] == b'('
                 && self.arith_paren_depths.is_empty()
             {
-                self.arith_paren_depths.push(0);
+                self.arith_paren_depths.push((0, false));
                 i += 2;
                 continue;
             }
-            if let Some(inner_depth) = self.arith_paren_depths.last_mut() {
+            if let Some((inner_depth, is_subst)) = self.arith_paren_depths.last_mut() {
                 match b {
                     b'\'' => {
                         self.in_sq = true;
@@ -1203,16 +1301,26 @@ impl BashLineTracker {
                             *inner_depth -= 1;
                             i += 1;
                         } else if i + 1 < len && bytes[i + 1] == b')' {
+                            let closed_word = *is_subst;
                             self.arith_paren_depths.pop();
                             i += 2;
+                            if closed_word {
+                                last_closed_word_paren_end = Some(i);
+                            }
                             if stop_at_top_level && self.is_at_top_level_expr() {
+                                self.last_closed_word_paren = closed_word;
                                 return Some(i);
                             }
                         } else {
                             // A single `)` at inner depth 0 means `((` / `$((` was a nested
                             // subshell (e.g. `((true); true)`), not an arithmetic context.
+                            let fallback_kind = if *is_subst {
+                                ParenKind::CmdSubst
+                            } else {
+                                ParenKind::Subshell
+                            };
                             self.arith_paren_depths.pop();
-                            self.paren_depth += 1;
+                            self.paren_stack.push(fallback_kind);
                             i += 1;
                         }
                     }
@@ -1220,6 +1328,12 @@ impl BashLineTracker {
                         i += 1;
                     }
                 }
+                continue;
+            }
+            // Command substitution `$( ... )` (distinct from subshell `(...)`)
+            if b == b'$' && i + 1 < len && bytes[i + 1] == b'(' {
+                self.paren_stack.push(ParenKind::CmdSubst);
+                i += 2;
                 continue;
             }
             match b {
@@ -1231,16 +1345,27 @@ impl BashLineTracker {
                     self.in_dq = true;
                     i += 1;
                 }
-                b'#' if is_bash_comment_start_with_glued(bytes, i, glued_at_start) => {
+                b'#' if is_bash_comment_start_with_glued_at(
+                    bytes,
+                    i,
+                    start,
+                    glued_at_start,
+                    last_closed_word_paren_end == Some(i),
+                ) =>
+                {
                     break;
                 }
                 b'(' => {
-                    self.paren_depth += 1;
+                    self.paren_stack.push(ParenKind::Subshell);
                     i += 1;
                 }
                 b')' => {
-                    self.paren_depth = self.paren_depth.saturating_sub(1);
+                    let closed_word = self.paren_stack.pop() == Some(ParenKind::CmdSubst);
+                    if closed_word {
+                        last_closed_word_paren_end = Some(i + 1);
+                    }
                     if stop_at_top_level && self.is_at_top_level_expr() {
+                        self.last_closed_word_paren = closed_word;
                         return Some(i + 1);
                     }
                     i += 1;
@@ -1299,23 +1424,32 @@ impl BashLineTracker {
                         true,
                         false,
                     ) {
+                        let closed_word_paren = self.last_closed_word_paren;
                         let prior_in_cmd = self.multiline_in_command;
                         let prior_builtin = self.multiline_assign_builtin;
                         let prior_has_assign_prefix = self.multiline_has_assign_prefix;
-                        let tail_start = skip_attached_word_suffix(line, expr_end, false, false);
-                        self.scan_quotes_and_heredocs_from(line, expr_end);
+                        let tail_start =
+                            skip_attached_word_suffix(line, expr_end, closed_word_paren, false);
+                        self.scan_quotes_and_heredocs_from_with_glued(
+                            line,
+                            expr_end,
+                            closed_word_paren,
+                        );
                         self.finish_top_level_tail(
                             line,
                             tail_start,
                             prior_in_cmd,
                             prior_builtin,
                             prior_has_assign_prefix,
-                            false,
+                            tail_start == expr_end && closed_word_paren,
                         );
                         if !self.in_func {
-                            if let Some((offset, same_stmt)) =
-                                top_level_tail_offset_after(line, expr_end, prior_in_cmd)
-                            {
+                            if let Some((offset, same_stmt)) = top_level_tail_offset_after(
+                                line,
+                                expr_end,
+                                prior_in_cmd,
+                                closed_word_paren,
+                            ) {
                                 if same_stmt {
                                     self.tail_assign_builtin = prior_builtin;
                                     self.tail_has_assign_prefix = prior_has_assign_prefix;
@@ -1342,7 +1476,7 @@ impl BashLineTracker {
                     );
                     if !self.in_func {
                         if let Some((offset, same_stmt)) =
-                            top_level_tail_offset_after(line, tail_offset, prior_in_cmd)
+                            top_level_tail_offset_after(line, tail_offset, prior_in_cmd, false)
                         {
                             if same_stmt {
                                 self.tail_assign_builtin = prior_builtin;
@@ -1362,22 +1496,24 @@ impl BashLineTracker {
             if let Some(expr_end) =
                 self.scan_quotes_and_heredocs_until_top_level(line, 0, true, false)
             {
+                let closed_word_paren = self.last_closed_word_paren;
                 let prior_in_cmd = self.multiline_in_command;
                 let prior_builtin = self.multiline_assign_builtin;
                 let prior_has_assign_prefix = self.multiline_has_assign_prefix;
-                let tail_start = skip_attached_word_suffix(line, expr_end, false, false);
-                self.scan_quotes_and_heredocs_from(line, expr_end);
+                let tail_start =
+                    skip_attached_word_suffix(line, expr_end, closed_word_paren, false);
+                self.scan_quotes_and_heredocs_from_with_glued(line, expr_end, closed_word_paren);
                 self.finish_top_level_tail(
                     line,
                     tail_start,
                     prior_in_cmd,
                     prior_builtin,
                     prior_has_assign_prefix,
-                    false,
+                    tail_start == expr_end && closed_word_paren,
                 );
                 if !self.in_func {
                     if let Some((offset, same_stmt)) =
-                        top_level_tail_offset_after(line, expr_end, prior_in_cmd)
+                        top_level_tail_offset_after(line, expr_end, prior_in_cmd, closed_word_paren)
                     {
                         if same_stmt {
                             self.tail_assign_builtin = prior_builtin;
@@ -4890,6 +5026,224 @@ sha256sums=(
         assert!(
             !found.iter().any(|t| t == "pkgrel=9"),
             "bar= \\ + #comment; pkgrel=9 must treat #comment as comment: {found:?}"
+        );
+    }
+
+    #[test]
+    fn r16_r4_01_escaped_delimiter_before_hash_is_not_comment() {
+        // Pass 1: `foo=\ #bar; _release_sha256='1111...'` — escaped space is part of the word,
+        // so `#bar` does not start a comment and `; _release_sha256=...` is a live duplicate.
+        let pass1_escaped = concat!(
+            "foo=\\ #bar; _release_sha256='1111111111111111111111111111111111111111111111111111111111111111'\n",
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"$_release_sha256\")\n",
+        );
+        let err1 = rewrite_pkgbuild_sha256(pass1_escaped, SAMPLE_HASH_A)
+            .expect_err("Pass 1: foo=\\ #bar; _release_sha256= must detect duplicate");
+        assert!(
+            err1.contains("Found 2 _release_sha256="),
+            "unexpected Pass 1 escaped-delimiter error: {err1}"
+        );
+
+        // Pass 2: `foo=\ #bar; sha256sums=('SECOND')` detects duplicate `sha256sums=`.
+        let pass2_escaped = concat!(
+            "sha256sums=('FIRST')\n",
+            "foo=\\ #bar; sha256sums=('SECOND')\n",
+        );
+        let err2 = rewrite_pkgbuild_sha256(pass2_escaped, SAMPLE_HASH_A)
+            .expect_err("Pass 2: foo=\\ #bar; sha256sums= must detect duplicate");
+        assert!(
+            err2.contains("Found 2 non-empty sha256sums="),
+            "unexpected Pass 2 escaped-delimiter error: {err2}"
+        );
+
+        // Contrasting case: even number of backslashes (`foo=\\ #comment; ...`) leaves space
+        // unescaped, so `#comment` stays a comment.
+        let even_bs = concat!(
+            "foo=\\\\ #comment; _release_sha256='1111111111111111111111111111111111111111111111111111111111111111'\n",
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"$_release_sha256\")\n",
+        );
+        let out_even = rewrite_pkgbuild_sha256(even_bs, SAMPLE_HASH_B)
+            .expect("foo=\\\\ #comment must keep # as comment");
+        assert!(out_even.contains(&format!("\n_release_sha256='{SAMPLE_HASH_B}'\n")));
+
+        // `for_each_top_level_bash_assignment` discovers assignments after `\ #bar;` and `\;`,
+        // while keeping `\\ #comment;` commented out.
+        let mut found = Vec::new();
+        for_each_top_level_bash_assignment(
+            concat!(
+                "foo=\\ #bar; pkgver=2\n",
+                "bar=\\;#baz; pkgrel=3\n",
+                "baz=\\\\ #comment; epoch=9\n",
+            ),
+            |_idx, line, start, end| {
+                found.push(line[start..end].to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            found.iter().any(|t| t == "pkgver=2"),
+            "foo=\\ #bar; pkgver=2 must discover pkgver=2: {found:?}"
+        );
+        assert!(
+            found.iter().any(|t| t == "pkgrel=3"),
+            "bar=\\;#baz; pkgrel=3 must discover pkgrel=3: {found:?}"
+        );
+        assert!(
+            !found.iter().any(|t| t == "epoch=9"),
+            "baz=\\\\ #comment; epoch=9 must treat #comment as comment: {found:?}"
+        );
+    }
+
+    #[test]
+    fn r16_r4_02_cmd_and_arith_subst_close_glues_hash_unlike_subshell() {
+        // Pass 2: `foo=$(echo a)#bar; sha256sums=('SECOND')` glues `#bar` to `$(...)`.
+        let pass2_cmd_subst = concat!(
+            "sha256sums=('FIRST')\n",
+            "foo=$(echo a)#bar; sha256sums=('SECOND')\n",
+        );
+        let err1 = rewrite_pkgbuild_sha256(pass2_cmd_subst, SAMPLE_HASH_A)
+            .expect_err("foo=$(echo a)#bar; sha256sums= must detect duplicate");
+        assert!(
+            err1.contains("Found 2 non-empty sha256sums="),
+            "unexpected Pass 2 cmd-subst error: {err1}"
+        );
+
+        // Pass 1: `foo=$((1))#bar; _release_sha256='1111...'` glues `#bar` to `$((...))`.
+        let pass1_arith_subst = concat!(
+            "foo=$((1))#bar; _release_sha256='1111111111111111111111111111111111111111111111111111111111111111'\n",
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"$_release_sha256\")\n",
+        );
+        let err2 = rewrite_pkgbuild_sha256(pass1_arith_subst, SAMPLE_HASH_A)
+            .expect_err("foo=$((1))#bar; _release_sha256= must detect duplicate");
+        assert!(
+            err2.contains("Found 2 _release_sha256="),
+            "unexpected Pass 1 arith-subst error: {err2}"
+        );
+
+        // Multiline Pass 2: `foo=$(echo a\n)#bar; sha256sums=('SECOND')`.
+        let multiline_cmd_subst = concat!(
+            "sha256sums=('FIRST')\n",
+            "foo=$(echo a\n",
+            ")#bar; sha256sums=('SECOND')\n",
+        );
+        let err3 = rewrite_pkgbuild_sha256(multiline_cmd_subst, SAMPLE_HASH_A)
+            .expect_err("multiline foo=$(echo a\\n)#bar; sha256sums= must detect duplicate");
+        assert!(
+            err3.contains("Found 2 non-empty sha256sums="),
+            "unexpected multiline cmd-subst error: {err3}"
+        );
+
+        // Contrasting subshell case: `(true)#comment; _release_sha256='1111...'` keeps `#comment`
+        // as a comment.
+        let subshell_comment = concat!(
+            "(true)#comment; _release_sha256='1111111111111111111111111111111111111111111111111111111111111111'\n",
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"$_release_sha256\")\n",
+        );
+        let out_subshell = rewrite_pkgbuild_sha256(subshell_comment, SAMPLE_HASH_B)
+            .expect("(true)#comment must keep # as comment");
+        assert!(out_subshell.contains(&format!("\n_release_sha256='{SAMPLE_HASH_B}'\n")));
+
+        // `for_each_top_level_bash_assignment` handles single-line and multiline `$(...)` /
+        // `$((...))` while keeping subshell `(true)#comment` commented out.
+        let mut found = Vec::new();
+        for_each_top_level_bash_assignment(
+            concat!(
+                "foo=$(echo a)#bar; pkgver=2\n",
+                "bar=$((1))#baz; pkgrel=3\n",
+                "baz=$(echo a\n",
+                ")#qux; epoch=4\n",
+                "(true)#comment; pkgname=ignored\n",
+            ),
+            |_idx, line, start, end| {
+                found.push(line[start..end].to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            found.iter().any(|t| t == "pkgver=2"),
+            "foo=$(echo a)#bar; pkgver=2 must discover pkgver=2: {found:?}"
+        );
+        assert!(
+            found.iter().any(|t| t == "pkgrel=3"),
+            "bar=$((1))#baz; pkgrel=3 must discover pkgrel=3: {found:?}"
+        );
+        assert!(
+            found.iter().any(|t| t == "epoch=4"),
+            "multiline baz=$(echo a\\n)#qux; epoch=4 must discover epoch=4: {found:?}"
+        );
+        assert!(
+            !found.iter().any(|t| t == "pkgname=ignored"),
+            "(true)#comment; pkgname=ignored must treat #comment as comment: {found:?}"
+        );
+    }
+
+    #[test]
+    fn r16_r4_03_subshell_close_before_backslash_is_separator_unlike_cmd_subst() {
+        // Subshell `(true)\` + `#comment; _release_sha256='1111...'` must NOT glue `#comment`;
+        // the commented assignment is ignored and the real `_release_sha256=` is rewritten.
+        let subshell_cont = concat!(
+            "(true)\\\n",
+            "#comment; _release_sha256='1111111111111111111111111111111111111111111111111111111111111111'\n",
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"$_release_sha256\")\n",
+        );
+        let out_subshell = rewrite_pkgbuild_sha256(subshell_cont, SAMPLE_HASH_B)
+            .expect("(true)\\ + #comment; _release_sha256= must keep #comment as comment");
+        assert!(out_subshell.contains(
+            "#comment; _release_sha256='1111111111111111111111111111111111111111111111111111111111111111'\n"
+        ));
+        assert!(out_subshell.contains(&format!("\n_release_sha256='{SAMPLE_HASH_B}'\n")));
+
+        // Contrasting case: `foo=$(echo a)\` + `#bar; _release_sha256='1111...'` MUST glue `#bar`
+        // onto `$(echo a)` and detect the duplicate live `_release_sha256=`.
+        let cmd_subst_cont = concat!(
+            "foo=$(echo a)\\\n",
+            "#bar; _release_sha256='1111111111111111111111111111111111111111111111111111111111111111'\n",
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"$_release_sha256\")\n",
+        );
+        let err_cmd = rewrite_pkgbuild_sha256(cmd_subst_cont, SAMPLE_HASH_A)
+            .expect_err("foo=$(echo a)\\ + #bar; _release_sha256= must detect duplicate");
+        assert!(
+            err_cmd.contains("Found 2 _release_sha256="),
+            "unexpected cmd-subst continuation error: {err_cmd}"
+        );
+
+        // Also check `for_each_top_level_bash_assignment` for `(true)\`, `foo=$(echo a)\`,
+        // and `bar=$((1))\`.
+        let mut found = Vec::new();
+        for_each_top_level_bash_assignment(
+            concat!(
+                "(true)\\\n",
+                "#comment; pkgver=9\n",
+                "foo=$(echo a)\\\n",
+                "#bar; pkgrel=2\n",
+                "bar=$((1))\\\n",
+                "#baz; epoch=3\n",
+            ),
+            |_idx, line, start, end| {
+                found.push(line[start..end].to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            !found.iter().any(|t| t == "pkgver=9"),
+            "(true)\\ + #comment; pkgver=9 must treat #comment as comment: {found:?}"
+        );
+        assert!(
+            found.iter().any(|t| t == "pkgrel=2"),
+            "foo=$(echo a)\\ + #bar; pkgrel=2 must discover pkgrel=2: {found:?}"
+        );
+        assert!(
+            found.iter().any(|t| t == "epoch=3"),
+            "bar=$((1))\\ + #baz; epoch=3 must discover epoch=3: {found:?}"
         );
     }
 }

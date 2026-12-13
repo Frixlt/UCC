@@ -826,10 +826,29 @@ impl<'a> ClockHygieneVisitor<'a> {
                 continue;
             }
             let start = i;
-            while i < tokens.len()
-                && macro_delim_len(&tokens, i).is_none()
-                && (i == start || !is_macro_item_start(&tokens, i))
-            {
+            let mut angle_depth = 0usize;
+            while i < tokens.len() {
+                if matches!(
+                    &tokens[i],
+                    proc_macro2::TokenTree::Punct(p) if p.as_char() == ';'
+                ) {
+                    break;
+                }
+                if angle_depth == 0
+                    && (macro_delim_len(&tokens, i).is_some()
+                        || (i != start && is_macro_item_start(&tokens, i)))
+                {
+                    break;
+                }
+                if has_matching_angle_gt(&tokens, i) {
+                    angle_depth += 1;
+                } else if matches!(
+                    &tokens[i],
+                    proc_macro2::TokenTree::Punct(p)
+                        if p.as_char() == '>' && !super::rust_ast::is_arrow_gt(&tokens, i)
+                ) {
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
                 i += 1;
             }
             let slice = &tokens[start..i];
@@ -927,6 +946,38 @@ impl<'a> ClockHygieneVisitor<'a> {
         Some(end + 1)
     }
 
+    fn collect_angle_group_idents(
+        &self,
+        ts: proc_macro2::TokenStream,
+        has_instant: &mut bool,
+        has_real_clock: &mut bool,
+        inner_idents: &mut Vec<String>,
+    ) {
+        for tt in ts {
+            match tt {
+                proc_macro2::TokenTree::Ident(inner) => {
+                    let name = unraw_ident(&inner);
+                    if self.name_is_instant(&name) {
+                        *has_instant = true;
+                    }
+                    if self.name_is_real_clock(&name) {
+                        *has_real_clock = true;
+                    }
+                    inner_idents.push(name);
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    self.collect_angle_group_idents(
+                        g.stream(),
+                        has_instant,
+                        has_real_clock,
+                        inner_idents,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn scan_macro_tokens_fallback(&mut self, tokens: &[proc_macro2::TokenTree]) {
         for tt in tokens {
             if let proc_macro2::TokenTree::Group(g) = tt {
@@ -938,19 +989,30 @@ impl<'a> ClockHygieneVisitor<'a> {
                 proc_macro2::TokenTree::Ident(id) => {
                     let a = unraw_ident(id);
                     let line = id.span().start().line;
-                    let is_path_sep = matches!(
-                        tokens.get(i + 1),
-                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
-                    ) && matches!(
-                        tokens.get(i + 2),
-                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
-                    );
-                    if is_path_sep {
+                    if is_path_sep_at(tokens, i + 1) {
                         if let Some(proc_macro2::TokenTree::Ident(next)) = tokens.get(i + 3) {
                             let b = unraw_ident(next);
-                            if (self.name_is_instant(&a) && Self::is_instant_fn(&b))
+                            let prev_qual = if i >= 3 && is_path_sep_at(tokens, i - 2) {
+                                if let proc_macro2::TokenTree::Ident(qual) = &tokens[i - 3] {
+                                    Some(unraw_ident(qual))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let is_instant = self.name_is_instant(&a)
+                                || prev_qual.as_ref().is_some_and(|q| {
+                                    self.instant_assoc_types.contains(&(q.clone(), a.clone()))
+                                });
+                            let is_real_clock = self.name_is_real_clock(&a)
+                                || prev_qual.as_ref().is_some_and(|q| {
+                                    self.real_clock_assoc_types
+                                        .contains(&(q.clone(), a.clone()))
+                                });
+                            if (is_instant && Self::is_instant_fn(&b))
                                 || (!self.is_entrypoint
-                                    && self.name_is_real_clock(&a)
+                                    && is_real_clock
                                     && self.is_real_clock_fn(&b))
                             {
                                 self.record_violation(line);
@@ -976,19 +1038,13 @@ impl<'a> ClockHygieneVisitor<'a> {
                 proc_macro2::TokenTree::Punct(p)
                     if p.as_char() == '>' && !super::rust_ast::is_arrow_gt(tokens, i) =>
                 {
-                    let is_path_sep = matches!(
-                        tokens.get(i + 1),
-                        Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == ':'
-                    ) && matches!(
-                        tokens.get(i + 2),
-                        Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == ':'
-                    );
-                    if is_path_sep {
+                    if is_path_sep_at(tokens, i + 1) {
                         if let Some(proc_macro2::TokenTree::Ident(next)) = tokens.get(i + 3) {
                             let b = unraw_ident(next);
                             let mut depth = 1usize;
                             let mut has_instant = false;
                             let mut has_real_clock = false;
+                            let mut inner_idents = Vec::new();
                             for (prev_idx, prev) in tokens[..i].iter().enumerate().rev() {
                                 match prev {
                                     proc_macro2::TokenTree::Punct(q)
@@ -1011,17 +1067,49 @@ impl<'a> ClockHygieneVisitor<'a> {
                                         if self.name_is_real_clock(&name) {
                                             has_real_clock = true;
                                         }
+                                        inner_idents.push(name);
+                                    }
+                                    proc_macro2::TokenTree::Group(g) => {
+                                        self.collect_angle_group_idents(
+                                            g.stream(),
+                                            &mut has_instant,
+                                            &mut has_real_clock,
+                                            &mut inner_idents,
+                                        );
                                     }
                                     _ => {}
                                 }
                             }
-                            if depth == 0
-                                && ((has_instant && Self::is_instant_fn(&b))
+                            if depth == 0 {
+                                if (has_instant && Self::is_instant_fn(&b))
                                     || (!self.is_entrypoint
                                         && has_real_clock
-                                        && self.is_real_clock_fn(&b)))
-                            {
-                                self.record_violation(next.span().start().line);
+                                        && self.is_real_clock_fn(&b))
+                                {
+                                    self.record_violation(next.span().start().line);
+                                }
+                                if is_path_sep_at(tokens, i + 4) {
+                                    if let Some(proc_macro2::TokenTree::Ident(fn_ident)) =
+                                        tokens.get(i + 6)
+                                    {
+                                        let fn_name = unraw_ident(fn_ident);
+                                        let assoc_is_instant = inner_idents.iter().any(|q| {
+                                            self.instant_assoc_types
+                                                .contains(&(q.clone(), b.clone()))
+                                        });
+                                        let assoc_is_real_clock = inner_idents.iter().any(|q| {
+                                            self.real_clock_assoc_types
+                                                .contains(&(q.clone(), b.clone()))
+                                        });
+                                        if (assoc_is_instant && Self::is_instant_fn(&fn_name))
+                                            || (!self.is_entrypoint
+                                                && assoc_is_real_clock
+                                                && self.is_real_clock_fn(&fn_name))
+                                        {
+                                            self.record_violation(fn_ident.span().start().line);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1170,6 +1258,52 @@ fn find_top_level_single_colon(tokens: &[proc_macro2::TokenTree]) -> Option<usiz
             );
         !prev_is_joint_colon && !next_is_joint_colon
     })
+}
+
+fn is_path_sep_at(tokens: &[proc_macro2::TokenTree], idx: usize) -> bool {
+    matches!(
+        tokens.get(idx),
+        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+    ) && matches!(
+        tokens.get(idx + 1),
+        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+    )
+}
+
+fn is_angle_lt(tokens: &[proc_macro2::TokenTree], idx: usize) -> bool {
+    matches!(
+        tokens.get(idx),
+        Some(proc_macro2::TokenTree::Punct(p))
+            if p.as_char() == '<'
+                && !(p.spacing() == proc_macro2::Spacing::Joint
+                    && matches!(
+                        tokens.get(idx + 1),
+                        Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == '='
+                    ))
+    )
+}
+
+fn has_matching_angle_gt(tokens: &[proc_macro2::TokenTree], lt_idx: usize) -> bool {
+    if !is_angle_lt(tokens, lt_idx) {
+        return false;
+    }
+    let mut depth = 1usize;
+    for (j, tt) in tokens.iter().enumerate().skip(lt_idx + 1) {
+        match tt {
+            proc_macro2::TokenTree::Punct(p) if p.as_char() == ';' => return false,
+            _ if is_angle_lt(tokens, j) => depth += 1,
+            proc_macro2::TokenTree::Punct(p)
+                if p.as_char() == '>' && !super::rust_ast::is_arrow_gt(tokens, j) =>
+            {
+                depth -= 1;
+                if depth == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_prefix_sigil_pos(tokens: &[proc_macro2::TokenTree], i: usize) -> bool {
@@ -2609,6 +2743,106 @@ mod tests {
             1,
             "expected `=>` inside `<...>::now()` in fallback scanner to be flagged, got: {:?}",
             visitor.violations
+        );
+    }
+
+    #[test]
+    fn r16_r2_01_macro_balanced_angle_brackets_preserve_commas_and_equals() {
+        let comma_code = r#"
+            fn f(x: u32) {
+                tracing::info!(?x, ts = <std::time::Instant as Tr<u8, u16>>::now());
+            }
+        "#;
+        let v_comma = scan_snippet("crates/ucc-core/src/lib.rs", comma_code);
+        assert_eq!(
+            v_comma.len(),
+            1,
+            "expected `<std::time::Instant as Tr<u8, u16>>::now()` in tracing::info! to produce 1 violation, got: {v_comma:?}"
+        );
+
+        let eq_code = r#"
+            fn f(x: u32) {
+                tracing::info!(?x, ts = <std::time::Instant as Tr<Item = ()>>::now());
+            }
+        "#;
+        let v_eq = scan_snippet("crates/ucc-core/src/lib.rs", eq_code);
+        assert_eq!(
+            v_eq.len(),
+            1,
+            "expected `<std::time::Instant as Tr<Item = ()>>::now()` in tracing::info! to produce 1 violation, got: {v_eq:?}"
+        );
+
+        let cmp_code = r#"
+            fn f(a: u32, b: u32) {
+                custom_macro!(a < b, (RealClock).now());
+            }
+        "#;
+        let v_cmp = scan_snippet("crates/ucc-core/src/lib.rs", cmp_code);
+        assert_eq!(
+            v_cmp.len(),
+            1,
+            "expected unmatched `<` in `a < b, (RealClock).now()` not to merge args and to flag RealClock, got: {v_cmp:?}"
+        );
+    }
+
+    #[test]
+    fn r16_r2_02_macro_fallback_handles_grouped_qself_and_assoc_types() {
+        let grouped_code = r#"
+            fn f() {
+                custom_macro!(@tag <(std::time::Instant)>::now());
+            }
+        "#;
+        let v_grouped = scan_snippet("crates/ucc-core/src/lib.rs", grouped_code);
+        assert_eq!(
+            v_grouped.len(),
+            1,
+            "expected `<(std::time::Instant)>::now()` in fallback macro to produce 1 violation, got: {v_grouped:?}"
+        );
+
+        let assoc_code = r#"
+            struct Holder;
+            trait HasClock {
+                type Inst;
+                type Clk;
+            }
+            impl HasClock for Holder {
+                type Inst = std::time::Instant;
+                type Clk = RealClock;
+            }
+            fn f() {
+                custom_macro!(@tag Holder::Inst::now());
+                custom_macro!(@tag <Holder as HasClock>::Inst::now());
+                custom_macro!(@tag Holder::Clk::now());
+                custom_macro!(@tag <Holder as HasClock>::Clk::now());
+            }
+        "#;
+        let v_assoc = scan_snippet("crates/ucc-core/src/lib.rs", assoc_code);
+        assert_eq!(
+            v_assoc.len(),
+            4,
+            "expected all 4 associated-type calls in fallback macros to be flagged, got: {v_assoc:?}"
+        );
+
+        let ok_code = r#"
+            struct Holder;
+            trait HasClock {
+                type Inst;
+            }
+            impl HasClock for Holder {
+                type Inst = std::time::Instant;
+            }
+            struct Inst;
+            impl Inst {
+                fn now() -> u64 { 0 }
+            }
+            fn ok() {
+                custom_macro!(@tag Inst::now());
+            }
+        "#;
+        let v_ok = scan_snippet("crates/ucc-core/src/lib.rs", ok_code);
+        assert!(
+            v_ok.is_empty(),
+            "unqualified Inst::now() in fallback macro must not be flagged by Holder::Inst, got: {v_ok:?}"
         );
     }
 }

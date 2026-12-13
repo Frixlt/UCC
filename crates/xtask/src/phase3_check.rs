@@ -5423,12 +5423,14 @@ disallowed_types.priority = "high"
 
     fn root_test_skip_policy(
         ci: Option<&str>,
+        github_actions: Option<&str>,
         require_non_root: Option<&str>,
         allow_skip_root: Option<&str>,
     ) -> Result<(), &'static str> {
-        if env_val_truthy(ci) || env_val_truthy(require_non_root) {
+        if env_val_truthy(ci) || env_val_truthy(github_actions) || env_val_truthy(require_non_root)
+        {
             return Err(
-                "non-root permission tests cannot be skipped when CI or UCC_REQUIRE_NON_ROOT_TESTS is set",
+                "non-root permission tests cannot be skipped when CI, GITHUB_ACTIONS, or UCC_REQUIRE_NON_ROOT_TESTS is set",
             );
         }
         if !env_val_truthy(allow_skip_root) {
@@ -5463,10 +5465,12 @@ disallowed_types.priority = "high"
 
         if !unreadable {
             let ci = std::env::var("CI").ok();
+            let github_actions = std::env::var("GITHUB_ACTIONS").ok();
             let require_non_root = std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").ok();
             let allow_skip_root = std::env::var("UCC_ALLOW_SKIP_ROOT_TESTS").ok();
             if let Err(reason) = root_test_skip_policy(
                 ci.as_deref(),
+                github_actions.as_deref(),
                 require_non_root.as_deref(),
                 allow_skip_root.as_deref(),
             ) {
@@ -6817,16 +6821,20 @@ pub struct UccdFacade {
     #[test]
     fn r10_03_root_test_skip_policy_requires_explicit_ucc_allow_skip_root_tests() {
         // Default (unset): fail closed (do NOT skip).
-        assert!(root_test_skip_policy(None, None, None).is_err());
+        assert!(root_test_skip_policy(None, None, None, None).is_err());
         // Falsey values of UCC_ALLOW_SKIP_ROOT_TESTS: fail closed.
-        assert!(root_test_skip_policy(None, None, Some("")).is_err());
-        assert!(root_test_skip_policy(None, None, Some("0")).is_err());
-        assert!(root_test_skip_policy(None, None, Some("false")).is_err());
+        assert!(root_test_skip_policy(None, None, None, Some("")).is_err());
+        assert!(root_test_skip_policy(None, None, None, Some("0")).is_err());
+        assert!(root_test_skip_policy(None, None, None, Some("false")).is_err());
         // Explicitly opting in with UCC_ALLOW_SKIP_ROOT_TESTS=1 outside CI: skip allowed.
-        assert!(root_test_skip_policy(None, None, Some("1")).is_ok());
-        // CI or UCC_REQUIRE_NON_ROOT_TESTS overrides UCC_ALLOW_SKIP_ROOT_TESTS=1.
-        assert!(root_test_skip_policy(Some("1"), None, Some("1")).is_err());
-        assert!(root_test_skip_policy(None, Some("1"), Some("1")).is_err());
+        assert!(root_test_skip_policy(None, None, None, Some("1")).is_ok());
+        // Falsey CI/GITHUB_ACTIONS/UCC_REQUIRE_NON_ROOT_TESTS still allow explicit opt-in.
+        assert!(root_test_skip_policy(Some("0"), Some("false"), Some(""), Some("1")).is_ok());
+        // CI, GITHUB_ACTIONS, or UCC_REQUIRE_NON_ROOT_TESTS overrides UCC_ALLOW_SKIP_ROOT_TESTS=1.
+        assert!(root_test_skip_policy(Some("1"), None, None, Some("1")).is_err());
+        assert!(root_test_skip_policy(None, Some("true"), None, Some("1")).is_err());
+        assert!(root_test_skip_policy(None, Some("1"), None, Some("1")).is_err());
+        assert!(root_test_skip_policy(None, None, Some("1"), Some("1")).is_err());
     }
     #[test]
     fn r8_01_facade_complexity_skips_regular_files_under_crates_and_rejects_symlinks() {

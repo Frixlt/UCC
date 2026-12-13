@@ -2848,6 +2848,19 @@ fn detect_yaml_block_scalar_start(no_comment_line: &str) -> Option<usize> {
             return Some(last_dash_col.unwrap_or(body_col));
         }
     }
+    if let Some(q_rest) = body
+        .strip_prefix('?')
+        .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
+    {
+        if is_yaml_block_scalar_header(strip_yaml_anchor(q_rest)) {
+            return Some(last_dash_col.unwrap_or(body_col));
+        }
+        if let Some((_, val)) = yaml_key_value_split(q_rest) {
+            if is_yaml_block_scalar_header(strip_yaml_anchor(val)) {
+                return Some(last_dash_col.unwrap_or(body_col));
+            }
+        }
+    }
     if let Some((_, val)) = yaml_key_value_split(body) {
         if is_yaml_block_scalar_header(strip_yaml_anchor(val)) {
             return Some(body_col);
@@ -7543,6 +7556,48 @@ fn r14_r9_03_assert_job_has_no_secrets_handles_same_indent_flow_explicit_key_con
         let msg = panic_payload_msg(err.as_ref());
         assert!(
             msg.contains("secrets: inherit"),
+            "assert_job_has_no_secrets must reject `{label}`: unexpected panic message: {msg}"
+        );
+    }
+}
+
+#[test]
+fn r16_r9_01_assert_job_has_no_secrets_detects_explicit_key_block_scalars() {
+    assert_job_has_no_secrets("? |\n  # benign comment-like text\n: ok");
+
+    let fixtures = [
+        (
+            "explicit key block scalar `? |` with `# ${{ secrets.ARCH_REPO_GPG_KEY }}`",
+            "? |\n  # ${{ secrets.ARCH_REPO_GPG_KEY }}\n: ok",
+        ),
+        (
+            "sequence explicit key block scalar `- ? |` with `# ${{ secrets.FOO }}`",
+            "- ? |\n  # ${{ secrets.FOO }}\n  : ok",
+        ),
+        (
+            "explicit key chomped block scalar `? |-` with `# ${{ secrets.FOO }}`",
+            "? |-\n  # ${{ secrets.FOO }}\n: ok",
+        ),
+        (
+            "explicit key folded block scalar `? >` with `# ${{ secrets.FOO }}`",
+            "? >\n  # ${{ secrets.FOO }}\n: ok",
+        ),
+        (
+            "explicit key tagged block scalar `? !!str |` with `# ${{ secrets.FOO }}`",
+            "? !!str |\n  # ${{ secrets.FOO }}\n: ok",
+        ),
+        (
+            "explicit key mapping block scalar `? key: |` with `# ${{ secrets.FOO }}`",
+            "? key: |\n  # ${{ secrets.FOO }}\n: ok",
+        ),
+    ];
+
+    for (label, fixture) in fixtures {
+        let err = std::panic::catch_unwind(|| assert_job_has_no_secrets(fixture))
+            .expect_err(&format!("assert_job_has_no_secrets must reject `{label}`"));
+        let msg = panic_payload_msg(err.as_ref());
+        assert!(
+            msg.contains("must not reference secrets"),
             "assert_job_has_no_secrets must reject `{label}`: unexpected panic message: {msg}"
         );
     }
