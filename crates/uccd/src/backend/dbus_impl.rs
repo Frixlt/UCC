@@ -3114,7 +3114,18 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_capabilities_json(&self) -> String {
-        let raw = self.facade.get_capabilities_json();
+        let mut raw = self.facade.get_capabilities_json();
+        if raw.starts_with('{')
+            && raw.ends_with('}')
+            && !raw.contains("\"displayRefreshRateSupported\"")
+        {
+            raw.pop();
+            if raw.len() > 1 {
+                raw.push(',');
+            }
+            raw.push_str("\"displayRefreshRateSupported\":false}");
+            return raw;
+        }
         if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
             if let Some(obj) = val.as_object_mut() {
                 obj.entry("displayRefreshRateSupported".to_string())

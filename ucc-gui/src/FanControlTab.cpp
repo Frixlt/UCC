@@ -113,12 +113,16 @@ void FanControlTab::pollWaterCoolerStatus()
           if (isOff || (hasRgb && hasMode)) {
             const bool ledEnabled = !isOff;
             if (hasRgb) {
+              const bool rgbChanged = (r != m_currentRed || g != m_currentGreen || b != m_currentBlue);
               m_currentRed = r;
               m_currentGreen = g;
               m_currentBlue = b;
-              if (m_colorPickerButton) {
-                m_colorPickerButton->setStyleSheet(
-                  QString("QPushButton { border-left: 4px solid rgb(%1, %2, %3); }").arg(r).arg(g).arg(b));
+              if (m_colorPickerButton && (rgbChanged || m_colorPickerButton->styleSheet().isEmpty())) {
+                const QString style =
+                  QStringLiteral("QPushButton { border-left: 4px solid rgb(%1, %2, %3); }").arg(r).arg(g).arg(b);
+                if (m_colorPickerButton->styleSheet() != style) {
+                  m_colorPickerButton->setStyleSheet(style);
+                }
               }
             }
             if (hasMode && m_ledModeCombo && !m_ledModeCombo->hasFocus()) {

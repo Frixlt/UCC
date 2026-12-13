@@ -34,10 +34,13 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn read_u32_sysfs(&self, path: &Path) -> Option<u32> {
+        let mut parsed = None;
         self.sysfs
-            .read(path)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
+            .read_with_str(path, &mut |s| {
+                parsed = s.trim().parse::<u32>().ok();
+            })
+            .ok()?;
+        parsed
     }
 
     pub(super) fn discover_all_cpu_dirs_for(
@@ -1378,18 +1381,23 @@ impl LiveUccdBackend {
             path_buf.push("cpufreq");
             if !cpu.governor.is_empty() {
                 path_buf.push("scaling_governor");
-                if let Ok(cur_gov) = self.sysfs.read(&path_buf) {
-                    if cur_gov.trim() != cpu.governor {
-                        path_buf.pop();
-                        path_buf.push("scaling_available_governors");
-                        let gov_supported = match self.sysfs.read(&path_buf) {
-                            Ok(raw) => raw.split_whitespace().any(|g| g == cpu.governor),
-                            Err(_) => true,
-                        };
-                        if gov_supported {
-                            drifted = true;
-                            break;
-                        }
+                let mut gov_matches = true;
+                let read_ok = self
+                    .sysfs
+                    .read_with_str(&path_buf, &mut |cur_gov| {
+                        gov_matches = cur_gov.trim() == cpu.governor;
+                    })
+                    .is_ok();
+                if read_ok && !gov_matches {
+                    path_buf.pop();
+                    path_buf.push("scaling_available_governors");
+                    let mut gov_supported = true;
+                    let _ = self.sysfs.read_with_str(&path_buf, &mut |raw| {
+                        gov_supported = raw.split_whitespace().any(|g| g == cpu.governor);
+                    });
+                    if gov_supported {
+                        drifted = true;
+                        break;
                     }
                 }
                 path_buf.pop();
