@@ -1658,7 +1658,7 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 		u16 mem_vend;
 		u8 mem_dpmf;
 
-		if (security_locked_down(LOCKDOWN_DEVMEM) ||
+		if (security_locked_down(LOCKDOWN_DEV_MEM) ||
 		    security_locked_down(LOCKDOWN_IOPORT)) {
 			mutex_unlock(&uwcc_ec_lock);
 			return -EPERM;
@@ -2697,7 +2697,7 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 		unsigned long long tpnb = 0, tpnl = 0, vend = 0, dpmf = 0, sdmf = 0;
 		acpi_object_type ssmp_type = ACPI_TYPE_ANY;
 
-		if (!security_locked_down(LOCKDOWN_DEVMEM) &&
+		if (!security_locked_down(LOCKDOWN_DEV_MEM) &&
 		    !security_locked_down(LOCKDOWN_IOPORT) &&
 		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNB", &h_tpnb)) &&
 		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNL", &h_tpnl)) &&
