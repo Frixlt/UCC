@@ -1340,5 +1340,32 @@ class CausalVmRestoreTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "guest test failed"):
             RUNNER.parse_guest_report(json.dumps({"all_passed": True, "tests": extra_fail}))
 
+    def test_resolve_wmi_module_path_rejects_intra_root_symlink(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_root = pathlib.Path(tmp) / "modules" / "6.12.0-test"
+            wmi_dir = mod_root / "kernel" / "drivers" / "platform" / "wmi"
+            wmi_dir.mkdir(parents=True)
+            real_mod = wmi_dir / "real_wmi.ko"
+            real_mod.write_bytes(b"real")
+            (wmi_dir / "wmi.ko").symlink_to(real_mod)
+            (mod_root / "modules.dep").write_text(
+                "kernel/drivers/platform/wmi/wmi.ko:\n", encoding="utf-8"
+            )
+            with self.assertRaises(FileNotFoundError):
+                RUNNER.resolve_wmi_module_path("6.12.0-test", module_roots=(mod_root,))
+
+    def test_discover_elf_deps_handles_malformed_arrow_lines(self) -> None:
+        fake_res = unittest.mock.Mock(
+            returncode=0,
+            stdout="\tlibfoo.so => \n\t => \n\t => /nonexistent/libbar.so (0x1234)\n",
+            stderr="",
+        )
+        with unittest.mock.patch.object(RUNNER.subprocess, "run", return_value=fake_res):
+            deps = RUNNER.discover_elf_deps(pathlib.Path("/bin/true"))
+        self.assertEqual(deps, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -250,7 +250,7 @@ impl BackwardEulerSolver {
                     });
                 }
                 let final_g = (y - y_prev - dt * final_f).abs();
-                let final_tol = tol * 10.0;
+                let final_tol = self.abs_tol + self.rel_tol * y.abs().max(y_prev.abs());
                 if !final_g.is_finite() || !final_tol.is_finite() {
                     return Err(SolverError::SolverNonConvergence {
                         reason: "non-finite converged residual or tolerance overflow".to_owned(),

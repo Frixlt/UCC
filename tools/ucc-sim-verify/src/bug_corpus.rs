@@ -235,20 +235,25 @@ fn check_bug_02_07b9_charge_limit(inject_bug: bool) -> Result<(), String> {
     use ucc_hardware::{MockWmiEcTransport, WindowsWmiEcBackend, WmiPlatformLimits};
 
     let (start_cand, candidate) = if inject_bug {
-        // Keep start_cand in the valid 20..=95 range so production validators
-        // reject on end_percent = 15 (< 20), not short-circuiting on start_percent.
-        (20u8, 15u8)
+        // Use start_cand = 0 so production validators reject strictly on
+        // end_percent = 15 (< 20), not on `start >= end` ordering.
+        (0u8, 15u8)
     } else {
         (20u8, 80u8)
     };
     let transport = Arc::new(MockWmiEcTransport::new(true));
     let backend = WindowsWmiEcBackend::new(transport, WmiPlatformLimits::default());
     let hw_res = backend.set_charge_thresholds(start_cand, candidate);
-    let contract_res = ActionPayload::Core(CoreCommand::SetChargeThresholds {
-        start_percent: start_cand,
-        end_percent: candidate,
-    })
-    .validate_pre_auth();
+    let contract_res = if start_cand == 0 {
+        ucc_core::validate_charging_thresholds(None, Some(candidate)).map_err(|e| e.to_string())
+    } else {
+        ActionPayload::Core(CoreCommand::SetChargeThresholds {
+            start_percent: start_cand,
+            end_percent: candidate,
+        })
+        .validate_pre_auth()
+        .map_err(|e| format!("{e:?}"))
+    };
     let reg_res = validate_charge_end_07b9(candidate);
 
     if inject_bug {

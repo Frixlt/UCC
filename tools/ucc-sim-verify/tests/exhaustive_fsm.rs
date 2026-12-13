@@ -60,6 +60,12 @@ fn exhaustive_fsm_clean_model_meets_state_depth_coverage_and_witnesses() {
         "all nominal and emergency witnesses must be reachable: {:?}",
         report.witnesses
     );
+    assert_eq!(
+        report.covered_write_states_mask.count_ones(),
+        11,
+        "expected all 11 canonical WriteState variants to be reachable in BFS, mask=0b{:011b}",
+        report.covered_write_states_mask
+    );
 }
 
 #[test]

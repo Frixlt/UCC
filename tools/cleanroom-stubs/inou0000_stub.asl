@@ -8,7 +8,7 @@
  * _QB0, _QC8), and WMI command/event interfaces ABBC0F6F and ABBC0F72.
  *
  * All backing storage uses ASL RAM buffers (XRAM 0x0400..=0x0FFF, FRAM 0x1800..=0x181F)
- * synchronized with Mutex (ECMX, 0x00) instead of EmbeddedControl / PNP0C09 so C07
+ * synchronized with Mutex (ECMX, 0x00) instead of a real EC OpRegion / EC device so C07
  * leak-guard hygiene holds and ACPICA evaluates ECRR/ECRW without an EC OpRegion handler.
  */
 
@@ -163,7 +163,7 @@ Scope (\_SB)
         /*
          * Clean-room EC Query handlers (_Qxx) -> WMI ABBC0F72.
          * Placed on Device (INOU) as directly invocable test stubs because C07 leak-guard
-         * excludes PNP0C09 / EmbeddedControl device trees from this clean-room fixture.
+         * excludes vendor EC device trees from this clean-room fixture.
          */
         Method (_Q10, 0, NotSerialized)
         {
@@ -282,7 +282,10 @@ Scope (\_SB)
         {
             If (Arg0 == 0xD0)
             {
-                Return (\_SB.INOU.WMIE)
+                Acquire (\_SB.INOU.ECMX, 0xFFFF)
+                Local0 = \_SB.INOU.WMIE
+                Release (\_SB.INOU.ECMX)
+                Return (Local0)
             }
             Return (0x00)
         }

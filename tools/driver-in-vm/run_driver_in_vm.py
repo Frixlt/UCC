@@ -196,14 +196,16 @@ def discover_elf_deps(binary: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
         paths_to_add: list[str] = []
         if "=>" in line:
             lhs, rhs = line.split("=>", 1)
-            lhs_part = lhs.strip().split()[0]
-            rhs_part = rhs.strip().split()[0]
-            if lhs_part.startswith("/"):
-                paths_to_add.append(lhs_part)
-            if rhs_part.startswith("/"):
-                paths_to_add.append(rhs_part)
+            lhs_tokens = lhs.strip().split()
+            rhs_tokens = rhs.strip().split()
+            if lhs_tokens and lhs_tokens[0].startswith("/"):
+                paths_to_add.append(lhs_tokens[0])
+            if rhs_tokens and rhs_tokens[0].startswith("/"):
+                paths_to_add.append(rhs_tokens[0])
         else:
-            paths_to_add.append(line.split()[0])
+            tokens = line.split()
+            if tokens:
+                paths_to_add.append(tokens[0])
         for path_part in paths_to_add:
             p = pathlib.Path(path_part)
             if not p.is_absolute() or not p.exists():
@@ -1334,7 +1336,7 @@ def resolve_wmi_module_path(
     )
     def _contained_file(path: pathlib.Path, root_real: pathlib.Path) -> bool:
         try:
-            return path.is_file() and path.resolve().is_relative_to(root_real)
+            return not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(root_real)
         except OSError:
             return False
 

@@ -582,12 +582,14 @@ impl AdversarialPlantEnvelope {
                 if let Some((ref mut nom_cpu, _)) = self.nominal_power_w {
                     *nom_cpu = w;
                 }
+                self.active_profiles.remove("sudden_load_step");
             }
             ActuatorChange::GpuPowerW(w) => {
                 self.gpu_power_w = w;
                 if let Some((_, ref mut nom_gpu)) = self.nominal_power_w {
                     *nom_gpu = w;
                 }
+                self.active_profiles.remove("sudden_load_step");
             }
             ActuatorChange::AmbientTempC(t) => {
                 self.ambient_temp_c = t;

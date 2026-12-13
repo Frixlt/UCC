@@ -620,16 +620,28 @@ impl ProfileTxController {
             // Preserve existing health; never silently clear Degraded/Poisoned on rollback.
             TxOutcome::RolledBack
         } else {
+            let mut fan_mode_uncertain = false;
             for entry in &entries {
                 if !matches!(
                     entry.state,
                     WriteState::NotStarted
                         | WriteState::ConfirmedNotApplied
                         | WriteState::Compensated
-                ) && self.state.drifted_resources.len() < 1_024
-                {
-                    self.state.drifted_resources.insert(entry.resource.clone());
+                ) {
+                    if entry.resource == ResourceKey::FanMode {
+                        fan_mode_uncertain = true;
+                    }
+                    if self.state.drifted_resources.len() < 1_024 {
+                        self.state.drifted_resources.insert(entry.resource.clone());
+                    }
                 }
+            }
+            if fan_mode_uncertain {
+                self.state.thermal_state = if ports.hardware.deadman_tripped {
+                    ThermalSafetyState::FailsafeVerified
+                } else {
+                    ThermalSafetyState::Unknown
+                };
             }
             // Never downgrade Poisoned to Degraded, and preserve sticky compensation conflict.
             match &self.state.health {
@@ -764,6 +776,7 @@ impl ProfileTxController {
                 .insert(key.clone(), slot.value.clone());
         }
         self.state.drifted_resources.clear();
+        self.state.thermal_state = ThermalSafetyState::AutoVerified;
         self.state.health = ControllerHealth::Healthy;
         Ok(ControllerHealth::Healthy)
     }

@@ -88,6 +88,8 @@ pub enum EcValidationError {
     InvalidChargeEnd07B9(u8),
     /// `0x07D0` charge start threshold not in `0 | 20..=95`.
     InvalidChargeStart07D0(u8),
+    /// Charge start/end pair violated `start < end` when `end > 0`.
+    InvalidChargeThresholdPair { start: u8, end: u8 },
     /// Attempted to set `0x07C5 BIT(4)` (hardware thermal protection disable).
     ThermalDisableForbidden(u8),
     /// Invalid `0x0743` cTGP/DB control write (e.g. reserved bits or `0x05` on cTGP-only).
@@ -142,6 +144,24 @@ pub const fn validate_charge_start_07d0(raw_value: u8) -> Result<u8, EcValidatio
     } else {
         Err(EcValidationError::InvalidChargeStart07D0(raw_value))
     }
+}
+
+/// Validates a `(start, end)` charge threshold pair (`0x07D0` / `0x07B9`),
+/// enforcing individual bounds plus `start < end` whenever `end > 0`.
+pub const fn validate_charge_thresholds_pair(
+    start: u8,
+    end: u8,
+) -> Result<(u8, u8), EcValidationError> {
+    if let Err(e) = validate_charge_start_07d0(start) {
+        return Err(e);
+    }
+    if let Err(e) = validate_charge_end_07b9(end) {
+        return Err(e);
+    }
+    if end > 0 && start >= end {
+        return Err(EcValidationError::InvalidChargeThresholdPair { start, end });
+    }
+    Ok((start, end))
 }
 
 /// Validates a write to `0x07C5`: `BIT(4)` (hardware thermal disable) must NEVER be set.

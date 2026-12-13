@@ -104,7 +104,7 @@ pub(crate) const fn linux_nofollow_nonblock_flags() -> Option<i32> {
 fn is_disallowed_spec_control_char(c: char) -> bool {
     let is_bidi = matches!(
         c,
-        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     );
     is_bidi || (c != '\t' && c != '\n' && c != '\r' && c.is_control())
 }
@@ -1317,4 +1317,17 @@ fn take_u64(
 ) -> Result<u64, SpecError> {
     let (line, raw) = take_raw(map, section, key)?;
     parse_u64_lit(raw, line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unicode_line_and_paragraph_separators() {
+        assert!(is_disallowed_spec_control_char('\u{2028}'));
+        assert!(is_disallowed_spec_control_char('\u{2029}'));
+        assert!(validate_non_empty_clean_text(format_args!("notes"), "line\u{2028}sep").is_err());
+        assert!(validate_non_empty_clean_text(format_args!("notes"), "para\u{2029}sep").is_err());
+    }
 }

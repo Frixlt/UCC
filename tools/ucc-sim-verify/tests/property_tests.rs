@@ -115,6 +115,14 @@ fn prop_ec_07b9_charge_limit_0_or_20_to_100_and_no_bit7() {
                     "0x07B9 mismatch for raw=0x{raw:02X} ({raw}): expected_valid={expected_valid}, got={res:?}"
                 ));
             }
+            // Cross-check against real production ucc_core::validate_charging_thresholds.
+            let prod_end = if raw == 0 { None } else { Some(raw) };
+            let prod_res = ucc_core::validate_charging_thresholds(None, prod_end);
+            if prod_res.is_ok() != expected_valid {
+                return Err(format!(
+                    "production validate_charging_thresholds mismatch for end={raw}: expected_valid={expected_valid}, got={prod_res:?}"
+                ));
+            }
             Ok(())
         },
     )
@@ -568,4 +576,97 @@ fn prop_ec_07d0_charge_start_0_or_20_to_95() {
             assert_eq!(res, Err(EcValidationError::InvalidChargeStart07D0(raw)));
         }
     }
+}
+
+#[test]
+fn prop_charge_threshold_pair_enforces_start_less_than_end() {
+    use ucc_sim_verify::ec_regs::validate_charge_thresholds_pair;
+    let cfg = PropConfig::new(0x07D0_07B9_0000_0007, DEFAULT_PROP_CASES);
+    let ran = run_property(
+        cfg,
+        |rng| PairU8(rng.next_u8(), rng.next_u8()),
+        |&PairU8(start, end)| {
+            let start_ok = start == 0 || (20..=95).contains(&start);
+            let end_ok = end == 0 || (20..=100).contains(&end);
+            let pair_ok = start_ok && end_ok && (end == 0 || start < end);
+            let res = validate_charge_thresholds_pair(start, end);
+            if res.is_ok() != pair_ok {
+                return Err(format!(
+                    "charge pair mismatch for ({start}, {end}): expected={pair_ok}, got={res:?}"
+                ));
+            }
+            let prod_start = if start == 0 { None } else { Some(start) };
+            let prod_end = if end == 0 { None } else { Some(end) };
+            let prod_res = ucc_core::validate_charging_thresholds(prod_start, prod_end);
+            if prod_res.is_ok() != pair_ok {
+                return Err(format!(
+                    "production validate_charging_thresholds mismatch for ({start}, {end}): expected={pair_ok}, got={prod_res:?}"
+                ));
+            }
+            Ok(())
+        },
+    )
+    .expect("charge threshold pair property must hold across >= 512 cases");
+    assert!(ran >= 512);
+}
+
+#[test]
+fn multi_entry_journal_compute_tx_outcome_combinations() {
+    use ucc_core::execution::{
+        compute_tx_outcome, JournalEntry, OpId, ResourceKey, ResourceValue,
+        TxOutcome as CoreTxOutcome, WriteState as CoreWriteState,
+    };
+
+    let make = |id: u64, res: &str, state: CoreWriteState| JournalEntry {
+        op_id: OpId(id),
+        resource: ResourceKey::new(res),
+        expected_resource_rev: 1,
+        baseline_value: ResourceValue::U64(30),
+        target_value: ResourceValue::U64(75),
+        state,
+    };
+
+    // [Compensated, OutcomeUnknown] must NEVER claim RolledBack.
+    let unknown_mix = [
+        make(1, "fan_duty_0", CoreWriteState::Compensated),
+        make(2, "fan_mode", CoreWriteState::OutcomeUnknown),
+    ];
+    assert_eq!(compute_tx_outcome(&unknown_mix), CoreTxOutcome::Unknown);
+
+    // [Superseded, ConfirmedNotApplied] must NOT claim RolledBack.
+    let superseded_mix = [
+        make(1, "fan_duty_0", CoreWriteState::Superseded),
+        make(2, "fan_mode", CoreWriteState::ConfirmedNotApplied),
+    ];
+    assert_ne!(
+        compute_tx_outcome(&superseded_mix),
+        CoreTxOutcome::RolledBack
+    );
+
+    // [ConfirmedApplied, CompensationConflict] must yield PartiallyApplied (never RolledBack).
+    let conflict_mix = [
+        make(1, "fan_duty_0", CoreWriteState::ConfirmedApplied),
+        make(2, "fan_mode", CoreWriteState::CompensationConflict),
+    ];
+    assert_eq!(
+        compute_tx_outcome(&conflict_mix),
+        CoreTxOutcome::PartiallyApplied
+    );
+
+    // [Compensated, CompensationFailed] must NOT claim RolledBack.
+    let failed_mix = [
+        make(1, "fan_duty_0", CoreWriteState::Compensated),
+        make(2, "fan_mode", CoreWriteState::CompensationFailed),
+    ];
+    assert_eq!(
+        compute_tx_outcome(&failed_mix),
+        CoreTxOutcome::PartiallyApplied
+    );
+
+    // [Compensated, ConfirmedNotApplied] is a valid complete rollback.
+    let clean_rb = [
+        make(1, "fan_duty_0", CoreWriteState::Compensated),
+        make(2, "fan_mode", CoreWriteState::ConfirmedNotApplied),
+    ];
+    assert_eq!(compute_tx_outcome(&clean_rb), CoreTxOutcome::RolledBack);
 }
