@@ -1403,5 +1403,35 @@ class CausalVmRestoreTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 RUNNER.decompress_kernel_module(link_dir / "wmi.ko")
 
+    def test_usrmerge_symlinked_module_root_resolves_wmi_and_builtin(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp).resolve()
+            usr_lib = base / "usr" / "lib" / "modules" / "6.12.0-usrmerge"
+            wmi_dir = usr_lib / "kernel" / "drivers" / "platform" / "wmi"
+            wmi_dir.mkdir(parents=True)
+            ko = wmi_dir / "wmi.ko"
+            ko.write_bytes(b"ELF_WMI")
+            (usr_lib / "modules.dep").write_text(
+                "kernel/drivers/platform/wmi/wmi.ko:\n", encoding="utf-8"
+            )
+            (usr_lib / "modules.builtin").write_text(
+                "kernel/drivers/platform/wmi/wmi.ko\n", encoding="utf-8"
+            )
+            # Simulate usrmerge /lib -> usr/lib symlink
+            (base / "lib").symlink_to(base / "usr" / "lib")
+            symlinked_root = base / "lib" / "modules" / "6.12.0-usrmerge"
+            resolved = RUNNER.resolve_wmi_module_path(
+                "6.12.0-usrmerge", module_roots=(symlinked_root,)
+            )
+            self.assertEqual(resolved, ko.resolve())
+            self.assertTrue(
+                RUNNER.is_wmi_builtin(
+                    "6.12.0-usrmerge", module_roots=(symlinked_root,)
+                )
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

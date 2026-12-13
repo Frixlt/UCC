@@ -108,6 +108,34 @@ static int waitpid_retry(pid_t pid, int *status)
 	return 0;
 }
 
+static int poll_retry(struct pollfd *pfd, nfds_t nfds, int timeout_ms)
+{
+	struct timespec start, now;
+	int remaining = timeout_ms;
+	if (timeout_ms > 0) {
+		if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+			return -1;
+	}
+	for (;;) {
+		int rc = poll(pfd, nfds, remaining);
+		if (rc >= 0 || errno != EINTR)
+			return rc;
+		if (timeout_ms < 0)
+			continue;
+		if (timeout_ms == 0)
+			return 0;
+		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+			return -1;
+		int64_t elapsed_ms = (int64_t)(now.tv_sec - start.tv_sec) * 1000LL +
+				     (int64_t)(now.tv_nsec - start.tv_nsec) / 1000000LL;
+		if (elapsed_ms < 0)
+			elapsed_ms = 0;
+		if (elapsed_ms >= (int64_t)timeout_ms)
+			return 0;
+		remaining = (int)((int64_t)timeout_ms - elapsed_ms);
+	}
+}
+
 static int read_sysfs_str(const char *path, char *buf, size_t len)
 {
 	int fd;
@@ -488,7 +516,7 @@ static void test_ioctl_ec_smrw_pwup_wmi_gpu_mux(void)
 		goto fail;
 	}
 	pfd.revents = 0;
-	if (poll(&pfd, 1, 2000) <= 0 || (pfd.revents & POLLIN) == 0) {
+	if (poll_retry(&pfd, 1, 2000) <= 0 || (pfd.revents & POLLIN) == 0) {
 		snprintf(detail, sizeof(detail), "WMI poll after PWUP(1,3) timed out");
 		goto fail;
 	}
@@ -511,7 +539,7 @@ static void test_ioctl_ec_smrw_pwup_wmi_gpu_mux(void)
 		goto fail;
 	}
 	pfd.revents = 0;
-	if (poll(&pfd, 1, 2000) <= 0 || (pfd.revents & POLLIN) == 0) {
+	if (poll_retry(&pfd, 1, 2000) <= 0 || (pfd.revents & POLLIN) == 0) {
 		snprintf(detail, sizeof(detail), "WMI poll after PWUP(0,0) timed out");
 		goto fail;
 	}
@@ -828,9 +856,9 @@ static void test_deadman_sigkill_restore(void)
 	}
 
 	kill(pid, SIGKILL);
-	if (waitpid_retry(pid, &status) != 0) {
+	if (waitpid_retry(pid, &status) != 0 || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
 		close(obs_fd);
-		record_result("deadman_sigkill_restore", 0, "waitpid failed after SIGKILL");
+		record_result("deadman_sigkill_restore", 0, "waitpid failed or child not killed by SIGKILL");
 		return;
 	}
 	msleep(250);

@@ -347,7 +347,8 @@ impl BackwardEulerSolver {
         let rhs = (power_w - (temp_next - ambient_c) / r_eff) / c_th;
         let residual = ((temp_next - temp_prev_c) - dt_s * rhs).abs();
         let scale = temp_next.abs().max(temp_prev_c.abs());
-        if !residual.is_finite() || residual > self.abs_tol + self.rel_tol * scale {
+        let tol = self.abs_tol + self.rel_tol * scale;
+        if !residual.is_finite() || !tol.is_finite() || residual > tol {
             return Err(SolverError::SolverNonConvergence {
                 reason: "thermal plant step residual exceeded tolerance".to_owned(),
                 iter: 1,
@@ -380,6 +381,20 @@ mod tests {
         assert!(matches!(
             err2,
             Err(SolverError::SolverNonConvergence { iter: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn step_thermal_plant_rejects_overflowing_tolerance() {
+        let solver = BackwardEulerSolver {
+            abs_tol: f64::MAX,
+            rel_tol: f64::MAX,
+            ..Default::default()
+        };
+        let err = solver.step_thermal_plant(0.1, 40.0, 25.0, 50.0, 1.0, 10.0, 50, 0.1);
+        assert!(matches!(
+            err,
+            Err(SolverError::SolverNonConvergence { iter: 1, .. })
         ));
     }
 

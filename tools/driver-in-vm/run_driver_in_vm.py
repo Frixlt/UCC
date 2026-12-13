@@ -1360,13 +1360,21 @@ def resolve_wmi_module_path(
         except OSError:
             return False
 
-    # 1. Prefer modules.dep when present so custom/distro layouts resolve accurately.
+    resolved_roots: list[pathlib.Path] = []
+    seen_roots: set[pathlib.Path] = set()
     for root in roots:
         try:
             root_real = root.resolve()
         except OSError:
             continue
-        dep_file = root / "modules.dep"
+        if root_real in seen_roots:
+            continue
+        seen_roots.add(root_real)
+        resolved_roots.append(root_real)
+
+    # 1. Prefer modules.dep when present so custom/distro layouts resolve accurately.
+    for root_real in resolved_roots:
+        dep_file = root_real / "modules.dep"
         if _contained_file(dep_file, root_real):
             try:
                 dep_raw = _read_file_bytes_bounded(
@@ -1379,7 +1387,7 @@ def resolve_wmi_module_path(
                         continue
                     name = mod_posix.name
                     if name in ("wmi.ko", "wmi.ko.zst", "wmi.ko.xz", "wmi.ko.gz"):
-                        cand = root / mod_rel
+                        cand = root_real / mod_rel
                         if _contained_file(cand, root_real):
                             return cand.resolve()
             except OSError:
@@ -1388,12 +1396,8 @@ def resolve_wmi_module_path(
     candidates: list[tuple[pathlib.Path, pathlib.Path]] = []
     for subdir in ("kernel/drivers/platform/wmi", "kernel/drivers/platform/x86"):
         for suffix in (".zst", ".xz", ".gz", ""):
-            for root in roots:
-                try:
-                    root_real = root.resolve()
-                except OSError:
-                    continue
-                candidates.append((root / subdir / f"wmi.ko{suffix}", root_real))
+            for root_real in resolved_roots:
+                candidates.append((root_real / subdir / f"wmi.ko{suffix}", root_real))
     if not candidates:
         raise FileNotFoundError(f"no module roots provided for kernel {kver}")
     for p, root_real in candidates:
@@ -1418,14 +1422,22 @@ def is_wmi_builtin(
             pathlib.Path(f"/lib/modules/{kver}"),
         )
     )
+    seen_roots: set[pathlib.Path] = set()
     for root in roots:
         try:
             root_real = root.resolve()
         except OSError:
             continue
-        builtin_file = root / "modules.builtin"
+        if root_real in seen_roots:
+            continue
+        seen_roots.add(root_real)
+        builtin_file = root_real / "modules.builtin"
         try:
-            if builtin_file.is_file() and builtin_file.resolve().is_relative_to(root_real):
+            if (
+                not builtin_file.is_symlink()
+                and builtin_file.is_file()
+                and builtin_file.resolve().is_relative_to(root_real)
+            ):
                 raw = _read_file_bytes_bounded(
                     builtin_file, MAX_MODULES_DEP_BYTES, label="modules.builtin", nofollow=True
                 )
