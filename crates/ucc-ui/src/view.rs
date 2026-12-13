@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
+    color_wheel, device_policy,
     ipc::{sleeping, Route},
     model::*,
     settings::{PowerSource, HUBS},
     style, threads, Result,
 };
 use serde_json::Value;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 use ucc_i18n::Message::{self as M, *};
 use ucc_ui::{
-    BannerItem, ChartCardData, ChartSample, Choice, CoolPresetTileData, CoreClusterData,
-    CoreSingleData, CurveKnot, DevicePolicyRow, DiagPair, FanMeterData, HomeModuleData,
-    LangOptionData, LeaseRowData, MetricFilterItem, MetricTileData, PolicyTripleRow,
-    ProcessRowData, ProfileListItem, SearchHit, Shell, SleepBand, Style, ThreadTileData,
-    TimeSeriesItem,
+    BannerItem, ChartCardData, ChartSample, Choice, ColorSwatchItem, CoolPresetTileData,
+    CoreClusterData, CoreSingleData, CurveKnot, DevicePolicyRow, DiagPair, FanMeterData,
+    HomeModuleData, LangOptionData, LeaseRowData, MetricFilterItem, MetricTileData,
+    PolicyTripleRow, ProcessRowData, ProfileListItem, SearchHit, Shell, SleepBand, Style,
+    ThreadTileData, TimeSeriesItem, TipRow,
 };
 
 fn list<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
@@ -38,6 +39,23 @@ fn choice(title: impl Into<SharedString>, id: impl Into<SharedString>, active: b
         active,
         disabled: false,
         danger: false,
+        tip: Default::default(),
+    }
+}
+
+fn choice_tip(
+    title: impl Into<SharedString>,
+    id: impl Into<SharedString>,
+    active: bool,
+    tip: impl Into<SharedString>,
+) -> Choice {
+    Choice {
+        title: title.into(),
+        id: id.into(),
+        active,
+        disabled: false,
+        danger: false,
+        tip: tip.into(),
     }
 }
 
@@ -71,7 +89,7 @@ const TABS: [&[M]; 9] = [
     &[Summary, Monitor],
     &[ProfilesTab, Cores, AutoProfile],
     &[Fans, Curves, Cooler],
-    &[PowerTab, Processes, Leases],
+    &[PowerTab, Processes],
     &[Keyboard, Bar, Logo],
     &[Plugins, Input, Automation],
     &[General, Appearance, Experimental],
@@ -182,6 +200,52 @@ pub(crate) fn sample_at(samples: ModelRc<ChartSample>, cursor: i32) -> ChartSamp
         _ if cursor - left.offset_ms > MAX_SAMPLE_GAP_MS => absent,
         _ => left,
     }
+}
+
+pub(crate) fn tip_rows(
+    series: ModelRc<TimeSeriesItem>,
+    cursor: i32,
+    more_below: SharedString,
+) -> ModelRc<TipRow> {
+    let mut avg_row: Option<TipRow> = None;
+    let mut rest: Vec<(f32, usize, TipRow)> = Vec::new();
+    for (idx, s) in series.iter().enumerate() {
+        let pt = sample_at(s.samples.clone(), cursor);
+        let row = TipRow {
+            label: s.label.clone(),
+            value: if pt.value < 0.0 {
+                "—".into()
+            } else {
+                format!("{:.0}", pt.value).into()
+            },
+            color_kind: s.color_kind,
+        };
+        if s.id == 10 && avg_row.is_none() {
+            avg_row = Some(row);
+        } else {
+            rest.push((pt.value, idx, row));
+        }
+    }
+    rest.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let total_rest = rest.len();
+    let max_threads = 5usize.min(total_rest);
+    let mut out = Vec::with_capacity(max_threads + 2);
+    if let Some(avg) = avg_row {
+        out.push(avg);
+    }
+    out.extend(rest.into_iter().take(max_threads).map(|(_, _, r)| r));
+    if total_rest > max_threads {
+        out.push(TipRow {
+            label: format!("+{} · {more_below}", total_rest - max_threads).into(),
+            value: Default::default(),
+            color_kind: -1,
+        });
+    }
+    list(out)
 }
 
 fn series_path(samples: &[ChartSample], duration: i64, scale: f64, dashed: bool) -> String {
@@ -547,6 +611,7 @@ pub struct View {
     tokens: Value,
     pub backend: &'static str,
     wave_cache: Option<(String, i32)>,
+    wheel_cache: Option<(u8, slint::Image)>,
     english: Option<bool>,
 }
 
@@ -556,6 +621,7 @@ impl View {
             tokens: style::tokens()?,
             backend,
             wave_cache: None,
+            wheel_cache: None,
             english: None,
         })
     }
@@ -590,6 +656,7 @@ impl View {
             style.on_curve_readout(curve_readout);
             style.on_sample_at(sample_at);
             style.on_clock_at(|ms| fmt_hms(i64::from(ms)).into());
+            style.on_tip_rows(tip_rows);
         }
         style.set_p(pal);
 
@@ -758,9 +825,19 @@ impl View {
             1 => update_profiles(ui, v),
             2 => update_cooling(ui, v),
             3 => update_power(ui, v),
-            4 => update_peripherals(ui, v),
+            4 => update_peripherals(self, ui, v),
             5 => {
                 let f = [Feature::Plugins, Feature::Input, Feature::Automation][tab.min(2)];
+                ui.set_policy_dirty(v.draft.dirty.contains(&3));
+                ui.set_active_power_col(
+                    string(&v.get("GetPowerPolicyJSON")["real_power_source"]).into(),
+                );
+                set_model(
+                    ui.get_cpu_policy_rows(),
+                    |m| ui.set_cpu_policy_rows(m),
+                    build_cpu_policy_rows(v),
+                );
+
                 ui.set_gate_status(
                     t(if f.advertised(v.get("GetCapabilitiesJSON")) {
                         Advertised
@@ -1451,21 +1528,44 @@ fn update_profiles(ui: &Shell, v: &Vm) {
                 .unwrap_or(115)
                 .clamp(5, 500),
         );
-        ui.set_profile_gov(
-            v.draft
-                .fields
-                .get("governor")
-                .unwrap_or(&p.cpu.governor)
-                .as_str()
-                .into(),
+        let cur_gov = v
+            .draft
+            .fields
+            .get("governor")
+            .unwrap_or(&p.cpu.governor)
+            .as_str();
+        let avail_govs = array(v.get("GetAvailableGovernors"));
+        let gov_choices: Vec<Choice> = device_policy::VALID_GOVERNORS[1..]
+            .iter()
+            .copied()
+            .filter(|val| avail_govs.is_empty() || avail_govs.iter().any(|a| a == *val))
+            .map(|val| choice(val, format!("set-profile-gov:{val}"), val == cur_gov))
+            .collect();
+        ui.set_profile_gov(cur_gov.into());
+        set_model(
+            ui.get_profile_gov_choices(),
+            |m| ui.set_profile_gov_choices(m),
+            gov_choices,
         );
-        ui.set_profile_epp(
-            v.draft
-                .fields
-                .get("epp")
-                .unwrap_or(&p.cpu.energy_performance_preference)
-                .as_str()
-                .into(),
+
+        let cur_epp = v
+            .draft
+            .fields
+            .get("epp")
+            .unwrap_or(&p.cpu.energy_performance_preference)
+            .as_str();
+        let avail_epps = array(v.get("GetAvailableEPPs"));
+        let epp_choices: Vec<Choice> = device_policy::VALID_EPP[1..]
+            .iter()
+            .copied()
+            .filter(|val| avail_epps.is_empty() || avail_epps.iter().any(|a| a == *val))
+            .map(|val| choice(val, format!("set-profile-epp:{val}"), val == cur_epp))
+            .collect();
+        ui.set_profile_epp(cur_epp.into());
+        set_model(
+            ui.get_profile_epp_choices(),
+            |m| ui.set_profile_epp_choices(m),
+            epp_choices,
         );
         ui.set_json_path(v.draft.value("path").into());
 
@@ -1576,6 +1676,14 @@ fn update_profiles(ui: &Shell, v: &Vm) {
         cmp_d,
     );
 
+    ui.set_policy_dirty(v.draft.dirty.contains(&3));
+    ui.set_active_power_col(string(&v.get("GetPowerPolicyJSON")["real_power_source"]).into());
+    set_model(
+        ui.get_cpu_policy_rows(),
+        |m| ui.set_cpu_policy_rows(m),
+        build_cpu_policy_rows(v),
+    );
+
     ui.set_gate_status(
         t(if Feature::Rapl.advertised(v.get("GetCapabilitiesJSON")) {
             Advertised
@@ -1600,10 +1708,26 @@ fn update_cooling(ui: &Shell, v: &Vm) {
     ui.set_new_fan_name(v.draft.value("fan-name").into());
     ui.set_temp_override_active(v.get("HasTemporaryFanCurves") == true);
     ui.set_cool_channel(c as i32);
+    ui.set_can_curve_undo(!v.curve_undo.is_empty());
+    ui.set_can_curve_redo(!v.curve_redo.is_empty());
     set_model(
         ui.get_channel_choices(),
         |m| ui.set_channel_choices(m),
         choices(&["CPU", "dGPU", t(CoolerShort)], "channel", c),
+    );
+    let cool_drop_choices: Vec<Choice> = ["GetFanProfileNames", "GetCustomFanProfilesJSON"]
+        .iter()
+        .flat_map(|&k| array(v.get(k)))
+        .filter_map(|f| {
+            let name = f["name"].as_str()?;
+            let id = f["id"].as_str().unwrap_or(name);
+            Some(choice(name, format!("fan:{id}"), name == fan_name))
+        })
+        .collect();
+    set_model(
+        ui.get_cool_preset_choices(),
+        |m| ui.set_cool_preset_choices(m),
+        cool_drop_choices,
     );
 
     // 3-column preset preview tiles
@@ -1712,23 +1836,34 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         stepped_pump_path(&points)
     } else {
         let mut p = String::new();
+        let mut prev_y: Option<u8> = None;
+        let mut prev_ay = 138.0f32;
         for (i, (x, y)) in points.iter().enumerate() {
-            let ax = (*x as f32 - 20.0) * 10.0;
-            let ay = 138.0 - 134.0 * (*y as f32) / 100.0;
-            p.push_str(&format!(
-                "{}{ax:.1} {ay:.1}",
-                if i == 0 { 'M' } else { 'L' }
-            ));
+            let tx = ((*x as f32) - 20.0) / 80.0;
+            let ax = (tx * 800.0).clamp(0.0, 800.0);
+            let ay = (138.0 - 134.0 * (*y as f32) / 100.0).clamp(2.0, 138.0);
+            if i == 0 {
+                p.push_str(&format!("M{ax:.1} {ay:.1}"));
+            } else {
+                if c < 2 && prev_y == Some(0) && *y > 0 {
+                    p.push_str(&format!("L{ax:.1} {prev_ay:.1}"));
+                }
+                p.push_str(&format!("L{ax:.1} {ay:.1}"));
+            }
+            prev_y = Some(*y);
+            prev_ay = ay;
         }
         p
     };
-    let live_x = ((temp as f32 - 20.0) * 10.0).clamp(0.0, 800.0);
+    let sensor = v.curve_temperature();
+    let live_x = ((sensor.unwrap_or(temp) as f32 - 20.0) * 10.0).clamp(0.0, 800.0);
+    let denom = if c == 3 { 3.0 } else { 100.0 };
     let knots: Vec<CurveKnot> = points
         .iter()
         .enumerate()
         .map(|(i, (pt, py))| CurveKnot {
-            x: ((*pt as f32) - 20.0) / 80.0,
-            y: (138.0 - 134.0 * (*py as f32) / if c == 3 { 3.0 } else { 100.0 }) / 140.0,
+            x: (((*pt as f32) - 20.0) / 80.0).clamp(0.0, 1.0),
+            y: (138.0 - 134.0 * (*py as f32) / denom).clamp(2.0, 138.0) / 140.0,
             selected: i == sel,
         })
         .collect();
@@ -1740,7 +1875,6 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         )
         .into(),
     );
-    let sensor = v.curve_temperature();
     let sensor_label = match c {
         0 => "CPU",
         1 => "dGPU",
@@ -1752,10 +1886,49 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         2 => t(WaterRange),
         _ => "",
     };
-    ui.set_curve_right(format!("{range}  {sensor_label} · {reading}").trim().into());
+    ui.set_curve_right(
+        if range.is_empty() {
+            format!("{sensor_label} {reading}")
+        } else {
+            format!("{range} · {sensor_label} {reading}")
+        }
+        .into(),
+    );
     ui.set_sensor_temp(sensor.unwrap_or(-1));
     ui.set_curve_path(curve_path.into());
     ui.set_live_line_path(format!("M{live_x:.1} 0V140").into());
+
+    if c != 3 {
+        let live_temp = sensor.unwrap_or(temp).clamp(20, 100);
+        let target_pct = interp_fan_target(&points, live_temp, c == 2);
+        let actual_pct = match c {
+            0 => v.fan_sample("GetFanDataCPU", "speed"),
+            1 => v.fan_sample("GetFanDataGPU1", "speed"),
+            _ => v
+                .get("GetWaterCoolerFanSpeed")
+                .as_i64()
+                .and_then(|x| i32::try_from(x).ok()),
+        }
+        .unwrap_or(i32::from(target_pct))
+        .clamp(0, 100);
+        let actual_y = (138.0 - 134.0 * (actual_pct as f32) / 100.0).clamp(2.0, 138.0);
+        let target_y = (138.0 - 134.0 * f32::from(target_pct) / 100.0).clamp(2.0, 138.0);
+        ui.set_curve_actual_line_path(format!("M0 {actual_y:.1}H800").into());
+        ui.set_curve_target_delta_path(if (actual_y - target_y).abs() >= 1.0 {
+            format!("M{live_x:.1} {actual_y:.1}V{target_y:.1}").into()
+        } else {
+            Default::default()
+        });
+        ui.set_curve_trail_path(fan_ewma_trail(v, c).into());
+        ui.set_curve_actual_label(format!("{} {actual_pct}%", t(ActualWord)).into());
+        ui.set_curve_target_label(format!("{} {target_pct}%", t(TargetForecastWord)).into());
+    } else {
+        ui.set_curve_actual_line_path(Default::default());
+        ui.set_curve_target_delta_path(Default::default());
+        ui.set_curve_trail_path(Default::default());
+        ui.set_curve_actual_label(Default::default());
+        ui.set_curve_target_label(Default::default());
+    }
     ui.set_selected_point_label(format!("{temp} °C · {val_label}").into());
     set_model(ui.get_knots(), |m| ui.set_knots(m), knots);
 
@@ -1826,34 +1999,32 @@ fn update_power(ui: &Shell, v: &Vm) {
         end_c,
     );
 
+    let cur_cp = v.get("GetCurrentChargingProfile").as_str().unwrap_or("");
     let cp: Vec<Choice> = array(v.get("GetChargingProfilesAvailable"))
         .iter()
         .filter_map(|n| n.as_str())
         .map(|s| {
-            choice(
-                s,
-                format!("charging-profile:{s}"),
-                v.get("GetCurrentChargingProfile") == s,
-            )
+            let (lbl, desc) = charging_profile_info(v, s);
+            choice_tip(lbl, format!("charging-profile:{s}"), s == cur_cp, desc)
         })
         .collect();
+    ui.set_charging_profile_desc(charging_profile_info(v, cur_cp).1.into());
     set_model(
         ui.get_charging_profile_choices(),
         |m| ui.set_charging_profile_choices(m),
         cp,
     );
 
+    let cur_cpr = v.get("GetCurrentChargingPriority").as_str().unwrap_or("");
     let cpr: Vec<Choice> = array(v.get("GetChargingPrioritiesAvailable"))
         .iter()
         .filter_map(|n| n.as_str())
         .map(|s| {
-            choice(
-                s,
-                format!("priority:{s}"),
-                v.get("GetCurrentChargingPriority") == s,
-            )
+            let (lbl, desc) = charging_priority_info(v, s);
+            choice_tip(lbl, format!("priority:{s}"), s == cur_cpr, desc)
         })
         .collect();
+    ui.set_charging_priority_desc(charging_priority_info(v, cur_cpr).1.into());
     set_model(
         ui.get_charging_priority_choices(),
         |m| ui.set_charging_priority_choices(m),
@@ -1862,29 +2033,6 @@ fn update_power(ui: &Shell, v: &Vm) {
 
     ui.set_policy_enabled(config["enabled"] == true);
     ui.set_wake_only_lid_kb(config["lid"]["wakeOnlyLidAndKeyboard"] == true);
-    ui.set_active_power_col(string(&v.get("GetPowerPolicyJSON")["real_power_source"]).into());
-
-    let triple_rows: Vec<PolicyTripleRow> = [
-        ("governor", "Governor"),
-        ("epp", "EPP"),
-        ("aspm", "PCIe ASPM"),
-    ]
-    .iter()
-    .map(|(k, lbl)| PolicyTripleRow {
-        label: (*lbl).into(),
-        val_ac: string(&config["cpu"]["ac"][*k]).into(),
-        cmd_ac: format!("policy:ac:{k}").into(),
-        val_tc: string(&config["cpu"]["type_c"][*k]).into(),
-        cmd_tc: format!("policy:type_c:{k}").into(),
-        val_bat: string(&config["cpu"]["bat"][*k]).into(),
-        cmd_bat: format!("policy:bat:{k}").into(),
-    })
-    .collect();
-    set_model(
-        ui.get_cpu_policy_rows(),
-        |m| ui.set_cpu_policy_rows(m),
-        triple_rows,
-    );
 
     // Tab 1: Processes & Devices
     ui.set_session_available(!v.get("session").is_null());
@@ -1906,25 +2054,14 @@ fn update_power(ui: &Shell, v: &Vm) {
         .collect();
     set_model(ui.get_processes(), |m| ui.set_processes(m), procs);
 
-    let mut devs: Vec<_> = array(&config["devices"]).iter().enumerate().collect();
-    devs.sort_by_key(|(_, d)| device_order(d));
-    let dev_rows: Vec<DevicePolicyRow> = devs
-        .into_iter()
-        .map(|(i, d)| DevicePolicyRow {
-            name: string(&d["name"]).into(),
-            sub: string(&d["type"]).into(),
-            ac_val: string(&d["ac_val"]).into(),
-            cmd_ac: format!("device:{i}:ac").into(),
-            tc_val: string(&d["type_c_val"]).into(),
-            cmd_tc: format!("device:{i}:type_c").into(),
-            bat_val: string(&d["bat_val"]).into(),
-            cmd_bat: format!("device:{i}:bat").into(),
-        })
-        .collect();
-    set_model(ui.get_device_rows(), |m| ui.set_device_rows(m), dev_rows);
+    set_model(
+        ui.get_device_rows(),
+        |m| ui.set_device_rows(m),
+        build_device_rows(v),
+    );
 }
 
-fn update_peripherals(ui: &Shell, v: &Vm) {
+fn update_peripherals(view: &mut View, ui: &Shell, v: &Vm) {
     let t = |m| v.t(m);
     let settings = v.get("GetLightbarSettingsJSON");
     let caps = v.get("GetKeyboardBacklightCapabilitiesJSON");
@@ -1936,20 +2073,21 @@ fn update_peripherals(ui: &Shell, v: &Vm) {
     ui.set_bar_supported(settings["power_settings"].is_object());
     ui.set_logo_supported(settings["lid_logo"].is_object());
 
-    let primary_layout = if crate::keyboard::is_calibrated(v) {
-        "MECHREVO · 101"
+    if crate::keyboard::is_calibrated(v) {
+        ui.set_kb_layout_badge(format!("MECHREVO YAOSHI · 101 · {}", t(Automatic)).into());
+        set_model(
+            ui.get_kb_layout_choices(),
+            |m| ui.set_kb_layout_choices(m),
+            vec![],
+        );
     } else {
-        "ANSI · 104"
-    };
-    set_model(
-        ui.get_kb_layout_choices(),
-        |m| ui.set_kb_layout_choices(m),
-        choices(
-            &[primary_layout, "ISO · 105"],
-            "layout",
-            v.pref.iso as usize,
-        ),
-    );
+        ui.set_kb_layout_badge(Default::default());
+        set_model(
+            ui.get_kb_layout_choices(),
+            |m| ui.set_kb_layout_choices(m),
+            choices(&["ANSI · 104", "ISO · 105"], "layout", v.pref.iso as usize),
+        );
+    }
     set_model(
         ui.get_light_source_choices(),
         |m| ui.set_light_source_choices(m),
@@ -1968,6 +2106,7 @@ fn update_peripherals(ui: &Shell, v: &Vm) {
     let rgb = crate::keyboard::parse_rgb(&hex).unwrap_or([102, 238, 209]);
     let level = level_str.parse::<i32>().unwrap_or(100);
     ui.set_light_hex(hex.into());
+    ui.set_light_color(Color::from_rgb_u8(rgb[0], rgb[1], rgb[2]));
     ui.set_light_r(i32::from(rgb[0]));
     ui.set_light_g(i32::from(rgb[1]));
     ui.set_light_b(i32::from(rgb[2]));
@@ -1977,6 +2116,228 @@ fn update_peripherals(ui: &Shell, v: &Vm) {
         255
     });
     ui.set_light_level(level.clamp(0, ui.get_light_max()));
+
+    let custom_swatches: Vec<ColorSwatchItem> = v
+        .pref
+        .custom_colors
+        .iter()
+        .filter_map(|hex| {
+            let [r, g, b] = crate::keyboard::parse_rgb(hex)?;
+            Some(ColorSwatchItem {
+                hex: hex.as_str().into(),
+                c: Color::from_rgb_u8(r, g, b),
+                custom: true,
+            })
+        })
+        .collect();
+    set_model(
+        ui.get_custom_swatches(),
+        |m| ui.set_custom_swatches(m),
+        custom_swatches,
+    );
+    ui.set_color_wheel_open(v.color_wheel_open);
+    let (_, _, val) = color_wheel::rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+    let wheel_val = if val < 0.15 { 1.0 } else { val };
+    let (wx, wy) = color_wheel::marker_pos(rgb[0], rgb[1], rgb[2]);
+    ui.set_color_wheel_x(wx);
+    ui.set_color_wheel_y(wy);
+    if v.color_wheel_open {
+        let q = (wheel_val * 20.0).round().clamp(3.0, 20.0) as u8;
+        let img = match &view.wheel_cache {
+            Some((cached_q, cached_img)) if *cached_q == q => cached_img.clone(),
+            _ => {
+                let img = color_wheel::wheel_image(f32::from(q) / 20.0);
+                view.wheel_cache = Some((q, img.clone()));
+                img
+            }
+        };
+        ui.set_color_wheel_image(img);
+    }
+}
+
+fn charging_profile_info(v: &Vm, id: &str) -> (String, &'static str) {
+    match id {
+        "high_capacity" | "standard" | "full" => {
+            (v.t(ChargeHighCap).into(), v.t(ChargeHighCapDesc))
+        }
+        "balanced" => (v.t(ChargeBalanced).into(), v.t(ChargeBalancedDesc)),
+        "stationary" => (v.t(ChargeStationary).into(), v.t(ChargeStationaryDesc)),
+        _ => (
+            if id.is_empty() {
+                "—".into()
+            } else {
+                id.into()
+            },
+            "",
+        ),
+    }
+}
+
+fn charging_priority_info(v: &Vm, id: &str) -> (String, &'static str) {
+    match id {
+        "performance" => (v.t(PriorityPerf).into(), v.t(PriorityPerfDesc)),
+        "charge_battery" | "charging" | "battery" => {
+            (v.t(PriorityCharge).into(), v.t(PriorityChargeDesc))
+        }
+        _ => (
+            if id.is_empty() {
+                "—".into()
+            } else {
+                id.into()
+            },
+            "",
+        ),
+    }
+}
+
+fn build_cpu_policy_rows(v: &Vm) -> Vec<PolicyTripleRow> {
+    let config = v.draft.policy.as_ref().unwrap_or(&Value::Null);
+    let avail_gov = array(v.get("GetAvailableGovernors"));
+    let avail_epp = array(v.get("GetAvailableEPPs"));
+    [
+        (
+            "governor",
+            "Governor",
+            device_policy::VALID_GOVERNORS,
+            avail_gov,
+        ),
+        ("epp", "EPP", device_policy::VALID_EPP, avail_epp),
+        ("aspm", "PCIe ASPM", device_policy::VALID_ASPM, &[][..]),
+    ]
+    .into_iter()
+    .map(|(k, lbl, allowed, advertised)| {
+        let opts_for = |mode: &str, current: &str| -> ModelRc<Choice> {
+            let vec: Vec<Choice> = allowed
+                .iter()
+                .copied()
+                .filter(|val| {
+                    !val.is_empty()
+                        && (k == "aspm"
+                            || advertised.is_empty()
+                            || advertised.iter().any(|a| a == *val))
+                })
+                .map(|val| choice(val, format!("set-policy:{mode}:{k}:{val}"), val == current))
+                .collect();
+            list(vec)
+        };
+        let ac = string(&config["cpu"]["ac"][k]);
+        let tc = string(&config["cpu"]["type_c"][k]);
+        let bat = string(&config["cpu"]["bat"][k]);
+        PolicyTripleRow {
+            label: lbl.into(),
+            opts_ac: opts_for("ac", &ac),
+            val_ac: ac.into(),
+            cmd_ac: format!("policy:ac:{k}").into(),
+            opts_tc: opts_for("type_c", &tc),
+            val_tc: tc.into(),
+            cmd_tc: format!("policy:type_c:{k}").into(),
+            opts_bat: opts_for("bat", &bat),
+            val_bat: bat.into(),
+            cmd_bat: format!("policy:bat:{k}").into(),
+        }
+    })
+    .collect()
+}
+
+fn build_device_rows(v: &Vm) -> Vec<DevicePolicyRow> {
+    let config = v.draft.policy.as_ref().unwrap_or(&Value::Null);
+    let mut devs: Vec<_> = array(&config["devices"]).iter().enumerate().collect();
+    devs.sort_by_key(|(_, d)| device_order(d));
+    devs.into_iter()
+        .map(|(i, d)| {
+            let ty = d["type"].as_str().unwrap_or("");
+            let path = d["path"].as_str().unwrap_or("");
+            let allowed: Vec<&str> = ["on", "auto", "off", "active", "inactive", "0", "1"]
+                .into_iter()
+                .filter(|val| device_policy::is_valid_value(ty, path, val))
+                .collect();
+            let opts_for = |mode: &str, current: &str| -> ModelRc<Choice> {
+                list(
+                    allowed
+                        .iter()
+                        .copied()
+                        .map(|val| {
+                            choice(val, format!("set-device:{i}:{mode}:{val}"), val == current)
+                        })
+                        .collect(),
+                )
+            };
+            let ac = string(&d["ac_val"]);
+            let tc = string(&d["type_c_val"]);
+            let bat = string(&d["bat_val"]);
+            DevicePolicyRow {
+                name: string(&d["name"]).into(),
+                sub: ty.into(),
+                opts_ac: opts_for("ac", &ac),
+                ac_val: ac.into(),
+                cmd_ac: format!("device:{i}:ac").into(),
+                opts_tc: opts_for("type_c", &tc),
+                tc_val: tc.into(),
+                cmd_tc: format!("device:{i}:type_c").into(),
+                opts_bat: opts_for("bat", &bat),
+                bat_val: bat.into(),
+                cmd_bat: format!("device:{i}:bat").into(),
+            }
+        })
+        .collect()
+}
+
+fn interp_fan_target(points: &[(i32, u8)], temp: i32, water: bool) -> u8 {
+    if points.is_empty() {
+        return 0;
+    }
+    let mut prev = points[0];
+    let raw = if temp <= prev.0 {
+        prev.1
+    } else if temp >= points[points.len() - 1].0 {
+        points[points.len() - 1].1
+    } else {
+        let mut res = points[points.len() - 1].1;
+        for &(t1, y1) in &points[1..] {
+            if temp <= t1 && t1 > prev.0 {
+                let frac = (temp - prev.0) as f32 / (t1 - prev.0) as f32;
+                res =
+                    (f32::from(prev.1) + (f32::from(y1) - f32::from(prev.1)) * frac).round() as u8;
+                break;
+            }
+            prev = (t1, y1);
+        }
+        res
+    };
+    fan_floor(temp, raw, water)
+}
+
+fn fan_ewma_trail(v: &Vm, channel: usize) -> String {
+    use std::fmt::Write;
+    let (temp_k, speed_k) = match channel {
+        0 => ("0", "1"),
+        1 => ("4", "5"),
+        _ => return String::new(),
+    };
+    let pts: Vec<(f32, f32)> = v
+        .history
+        .iter()
+        .rev()
+        .filter_map(|row| {
+            Some((
+                row.get(temp_k)?.as_f64()? as f32,
+                row.get(speed_k)?.as_f64()? as f32,
+            ))
+        })
+        .take(16)
+        .collect();
+    if pts.len() < 2 {
+        return String::new();
+    }
+    let mut smooth = pts.last().map_or(0.0, |p| p.1);
+    let mut path = String::new();
+    for (idx, (t, s)) in pts.iter().rev().enumerate() {
+        smooth += (*s - smooth) * 0.45;
+        let ax = ((*t - 20.0) * 10.0).clamp(0.0, 800.0);
+        let ay = (138.0 - 134.0 * smooth / 100.0).clamp(2.0, 138.0);
+        let _ = write!(path, "{}{ax:.1} {ay:.1}", if idx == 0 { 'M' } else { 'L' });
+    }
+    path
 }
 
 fn update_settings(ui: &Shell, v: &Vm, backend: &str, opaque: bool, side_eff: i32) {
@@ -2077,12 +2438,21 @@ fn update_settings(ui: &Shell, v: &Vm, backend: &str, opaque: bool, side_eff: i3
         .iter()
         .filter_map(|&key| {
             let val = v.get("GetHotkeyActionsJSON").get(key)?;
+            let cur = string(val);
+            let opts: Vec<Choice> = ucc_core::VALID_HOTKEY_ACTIONS
+                .iter()
+                .copied()
+                .map(|act| choice(act, format!("set-hotkey:{key}:{act}"), act == cur))
+                .collect();
             Some(PolicyTripleRow {
                 label: key.into(),
-                val_ac: string(val).into(),
+                opts_ac: list(opts),
+                val_ac: cur.into(),
                 cmd_ac: format!("hotkey:{key}").into(),
+                opts_tc: Default::default(),
                 val_tc: Default::default(),
                 cmd_tc: Default::default(),
+                opts_bat: Default::default(),
                 val_bat: Default::default(),
                 cmd_bat: Default::default(),
             })

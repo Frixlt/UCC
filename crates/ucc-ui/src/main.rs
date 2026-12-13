@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
 mod actions;
+mod color_wheel;
 mod device_policy;
 mod ipc;
 mod keyboard;

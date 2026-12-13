@@ -256,6 +256,40 @@ impl Desktop {
                         ui.invoke_action("search".into());
                         return EventResult::PreventDefault;
                     }
+                    if vm.route.0 == 2
+                        && (vm.route.1 == 0 || vm.route.1 == 2)
+                        && vm.search.is_none()
+                    {
+                        let ctrl_only = self.mods.get() == ModifiersState::CONTROL;
+                        let ctrl_shift =
+                            self.mods.get() == (ModifiersState::CONTROL | ModifiersState::SHIFT);
+                        let z_code = matches!(
+                            key.physical_key,
+                            i_slint_backend_winit::winit::keyboard::PhysicalKey::Code(
+                                i_slint_backend_winit::winit::keyboard::KeyCode::KeyZ
+                            )
+                        );
+                        let y_code = matches!(
+                            key.physical_key,
+                            i_slint_backend_winit::winit::keyboard::PhysicalKey::Code(
+                                i_slint_backend_winit::winit::keyboard::KeyCode::KeyY
+                            )
+                        );
+                        if s == "Ctrl+Z" || (ctrl_only && z_code) {
+                            drop(vm);
+                            ui.invoke_action("curve-undo".into());
+                            return EventResult::PreventDefault;
+                        }
+                        if s == "Ctrl+Y"
+                            || s == "Ctrl+Shift+Z"
+                            || (ctrl_only && y_code)
+                            || (ctrl_shift && z_code)
+                        {
+                            drop(vm);
+                            ui.invoke_action("curve-redo".into());
+                            return EventResult::PreventDefault;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -277,10 +311,6 @@ impl Desktop {
         let old = vm.route;
         let search = vm.search.is_some();
         let write = vm.command(cmd);
-        if cmd == "steam" {
-            ui.invoke_copy_steam();
-            vm.message = Some(Message::Done)
-        }
         let navigate = old != vm.route
             || search != vm.search.is_some()
             || cmd == "language"
@@ -311,6 +341,8 @@ impl Desktop {
                     | "home-toggle"
                     | "home-move"
                     | "pin"
+                    | "save-swatch"
+                    | "remove-swatch"
             )
         ) && vm.pref.save().is_err()
         {

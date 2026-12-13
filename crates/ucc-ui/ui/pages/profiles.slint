@@ -6,6 +6,7 @@ import {
     Icon,
     Icons,
     Labels,
+    PolicyTripleRow,
     ProfileListItem,
     Style,
 } from "../theme.slint";
@@ -49,7 +50,12 @@ export component ProfilesPage inherits VerticalLayout {
     in property <int> pl2-val;
     in property <int> pl4-val;
     in property <string> governor-val;
+    in property <[Choice]> governor-choices;
     in property <string> epp-val;
+    in property <[Choice]> epp-choices;
+    in property <bool> policy-dirty;
+    in property <string> active-power-col;
+    in property <[PolicyTripleRow]> cpu-policy-rows;
     in property <string> json-path;
 
     // CPU Cores state
@@ -194,8 +200,8 @@ export component ProfilesPage inherits VerticalLayout {
 
                 SegmentedControl {
                     items: [
-                        { title: root.t.params-tab, id: "editor-tab:0", active: root.editor-subtab == 0, disabled: false, danger: false },
-                        { title: root.t.power-cpu-tab, id: "editor-tab:1", active: root.editor-subtab == 1, disabled: false, danger: false },
+                        { title: root.t.params-tab, id: "editor-tab:0", active: root.editor-subtab == 0, disabled: false, danger: false, tip: "" },
+                        { title: root.t.power-cpu-tab, id: "editor-tab:1", active: root.editor-subtab == 1, disabled: false, danger: false, tip: "" },
                     ];
                     selected(id) => { root.action(id); }
                 }
@@ -218,8 +224,8 @@ export component ProfilesPage inherits VerticalLayout {
                         SegmentedControl {
                             compact: true;
                             items: [
-                                { title: "Basic", id: "pro:0", active: !root.pro-mode, disabled: false, danger: false },
-                                { title: "Pro", id: "pro:1", active: root.pro-mode, disabled: false, danger: false },
+                                { title: "Basic", id: "pro:0", active: !root.pro-mode, disabled: false, danger: false, tip: "" },
+                                { title: "Pro", id: "pro:1", active: root.pro-mode, disabled: false, danger: false, tip: "" },
                             ];
                             selected(id) => { root.action(id); }
                         }
@@ -327,25 +333,57 @@ export component ProfilesPage inherits VerticalLayout {
                     }
                 }
 
-                // Subtab 1: CPU, PCIe & JSON import/export
+                // Subtab 1: CPU, PCIe & Power Policy Matrix + JSON import/export
                 if root.editor-subtab == 1: VerticalLayout {
                     spacing: 12px;
                     HorizontalLayout {
                         Text { text: "Governor"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         DropdownPicker {
+                            width: 210px;
                             value: root.governor-val;
+                            options: root.governor-choices;
                             disabled: root.edit-builtin;
                             clicked => { root.action("cycle-profile-gov"); }
+                            picked(id) => { root.action(id); }
                         }
                     }
                     HorizontalLayout {
                         Text { text: "EPP"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         DropdownPicker {
+                            width: 210px;
                             value: root.epp-val;
+                            options: root.epp-choices;
                             disabled: root.edit-builtin;
                             clicked => { root.action("cycle-profile-epp"); }
+                            picked(id) => { root.action(id); }
                         }
                     }
+
+                    if root.cpu-policy-rows.length > 0: VerticalLayout {
+                        spacing: 8px;
+                        Rectangle { height: 1px; background: Style.p.line; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: root.t.cpu-pcie-matrix; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                            if root.policy-dirty: ActionButton { text: root.t.discard; compact: true; clicked => { root.action("discard-policy"); } }
+                            if root.policy-dirty: ActionButton { text: root.t.save; primary: true; compact: true; disabled: !root.online; clicked => { root.action("save-policy"); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: ""; horizontal-stretch: 1; }
+                            Text { text: "AC"; width: 124px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; color: root.active-power-col == "ac" ? Style.p.accent : Style.p.sub; }
+                            Text { text: "Type-C"; width: 124px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; color: root.active-power-col == "type_c" ? Style.p.accent : Style.p.sub; }
+                            Text { text: root.t.battery-word; width: 124px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; color: root.active-power-col == "bat" ? Style.p.accent : Style.p.sub; }
+                        }
+                        for r in root.cpu-policy-rows: HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: r.label; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
+                            DropdownPicker { width: 124px; horizontal-stretch: 0; compact: true; value: r.val-ac; options: r.opts-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } picked(id) => { root.action(id); } }
+                            DropdownPicker { width: 124px; horizontal-stretch: 0; compact: true; value: r.val-tc; options: r.opts-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } picked(id) => { root.action(id); } }
+                            DropdownPicker { width: 124px; horizontal-stretch: 0; compact: true; value: r.val-bat; options: r.opts-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } picked(id) => { root.action(id); } }
+                        }
+                    }
+
                     Rectangle { height: 1px; background: Style.p.line; }
                     HorizontalLayout {
                         spacing: 8px;

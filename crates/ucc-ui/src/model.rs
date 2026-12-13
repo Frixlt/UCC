@@ -245,6 +245,9 @@ pub struct Vm {
     pub metric: usize,
     pub horizon: i64,
     pub pending: bool,
+    pub color_wheel_open: bool,
+    pub curve_undo: Vec<FanProfile>,
+    pub curve_redo: Vec<FanProfile>,
 }
 
 impl Vm {
@@ -292,6 +295,9 @@ impl Vm {
             metric: 0,
             horizon: 5,
             pending: false,
+            color_wheel_open: false,
+            curve_undo: Vec::new(),
+            curve_redo: Vec::new(),
         }
     }
 
@@ -564,6 +570,8 @@ impl Vm {
                                 .get("GetFanProfile")
                                 .and_then(|v| serde_json::from_value(v.clone()).ok());
                             self.selected = 0;
+                            self.curve_undo.clear();
+                            self.curve_redo.clear();
                         }
                     }
                     if n == "ApplyFanProfiles" {
@@ -628,6 +636,8 @@ impl Vm {
                     f.table_water_cooler_fan = p.fan.table_water_cooler_fan;
                     self.draft.fans = Some(f);
                     self.selected = 0;
+                    self.curve_undo.clear();
+                    self.curve_redo.clear();
                 }
                 self.draft.fields.remove("fan-name");
             }
@@ -727,7 +737,17 @@ impl Vm {
             let temp = (20. + 80. * x.clamp(0., 1.)).round() as i32;
             curve[idx].temp = temp.clamp(min, max);
             if curve != fan.table_pump && ucc_core::PumpPoint::validate_slice(&curve).is_ok() {
-                fan.table_pump = curve;
+                let prev = fan.clone();
+                if self.curve_undo.last() != Some(&prev) {
+                    self.curve_undo.push(prev);
+                    if self.curve_undo.len() > 40 {
+                        self.curve_undo.remove(0);
+                    }
+                }
+                self.curve_redo.clear();
+                if let Some(f) = self.draft.fans.as_mut() {
+                    f.table_pump = curve;
+                }
                 self.draft.mark(2);
             }
         } else {
@@ -738,7 +758,43 @@ impl Vm {
         }
     }
 
+    pub fn push_curve_undo(&mut self) {
+        let Some(prev) = self.draft.fans.clone() else {
+            return;
+        };
+        if self.curve_undo.last() != Some(&prev) {
+            self.curve_undo.push(prev);
+            if self.curve_undo.len() > 40 {
+                self.curve_undo.remove(0);
+            }
+        }
+        self.curve_redo.clear();
+    }
+
+    pub fn undo_curve(&mut self) -> bool {
+        let Some(prev) = self.curve_undo.pop() else {
+            return false;
+        };
+        if let Some(cur) = self.draft.fans.replace(prev) {
+            self.curve_redo.push(cur);
+        }
+        self.draft.mark(2);
+        true
+    }
+
+    pub fn redo_curve(&mut self) -> bool {
+        let Some(next_f) = self.curve_redo.pop() else {
+            return false;
+        };
+        if let Some(cur) = self.draft.fans.replace(next_f) {
+            self.curve_undo.push(cur);
+        }
+        self.draft.mark(2);
+        true
+    }
+
     pub fn set_point(&mut self, idx: usize, speed: u8) {
+        self.push_curve_undo();
         let Some(f) = &mut self.draft.fans else {
             return;
         };

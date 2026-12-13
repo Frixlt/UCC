@@ -221,6 +221,9 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetKeyboardBacklightCapabilitiesJSON",
                 "GetKeyboardBacklightStatesJSON",
                 "GetCustomKeyboardProfilesJSON",
+                "GetPowerDeviceSettingsJSON",
+                "GetAvailableGovernors",
+                "GetAvailableEPPs",
             ]),
             2 => gets.extend([
                 "GetFanProfileNames",

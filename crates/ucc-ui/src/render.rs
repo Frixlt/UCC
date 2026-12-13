@@ -324,7 +324,6 @@ pub fn export(dir: &Path) -> Result<()> {
         ("pump", 2, 2),
         ("power", 3, 0),
         ("processes", 3, 1),
-        ("leases", 3, 2),
         ("keyboard", 4, 0),
         ("lightbar", 4, 1),
         ("logo", 4, 2),
@@ -375,6 +374,9 @@ pub fn export(dir: &Path) -> Result<()> {
             s.vm.command("monitor-series:4");
         }
         s.vm.pref.iso = name == "iso";
+        if name == "iso" {
+            s.vm.data.remove("GetSystemInfoJSON");
+        }
         if name == "battery" {
             s.vm.power = crate::settings::PowerSource::Battery;
             s.vm.data.insert(
@@ -429,13 +431,14 @@ pub fn export(dir: &Path) -> Result<()> {
         save(&s, &dir.join(format!("{name}.png")))?;
         if matches!(
             name,
-            "monitor" | "unified" | "pump" | "overview" | "d3cold" | "fan" | "narrow"
+            "monitor" | "threads" | "unified" | "pump" | "overview" | "d3cold" | "fan" | "narrow"
         ) {
             s.ui.window()
                 .dispatch_event(platform::WindowEvent::PointerMoved {
                     position: match name {
                         "overview" => slint::LogicalPosition::new(495., 580.),
                         "monitor" => slint::LogicalPosition::new(675., 408.),
+                        "threads" => slint::LogicalPosition::new(900., 450.),
                         "d3cold" => slint::LogicalPosition::new(1120., 410.),
                         "fan" => slint::LogicalPosition::new(725., 405.),
                         "narrow" => slint::LogicalPosition::new(800., 540.),

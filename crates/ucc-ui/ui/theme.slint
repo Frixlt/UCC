@@ -36,6 +36,19 @@ export struct Choice {
     active: bool,
     disabled: bool,
     danger: bool,
+    tip: string,
+}
+
+export struct TipRow {
+    label: string,
+    value: string,
+    color-kind: int,
+}
+
+export struct ColorSwatchItem {
+    hex: string,
+    c: color,
+    custom: bool,
 }
 
 export struct BannerItem {
@@ -182,10 +195,13 @@ export struct PolicyTripleRow {
     label: string,
     val-ac: string,
     cmd-ac: string,
+    opts-ac: [Choice],
     val-tc: string,
     cmd-tc: string,
+    opts-tc: [Choice],
     val-bat: string,
     cmd-bat: string,
+    opts-bat: [Choice],
 }
 
 export struct DevicePolicyRow {
@@ -193,10 +209,13 @@ export struct DevicePolicyRow {
     sub: string,
     ac-val: string,
     cmd-ac: string,
+    opts-ac: [Choice],
     tc-val: string,
     cmd-tc: string,
+    opts-tc: [Choice],
     bat-val: string,
     cmd-bat: string,
+    opts-bat: [Choice],
 }
 
 export struct ProcessRowData {
@@ -399,6 +418,19 @@ export struct Labels {
     hardware-details: string,
     daemon-driver: string,
     leases: string,
+    no-leases: string,
+    charging-profile-desc: string,
+    charging-priority-desc: string,
+    more-below: string,
+    color-wheel-title: string,
+    save-color: string,
+    saved-colors: string,
+    backlight-preview: string,
+    undo-word: string,
+    redo-word: string,
+    curve-hint-short: string,
+    actual-word: string,
+    target-forecast-word: string,
     about-ucc: string,
     overview-word: string,
     licenses-word: string,
@@ -425,6 +457,7 @@ export global Style {
     pure callback curve-readout([CurveKnot], bool, float) -> string;
     pure callback sample-at([ChartSample], int) -> ChartSample;
     pure callback clock-at(int) -> string;
+    pure callback tip-rows([TimeSeriesItem], int, string) -> [TipRow];
     public pure function series-color(kind: int) -> color {
         return kind == 0 ? p.accent : kind == 1 ? p.gpu : kind == 2 ? p.warn
             : kind == 3 ? p.ok : kind == 4 ? p.info : kind == 5 ? p.light-w

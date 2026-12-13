@@ -5,6 +5,7 @@ import {
     ChartBounds,
     ChartCardData,
     Choice,
+    ColorSwatchItem,
     CoolPresetTileData,
     CoreClusterData,
     CoreSingleData,
@@ -287,7 +288,10 @@ export component Shell inherits Window {
     in property <int> profile-pl2;
     in property <int> profile-pl4;
     in property <string> profile-gov;
+    in property <[Choice]> profile-gov-choices;
     in property <string> profile-epp;
+    in property <[Choice]> profile-epp-choices;
+    in property <bool> policy-dirty;
     in property <string> json-path;
     in property <string> cores-summary;
     in property <[CoreSingleData]> p-cores;
@@ -308,6 +312,7 @@ export component Shell inherits Window {
     in property <string> current-fan-name;
     in property <string> new-fan-name;
     in property <bool> temp-override-active;
+    in property <[Choice]> cool-preset-choices;
     in property <[CoolPresetTileData]> cool-presets;
     in property <string> assigned-profiles-text;
     in property <int> cool-channel;
@@ -316,8 +321,15 @@ export component Shell inherits Window {
     in property <string> curve-right;
     in property <string> curve-path;
     in property <string> live-line-path;
+    in property <string> curve-trail-path;
+    in property <string> curve-actual-line-path;
+    in property <string> curve-target-delta-path;
+    in property <string> curve-actual-label;
+    in property <string> curve-target-label;
     in property <[CurveKnot]> knots;
     in property <string> selected-point-label;
+    in property <bool> can-curve-undo;
+    in property <bool> can-curve-redo;
     in property <bool> wc-supported;
     in property <bool> wc-connected;
     in property <bool> wc-enabled;
@@ -334,7 +346,9 @@ export component Shell inherits Window {
     in property <[Choice]> charge-from-choices;
     in property <[Choice]> charge-to-choices;
     in property <[Choice]> charging-profile-choices;
+    in property <string> charging-profile-desc;
     in property <[Choice]> charging-priority-choices;
+    in property <string> charging-priority-desc;
     in property <bool> policy-enabled;
     in property <bool> wake-only-lid-kb;
     in property <string> active-power-col;
@@ -347,6 +361,7 @@ export component Shell inherits Window {
 
     // Peripherals properties
     in property <bool> kb-supported;
+    in property <string> kb-layout-badge;
     in property <[Choice]> kb-layout-choices;
     in property <[KeyTileData]> tiles;
     in property <int> kb-selected-count;
@@ -355,11 +370,17 @@ export component Shell inherits Window {
     in property <bool> logo-supported;
     in property <[Choice]> light-source-choices;
     in property <string> light-hex;
+    in property <color> light-color;
     in property <int> light-r;
     in property <int> light-g;
     in property <int> light-b;
     in property <int> light-level;
     in property <int> light-max;
+    in property <[ColorSwatchItem]> custom-swatches;
+    in property <bool> color-wheel-open;
+    in property <image> color-wheel-image;
+    in property <float> color-wheel-x;
+    in property <float> color-wheel-y;
 
     // Settings & Utility properties
     in property <bool> highlight-lang;
@@ -898,7 +919,12 @@ export component Shell inherits Window {
                             pl2-val: root.profile-pl2;
                             pl4-val: root.profile-pl4;
                             governor-val: root.profile-gov;
+                            governor-choices: root.profile-gov-choices;
                             epp-val: root.profile-epp;
+                            epp-choices: root.profile-epp-choices;
+                            policy-dirty: root.policy-dirty;
+                            active-power-col: root.active-power-col;
+                            cpu-policy-rows: root.cpu-policy-rows;
                             json-path: root.json-path;
                             cores-summary: root.cores-summary;
                             p-cores: root.p-cores;
@@ -928,6 +954,7 @@ export component Shell inherits Window {
                             current-fan-name: root.current-fan-name;
                             new-fan-name: root.new-fan-name;
                             temp-override-active: root.temp-override-active;
+                            preset-choices: root.cool-preset-choices;
                             presets: root.cool-presets;
                             assigned-profiles-text: root.assigned-profiles-text;
                             channel: root.cool-channel;
@@ -937,8 +964,15 @@ export component Shell inherits Window {
                             curve-path: root.curve-path;
                             sensor-temp: root.sensor-temp;
                             live-line-path: root.live-line-path;
+                            trail-path: root.curve-trail-path;
+                            actual-line-path: root.curve-actual-line-path;
+                            target-delta-path: root.curve-target-delta-path;
+                            actual-label: root.curve-actual-label;
+                            target-label: root.curve-target-label;
                             knots: root.knots;
                             selected-point-label: root.selected-point-label;
+                            can-undo: root.can-curve-undo;
+                            can-redo: root.can-curve-redo;
                             wc-supported: root.wc-supported;
                             wc-connected: root.wc-connected;
                             wc-enabled: root.wc-enabled;
@@ -963,17 +997,16 @@ export component Shell inherits Window {
                             charge-from-choices: root.charge-from-choices;
                             charge-to-choices: root.charge-to-choices;
                             charging-profile-choices: root.charging-profile-choices;
+                            charging-profile-desc: root.charging-profile-desc;
                             charging-priority-choices: root.charging-priority-choices;
+                            charging-priority-desc: root.charging-priority-desc;
                             policy-enabled: root.policy-enabled;
                             wake-only-lid-kb: root.wake-only-lid-kb;
                             active-profile-name: root.profile-name;
-                            active-power-col: root.active-power-col;
-                            cpu-policy-rows: root.cpu-policy-rows;
                             session-available: root.session-available;
                             processes: root.processes;
                             confirm-stop-label: root.confirm-stop-label;
                             device-rows: root.device-rows;
-                            leases: root.leases;
                             action(a) => { root.action(a); }
                         }
 
@@ -983,6 +1016,7 @@ export component Shell inherits Window {
                             online: root.online;
                             dirty: root.dirty;
                             kb-supported: root.kb-supported;
+                            kb-layout-badge: root.kb-layout-badge;
                             layout-choices: root.kb-layout-choices;
                             tiles: root.tiles;
                             selected-count: root.kb-selected-count;
@@ -991,11 +1025,17 @@ export component Shell inherits Window {
                             logo-supported: root.logo-supported;
                             source-choices: root.light-source-choices;
                             current-hex: root.light-hex;
+                            current-color: root.light-color;
                             red-val: root.light-r;
                             green-val: root.light-g;
                             blue-val: root.light-b;
                             level-val: root.light-level;
                             max-level: root.light-max;
+                            custom-swatches: root.custom-swatches;
+                            wheel-open: root.color-wheel-open;
+                            wheel-image: root.color-wheel-image;
+                            wheel-x: root.color-wheel-x;
+                            wheel-y: root.color-wheel-y;
                             action(a) => { root.action(a); }
                             edit(k, v) => { root.edit(k, v); }
                         }

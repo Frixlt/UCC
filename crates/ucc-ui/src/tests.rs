@@ -290,11 +290,12 @@ fn sleeping_gpu_has_a_gap_and_no_info_request() {
 #[test]
 fn process_scan_only_on_devices_and_pid_reuse_invalidates_confirmation() {
     let mut v = vm(3, 1);
+    assert!(!view::valid_route(Route(3, 2)));
     for route in [
         Route(0, 0),
+        Route(1, 0),
         Route(3, 0),
         Route(3, 1),
-        Route(3, 2),
         Route(7, 0),
     ] {
         v.change(route);
@@ -577,4 +578,118 @@ fn proc_stat_parser_and_thread_group_presets() {
 
     v.command("thread-group:0");
     assert_eq!(v.selected_threads.len(), 24);
+}
+
+#[test]
+fn color_wheel_swatches_and_calibrated_layout() {
+    let [r, g, b] = crate::color_wheel::hsv_to_rgb(168.0, 0.57, 0.93);
+    let (h, s, val) = crate::color_wheel::rgb_to_hsv(r, g, b);
+    assert!((h - 168.0).abs() < 4.0 && s > 0.5 && val > 0.85);
+    assert!(crate::color_wheel::pick_at(0.7, 0.3, 0.9).is_some());
+    let wheel_sz = crate::color_wheel::wheel_image(1.0).size();
+    assert_eq!((wheel_sz.width, wheel_sz.height), (168, 168));
+
+    let mut v = vm(4, 0);
+    v.command("toggle-wheel");
+    assert!(v.color_wheel_open);
+    v.command("wheel-pick:0.75:0.4");
+    assert!(v.draft.dirty.contains(&4));
+    v.command("save-swatch");
+    let count_after_save = v.pref.custom_colors.len();
+    assert_eq!(count_after_save, 1);
+    let saved = v.pref.custom_colors[0].clone();
+    v.command("save-swatch");
+    assert_eq!(v.pref.custom_colors.len(), 1);
+    v.command(&format!("remove-swatch:{saved}"));
+    assert!(v.message.is_none());
+    assert!(v.pref.custom_colors.is_empty());
+
+    // Calibrated laptop keeps MECHREVO YAOSHI · 101 layout even when pref.iso is true
+    v.command("layout:1");
+    let tiles = keyboard::tiles(&v);
+    assert_eq!(tiles.len(), 101);
+    assert!(tiles.iter().any(|k| k.title == "Fn"));
+    assert!(tiles
+        .iter()
+        .all(|k| k.x + k.w <= 1.00001 && k.y + k.h <= 1.00001));
+}
+
+#[test]
+fn curve_clamp_undo_redo_and_explicit_dropdown_actions() {
+    let mut v = vm(2, 0);
+    if let Some(fans) = v.draft.fans.as_mut() {
+        fans.table_cpu[0].temp = 10;
+    }
+    let first = v.points()[0].1;
+    v.command("point:inc");
+    assert!(v.message.is_none());
+    let second = v.points()[0].1;
+    assert_eq!(second, if first == 0 { 25 } else { first + 1 });
+    v.command("curve-undo");
+    assert!(v.message.is_none());
+    assert_eq!(v.points()[0].1, first);
+    v.command("curve-redo");
+    assert!(v.message.is_none());
+    assert_eq!(v.points()[0].1, second);
+
+    let mut v1 = vm(1, 0);
+    v1.command("set-profile-gov:powersave");
+    assert!(v1.message.is_none());
+    v1.command("set-profile-epp:balance_performance");
+    assert!(v1.message.is_none());
+    v1.command("set-policy:ac:governor:powersave");
+    assert!(v1.message.is_none());
+    v1.command("set-device:0:ac:auto");
+    assert!(v1.message.is_none());
+    assert!(v1.draft.dirty.contains(&1) && v1.draft.dirty.contains(&3));
+    v1.command("discard-policy");
+    assert!(v1.message.is_none());
+    assert!(!v1.draft.dirty.contains(&3));
+    v1.change(Route(3, 0));
+    v1.command("jump-policy");
+    assert_eq!(v1.route, Route(1, 0));
+    assert_eq!(v1.editor_subtab, 1);
+
+    // Compact monitor tooltip ranks > 8 series to avg + top 5 + overflow row
+    use slint::Model;
+    let avg = ucc_ui::TimeSeriesItem {
+        samples: std::rc::Rc::new(slint::VecModel::from(vec![ucc_ui::ChartSample {
+            offset_ms: 0,
+            value: 20.0,
+        }]))
+        .into(),
+        scale_max: 100.0,
+        id: 10,
+        label: "CPU avg".into(),
+        value: "20%".into(),
+        color_kind: 0,
+        path: Default::default(),
+        dashed: false,
+    };
+    let mut list = vec![avg];
+    for i in 0..12 {
+        list.push(ucc_ui::TimeSeriesItem {
+            samples: std::rc::Rc::new(slint::VecModel::from(vec![ucc_ui::ChartSample {
+                offset_ms: 0,
+                value: (i * 5) as f32,
+            }]))
+            .into(),
+            scale_max: 100.0,
+            id: 100 + i,
+            label: format!("C{i:02}").into(),
+            value: "".into(),
+            color_kind: 1,
+            path: Default::default(),
+            dashed: false,
+        });
+    }
+    let rows = view::tip_rows(
+        std::rc::Rc::new(slint::VecModel::from(list)).into(),
+        0,
+        "below".into(),
+    );
+    assert_eq!(rows.row_count(), 7);
+    assert_eq!(rows.row_data(0).map(|r| r.label), Some("CPU avg".into()));
+    assert_eq!(rows.row_data(1).map(|r| r.label), Some("C11".into()));
+    assert_eq!(rows.row_data(6).map(|r| r.label), Some("+7 · below".into()));
 }

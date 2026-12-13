@@ -110,6 +110,11 @@ impl Vm {
                 let (a, b) = idx()?;
                 route = Route(a.parse().ok()?, b.parse().ok()?)
             }
+            "jump-policy" => {
+                route = Route(1, 0);
+                self.editor_subtab = 1;
+            }
+            "discard-policy" => self.restore(3),
             "nav" => self.pref.rail = flag,
             "home" => self.pref.modular = flag,
             "theme" => self.pref.theme = num()?.min(3) as i32,
@@ -412,6 +417,22 @@ impl Vm {
                 self.draft.fields.insert("epp".into(), opts[nxt].into());
                 self.draft.mark(1);
             }
+            "set-profile-gov" => {
+                if !device_policy::VALID_GOVERNORS[1..].contains(&arg) {
+                    return None;
+                }
+                self.draft.profile.as_ref()?;
+                self.draft.fields.insert("governor".into(), arg.into());
+                self.draft.mark(1);
+            }
+            "set-profile-epp" => {
+                if !device_policy::VALID_EPP[1..].contains(&arg) {
+                    return None;
+                }
+                self.draft.profile.as_ref()?;
+                self.draft.fields.insert("epp".into(), arg.into());
+                self.draft.mark(1);
+            }
             "set-fan" => {
                 let p = self.draft.profile.as_mut()?;
                 p.fan.fan_profile = arg.to_string();
@@ -572,6 +593,16 @@ impl Vm {
                     _ => self.set_point(self.selected, PUMPS.get(num()?)?.speed_level()),
                 }
             }
+            "curve-undo" => {
+                if !self.undo_curve() {
+                    return None;
+                }
+            }
+            "curve-redo" => {
+                if !self.redo_curve() {
+                    return None;
+                }
+            }
             "apply-fan" | "save-fan" => *call = Some(self.cooling_call(k == "save-fan")?),
             "revert" => *call = Some(Call::Read("RevertFanProfiles")),
             "ble" => {
@@ -662,7 +693,7 @@ impl Vm {
                 ucc_core::charging::validate_charging_thresholds(a, b).ok()?;
                 *call = Some(Call::Int(m, "value", n.into()))
             }
-            "wake" | "enabled" | "policy" | "device" => {
+            "wake" | "enabled" | "policy" | "set-policy" | "device" | "set-device" => {
                 let mut data = self.draft.policy.clone()?;
                 match k {
                     "wake" => {
@@ -675,8 +706,15 @@ impl Vm {
                         data["lid"]["wakeOnlyLidAndKeyboard"] = json!(!wake)
                     }
                     "enabled" => data["enabled"] = json!(data["enabled"] != true),
-                    "policy" => {
-                        let (mode, key) = idx()?;
+                    "policy" | "set-policy" => {
+                        let (mode, key, chosen) = if k == "set-policy" {
+                            let (mode, rest) = idx()?;
+                            let (key, val) = rest.split_once(':')?;
+                            (mode, key, Some(val))
+                        } else {
+                            let (mode, key) = idx()?;
+                            (mode, key, None)
+                        };
                         if !device_policy::is_valid_mode(mode) {
                             return None;
                         }
@@ -706,10 +744,25 @@ impl Vm {
                         {
                             return None;
                         }
-                        data["cpu"][mode][key] = json!(next(&opts, &data["cpu"][mode][key])?);
+                        let val = match chosen {
+                            Some(v) if opts.contains(&v) => v,
+                            Some(_) => return None,
+                            None => next(&opts, &data["cpu"][mode][key])?,
+                        };
+                        data["cpu"][mode][key] = json!(val);
                     }
                     _ => {
-                        let (i, m) = idx()?;
+                        let (i, m, chosen) = if k == "set-device" {
+                            let (i, rest) = idx()?;
+                            let (m, val) = rest.split_once(':')?;
+                            (i, m, Some(val))
+                        } else {
+                            let (i, m) = idx()?;
+                            (i, m, None)
+                        };
+                        if !device_policy::is_valid_mode(m) {
+                            return None;
+                        }
                         let device = data.get_mut("devices")?.get_mut(i.parse::<usize>().ok()?)?;
                         let key = format!("{m}_val");
                         let ty = device["type"].as_str()?;
@@ -718,7 +771,11 @@ impl Vm {
                             .into_iter()
                             .filter(|v| device_policy::is_valid_value(ty, path, v))
                             .collect();
-                        let val = next(&opts, &device[&key])?;
+                        let val = match chosen {
+                            Some(v) if opts.contains(&v) => v,
+                            Some(_) => return None,
+                            None => next(&opts, &device[&key])?,
+                        };
                         device.as_object_mut()?.insert(key, json!(val));
                     }
                 }
@@ -744,6 +801,15 @@ impl Vm {
                     &self.get("GetHotkeyActionsJSON")[arg],
                 )?;
                 *call = Some(Call::Pair("SetHotkeyAction", arg.into(), val.into()))
+            }
+            "set-hotkey" => {
+                let (key, val) = idx()?;
+                if !ucc_core::VALID_HOTKEY_IDS.contains(&key)
+                    || !ucc_core::VALID_HOTKEY_ACTIONS.contains(&val)
+                {
+                    return None;
+                }
+                *call = Some(Call::Pair("SetHotkeyAction", key.into(), val.into()))
             }
             "stop" | "mux" => self.confirmation = Some(cmd.into()),
             "cancel" => self.confirmation = None,
@@ -820,7 +886,45 @@ impl Vm {
                 self.draft.mark(4);
             }
             "lights" => *call = Some(keyboard::write(self)?),
-            "refresh" | "steam" => {}
+            "toggle-wheel" => self.color_wheel_open = !self.color_wheel_open,
+            "wheel-pick" => {
+                let (xs, ys) = idx()?;
+                let (nx, ny) = (xs.parse::<f32>().ok()?, ys.parse::<f32>().ok()?);
+                let cur =
+                    keyboard::parse_rgb(&keyboard::current(self).0).unwrap_or([102, 238, 209]);
+                let (_, _, cur_v) = crate::color_wheel::rgb_to_hsv(cur[0], cur[1], cur[2]);
+                let v = if cur_v < 0.15 { 1.0 } else { cur_v };
+                let [r, g, b] = crate::color_wheel::pick_at(nx, ny, v)?;
+                let suffix = keyboard::suffix(self);
+                self.draft
+                    .fields
+                    .insert(format!("rgb{suffix}"), format!("#{r:02X}{g:02X}{b:02X}"));
+                self.draft.mark(4);
+            }
+            "save-swatch" => {
+                let [r, g, b] = keyboard::parse_rgb(&keyboard::current(self).0)?;
+                let hex = format!("#{r:02X}{g:02X}{b:02X}");
+                let builtin = [
+                    "#66EED1", "#8FB5FF", "#B193FF", "#FF839B", "#FFD06A", "#FFFFFF", "#000000",
+                ];
+                if !builtin.contains(&hex.as_str())
+                    && !self.pref.custom_colors.iter().any(|c| c == &hex)
+                {
+                    if self.pref.custom_colors.len() >= 8 {
+                        self.pref.custom_colors.remove(0);
+                    }
+                    self.pref.custom_colors.push(hex);
+                }
+            }
+            "remove-swatch" => {
+                let hex = arg.to_ascii_uppercase();
+                let before = self.pref.custom_colors.len();
+                self.pref.custom_colors.retain(|c| c != &hex);
+                if self.pref.custom_colors.len() == before {
+                    return None;
+                }
+            }
+            "refresh" => {}
             _ => return None,
         }
         if route != self.route {

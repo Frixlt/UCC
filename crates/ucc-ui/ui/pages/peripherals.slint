@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { Choice, KeyTileData, Labels, Style } from "../theme.slint";
+import { Choice, ColorSwatchItem, KeyTileData, Labels, Style } from "../theme.slint";
 import {
     ActionButton,
     Badge,
@@ -17,6 +17,7 @@ export component PeripheralsPage inherits VerticalLayout {
     in property <bool> dirty;
 
     in property <bool> kb-supported;
+    in property <string> kb-layout-badge;
     in property <[Choice]> layout-choices;
     in property <[KeyTileData]> tiles;
     in property <int> selected-count;
@@ -26,11 +27,17 @@ export component PeripheralsPage inherits VerticalLayout {
     in property <[Choice]> source-choices;
 
     in property <string> current-hex;
+    in property <color> current-color;
     in property <int> red-val;
     in property <int> green-val;
     in property <int> blue-val;
     in property <int> level-val;
     in property <int> max-level;
+    in property <[ColorSwatchItem]> custom-swatches;
+    in property <bool> wheel-open;
+    in property <image> wheel-image;
+    in property <float> wheel-x;
+    in property <float> wheel-y;
 
     callback action(string);
     callback edit(string, string);
@@ -58,7 +65,11 @@ export component PeripheralsPage inherits VerticalLayout {
 
                 HorizontalLayout {
                     spacing: 10px;
-                    SegmentedControl {
+                    if root.kb-layout-badge != "": Badge {
+                        text: root.kb-layout-badge;
+                        tone: 0;
+                    }
+                    if root.kb-layout-badge == "" && root.layout-choices.length > 0: SegmentedControl {
                         compact: true;
                         items: root.layout-choices;
                         selected(id) => { root.action(id); }
@@ -159,18 +170,23 @@ export component PeripheralsPage inherits VerticalLayout {
 
         HorizontalLayout {
             spacing: 14px;
-            // Left: Color Swatches & RGB sliders
+            alignment: stretch;
+            // Left: Color Swatches, HSV Wheel & RGB sliders
             Card {
                 horizontal-stretch: 1;
                 dense: true;
                 VerticalLayout {
                     padding: 16px;
                     spacing: 10px;
+                    alignment: start;
                     Text { text: root.t.color-label; font-size: 14px; font-weight: 600; color: Style.p.ink; }
                     ColorSwatchBar {
                         current-hex: root.current-hex;
+                        custom-swatches: root.custom-swatches;
                         disabled: !root.online;
                         picked(hex) => { root.action("swatch:" + hex); }
+                        save-current() => { root.action("save-swatch"); }
+                        remove-custom(hex) => { root.action("remove-swatch:" + hex); }
                     }
                     HorizontalLayout {
                         spacing: 8px;
@@ -189,24 +205,84 @@ export component PeripheralsPage inherits VerticalLayout {
                     }
                     HorizontalLayout {
                         spacing: 8px;
+                        preview-box := Rectangle {
+                            width: 34px;
+                            height: 34px;
+                            border-radius: 8px;
+                            background: root.current-color;
+                            border-width: root.wheel-open ? 2px : 1px;
+                            border-color: root.wheel-open || preview-area.has-hover ? Style.p.accent : Style.p.strong;
+                            preview-area := TouchArea {
+                                enabled: root.online;
+                                mouse-cursor: pointer;
+                                clicked => { root.action("toggle-wheel"); }
+                            }
+                        }
                         InputBox {
-                            width: 120px;
+                            width: 112px;
                             value: root.current-hex;
                             edited(s) => { root.edit("rgb-hex", s); }
                         }
+                        ActionButton {
+                            text: root.t.color-wheel-title;
+                            compact: true;
+                            chosen: root.wheel-open;
+                            disabled: !root.online;
+                            clicked => { root.action("toggle-wheel"); }
+                        }
                         Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.wheel-open: Rectangle {
+                        width: 168px;
+                        height: 168px;
+                        border-radius: 84px;
+                        background: transparent;
+                        Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.wheel-image;
+                        }
+                        Rectangle {
+                            x: clamp(root.wheel-x * parent.width - 7px, 0px, parent.width - 14px);
+                            y: clamp(root.wheel-y * parent.height - 7px, 0px, parent.height - 14px);
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 7px;
+                            background: root.current-color;
+                            border-width: 2px;
+                            border-color: #FFFFFF;
+                        }
+                        wheel-area := TouchArea {
+                            property <bool> dragging: false;
+                            enabled: root.online;
+                            mouse-cursor: crosshair;
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                    self.dragging = true;
+                                    root.action("wheel-pick:" + (self.mouse-x / max(1px, self.width)) + ":" + (self.mouse-y / max(1px, self.height)));
+                                } else if e.kind == PointerEventKind.move && self.dragging {
+                                    root.action("wheel-pick:" + (self.mouse-x / max(1px, self.width)) + ":" + (self.mouse-y / max(1px, self.height)));
+                                } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                                    self.dragging = false;
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // Right: Brightness & Apply
+            // Right: Brightness, Quick Presets, Preview & Apply
             Card {
                 horizontal-stretch: 1;
                 dense: true;
                 VerticalLayout {
                     padding: 16px;
                     spacing: 12px;
-                    Text { text: root.t.backlight; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+                    alignment: start;
+                    HorizontalLayout {
+                        Text { text: root.t.backlight; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        Text { text: round(root.level-val * 100 / max(1, root.max-level)) + "%"; font-size: 13px; font-weight: 600; color: Style.p.accent; vertical-alignment: center; }
+                    }
                     HorizontalLayout {
                         Text { text: root.t.brightness; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         RangeSlider {
@@ -218,7 +294,37 @@ export component PeripheralsPage inherits VerticalLayout {
                             changed(v) => { root.action("brightness-slider:" + v); }
                         }
                     }
-                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        for pct in [0, 25, 50, 75, 100]: ActionButton {
+                            text: pct + "%";
+                            compact: true;
+                            chosen: abs(round(root.level-val * 100 / max(1, root.max-level)) - pct) <= 2;
+                            disabled: !root.online;
+                            clicked => { root.action("brightness-slider:" + round(root.max-level * pct / 100)); }
+                        }
+                    }
+                    Rectangle {
+                        height: 36px;
+                        border-radius: 8px;
+                        background: Style.p.window;
+                        border-width: 1px;
+                        border-color: Style.p.line;
+                        Rectangle {
+                            x: 3px;
+                            y: 3px;
+                            height: parent.height - 6px;
+                            width: (parent.width - 6px) * root.level-val / max(1, root.max-level);
+                            border-radius: 6px;
+                            background: root.current-color.with-alpha(clamp(root.level-val / max(1, root.max-level), 0.15, 1.0));
+                        }
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            Text { text: root.t.backlight-preview; font-size: 12px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                            Text { text: root.current-hex + " · " + root.level-val + " / " + root.max-level; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
+                        }
+                    }
                     Rectangle { height: 1px; background: Style.p.line; }
                     HorizontalLayout {
                         spacing: 8px;

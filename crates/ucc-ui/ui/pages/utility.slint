@@ -142,15 +142,23 @@ export component DiagnosticsPage inherits VerticalLayout {
             }
         }
 
-        if root.leases.length > 0: Card {
+        Card {
             dense: true;
             VerticalLayout {
                 padding: 18px;
                 spacing: 8px;
                 Text { text: root.t.leases; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+                if root.leases.length == 0: Text {
+                    text: root.t.no-leases;
+                    font-size: 12px;
+                    color: Style.p.mut-fg;
+                    wrap: word-wrap;
+                }
                 for l in root.leases: HorizontalLayout {
+                    spacing: 10px;
                     Text { text: l.resource; font-size: 13px; font-weight: 600; color: Style.p.accent; horizontal-stretch: 1; }
-                    Text { text: l.priority + " · " + l.principal; font-size: 12px; color: Style.p.sub; }
+                    Badge { text: l.priority; tone: 5; compact: true; }
+                    Text { text: l.principal + " · " + l.scope; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
                 }
             }
         }
@@ -175,10 +183,10 @@ export component DiagnosticsPage inherits VerticalLayout {
                 SegmentedControl {
                     compact: true;
                     items: [
-                        { title: root.t.overview-word, id: "about-tab:0", active: root.about-tab == 0, disabled: false, danger: false },
-                        { title: root.t.licenses-word, id: "about-tab:1", active: root.about-tab == 1, disabled: false, danger: false },
-                        { title: root.t.packages-word, id: "about-tab:2", active: root.about-tab == 2, disabled: false, danger: false },
-                        { title: root.t.credits-word, id: "about-tab:3", active: root.about-tab == 3, disabled: false, danger: false },
+                        { title: root.t.overview-word, id: "about-tab:0", active: root.about-tab == 0, disabled: false, danger: false, tip: "" },
+                        { title: root.t.licenses-word, id: "about-tab:1", active: root.about-tab == 1, disabled: false, danger: false, tip: "" },
+                        { title: root.t.packages-word, id: "about-tab:2", active: root.about-tab == 2, disabled: false, danger: false, tip: "" },
+                        { title: root.t.credits-word, id: "about-tab:3", active: root.about-tab == 3, disabled: false, danger: false, tip: "" },
                     ];
                     selected(id) => { root.action(id); }
                 }
@@ -287,9 +295,9 @@ export component SearchOverlayView inherits Card {
             SegmentedControl {
                 compact: true;
                 items: [
-                    { title: root.t.all, id: "search-group:0", active: root.search-group == 0, disabled: false, danger: false },
-                    { title: root.t.hubs[6], id: "search-group:1", active: root.search-group == 1, disabled: false, danger: false },
-                    { title: root.t.hubs[1], id: "search-group:2", active: root.search-group == 2, disabled: false, danger: false },
+                    { title: root.t.all, id: "search-group:0", active: root.search-group == 0, disabled: false, danger: false, tip: "" },
+                    { title: root.t.hubs[6], id: "search-group:1", active: root.search-group == 1, disabled: false, danger: false, tip: "" },
+                    { title: root.t.hubs[1], id: "search-group:2", active: root.search-group == 2, disabled: false, danger: false, tip: "" },
                 ];
                 selected(id) => { root.action(id); }
             }

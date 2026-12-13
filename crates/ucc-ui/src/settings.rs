@@ -50,6 +50,7 @@ pub struct Preferences {
     pub home_modules: [bool; 4],
     pub home_order: [u8; 4],
     pub pinned_profiles: Vec<String>,
+    pub custom_colors: Vec<String>,
 }
 
 impl Default for Preferences {
@@ -75,6 +76,7 @@ impl Default for Preferences {
             home_modules: [true; 4],
             home_order: [0, 1, 2, 3],
             pinned_profiles: vec!["quiet".into(), "office".into(), "turbo".into()],
+            custom_colors: Vec::new(),
         }
     }
 }

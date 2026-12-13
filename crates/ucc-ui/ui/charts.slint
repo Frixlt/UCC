@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { ChartBounds, ChartSample, Choice, TimeSeriesItem, ChartCardData, CurveKnot, Style } from "theme.slint";
+import { ChartBounds, ChartSample, Choice, TimeSeriesItem, ChartCardData, CurveKnot, TipRow, Style } from "theme.slint";
 import { ActionButton, Card, SegmentedControl } from "widgets.slint";
 
 export component Sparkline inherits Rectangle {
@@ -76,6 +76,7 @@ export component TimeSeriesChart inherits Card {
     in property <[Choice]> group-choices;
     in property <string> thread-avg-label: "";
     in property <string> thread-hint: "";
+    in property <string> more-below-text: "below";
     callback link-clicked();
     callback action(string);
 
@@ -251,7 +252,7 @@ export component TimeSeriesChart inherits Card {
                     background: Style.series-color(s.color-kind);
                 }
 
-                if root.hovering && root.chart.series.length > 0: ChartTip {
+                if root.hovering && root.chart.series.length > 0 && root.chart.series.length <= 8: ChartTip {
                     bounds: root.bounds;
                     origin: plot-box.absolute-position;
                     anchor-x: plot-area.mouse-x;
@@ -281,6 +282,44 @@ export component TimeSeriesChart inherits Card {
                             Text {
                                 property <ChartSample> point: Style.sample-at(s.samples, root.cursor-ms);
                                 text: point.value < 0 ? "—" : "" + round(point.value);
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Style.p.ink;
+                            }
+                        }
+                    }
+                }
+
+                if root.hovering && root.chart.series.length > 8: ChartTip {
+                    property <[TipRow]> rows: Style.tip-rows(root.chart.series, root.cursor-ms, root.more-below-text);
+                    bounds: root.bounds;
+                    origin: plot-box.absolute-position;
+                    anchor-x: plot-area.mouse-x;
+                    anchor-y: plot-area.mouse-y;
+                    plot-width: plot-box.width;
+                    plot-height: plot-box.height;
+                    tip-width: 184px;
+                    height: 32px + self.rows.length * 16px;
+                    VerticalLayout {
+                        padding: 7px;
+                        spacing: 2px;
+                        Text {
+                            text: Style.clock-at(root.chart.start-ms + root.cursor-ms);
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: Style.p.ink;
+                        }
+                        for row in parent.rows: HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: row.label;
+                                font-size: 11px;
+                                color: row.color-kind < 0 ? Style.p.mut-fg : Style.series-color(row.color-kind);
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            if row.value != "": Text {
+                                text: row.value;
                                 font-size: 11px;
                                 font-weight: 600;
                                 color: Style.p.ink;
@@ -321,29 +360,89 @@ export component CurveEditorCard inherits Card {
     in property <bool> readonly: false;
     in property <string> curve-path;
     in property <string> live-line-path;
+    in property <string> trail-path;
+    in property <string> actual-line-path;
+    in property <string> target-delta-path;
+    in property <string> actual-label;
+    in property <string> target-label;
+    in property <string> selected-point-label;
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    in property <string> undo-label: "Undo";
+    in property <string> redo-label: "Redo";
+    in property <string> hint-text;
+    in property <[Choice]> pump-choices;
     in property <[CurveKnot]> knots;
     in property <int> sensor-temp: -1;
     callback plot(int, bool, float, float);
+    callback action(string);
 
     dense: true;
+
+    key-scope := FocusScope {
+        key-pressed(event) => {
+            if event.modifiers.control && (event.text == "z" || event.text == "Z") {
+                root.action(event.modifiers.shift ? "curve-redo" : "curve-undo");
+                return accept;
+            }
+            if event.modifiers.control && (event.text == "y" || event.text == "Y") {
+                root.action("curve-redo");
+                return accept;
+            }
+            if event.text == Key.LeftArrow {
+                root.action("point:prev");
+                return accept;
+            }
+            if event.text == Key.RightArrow {
+                root.action("point:next");
+                return accept;
+            }
+            if event.text == Key.UpArrow && !root.readonly && !root.pump-mode {
+                root.action("point:inc");
+                return accept;
+            }
+            if event.text == Key.DownArrow && !root.readonly && !root.pump-mode {
+                root.action("point:dec");
+                return accept;
+            }
+            reject
+        }
+    }
 
     VerticalLayout {
         padding: 16px;
         spacing: 10px;
 
         HorizontalLayout {
+            spacing: 10px;
             Text {
                 text: root.header-left;
                 font-size: 14px;
                 font-weight: 600;
                 color: Style.p.accent;
                 horizontal-stretch: 1;
+                overflow: elide;
+            }
+            if root.actual-label != "": Text {
+                text: root.actual-label;
+                font-size: 12px;
+                font-weight: 600;
+                color: Style.p.gpu;
+                vertical-alignment: center;
+            }
+            if root.target-label != "": Text {
+                text: root.target-label;
+                font-size: 12px;
+                font-weight: 600;
+                color: Style.p.warn;
+                vertical-alignment: center;
             }
             Text {
                 text: root.header-right;
                 font-size: 12px;
                 font-weight: 600;
-                color: Style.p.warn;
+                color: Style.p.sub;
+                vertical-alignment: center;
             }
         }
 
@@ -414,8 +513,8 @@ export component CurveEditorCard inherits Card {
                     border-color: Style.p.bad.with-alpha(0.35);
                 }
 
-                // Live / selected vertical line
-                if root.live-line-path != "": Path {
+                // Selected cursor line (only when live sensor line is hidden)
+                if root.live-line-path != "" && (root.sensor-temp < 20 || root.sensor-temp > 100): Path {
                     width: 100%;
                     height: 100%;
                     fit: fill;
@@ -427,6 +526,49 @@ export component CurveEditorCard inherits Card {
                     commands: root.live-line-path;
                     stroke: Style.p.cursor;
                     stroke-width: 1.6px;
+                }
+
+                // Actual horizontal floor & EWMA trail & predicted target delta
+                if root.actual-line-path != "": Path {
+                    width: 100%;
+                    height: 100%;
+                    fit: fill;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 800;
+                    viewbox-height: 140;
+                    fill: transparent;
+                    commands: root.actual-line-path;
+                    stroke: Style.p.cursor.with-alpha(0.55);
+                    stroke-width: 1.2px;
+                }
+                if root.trail-path != "": Path {
+                    width: 100%;
+                    height: 100%;
+                    fit: fill;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 800;
+                    viewbox-height: 140;
+                    fill: transparent;
+                    commands: root.trail-path;
+                    stroke: Style.p.gpu;
+                    stroke-width: 2.3px;
+                    stroke-line-join: round;
+                }
+                if root.target-delta-path != "": Path {
+                    width: 100%;
+                    height: 100%;
+                    fit: fill;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 800;
+                    viewbox-height: 140;
+                    fill: transparent;
+                    commands: root.target-delta-path;
+                    stroke: Style.p.warn;
+                    stroke-width: 3px;
+                    stroke-line-cap: round;
                 }
 
                 // Curve SVG path
@@ -495,6 +637,7 @@ export component CurveEditorCard inherits Card {
                     mouse-cursor: self.target > 0 ? ns-resize : self.target < 0 ? ew-resize : crosshair;
                     pointer-event(e) => {
                         if e.kind == PointerEventKind.down && e.button == PointerEventButton.left && !root.readonly {
+                            key-scope.focus();
                             self.grabbed = self.hit;
                             if self.grabbed != 0 {
                                 // Selecting a knot must not change its value.
@@ -526,6 +669,37 @@ export component CurveEditorCard inherits Card {
                 font-size: 11px;
                 color: Style.p.mut-fg;
             }
+        }
+
+        // Embedded curve point & undo/redo controls
+        Rectangle { height: 1px; background: Style.p.line; }
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.selected-point-label;
+                font-size: 13px;
+                font-weight: 600;
+                color: Style.p.ink;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            ActionButton { text: "←"; compact: true; clicked => { root.action("point:prev"); } }
+            ActionButton { text: "→"; compact: true; clicked => { root.action("point:next"); } }
+            if !root.pump-mode: ActionButton { text: "−"; compact: true; disabled: root.readonly; clicked => { root.action("point:dec"); } }
+            if !root.pump-mode: ActionButton { text: "+"; compact: true; disabled: root.readonly; clicked => { root.action("point:inc"); } }
+            if root.pump-mode && root.pump-choices.length > 0: SegmentedControl {
+                compact: true;
+                items: root.pump-choices;
+                selected(id) => { root.action(id); }
+            }
+            ActionButton { text: "↶"; compact: true; disabled: !root.can-undo || root.readonly; clicked => { root.action("curve-undo"); } }
+            ActionButton { text: "↷"; compact: true; disabled: !root.can-redo || root.readonly; clicked => { root.action("curve-redo"); } }
+        }
+        if root.hint-text != "": Text {
+            text: root.hint-text;
+            font-size: 11px;
+            color: Style.p.mut-fg;
+            wrap: word-wrap;
         }
     }
 }

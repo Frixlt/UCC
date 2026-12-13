@@ -145,10 +145,10 @@ export component SettingsPage inherits VerticalLayout {
                     Text { text: root.t.theme; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
                     SegmentedControl {
                         items: [
-                            { title: root.t.dark, id: "theme:0", active: root.theme-idx == 0, disabled: false, danger: false },
-                            { title: root.t.light, id: "theme:1", active: root.theme-idx == 1, disabled: false, danger: false },
-                            { title: root.t.hc-dark, id: "theme:2", active: root.theme-idx == 2, disabled: false, danger: false },
-                            { title: root.t.hc-light, id: "theme:3", active: root.theme-idx == 3, disabled: false, danger: false },
+                            { title: root.t.dark, id: "theme:0", active: root.theme-idx == 0, disabled: false, danger: false, tip: "" },
+                            { title: root.t.light, id: "theme:1", active: root.theme-idx == 1, disabled: false, danger: false, tip: "" },
+                            { title: root.t.hc-dark, id: "theme:2", active: root.theme-idx == 2, disabled: false, danger: false, tip: "" },
+                            { title: root.t.hc-light, id: "theme:3", active: root.theme-idx == 3, disabled: false, danger: false, tip: "" },
                         ];
                         selected(id) => { root.action(id); }
                     }
@@ -162,9 +162,9 @@ export component SettingsPage inherits VerticalLayout {
                         Text { text: root.t.motion; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
                         SegmentedControl {
                             items: [
-                                { title: root.t.motion-off, id: "motion:0", active: root.motion-mode == 0, disabled: false, danger: false },
-                                { title: root.t.motion-economy, id: "motion:1", active: root.motion-mode == 1, disabled: false, danger: false },
-                                { title: root.t.motion-full, id: "motion:2", active: root.motion-mode == 2, disabled: false, danger: false },
+                                { title: root.t.motion-off, id: "motion:0", active: root.motion-mode == 0, disabled: false, danger: false, tip: "" },
+                                { title: root.t.motion-economy, id: "motion:1", active: root.motion-mode == 1, disabled: false, danger: false, tip: "" },
+                                { title: root.t.motion-full, id: "motion:2", active: root.motion-mode == 2, disabled: false, danger: false, tip: "" },
                             ];
                             selected(id) => { root.action(id); }
                         }
@@ -240,8 +240,8 @@ export component SettingsPage inherits VerticalLayout {
                     Text { text: root.t.navigation; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
                     SegmentedControl {
                         items: [
-                            { title: root.t.full, id: "nav:0", active: !root.rail, disabled: false, danger: false },
-                            { title: root.t.rail, id: "nav:1", active: root.rail, disabled: false, danger: false },
+                            { title: root.t.full, id: "nav:0", active: !root.rail, disabled: false, danger: false, tip: "" },
+                            { title: root.t.rail, id: "nav:1", active: root.rail, disabled: false, danger: false, tip: "" },
                         ];
                         selected(id) => { root.action(id); }
                     }
@@ -250,8 +250,8 @@ export component SettingsPage inherits VerticalLayout {
                     Text { text: root.t.overview-layout; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
                     SegmentedControl {
                         items: [
-                            { title: root.t.summary, id: "home:0", active: !root.modular, disabled: false, danger: false },
-                            { title: root.t.center, id: "home:1", active: root.modular, disabled: false, danger: false },
+                            { title: root.t.summary, id: "home:0", active: !root.modular, disabled: false, danger: false, tip: "" },
+                            { title: root.t.center, id: "home:1", active: root.modular, disabled: false, danger: false, tip: "" },
                         ];
                         selected(id) => { root.action(id); }
                     }
@@ -316,10 +316,10 @@ export component SettingsPage inherits VerticalLayout {
                             SegmentedControl {
                                 compact: true;
                                 items: [
-                                    { title: "+5%", id: "density:0", active: root.density-idx == 0, disabled: root.opaque, danger: false },
-                                    { title: "+10%", id: "density:1", active: root.density-idx == 1, disabled: root.opaque, danger: false },
-                                    { title: "+15%", id: "density:2", active: root.density-idx == 2, disabled: root.opaque, danger: false },
-                                    { title: "100%", id: "density:3", active: root.density-idx == 3, disabled: root.opaque, danger: false },
+                                    { title: "+5%", id: "density:0", active: root.density-idx == 0, disabled: root.opaque, danger: false, tip: "" },
+                                    { title: "+10%", id: "density:1", active: root.density-idx == 1, disabled: root.opaque, danger: false, tip: "" },
+                                    { title: "+15%", id: "density:2", active: root.density-idx == 2, disabled: root.opaque, danger: false, tip: "" },
+                                    { title: "100%", id: "density:3", active: root.density-idx == 3, disabled: root.opaque, danger: false, tip: "" },
                                 ];
                                 selected(id) => { root.action(id); }
                             }
@@ -329,9 +329,9 @@ export component SettingsPage inherits VerticalLayout {
                             SegmentedControl {
                                 compact: true;
                                 items: [
-                                    { title: root.t.tint-neutral, id: "tint:0", active: root.tint-idx == 0, disabled: false, danger: false },
-                                    { title: root.t.tint-theme, id: "tint:1", active: root.tint-idx == 1, disabled: false, danger: false },
-                                    { title: root.t.tint-accent, id: "tint:2", active: root.tint-idx == 2, disabled: false, danger: false },
+                                    { title: root.t.tint-neutral, id: "tint:0", active: root.tint-idx == 0, disabled: false, danger: false, tip: "" },
+                                    { title: root.t.tint-theme, id: "tint:1", active: root.tint-idx == 1, disabled: false, danger: false, tip: "" },
+                                    { title: root.t.tint-accent, id: "tint:2", active: root.tint-idx == 2, disabled: false, danger: false, tip: "" },
                                 ];
                                 selected(id) => { root.action(id); }
                             }
@@ -341,9 +341,9 @@ export component SettingsPage inherits VerticalLayout {
                             SegmentedControl {
                                 compact: true;
                                 items: [
-                                    { title: root.t.auto-word, id: "blur:0", active: root.blur-idx == 0, disabled: root.compositor-name == "", danger: false },
-                                    { title: root.t.on, id: "blur:1", active: root.blur-idx == 1, disabled: root.compositor-name == "", danger: false },
-                                    { title: root.t.off, id: "blur:2", active: root.blur-idx == 2, disabled: false, danger: false },
+                                    { title: root.t.auto-word, id: "blur:0", active: root.blur-idx == 0, disabled: root.compositor-name == "", danger: false, tip: "" },
+                                    { title: root.t.on, id: "blur:1", active: root.blur-idx == 1, disabled: root.compositor-name == "", danger: false, tip: "" },
+                                    { title: root.t.off, id: "blur:2", active: root.blur-idx == 2, disabled: false, danger: false, tip: "" },
                                 ];
                                 selected(id) => { root.action(id); }
                             }
@@ -389,10 +389,10 @@ export component SettingsPage inherits VerticalLayout {
                         SegmentedControl {
                             compact: true;
                             items: [
-                                { title: "+5%", id: "density:0", active: root.density-idx == 0, disabled: root.opaque, danger: false },
-                                { title: "+10%", id: "density:1", active: root.density-idx == 1, disabled: root.opaque, danger: false },
-                                { title: "+15%", id: "density:2", active: root.density-idx == 2, disabled: root.opaque, danger: false },
-                                { title: "100%", id: "density:3", active: root.density-idx == 3, disabled: root.opaque, danger: false },
+                                { title: "+5%", id: "density:0", active: root.density-idx == 0, disabled: root.opaque, danger: false, tip: "" },
+                                { title: "+10%", id: "density:1", active: root.density-idx == 1, disabled: root.opaque, danger: false, tip: "" },
+                                { title: "+15%", id: "density:2", active: root.density-idx == 2, disabled: root.opaque, danger: false, tip: "" },
+                                { title: "100%", id: "density:3", active: root.density-idx == 3, disabled: root.opaque, danger: false, tip: "" },
                             ];
                             selected(id) => { root.action(id); }
                         }
@@ -402,9 +402,9 @@ export component SettingsPage inherits VerticalLayout {
                         SegmentedControl {
                             compact: true;
                             items: [
-                                { title: root.t.tint-neutral, id: "tint:0", active: root.tint-idx == 0, disabled: false, danger: false },
-                                { title: root.t.tint-theme, id: "tint:1", active: root.tint-idx == 1, disabled: false, danger: false },
-                                { title: root.t.tint-accent, id: "tint:2", active: root.tint-idx == 2, disabled: false, danger: false },
+                                { title: root.t.tint-neutral, id: "tint:0", active: root.tint-idx == 0, disabled: false, danger: false, tip: "" },
+                                { title: root.t.tint-theme, id: "tint:1", active: root.tint-idx == 1, disabled: false, danger: false, tip: "" },
+                                { title: root.t.tint-accent, id: "tint:2", active: root.tint-idx == 2, disabled: false, danger: false, tip: "" },
                             ];
                             selected(id) => { root.action(id); }
                         }
@@ -414,9 +414,9 @@ export component SettingsPage inherits VerticalLayout {
                         SegmentedControl {
                             compact: true;
                             items: [
-                                { title: root.t.auto-word, id: "blur:0", active: root.blur-idx == 0, disabled: root.compositor-name == "", danger: false },
-                                { title: root.t.on, id: "blur:1", active: root.blur-idx == 1, disabled: root.compositor-name == "", danger: false },
-                                { title: root.t.off, id: "blur:2", active: root.blur-idx == 2, disabled: false, danger: false },
+                                { title: root.t.auto-word, id: "blur:0", active: root.blur-idx == 0, disabled: root.compositor-name == "", danger: false, tip: "" },
+                                { title: root.t.on, id: "blur:1", active: root.blur-idx == 1, disabled: root.compositor-name == "", danger: false, tip: "" },
+                                { title: root.t.off, id: "blur:2", active: root.blur-idx == 2, disabled: false, danger: false, tip: "" },
                             ];
                             selected(id) => { root.action(id); }
                         }
@@ -471,7 +471,13 @@ export component SettingsPage inherits VerticalLayout {
                 Text { text: root.t.hotkeys-card; font-size: 15px; font-weight: 600; color: Style.p.ink; }
                 for hk in root.hotkey-rows: HorizontalLayout {
                     Text { text: hk.label; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
-                    DropdownPicker { value: hk.val-ac; disabled: !root.online; clicked => { root.action(hk.cmd-ac); } }
+                    DropdownPicker {
+                        value: hk.val-ac;
+                        options: hk.opts-ac;
+                        disabled: !root.online;
+                        clicked => { root.action(hk.cmd-ac); }
+                        picked(id) => { root.action(id); }
+                    }
                 }
             }
         }

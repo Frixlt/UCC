@@ -32,6 +32,7 @@ export component CoolingPage inherits VerticalLayout {
     in property <string> current-fan-name;
     in property <string> new-fan-name;
     in property <bool> temp-override-active;
+    in property <[Choice]> preset-choices;
     in property <[CoolPresetTileData]> presets;
     in property <string> assigned-profiles-text;
 
@@ -42,8 +43,15 @@ export component CoolingPage inherits VerticalLayout {
     in property <string> curve-right;
     in property <string> curve-path;
     in property <string> live-line-path;
+    in property <string> trail-path;
+    in property <string> actual-line-path;
+    in property <string> target-delta-path;
+    in property <string> actual-label;
+    in property <string> target-label;
     in property <[CurveKnot]> knots;
     in property <string> selected-point-label;
+    in property <bool> can-undo;
+    in property <bool> can-redo;
 
     // BLE Water Cooler
     in property <bool> wc-supported;
@@ -79,8 +87,10 @@ export component CoolingPage inherits VerticalLayout {
                 }
                 if root.tab != 1: DropdownPicker {
                     value: root.current-fan-name + (root.dirty ? " *" : "");
+                    options: root.preset-choices;
                     disabled: !root.online;
                     clicked => { root.action("cycle-fan-preset"); }
+                    picked(id) => { root.action(id); }
                 }
                 if root.tab != 1: Rectangle { horizontal-stretch: 1; }
                 ActionButton {
@@ -129,28 +139,20 @@ export component CoolingPage inherits VerticalLayout {
             curve-path: root.curve-path;
             sensor-temp: root.sensor-temp;
             live-line-path: root.live-line-path;
+            trail-path: root.trail-path;
+            actual-line-path: root.actual-line-path;
+            target-delta-path: root.target-delta-path;
+            actual-label: root.actual-label;
+            target-label: root.target-label;
+            selected-point-label: root.selected-point-label;
+            can-undo: root.can-undo;
+            can-redo: root.can-redo;
+            undo-label: root.t.undo-word;
+            redo-label: root.t.redo-word;
+            hint-text: root.t.curve-hint-short;
             knots: root.knots;
             plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
-        }
-
-        Card {
-            dense: true;
-            HorizontalLayout {
-                padding: 14px;
-                spacing: 8px;
-                Text {
-                    text: root.selected-point-label;
-                    font-size: 13px;
-                    font-weight: 600;
-                    color: Style.p.ink;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-                ActionButton { text: "←"; compact: true; clicked => { root.action("point:prev"); } }
-                ActionButton { text: "→"; compact: true; clicked => { root.action("point:next"); } }
-                ActionButton { text: "−"; compact: true; disabled: !root.online; clicked => { root.action("point:dec"); } }
-                ActionButton { text: "+"; compact: true; disabled: !root.online; clicked => { root.action("point:inc"); } }
-            }
+            action(a) => { root.action(a); }
         }
     }
 
@@ -304,8 +306,8 @@ export component CoolingPage inherits VerticalLayout {
                         SegmentedControl {
                             compact: true;
                             items: [
-                                { title: root.t.auto-by-curves, id: "ble-auto:1", active: root.wc-auto, disabled: !root.online, danger: false },
-                                { title: root.t.manual-mode, id: "ble-auto:0", active: !root.wc-auto, disabled: !root.online, danger: false },
+                                { title: root.t.auto-by-curves, id: "ble-auto:1", active: root.wc-auto, disabled: !root.online, danger: false, tip: "" },
+                                { title: root.t.manual-mode, id: "ble-auto:0", active: !root.wc-auto, disabled: !root.online, danger: false, tip: "" },
                             ];
                             selected(id) => { root.action(id); }
                         }
@@ -323,40 +325,26 @@ export component CoolingPage inherits VerticalLayout {
                 }
             }
 
-            if root.wc-auto && root.knots.length > 0: VerticalLayout {
-                spacing: 10px;
-                CurveEditorCard {
-                    bounds: root.chart-bounds;
-                    header-left: root.curve-left;
-                    header-right: root.curve-right;
-                    pump-mode: true;
-                    water-channel: true;
-                    readonly: !root.online;
-                    curve-path: root.curve-path;
-                    sensor-temp: root.sensor-temp;
-                    live-line-path: root.live-line-path;
-                    knots: root.knots;
-                    plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
-                }
-                Card {
-                    dense: true;
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 8px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text { text: root.selected-point-label; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                            ActionButton { text: "←"; compact: true; clicked => { root.action("point:prev"); } }
-                            ActionButton { text: "→"; compact: true; clicked => { root.action("point:next"); } }
-                            SegmentedControl {
-                                compact: true;
-                                items: root.wc-pump-choices;
-                                selected(id) => { root.action(id); }
-                            }
-                        }
-                        Text { text: root.t.pump-curve-note; font-size: 12px; color: Style.p.mut-fg; wrap: word-wrap; }
-                    }
-                }
+            if root.wc-auto && root.knots.length > 0: CurveEditorCard {
+                bounds: root.chart-bounds;
+                header-left: root.curve-left;
+                header-right: root.curve-right;
+                pump-mode: true;
+                water-channel: true;
+                readonly: !root.online;
+                curve-path: root.curve-path;
+                sensor-temp: root.sensor-temp;
+                live-line-path: root.live-line-path;
+                selected-point-label: root.selected-point-label;
+                can-undo: root.can-undo;
+                can-redo: root.can-redo;
+                undo-label: root.t.undo-word;
+                redo-label: root.t.redo-word;
+                hint-text: root.t.pump-curve-note;
+                pump-choices: root.wc-pump-choices;
+                knots: root.knots;
+                plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
+                action(a) => { root.action(a); }
             }
 
             if !root.wc-auto: Card {
