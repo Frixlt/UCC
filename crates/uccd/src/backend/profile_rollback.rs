@@ -1008,6 +1008,8 @@ impl LiveUccdBackend {
                 }
             }
 
+            let wrote_odm_for_latest_profile =
+                latest.profile.odm_profile_name.is_some() && wrote_odm_here;
             let unmanaged_tdp_count = if wrote_odm_here {
                 self.capabilities.tdp_channels.max(undo_tdp_count)
             } else {
@@ -1017,19 +1019,22 @@ impl LiveUccdBackend {
                 if aborted() {
                     return self.abort_reconcile();
                 }
-                let expected = latest
-                    .hw_tdps
-                    .get(idx)
-                    .copied()
-                    .flatten()
-                    .or_else(|| undo.prev_tdps.get(idx).copied().flatten());
+                let expected = latest.hw_tdps.get(idx).copied().flatten().or_else(|| {
+                    if wrote_odm_for_latest_profile {
+                        None
+                    } else {
+                        undo.prev_tdps.get(idx).copied().flatten()
+                    }
+                });
                 match expected {
                     Some(w) => {
                         if !self.write_tdp_verified(idx, w) {
                             repair_ok = false;
                         }
                     }
-                    None if idx < undo_tdp_count => repair_ok = false,
+                    None if idx < undo_tdp_count && !wrote_odm_for_latest_profile => {
+                        repair_ok = false;
+                    }
                     None => {}
                 }
             }

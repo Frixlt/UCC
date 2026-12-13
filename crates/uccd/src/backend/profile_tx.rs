@@ -3435,14 +3435,14 @@ impl LiveUccdBackend {
                                         });
                                 }
                             }
-                            if revert_active_to_pre_tx
+                            if deferred_by_active_lease
                                 && !deleting_leased_profile
                                 && st.applied.committed_profile_gen == tx_generation
                                 && st.applied.committed_profile_id.as_deref()
                                     == Some(committed_profile.id.as_str())
                             {
-                                st.applied.committed_profile_id = live_lease_target
-                                    .or_else(|| pre_tx_snap.applied.committed_profile_id.clone());
+                                st.applied.committed_profile_id =
+                                    pre_tx_snap.applied.committed_profile_id.clone();
                             }
                         });
                         if !revert_active_to_pre_tx {
@@ -3489,11 +3489,13 @@ impl LiveUccdBackend {
                                         st.desired.active_profile_id = effective_lease.clone();
                                     }
                                 }
-                                if st.applied.committed_profile_gen == tx_generation
+                                if deferred_by_active_lease
+                                    && st.applied.committed_profile_gen == tx_generation
                                     && st.applied.committed_profile_id.as_deref()
                                         == Some(committed_profile.id.as_str())
                                 {
-                                    st.applied.committed_profile_id = Some(effective_lease);
+                                    st.applied.committed_profile_id =
+                                        pre_tx_snap.applied.committed_profile_id.clone();
                                 }
                             });
                         }

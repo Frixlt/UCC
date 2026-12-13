@@ -2840,6 +2840,27 @@ void MainWindow::onCpuMaxTempChanged( int value )
 
 void MainWindow::loadProfileDetails( const QString &profileId )
 {
+  if ( profileId.isEmpty() )
+  {
+    ++m_profileLoadGen;
+    m_profileChanged = false;
+    m_currentLoadedProfile.clear();
+    updateButtonStates();
+    return;
+  }
+
+  // Validate profile existence before mutating m_currentLoadedProfile/m_profileChanged
+  // so unknown or temporary profile IDs never desynchronize state from the rendered form.
+  if ( !m_profileManager )
+  {
+    return;
+  }
+  const auto objOpt = m_profileManager->profileObjectById( profileId );
+  if ( !objOpt )
+  {
+    return;
+  }
+
   // Increment generation counter so stale async replies from earlier clicks are discarded
   const quint64 loadGen = ++m_profileLoadGen;
 
@@ -2847,19 +2868,6 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   m_profileChanged = false;
   m_currentLoadedProfile = profileId;
   updateButtonStates();
-
-
-  if ( profileId.isEmpty() )
-  {
-    return;
-  }
-
-  // Get the profile object from ProfileManager using the profile ID
-  const auto objOpt = m_profileManager->profileObjectById( profileId );
-  if ( !objOpt )
-  {
-    return;
-  }
 
   const QJsonObject &obj = *objOpt;
   const bool isActiveProfile = ( profileId == m_profileManager->activeProfileId() );

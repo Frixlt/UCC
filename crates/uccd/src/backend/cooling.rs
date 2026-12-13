@@ -3061,69 +3061,91 @@ pub async fn run_water_cooler_ble_loop(
             && backend.allows_runtime_mutation()
             && !backend.is_tx_journal_blocked()
         {
-            let saved = crate::orchestrator::run_detached_blocking_value("uccd-wc-cfg", || {
-                load_saved_cooler_identity(&default_aquaris_config_path())
-            })
-            .await
-            .unwrap_or_else(|err| {
-                warn!("load_saved_cooler_identity blocking task failed: {err}");
-                None
+            let debounce_remaining = disconnect_since.and_then(|since| {
+                backend
+                    .water_cooler_connected
+                    .load(Ordering::SeqCst)
+                    .then(|| {
+                        WC_DISCONNECT_DEBOUNCE.saturating_sub(backend.clock.elapsed_since(since))
+                    })
             });
-            let connect_res = tokio::select! {
-                biased;
-                changed = stop_rx.changed() => {
-                    if changed.is_err()
-                        || *stop_rx.borrow()
-                        || backend.shutting_down.load(Ordering::SeqCst)
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                res = tokio::time::timeout(
-                    BLE_DISCOVER_CONNECT_TIMEOUT,
-                    client.discover_and_connect(saved.as_ref(), 4, Duration::from_millis(250)),
-                ) => res,
+            let connect_timeout = match debounce_remaining {
+                Some(rem) if rem.is_zero() => None,
+                Some(rem) => Some(BLE_DISCOVER_CONNECT_TIMEOUT.min(rem)),
+                None => Some(BLE_DISCOVER_CONNECT_TIMEOUT),
             };
-            match connect_res {
-                Ok(Ok((chosen, sess))) => {
-                    if backend.cooler_suspending.load(Ordering::SeqCst)
-                        || !backend.water_cooler_enabled.load(Ordering::SeqCst)
-                        || !backend.allows_runtime_mutation()
-                        || backend.is_tx_journal_blocked()
-                        || *stop_rx.borrow()
-                        || backend.shutting_down.load(Ordering::SeqCst)
-                    {
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(3), sess.disconnect()).await;
+            if let Some(connect_timeout) = connect_timeout {
+                let saved = crate::orchestrator::run_detached_blocking_value("uccd-wc-cfg", || {
+                    load_saved_cooler_identity(&default_aquaris_config_path())
+                })
+                .await
+                .unwrap_or_else(|err| {
+                    warn!("load_saved_cooler_identity blocking task failed: {err}");
+                    None
+                });
+                let connect_res = tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err()
+                            || *stop_rx.borrow()
+                            || backend.shutting_down.load(Ordering::SeqCst)
+                        {
+                            break;
+                        }
                         continue;
                     }
-                    active_session = Some(sess);
-                    disconnect_since = None;
-                    connect_since.get_or_insert_with(|| backend.clock.now());
-                    last_conn_check = None;
-                    last_ble_write_done = None;
-                    had_activity = true;
-                    {
-                        let mut cooler = backend.lock_mutex(&backend.cooler_controller);
-                        backend.apply_lid_blank_to_wc_if_closed_locked(&mut cooler);
-                        cooler.on_connected();
+                    res = tokio::time::timeout(
+                        connect_timeout,
+                        client.discover_and_connect(saved.as_ref(), 4, Duration::from_millis(250)),
+                    ) => res,
+                };
+                match connect_res {
+                    Ok(Ok((chosen, sess))) => {
+                        if backend.cooler_suspending.load(Ordering::SeqCst)
+                            || !backend.water_cooler_enabled.load(Ordering::SeqCst)
+                            || !backend.allows_runtime_mutation()
+                            || backend.is_tx_journal_blocked()
+                            || *stop_rx.borrow()
+                            || backend.shutting_down.load(Ordering::SeqCst)
+                        {
+                            let _ = tokio::time::timeout(Duration::from_secs(3), sess.disconnect())
+                                .await;
+                            continue;
+                        }
+                        active_session = Some(sess);
+                        disconnect_since = None;
+                        connect_since.get_or_insert_with(|| backend.clock.now());
+                        last_conn_check = None;
+                        last_ble_write_done = None;
+                        had_activity = true;
+                        {
+                            let mut cooler = backend.lock_mutex(&backend.cooler_controller);
+                            backend.apply_lid_blank_to_wc_if_closed_locked(&mut cooler);
+                            cooler.on_connected();
+                        }
+                        debug!("Connected to BLE water cooler {}", chosen.name);
                     }
-                    debug!("Connected to BLE water cooler {}", chosen.name);
-                }
-                Ok(Err(ucc_hardware::CoolerError::NotConnected)) => {
-                    connect_since = None;
-                }
-                Ok(Err(e)) => {
-                    warn!("BLE water cooler discover_and_connect failed: {e}");
-                    connect_since = None;
-                }
-                Err(_) => {
-                    warn!(
-                        "BLE water cooler discover_and_connect timed out after {}s",
-                        BLE_DISCOVER_CONNECT_TIMEOUT.as_secs()
-                    );
-                    connect_since = None;
+                    Ok(Err(ucc_hardware::CoolerError::NotConnected)) => {
+                        connect_since = None;
+                    }
+                    Ok(Err(e)) => {
+                        warn!("BLE water cooler discover_and_connect failed: {e}");
+                        connect_since = None;
+                    }
+                    Err(_) => {
+                        if debounce_remaining.is_some() {
+                            debug!(
+                            "BLE water cooler reconnect paused at disconnect debounce deadline ({}ms)",
+                            connect_timeout.as_millis()
+                        );
+                        } else {
+                            warn!(
+                                "BLE water cooler discover_and_connect timed out after {}s",
+                                connect_timeout.as_secs()
+                            );
+                        }
+                        connect_since = None;
+                    }
                 }
             }
         } else if active_session.is_some() {
