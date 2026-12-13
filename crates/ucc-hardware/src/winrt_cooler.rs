@@ -739,10 +739,10 @@ impl Drop for WinRtCoolerTransport {
 #[allow(dead_code)]
 mod winrt_ffi {
     use super::{WinRtBleDeviceInfo, WinRtBleError, WinRtGattBridge, WinRtGattHandles, WinRtGuid};
-    use core::ffi::c_void;
+    use core::ffi::{c_char, c_void};
     use std::collections::BTreeMap;
     use std::ptr;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
     type HResult = i32;
     type HString = *mut c_void;
@@ -761,37 +761,152 @@ mod winrt_ffi {
     };
 
     const BLUETOOTH_LE_DEVICE_CLASS: &str = "Windows.Devices.Bluetooth.BluetoothLEDevice";
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    const COMBASE_UNAVAILABLE_MSG: &str = "combase.dll is unavailable on this Windows host";
 
-    #[link(name = "combase.dll", kind = "raw-dylib")]
+    #[link(name = "kernel32")]
     extern "system" {
-        fn RoInitialize(init_type: i32) -> HResult;
-        fn RoUninitialize();
-        fn RoGetActivationFactory(
-            activatable_class_id: HString,
-            iid: *const WinRtGuid,
-            factory: *mut *mut c_void,
-        ) -> HResult;
-        fn WindowsCreateString(
-            source_string: *const u16,
-            length: u32,
-            string: *mut HString,
-        ) -> HResult;
-        fn WindowsDeleteString(string: HString) -> HResult;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    struct LibraryGuard(*mut c_void);
+
+    impl LibraryGuard {
+        fn disarm(mut self) {
+            self.0 = ptr::null_mut();
+        }
+    }
+
+    impl Drop for LibraryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid HMODULE returned by `LoadLibraryExW`.
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    type FnRoInitialize = unsafe extern "system" fn(i32) -> HResult;
+    type FnRoUninitialize = unsafe extern "system" fn();
+    type FnRoGetActivationFactory =
+        unsafe extern "system" fn(HString, *const WinRtGuid, *mut *mut c_void) -> HResult;
+    type FnWindowsCreateString =
+        unsafe extern "system" fn(*const u16, u32, *mut HString) -> HResult;
+    type FnWindowsDeleteString = unsafe extern "system" fn(HString) -> HResult;
+
+    /// Lazily loaded `combase.dll` WinRT activation/HSTRING table.
+    #[derive(Clone, Copy)]
+    struct CombaseApi {
+        ro_initialize: FnRoInitialize,
+        ro_uninitialize: FnRoUninitialize,
+        ro_get_activation_factory: FnRoGetActivationFactory,
+        windows_create_string: FnWindowsCreateString,
+        windows_delete_string: FnWindowsDeleteString,
+    }
+
+    impl CombaseApi {
+        fn load() -> Option<&'static Self> {
+            static API: OnceLock<Option<CombaseApi>> = OnceLock::new();
+            API.get_or_init(|| {
+                // UTF-16 "combase.dll\0"
+                const COMBASE_W: [u16; 12] = [
+                    b'c' as u16,
+                    b'o' as u16,
+                    b'm' as u16,
+                    b'b' as u16,
+                    b'a' as u16,
+                    b's' as u16,
+                    b'e' as u16,
+                    b'.' as u16,
+                    b'd' as u16,
+                    b'l' as u16,
+                    b'l' as u16,
+                    0,
+                ];
+                // SAFETY: `COMBASE_W` is NUL-terminated UTF-16; `LibraryGuard` frees on symbol
+                // lookup failure and disarms on success so the module stays loaded for `'static`.
+                let hmod = unsafe {
+                    LoadLibraryExW(
+                        COMBASE_W.as_ptr(),
+                        ptr::null_mut(),
+                        LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
+                };
+                if hmod.is_null() {
+                    return None;
+                }
+                let guard = LibraryGuard(hmod);
+                let p_ro_init = unsafe { GetProcAddress(hmod, c"RoInitialize".as_ptr()) };
+                let p_ro_uninit = unsafe { GetProcAddress(hmod, c"RoUninitialize".as_ptr()) };
+                let p_ro_factory =
+                    unsafe { GetProcAddress(hmod, c"RoGetActivationFactory".as_ptr()) };
+                let p_create_str = unsafe { GetProcAddress(hmod, c"WindowsCreateString".as_ptr()) };
+                let p_delete_str = unsafe { GetProcAddress(hmod, c"WindowsDeleteString".as_ptr()) };
+                if p_ro_init.is_null()
+                    || p_ro_uninit.is_null()
+                    || p_ro_factory.is_null()
+                    || p_create_str.is_null()
+                    || p_delete_str.is_null()
+                {
+                    return None;
+                }
+                // SAFETY: Non-null exports from `System32\combase.dll` matching exact signatures.
+                let api = unsafe {
+                    Self {
+                        ro_initialize: std::mem::transmute::<*const c_void, FnRoInitialize>(
+                            p_ro_init,
+                        ),
+                        ro_uninitialize: std::mem::transmute::<*const c_void, FnRoUninitialize>(
+                            p_ro_uninit,
+                        ),
+                        ro_get_activation_factory: std::mem::transmute::<
+                            *const c_void,
+                            FnRoGetActivationFactory,
+                        >(p_ro_factory),
+                        windows_create_string: std::mem::transmute::<
+                            *const c_void,
+                            FnWindowsCreateString,
+                        >(p_create_str),
+                        windows_delete_string: std::mem::transmute::<
+                            *const c_void,
+                            FnWindowsDeleteString,
+                        >(p_delete_str),
+                    }
+                };
+                guard.disarm();
+                Some(api)
+            })
+            .as_ref()
+        }
     }
 
     /// RAII guard balancing `RoInitialize` / `RoUninitialize` on the current thread.
     struct ComApartmentGuard {
+        api: &'static CombaseApi,
         should_uninit: bool,
     }
 
     impl ComApartmentGuard {
         fn acquire() -> Result<Self, WinRtBleError> {
-            let hr = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            let api =
+                CombaseApi::load().ok_or(WinRtBleError::Unsupported(COMBASE_UNAVAILABLE_MSG))?;
+            let hr = unsafe { (api.ro_initialize)(RO_INIT_MULTITHREADED) };
             match hr {
                 S_OK | S_FALSE => Ok(Self {
+                    api,
                     should_uninit: true,
                 }),
                 RPC_E_CHANGED_MODE => Ok(Self {
+                    api,
                     should_uninit: false,
                 }),
                 err => Err(WinRtBleError::WinRtFailure {
@@ -806,7 +921,7 @@ mod winrt_ffi {
         fn drop(&mut self) {
             if self.should_uninit {
                 unsafe {
-                    RoUninitialize();
+                    (self.api.ro_uninitialize)();
                 }
             }
         }
@@ -814,25 +929,26 @@ mod winrt_ffi {
 
     /// RAII guard owning a WinRT `HSTRING` allocated via `WindowsCreateString`.
     struct HStringGuard {
+        api: &'static CombaseApi,
         handle: HString,
     }
 
     impl HStringGuard {
-        fn from_str(value: &str) -> Result<Self, WinRtBleError> {
+        fn from_str(api: &'static CombaseApi, value: &str) -> Result<Self, WinRtBleError> {
             let utf16: Vec<u16> = value.encode_utf16().collect();
             let len = u32::try_from(utf16.len()).map_err(|_| WinRtBleError::WinRtFailure {
                 hresult: 0x8007_0057,
                 message: "HSTRING length exceeds u32::MAX".to_string(),
             })?;
             let mut handle: HString = ptr::null_mut();
-            let hr = unsafe { WindowsCreateString(utf16.as_ptr(), len, &mut handle) };
+            let hr = unsafe { (api.windows_create_string)(utf16.as_ptr(), len, &mut handle) };
             if hr < 0 {
                 return Err(WinRtBleError::WinRtFailure {
                     hresult: hr as u32,
                     message: format!("WindowsCreateString failed for '{value}'"),
                 });
             }
-            Ok(Self { handle })
+            Ok(Self { api, handle })
         }
 
         fn as_raw(&self) -> HString {
@@ -844,7 +960,7 @@ mod winrt_ffi {
         fn drop(&mut self) {
             if !self.handle.is_null() {
                 unsafe {
-                    let _ = WindowsDeleteString(self.handle);
+                    let _ = (self.api.windows_delete_string)(self.handle);
                 }
             }
         }
@@ -905,10 +1021,12 @@ mod winrt_ffi {
         }
 
         fn activate_ble_statics() -> Result<ComUnknownGuard, WinRtBleError> {
-            let class_id = HStringGuard::from_str(BLUETOOTH_LE_DEVICE_CLASS)?;
+            let api =
+                CombaseApi::load().ok_or(WinRtBleError::Unsupported(COMBASE_UNAVAILABLE_MSG))?;
+            let class_id = HStringGuard::from_str(api, BLUETOOTH_LE_DEVICE_CLASS)?;
             let mut factory: *mut c_void = ptr::null_mut();
             let hr = unsafe {
-                RoGetActivationFactory(
+                (api.ro_get_activation_factory)(
                     class_id.as_raw(),
                     &IID_IBLUETOOTH_LE_DEVICE_STATICS,
                     &mut factory,

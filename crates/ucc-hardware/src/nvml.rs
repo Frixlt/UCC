@@ -226,7 +226,9 @@ mod windows_cfgmgr32 {
         WindowsD3ColdProbe, WindowsGpuPowerEntry,
     };
     use crate::WinGuid;
+    use std::ffi::{c_char, c_void};
     use std::ptr;
+    use std::sync::OnceLock;
 
     type ConfigRet = u32;
     type DevInst = u32;
@@ -289,35 +291,141 @@ mod windows_cfgmgr32 {
         pid: 32,
     };
 
-    #[link(name = "cfgmgr32.dll", kind = "raw-dylib")]
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    #[link(name = "kernel32")]
     extern "system" {
-        fn CM_Get_Device_ID_List_SizeW(
-            pul_len: *mut u32,
-            psz_filter: *const u16,
-            ul_flags: u32,
-        ) -> ConfigRet;
-        fn CM_Get_Device_ID_ListW(
-            psz_filter: *const u16,
-            buffer: *mut u16,
-            buffer_len: u32,
-            ul_flags: u32,
-        ) -> ConfigRet;
-        fn CM_Locate_DevNodeW(
-            pdn_dev_inst: *mut DevInst,
-            p_device_id: *const u16,
-            ul_flags: u32,
-        ) -> ConfigRet;
-        fn CM_Get_DevNode_PropertyW(
-            dn_dev_inst: DevInst,
-            property_key: *const DevPropKey,
-            property_type: *mut DevPropType,
-            property_buffer: *mut u8,
-            property_buffer_size: *mut u32,
-            ul_flags: u32,
-        ) -> ConfigRet;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    struct LibraryGuard(*mut c_void);
+
+    impl LibraryGuard {
+        fn disarm(mut self) {
+            self.0 = ptr::null_mut();
+        }
+    }
+
+    impl Drop for LibraryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid HMODULE returned by `LoadLibraryExW`.
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    type FnCmGetDeviceIdListSizeW =
+        unsafe extern "system" fn(*mut u32, *const u16, u32) -> ConfigRet;
+    type FnCmGetDeviceIdListW =
+        unsafe extern "system" fn(*const u16, *mut u16, u32, u32) -> ConfigRet;
+    type FnCmLocateDevNodeW = unsafe extern "system" fn(*mut DevInst, *const u16, u32) -> ConfigRet;
+    type FnCmGetDevNodePropertyW = unsafe extern "system" fn(
+        DevInst,
+        *const DevPropKey,
+        *mut DevPropType,
+        *mut u8,
+        *mut u32,
+        u32,
+    ) -> ConfigRet;
+
+    /// Lazily loaded `cfgmgr32.dll` Configuration Manager function table.
+    ///
+    /// Loaded on demand from `System32` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) instead of
+    /// `raw-dylib` so binaries referencing `NvidiaPowerGuard` start cleanly across all
+    /// Windows targets without malformed PE import entries.
+    #[derive(Clone, Copy)]
+    struct CfgMgr32Api {
+        cm_get_device_id_list_size_w: FnCmGetDeviceIdListSizeW,
+        cm_get_device_id_list_w: FnCmGetDeviceIdListW,
+        cm_locate_dev_node_w: FnCmLocateDevNodeW,
+        cm_get_dev_node_property_w: FnCmGetDevNodePropertyW,
+    }
+
+    impl CfgMgr32Api {
+        fn load() -> Option<&'static Self> {
+            static API: OnceLock<Option<CfgMgr32Api>> = OnceLock::new();
+            API.get_or_init(|| {
+                // UTF-16 "cfgmgr32.dll\0"
+                const CFGMGR32_W: [u16; 13] = [
+                    b'c' as u16,
+                    b'f' as u16,
+                    b'g' as u16,
+                    b'm' as u16,
+                    b'g' as u16,
+                    b'r' as u16,
+                    b'3' as u16,
+                    b'2' as u16,
+                    b'.' as u16,
+                    b'd' as u16,
+                    b'l' as u16,
+                    b'l' as u16,
+                    0,
+                ];
+                // SAFETY: `CFGMGR32_W` is NUL-terminated UTF-16; `LibraryGuard` frees on symbol
+                // lookup failure and disarms on success so the module stays loaded for `'static`.
+                let hmod = unsafe {
+                    LoadLibraryExW(
+                        CFGMGR32_W.as_ptr(),
+                        ptr::null_mut(),
+                        LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
+                };
+                if hmod.is_null() {
+                    return None;
+                }
+                let guard = LibraryGuard(hmod);
+                let p_list_size =
+                    unsafe { GetProcAddress(hmod, c"CM_Get_Device_ID_List_SizeW".as_ptr()) };
+                let p_list = unsafe { GetProcAddress(hmod, c"CM_Get_Device_ID_ListW".as_ptr()) };
+                let p_locate = unsafe { GetProcAddress(hmod, c"CM_Locate_DevNodeW".as_ptr()) };
+                let p_prop = unsafe { GetProcAddress(hmod, c"CM_Get_DevNode_PropertyW".as_ptr()) };
+                if p_list_size.is_null()
+                    || p_list.is_null()
+                    || p_locate.is_null()
+                    || p_prop.is_null()
+                {
+                    return None;
+                }
+                // SAFETY: Non-null exports from `System32\cfgmgr32.dll` matching exact signatures.
+                let api = unsafe {
+                    Self {
+                        cm_get_device_id_list_size_w: std::mem::transmute::<
+                            *const c_void,
+                            FnCmGetDeviceIdListSizeW,
+                        >(p_list_size),
+                        cm_get_device_id_list_w: std::mem::transmute::<
+                            *const c_void,
+                            FnCmGetDeviceIdListW,
+                        >(p_list),
+                        cm_locate_dev_node_w: std::mem::transmute::<
+                            *const c_void,
+                            FnCmLocateDevNodeW,
+                        >(p_locate),
+                        cm_get_dev_node_property_w: std::mem::transmute::<
+                            *const c_void,
+                            FnCmGetDevNodePropertyW,
+                        >(p_prop),
+                    }
+                };
+                guard.disarm();
+                Some(api)
+            })
+            .as_ref()
+        }
     }
 
     fn get_devnode_property(
+        api: &CfgMgr32Api,
         dev_inst: DevInst,
         key: &DevPropKey,
         expected_type: DevPropType,
@@ -325,14 +433,21 @@ mod windows_cfgmgr32 {
         let mut prop_type: DevPropType = 0;
         let mut size: u32 = 0;
         let cr = unsafe {
-            CM_Get_DevNode_PropertyW(dev_inst, key, &mut prop_type, ptr::null_mut(), &mut size, 0)
+            (api.cm_get_dev_node_property_w)(
+                dev_inst,
+                key,
+                &mut prop_type,
+                ptr::null_mut(),
+                &mut size,
+                0,
+            )
         };
         if cr != CR_BUFFER_SMALL || size == 0 || size > 4096 {
             return None;
         }
         let mut buf = vec![0u8; size as usize];
         let cr = unsafe {
-            CM_Get_DevNode_PropertyW(
+            (api.cm_get_dev_node_property_w)(
                 dev_inst,
                 key,
                 &mut prop_type,
@@ -348,16 +463,16 @@ mod windows_cfgmgr32 {
         Some(buf)
     }
 
-    fn read_u32_prop(dev_inst: DevInst, key: &DevPropKey) -> Option<u32> {
-        let buf = get_devnode_property(dev_inst, key, DEVPROP_TYPE_UINT32)?;
+    fn read_u32_prop(api: &CfgMgr32Api, dev_inst: DevInst, key: &DevPropKey) -> Option<u32> {
+        let buf = get_devnode_property(api, dev_inst, key, DEVPROP_TYPE_UINT32)?;
         if buf.len() < 4 {
             return None;
         }
         Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
     }
 
-    fn read_string_prop(dev_inst: DevInst, key: &DevPropKey) -> Option<String> {
-        let buf = get_devnode_property(dev_inst, key, DEVPROP_TYPE_STRING)?;
+    fn read_string_prop(api: &CfgMgr32Api, dev_inst: DevInst, key: &DevPropKey) -> Option<String> {
+        let buf = get_devnode_property(api, dev_inst, key, DEVPROP_TYPE_STRING)?;
         let u16s: Vec<u16> = buf
             .as_chunks::<2>()
             .0
@@ -368,9 +483,9 @@ mod windows_cfgmgr32 {
         Some(String::from_utf16_lossy(&u16s))
     }
 
-    fn is_display_adapter(dev_inst: DevInst) -> bool {
+    fn is_display_adapter(api: &CfgMgr32Api, dev_inst: DevInst) -> bool {
         let Some(buf) =
-            get_devnode_property(dev_inst, &DEVPKEY_DEVICE_CLASS_GUID, DEVPROP_TYPE_GUID)
+            get_devnode_property(api, dev_inst, &DEVPKEY_DEVICE_CLASS_GUID, DEVPROP_TYPE_GUID)
         else {
             return false;
         };
@@ -396,16 +511,21 @@ mod windows_cfgmgr32 {
 
     impl WindowsD3ColdProbe for CfgMgr32PowerProbe {
         fn probe_nvidia_gpus(&self) -> Result<Vec<WindowsGpuPowerEntry>, NvmlError> {
+            let api = CfgMgr32Api::load().ok_or(NvmlError::GpuSuspended)?;
             let mut list_len: u32 = 0;
             let cr = unsafe {
-                CM_Get_Device_ID_List_SizeW(&mut list_len, ptr::null(), CM_GETIDLIST_FILTER_PRESENT)
+                (api.cm_get_device_id_list_size_w)(
+                    &mut list_len,
+                    ptr::null(),
+                    CM_GETIDLIST_FILTER_PRESENT,
+                )
             };
             if cr != CR_SUCCESS || list_len == 0 {
                 return Err(NvmlError::GpuSuspended);
             }
             let mut buf = vec![0u16; list_len as usize];
             let cr = unsafe {
-                CM_Get_Device_ID_ListW(
+                (api.cm_get_device_id_list_w)(
                     ptr::null(),
                     buf.as_mut_ptr(),
                     list_len,
@@ -432,14 +552,19 @@ mod windows_cfgmgr32 {
                     wide_z.push(0);
                     let mut dev_inst: DevInst = 0;
                     let locate_cr = unsafe {
-                        CM_Locate_DevNodeW(&mut dev_inst, wide_z.as_ptr(), CM_LOCATE_DEVNODE_NORMAL)
+                        (api.cm_locate_dev_node_w)(
+                            &mut dev_inst,
+                            wide_z.as_ptr(),
+                            CM_LOCATE_DEVNODE_NORMAL,
+                        )
                     };
                     if locate_cr != CR_SUCCESS {
                         // Fail-closed: cannot verify a present NVIDIA PCI node's D-state.
                         return Err(NvmlError::GpuSuspended);
                     }
-                    if is_display_adapter(dev_inst) {
+                    if is_display_adapter(api, dev_inst) {
                         let status = get_devnode_property(
+                            api,
                             dev_inst,
                             &DEVPKEY_DEVICE_POWER_DATA,
                             DEVPROP_TYPE_BINARY,
@@ -447,12 +572,12 @@ mod windows_cfgmgr32 {
                         .map(|raw| parse_cm_power_data(&raw))
                         .unwrap_or(GpuRuntimeStatus::Unknown);
                         let (bdf, status) = match (
-                            read_u32_prop(dev_inst, &DEVPKEY_DEVICE_BUS_NUMBER),
-                            read_u32_prop(dev_inst, &DEVPKEY_DEVICE_ADDRESS),
+                            read_u32_prop(api, dev_inst, &DEVPKEY_DEVICE_BUS_NUMBER),
+                            read_u32_prop(api, dev_inst, &DEVPKEY_DEVICE_ADDRESS),
                         ) {
                             (Some(bus), Some(addr)) => {
                                 let segment =
-                                    read_string_prop(dev_inst, &DEVPKEY_DEVICE_LOCATION_INFO)
+                                    read_string_prop(api, dev_inst, &DEVPKEY_DEVICE_LOCATION_INFO)
                                         .as_deref()
                                         .map(parse_pci_segment_from_location_info)
                                         .unwrap_or(0);
