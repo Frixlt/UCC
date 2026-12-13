@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/ucc-i18n", "crates/ucc-ui", "third_party/softbuffer"]
 members = [
     "crates/ucc-core",
     "crates/ucc-contracts",

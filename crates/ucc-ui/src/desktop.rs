@@ -1,0 +1,508 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::{
+    ipc::{self, Update, Work},
+    model::Vm,
+    settings::Preferences,
+    view::View,
+    Result, FRAME_MS,
+};
+use i_slint_backend_winit::{
+    winit::{
+        event::{ElementState, WindowEvent},
+        keyboard::{Key, ModifiersState, NamedKey},
+    },
+    Backend, EventResult, WinitWindowAccessor,
+};
+use slint::{ComponentHandle, Timer, TimerMode};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::mpsc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use ucc_i18n::Message;
+use ucc_ui::Shell;
+
+struct Desktop {
+    vm: RefCell<Vm>,
+    view: RefCell<View>,
+    weak: slint::Weak<Shell>,
+    sender: mpsc::SyncSender<Work>,
+    receiver: mpsc::Receiver<Update>,
+    poll: Timer,
+    wave: Timer,
+    focused: Cell<bool>,
+    covered: Cell<bool>,
+    mods: Cell<ModifiersState>,
+    refresh: Cell<bool>,
+    blur: Cell<Option<bool>>,
+    power_stale: Cell<bool>,
+}
+fn compositor() -> &'static str {
+    if cfg!(windows) {
+        return "DWM";
+    }
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if desktop.contains("gnome") || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        ""
+    } else if desktop.contains("hyprland") {
+        "Hyprland"
+    } else if desktop.contains("kde") || desktop.contains("plasma") {
+        "KWin"
+    } else {
+        ""
+    }
+}
+fn shortcut(mods: ModifiersState, key: &Key) -> Option<String> {
+    let mut pieces = vec![];
+    if mods.control_key() {
+        pieces.push("Ctrl")
+    }
+    if mods.alt_key() {
+        pieces.push("Alt")
+    }
+    if mods.shift_key() {
+        pieces.push("Shift")
+    }
+    if mods.super_key() {
+        pieces.push("Super")
+    }
+    let code = match key {
+        Key::Character(s) if s.as_str() == " " => "Space".to_string(),
+        Key::Character(s) => s.to_uppercase(),
+        Key::Named(NamedKey::Control | NamedKey::Alt | NamedKey::Super | NamedKey::Shift) => {
+            return None
+        }
+        Key::Named(k) => format!("{k:?}"),
+        _ => return None,
+    };
+    if pieces.is_empty()
+        && !code
+            .strip_prefix('F')
+            .is_some_and(|n| n.parse::<u8>().is_ok())
+    {
+        return None;
+    }
+    pieces.push(&code);
+    Some(pieces.join("+"))
+}
+impl Desktop {
+    fn visible(&self) -> bool {
+        self.focused.get() && !self.covered.get()
+    }
+    fn paint(&self, ui: &Shell) {
+        let vm = self.vm.borrow();
+        let mut view = self.view.borrow_mut();
+        if let Err(e) = view.update(ui, &vm) {
+            eprintln!("{e}");
+            return;
+        }
+        let glass = !ui.get_opaque();
+        if self.blur.get() != Some(glass) {
+            let applied = ui.window().with_winit_window(|win| {
+                win.set_transparent(glass);
+                win.set_blur(glass);
+                #[cfg(windows)]
+                if !ucc_ui::dwm::backdrop(win, glass) && glass {
+                    view.backend = "";
+                    let _ = view.update(ui, &vm);
+                }
+            });
+            self.blur.set(applied.map(|_| glass))
+        }
+    }
+    fn request(&self, full: bool, write: Option<ipc::Call>) {
+        let mut vm = self.vm.borrow_mut();
+        if vm.pending {
+            if full {
+                self.refresh.set(true)
+            }
+            if write.is_some() {
+                vm.message = Some(Message::Busy)
+            }
+            return;
+        }
+        if !self.visible() && write.is_none() {
+            self.refresh.set(true);
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let since = vm
+            .history
+            .back()
+            .and_then(|v| v["t"].as_i64())
+            .unwrap_or(now - 60000);
+        let work = Work {
+            light_mode: if vm.route == ipc::Route(4, 1) {
+                vm.selected.min(2)
+            } else {
+                0
+            },
+            route: vm.route,
+            full: full || !vm.online,
+            write,
+            since,
+            version: vm.draft.revision,
+        };
+        if self.sender.try_send(work).is_ok() {
+            vm.pending = true;
+            self.poll.stop();
+            self.refresh.set(false)
+        }
+    }
+    fn schedule(&self, ui: &Shell) {
+        let vm = self.vm.borrow();
+        if vm.poll(self.visible()).is_none() {
+            self.poll.stop()
+        } else if let Some(ms) = vm.poll(self.visible()).filter(|_| !self.poll.running()) {
+            let weak = ui.as_weak();
+            self.poll.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(ms),
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.invoke_action("poll".into())
+                    }
+                },
+            );
+        }
+        if self.power_stale.get() || !(vm.pref.animate(vm.power, self.visible()) && ui.get_hero()) {
+            self.wave.stop()
+        } else if !self.wave.running() {
+            let weak = self.weak.clone();
+            self.wave.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(FRAME_MS),
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        crate::advance(&ui);
+                    }
+                },
+            );
+        }
+    }
+    fn on_event(&self, ui: &Shell, event: &WindowEvent) -> EventResult {
+        match event {
+            WindowEvent::Focused(on) => {
+                self.power_stale.set(true);
+                self.focused.set(*on);
+                self.mods.set(ModifiersState::empty());
+                if *on {
+                    self.request(true, None)
+                } else {
+                    self.poll.stop();
+                    self.wave.stop()
+                }
+            }
+            WindowEvent::Occluded(on) => {
+                self.power_stale.set(true);
+                self.covered.set(*on);
+                if *on {
+                    self.poll.stop();
+                    self.wave.stop()
+                } else {
+                    self.request(true, None)
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if self.blur.get().is_none() {
+                    self.paint(ui)
+                }
+                self.schedule(ui);
+            }
+            WindowEvent::ModifiersChanged(m) => self.mods.set(m.state()),
+            WindowEvent::KeyboardInput { event: key, .. }
+                if key.state == ElementState::Pressed && !key.repeat =>
+            {
+                let mut vm = self.vm.borrow_mut();
+                if key.logical_key == Key::Named(NamedKey::Escape)
+                    && (vm.recorder || vm.search.is_some() || vm.confirmation.is_some())
+                {
+                    let action = if vm.search.is_some() {
+                        "search"
+                    } else if vm.recorder {
+                        "record"
+                    } else {
+                        "cancel"
+                    };
+                    drop(vm);
+                    ui.invoke_action(action.into());
+                    return EventResult::PreventDefault;
+                }
+                use i_slint_backend_winit::winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+                let logical = key.key_without_modifiers();
+                if let Some(s) = shortcut(self.mods.get(), &logical) {
+                    if vm.recorder {
+                        vm.pref.shortcut = s;
+                        vm.recorder = false;
+                        let _ = vm.pref.save();
+                        drop(vm);
+                        self.paint(ui);
+                        return EventResult::PreventDefault;
+                    }
+                    let physical = matches!(
+                        key.physical_key,
+                        i_slint_backend_winit::winit::keyboard::PhysicalKey::Code(
+                            i_slint_backend_winit::winit::keyboard::KeyCode::Space
+                        )
+                    );
+                    if s == vm.pref.shortcut
+                        || physical
+                            && vm.pref.shortcut == "Ctrl+Space"
+                            && self.mods.get() == ModifiersState::CONTROL
+                    {
+                        drop(vm);
+                        ui.invoke_action("search".into());
+                        return EventResult::PreventDefault;
+                    }
+                }
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    }
+    fn act(&self, ui: &Shell, cmd: &str) {
+        if cmd == "source-changed" {
+            self.wave.stop();
+            self.power_stale.set(true);
+            self.request(true, None);
+            return;
+        }
+        if cmd == "poll" {
+            self.request(false, None);
+            return;
+        }
+        let mut vm = self.vm.borrow_mut();
+        let old = vm.route;
+        let search = vm.search.is_some();
+        let write = vm.command(cmd);
+        if cmd == "steam" {
+            ui.invoke_copy_steam();
+            vm.message = Some(Message::Done)
+        }
+        let navigate = old != vm.route
+            || search != vm.search.is_some()
+            || cmd == "language"
+            || cmd == "about"
+            || cmd == "back";
+        if matches!(
+            cmd.split(':').next(),
+            Some(
+                "nav"
+                    | "home"
+                    | "theme"
+                    | "theme-toggle"
+                    | "side"
+                    | "window"
+                    | "linked-side"
+                    | "density"
+                    | "tint"
+                    | "blur"
+                    | "motion"
+                    | "motion-battery"
+                    | "lang"
+                    | "opaque"
+                    | "layout"
+                    | "fast"
+                    | "interval"
+                    | "import-qt"
+                    | "default-key"
+                    | "home-toggle"
+                    | "home-move"
+                    | "pin"
+            )
+        ) && vm.pref.save().is_err()
+        {
+            vm.message = Some(Message::Failed)
+        }
+        let open = vm.search.is_some();
+        drop(vm);
+        if write.is_some() || cmd == "refresh" || navigate && !open {
+            self.request(true, write)
+        }
+        self.paint(ui);
+        if navigate {
+            ui.invoke_top();
+            if open {
+                ui.invoke_clear_search();
+                ui.invoke_focus_search()
+            }
+        }
+        self.poll.stop();
+        self.schedule(ui);
+    }
+}
+pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()> {
+    let preferences = if mock {
+        Preferences::default()
+    } else {
+        Preferences::load()
+    };
+    let glass = !compositor().is_empty() && !preferences.opaque && preferences.theme < 2;
+    let backend = Backend::builder()
+        .with_renderer_name("software")
+        .with_window_attributes_hook(move |a| {
+            a.with_decorations(true)
+                .with_transparent(glass)
+                .with_blur(glass)
+        })
+        .build()?;
+    slint::platform::set_platform(Box::new(backend))?;
+    let ui = Shell::new()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (updates, receiver) = mpsc::channel();
+    let wake = ui.as_weak();
+    std::thread::Builder::new()
+        .name("ucc-ipc".into())
+        .spawn(move || {
+            while let Ok(work) = rx.recv() {
+                let mut result = ipc::collect(&mut live, work);
+                if !result.connected {
+                    result
+                        .data
+                        .insert("fallback", serde_json::json!(live.backup_power()));
+                }
+                if updates.send(result).is_err()
+                    || wake
+                        .upgrade_in_event_loop(|ui| ui.invoke_received())
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+    let controller = Rc::new(Desktop {
+        vm: RefCell::new(Vm::new(preferences)),
+        view: RefCell::new(View::new(compositor())?),
+        weak: ui.as_weak(),
+        sender: tx,
+        receiver,
+        poll: Timer::default(),
+        wave: Timer::default(),
+        focused: Cell::new(true),
+        covered: Cell::new(false),
+        mods: Cell::default(),
+        refresh: Cell::default(),
+        blur: Cell::default(),
+        power_stale: Cell::default(),
+    });
+    let c = controller.clone();
+    ui.on_received(move || {
+        let Some(ui) = c.weak.upgrade() else { return };
+        if let Ok(result) = c.receiver.try_recv() {
+            let mut vm = c.vm.borrow_mut();
+            let redraw = vm.online != result.connected
+                || result.result.is_some()
+                || result.failed.iter().any(|k| vm.data.contains_key(k))
+                || result.data.iter().any(|(key, value)| {
+                    if *key == "GetMonitorDataSince" {
+                        value
+                            .as_array()
+                            .and_then(|a| a.last())
+                            .and_then(|row| row["t"].as_i64())
+                            > vm.history.back().and_then(|row| row["t"].as_i64())
+                    } else {
+                        vm.data.get(key) != Some(value)
+                    }
+                });
+            let prev = vm.power;
+            vm.apply(result);
+            if !c.refresh.get() {
+                c.power_stale.set(false);
+            }
+            let redraw = redraw || prev != vm.power;
+            drop(vm);
+            if c.visible() {
+                if redraw && c.vm.borrow().search.is_none() {
+                    c.paint(&ui)
+                }
+                if c.refresh.get() {
+                    c.request(true, None)
+                }
+                c.schedule(&ui);
+            }
+        }
+    });
+    let c = controller.clone();
+    ui.on_edit(move |k, s| {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let mut vm = c.vm.borrow_mut();
+        vm.edit(&k, s.to_string());
+        ui.set_dirty(!vm.draft.dirty.is_empty());
+        drop(vm);
+        if k == "search" {
+            c.paint(&ui);
+            ui.invoke_top()
+        } else if matches!(k.as_str(), "profile-search" | "lang-filter" | "rgb-hex") {
+            c.paint(&ui);
+        }
+    });
+    let c = controller.clone();
+    ui.on_plot(move |x, y| {
+        let mut v = c.vm.borrow_mut();
+        let temp = 20. + 80. * x;
+        if let Some((idx, _)) = v
+            .points()
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, p)| ((p.0 as f32 - temp).abs() * 100.) as i32)
+        {
+            let level = (y.clamp(0., 1.) * if v.channel == 3 { 3. } else { 100. }).round() as u8;
+            v.set_point(idx, level);
+        }
+        drop(v);
+        if let Some(ui) = c.weak.upgrade() {
+            c.paint(&ui)
+        }
+    });
+    let c = controller.clone();
+    ui.on_action(move |a| {
+        if let Some(ui) = c.weak.upgrade() {
+            c.act(&ui, &a)
+        }
+    });
+    controller.paint(&ui);
+    ui.show()?;
+    controller.blur.set(None);
+    controller.paint(&ui);
+    let c = controller.clone();
+    ui.window().on_winit_window_event(move |_, e| {
+        c.weak
+            .upgrade()
+            .map(|ui| c.on_event(&ui, e))
+            .unwrap_or(EventResult::Propagate)
+    });
+    #[cfg(target_os = "linux")]
+    if !mock {
+        ipc::watch_power(ui.as_weak());
+    }
+    controller.request(true, None);
+    slint::run_event_loop()?;
+    Ok(())
+}
+#[test]
+fn shortcut_capture() {
+    let ctrl = ModifiersState::CONTROL;
+    assert_eq!(
+        shortcut(ctrl, &Key::Character("k".into())).as_deref(),
+        Some("Ctrl+K")
+    );
+    assert_eq!(
+        shortcut(ctrl, &Key::Named(NamedKey::Space)).as_deref(),
+        Some("Ctrl+Space")
+    );
+    assert_eq!(
+        shortcut(ctrl | ModifiersState::SHIFT, &Key::Character("p".into())).as_deref(),
+        Some("Ctrl+Shift+P")
+    );
+    assert!(shortcut(ModifiersState::empty(), &Key::Character("f".into())).is_none());
+    assert_eq!(
+        shortcut(ModifiersState::empty(), &Key::Named(NamedKey::F3)).as_deref(),
+        Some("F3")
+    );
+}

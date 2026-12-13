@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Client-side strings. A language belongs to a view, never to the process or IPC.
+#![forbid(unsafe_code)]
+
+use icu_locale_core::locale;
+use icu_plurals::PluralRules;
+pub use icu_plurals::{PluralCategory, PluralOperands};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    En,
+    Ru,
+}
+
+impl Language {
+    pub fn from_tag(tag: &str) -> Self {
+        match tag.split(['-', '_', '.']).next() {
+            Some(s) if s.eq_ignore_ascii_case("ru") => Self::Ru,
+            _ => Self::En,
+        }
+    }
+
+    /// ICU4X uses compiled CLDR data. Decimal strings retain visible zeros.
+    pub fn cardinal(self, count: impl Into<PluralOperands>) -> PluralCategory {
+        let locale = match self {
+            Self::Ru => locale!("ru"),
+            Self::En => locale!("en"),
+        };
+        PluralRules::try_new_cardinal(locale.into())
+            .map(|r| r.category_for(count))
+            .unwrap_or(PluralCategory::Other)
+    }
+}
+
+// Both columns are required for every key. Callers never index a translated array.
+macro_rules! catalog {
+    ($($key:ident: $en:literal, $ru:literal;)+) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum Message { $($key,)+ }
+        impl Language {
+            pub const fn text(self, key: Message) -> &'static str {
+                match (self, key) {
+                    $((Self::En, Message::$key) => $en,
+                      (Self::Ru, Message::$key) => $ru,)+
+                }
+            }
+        }
+        #[cfg(test)]
+        const KEYS: &[Message] = &[$(Message::$key,)+];
+    }
+}
+
+catalog! {
+    General: "General", "Общие";
+    Experimental: "Experimental", "Экспериментальные";
+    Summary: "Summary (A)", "Сводка (А)";
+    Center: "Control center (C)", "Модульный центр (В)";
+    ControlCenterTitle: "Control Center", "Центр управления";
+    Start: "Overview layout", "Вид обзора";
+    Search: "Search", "Поиск";
+    SearchHint: "Setting, page or profile", "Настройка, раздел или профиль";
+    Shortcut: "Search shortcut", "Сочетание для поиска";
+    Press: "Press a shortcut", "Нажмите сочетание";
+    ResetShortcut: "Reset to Ctrl+Space", "Сбросить на Ctrl+Space";
+    Lang: "Interface language", "Язык интерфейса";
+    FindLang: "Find a language", "Найти язык";
+    LangNotFound: "No matching languages", "Язык не найден";
+    Connected: "Connected", "Подключён";
+    Refresh: "Refresh", "Обновить";
+    Active: "Active profile", "Активный профиль";
+    ActiveWord: "Active", "Активен";
+    Monitor: "Monitor", "Монитор";
+    Interval: "Update interval", "Интервал";
+    RefreshRate: "Refresh", "Обновление";
+    Pause: "Pause", "Пауза";
+    Resume: "Resume", "Продолжить";
+    LiveState: "● Live", "● Live";
+    PausedState: "Paused", "Пауза";
+    Fast: "250 ms when focused", "250 мс в фокусе";
+    History: "History", "История";
+    Thermals: "Temperature · °C", "Температура · °C";
+    SplitView: "Split", "Раздельно";
+    UnifiedView: "Unified", "Единый";
+    ThreadsView: "CPU threads", "Потоки CPU";
+    MetricsTitle: "Metrics", "Метрики";
+    LogicalCpus: "Logical CPUs", "Логические CPU";
+    NoneSel: "None", "Снять";
+    MinShort: "m", " мин";
+    SecShort: "s", " с";
+    Asleep: "Asleep", "Спит";
+    Charging: "Charging", "Заряжается";
+    Discharging: "Discharging", "Разряжается";
+    FullCharge: "Full", "Заряжен";
+    LimitWord: "Limit", "Лимит";
+    EditDashboard: "Edit dashboard", "Настроить главную";
+    Configure: "Configure", "Настроить";
+    ChargeLimit: "Charge limit", "Лимит заряда";
+    FanBoost: "Fan boost", "Ускорение вентиляторов";
+    Lighting: "Lighting", "Подсветка";
+    ProfileModule: "Profile", "Профиль";
+    SensorsModule: "Sensors", "Датчики";
+    ShowAllModules: "Show all modules", "Показать все модули";
+    ProfilesTab: "Catalog", "Каталог";
+    NewProfile: "New profile", "Новый профиль";
+    SearchProfiles: "Search profiles", "Поиск профилей";
+    AllProfiles: "All profiles", "Все профили";
+    Builtin: "Built-in", "Встроенный";
+    Custom: "Custom", "Пользовательский";
+    BuiltinNote: "Choose + New profile to create an editable copy based on this preset.", "Для правок нажмите «+ Новый профиль» и выберите этот профиль за основу.";
+    Pin: "Pin", "Закрепить";
+    Unpin: "Unpin", "Открепить";
+    Rename: "Rename", "Переименовать";
+    Delete: "Delete", "Удалить";
+    Cores: "CPU cores", "Ядра CPU";
+    PrivateL2: "P-cores · Private L2", "P-cores · Отдельный L2";
+    SharedL2: "E-cores · Shared L2 per four cores", "E-cores · Общий L2 на четыре ядра";
+    ClearAll: "Clear all", "Снять все";
+    SelectAll: "Select all", "Выбрать все";
+    ProfileName: "Profile name", "Имя профиля";
+    CloneProfile: "Duplicate", "Создать копию";
+    Use: "Activate", "Активировать";
+    Save: "Save", "Сохранить";
+    Discard: "Discard", "Сбросить";
+    Pending: "Unsaved changes", "Есть изменения";
+    Import: "Import", "Импорт";
+    Export: "Export", "Экспорт";
+    Path: "File path", "Путь к файлу";
+    Screenshot: "Display brightness", "Яркость экрана";
+    KeysLevel: "Keyboard brightness", "Яркость клавиатуры";
+    SetKbOnActivate: "Keyboard brightness on activation", "Яркость клавиатуры при активации";
+    AutoWc: "Automatic water cooling", "Автоуправление СВО";
+    ParamsTab: "Settings", "Параметры";
+    PowerCpuTab: "CPU, PCIe & devices", "CPU, PCIe и устройства";
+    LevelMode: "Mode", "Уровень";
+    Manage: "Manage", "Управление";
+    Toggle: "Toggle", "Переключить";
+    All: "All", "Все";
+    Group: "Group", "Группа";
+    Empty: "No data", "Нет данных";
+    NoResults: "No matches", "Ничего не найдено";
+    Unsupported: "Unsupported", "Недоступно";
+    Coming: "Coming in v2.0", "Ожидается в v2.0";
+    ComingHint: "This version of uccd does not support this module.", "В этой версии uccd нет поддержки модуля.";
+    Advertised: "Advertised · read only", "Заявлено · только чтение";
+    Fans: "Fans", "Вентиляторы";
+    Cooler: "Liquid cooling", "СВО";
+    CoolerShort: "Water", "СВО";
+    Pump: "Pump", "Помпа";
+    Curves: "Cooling profiles", "Профили охлаждения";
+    PresetNames: "Presets", "Профили";
+    AssignedTo: "Assigned to profiles", "Назначено профилям";
+    AssignedHint: "Choose this preset in a custom profile.", "Назначьте набор в параметрах пользовательского профиля.";
+    Assigned: "Assigned", "Назначен";
+    Temporary: "Apply temporarily", "Применить временно";
+    TemporarySuffix: "temporary", "временно";
+    Reset: "Revert", "Вернуть";
+    Safety: "Thermal protection", "Защита от перегрева";
+    AirRange: "Air fans · 0 or 25–100%", "Воздушные вентиляторы · 0 или 25–100%";
+    WaterRange: "Liquid fan · 0–100%", "Вентилятор СВО · 0–100%";
+    WaterBle: "Water · BLE", "СВО · BLE";
+    AutoByCurves: "Auto · curves", "Авто по кривым";
+    ManualMode: "Manual", "Вручную";
+    PumpCurveNote: "Drag thresholds horizontally or use step buttons. Pump is off below the first threshold.", "Сдвигайте пороги или используйте кнопки. Ниже первого порога помпа выключена.";
+    WaterFanCurve: "Water fan curve", "Кривая вентилятора СВО";
+    EditCurve: "Edit curve", "Открыть редактор";
+    PowerTab: "Battery & sleep", "Батарея и сон";
+    Processes: "Devices & processes", "Устройства и процессы";
+    Leases: "Active leases", "Активные аренды";
+    BatteryAndCharge: "Battery and charging", "Батарея и зарядка";
+    SleepAndWake: "Sleep and wake", "Сон и пробуждение";
+    ActiveProfilePolicy: "Active profile policy", "Политика активного профиля";
+    CpuPcieMatrix: "CPU / PCIe policy by power source", "Политика CPU / PCIe по источнику питания";
+    PowerPolicyEnabled: "Device power policy control", "Управление политикой питания устройств";
+    ChargingProfile: "Charging profile", "Профиль зарядки";
+    ChargingPriority: "Charging priority", "Приоритет зарядки";
+    ChargeFrom: "Start charging", "Начало зарядки";
+    ChargeTo: "Stop charging", "Предел зарядки";
+    Mode: "Power mode", "Режим питания";
+    Scan: "Rescan", "Пересканировать";
+    NvidiaProcesses: "NVIDIA processes", "Процессы NVIDIA";
+    Terminate: "Terminate", "Завершить";
+    Copy: "Copy", "Скопировать";
+    NoProcesses: "No active processes on NVIDIA dGPU", "Активных процессов на NVIDIA dGPU нет";
+    DevicesList: "Power-managed devices", "Устройства с управлением питанием";
+    Keyboard: "Keyboard", "Клавиатура";
+    Bar: "Lightbar", "Световая панель";
+    Logo: "Logo", "Логотип";
+    Layout: "Layout", "Раскладка";
+    DetectLayout: "Detect layout", "Определить раскладку";
+    Brightness: "Brightness", "Яркость";
+    Color: "Color · #RRGGBB", "Цвет · #RRGGBB";
+    Backlight: "Backlight", "Подсветка";
+    Effect: "Effect", "Эффект";
+    Speed: "Speed", "Скорость";
+    Selected: "Selected", "Выбрано";
+    Clear: "Clear", "Очистить";
+    About: "About UCC", "О UCC";
+    AboutFull: "About UCC and licenses", "О UCC и лицензии";
+    Health: "Diagnostics", "Диагностика";
+    Messages: "Notifications", "Уведомления";
+    NoEvents: "No new notifications", "Новых событий нет";
+    NoEventsHint: "Temperature, connection and driver alerts will appear here.", "Здесь появятся предупреждения о температуре, подключении и состоянии драйвера.";
+    Plugins: "Plugins", "Плагины";
+    Input: "Input", "Ввод";
+    Automation: "Automation", "Автоматизация";
+    Apply: "Apply", "Применить";
+    Back: "Back", "Назад";
+    Invalid: "Check the values and limits", "Проверьте значения и ограничения";
+    Busy: "Request pending", "Запрос выполняется";
+    Failed: "Request failed", "Ошибка запроса";
+    Done: "Completed", "Готово";
+    Protect: "Save or discard changes first", "Сначала сохраните или сбросьте изменения";
+    Defaults: "Platform defaults", "От платформы";
+    AutoProfile: "Auto switching", "Автоактивация";
+    OnSourceChange: "On source change", "При смене источника";
+    CompareAssigned: "Compare assigned profiles", "Сравнение назначенных профилей";
+    FollowPower: "Follow power", "По питанию";
+    FollowAc: "Follow AC", "Как AC";
+    DefaultOpt: "Default", "По умолчанию";
+    Now: "Now", "Сейчас";
+    Select: "Select", "Выбрать";
+    Manual: "Manual", "Вручную";
+    Source: "Power source", "Источник питания";
+    CoolingPreset: "Cooling profile", "Профиль охлаждения";
+    Screen: "Display", "Экран";
+    Hotkey: "Hardware hotkey", "Аппаратная клавиша";
+    HotkeysCard: "Hardware hotkeys (WMI)", "Аппаратные клавиши (WMI)";
+    Details: "Details", "Подробности";
+    Ranges: "Limits in watts", "Лимиты в ваттах";
+    Choose: "Choose profile", "Выберите профиль";
+    ProcessHint: "Process control is unavailable in this IPC version", "Управление процессами недоступно в этой версии IPC";
+    Wake: "Wake by lid or internal keyboard only", "Пробуждение только крышкой или встроенной клавиатурой";
+    Close: "Close", "Закрыть";
+    Overview: "Overview", "Обзор";
+    Profiles: "Profiles", "Профили";
+    Cooling: "Cooling", "Охлаждение";
+    Power: "Power & devices", "Питание";
+    Devices: "Peripherals", "Периферия";
+    Extensions: "Extensions", "Расширения";
+    Settings: "UCC settings", "Настройки UCC";
+    Diagnostics: "Diagnostics", "Диагностика";
+    Offline: "Offline", "Нет связи";
+    Appearance: "Appearance", "Внешний вид";
+    InterfaceTitle: "Interface", "Интерфейс";
+    OpacityDensity: "Opacity and card density", "Прозрачность и плотность карточек";
+    SearchUcc: "Search UCC", "Поиск по UCC";
+    LayoutTitle: "Layout", "Макет";
+    Navigation: "Navigation style", "Стиль навигации";
+    Full: "Full sidebar (A)", "Полная панель (А)";
+    Rail: "Compact rail (B)", "Компактный Rail (Б)";
+    Theme: "Theme", "Тема";
+    Dark: "Dark", "Тёмная";
+    Light: "Light", "Светлая";
+    HcDark: "HC Dark", "HC тёмная";
+    HcLight: "HC Light", "HC светлая";
+    Window: "Window opacity", "Непрозрачность окна";
+    Sidebar: "Sidebar opacity", "Непрозрачность панели";
+    LinkToWindow: "Link to window (−10%)", "Связать с окном (−10%)";
+    CardDensity: "Card density", "Плотность карточек";
+    SurfaceTint: "Surface tint", "Оттенок";
+    TintNeutral: "Neutral", "Нейтральный";
+    TintTheme: "Theme", "Тема";
+    TintAccent: "Accent", "Акцент";
+    BlurMode: "Compositor blur", "Размытие композитора";
+    GlassTitle: "Window · sidebar · cards", "Окно · меню · карточки";
+    Motion: "Animations", "Анимации";
+    MotionOff: "Off", "Отключены";
+    MotionEconomy: "Economy", "Экономичные";
+    MotionFull: "Full", "Полные";
+    MotionBatterySave: "Reduce motion on battery", "Экономить заряд на батарее";
+    MotionBatteryHint: "Wave and heavy visual animations pause on battery unless disabled above.", "Движение нитей и фоновые эффекты останавливаются от батареи, если не отключить опцию.";
+    Automatic: "Auto", "Авто";
+    Auto: "Auto · off on battery", "Авто · выкл. от батареи";
+    On: "On", "Вкл";
+    Off: "Off", "Выкл";
+    Opaque: "Opaque fallback", "Непрозрачный режим";
+    ForceOpaque: "Force opaque", "Отключить прозрачность";
+    Compositor: "System compositor", "Системный композитор";
+    Battery: "Battery", "Батарея";
+    Unknown: "Power unknown", "Питание неизвестно";
+    Paused: "Motion off", "Анимации выкл.";
+    Running: "Motion on", "Анимации вкл.";
+    Sample: "Profile preview", "Пример профиля";
+    Quiet: "Quiet", "Тихий";
+    Turbo: "Turbo", "Турбо";
+    HardwareDetails: "Hardware details", "Сведения об оборудовании";
+    DaemonDriver: "Daemon & kernel driver", "Служба uccd и драйвер";
+    DriverWord: "Driver", "Драйвер";
+    StatusWord: "Status", "Состояние";
+    AvailableWord: "Available", "Доступен";
+    ModelWord: "Board / model", "Плата / модель";
+    LifecycleWord: "Lifecycle", "Жизненный цикл";
+    ContractWord: "Contract", "Контракт IPC";
+    ServiceVersion: "uccd version", "Версия uccd";
+    LicensesTab: "Licenses", "Лицензии";
+    PackagesTab: "Packages", "Пакеты";
+    CreditsTab: "Credits", "Авторы";
+    PagesGroup: "Pages", "Разделы";
+    SettingsGroup: "Settings", "Настройки";
+    ResultsCount: "Results", "Найдено";
+    UccControl: "Managed by UCC", "Управление UCC";
+    NoWarranty: "This program comes with ABSOLUTELY NO WARRANTY under GNU GPL v3+.", "Программа поставляется без каких-либо гарантий (GNU GPL v3+).";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PluralCategory::*;
+
+    #[test]
+    fn catalogs_and_fallback() {
+        for &key in KEYS {
+            for lang in [Language::En, Language::Ru] {
+                assert!(!lang.text(key).trim().is_empty());
+            }
+        }
+        for tag in ["ru", "RU-ru", "ru_RU.UTF-8"] {
+            assert_eq!(Language::from_tag(tag), Language::Ru);
+        }
+        for tag in ["en", "en-US", "unknown", "rust", ""] {
+            assert_eq!(Language::from_tag(tag), Language::En);
+        }
+    }
+
+    #[test]
+    fn cldr_cardinals() -> Result<(), Box<dyn std::error::Error>> {
+        for (n, expected) in [
+            (0, Many),
+            (1, One),
+            (2, Few),
+            (4, Few),
+            (5, Many),
+            (11, Many),
+            (12, Many),
+            (14, Many),
+            (21, One),
+            (22, Few),
+            (101, One),
+            (111, Many),
+            (-23, Few),
+        ] {
+            assert_eq!(Language::Ru.cardinal(n), expected, "{n}");
+            assert_eq!(Language::En.cardinal(n), if n == 1 { One } else { Other });
+        }
+        for n in ["1.0", "1.5", "2.00"] {
+            for lang in [Language::Ru, Language::En] {
+                assert_eq!(lang.cardinal(&n.parse::<fixed_decimal::Decimal>()?), Other);
+            }
+        }
+        Ok(())
+    }
+}

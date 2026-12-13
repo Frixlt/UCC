@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import {
+    Choice,
+    DevicePolicyRow,
+    Icon,
+    Icons,
+    Labels,
+    LeaseRowData,
+    PolicyTripleRow,
+    ProcessRowData,
+    Style,
+} from "../theme.slint";
+import {
+    ActionButton,
+    Badge,
+    Card,
+    DropdownPicker,
+    SegmentedControl,
+    ToggleSwitch,
+} from "../widgets.slint";
+
+export component PowerPage inherits VerticalLayout {
+    in property <Labels> t;
+    in property <int> tab;
+    in property <bool> online;
+    in property <bool> dirty;
+
+    // Tab 0: Power policies & battery
+    in property <[Choice]> mode-choices;
+    in property <string> source-summary;
+    in property <string> battery-pct;
+    in property <string> battery-state;
+    in property <[Choice]> charge-from-choices;
+    in property <[Choice]> charge-to-choices;
+    in property <[Choice]> charging-profile-choices;
+    in property <[Choice]> charging-priority-choices;
+    in property <bool> policy-enabled;
+    in property <bool> wake-only-lid-kb;
+    in property <string> active-profile-name;
+    in property <string> active-power-col;
+    in property <[PolicyTripleRow]> cpu-policy-rows;
+
+    // Tab 1: Devices & processes
+    in property <bool> session-available;
+    in property <[ProcessRowData]> processes;
+    in property <string> confirm-stop-label;
+    in property <[DevicePolicyRow]> device-rows;
+
+    // Tab 2: Leases
+    in property <[LeaseRowData]> leases;
+
+    callback action(string);
+
+    spacing: 14px;
+
+    // Tab 0: Policies & battery
+    if root.tab == 0: VerticalLayout {
+        spacing: 14px;
+
+        // Power mode override strip
+        Card {
+            dense: true;
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 10px;
+                Text { text: root.t.power-mode; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                SegmentedControl {
+                    compact: true;
+                    items: root.mode-choices;
+                    selected(id) => { root.action(id); }
+                }
+            }
+        }
+
+        // 2-column grid: Battery & Charging | Sleep & Wake
+        HorizontalLayout {
+            spacing: 14px;
+
+            Card {
+                horizontal-stretch: 1;
+                dense: true;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    Text { text: root.t.battery-and-charge; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: root.t.source; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                        Icon { d: Icons.battery; size: 16px; tint: Style.p.warn; }
+                        Text { text: root.source-summary + " · " + root.battery-pct; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; }
+                    }
+
+                    if root.battery-state != "": HorizontalLayout {
+                        Text { text: root.t.status-word; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; }
+                        Text { text: root.battery-state; font-size: 13px; color: Style.p.ink; }
+                    }
+
+                    if root.charge-to-choices.length > 0: VerticalLayout {
+                        spacing: 6px;
+                        Text { text: root.t.charge-to; font-size: 13px; color: Style.p.sub; }
+                        SegmentedControl {
+                            compact: true;
+                            items: root.charge-to-choices;
+                            selected(id) => { root.action(id); }
+                        }
+                    }
+
+                    if root.charge-from-choices.length > 0: VerticalLayout {
+                        spacing: 6px;
+                        Text { text: root.t.charge-from; font-size: 13px; color: Style.p.sub; }
+                        SegmentedControl {
+                            compact: true;
+                            items: root.charge-from-choices;
+                            selected(id) => { root.action(id); }
+                        }
+                    }
+
+                    if root.charging-profile-choices.length > 0: VerticalLayout {
+                        spacing: 6px;
+                        Text { text: root.t.charging-profile; font-size: 13px; color: Style.p.sub; }
+                        SegmentedControl {
+                            compact: true;
+                            items: root.charging-profile-choices;
+                            selected(id) => { root.action(id); }
+                        }
+                    }
+
+                    if root.charging-priority-choices.length > 0: VerticalLayout {
+                        spacing: 6px;
+                        Text { text: root.t.charging-priority; font-size: 13px; color: Style.p.sub; }
+                        SegmentedControl {
+                            compact: true;
+                            items: root.charging-priority-choices;
+                            selected(id) => { root.action(id); }
+                        }
+                    }
+                }
+            }
+
+            Card {
+                horizontal-stretch: 1;
+                dense: true;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    Text { text: root.t.sleep-and-wake; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+
+                    HorizontalLayout {
+                        Text { text: root.t.power-policy-enabled; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; }
+                        ToggleSwitch {
+                            checked: root.policy-enabled;
+                            disabled: !root.online;
+                            on-text: root.t.on;
+                            off-text: root.t.off;
+                            toggled => { root.action("enabled"); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        Text { text: root.t.wake-lid-kb; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; }
+                        ToggleSwitch {
+                            checked: root.wake-only-lid-kb;
+                            disabled: !root.online;
+                            on-text: root.t.on;
+                            off-text: root.t.off;
+                            toggled => { root.action("wake"); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Style.p.line; }
+
+                    Text { text: root.t.active-profile-policy; font-size: 13px; font-weight: 600; color: Style.p.ink; }
+                    HorizontalLayout {
+                        Text { text: root.active-profile-name; font-size: 14px; font-weight: 600; color: Style.p.accent; horizontal-stretch: 1; vertical-alignment: center; }
+                        ActionButton {
+                            text: "CPU / PCIe";
+                            compact: true;
+                            icon-right: true;
+                            icon-d: Icons.arrow;
+                            clicked => { root.action("jump:1:0"); }
+                        }
+                    }
+
+                    if root.dirty: HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        ActionButton { text: root.t.discard; compact: true; clicked => { root.action("discard"); } }
+                        ActionButton { text: root.t.apply; primary: true; compact: true; disabled: !root.online; clicked => { root.action("save-policy"); } }
+                    }
+                }
+            }
+        }
+
+        // Source-based CPU / PCIe policy table
+        if root.cpu-policy-rows.length > 0: Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                HorizontalLayout {
+                    Text { text: root.t.cpu-pcie-matrix; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                    ActionButton { text: root.t.discard; compact: true; disabled: !root.dirty; clicked => { root.action("discard"); } }
+                    ActionButton { text: root.t.save; primary: true; compact: true; disabled: !root.dirty || !root.online; clicked => { root.action("save-policy"); } }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: ""; width: 130px; }
+                    Text { text: "AC"; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: root.active-power-col == "ac" ? Style.p.accent : Style.p.sub; }
+                    Text { text: "Type-C"; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: root.active-power-col == "type_c" ? Style.p.accent : Style.p.sub; }
+                    Text { text: root.t.battery-word; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: root.active-power-col == "bat" ? Style.p.accent : Style.p.sub; }
+                }
+                Rectangle { height: 1px; background: Style.p.line; }
+                for r in root.cpu-policy-rows: HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: r.label; width: 130px; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; }
+                    DropdownPicker { horizontal-stretch: 1; compact: true; value: r.val-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } }
+                    DropdownPicker { horizontal-stretch: 1; compact: true; value: r.val-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } }
+                    DropdownPicker { horizontal-stretch: 1; compact: true; value: r.val-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } }
+                }
+            }
+        }
+    }
+
+    // Tab 1: Devices & NVIDIA Processes
+    if root.tab == 1: VerticalLayout {
+        spacing: 14px;
+
+        Card {
+            dense: true;
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 10px;
+                Text { text: "Steam Launch Options · __NV_PRIME_RENDER_OFFLOAD=1 %command%"; font-size: 13px; color: Style.p.sub; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                ActionButton { text: root.t.copy-word; compact: true; clicked => { root.action("steam"); } }
+                ActionButton { text: root.t.rescan; compact: true; disabled: !root.online; clicked => { root.action("scan"); } }
+            }
+        }
+
+        if root.confirm-stop-label != "": Card {
+            dense: true;
+            highlighted: true;
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 10px;
+                Text { text: "SIGTERM → 3 s → SIGKILL · " + root.confirm-stop-label; font-size: 13px; font-weight: 600; color: Style.p.warn; horizontal-stretch: 1; vertical-alignment: center; }
+                ActionButton { text: root.t.apply; primary: true; compact: true; clicked => { root.action("confirm"); } }
+                ActionButton { text: root.t.back; compact: true; clicked => { root.action("cancel"); } }
+            }
+        }
+
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                Text { text: root.t.nvidia-processes; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+                if !root.session-available: Text { text: root.t.unsupported; font-size: 13px; color: Style.p.mut-fg; }
+                if root.session-available && root.processes.length == 0: Text { text: root.t.no-processes; font-size: 13px; color: Style.p.mut-fg; }
+                for proc in root.processes: HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: proc.name; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    Text { text: "PID " + proc.pid; font-size: 12px; color: Style.p.mut-fg; vertical-alignment: center; }
+                    ActionButton { text: "SIGTERM"; danger: true; compact: true; clicked => { root.action(proc.cmd); } }
+                }
+            }
+        }
+
+        if root.device-rows.length > 0: Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                HorizontalLayout {
+                    Text { text: root.t.devices-list; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                    if root.dirty: ActionButton { text: root.t.apply; primary: true; compact: true; clicked => { root.action("save-policy"); } }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: ""; horizontal-stretch: 2; }
+                    Text { text: "AC"; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: Style.p.sub; }
+                    Text { text: "Type-C"; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: Style.p.sub; }
+                    Text { text: "BAT"; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: Style.p.sub; }
+                }
+                for dev in root.device-rows: HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 2;
+                        Text { text: dev.name; font-size: 13px; font-weight: 600; color: Style.p.ink; overflow: elide; }
+                        Text { text: dev.sub; font-size: 11px; color: Style.p.mut-fg; overflow: elide; }
+                    }
+                    DropdownPicker { horizontal-stretch: 1; compact: true; value: dev.ac-val; disabled: !root.online; clicked => { root.action(dev.cmd-ac); } }
+                    DropdownPicker { horizontal-stretch: 1; compact: true; value: dev.tc-val; disabled: !root.online; clicked => { root.action(dev.cmd-tc); } }
+                    DropdownPicker { horizontal-stretch: 1; compact: true; value: dev.bat-val; disabled: !root.online; clicked => { root.action(dev.cmd-bat); } }
+                }
+            }
+        }
+    }
+
+    // Tab 2: Active Leases
+    if root.tab == 2: Card {
+        dense: true;
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            Text { text: root.t.leases; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+            if root.leases.length == 0: Text { text: root.t.no-processes; font-size: 13px; color: Style.p.mut-fg; }
+            for l in root.leases: Rectangle {
+                border-radius: 8px;
+                background: Style.p.card;
+                border-width: 1px;
+                border-color: Style.p.line;
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 12px;
+                    Text { text: l.resource; font-size: 13px; font-weight: 600; color: Style.p.accent; horizontal-stretch: 1; }
+                    Badge { text: l.priority; tone: 5; }
+                    Text { text: l.principal; font-size: 12px; color: Style.p.ink; vertical-alignment: center; }
+                    Text { text: l.scope; font-size: 12px; color: Style.p.mut-fg; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+}

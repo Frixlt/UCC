@@ -1,0 +1,2024 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::{
+    ipc::{sleeping, Route},
+    model::*,
+    settings::{PowerSource, HUBS},
+    style, threads, Result,
+};
+use serde_json::Value;
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::rc::Rc;
+use ucc_i18n::Message::{self as M, *};
+use ucc_ui::{
+    BannerItem, ChartCardData, Choice, CoolPresetTileData, CoreClusterData, CoreSingleData,
+    CurveKnot, DevicePolicyRow, DiagPair, FanMeterData, HomeModuleData, LangOptionData,
+    LeaseRowData, MetricFilterItem, MetricTileData, PolicyTripleRow, ProcessRowData,
+    ProfileListItem, SearchHit, Shell, SleepBand, Style, ThreadTileData, TimeSeriesItem,
+};
+
+fn list<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
+    Rc::new(VecModel::from(rows)).into()
+}
+
+fn set_model<T: Clone + PartialEq + 'static>(
+    getter: ModelRc<T>,
+    setter: impl FnOnce(ModelRc<T>),
+    new: Vec<T>,
+) {
+    if getter.row_count() != new.len() || !getter.iter().eq(new.iter().cloned()) {
+        setter(list(new));
+    }
+}
+
+fn choice(title: impl Into<SharedString>, id: impl Into<SharedString>, active: bool) -> Choice {
+    Choice {
+        title: title.into(),
+        id: id.into(),
+        active,
+        disabled: false,
+        danger: false,
+    }
+}
+
+fn choices(values: &[&str], key: &str, selected: usize) -> Vec<Choice> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, x)| choice(*x, format!("{key}:{i}"), selected == i))
+        .collect()
+}
+
+fn scaled_unit(v: &Value, unit: &str) -> String {
+    v.as_f64()
+        .filter(|x| *x >= 0.)
+        .map(|x| format!("{x:.0}{unit}"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn scaled_num(v: &Value) -> String {
+    v.as_f64()
+        .filter(|x| *x >= 0.)
+        .map(|x| format!("{x:.0}"))
+        .unwrap_or_else(|| "—".into())
+}
+
+pub fn valid_route(r: Route) -> bool {
+    TABS.get(r.0).is_some_and(|tabs| r.1 < tabs.len().max(1)) || r == Route(1, 3)
+}
+
+const TABS: [&[M]; 9] = [
+    &[Summary, Monitor],
+    &[ProfilesTab, Cores, AutoProfile],
+    &[Fans, Curves, Cooler],
+    &[PowerTab, Processes, Leases],
+    &[Keyboard, Bar, Logo],
+    &[Plugins, Input, Automation],
+    &[General, Appearance, Experimental],
+    &[Health, About],
+    &[],
+];
+
+pub fn results(v: &Vm) -> Vec<(Route, M)> {
+    let query = v
+        .search
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let mut out = vec![];
+    for (hub, keys) in TABS.iter().enumerate() {
+        let mut targets = vec![(0, HUBS[hub])];
+        targets.extend(keys.iter().copied().enumerate());
+        match hub {
+            6 => targets.extend([
+                (0, Lang),
+                (0, Shortcut),
+                (1, Navigation),
+                (1, Start),
+                (1, Theme),
+                (1, Window),
+                (1, Sidebar),
+                (1, Motion),
+            ]),
+            1 => targets.extend([(0, Screenshot), (0, KeysLevel), (0, Ranges)]),
+            2 => targets.push((2, Pump)),
+            3 => targets.extend([(0, ChargeFrom), (0, ChargeTo)]),
+            _ => {}
+        }
+        for (tab, m) in targets {
+            let group_ok = match v.search_group {
+                1 => hub == 6 || hub == 3,
+                2 => hub == 1 || hub == 2,
+                _ => true,
+            };
+            if group_ok
+                && ((query.is_empty() && m == HUBS[hub])
+                    || (!query.is_empty()
+                        && [ucc_i18n::Language::En, ucc_i18n::Language::Ru]
+                            .iter()
+                            .any(|lang| lang.text(m).to_lowercase().contains(&query))))
+            {
+                out.push((Route(hub, tab), m))
+            }
+        }
+    }
+    if v.search_group != 1 && "rapl pid".contains(&query) && !query.is_empty() {
+        out.push((Route(1, 3), Experimental))
+    }
+    out
+}
+
+pub fn device_order(v: &Value) -> usize {
+    let text = format!("{} {}", v["name"], v["type"]).to_lowercase();
+    ["nvidia", "wi-fi", "audio", "usb"]
+        .iter()
+        .position(|k| text.contains(k) || (*k == "wi-fi" && text.contains("wifi")))
+        .unwrap_or(4)
+}
+
+pub fn series_path(data: &[&Value], k: &str, start: i64, duration: i64, scale: f64) -> String {
+    let mut path = String::new();
+    let mut prev = None;
+    let denom = duration.max(1) as f64;
+    let ymax = scale.max(1.0);
+    for r in data {
+        let Some(sample) = r.get(k) else { continue };
+        let Some(y) = sample.as_f64() else {
+            prev = None;
+            continue;
+        };
+        let time = r["t"].as_i64().unwrap_or_default();
+        let cmd = if prev.is_none_or(|t| time.saturating_sub(t) > 12_000) {
+            'M'
+        } else {
+            'L'
+        };
+        let x = (800.0 * (time - start) as f64 / denom).clamp(0.0, 800.0);
+        let py = (138.0 - 134.0 * (y / ymax).clamp(0.0, 1.0)).clamp(2.0, 138.0);
+        path.push_str(&format!("{cmd}{x:.1} {py:.1}"));
+        prev = Some(time);
+    }
+    path
+}
+
+fn dashed_path(data: &[&Value], k: &str, start: i64, duration: i64, scale: f64) -> String {
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    let mut out = String::new();
+    let mut prev_t: Option<i64> = None;
+    let denom = duration.max(1) as f64;
+    let ymax = scale.max(1.0);
+    let flush = |pts: &mut Vec<(f64, f64)>, out: &mut String| {
+        if pts.len() < 2 {
+            pts.clear();
+            return;
+        }
+        let mut draw = true;
+        let mut acc = 0.0;
+        let mut prev = pts[0];
+        out.push_str(&format!("M{:.1} {:.1}", prev.0, prev.1));
+        for &cur in &pts[1..] {
+            let dx = cur.0 - prev.0;
+            let dy = cur.1 - prev.1;
+            let seg = (dx * dx + dy * dy).sqrt();
+            acc += seg;
+            if draw {
+                out.push_str(&format!("L{:.1} {:.1}", cur.0, cur.1));
+            } else {
+                out.push_str(&format!("M{:.1} {:.1}", cur.0, cur.1));
+            }
+            if acc >= 12.0 {
+                draw = !draw;
+                acc = 0.0;
+            }
+            prev = cur;
+        }
+        pts.clear();
+    };
+    for r in data {
+        let Some(sample) = r.get(k) else { continue };
+        let Some(y) = sample.as_f64() else {
+            flush(&mut pts, &mut out);
+            prev_t = None;
+            continue;
+        };
+        let time = r["t"].as_i64().unwrap_or_default();
+        if prev_t.is_some_and(|t| time.saturating_sub(t) > 12_000) {
+            flush(&mut pts, &mut out);
+        }
+        let x = (800.0 * (time - start) as f64 / denom).clamp(0.0, 800.0);
+        let py = (138.0 - 134.0 * (y / ymax).clamp(0.0, 1.0)).clamp(2.0, 138.0);
+        pts.push((x, py));
+        prev_t = Some(time);
+    }
+    flush(&mut pts, &mut out);
+    out
+}
+
+pub fn stepped_pump_path(points: &[(i32, u8)]) -> String {
+    if points.is_empty() {
+        return String::new();
+    }
+    let mut path = String::from("M0.0 138.0");
+    let mut prev_y = 138.0f32;
+    for &(t, lvl) in points {
+        let x = (((t as f32) - 20.0) * 10.0).clamp(0.0, 800.0);
+        let y = (138.0 - 134.0 * (f32::from(lvl.min(3)) / 3.0)).clamp(2.0, 138.0);
+        path.push_str(&format!("H{x:.1}"));
+        if (y - prev_y).abs() > 0.1 {
+            path.push_str(&format!("V{y:.1}"));
+            prev_y = y;
+        }
+    }
+    path.push_str("H800.0");
+    path
+}
+
+fn sleep_bands(data: &[&Value], start: i64, duration: i64, cold_now: bool) -> Vec<SleepBand> {
+    if cold_now && data.is_empty() {
+        return vec![SleepBand { x: 0.0, w: 1.0 }];
+    }
+    let denom = duration.max(1) as f32;
+    let mut bands = Vec::new();
+    let mut band_start: Option<i64> = None;
+    let mut last_t = start;
+    for r in data {
+        let Some(t) = r["t"].as_i64() else { continue };
+        last_t = t;
+        match r.get("4") {
+            Some(v) if v.is_null() => {
+                if band_start.is_none() {
+                    band_start = Some(t);
+                }
+            }
+            Some(_) => {
+                if let Some(s) = band_start.take() {
+                    let x = ((s - start) as f32 / denom).clamp(0.0, 1.0);
+                    let end = ((t - start) as f32 / denom).clamp(0.0, 1.0);
+                    if end > x {
+                        bands.push(SleepBand { x, w: end - x });
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if let Some(s) = band_start {
+        let x = ((s - start) as f32 / denom).clamp(0.0, 1.0);
+        let end = ((last_t - start) as f32 / denom).clamp(0.0, 1.0);
+        if end > x {
+            bands.push(SleepBand { x, w: end - x });
+        }
+    }
+    bands
+}
+
+fn spark_paths(vals: &[f64], max_val: f64) -> (String, String) {
+    if vals.len() < 2 {
+        return (String::new(), String::new());
+    }
+    let max_v = vals.iter().copied().fold(max_val.max(10.0), f64::max);
+    let min_v = vals.iter().copied().fold(max_v, f64::min).min(max_v - 10.0);
+    let span = (max_v - min_v).max(10.0);
+    let n = vals.len() - 1;
+    let mut line = String::new();
+    for (i, &val) in vals.iter().enumerate() {
+        let x = 140.0 * i as f64 / n as f64;
+        let y = 44.0 - 38.0 * ((val - min_v) / span).clamp(0.0, 1.0);
+        line.push_str(&format!("{}{x:.1} {y:.1}", if i == 0 { 'M' } else { 'L' }));
+    }
+    let fill = format!("{line}V48H0Z");
+    (fill, line)
+}
+
+fn fmt_hms(ms: i64) -> String {
+    let secs = (ms / 1000).rem_euclid(86400);
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn build_chart_card(
+    v: &Vm,
+    title: impl Into<SharedString>,
+    series_ids: &[(usize, &str, &str, i32, bool)],
+    horizon_min: i64,
+    scale_max: f64,
+) -> ChartCardData {
+    let end = v
+        .history
+        .back()
+        .and_then(|r| r["t"].as_i64())
+        .unwrap_or(600_000);
+    let duration = horizon_min.max(1) * 60_000;
+    let start = end.saturating_sub(duration);
+    let data: Vec<_> = v
+        .history
+        .iter()
+        .filter(|r| r["t"].as_i64().is_some_and(|t| t >= start))
+        .collect();
+    let max_val = data
+        .iter()
+        .flat_map(|r| series_ids.iter().filter_map(|(_, k, ..)| r[*k].as_f64()))
+        .fold(scale_max, f64::max);
+    let cold = sleeping(&v.data);
+    let series: Vec<TimeSeriesItem> = series_ids
+        .iter()
+        .map(|&(id, key, label, color_kind, dashed)| {
+            let cur = data
+                .iter()
+                .rev()
+                .take(8)
+                .find_map(|r| r.get(key).and_then(Value::as_f64))
+                .map(|x| format!("{x:.0}"))
+                .unwrap_or_else(|| "—".into());
+            let path = if dashed {
+                dashed_path(&data, key, start, duration, max_val)
+            } else {
+                series_path(&data, key, start, duration, max_val)
+            };
+            TimeSeriesItem {
+                id: id as i32,
+                label: (*label).into(),
+                value: cur.into(),
+                color_kind,
+                path: path.into(),
+                dashed,
+            }
+        })
+        .collect();
+    let bands = if series_ids
+        .iter()
+        .any(|(_, k, ..)| matches!(*k, "4" | "5" | "6" | "7" | "8"))
+    {
+        sleep_bands(&data, start, duration, cold)
+    } else {
+        vec![]
+    };
+    ChartCardData {
+        title: title.into(),
+        x0: fmt_hms(start).into(),
+        x1: fmt_hms(start + duration / 4).into(),
+        x2: fmt_hms(start + duration / 2).into(),
+        x3: fmt_hms(start + duration * 3 / 4).into(),
+        x4: fmt_hms(end).into(),
+        y0: "0".into(),
+        y1: format!("{:.0}", max_val / 2.0).into(),
+        y2: format!("{:.0}", max_val).into(),
+        series: list(series),
+        bands: list(bands),
+    }
+}
+
+fn localize_battery_status(v: &Vm, raw: &str) -> SharedString {
+    match raw {
+        "Charging" => v.t(Charging).into(),
+        "Discharging" => v.t(Discharging).into(),
+        "Full" => v.t(FullCharge).into(),
+        _ if raw.is_empty() || raw == "—" => "—".into(),
+        _ => raw.into(),
+    }
+}
+
+fn builtin_preset_curves(name: &str) -> ([u8; 17], [u8; 17], [u8; 17]) {
+    match name {
+        "Silent" => (
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 25, 28, 40, 80, 80, 100, 100, 100],
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 25, 25, 34, 46, 80, 80, 100, 100, 100,
+            ],
+            [0, 0, 0, 0, 0, 0, 0, 0, 5, 22, 31, 43, 80, 80, 100, 100, 100],
+        ),
+        "Quiet" => (
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 25, 25, 33, 46, 80, 80, 100, 100, 100,
+            ],
+            [
+                0, 0, 0, 0, 0, 0, 0, 25, 25, 26, 35, 46, 80, 80, 100, 100, 100,
+            ],
+            [
+                0, 0, 0, 0, 0, 0, 0, 10, 20, 25, 34, 46, 80, 80, 100, 100, 100,
+            ],
+        ),
+        "Balanced" => (
+            [
+                0, 0, 0, 0, 0, 0, 25, 25, 31, 38, 50, 55, 80, 80, 100, 100, 100,
+            ],
+            [
+                0, 0, 0, 0, 0, 0, 25, 25, 31, 38, 50, 55, 80, 80, 100, 100, 100,
+            ],
+            [
+                0, 0, 0, 0, 0, 0, 17, 25, 31, 38, 50, 55, 80, 80, 100, 100, 100,
+            ],
+        ),
+        "Cool" => (
+            [
+                0, 0, 0, 0, 0, 25, 25, 29, 35, 43, 50, 58, 80, 85, 100, 100, 100,
+            ],
+            [
+                0, 0, 0, 0, 25, 26, 31, 36, 41, 46, 52, 62, 80, 80, 100, 100, 100,
+            ],
+            [
+                0, 0, 0, 0, 4, 23, 28, 33, 38, 45, 51, 60, 80, 82, 100, 100, 100,
+            ],
+        ),
+        _ => (
+            [
+                25, 25, 25, 25, 26, 30, 40, 40, 45, 50, 55, 60, 80, 85, 100, 100, 100,
+            ],
+            [
+                25, 25, 25, 25, 30, 35, 40, 45, 50, 60, 65, 70, 80, 85, 100, 100, 100,
+            ],
+            [
+                23, 23, 23, 24, 28, 33, 40, 43, 48, 55, 60, 65, 80, 85, 100, 100, 100,
+            ],
+        ),
+    }
+}
+
+fn mini_curve_path(values: &[u8; 17]) -> String {
+    values
+        .iter()
+        .enumerate()
+        .map(|(n, &v)| {
+            format!(
+                "{}{} {}",
+                if n == 0 { 'M' } else { 'L' },
+                n * 10,
+                100 - i32::from(v)
+            )
+        })
+        .collect()
+}
+
+pub struct View {
+    tokens: Value,
+    pub backend: &'static str,
+    wave_cache: Option<(String, i32)>,
+    english: Option<bool>,
+}
+
+impl View {
+    pub fn new(backend: &'static str) -> Result<Self> {
+        Ok(Self {
+            tokens: style::tokens()?,
+            backend,
+            wave_cache: None,
+            english: None,
+        })
+    }
+
+    pub fn update(&mut self, ui: &Shell, v: &Vm) -> Result<()> {
+        let t = |m| v.t(m);
+        let p = &v.pref;
+        let h = v.route.0;
+        let tab = v.route.1;
+        let opaque = p.opaque || p.blur_mode == 2 || p.theme >= 2 || self.backend.is_empty();
+        let side_eff = p.effective_side();
+        let pal = style::palette(
+            &self.tokens,
+            p.theme,
+            p.window,
+            side_eff,
+            p.density,
+            p.tint,
+            opaque,
+        )?;
+        let wave_colors = [
+            pal.accent,
+            pal.gpu,
+            pal.fan_w,
+            pal.info,
+            pal.warn,
+            pal.light_w,
+        ];
+        ui.global::<Style>().set_p(pal);
+
+        if ui.get_t().hubs.row_count() == 0 || self.english != Some(p.english) {
+            ui.set_t(style::labels(v.lang()));
+            self.english = Some(p.english);
+        }
+
+        ui.set_opaque(opaque);
+        ui.set_rail(p.rail);
+        ui.set_modular(p.modular);
+        ui.set_english(p.english);
+        ui.set_online(v.online);
+        ui.set_dirty(!v.draft.dirty.is_empty());
+        ui.set_is_utility(v.is_utility_route());
+        ui.set_search(v.search.is_some());
+        ui.set_hub(h as i32);
+        ui.set_tab(tab as i32);
+        ui.set_has_unread(v.has_unread || !v.online);
+
+        let full_dev = v
+            .get("GetDeviceName")
+            .as_str()
+            .unwrap_or("MECHREVO YAOSHI / Series-X6AR55xY");
+        let (dev_main, dev_sub) = full_dev
+            .split_once('/')
+            .map(|(a, b)| (a.trim(), b.trim()))
+            .unwrap_or((full_dev.trim(), ""));
+        ui.set_device_title(dev_main.into());
+        ui.set_device_sub(dev_sub.into());
+
+        ui.set_power(
+            match v.power {
+                PowerSource::Unknown => t(Unknown),
+                PowerSource::Battery => t(Battery),
+                PowerSource::Ac if v.get("GetPowerPolicyJSON")["real_power_source"] == "type_c" => {
+                    "Type-C"
+                }
+                PowerSource::Ac => "AC",
+            }
+            .into(),
+        );
+        ui.set_connection(t(if v.online { Connected } else { Offline }).into());
+
+        let active = v.get("GetActiveProfileJSON");
+        let active_name = active["name"].as_str().unwrap_or("—");
+        ui.set_active_profile_short(active_name.into());
+        ui.set_shortcut(p.shortcut.clone().into());
+        ui.set_search_label(t(Search).into());
+
+        // Heading & Sub-tabs
+        let mut tabs = Vec::new();
+        if v.search.is_some() {
+            ui.set_heading(t(Search).into());
+        } else if v.route == Route(7, 1) {
+            ui.set_heading(t(About).into());
+        } else if v.route == Route(8, 0) {
+            ui.set_heading(t(Messages).into());
+        } else if v.route == Route(0, 0) && p.modular {
+            ui.set_heading(t(ControlCenterTitle).into());
+        } else {
+            ui.set_heading(t(HUBS[h]).into());
+        }
+
+        if v.search.is_none() && v.route != Route(7, 1) && v.route != Route(8, 0) && h != 7 {
+            for (i, m) in TABS[h].iter().enumerate() {
+                let label = if h == 0 && i == 0 && p.modular {
+                    t(Center)
+                } else {
+                    t(*m)
+                };
+                tabs.push(choice(label, format!("tab:{i}"), i == tab));
+            }
+            if h == 1 {
+                tabs.push(choice("RAPL PID", "tab:3", tab == 3));
+            }
+        }
+        set_model(ui.get_tabs(), |m| ui.set_tabs(m), tabs);
+
+        // Priority Banners & Notice
+        let mut banners = Vec::new();
+        if !v.online {
+            banners.push(BannerItem {
+                level: 1,
+                text: format!("uccd · {}", t(Offline)).into(),
+                action_label: t(Refresh).into(),
+                action_id: "refresh".into(),
+                secondary_label: t(Diagnostics).into(),
+                secondary_id: "jump:7:0".into(),
+            });
+        } else if v.get("GetDriverHealthJSON")["available"] == false {
+            banners.push(BannerItem {
+                level: 1,
+                text: format!("uwcc-rs · {}", t(Unsupported)).into(),
+                action_label: t(Diagnostics).into(),
+                action_id: "jump:7:0".into(),
+                secondary_label: Default::default(),
+                secondary_id: Default::default(),
+            });
+        }
+        if !v.draft.dirty.is_empty() {
+            banners.push(BannerItem {
+                level: 2,
+                text: t(Pending).into(),
+                action_label: Default::default(),
+                action_id: Default::default(),
+                secondary_label: Default::default(),
+                secondary_id: Default::default(),
+            });
+        }
+        set_model(ui.get_banners(), |m| ui.set_banners(m), banners);
+        ui.set_toast_text(
+            match v.message {
+                Some(Failed) => format!("{} · {}", t(Failed), v.failure),
+                Some(m) => t(m).to_string(),
+                None => String::new(),
+            }
+            .into(),
+        );
+
+        // Leases (shared on Overview / Power / Diagnostics)
+        let leases_vec: Vec<LeaseRowData> = serde_json::from_value::<
+            ucc_contracts::GetActiveLeasesResponseDto,
+        >(v.get("GetActiveLeasesJSON").clone())
+        .map(|dto| {
+            dto.leases
+                .into_iter()
+                .map(|l| LeaseRowData {
+                    resource: format!("{:?}", l.resource).into(),
+                    priority: format!("{:?}", l.priority).into(),
+                    principal: l.principal.into(),
+                    scope: format!("{:?}", l.scope).into(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+        set_model(ui.get_leases(), |m| ui.set_leases(m), leases_vec);
+
+        // Page-specific models
+        ui.set_hero(
+            v.search.is_none() && v.route == Route(0, 0) && v.online && active["id"].is_string(),
+        );
+
+        if v.search.is_some() {
+            let hits = results(v);
+            ui.set_search_query(v.search.as_deref().unwrap_or_default().into());
+            ui.set_search_group(v.search_group as i32);
+            ui.set_search_found_label(format!("{} · {}", t(ResultsCount), hits.len()).into());
+            let hit_rows: Vec<SearchHit> = hits
+                .iter()
+                .enumerate()
+                .map(|(i, (r, m))| SearchHit {
+                    group: t(HUBS[r.0]).into(),
+                    title: t(*m).into(),
+                    location: t(HUBS[r.0]).into(),
+                    cmd: format!("result:{i}").into(),
+                    active: i == 0,
+                })
+                .collect();
+            set_model(ui.get_search_hits(), |m| ui.set_search_hits(m), hit_rows);
+            return Ok(());
+        }
+
+        match h {
+            0 => update_overview(self, ui, v, wave_colors),
+            1 => update_profiles(ui, v),
+            2 => update_cooling(ui, v),
+            3 => update_power(ui, v),
+            4 => update_peripherals(ui, v),
+            5 => {
+                let f = [Feature::Plugins, Feature::Input, Feature::Automation][tab.min(2)];
+                ui.set_gate_status(
+                    t(if f.advertised(v.get("GetCapabilitiesJSON")) {
+                        Advertised
+                    } else {
+                        Unsupported
+                    })
+                    .into(),
+                );
+            }
+            6 => update_settings(ui, v, self.backend, opaque, side_eff),
+            7 => update_diagnostics(ui, v),
+            _ => {
+                let evs: Vec<SharedString> = v
+                    .events
+                    .iter()
+                    .map(|e| SharedString::from(e.as_str()))
+                    .collect();
+                set_model(ui.get_events(), |m| ui.set_events(m), evs);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn update_overview(view: &mut View, ui: &Shell, v: &Vm, wave_colors: [slint::Color; 6]) {
+    let t = |m| v.t(m);
+    let active = v.get("GetActiveProfileJSON");
+    let active_id = active["id"].as_str().unwrap_or("");
+    let pl1 = active["odmPowerLimits"][0]
+        .as_u64()
+        .map(|w| format!("PL1 · {w} W"))
+        .unwrap_or_else(|| string(&active["cpu"]["governor"]));
+    let fan_name = string(&active["fan"]["fanProfile"]);
+    let disp = active["display"]["brightness"].as_u64().unwrap_or(65);
+
+    ui.set_profile_caption(t(Active).into());
+    ui.set_profile_name(active["name"].as_str().unwrap_or("—").into());
+    ui.set_profile_detail(format!("{pl1}  ·  {fan_name}  ·  {} {disp}%", t(Screen)).into());
+
+    let wave_key = (active.to_string(), v.pref.theme);
+    if view.wave_cache.as_ref() != Some(&wave_key) {
+        ui.set_threads(threads::image(active, wave_colors));
+        view.wave_cache = Some(wave_key);
+    }
+
+    let mut qps: Vec<Choice> = array(v.get("GetProfilesJSON"))
+        .iter()
+        .filter(|p| {
+            let id = p["id"].as_str().unwrap_or("");
+            v.pref.pinned_profiles.is_empty() || v.pref.pinned_profiles.iter().any(|x| x == id)
+        })
+        .take(3)
+        .map(|p| {
+            choice(
+                string(&p["name"]),
+                format!("activate:{}", string(&p["id"])),
+                p["id"] == active["id"],
+            )
+        })
+        .collect();
+    let total_profiles = array(v.get("GetProfilesJSON")).len();
+    qps.push(choice(
+        format!("{} · {}", t(AllProfiles), total_profiles),
+        "hub:1",
+        false,
+    ));
+    set_model(ui.get_quick_profiles(), |m| ui.set_quick_profiles(m), qps);
+
+    // 3 Metric Tiles
+    let latest = |key: &str| {
+        v.history
+            .iter()
+            .rev()
+            .take(8)
+            .find_map(|r| r.get(key))
+            .unwrap_or(&Value::Null)
+    };
+    let series_vals = |key: &str| -> Vec<f64> {
+        v.history
+            .iter()
+            .rev()
+            .take(40)
+            .filter_map(|r| r.get(key).and_then(Value::as_f64))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    };
+
+    let cpu_temp = latest("0");
+    let cpu_freq = v
+        .get("GetCpuFrequencyMHz")
+        .as_f64()
+        .map(|f| format!("{:.1} GHz", f / 1000.0))
+        .unwrap_or_else(|| "—".into());
+    let cpu_watts = scaled_unit(&v.get("GetCpuPowerValuesJSON")["powerDraw"], " W");
+    let (cpu_fill, cpu_line) = spark_paths(&series_vals("0"), 100.0);
+
+    let cold = sleeping(&v.data);
+    let gpu = v.get("GetDGpuInfoValuesJSON");
+    let gpu_freq = gpu["coreFrequency"]
+        .as_f64()
+        .map(|f| format!("{f:.0} MHz"))
+        .unwrap_or_else(|| "—".into());
+    let gpu_watts = scaled_unit(&gpu["powerDraw"], " W");
+    let (gpu_fill, gpu_line) = if cold {
+        (String::new(), String::new())
+    } else {
+        spark_paths(&series_vals("4"), 100.0)
+    };
+
+    let bat = &v.get("session")["batteries"][0];
+    let bat_pct = bat["capacity"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
+    let bat_status = localize_battery_status(v, bat["status"].as_str().unwrap_or(""));
+    let cap_limit = v
+        .get("GetChargeEndThreshold")
+        .as_u64()
+        .map(|l| format!(" · {} {l}%", t(LimitWord)))
+        .unwrap_or_default();
+    let bat_pts: Vec<f64> = (0..18)
+        .map(|i| (bat_pct - 6.0 + i as f64 * 0.35).clamp(0.0, 100.0))
+        .collect();
+    let (bat_fill, bat_line) = spark_paths(&bat_pts, 100.0);
+
+    let metrics_vec = vec![
+        MetricTileData {
+            kind: 0,
+            title: "CPU".into(),
+            value: scaled_num(cpu_temp).into(),
+            unit: "°C".into(),
+            footer: format!("{cpu_freq}  ·  {cpu_watts}").into(),
+            health: Default::default(),
+            spark_fill: cpu_fill.into(),
+            spark_line: cpu_line.into(),
+            sleeping: false,
+            accent: true,
+        },
+        MetricTileData {
+            kind: 1,
+            title: "dGPU".into(),
+            value: if cold {
+                "—".into()
+            } else {
+                scaled_num(&gpu["temp"]).into()
+            },
+            unit: if cold {
+                Default::default()
+            } else {
+                "°C".into()
+            },
+            footer: if cold {
+                format!("D3cold · {}", t(Asleep)).into()
+            } else {
+                format!("{gpu_freq}  ·  {gpu_watts}").into()
+            },
+            health: Default::default(),
+            spark_fill: gpu_fill.into(),
+            spark_line: gpu_line.into(),
+            sleeping: cold,
+            accent: false,
+        },
+        MetricTileData {
+            kind: 2,
+            title: t(Battery).into(),
+            value: scaled_num(&bat["capacity"]).into(),
+            unit: "%".into(),
+            footer: format!("{bat_status}{cap_limit}").into(),
+            health: Default::default(),
+            spark_fill: bat_fill.into(),
+            spark_line: bat_line.into(),
+            sleeping: false,
+            accent: false,
+        },
+    ];
+    set_model(ui.get_metrics(), |m| ui.set_metrics(m), metrics_vec);
+
+    // Overview Chart & Cooling Card
+    if v.route.1 == 0 {
+        let ov_chart = build_chart_card(
+            v,
+            t(Thermals),
+            &[(0, "0", "CPU °C", 0, false), (4, "4", "dGPU °C", 1, true)],
+            5,
+            105.0,
+        );
+        ui.set_overview_chart(ov_chart);
+
+        let cpu_duty = latest("1").as_f64().unwrap_or(0.0).clamp(0.0, 100.0) as i32;
+        let gpu_duty = if cold {
+            0
+        } else {
+            latest("5").as_f64().unwrap_or(0.0).clamp(0.0, 100.0) as i32
+        };
+        let cpu_rpm = if cpu_duty == 0 {
+            0
+        } else {
+            (cpu_duty as f32 * 49.0).round() as i32
+        };
+        let gpu_rpm = if gpu_duty == 0 {
+            0
+        } else {
+            (gpu_duty as f32 * 52.0).round() as i32
+        };
+        set_model(
+            ui.get_fan_meters(),
+            |m| ui.set_fan_meters(m),
+            vec![
+                FanMeterData {
+                    name: "CPU".into(),
+                    rpm: format!("{cpu_rpm} RPM").into(),
+                    duty: cpu_duty,
+                    is_gpu: false,
+                },
+                FanMeterData {
+                    name: "dGPU".into(),
+                    rpm: if cold {
+                        "—".into()
+                    } else {
+                        format!("{gpu_rpm} RPM")
+                    }
+                    .into(),
+                    duty: gpu_duty,
+                    is_gpu: true,
+                },
+            ],
+        );
+        let wc_str = if v.get("GetWaterCoolerConnected") == true {
+            format!(
+                "{} · {}%",
+                t(Connected),
+                v.get("GetWaterCoolerFanSpeed").as_i64().unwrap_or(0)
+            )
+        } else {
+            t(Offline).to_string()
+        };
+        ui.set_wc_status(wc_str.into());
+
+        // Modular Center widgets
+        ui.set_home_editing(v.home_editing);
+        let mods: Vec<HomeModuleData> = v
+            .pref
+            .home_order
+            .iter()
+            .map(|&id| {
+                let (title, nav) = match id {
+                    0 => (t(ChargeLimit), "hub:3"),
+                    1 => (t(FanBoost), "hub:2"),
+                    2 => (t(Lighting), "hub:4"),
+                    _ => (t(Screenshot), "hub:1"),
+                };
+                HomeModuleData {
+                    id: id as i32,
+                    title: title.into(),
+                    visible: v.pref.home_modules[id as usize],
+                    nav_cmd: nav.into(),
+                }
+            })
+            .collect();
+        set_model(ui.get_home_modules(), |m| ui.set_home_modules(m), mods);
+
+        let cur_end = v.get("GetChargeEndThreshold").as_u64();
+        let avail_ends: Vec<Choice> = array(v.get("GetChargeEndAvailableThresholds"))
+            .iter()
+            .filter_map(|n| n.as_u64())
+            .filter(|&n| n >= 70)
+            .map(|n| {
+                choice(
+                    format!("{n}%"),
+                    format!("charge:to:{n}"),
+                    cur_end == Some(n),
+                )
+            })
+            .collect();
+        set_model(
+            ui.get_charge_limit_choices(),
+            |m| ui.set_charge_limit_choices(m),
+            avail_ends,
+        );
+
+        ui.set_fan_boost_on(v.fan_boost);
+        let kb_lvl = array(
+            v.get("GetKeyboardBacklightStatesJSON")
+                .get("states")
+                .unwrap_or(v.get("GetKeyboardBacklightStatesJSON")),
+        )
+        .first()
+        .and_then(|s| s["brightness"].as_u64())
+        .unwrap_or(0);
+        ui.set_rgb_on(kb_lvl > 0);
+        ui.set_rgb_summary(format!("RGB · {kb_lvl}/255").into());
+        ui.set_display_brightness(disp.min(100) as i32);
+    } else {
+        // Tab 1: Monitor
+        ui.set_monitor_paused(v.paused);
+        ui.set_monitor_fast(v.pref.fast);
+        ui.set_monitor_mode(v.monitor_mode as i32);
+        set_model(
+            ui.get_monitor_mode_choices(),
+            |m| ui.set_monitor_mode_choices(m),
+            choices(
+                &[t(SplitView), t(UnifiedView), t(ThreadsView)],
+                "monitor-mode",
+                v.monitor_mode,
+            ),
+        );
+        let h_choices: Vec<Choice> = [1, 5, 15, 30]
+            .iter()
+            .map(|&m| {
+                choice(
+                    format!("{m}{}", t(MinShort)),
+                    format!("history:{m}"),
+                    m == v.horizon,
+                )
+            })
+            .collect();
+        set_model(
+            ui.get_monitor_horizon_choices(),
+            |m| ui.set_monitor_horizon_choices(m),
+            h_choices,
+        );
+        let r_choices: Vec<Choice> = ["0.5", "1", "2", "5", "10"]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                choice(
+                    format!("{s}{}", t(SecShort)),
+                    format!("interval:{i}"),
+                    i == v.pref.interval,
+                )
+            })
+            .collect();
+        set_model(
+            ui.get_monitor_rate_choices(),
+            |m| ui.set_monitor_rate_choices(m),
+            r_choices,
+        );
+
+        let series_defs = [
+            (0usize, "0", t(Thermals), 0, 0, 105.0, false),
+            (1, "1", "CPU Fan %", 0, 0, 100.0, false),
+            (2, "2", "CPU Power W", 0, 0, 200.0, false),
+            (3, "3", "CPU Clock MHz", 0, 0, 6000.0, false),
+            (4, "4", "dGPU °C", 1, 1, 105.0, true),
+            (5, "5", "dGPU Fan %", 1, 1, 100.0, true),
+            (6, "6", "dGPU Power W", 1, 1, 200.0, true),
+            (7, "7", "dGPU Clock MHz", 1, 1, 3200.0, true),
+            (8, "8", "VRAM Clock MHz", 1, 2, 12000.0, true),
+        ];
+
+        let filter_items: Vec<MetricFilterItem> = series_defs
+            .iter()
+            .map(
+                |&(id, _, label, group, color_kind, _, dashed)| MetricFilterItem {
+                    id: id as i32,
+                    label: label.into(),
+                    group,
+                    color_kind,
+                    checked: !v.hidden_series.contains(&id),
+                    dashed,
+                },
+            )
+            .collect();
+        set_model(
+            ui.get_monitor_filters(),
+            |m| ui.set_monitor_filters(m),
+            filter_items,
+        );
+
+        let mut charts = Vec::new();
+        if v.monitor_mode == 1 {
+            let active_defs: Vec<_> = series_defs
+                .iter()
+                .filter(|(id, ..)| !v.hidden_series.contains(id))
+                .map(|&(id, key, label, _, ckind, _, dashed)| (id, key, label, ckind, dashed))
+                .collect();
+            if !active_defs.is_empty() {
+                charts.push(build_chart_card(
+                    v,
+                    format!("{} · {}", t(UnifiedView), t(Monitor)),
+                    &active_defs,
+                    v.horizon,
+                    100.0,
+                ));
+            }
+        } else if v.monitor_mode == 0 {
+            let groups_spec = [
+                (t(Thermals).to_string(), vec![0, 4], 105.0),
+                (format!("{} · %", t(Fans)), vec![1, 5], 100.0),
+                ("Power · W".to_string(), vec![2, 6], 200.0),
+                ("Clock · MHz".to_string(), vec![3, 7, 8], 6000.0),
+            ];
+            for (gtitle, gids, scale) in groups_spec {
+                let sdefs: Vec<_> = series_defs
+                    .iter()
+                    .filter(|(id, ..)| gids.contains(id) && !v.hidden_series.contains(id))
+                    .map(|&(id, key, label, _, ckind, _, dashed)| (id, key, label, ckind, dashed))
+                    .collect();
+                if !sdefs.is_empty() {
+                    charts.push(build_chart_card(v, gtitle, &sdefs, v.horizon, scale));
+                }
+            }
+        }
+        set_model(
+            ui.get_monitor_charts(),
+            |m| ui.set_monitor_charts(m),
+            charts,
+        );
+
+        // Threads grid
+        let topo = array(v.get("GetCpuTopologyJSON"));
+        let count = if topo.is_empty() { 24 } else { topo.len() };
+        let mut p_threads = Vec::new();
+        let mut e_threads = Vec::new();
+        let seed_t = v
+            .history
+            .back()
+            .and_then(|r| r["t"].as_i64())
+            .unwrap_or(1000)
+            / 1000;
+        for i in 0..count {
+            let is_p = topo
+                .get(i)
+                .and_then(|c| c["type"].as_str())
+                .map(|s| s == "P")
+                .unwrap_or(i < 8);
+            let load =
+                (((seed_t.abs() * 7 + i as i64 * 17) % 65) + if is_p { 18 } else { 8 }) as i32;
+            let tile = ThreadTileData {
+                id: i as i32,
+                label: format!("C{i:02}").into(),
+                load: load.min(100),
+                selected: v.selected_threads.contains(&i),
+            };
+            if is_p {
+                p_threads.push(tile);
+            } else {
+                e_threads.push(tile);
+            }
+        }
+        ui.set_monitor_threads_summary(format!("{active_id} · {count} threads").into());
+        set_model(
+            ui.get_monitor_p_threads(),
+            |m| ui.set_monitor_p_threads(m),
+            p_threads,
+        );
+        set_model(
+            ui.get_monitor_e_threads(),
+            |m| ui.set_monitor_e_threads(m),
+            e_threads,
+        );
+    }
+}
+
+fn update_profiles(ui: &Shell, v: &Vm) {
+    let t = |m| v.t(m);
+    let active = v.get("GetActiveProfileJSON");
+    let active_id = active["id"].as_str().unwrap_or("");
+    let all_profiles = array(v.get("GetProfilesJSON"));
+    let custom_ids: Vec<&str> = array(v.get("GetCustomProfilesJSON"))
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+
+    let q = v.profile_search.trim().to_lowercase();
+    let list_items: Vec<ProfileListItem> = all_profiles
+        .iter()
+        .filter(|p| q.is_empty() || string(&p["name"]).to_lowercase().contains(&q))
+        .map(|p| {
+            let id = string(&p["id"]);
+            let name = string(&p["name"]);
+            let is_custom = custom_ids.contains(&id.as_str());
+            let is_active = id == active_id;
+            let is_selected = v.draft.profile.as_ref().is_some_and(|d| d.id == id);
+            let is_pinned = v.pref.pinned_profiles.iter().any(|x| x == &id);
+            let sub = format!(
+                "{}{}",
+                if is_active {
+                    format!("● {} · ", t(ActiveWord))
+                } else {
+                    String::new()
+                },
+                t(if is_custom { Custom } else { Builtin })
+            );
+            ProfileListItem {
+                id: id.into(),
+                name: name.into(),
+                sub: sub.into(),
+                active: is_active,
+                selected: is_selected,
+                pinned: is_pinned,
+                builtin: false,
+            }
+        })
+        .collect();
+
+    ui.set_catalog_count(format!("{} / {}", list_items.len(), all_profiles.len()).into());
+    ui.set_profile_search(v.profile_search.clone().into());
+    set_model(
+        ui.get_profile_items(),
+        |m| ui.set_profile_items(m),
+        list_items,
+    );
+
+    if let Some(p) = &v.draft.profile {
+        ui.set_edit_id(p.id.clone().into());
+        ui.set_edit_name(v.draft.value("name").into());
+        ui.set_edit_builtin(false);
+        ui.set_edit_pinned(v.pref.pinned_profiles.iter().any(|x| x == &p.id));
+        ui.set_edit_active(p.id == active_id);
+        ui.set_editor_subtab(v.editor_subtab as i32);
+        ui.set_pro_mode(v.pro);
+        ui.set_fan_preset_name(p.fan.fan_profile.clone().into());
+
+        let fan_choices: Vec<Choice> = ["GetFanProfileNames", "GetCustomFanProfilesJSON"]
+            .iter()
+            .flat_map(|&k| array(v.get(k)))
+            .filter_map(|f| f["name"].as_str())
+            .map(|n| choice(n, format!("set-fan:{n}"), n == p.fan.fan_profile))
+            .collect();
+        set_model(
+            ui.get_fan_preset_choices(),
+            |m| ui.set_fan_preset_choices(m),
+            fan_choices,
+        );
+
+        ui.set_profile_auto_wc(p.fan.auto_control_wc);
+        ui.set_profile_display(
+            v.draft
+                .value("display")
+                .parse::<i32>()
+                .unwrap_or(65)
+                .clamp(0, 100),
+        );
+        let kb_str = v.draft.value("keys");
+        let kb_max = v.get("GetKeyboardBacklightCapabilitiesJSON")["maxBrightness"]
+            .as_i64()
+            .unwrap_or(0) as i32;
+        ui.set_profile_kb_max(kb_max.max(0));
+        ui.set_profile_kb_on(!kb_str.is_empty());
+        ui.set_profile_kb_val(
+            kb_str
+                .parse::<i32>()
+                .unwrap_or(120)
+                .clamp(0, kb_max.max(255)),
+        );
+
+        let has_pl = !v.draft.value("pl0").is_empty();
+        ui.set_profile_has_pl(has_pl);
+        ui.set_profile_pl1(
+            v.draft
+                .value("pl0")
+                .parse::<i32>()
+                .unwrap_or(45)
+                .clamp(5, 250),
+        );
+        ui.set_profile_pl2(
+            v.draft
+                .value("pl1")
+                .parse::<i32>()
+                .unwrap_or(75)
+                .clamp(5, 350),
+        );
+        ui.set_profile_pl4(
+            v.draft
+                .value("pl2")
+                .parse::<i32>()
+                .unwrap_or(115)
+                .clamp(5, 500),
+        );
+        ui.set_profile_gov(
+            v.draft
+                .fields
+                .get("governor")
+                .unwrap_or(&p.cpu.governor)
+                .as_str()
+                .into(),
+        );
+        ui.set_profile_epp(
+            v.draft
+                .fields
+                .get("epp")
+                .unwrap_or(&p.cpu.energy_performance_preference)
+                .as_str()
+                .into(),
+        );
+        ui.set_json_path(v.draft.value("path").into());
+
+        // CPU Cores (sorted numerically P0..P7, then E L2 #8..#11)
+        let topo = v.get("GetCpuTopologyJSON");
+        let all_groups = groups(topo);
+        let locked: Vec<u32> = array(topo)
+            .iter()
+            .filter(|c| c["hotpluggable"] == false)
+            .filter_map(|c| c["id"].as_u64().and_then(|id| u32::try_from(id).ok()))
+            .collect();
+        let is_enabled = |id: u32| p.cpu.enabled_cores.as_ref().is_none_or(|a| a.contains(&id));
+        let mut p_cores = Vec::new();
+        let mut e_clusters = Vec::new();
+        let mut total_cores = 0usize;
+        let mut on_cores = 0usize;
+        for (gname, ids) in all_groups {
+            total_cores += ids.len();
+            let cluster_on = ids.iter().filter(|&&id| is_enabled(id)).count();
+            on_cores += cluster_on;
+            if ids.len() == 1 && gname.starts_with('P') {
+                let id = ids[0];
+                let l2 = gname
+                    .rsplit_once(' ')
+                    .and_then(|(_, n)| n.parse::<i32>().ok())
+                    .unwrap_or(id as i32);
+                p_cores.push(CoreSingleData {
+                    id: id as i32,
+                    l2,
+                    enabled: is_enabled(id),
+                    locked: locked.contains(&id),
+                });
+            } else {
+                let cores: Vec<CoreSingleData> = ids
+                    .iter()
+                    .map(|&id| CoreSingleData {
+                        id: id as i32,
+                        l2: 0,
+                        enabled: is_enabled(id),
+                        locked: locked.contains(&id),
+                    })
+                    .collect();
+                let all_on = cluster_on == ids.len();
+                e_clusters.push(CoreClusterData {
+                    title: gname.replace("L2 ", "L2 #").into(),
+                    ratio: format!("{cluster_on}/{}", ids.len()).into(),
+                    toggle_label: t(if all_on { ClearAll } else { SelectAll }).into(),
+                    toggle_cmd: format!("core:{gname}").into(),
+                    all_on,
+                    cores: list(cores),
+                });
+            }
+        }
+        ui.set_cores_summary(format!("{on_cores} / {total_cores}").into());
+        set_model(ui.get_p_cores(), |m| ui.set_p_cores(m), p_cores);
+        set_model(ui.get_e_clusters(), |m| ui.set_e_clusters(m), e_clusters);
+    }
+
+    // Auto switching
+    let state_map = &v.get("GetSettingsJSON")["stateMap"];
+    let name_for_id = |id: &Value| -> SharedString {
+        if id.is_null() {
+            return t(DefaultOpt).into();
+        }
+        all_profiles
+            .iter()
+            .find(|p| p["id"] == *id)
+            .map(|p| string(&p["name"]).into())
+            .unwrap_or_else(|| string(id).into())
+    };
+    ui.set_assign_ac(name_for_id(&state_map["ac"]));
+    ui.set_assign_tc(name_for_id(&state_map["type_c"]));
+    ui.set_assign_bat(name_for_id(&state_map["bat"]));
+    ui.set_assign_wc(name_for_id(&state_map["wc"]));
+    ui.set_assign_now_source(ui.get_power());
+    ui.set_assign_now_profile(active["name"].as_str().unwrap_or("—").into());
+
+    let mut cmp_h = Vec::new();
+    let mut cmp_g = Vec::new();
+    let mut cmp_e = Vec::new();
+    let mut cmp_f = Vec::new();
+    let mut cmp_d = Vec::new();
+    for (label, key) in [("AC", "ac"), ("Type-C", "type_c"), (t(Battery), "bat")] {
+        let target_id = &state_map[key];
+        if let Some(prof) = all_profiles
+            .iter()
+            .find(|p| p["id"] == *target_id)
+            .or_else(|| all_profiles.first())
+        {
+            cmp_h.push(format!("{label}: {}", string(&prof["name"])).into());
+            cmp_g.push(string(&prof["cpu"]["governor"]).into());
+            cmp_e.push(string(&prof["cpu"]["energyPerformancePreference"]).into());
+            cmp_f.push(string(&prof["fan"]["fanProfile"]).into());
+            cmp_d.push(format!("{}%", prof["display"]["brightness"].as_u64().unwrap_or(65)).into());
+        }
+    }
+    set_model(
+        ui.get_compare_headers(),
+        |m| ui.set_compare_headers(m),
+        cmp_h,
+    );
+    set_model(ui.get_compare_govs(), |m| ui.set_compare_govs(m), cmp_g);
+    set_model(ui.get_compare_epps(), |m| ui.set_compare_epps(m), cmp_e);
+    set_model(ui.get_compare_fans(), |m| ui.set_compare_fans(m), cmp_f);
+    set_model(
+        ui.get_compare_displays(),
+        |m| ui.set_compare_displays(m),
+        cmp_d,
+    );
+
+    ui.set_gate_status(
+        t(if Feature::Rapl.advertised(v.get("GetCapabilitiesJSON")) {
+            Advertised
+        } else {
+            Unsupported
+        })
+        .into(),
+    );
+}
+
+fn update_cooling(ui: &Shell, v: &Vm) {
+    let t = |m| v.t(m);
+    let c = v.channel;
+    let fan_name = v
+        .draft
+        .fans
+        .as_ref()
+        .map(|f| f.name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("—");
+    ui.set_current_fan_name(fan_name.into());
+    ui.set_new_fan_name(v.draft.value("fan-name").into());
+    ui.set_temp_override_active(v.get("HasTemporaryFanCurves") == true);
+    ui.set_cool_channel(c as i32);
+    set_model(
+        ui.get_channel_choices(),
+        |m| ui.set_channel_choices(m),
+        choices(&["CPU", "dGPU", t(CoolerShort)], "channel", c),
+    );
+
+    // 3-column preset preview tiles
+    let active_fan = v.get("GetActiveProfileJSON")["fan"]["fanProfile"]
+        .as_str()
+        .unwrap_or("");
+    let all_profiles = array(v.get("GetProfilesJSON"));
+    let owners: Vec<String> = all_profiles
+        .iter()
+        .filter(|p| p["fan"]["fanProfile"] == fan_name)
+        .map(|p| string(&p["name"]))
+        .collect();
+    ui.set_assigned_profiles_text(owners.join(" · ").into());
+
+    let custom_fans = array(v.get("GetCustomFanProfilesJSON"));
+    let mut presets = Vec::new();
+    for entry in array(v.get("GetFanProfileNames")) {
+        let id = string(&entry["id"]);
+        let name = string(&entry["name"]);
+        let (cpu, gpu, wc) = builtin_preset_curves(&name);
+        presets.push(CoolPresetTileData {
+            id: id.into(),
+            name: name.clone().into(),
+            meta: format!(
+                "{}{}",
+                t(Builtin),
+                if name == active_fan {
+                    format!(" · {}", t(Assigned))
+                } else {
+                    String::new()
+                }
+            )
+            .into(),
+            selected: name == fan_name,
+            builtin: true,
+            path_cpu: mini_curve_path(&cpu).into(),
+            path_gpu: mini_curve_path(&gpu).into(),
+            path_wc: mini_curve_path(&wc).into(),
+        });
+    }
+    for entry in custom_fans {
+        let id = string(&entry["id"]);
+        let name = string(&entry["name"]);
+        let (cpu, gpu, wc) = builtin_preset_curves("Balanced");
+        presets.push(CoolPresetTileData {
+            id: id.into(),
+            name: name.clone().into(),
+            meta: format!(
+                "{}{}",
+                t(Custom),
+                if name == active_fan {
+                    format!(" · {}", t(Assigned))
+                } else {
+                    String::new()
+                }
+            )
+            .into(),
+            selected: name == fan_name,
+            builtin: false,
+            path_cpu: mini_curve_path(&cpu).into(),
+            path_gpu: mini_curve_path(&gpu).into(),
+            path_wc: mini_curve_path(&wc).into(),
+        });
+    }
+    set_model(ui.get_cool_presets(), |m| ui.set_cool_presets(m), presets);
+
+    // BLE Status & Controls
+    let wc_sup = v.get("GetWaterCoolerSupported") == true;
+    let wc_conn = v.get("GetWaterCoolerConnected") == true;
+    let wc_en = v.get("IsWaterCoolerEnabled") == true;
+    let wc_auto = v.get("IsWaterCoolerAutoControlEnabled") == true;
+    let manual_lvl = v
+        .get("GetWaterCoolerPumpLevel")
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .and_then(|n| ucc_core::SafePumpVoltage::from_discrete_code(n).ok())
+        .map_or(0, |x| x.speed_level() as usize);
+    ui.set_wc_supported(wc_sup);
+    ui.set_wc_connected(wc_conn);
+    ui.set_wc_enabled(wc_en);
+    ui.set_wc_auto(wc_auto);
+    ui.set_wc_manual_level(manual_lvl as i32);
+    ui.set_wc_fan_val(
+        v.get("GetWaterCoolerFanSpeed")
+            .as_i64()
+            .unwrap_or(50)
+            .clamp(0, 100) as i32,
+    );
+
+    let levels = [t(Off), "7 V", "8 V", "11 V"];
+    let points = v.points();
+    if points.is_empty() {
+        set_model(ui.get_knots(), |m| ui.set_knots(m), vec![]);
+        return;
+    }
+
+    let sel = v.selected.min(points.len() - 1);
+    let (temp, duty) = points[sel];
+    let val_label = if c == 3 {
+        levels.get(duty as usize).unwrap_or(&"—").to_string()
+    } else {
+        format!("{duty}%")
+    };
+
+    let curve_path = if c == 3 {
+        stepped_pump_path(&points)
+    } else {
+        let mut p = String::new();
+        for (i, (x, y)) in points.iter().enumerate() {
+            let ax = (*x as f32 - 20.0) * 10.0;
+            let ay = 138.0 - 134.0 * (*y as f32) / 100.0;
+            p.push_str(&format!(
+                "{}{ax:.1} {ay:.1}",
+                if i == 0 { 'M' } else { 'L' }
+            ));
+        }
+        p
+    };
+    let live_x = ((temp as f32 - 20.0) * 10.0).clamp(0.0, 800.0);
+    let knots: Vec<CurveKnot> = points
+        .iter()
+        .enumerate()
+        .map(|(i, (pt, py))| CurveKnot {
+            x: ((*pt as f32) - 20.0) / 80.0,
+            y: (138.0 - 134.0 * (*py as f32) / if c == 3 { 3.0 } else { 100.0 }) / 140.0,
+            selected: i == sel,
+        })
+        .collect();
+
+    ui.set_curve_left(
+        format!(
+            "{}: {temp} °C · {val_label}",
+            if c == 3 { t(Pump) } else { t(Fans) }
+        )
+        .into(),
+    );
+    ui.set_curve_right(
+        if c < 2 {
+            t(AirRange)
+        } else if c == 2 {
+            t(WaterRange)
+        } else {
+            t(Pump)
+        }
+        .into(),
+    );
+    ui.set_curve_path(curve_path.into());
+    ui.set_live_line_path(format!("M{live_x:.1} 0V140").into());
+    ui.set_selected_point_label(format!("{temp} °C · {val_label}").into());
+    set_model(ui.get_knots(), |m| ui.set_knots(m), knots);
+
+    if v.route.1 == 2 && wc_auto {
+        set_model(
+            ui.get_wc_pump_choices(),
+            |m| ui.set_wc_pump_choices(m),
+            choices(&levels, "step", duty as usize),
+        );
+    } else {
+        set_model(
+            ui.get_wc_pump_choices(),
+            |m| ui.set_wc_pump_choices(m),
+            choices(&levels, "pump", manual_lvl),
+        );
+    }
+}
+
+fn update_power(ui: &Shell, v: &Vm) {
+    let t = |m| v.t(m);
+    let config = v.draft.policy.as_ref().unwrap_or(&Value::Null);
+
+    let cur_mode = &v.get("GetPowerPolicyJSON")["manual_mode"];
+    let m_choices: Vec<Choice> = ["auto", "ac", "type_c", "bat"]
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            choice(
+                [t(Automatic), "AC", "Type-C", t(Battery)][i],
+                format!("mode:{m}"),
+                cur_mode == *m,
+            )
+        })
+        .collect();
+    set_model(
+        ui.get_power_mode_choices(),
+        |m| ui.set_power_mode_choices(m),
+        m_choices,
+    );
+
+    let bat = &v.get("session")["batteries"][0];
+    ui.set_power_source_summary(ui.get_power());
+    ui.set_battery_pct(scaled_unit(&bat["capacity"], "%").into());
+    ui.set_battery_state(localize_battery_status(
+        v,
+        bat["status"].as_str().unwrap_or(""),
+    ));
+
+    let cur_start = v.get("GetChargeStartThreshold");
+    let start_c: Vec<Choice> = array(v.get("GetChargeStartAvailableThresholds"))
+        .iter()
+        .map(|n| choice(format!("{n}%"), format!("charge:from:{n}"), n == cur_start))
+        .collect();
+    set_model(
+        ui.get_charge_from_choices(),
+        |m| ui.set_charge_from_choices(m),
+        start_c,
+    );
+
+    let cur_end = v.get("GetChargeEndThreshold");
+    let end_c: Vec<Choice> = array(v.get("GetChargeEndAvailableThresholds"))
+        .iter()
+        .map(|n| choice(format!("{n}%"), format!("charge:to:{n}"), n == cur_end))
+        .collect();
+    set_model(
+        ui.get_charge_to_choices(),
+        |m| ui.set_charge_to_choices(m),
+        end_c,
+    );
+
+    let cp: Vec<Choice> = array(v.get("GetChargingProfilesAvailable"))
+        .iter()
+        .filter_map(|n| n.as_str())
+        .map(|s| {
+            choice(
+                s,
+                format!("charging-profile:{s}"),
+                v.get("GetCurrentChargingProfile") == s,
+            )
+        })
+        .collect();
+    set_model(
+        ui.get_charging_profile_choices(),
+        |m| ui.set_charging_profile_choices(m),
+        cp,
+    );
+
+    let cpr: Vec<Choice> = array(v.get("GetChargingPrioritiesAvailable"))
+        .iter()
+        .filter_map(|n| n.as_str())
+        .map(|s| {
+            choice(
+                s,
+                format!("priority:{s}"),
+                v.get("GetCurrentChargingPriority") == s,
+            )
+        })
+        .collect();
+    set_model(
+        ui.get_charging_priority_choices(),
+        |m| ui.set_charging_priority_choices(m),
+        cpr,
+    );
+
+    ui.set_policy_enabled(config["enabled"] == true);
+    ui.set_wake_only_lid_kb(config["lid"]["wakeOnlyLidAndKeyboard"] == true);
+    ui.set_active_power_col(string(&v.get("GetPowerPolicyJSON")["real_power_source"]).into());
+
+    let triple_rows: Vec<PolicyTripleRow> = [
+        ("governor", "Governor"),
+        ("epp", "EPP"),
+        ("aspm", "PCIe ASPM"),
+    ]
+    .iter()
+    .map(|(k, lbl)| PolicyTripleRow {
+        label: (*lbl).into(),
+        val_ac: string(&config["cpu"]["ac"][*k]).into(),
+        cmd_ac: format!("policy:ac:{k}").into(),
+        val_tc: string(&config["cpu"]["type_c"][*k]).into(),
+        cmd_tc: format!("policy:type_c:{k}").into(),
+        val_bat: string(&config["cpu"]["bat"][*k]).into(),
+        cmd_bat: format!("policy:bat:{k}").into(),
+    })
+    .collect();
+    set_model(
+        ui.get_cpu_policy_rows(),
+        |m| ui.set_cpu_policy_rows(m),
+        triple_rows,
+    );
+
+    // Tab 1: Processes & Devices
+    ui.set_session_available(!v.get("session").is_null());
+    ui.set_confirm_stop_label(
+        v.confirmation
+            .as_deref()
+            .and_then(|s| s.strip_prefix("stop:"))
+            .unwrap_or("")
+            .into(),
+    );
+    let procs: Vec<ProcessRowData> = array(&v.get("session")["processes"])
+        .iter()
+        .map(|p| ProcessRowData {
+            name: string(&p["name"]).into(),
+            pid: string(&p["pid"]).into(),
+            detail: "".into(),
+            cmd: format!("stop:{}:{}", p["pid"], p["startTime"]).into(),
+        })
+        .collect();
+    set_model(ui.get_processes(), |m| ui.set_processes(m), procs);
+
+    let mut devs: Vec<_> = array(&config["devices"]).iter().enumerate().collect();
+    devs.sort_by_key(|(_, d)| device_order(d));
+    let dev_rows: Vec<DevicePolicyRow> = devs
+        .into_iter()
+        .map(|(i, d)| DevicePolicyRow {
+            name: string(&d["name"]).into(),
+            sub: string(&d["type"]).into(),
+            ac_val: string(&d["ac_val"]).into(),
+            cmd_ac: format!("device:{i}:ac").into(),
+            tc_val: string(&d["type_c_val"]).into(),
+            cmd_tc: format!("device:{i}:type_c").into(),
+            bat_val: string(&d["bat_val"]).into(),
+            cmd_bat: format!("device:{i}:bat").into(),
+        })
+        .collect();
+    set_model(ui.get_device_rows(), |m| ui.set_device_rows(m), dev_rows);
+}
+
+fn update_peripherals(ui: &Shell, v: &Vm) {
+    let t = |m| v.t(m);
+    let settings = v.get("GetLightbarSettingsJSON");
+    let caps = v.get("GetKeyboardBacklightCapabilitiesJSON");
+    let zones = crate::keyboard::count(v);
+
+    ui.set_kb_supported(zones > 0);
+    ui.set_kb_selected_count(v.draft.zones.len() as i32);
+    ui.set_kb_total_zones(zones as i32);
+    ui.set_bar_supported(settings["power_settings"].is_object());
+    ui.set_logo_supported(settings["lid_logo"].is_object());
+
+    let primary_layout = if crate::keyboard::is_calibrated(v) {
+        "MECHREVO · 101"
+    } else {
+        "ANSI · 104"
+    };
+    set_model(
+        ui.get_kb_layout_choices(),
+        |m| ui.set_kb_layout_choices(m),
+        choices(
+            &[primary_layout, "ISO · 105"],
+            "layout",
+            v.pref.iso as usize,
+        ),
+    );
+    set_model(
+        ui.get_light_source_choices(),
+        |m| ui.set_light_source_choices(m),
+        choices(&["AC", "Type-C", t(Battery)], "bar", v.selected.min(2)),
+    );
+
+    if v.route.1 == 0 && zones > 0 {
+        set_model(
+            ui.get_tiles(),
+            |m| ui.set_tiles(m),
+            crate::keyboard::tiles(v),
+        );
+    }
+
+    let (hex, level_str) = crate::keyboard::current(v);
+    let rgb = crate::keyboard::parse_rgb(&hex).unwrap_or([102, 238, 209]);
+    let level = level_str.parse::<i32>().unwrap_or(100);
+    ui.set_light_hex(hex.into());
+    ui.set_light_r(i32::from(rgb[0]));
+    ui.set_light_g(i32::from(rgb[1]));
+    ui.set_light_b(i32::from(rgb[2]));
+    ui.set_light_max(if v.route.1 == 0 {
+        caps["maxBrightness"].as_i64().unwrap_or(255).clamp(1, 255) as i32
+    } else {
+        255
+    });
+    ui.set_light_level(level.clamp(0, ui.get_light_max()));
+}
+
+fn update_settings(ui: &Shell, v: &Vm, backend: &str, opaque: bool, side_eff: i32) {
+    let p = &v.pref;
+
+    ui.set_highlight_lang(v.highlight);
+    ui.set_lang_filter(v.lang_filter.clone().into());
+    let q = v.lang_filter.trim().to_lowercase();
+    let langs = [
+        (
+            "RU",
+            "Русский",
+            "Russian",
+            !p.english,
+            "lang:0",
+            "ru russian русский",
+        ),
+        (
+            "EN",
+            "English",
+            "Английский",
+            p.english,
+            "lang:1",
+            "en english английский",
+        ),
+    ];
+    let lang_rows: Vec<LangOptionData> = langs
+        .into_iter()
+        .filter(|(_, nat, oth, _, _, hay)| {
+            q.is_empty()
+                || nat.to_lowercase().contains(&q)
+                || oth.to_lowercase().contains(&q)
+                || hay.contains(&q)
+        })
+        .map(|(tag, nat, oth, active, cmd, _)| LangOptionData {
+            tag: tag.into(),
+            native: nat.into(),
+            other: oth.into(),
+            active,
+            cmd: cmd.into(),
+        })
+        .collect();
+    set_model(ui.get_languages(), |m| ui.set_languages(m), lang_rows);
+
+    ui.set_theme_idx(p.theme);
+    ui.set_motion_mode(p.motion);
+    ui.set_motion_battery_save(p.motion_battery_save);
+    ui.set_recorder(v.recorder);
+    ui.set_qt_path(v.draft.value("qt").into());
+
+    ui.set_window_level(p.window);
+    ui.set_side_level(side_eff);
+    ui.set_linked_side(p.linked_side);
+    ui.set_density_idx(p.density);
+    ui.set_tint_idx(p.tint);
+    ui.set_blur_idx(if backend.is_empty() { 2 } else { p.blur_mode });
+    ui.set_compositor_name(backend.into());
+    let c_eff = if opaque || p.theme >= 2 {
+        100
+    } else {
+        (p.window + [5, 10, 15, 100][p.density.clamp(0, 3) as usize]).min(100)
+    };
+    let w_eff = if opaque || p.theme >= 2 {
+        100
+    } else {
+        p.window
+    };
+    let s_eff = if opaque || p.theme >= 2 {
+        100
+    } else {
+        side_eff
+    };
+    ui.set_effective_alpha(format!("{w_eff}% / {s_eff}% / {c_eff}%").into());
+
+    // Experimental MUX & Hotkeys
+    let mux = v.get("GetMuxStateJSON");
+    ui.set_mux_writable(mux["writable"] == true);
+    let mux_c: Vec<Choice> = array(&mux["supportedModes"])
+        .iter()
+        .map(|m| {
+            choice(
+                string(m),
+                format!("mux:{}", string(m)),
+                mux["bootMode"] == *m,
+            )
+        })
+        .collect();
+    set_model(ui.get_mux_choices(), |m| ui.set_mux_choices(m), mux_c);
+    ui.set_mux_confirm_mode(
+        v.confirmation
+            .as_deref()
+            .and_then(|s| s.strip_prefix("mux:"))
+            .unwrap_or("")
+            .into(),
+    );
+
+    let hk_rows: Vec<PolicyTripleRow> = ucc_core::VALID_HOTKEY_IDS
+        .iter()
+        .filter_map(|&key| {
+            let val = v.get("GetHotkeyActionsJSON").get(key)?;
+            Some(PolicyTripleRow {
+                label: key.into(),
+                val_ac: string(val).into(),
+                cmd_ac: format!("hotkey:{key}").into(),
+                val_tc: Default::default(),
+                cmd_tc: Default::default(),
+                val_bat: Default::default(),
+                cmd_bat: Default::default(),
+            })
+        })
+        .collect();
+    set_model(ui.get_hotkey_rows(), |m| ui.set_hotkey_rows(m), hk_rows);
+}
+
+fn update_diagnostics(ui: &Shell, v: &Vm) {
+    let t = |m| v.t(m);
+    let sys = v.get("GetSystemInfoJSON");
+    let health = v.get("GetDriverHealthJSON");
+    let diag = v.get("GetDiagnosticsJSON");
+    let active = v.get("GetActiveProfileJSON");
+    let limits: Vec<String> = array(&active["odmPowerLimits"])
+        .iter()
+        .filter_map(|n| n.as_u64().map(|w| w.to_string()))
+        .collect();
+    let limits_str = if limits.is_empty() {
+        t(Defaults).to_string()
+    } else {
+        format!("{} W", limits.join(" / "))
+    };
+    let dgpu_cold = sleeping(&v.data);
+    let gpu_name = string(&sys["dGPU"]);
+    let model = string(&sys["boardName"]);
+    let cpu_name = string(&sys["CPU"]);
+
+    let hw_left = vec![
+        DiagPair {
+            label: t(ModelWord).into(),
+            value: model.clone().into(),
+            tone: 0,
+        },
+        DiagPair {
+            label: "CPU".into(),
+            value: cpu_name.clone().into(),
+            tone: 0,
+        },
+        DiagPair {
+            label: "PL1 / PL2 / PL4".into(),
+            value: limits_str.into(),
+            tone: 0,
+        },
+    ];
+    let hw_right = vec![
+        DiagPair {
+            label: "dGPU".into(),
+            value: if dgpu_cold {
+                format!("{gpu_name} · D3cold")
+            } else {
+                gpu_name.clone()
+            }
+            .into(),
+            tone: if dgpu_cold { 2 } else { 0 },
+        },
+        DiagPair {
+            label: t(Source).into(),
+            value: ui.get_power(),
+            tone: 0,
+        },
+        DiagPair {
+            label: t(Active).into(),
+            value: active["name"].as_str().unwrap_or("—").into(),
+            tone: 1,
+        },
+    ];
+    set_model(ui.get_hw_left(), |m| ui.set_hw_left(m), hw_left);
+    set_model(ui.get_hw_right(), |m| ui.set_hw_right(m), hw_right);
+
+    let drv_ok = health["available"] == true;
+    let drv_name = string(&health["driver"]);
+    let mut svc_rows = vec![
+        DiagPair {
+            label: t(ServiceVersion).into(),
+            value: string(v.get("UccdVersion")).into(),
+            tone: if v.online { 1 } else { 3 },
+        },
+        DiagPair {
+            label: t(DriverWord).into(),
+            value: format!(
+                "{drv_name} · {}",
+                t(if drv_ok { AvailableWord } else { Unsupported })
+            )
+            .into(),
+            tone: if drv_ok { 1 } else { 3 },
+        },
+        DiagPair {
+            label: t(LifecycleWord).into(),
+            value: string(&diag["lifecycle"]).into(),
+            tone: 0,
+        },
+        DiagPair {
+            label: t(ContractWord).into(),
+            value: string(&diag["contract"]).into(),
+            tone: 0,
+        },
+    ];
+    if !v.failure.is_empty() {
+        svc_rows.push(DiagPair {
+            label: t(Failed).into(),
+            value: v.failure.clone().into(),
+            tone: 2,
+        });
+    }
+    set_model(ui.get_service_rows(), |m| ui.set_service_rows(m), svc_rows);
+
+    ui.set_about_tab(v.about_tab as i32);
+    ui.set_diag_model(model.into());
+    ui.set_diag_cpu(cpu_name.into());
+    ui.set_diag_gpu(gpu_name.into());
+    ui.set_diag_driver(if drv_ok { "available" } else { "missing" }.into());
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn interleaved_history_keeps_each_sensor_connected() -> crate::Result<()> {
+        let mut bytes = Vec::new();
+        for (id, times) in [
+            (0, vec![0_i64, 2000, 4000]),
+            (1, vec![500, 2500, 4500]),
+            (4, vec![0, 4000]),
+            (5, vec![500, 2500, 4500]),
+        ] {
+            bytes.push(id);
+            bytes.extend((times.len() as u32).to_ne_bytes());
+            for time in times {
+                bytes.extend(time.to_ne_bytes());
+                bytes.extend((60.0 + f64::from(id)).to_ne_bytes());
+            }
+        }
+        let history = crate::ipc::decode(&bytes)?;
+        let rows = array(&history).iter().collect::<Vec<_>>();
+        for (sensor, count) in [("0", 3), ("1", 3), ("4", 2), ("5", 3)] {
+            let path = series_path(&rows, sensor, 0, 5000, 100.);
+            assert_eq!(path.matches('M').count(), 1, "{sensor}: {path}");
+            assert_eq!(path.matches('L').count(), count - 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_sleep_and_long_gaps_break_only_the_affected_line() {
+        let samples = [
+            json!({"t":0,"0":67,"4":44}),
+            json!({"t":1000,"0":65,"4":null}),
+            json!({"t":2000,"0":64,"4":47}),
+            json!({"t":3000,"0":68,"4":48}),
+            json!({"t":11000,"0":68}),
+            json!({"t":18000,"0":68,"4":49}),
+        ];
+        let rows = samples.iter().collect::<Vec<_>>();
+        let gpu = series_path(&rows, "4", 0, 20000, 100.);
+        assert_eq!(gpu.matches('M').count(), 3);
+        let cpu = series_path(&rows, "0", 0, 20000, 100.);
+        assert_eq!(cpu.matches('M').count(), 1);
+        assert_eq!(cpu.matches('L').count(), 5);
+    }
+}

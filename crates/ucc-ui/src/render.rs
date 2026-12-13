@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Explicitly offline. Only compiled for tests and the render-png exporter.
+#[cfg(test)]
+use super::style;
+use super::{
+    ipc::{self, Call, Client, Reply, Route, Work},
+    model::Vm,
+    settings::Preferences,
+    view::View,
+    Result,
+};
+use serde_json::{json, Value};
+use slint::{
+    platform::{
+        self,
+        software_renderer::{
+            MinimalSoftwareWindow, PremultipliedRgbaColor as Pixel, RepaintBufferType,
+        },
+    },
+    ComponentHandle, PhysicalSize,
+};
+use std::rc::Rc;
+#[cfg(feature = "render-png")]
+use std::{fs::File, io::BufWriter, path::Path};
+use ucc_ui::Shell;
+
+struct Platform(Rc<MinimalSoftwareWindow>);
+impl platform::Platform for Platform {
+    fn create_window_adapter(
+        &self,
+    ) -> std::result::Result<Rc<dyn platform::WindowAdapter>, slint::PlatformError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[derive(Default)]
+pub struct Mock {
+    pub calls: Vec<Call>,
+    pub battery: bool,
+}
+
+impl Client for Mock {
+    fn call(&mut self, c: &Call) -> Reply {
+        self.calls.push(c.clone());
+        let mut p = ucc_core::UccProfile::new("office", "Офисный");
+        p.cpu.governor = "powersave".into();
+        p.cpu.energy_performance_preference = "balance_performance".into();
+        p.odm_power_limits = vec![35, 65, 90];
+        p.fan.fan_profile = "Quiet".into();
+        p.display.brightness = 65;
+        p.keyboard.keyboard_profile_data = json!({"brightness":120}).to_string();
+        for (i, speed) in [
+            0, 0, 0, 0, 0, 0, 25, 29, 34, 41, 52, 68, 80, 89, 100, 100, 100,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let temp = 20 + i as i32 * 5;
+            let point = ucc_core::FanPoint::new(temp, *speed);
+            p.fan.table_cpu.push(point);
+            p.fan.table_gpu.push(point);
+            p.fan
+                .table_water_cooler_fan
+                .push(ucc_core::FanPoint::new(temp, *speed / 2));
+            p.fan
+                .table_pump
+                .push(ucc_core::PumpPoint::new(temp, ((i / 4) as u8).min(3)));
+        }
+        use ucc_contracts::*;
+        let v = match c {
+            Call::Read(k) => match *k {
+                "GetActiveLeasesJSON" => json!(GetActiveLeasesResponseDto {
+                    contract_version: CONTRACT_VERSION,
+                    generation: 1,
+                    leases: vec![LeaseHandle {
+                        lease_id: 1,
+                        acquired_seq: 1,
+                        resource: LeaseResource::TempProfile,
+                        scope: LeaseScope::SessionBound,
+                        priority: LeasePriority::User,
+                        principal: "ucc-cli · DEMO".into(),
+                        session: None,
+                        acquired_at_awake_ns: 1,
+                        expires_at_awake_ns: None,
+                        revoke_on_power_state_change: true,
+                        is_active_console: true,
+                        payload: Value::Null,
+                    }]
+                }),
+                "GetDeviceName" => json!("MECHREVO YAOSHI / Series-X6AR55xY"),
+                "GetPowerPolicyJSON" => {
+                    json!({"real_power_source":if self.battery{"bat"}else{"ac"},"manual_mode":"auto"})
+                }
+                "GetActiveProfileJSON" => json!(p),
+                "GetProfilesJSON" => {
+                    json!([{"id":"quiet","name":"Тихий","cpu":{"governor":"powersave","energyPerformancePreference":"power"},"fan":{"fanProfile":"Silent"},"display":{"brightness":50}},p,{"id":"turbo","name":"Турбо","cpu":{"governor":"performance","energyPerformancePreference":"performance"},"fan":{"fanProfile":"Cool"},"display":{"brightness":80}}])
+                }
+                "GetSettingsJSON" => json!({
+                    "stateMap": {"ac": "office", "type_c": "quiet", "bat": "quiet", "wc": "turbo"}
+                }),
+                "GetCpuTopologyJSON" => json!((0..24)
+                    .map(|id| json!({"id":id,"type":if id<8{"P"}else{"E"},"l2Id":if id<8{id}else{8+(id-8)/4},"hotpluggable":id!=0}))
+                    .collect::<Vec<_>>()),
+                "GetCpuPowerValuesJSON" => json!({"powerDraw":32}),
+                "GetCpuFrequencyMHz" => json!(3800),
+                "GetDGpuInfoValuesJSON" => json!({"powerDraw":18,"temp":46,"coreFrequency":1600}),
+                "GetCapabilitiesJSON" => {
+                    json!(ucc_contracts::GetCapabilitiesResponseDto::from_snapshot(Default::default()))
+                }
+                "GetWaterCoolerSupported"
+                | "IsWaterCoolerEnabled"
+                | "GetWaterCoolerConnected"
+                | "IsWaterCoolerAutoControlEnabled" => json!(true),
+                "GetWaterCoolerPumpLevel" => json!(2),
+                "GetWaterCoolerFanSpeed" => json!(45),
+                "GetFanProfileNames" => json!(["Silent", "Quiet", "Balanced", "Cool", "Freezy"]
+                    .map(|n| json!({"id":n,"name":n}))),
+                "GetPowerDeviceSettingsJSON" => json!({
+                    "enabled": true,
+                    "cpu": {
+                        "ac": {"governor":"performance","epp":"performance","aspm":"performance"},
+                        "type_c": {"governor":"powersave","epp":"balance_power","aspm":"default"},
+                        "bat": {"governor":"powersave","epp":"power","aspm":"powersave"}
+                    },
+                    "lid": {"wakeOnlyLidAndKeyboard": true},
+                    "devices": [
+                        {"name":"NVIDIA RTX 5080","type":"pci","path":"/sys/bus/pci/devices/0000:01:00.0/power/control","ac_val":"on","type_c_val":"auto","bat_val":"auto"},
+                        {"name":"Intel Wi-Fi 7","type":"pci","path":"/sys/bus/pci/devices/0000:02:00.0/power/control","ac_val":"on","type_c_val":"auto","bat_val":"auto"},
+                        {"name":"HD Audio","type":"pci","path":"/sys/bus/pci/devices/0000:00:1f.3/power/control","ac_val":"on","type_c_val":"auto","bat_val":"auto"},
+                        {"name":"USB Receiver","type":"usb","path":"/sys/bus/usb/devices/1-3/power/control","ac_val":"on","type_c_val":"on","bat_val":"auto"}
+                    ]
+                }),
+                "GetChargingProfilesAvailable" => json!(["standard", "balanced", "stationary"]),
+                "GetCurrentChargingProfile" => json!("balanced"),
+                "GetChargingPrioritiesAvailable" => json!(["performance", "charging"]),
+                "GetCurrentChargingPriority" => json!("performance"),
+                "GetChargeStartThreshold" => json!(40),
+                "GetChargeEndThreshold" => json!(80),
+                "GetChargeStartAvailableThresholds" => json!([30, 40, 50, 60]),
+                "GetChargeEndAvailableThresholds" => json!([70, 80, 90, 100]),
+                "GetKeyboardBacklightCapabilitiesJSON" => {
+                    json!({"zones":126,"maxBrightness":255})
+                }
+                "GetKeyboardBacklightStatesJSON" => json!((0..126)
+                    .map(|i| json!({"brightness":150,"red":26+i/2,"green":108-i/2,"blue":106+i/3}))
+                    .collect::<Vec<_>>()),
+                "GetLightbarSettingsJSON" => json!({
+                    "managed":true,
+                    "power_settings":{"ac":{"brightness_val":150,"color_mode":[68,182,239]}},
+                    "lid_logo":{"enabled":true,"color":[98,228,190],"brightness":170}
+                }),
+                "GetDriverHealthJSON" => json!({"available":true,"driver":"uwcc-rs"}),
+                "GetSystemInfoJSON" => json!({
+                    "boardName":"YAOSHI Series-X6AR55xY",
+                    "CPU":"Intel Core Ultra 9 275HX",
+                    "dGPU":"GeForce RTX 5080 Laptop GPU"
+                }),
+                "GetDiagnosticsJSON" => json!({"lifecycle":"running","contract":"M16"}),
+                "GetMuxStateJSON" => {
+                    json!({"writable":true,"supportedModes":["mshybrid","dgpu_only","igpu_only"],"bootMode":"mshybrid"})
+                }
+                "GetHotkeyActionsJSON" => json!({"fn_f2":"default","fan_boost":"firmware"}),
+                "UccdVersion" => json!("1.2.0 · DEMO"),
+                _ => Value::Null,
+            },
+            Call::Session(processes) => json!({
+                "gpuState":"active",
+                "batteries":[{"capacity":76,"status":"Charging"}],
+                "processes": if *processes {
+                    json!([{"pid":2480,"name":"Blender · DEMO","startTime":168}])
+                } else {
+                    json!([])
+                }
+            }),
+            Call::History(_) => json!((0..=150)
+                .map(|i| {
+                    let x = i as f64;
+                    let mut v = json!({
+                        "t":1000000+2000*i,
+                        "0":55.+(x/8.).sin()*6.+(x*4.8).cos()*3.,
+                        "1":44.,
+                        "2":32.+((x/5.).sin()*8.).abs(),
+                        "3":3800.+((x/7.).cos()*400.),
+                        "5":32.,
+                        "6":18.,
+                        "7":1600.,
+                        "8":800.
+                    });
+                    if !(56..80).contains(&i) {
+                        v["4"] = json!(46. + (x / 7.).cos() * 3. + (x * 2.7).sin() * 2.);
+                    }
+                    v
+                })
+                .collect::<Vec<_>>()),
+            _ => json!(true),
+        };
+        Ok(v)
+    }
+}
+
+pub fn sample(v: &mut Vm, route: Route) {
+    v.change(route);
+    let w = Work {
+        light_mode: 0,
+        route,
+        full: true,
+        write: None,
+        since: 0,
+        version: 0,
+    };
+    v.apply(ipc::collect(&mut Mock::default(), w));
+}
+
+struct Studio {
+    ui: Shell,
+    window: Rc<MinimalSoftwareWindow>,
+    pixels: Vec<Pixel>,
+    vm: Vm,
+    view: View,
+}
+
+impl Studio {
+    fn new() -> Result<Self> {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        platform::set_platform(Box::new(Platform(window.clone())))?;
+        let ui = Shell::new()?;
+        let mut vm = Vm::new(Preferences::default());
+        sample(&mut vm, Route(0, 0));
+        let mut view = View::new("Hyprland")?;
+        view.update(&ui, &vm)?;
+        ui.show()?;
+        window.set_size(PhysicalSize::new(1200, 780));
+        Ok(Self {
+            ui,
+            window,
+            pixels: vec![Pixel::default(); 1200 * 780],
+            vm,
+            view,
+        })
+    }
+
+    fn draw(&mut self) -> (i32, i32, u32, u32) {
+        platform::update_timers_and_animations();
+        let mut damage = (0, 0, 0, 0);
+        self.window.draw_if_needed(|renderer| {
+            let area = renderer.render(&mut self.pixels, self.window.size().width as usize);
+            let pos = area.bounding_box_origin();
+            let size = area.bounding_box_size();
+            damage = (pos.x, pos.y, size.width, size.height);
+        });
+        damage
+    }
+}
+
+#[cfg(feature = "render-png")]
+fn save(app: &Studio, path: &Path) -> Result<()> {
+    let size = app.window.size();
+    let mut encoder =
+        png::Encoder::new(BufWriter::new(File::create(path)?), size.width, size.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    let mut bytes = Vec::with_capacity(app.pixels.len() * 4);
+    for p in &app.pixels {
+        let straight = |v: u8| {
+            if p.alpha == 0 {
+                0
+            } else {
+                ((u32::from(v) * 255 + u32::from(p.alpha) / 2) / u32::from(p.alpha)).min(255) as u8
+            }
+        };
+        bytes.extend([
+            straight(p.red),
+            straight(p.green),
+            straight(p.blue),
+            p.alpha,
+        ]);
+    }
+    writer.write_image_data(&bytes)?;
+    writer.finish()?;
+    Ok(())
+}
+
+#[cfg(feature = "render-png")]
+pub fn export(dir: &Path) -> Result<()> {
+    let mut s = Studio::new()?;
+    std::fs::create_dir_all(dir)?;
+    for (name, hub, tab) in [
+        ("overview", 0, 0),
+        ("center", 0, 0),
+        ("monitor", 0, 1),
+        ("profiles", 1, 0),
+        ("cores", 1, 1),
+        ("auto", 1, 2),
+        ("rapl", 1, 3),
+        ("fan", 2, 0),
+        ("curves", 2, 1),
+        ("pump", 2, 2),
+        ("power", 3, 0),
+        ("processes", 3, 1),
+        ("leases", 3, 2),
+        ("keyboard", 4, 0),
+        ("lightbar", 4, 1),
+        ("logo", 4, 2),
+        ("plugins", 5, 0),
+        ("pen", 5, 1),
+        ("automation", 5, 2),
+        ("language", 6, 0),
+        ("appearance", 6, 1),
+        ("experimental", 6, 2),
+        ("diagnostics", 7, 0),
+        ("about", 7, 1),
+        ("notifications", 8, 0),
+        ("search", 0, 0),
+        ("light", 0, 0),
+        ("hcDark", 6, 1),
+        ("hcLight", 6, 1),
+        ("iso", 4, 0),
+        ("battery", 0, 0),
+        ("d3cold", 0, 1),
+        ("offline", 0, 0),
+        ("compact", 6, 1),
+    ] {
+        s.vm = Vm::new(Preferences::default());
+        sample(&mut s.vm, Route(hub, tab));
+        if matches!(name, "overview" | "monitor" | "d3cold") {
+            let mut rows = std::collections::VecDeque::new();
+            for mut row in s.vm.history.drain(..) {
+                let t = row["t"].as_i64().ok_or("missing fixture timestamp")?;
+                if let Some(fields) = row.as_object_mut() {
+                    let fan = json!({"t":t-500,"1":fields.remove("1"),"5":fields.remove("5")});
+                    rows.push_back(fan);
+                    if name == "overview" && !fields.contains_key("4") {
+                        fields.insert("4".into(), json!(45.0));
+                    }
+                }
+                rows.push_back(row);
+            }
+            s.vm.history = rows;
+        }
+        s.vm.pref.iso = name == "iso";
+        if name == "battery" {
+            s.vm.power = crate::settings::PowerSource::Battery;
+            s.vm.data.insert(
+                "session",
+                json!({"gpuState":"active","batteries":[{"capacity":62,"status":"Discharging"}]}),
+            );
+        }
+        if name == "offline" {
+            s.vm = Vm::new(Preferences::default());
+        }
+        if name == "d3cold" {
+            s.vm.data.insert(
+                "session",
+                json!({"gpuState":"suspended","batteries":[{"capacity":76,"status":"Charging"}]}),
+            );
+            for row in s.vm.history.iter_mut().rev().take(40) {
+                row["4"] = Value::Null;
+            }
+        }
+        s.vm.pref.modular = name == "center";
+        s.vm.pref.rail = matches!(name, "light");
+        s.vm.pro = true;
+        s.vm.pref.english = matches!(name, "light" | "hcLight");
+        s.vm.pref.theme = match name {
+            "light" => 1,
+            "hcDark" => 2,
+            "hcLight" => 3,
+            _ => 0,
+        };
+        if name == "language" {
+            s.vm.command("language");
+        }
+        if name == "keyboard" {
+            s.vm.draft.zones.extend([66, 44, 45, 46]);
+        }
+        if name == "search" {
+            s.vm.command("search");
+        }
+        if name == "compact" {
+            s.pixels.resize(860 * 600, Pixel::default());
+            s.window.set_size(PhysicalSize::new(860, 600));
+        } else if s.pixels.len() != 1200 * 780 {
+            s.pixels.resize(1200 * 780, Pixel::default());
+            s.window.set_size(PhysicalSize::new(1200, 780));
+        }
+        s.view.update(&s.ui, &s.vm)?;
+        s.ui.invoke_top();
+        s.draw();
+        s.draw();
+        save(&s, &dir.join(format!("{name}.png")))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "render-png")]
+pub fn bench() -> Result<()> {
+    let mut s = Studio::new()?;
+    s.draw();
+    s.draw();
+    let mut area = (0, 0, 0, 0);
+    let start = std::time::Instant::now();
+    let frames = 1200;
+    for _ in 0..frames {
+        crate::advance(&s.ui);
+        area = s.draw();
+        if area.2 > 660 || area.3 > 140 || area.2 == 0 {
+            return Err(format!("invalid damage {area:?}").into());
+        }
+    }
+    let micros = start.elapsed().as_secs_f64() * 1e6 / f64::from(frames);
+    println!(
+        "{frames} frames · damage {area:?} · {micros:.2} µs/frame · {:.3}% of one core at {:.1} fps (render time only)",
+        micros / (crate::FRAME_MS as f64 * 10.),
+        1000. / crate::FRAME_MS as f64
+    );
+    Ok(())
+}
+
+#[test]
+fn dirty_strip() -> Result<()> {
+    let mut s = Studio::new()?;
+    s.draw();
+    s.draw();
+    s.ui.set_phase(718);
+    s.draw();
+    let prev = s.pixels.clone();
+    crate::advance(&s.ui);
+    let (x, y, w, h) = s.draw();
+    assert!(w > 0 && w <= 660 && h <= 140, "{x} {y} {w} {h}");
+    let mut moved = 0;
+    for row in y..y + h as i32 {
+        for col in x + w as i32 / 4..x + 3 * w as i32 / 4 {
+            let i = (row * 1200 + col) as usize;
+            let p = s.pixels[i];
+            let q = prev[i + 2];
+            assert_eq!((p.red, p.blue, p.green), (q.red, q.blue, q.green));
+            moved += usize::from(p.red != prev[i].red);
+        }
+    }
+    assert!(moved > 200);
+    assert_eq!(s.draw(), (0, 0, 0, 0));
+
+    let clicked = Rc::new(std::cell::RefCell::new(String::new()));
+    let record = clicked.clone();
+    s.ui.on_action(move |cmd| *record.borrow_mut() = cmd.to_string());
+    use slint::platform::{PointerEventButton, WindowEvent};
+    for (x, y, expected) in [
+        (1148., 34., "language"),
+        (100., 205., "hub:1"),
+        (100., 680., "jump:7:0"),
+        (100., 100., "search"),
+    ] {
+        let position = slint::LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        s.ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        s.ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert_eq!(clicked.borrow().as_str(), expected);
+    }
+    s.vm.command("language");
+    s.view.update(&s.ui, &s.vm)?;
+    s.draw();
+    assert_eq!(s.ui.get_hub(), 6);
+    assert_eq!(style::THEMES[0], "dark");
+    Ok(())
+}

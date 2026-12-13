@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::{
+    ipc::{sleeping, Call, Data, Route, Update},
+    settings::{PowerSource, Preferences, HUBS},
+};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use ucc_core::{FanProfile, SafePumpVoltage as Pump, ThermalSafetyPolicy, UccProfile};
+use ucc_i18n::{Language, Message as M};
+
+pub const PUMPS: [Pump; 4] = [Pump::Off, Pump::V7, Pump::V8, Pump::V11];
+pub const MODES: [&str; 3] = [
+    ucc_core::ProfileState::Ac.mode_name(),
+    ucc_core::ProfileState::TypeC.mode_name(),
+    ucc_core::ProfileState::Bat.mode_name(),
+];
+
+#[derive(Copy, Clone)]
+pub enum Feature {
+    Plugins,
+    Input,
+    Automation,
+    Rapl,
+}
+
+impl Feature {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Plugins => "plugins",
+            Self::Input => "input",
+            Self::Automation => "automation",
+            Self::Rapl => "rapl_pid",
+        }
+    }
+
+    pub fn advertised(self, data: &Value) -> bool {
+        let Ok(dto) =
+            serde_json::from_value::<ucc_contracts::GetCapabilitiesResponseDto>(data.clone())
+        else {
+            return false;
+        };
+        dto.snapshot.entries.values().any(|e| {
+            e.supported
+                && e.availability.is_available()
+                && e.id.as_str().split('.').any(|p| p == self.id())
+        })
+    }
+}
+
+pub fn array(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+pub fn string(v: &Value) -> String {
+    match v {
+        Value::Null => "—".into(),
+        Value::String(s) => s.clone(),
+        _ => v.to_string(),
+    }
+}
+
+/// Groups CPU logical IDs by `(core_type, l2_id)` sorted numerically (P0..P7, then E L2 #8..#11).
+pub fn groups(topology: &Value) -> Vec<(String, Vec<u32>)> {
+    let mut map = BTreeMap::<(u8, u64, String), Vec<u32>>::new();
+    for row in array(topology) {
+        let Some(id) = row["id"].as_u64().and_then(|i| u32::try_from(i).ok()) else {
+            continue;
+        };
+        let kind = row["type"].as_str().unwrap_or("CPU");
+        let rank = match kind {
+            "P" => 0,
+            "E" => 1,
+            _ => 2,
+        };
+        let l2 = row
+            .get("l2Id")
+            .or_else(|| row.get("l2CacheId"))
+            .and_then(Value::as_u64);
+        let key = match l2 {
+            Some(cache) => format!("{kind} · L2 {cache}"),
+            None => kind.to_string(),
+        };
+        map.entry((rank, l2.unwrap_or(u64::from(id)), key))
+            .or_default()
+            .push(id);
+    }
+    map.into_iter()
+        .map(|((_, _, label), mut ids)| {
+            ids.sort_unstable();
+            (label, ids)
+        })
+        .collect()
+}
+
+pub fn lookup_group<'a>(groups: &'a [(String, Vec<u32>)], key: &str) -> Option<&'a Vec<u32>> {
+    groups.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+#[derive(Default)]
+pub struct Draft {
+    pub fields: BTreeMap<String, String>,
+    pub profile: Option<UccProfile>,
+    pub fans: Option<FanProfile>,
+    pub policy: Option<Value>,
+    pub zones: BTreeSet<usize>,
+    pub dirty: BTreeSet<usize>,
+    pub revision: u64,
+}
+
+impl Draft {
+    pub fn mark(&mut self, hub: usize) {
+        self.dirty.insert(hub);
+        self.revision += 1;
+    }
+
+    pub fn value(&self, k: &str) -> &str {
+        self.fields.get(k).map(String::as_str).unwrap_or_default()
+    }
+
+    pub fn load_profile(&mut self, p: UccProfile) {
+        self.fields.remove("governor");
+        self.fields.remove("epp");
+        self.fields.insert("name".into(), p.name.clone());
+        self.fields
+            .insert("display".into(), p.display.brightness.to_string());
+        self.fields.insert(
+            "keys".into(),
+            profile_brightness(&p)
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+        for i in 0..3 {
+            self.fields.insert(
+                format!("pl{i}"),
+                p.odm_power_limits
+                    .get(i)
+                    .map(u32::to_string)
+                    .unwrap_or_default(),
+            );
+        }
+        self.profile = Some(p);
+    }
+
+    pub fn build_profile(&self) -> Option<UccProfile> {
+        let mut p = self.profile.clone()?;
+        if let Some(value) = self.fields.get("governor") {
+            p.cpu.governor = value.clone()
+        }
+        if let Some(value) = self.fields.get("epp") {
+            p.cpu.energy_performance_preference = value.clone()
+        }
+        p.name = self.value("name").trim().into();
+        if p.name.is_empty() {
+            return None;
+        }
+        let display = self.value("display").parse().ok()?;
+        if display != p.display.brightness {
+            p.display.use_brightness = true;
+            p.display.brightness = display
+        }
+        if !self.value("keys").is_empty() {
+            let level = self.value("keys").parse::<u8>().ok()?;
+            if profile_brightness(&p) != Some(level) {
+                let mut data = if p.keyboard.keyboard_profile_data.is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str(&p.keyboard.keyboard_profile_data).ok()?
+                };
+                if data.is_array() {
+                    data = json!({"states":data})
+                }
+                if let Some(rows) = data.get_mut("states").and_then(Value::as_array_mut) {
+                    for row in rows {
+                        row.as_object_mut()?
+                            .insert("brightness".into(), json!(level));
+                    }
+                }
+                data.as_object_mut()?
+                    .insert("brightness".into(), json!(level));
+                p.keyboard.keyboard_profile_data = data.to_string();
+            }
+        }
+        p.odm_power_limits.clear();
+        for i in 0..3 {
+            let text = self.value(&format!("pl{i}"));
+            if text.is_empty() {
+                continue;
+            }
+            if i != p.odm_power_limits.len() {
+                return None;
+            }
+            p.odm_power_limits.push(text.parse().ok()?);
+        }
+        p.validate().ok()?;
+        Some(p)
+    }
+}
+
+pub fn profile_brightness(p: &UccProfile) -> Option<u8> {
+    let v: Value = serde_json::from_str(&p.keyboard.keyboard_profile_data).ok()?;
+    v["brightness"]
+        .as_u64()
+        .or_else(|| v["states"][0]["brightness"].as_u64())
+        .or_else(|| v[0]["brightness"].as_u64())
+        .and_then(|i| i.try_into().ok())
+}
+
+pub struct Vm {
+    pub pref: Preferences,
+    pub route: Route,
+    pub previous_route: Route,
+    pub last_tab: [usize; HUBS.len()],
+    controls: BTreeMap<(usize, usize), (usize, usize)>,
+    pub data: Data,
+    pub draft: Draft,
+    pub online: bool,
+    pub power: PowerSource,
+    pub search: Option<String>,
+    pub search_group: usize,
+    pub recorder: bool,
+    pub highlight: bool,
+    pub paused: bool,
+    pub pro: bool,
+    pub editor_subtab: usize,
+    pub profile_search: String,
+    pub lang_filter: String,
+    pub monitor_mode: usize,
+    pub hidden_series: BTreeSet<usize>,
+    pub selected_threads: BTreeSet<usize>,
+    pub home_editing: bool,
+    pub about_tab: usize,
+    pub has_unread: bool,
+    pub fan_boost: bool,
+    pub message: Option<M>,
+    pub failure: String,
+    pub history: VecDeque<Value>,
+    pub selected: usize,
+    pub channel: usize,
+    pub confirmation: Option<String>,
+    pub events: VecDeque<String>,
+    pub metric: usize,
+    pub horizon: i64,
+    pub pending: bool,
+}
+
+impl Vm {
+    pub fn new(pref: Preferences) -> Self {
+        let mut selected_threads = BTreeSet::new();
+        selected_threads.insert(0);
+        selected_threads.insert(8);
+        Self {
+            pref,
+            route: Route(0, 0),
+            previous_route: Route(0, 0),
+            last_tab: [0; HUBS.len()],
+            controls: BTreeMap::new(),
+            data: Data::new(),
+            draft: Draft::default(),
+            online: false,
+            power: PowerSource::Unknown,
+            search: None,
+            search_group: 0,
+            recorder: false,
+            highlight: false,
+            paused: false,
+            pro: false,
+            editor_subtab: 0,
+            profile_search: String::new(),
+            lang_filter: String::new(),
+            monitor_mode: 0,
+            hidden_series: BTreeSet::new(),
+            selected_threads,
+            home_editing: false,
+            about_tab: 0,
+            has_unread: false,
+            fan_boost: false,
+            message: None,
+            failure: String::new(),
+            history: VecDeque::new(),
+            selected: 0,
+            channel: 0,
+            confirmation: None,
+            events: VecDeque::new(),
+            metric: 0,
+            horizon: 5,
+            pending: false,
+        }
+    }
+
+    pub fn lang(&self) -> Language {
+        if self.pref.english {
+            Language::En
+        } else {
+            Language::Ru
+        }
+    }
+
+    pub fn t(&self, k: M) -> &'static str {
+        self.lang().text(k)
+    }
+
+    pub fn get(&self, k: &str) -> &Value {
+        self.data.get(k).unwrap_or(&Value::Null)
+    }
+
+    pub fn is_utility_route(&self) -> bool {
+        self.route == Route(7, 1) || self.route == Route(8, 0)
+    }
+
+    pub fn change(&mut self, r: Route) {
+        if r.0 >= HUBS.len() || !crate::view::valid_route(r) {
+            return;
+        }
+        if !self.is_utility_route() && r != self.route {
+            self.previous_route = self.route;
+        }
+        if self.route != r {
+            self.controls
+                .insert((self.route.0, self.route.1), (self.selected, self.channel));
+            (self.selected, self.channel) = self
+                .controls
+                .get(&(r.0, r.1))
+                .copied()
+                .unwrap_or((0, if r == Route(2, 2) { 3 } else { 0 }));
+            self.last_tab[r.0] = r.1;
+        }
+        self.route = r;
+        self.search = None;
+        self.recorder = false;
+        self.highlight = false;
+        self.confirmation = None;
+        if r == Route(8, 0) {
+            self.has_unread = false;
+        }
+    }
+
+    pub fn edit(&mut self, key: &str, v: String) {
+        match key {
+            "search" => self.search = Some(v),
+            "profile-search" => self.profile_search = v,
+            "lang-filter" => self.lang_filter = v,
+            "rgb-hex" => {
+                let k = crate::keyboard::suffix(self);
+                self.draft.fields.insert(format!("rgb{k}"), v);
+                self.draft.mark(4);
+            }
+            _ => {
+                self.draft.fields.insert(key.into(), v);
+                if !matches!(key, "path" | "qt") {
+                    self.draft.mark(self.route.0)
+                }
+            }
+        }
+    }
+
+    pub fn poll(&self, visible: bool) -> Option<u64> {
+        if !visible || self.search.is_some() || self.pending {
+            return None;
+        }
+        if !self.online {
+            return Some(5000);
+        }
+        match self.route {
+            Route(0, 1) if self.paused => None,
+            Route(0, 1) => Some(self.pref.interval_ms(true)),
+            Route(0, _) | Route(3, 1) => Some(2000),
+            _ => Some(5000),
+        }
+    }
+
+    pub fn apply(&mut self, mut u: Update) {
+        self.pending = false;
+        self.online = u.connected;
+        self.power = match u
+            .data
+            .get("GetPowerPolicyJSON")
+            .and_then(|v| v["real_power_source"].as_str())
+        {
+            Some("ac" | "type_c") => PowerSource::Ac,
+            Some("bat") => PowerSource::Battery,
+            _ if !u.connected => match u.data.get("fallback").and_then(Value::as_bool) {
+                Some(true) => PowerSource::Battery,
+                Some(false) => PowerSource::Ac,
+                None => PowerSource::Unknown,
+            },
+            _ => PowerSource::Unknown,
+        };
+        if !u.connected {
+            self.data.clear();
+        }
+        if let Some(res) = u.result {
+            match res {
+                Ok(n) => {
+                    self.message = Some(M::Done);
+                    if self.draft.revision == u.version {
+                        let hub = match n.as_str() {
+                            "SaveCustomProfile" | "UpdateCustomProfile" => 1,
+                            "SaveCustomFanProfile" | "ApplyFanProfiles" => 2,
+                            "SetPowerDeviceSettingsJSON" => 3,
+                            "SetKeyboardBacklightStatesJSON" | "SetLightbarSettingsJSON" => 4,
+                            _ => 0,
+                        };
+                        if let Some(profile) = u.saved_profile.take() {
+                            self.draft.load_profile(profile);
+                        }
+                        if let Some(key) = u.light_form.take() {
+                            self.draft.fields.remove(&format!("rgb{key}"));
+                            self.draft.fields.remove(&format!("level{key}"));
+                        }
+                        if hub != 0
+                            && (hub != 4
+                                || !self
+                                    .draft
+                                    .fields
+                                    .keys()
+                                    .any(|k| k.starts_with("rgb") || k.starts_with("level")))
+                        {
+                            self.draft.dirty.remove(&hub);
+                        }
+                        if n == "GetFanProfile" {
+                            self.draft.fans = u
+                                .data
+                                .get("GetFanProfile")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok());
+                            self.selected = 0;
+                        }
+                    }
+                    if n == "ApplyFanProfiles" {
+                        // Sync fan_boost if triggered via home boost
+                    } else if n == "RevertFanProfiles" {
+                        self.fan_boost = false;
+                    }
+                    self.events.push_front(n);
+                }
+                Err(e) => {
+                    self.failure = e.chars().take(100).collect();
+                    self.message = Some(M::Failed);
+                    self.events.push_front(self.failure.clone());
+                    self.has_unread = true;
+                }
+            }
+            self.events.truncate(50);
+        }
+        for n in u.failed {
+            self.data.remove(n);
+            if self.failure.is_empty() {
+                self.failure = n.into();
+            }
+        }
+        if sleeping(&u.data) {
+            self.data.remove("GetDGpuInfoValuesJSON");
+        }
+        if let Some(rows) = u.data.remove("GetMonitorDataSince") {
+            for mut row in array(&rows).iter().cloned() {
+                if sleeping(&u.data) {
+                    for id in 4..10 {
+                        row[id.to_string()] = Value::Null
+                    }
+                }
+                if row["t"].as_i64() > self.history.back().and_then(|v| v["t"].as_i64()) {
+                    self.history.push_back(row)
+                }
+            }
+            while self.history.len() > 7200 {
+                self.history.pop_front();
+            }
+        }
+        self.data.append(&mut u.data);
+        if self.draft.profile.is_none() && !self.draft.dirty.contains(&1) {
+            self.restore(1)
+        }
+        if self.draft.fans.is_none() && !self.draft.dirty.contains(&2) {
+            self.restore(2)
+        }
+        if !self.draft.dirty.contains(&3) {
+            self.restore(3)
+        }
+    }
+
+    pub fn restore(&mut self, hub: usize) {
+        self.draft.dirty.remove(&hub);
+        match hub {
+            1 => {
+                if let Ok(p) = serde_json::from_value(self.get("GetActiveProfileJSON").clone()) {
+                    self.draft.load_profile(p)
+                }
+            }
+            2 => {
+                if let Ok(p) =
+                    serde_json::from_value::<UccProfile>(self.get("GetActiveProfileJSON").clone())
+                {
+                    let mut f = FanProfile::new("draft", p.fan.fan_profile);
+                    f.table_cpu = p.fan.table_cpu;
+                    f.table_gpu = p.fan.table_gpu;
+                    f.table_pump = p.fan.table_pump;
+                    f.table_water_cooler_fan = p.fan.table_water_cooler_fan;
+                    self.draft.fans = Some(f);
+                    self.selected = 0;
+                }
+                self.draft.fields.remove("fan-name");
+            }
+            3 => {
+                self.draft.policy = self
+                    .data
+                    .get("GetPowerDeviceSettingsJSON")
+                    .filter(|v| v.is_object())
+                    .cloned();
+            }
+            4 => {
+                let key = crate::keyboard::suffix(self);
+                if self.route.1 == 0 {
+                    self.draft.zones.clear();
+                }
+                self.draft.fields.remove(&format!("rgb{key}"));
+                self.draft.fields.remove(&format!("level{key}"));
+                if self
+                    .draft
+                    .fields
+                    .keys()
+                    .any(|k| k.starts_with("rgb") || k.starts_with("level"))
+                {
+                    self.draft.dirty.insert(4);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn points(&self) -> Vec<(i32, u8)> {
+        let Some(f) = &self.draft.fans else {
+            return vec![];
+        };
+        match self.channel {
+            3 => return f.table_pump.iter().map(|p| (p.temp, p.speed)).collect(),
+            0 => &f.table_cpu,
+            1 => &f.table_gpu,
+            _ => &f.table_water_cooler_fan,
+        }
+        .iter()
+        .map(|p| (p.temp, p.speed))
+        .collect()
+    }
+
+    pub fn set_point(&mut self, idx: usize, speed: u8) {
+        let Some(f) = &mut self.draft.fans else {
+            return;
+        };
+        if self.channel == 3 {
+            let Some(p) = f.table_pump.get_mut(idx) else {
+                return;
+            };
+            p.speed = speed.min(3);
+            for (i, p) in f.table_pump.iter_mut().enumerate() {
+                p.speed = if i < idx {
+                    p.speed.min(speed)
+                } else {
+                    p.speed.max(speed.min(3))
+                }
+            }
+        } else {
+            let table = match self.channel {
+                0 => &mut f.table_cpu,
+                1 => &mut f.table_gpu,
+                _ => &mut f.table_water_cooler_fan,
+            };
+            if idx >= table.len() {
+                return;
+            }
+            for (i, p) in table.iter_mut().enumerate() {
+                let target = match i.cmp(&idx) {
+                    std::cmp::Ordering::Less => p.speed.min(speed),
+                    _ => p.speed.max(speed),
+                };
+                let target = if i == idx { speed } else { target };
+                p.speed = fan_floor(p.temp, target, self.channel == 2);
+            }
+        }
+        self.selected = idx;
+        self.draft.mark(2);
+    }
+
+    pub fn cooling_call(&self, save: bool) -> Option<Call> {
+        let f = self.draft.fans.as_ref()?;
+        let c = ucc_core::TemporaryFanCurves {
+            cpu: f.table_cpu.clone(),
+            gpu: f.table_gpu.clone(),
+            water_cooler_fan: f.table_water_cooler_fan.clone(),
+            pump: f.table_pump.clone(),
+        };
+        c.validate().ok()?;
+        if self.points().is_empty()
+            || c.cpu
+                .iter()
+                .chain(&c.gpu)
+                .any(|p| p.speed != fan_floor(p.temp, p.speed, false))
+        {
+            return None;
+        }
+        let json = json!({"tableCPU":c.cpu,"tableGPU":c.gpu,"tableWaterCoolerFan":c.water_cooler_fan,"tablePump":c.pump}).to_string();
+        if save {
+            let name = self.draft.value("fan-name").trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(Call::SaveFan(fresh_id(), name.into(), json))
+        } else {
+            Some(Call::Text("ApplyFanProfiles", "fanProfilesJson", json))
+        }
+    }
+
+    pub fn select_cores(&mut self, key: &str) -> Option<()> {
+        let raw = self.get("GetCpuTopologyJSON");
+        let map = groups(raw);
+        let ids: Vec<_> = map.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+        let locked: Vec<_> = array(raw)
+            .iter()
+            .filter(|v| v["hotpluggable"] == false)
+            .filter_map(|v| v["id"].as_u64().and_then(|id| u32::try_from(id).ok()))
+            .collect();
+        let p = self.draft.profile.as_mut()?;
+        let mut set = p.cpu.enabled_cores.clone().unwrap_or_else(|| ids.clone());
+        match key {
+            "all" => set = ids,
+            "P" | "E" => {
+                set = map
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(key))
+                    .flat_map(|(_, v)| v.iter().copied())
+                    .collect()
+            }
+            _ => {
+                let group = if let Some(row) = lookup_group(&map, key) {
+                    row.clone()
+                } else {
+                    vec![key.parse().ok()?]
+                };
+                if group.iter().all(|i| set.contains(i)) {
+                    set.retain(|id| !group.contains(id))
+                } else {
+                    set.extend(group)
+                }
+            }
+        }
+        set.extend(locked);
+        set.sort_unstable();
+        set.dedup();
+        if set.is_empty() {
+            return None;
+        }
+        let mut cpu = p.cpu.clone();
+        cpu.enabled_cores = Some(set);
+        cpu.online_cores = None;
+        cpu.validate(&p.odm_power_limits).ok()?;
+        p.cpu = cpu;
+        self.draft.mark(1);
+        Some(())
+    }
+}
+
+pub fn fresh_id() -> String {
+    format!(
+        "ucc-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )
+}
+
+pub fn fan_floor(t: i32, v: u8, water: bool) -> u8 {
+    let value = if !water && (1..25).contains(&v) {
+        25
+    } else {
+        v.min(100)
+    };
+    if water {
+        return value;
+    }
+    ThermalSafetyPolicy::DEFAULT.apply_emergency_floor(t, t, value.into()) as u8
+}

@@ -1,0 +1,15 @@
+[package]
+name = "ucc-i18n"
+version = "1.2.0"
+edition = "2021"
+authors = ["frixit <05mba0622@gmail.com>"]
+license = "GPL-3.0-or-later"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+icu_locale_core = "2.4"
+icu_plurals = "2.4"
+
+[dev-dependencies]
+fixed_decimal = "0.7"

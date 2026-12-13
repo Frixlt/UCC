@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Choice, KeyTileData, Labels, Style } from "../theme.slint";
+import {
+    ActionButton,
+    Badge,
+    Card,
+    ColorSwatchBar,
+    InputBox,
+    RangeSlider,
+    SegmentedControl,
+} from "../widgets.slint";
+
+export component PeripheralsPage inherits VerticalLayout {
+    in property <Labels> t;
+    in property <int> tab;
+    in property <bool> online;
+    in property <bool> dirty;
+
+    in property <bool> kb-supported;
+    in property <[Choice]> layout-choices;
+    in property <[KeyTileData]> tiles;
+    in property <int> selected-count;
+    in property <int> total-zones;
+    in property <bool> bar-supported;
+    in property <bool> logo-supported;
+    in property <[Choice]> source-choices;
+
+    in property <string> current-hex;
+    in property <int> red-val;
+    in property <int> green-val;
+    in property <int> blue-val;
+    in property <int> level-val;
+    in property <int> max-level;
+
+    callback action(string);
+    callback edit(string, string);
+
+    spacing: 14px;
+
+    // Tab 0: Keyboard
+    if root.tab == 0 && !root.kb-supported: Card {
+        dense: true;
+        HorizontalLayout {
+            padding: 18px;
+            Text { text: root.t.hubs[4]; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+            Badge { text: root.t.unsupported; tone: 3; }
+        }
+    }
+
+    if root.tab == 0 && root.kb-supported: VerticalLayout {
+        spacing: 14px;
+
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    SegmentedControl {
+                        compact: true;
+                        items: root.layout-choices;
+                        selected(id) => { root.action(id); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Badge { text: root.t.selected + " · " + root.selected-count + " / " + root.total-zones; tone: 1; }
+                }
+
+                // Keyboard physical map
+                kb-map := Rectangle {
+                    height: self.width * 0.365;
+                    border-radius: 10px;
+                    background: Style.p.window;
+                    for tile in root.tiles: Rectangle {
+                        x: tile.x * parent.width;
+                        y: tile.y * parent.height;
+                        width: tile.w * parent.width - 3px;
+                        height: tile.h * parent.height - 3px;
+                        background: tile.bg;
+                        border-radius: 5px;
+                        border-width: tile.active ? 2px : 1px;
+                        border-color: tile.active ? Style.p.accent : Style.p.strong;
+
+                        accessible-role: button;
+                        accessible-label: tile.title;
+                        accessible-action-default => { root.action(tile.id); }
+
+                        Text {
+                            text: tile.title;
+                            color: tile.fg;
+                            font-size: parent.width < 32px ? 9px : 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if tile.active: Rectangle {
+                            x: 3px;
+                            y: parent.height - 4px;
+                            width: parent.width - 6px;
+                            height: 2px;
+                            border-radius: 1px;
+                            background: Style.p.accent;
+                        }
+                        TouchArea {
+                            enabled: tile.id != "";
+                            mouse-cursor: pointer;
+                            clicked => { root.action(tile.id); }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton { text: root.t.all; compact: true; clicked => { root.action("keys-all"); } }
+                    ActionButton { text: root.t.clear; compact: true; clicked => { root.action("keys-clear"); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    ActionButton { text: root.t.discard; compact: true; disabled: !root.dirty; clicked => { root.action("discard"); } }
+                    ActionButton { text: root.t.apply; primary: true; compact: true; disabled: !root.online || root.selected-count == 0; clicked => { root.action("lights"); } }
+                }
+            }
+        }
+    }
+
+    // Tab 1 / Tab 2 support guards
+    if root.tab == 1 && !root.bar-supported: Card {
+        dense: true;
+        HorizontalLayout {
+            padding: 18px;
+            Text { text: root.t.hubs[4]; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+            Badge { text: root.t.unsupported; tone: 3; }
+        }
+    }
+    if root.tab == 2 && !root.logo-supported: Card {
+        dense: true;
+        HorizontalLayout {
+            padding: 18px;
+            Text { text: root.t.hubs[4]; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+            Badge { text: root.t.unsupported; tone: 3; }
+        }
+    }
+
+    // Shared 2-col Backlight & Color Editor (shown when current tab is supported)
+    if (root.tab == 0 && root.kb-supported) || (root.tab == 1 && root.bar-supported) || (root.tab == 2 && root.logo-supported): VerticalLayout {
+        spacing: 14px;
+
+        if root.tab == 1 && root.source-choices.length > 0: Card {
+            dense: true;
+            HorizontalLayout {
+                padding: 14px;
+                Text { text: root.t.source; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                SegmentedControl {
+                    compact: true;
+                    items: root.source-choices;
+                    selected(id) => { root.action(id); }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 14px;
+            // Left: Color Swatches & RGB sliders
+            Card {
+                horizontal-stretch: 1;
+                dense: true;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    Text { text: root.t.color-label; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+                    ColorSwatchBar {
+                        current-hex: root.current-hex;
+                        disabled: !root.online;
+                        picked(hex) => { root.action("swatch:" + hex); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "R"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.bad; vertical-alignment: center; }
+                        RangeSlider { horizontal-stretch: 1; low: 0; high: 255; value: root.red-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:r:" + v); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "G"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.ok; vertical-alignment: center; }
+                        RangeSlider { horizontal-stretch: 1; low: 0; high: 255; value: root.green-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:g:" + v); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "B"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.info; vertical-alignment: center; }
+                        RangeSlider { horizontal-stretch: 1; low: 0; high: 255; value: root.blue-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:b:" + v); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        InputBox {
+                            width: 120px;
+                            value: root.current-hex;
+                            edited(s) => { root.edit("rgb-hex", s); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+
+            // Right: Brightness & Apply
+            Card {
+                horizontal-stretch: 1;
+                dense: true;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    Text { text: root.t.backlight; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+                    HorizontalLayout {
+                        Text { text: root.t.brightness; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        RangeSlider {
+                            low: 0;
+                            high: root.max-level;
+                            value: root.level-val;
+                            suffix: "";
+                            disabled: !root.online;
+                            changed(v) => { root.action("brightness-slider:" + v); }
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    Rectangle { height: 1px; background: Style.p.line; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        ActionButton { text: root.t.discard; disabled: !root.dirty; clicked => { root.action("discard"); } }
+                        ActionButton { text: root.t.apply; primary: true; disabled: !root.online; clicked => { root.action("lights"); } }
+                    }
+                }
+            }
+        }
+    }
+}

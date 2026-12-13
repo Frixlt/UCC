@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import {
+    Choice,
+    CoreClusterData,
+    CoreSingleData,
+    Icon,
+    Icons,
+    Labels,
+    ProfileListItem,
+    Style,
+} from "../theme.slint";
+import {
+    ActionButton,
+    Badge,
+    Card,
+    DropdownPicker,
+    InputBox,
+    RangeSlider,
+    SegmentedControl,
+    ToggleSwitch,
+} from "../widgets.slint";
+
+export component ProfilesPage inherits VerticalLayout {
+    in property <Labels> t;
+    in property <int> tab;
+    in property <bool> online;
+    in property <bool> dirty;
+
+    // Catalog + Editor state
+    in property <[ProfileListItem]> profile-items;
+    in property <string> catalog-count;
+    in property <string> profile-search;
+    in property <string> edit-id;
+    in property <string> edit-name;
+    in property <bool> edit-builtin;
+    in property <bool> edit-pinned;
+    in property <bool> edit-active;
+    in property <int> editor-subtab;
+    in property <bool> pro-mode;
+    in property <string> fan-preset-name;
+    in property <[Choice]> fan-preset-choices;
+    in property <bool> auto-wc;
+    in property <int> display-val;
+    in property <bool> kb-brightness-on;
+    in property <int> kb-brightness-val;
+    in property <int> kb-brightness-max;
+    in property <bool> has-pl;
+    in property <int> pl1-val;
+    in property <int> pl2-val;
+    in property <int> pl4-val;
+    in property <string> governor-val;
+    in property <string> epp-val;
+    in property <string> json-path;
+
+    // CPU Cores state
+    in property <string> cores-summary;
+    in property <[CoreSingleData]> p-cores;
+    in property <[CoreClusterData]> e-clusters;
+
+    // Auto switching state
+    in property <string> assign-ac;
+    in property <string> assign-tc;
+    in property <string> assign-bat;
+    in property <string> assign-wc;
+    in property <string> assign-now-source;
+    in property <string> assign-now-profile;
+    in property <[string]> compare-headers;
+    in property <[string]> compare-govs;
+    in property <[string]> compare-epps;
+    in property <[string]> compare-fans;
+    in property <[string]> compare-displays;
+
+    // RAPL gate state
+    in property <string> gate-status;
+
+    callback action(string);
+    callback edit(string, string);
+
+    spacing: 14px;
+
+    // Tab 0: Catalog (30% / 70%)
+    if root.tab == 0: HorizontalLayout {
+        spacing: 12px;
+        alignment: stretch;
+
+        // Left Catalog Column (30%)
+        Card {
+            horizontal-stretch: 3;
+            dense: true;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                ActionButton {
+                    text: "+ " + root.t.new-profile;
+                    primary: true;
+                    height: 36px;
+                    horizontal-stretch: 1;
+                    disabled: !root.online;
+                    clicked => { root.action("clone"); }
+                }
+                HorizontalLayout {
+                    Text { text: root.t.catalog; font-size: 12px; color: Style.p.mut-fg; horizontal-stretch: 1; }
+                    Text { text: root.catalog-count; font-size: 12px; color: Style.p.mut-fg; }
+                }
+                InputBox {
+                    value: root.profile-search;
+                    placeholder: root.t.search-profiles;
+                    search-icon: true;
+                    edited(s) => { root.edit("profile-search", s); }
+                }
+                VerticalLayout {
+                    spacing: 5px;
+                    for item in root.profile-items: Rectangle {
+                        min-height: 50px;
+                        border-radius: 8px;
+                        background: Style.p.solid;
+                        border-width: 1px;
+                        border-color: item.selected ? Style.p.accent : item-area.has-hover ? Style.p.accent : Style.p.line;
+                        VerticalLayout {
+                            padding: 9px;
+                            spacing: 3px;
+                            Text {
+                                text: (item.pinned ? "★ " : "") + item.name;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: item.selected ? Style.p.accent : Style.p.ink;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: item.sub;
+                                font-size: 11px;
+                                color: item.active ? Style.p.accent : Style.p.mut-fg;
+                                overflow: elide;
+                            }
+                        }
+                        item-area := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.action("pick:" + item.id); }
+                        }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+
+        // Right Editor Column (70%)
+        Card {
+            horizontal-stretch: 7;
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.edit-name + (root.dirty ? " *" : "");
+                        font-size: 18px;
+                        font-weight: 600;
+                        color: Style.p.ink;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    ActionButton {
+                        text: (root.edit-pinned ? "★ " + root.t.unpin : "☆ " + root.t.pin);
+                        compact: true;
+                        clicked => { root.action("pin:" + root.edit-id); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton {
+                        text: root.t.apply;
+                        primary: true;
+                        disabled: !root.online || root.dirty;
+                        clicked => { root.action("activate:" + root.edit-id); }
+                    }
+                    ActionButton {
+                        text: root.t.duplicate;
+                        disabled: !root.online;
+                        clicked => { root.action("clone"); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                if root.edit-builtin: Text {
+                    text: root.t.builtin-note;
+                    font-size: 12px;
+                    color: Style.p.mut-fg;
+                    wrap: word-wrap;
+                }
+
+                SegmentedControl {
+                    items: [
+                        { title: root.t.params-tab, id: "editor-tab:0", active: root.editor-subtab == 0, disabled: false, danger: false },
+                        { title: root.t.power-cpu-tab, id: "editor-tab:1", active: root.editor-subtab == 1, disabled: false, danger: false },
+                    ];
+                    selected(id) => { root.action(id); }
+                }
+
+                // Subtab 0: Settings
+                if root.editor-subtab == 0: VerticalLayout {
+                    spacing: 12px;
+                    HorizontalLayout {
+                        Text { text: root.t.profile-name; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                        InputBox {
+                            width: 240px;
+                            value: root.edit-name;
+                            disabled: root.edit-builtin;
+                            edited(s) => { root.edit("name", s); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        Text { text: root.t.level-mode; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                        SegmentedControl {
+                            compact: true;
+                            items: [
+                                { title: "Basic", id: "pro:0", active: !root.pro-mode, disabled: false, danger: false },
+                                { title: "Pro", id: "pro:1", active: root.pro-mode, disabled: false, danger: false },
+                            ];
+                            selected(id) => { root.action(id); }
+                        }
+                    }
+
+                    // Cooling preset chips + Manage ->
+                    Rectangle { height: 1px; background: Style.p.line; }
+                    HorizontalLayout {
+                        Text { text: root.t.cooling-preset; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                        ActionButton {
+                            text: root.t.manage;
+                            flat: true;
+                            compact: true;
+                            icon-right: true;
+                            icon-d: Icons.arrow;
+                            clicked => { root.action("hub:2"); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        for fp in root.fan-preset-choices: ActionButton {
+                            text: fp.title;
+                            chosen: fp.active;
+                            compact: true;
+                            disabled: root.edit-builtin || !root.online;
+                            clicked => { root.action(fp.id); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Style.p.line; }
+
+                    HorizontalLayout {
+                        Text { text: root.t.auto-wc; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                        ToggleSwitch {
+                            checked: root.auto-wc;
+                            disabled: root.edit-builtin || !root.online;
+                            on-text: root.t.on;
+                            off-text: root.t.off;
+                            toggled => { root.action("toggle-wc"); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        Text { text: root.t.display-brightness; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                        RangeSlider {
+                            low: 0;
+                            high: 100;
+                            value: root.display-val;
+                            suffix: "%";
+                            disabled: root.edit-builtin;
+                            changed(v) => { root.edit("display", "" + v); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        Text { text: root.t.set-kb-on-activate; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                        ToggleSwitch {
+                            checked: root.kb-brightness-on;
+                            disabled: root.edit-builtin || root.kb-brightness-max == 0;
+                            on-text: root.t.on;
+                            off-text: root.t.off;
+                            toggled => { root.action("toggle-profile-kb"); }
+                        }
+                    }
+
+                    if root.kb-brightness-on && root.kb-brightness-max > 0: HorizontalLayout {
+                        Text { text: "RGB"; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                        RangeSlider {
+                            low: 0;
+                            high: root.kb-brightness-max;
+                            value: root.kb-brightness-val;
+                            suffix: "";
+                            disabled: root.edit-builtin;
+                            changed(v) => { root.edit("keys", "" + v); }
+                        }
+                    }
+
+                    if root.pro-mode: VerticalLayout {
+                        spacing: 10px;
+                        Rectangle { height: 1px; background: Style.p.line; }
+                        HorizontalLayout {
+                            Text { text: "PL1 / PL2 / PL4"; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                            if root.edit-builtin: Text { text: root.t.platform-defaults; font-size: 12px; color: Style.p.mut-fg; }
+                            if !root.edit-builtin: ActionButton {
+                                text: root.has-pl ? root.t.reset : root.t.customize;
+                                compact: true;
+                                clicked => { root.action("toggle-pl"); }
+                            }
+                        }
+                        if root.has-pl: VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                Text { text: "PL1"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; }
+                                RangeSlider { low: 5; high: 250; value: root.pl1-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:0:" + v); } }
+                            }
+                            HorizontalLayout {
+                                Text { text: "PL2"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; }
+                                RangeSlider { low: 5; high: 350; value: root.pl2-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:1:" + v); } }
+                            }
+                            HorizontalLayout {
+                                Text { text: "PL4"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; }
+                                RangeSlider { low: 5; high: 500; value: root.pl4-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:2:" + v); } }
+                            }
+                        }
+                    }
+                }
+
+                // Subtab 1: CPU, PCIe & JSON import/export
+                if root.editor-subtab == 1: VerticalLayout {
+                    spacing: 12px;
+                    HorizontalLayout {
+                        Text { text: "Governor"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        DropdownPicker {
+                            value: root.governor-val;
+                            disabled: root.edit-builtin;
+                            clicked => { root.action("cycle-profile-gov"); }
+                        }
+                    }
+                    HorizontalLayout {
+                        Text { text: "EPP"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        DropdownPicker {
+                            value: root.epp-val;
+                            disabled: root.edit-builtin;
+                            clicked => { root.action("cycle-profile-epp"); }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Style.p.line; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        InputBox {
+                            horizontal-stretch: 1;
+                            value: root.json-path;
+                            placeholder: root.t.file-path;
+                            edited(s) => { root.edit("path", s); }
+                        }
+                        ActionButton { text: root.t.import-word; clicked => { root.action("import"); } }
+                        ActionButton { text: root.t.export-word; clicked => { root.action("export"); } }
+                    }
+                }
+
+                // Footer save/discard bar
+                Rectangle { height: 1px; background: Style.p.line; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    ActionButton {
+                        text: root.t.discard;
+                        disabled: !root.dirty;
+                        clicked => { root.action("discard"); }
+                    }
+                    ActionButton {
+                        text: root.t.save;
+                        primary: true;
+                        disabled: !root.dirty || !root.online;
+                        clicked => { root.action("save-profile"); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Tab 1: CPU Cores (4-column numeric layout matching HTML 1:1)
+    if root.tab == 1: Card {
+        dense: true;
+        VerticalLayout {
+            padding: 18px;
+            spacing: 14px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: root.t.hubs[1] + " · " + root.cores-summary;
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: Style.p.ink;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                Badge { text: root.cores-summary; tone: 1; }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                ActionButton { text: root.t.all; compact: true; clicked => { root.action("core:all"); } }
+                ActionButton { text: "P-cores"; compact: true; clicked => { root.action("core:P"); } }
+                ActionButton { text: "E-cores"; compact: true; clicked => { root.action("core:E"); } }
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton { text: root.t.discard; compact: true; disabled: !root.dirty; clicked => { root.action("discard"); } }
+                ActionButton { text: root.t.save; primary: true; compact: true; disabled: !root.dirty || !root.online; clicked => { root.action("save-profile"); } }
+            }
+
+            if root.p-cores.length > 0: VerticalLayout {
+                spacing: 8px;
+                Text { text: root.t.private-l2; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+                for r in Math.ceil(root.p-cores.length / 4): HorizontalLayout {
+                    spacing: 10px;
+                    for c in 4: Rectangle {
+                        horizontal-stretch: 1;
+                        height: 48px;
+                        property <int> idx: r * 4 + c;
+                        if idx < root.p-cores.length: ActionButton {
+                            width: 100%;
+                            height: 100%;
+                            text: (root.p-cores[idx].enabled ? "✓ " : "○ ") + "P" + root.p-cores[idx].id + "   ·   L2 #" + root.p-cores[idx].l2;
+                            chosen: root.p-cores[idx].enabled;
+                            disabled: root.p-cores[idx].locked || !root.online;
+                            clicked => { root.action("core:" + root.p-cores[idx].id); }
+                        }
+                    }
+                }
+            }
+
+            if root.e-clusters.length > 0: VerticalLayout {
+                spacing: 8px;
+                Text { text: root.t.shared-l2; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+                for r in Math.ceil(root.e-clusters.length / 4): HorizontalLayout {
+                    spacing: 10px;
+                    for c in 4: Rectangle {
+                        horizontal-stretch: 1;
+                        property <int> idx: r * 4 + c;
+                        if idx < root.e-clusters.length: Rectangle {
+                            width: 100%;
+                            border-radius: 10px;
+                            background: Style.p.solid;
+                            border-width: 1px;
+                            border-color: Style.p.line;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    Text {
+                                        text: root.e-clusters[idx].title;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: Style.p.ink;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Text {
+                                        text: root.e-clusters[idx].ratio;
+                                        font-size: 12px;
+                                        color: Style.p.mut-fg;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    for core in root.e-clusters[idx].cores: ActionButton {
+                                        horizontal-stretch: 1;
+                                        text: core.id;
+                                        compact: true;
+                                        chosen: core.enabled;
+                                        disabled: core.locked || !root.online;
+                                        clicked => { root.action("core:" + core.id); }
+                                    }
+                                }
+                                ActionButton {
+                                    text: root.e-clusters[idx].toggle-label;
+                                    compact: true;
+                                    disabled: !root.online;
+                                    clicked => { root.action(root.e-clusters[idx].toggle-cmd); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Tab 2: Auto switching (2x2 source grid + comparison table)
+    if root.tab == 2: VerticalLayout {
+        spacing: 14px;
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                Text { text: root.t.on-source-change; font-size: 16px; font-weight: 600; color: Style.p.ink; }
+                HorizontalLayout {
+                    spacing: 14px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            Text { text: "AC"; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                            DropdownPicker { value: root.assign-ac; disabled: !root.online; clicked => { root.action("cycle-state:ac"); } }
+                        }
+                        HorizontalLayout {
+                            Text { text: "Type-C"; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                            DropdownPicker { value: root.assign-tc; disabled: !root.online; clicked => { root.action("cycle-state:type_c"); } }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            Text { text: root.t.source; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                            DropdownPicker { value: root.assign-bat; disabled: !root.online; clicked => { root.action("cycle-state:bat"); } }
+                        }
+                        HorizontalLayout {
+                            Text { text: root.t.ble-word + " · BLE"; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                            DropdownPicker { value: root.assign-wc; disabled: !root.online; clicked => { root.action("cycle-state:wc"); } }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Style.p.line; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Icon { d: Icons.power; size: 16px; tint: Style.p.accent; }
+                    Text { text: root.t.now-word + " · " + root.assign-now-source + " → " + root.assign-now-profile; font-size: 13px; font-weight: 600; color: Style.p.accent; }
+                }
+            }
+        }
+
+        if root.compare-headers.length > 0: Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                Text { text: root.t.compare-assigned; font-size: 16px; font-weight: 600; color: Style.p.ink; }
+                HorizontalLayout {
+                    Text { text: ""; width: 176px; }
+                    for h in root.compare-headers: Text { horizontal-stretch: 1; text: h; font-size: 12px; font-weight: 600; color: Style.p.accent; }
+                }
+                Rectangle { height: 1px; background: Style.p.line; }
+                HorizontalLayout {
+                    Text { text: "Governor"; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
+                    for v in root.compare-govs: Text { horizontal-stretch: 1; text: v; font-size: 13px; color: Style.p.ink; }
+                }
+                Rectangle { height: 1px; background: Style.p.line; }
+                HorizontalLayout {
+                    Text { text: "EPP"; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
+                    for v in root.compare-epps: Text { horizontal-stretch: 1; text: v; font-size: 13px; color: Style.p.ink; }
+                }
+                Rectangle { height: 1px; background: Style.p.line; }
+                HorizontalLayout {
+                    Text { text: root.t.cooling-preset; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
+                    for v in root.compare-fans: Text { horizontal-stretch: 1; text: v; font-size: 13px; color: Style.p.ink; }
+                }
+                Rectangle { height: 1px; background: Style.p.line; }
+                HorizontalLayout {
+                    Text { text: root.t.display-brightness; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
+                    for v in root.compare-displays: Text { horizontal-stretch: 1; text: v; font-size: 13px; color: Style.p.ink; }
+                }
+            }
+        }
+    }
+
+    // Tab 3: RAPL PID Gate card
+    if root.tab == 3: Card {
+        dense: true;
+        VerticalLayout {
+            padding: 24px;
+            HorizontalLayout {
+                spacing: 18px;
+                Rectangle {
+                    width: 52px;
+                    height: 52px;
+                    border-radius: 14px;
+                    background: Style.p.accent.with-alpha(0.10);
+                    Icon { x: 13px; y: 13px; d: Icons.lock; size: 26px; tint: Style.p.accent; }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        Text { text: "RAPL Thermal PID"; font-size: 18px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                        Badge { text: root.gate-status; tone: 3; }
+                    }
+                    Text { text: root.t.coming-v2; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+                    Rectangle { height: 1px; background: Style.p.line; }
+                    Text { text: "RAPL · v2.0 · " + root.t.coming-hint; font-size: 12px; color: Style.p.mut-fg; }
+                }
+            }
+        }
+    }
+}

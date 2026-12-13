@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import {
+    Choice,
+    DiagPair,
+    Icon,
+    Icons,
+    Labels,
+    LeaseRowData,
+    SearchHit,
+    Style,
+} from "../theme.slint";
+import { ActionButton, Badge, Card, InputBox, SegmentedControl } from "../widgets.slint";
+
+export component ExtensionsPage inherits Card {
+    in property <Labels> t;
+    in property <int> tab;
+    in property <string> gate-status;
+
+    dense: true;
+    VerticalLayout {
+        padding: 24px;
+        HorizontalLayout {
+            spacing: 18px;
+            Rectangle {
+                width: 52px;
+                height: 52px;
+                border-radius: 14px;
+                background: Style.p.accent.with-alpha(0.10);
+                Icon { x: 13px; y: 13px; d: Icons.lock; size: 26px; tint: Style.p.accent; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 8px;
+                HorizontalLayout {
+                    Text {
+                        text: root.tab == 0 ? "M17 · " + root.t.hubs[5]
+                            : root.tab == 1 ? "M18 · Input / PenSample"
+                            : "M19 · Automation / Dry-Run";
+                        font-size: 18px;
+                        font-weight: 600;
+                        color: Style.p.ink;
+                        horizontal-stretch: 1;
+                    }
+                    Badge { text: root.gate-status; tone: 3; }
+                }
+                Text { text: root.t.coming-v2; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+                Rectangle { height: 1px; background: Style.p.line; }
+                Text {
+                    text: (root.tab == 0 ? "M17" : root.tab == 1 ? "M18" : "M19") + " · v2.0 · " + root.t.coming-hint;
+                    font-size: 12px;
+                    color: Style.p.mut-fg;
+                }
+            }
+        }
+    }
+}
+
+export component DiagnosticsPage inherits VerticalLayout {
+    in property <Labels> t;
+    in property <int> tab;
+    in property <[DiagPair]> hw-left;
+    in property <[DiagPair]> hw-right;
+    in property <[DiagPair]> service-rows;
+    in property <[LeaseRowData]> leases;
+
+    in property <int> about-tab;
+    in property <string> model-name;
+    in property <string> cpu-name;
+    in property <string> gpu-name;
+    in property <string> driver-status;
+
+    callback action(string);
+
+    spacing: 14px;
+
+    // Tab 0: Diagnostics
+    if root.tab == 0: VerticalLayout {
+        spacing: 14px;
+        HorizontalLayout {
+            spacing: 10px;
+            ActionButton { text: root.t.refresh; icon-d: Icons.graph; clicked => { root.action("refresh"); } }
+            ActionButton { text: root.t.about-ucc; icon-d: Icons.info; clicked => { root.action("tab:1"); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+
+        // 2-column Hardware Details card (matches HTML #hardwareDetails)
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                Text { text: root.t.hardware-details; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+                HorizontalLayout {
+                    spacing: 24px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+                        for pair in root.hw-left: HorizontalLayout {
+                            Text { text: pair.label; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; }
+                            Text {
+                                text: pair.value;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: pair.tone == 1 ? Style.p.ok : pair.tone == 2 ? Style.p.warn : pair.tone == 3 ? Style.p.bad : Style.p.ink;
+                            }
+                        }
+                    }
+                    Rectangle { width: 1px; background: Style.p.line; }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+                        for pair in root.hw-right: HorizontalLayout {
+                            Text { text: pair.label; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; }
+                            Text {
+                                text: pair.value;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: pair.tone == 1 ? Style.p.ok : pair.tone == 2 ? Style.p.warn : pair.tone == 3 ? Style.p.bad : Style.p.ink;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Daemon & Driver Card
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                Text { text: root.t.daemon-driver; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+                for pair in root.service-rows: HorizontalLayout {
+                    Text { text: pair.label; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; }
+                    Text {
+                        text: pair.value;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: pair.tone == 1 ? Style.p.ok : pair.tone == 2 ? Style.p.warn : pair.tone == 3 ? Style.p.bad : Style.p.ink;
+                    }
+                }
+            }
+        }
+
+        if root.leases.length > 0: Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 8px;
+                Text { text: root.t.leases; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+                for l in root.leases: HorizontalLayout {
+                    Text { text: l.resource; font-size: 13px; font-weight: 600; color: Style.p.accent; horizontal-stretch: 1; }
+                    Text { text: l.priority + " · " + l.principal; font-size: 12px; color: Style.p.sub; }
+                }
+            }
+        }
+    }
+
+    // Tab 1: About UCC (matches HTML aboutPage with 4 sub-tabs)
+    if root.tab == 1: Card {
+        dense: true;
+        VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+
+            HorizontalLayout {
+                spacing: 14px;
+                Icon { d: Icons.logo; vw: 32; size: 32px; filled: true; tint: Style.p.accent; }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: "Uniwill Control Center"; font-size: 18px; font-weight: 600; color: Style.p.ink; }
+                    Text { text: "UCC · Frixlt/UCC · 1.2.0 / 1.3 β"; font-size: 12px; color: Style.p.mut-fg; }
+                }
+                SegmentedControl {
+                    compact: true;
+                    items: [
+                        { title: root.t.overview-word, id: "about-tab:0", active: root.about-tab == 0, disabled: false, danger: false },
+                        { title: root.t.licenses-word, id: "about-tab:1", active: root.about-tab == 1, disabled: false, danger: false },
+                        { title: root.t.packages-word, id: "about-tab:2", active: root.about-tab == 2, disabled: false, danger: false },
+                        { title: root.t.credits-word, id: "about-tab:3", active: root.about-tab == 3, disabled: false, danger: false },
+                    ];
+                    selected(id) => { root.action(id); }
+                }
+            }
+
+            Rectangle { height: 1px; background: Style.p.line; }
+
+            if root.about-tab == 0: VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout { Text { text: "UI"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "Rust · Slint Software · GPL-3.0-or-later"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
+                HorizontalLayout { Text { text: "uwcc-rs"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "Linux Kernel Driver · GPL-2.0-only (" + root.driver-status + ")"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
+                HorizontalLayout { Text { text: "Model"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.model-name; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
+                if root.cpu-name != "": HorizontalLayout { Text { text: "CPU"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.cpu-name; font-size: 13px; color: Style.p.ink; } }
+                if root.gpu-name != "": HorizontalLayout { Text { text: "dGPU"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.gpu-name; font-size: 13px; color: Style.p.ink; } }
+                Text { text: root.t.no-warranty; font-size: 12px; color: Style.p.mut-fg; wrap: word-wrap; }
+            }
+
+            if root.about-tab == 1: VerticalLayout {
+                spacing: 10px;
+                Text { text: "UCC Userspace Suite · GNU GPL v3.0 or later"; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+                Text { text: "uwcc-rs Kernel Module · GNU GPL v2.0 only (UAPI header: GPL-2.0-only WITH Linux-syscall-note)"; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+                Text { text: "Runtime / Crate Dependencies: Slint (GPL-3.0 / Royalty-free), ICU4X (Unicode-3.0), zbus / serde / tokio (MIT / Apache-2.0), BlueZ / Polkit / systemd (GPL / LGPL), NVML dynamically loaded at runtime only when active."; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+            }
+
+            if root.about-tab == 2: VerticalLayout {
+                spacing: 8px;
+                Text { text: "Cargo Crates (1.2.0)"; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+                Text { text: "uccd · ucc-core · ucc-contracts · ucc-config · ucc-daemon-core · ucc-hardware · ucc-dbus · ucc-lighting · ucc-desktop · ucc-cli · ucc-session-agent · ucc-ui · ucc-i18n"; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+            }
+
+            if root.about-tab == 3: VerticalLayout {
+                spacing: 10px;
+                Text { text: "Frixit · github.com/Frixlt/UCC"; font-size: 14px; font-weight: 600; color: Style.p.accent; }
+                Text { text: "Power & device policies, calibrated per-key RGB, lightbar integration, Rust migration & 1.3 β Slint UI."; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+                Text { text: "noteMASTER11 · UCC Revorked / Mechrevo-Yaoshi-Linux"; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+                Text { text: "nanomatters · Uniwill Control Center"; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+                Text { text: "TUXEDO Computers · TUXEDO Control Center IO UAPI"; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+            }
+        }
+    }
+}
+
+export component NotificationsPage inherits Card {
+    in property <Labels> t;
+    in property <[string]> events;
+
+    dense: true;
+    VerticalLayout {
+        padding: root.events.length == 0 ? 48px : 18px;
+        spacing: 12px;
+        if root.events.length == 0: VerticalLayout {
+            alignment: center;
+            spacing: 10px;
+            HorizontalLayout {
+                alignment: center;
+                Icon { d: Icons.bell; size: 28px; tint: Style.p.accent; }
+            }
+            Text { text: root.t.no-events; font-size: 18px; font-weight: 600; color: Style.p.ink; horizontal-alignment: center; }
+            Text { text: root.t.no-events-hint; font-size: 13px; color: Style.p.sub; horizontal-alignment: center; wrap: word-wrap; }
+        }
+        for ev in root.events: Rectangle {
+            min-height: 40px;
+            border-radius: 8px;
+            background: Style.p.card;
+            border-width: 1px;
+            border-color: Style.p.line;
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 10px;
+                Badge { text: "uccd"; tone: 1; compact: true; }
+                Text { text: ev; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+        }
+    }
+}
+
+export component SearchOverlayView inherits Card {
+    in property <Labels> t;
+    in-out property <string> query;
+    in property <int> search-group;
+    in property <string> found-label;
+    in property <[SearchHit]> hits;
+
+    callback edited(string);
+    callback action(string);
+
+    dense: true;
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            box := InputBox {
+                horizontal-stretch: 1;
+                value: root.query;
+                placeholder: root.t.search-hint;
+                search-icon: true;
+                edited(s) => { root.edited(s); }
+                submitted => { root.action("first"); }
+            }
+            ActionButton { text: "Esc"; compact: true; clicked => { root.action("search"); } }
+        }
+
+        HorizontalLayout {
+            SegmentedControl {
+                compact: true;
+                items: [
+                    { title: root.t.all, id: "search-group:0", active: root.search-group == 0, disabled: false, danger: false },
+                    { title: root.t.hubs[6], id: "search-group:1", active: root.search-group == 1, disabled: false, danger: false },
+                    { title: root.t.hubs[1], id: "search-group:2", active: root.search-group == 2, disabled: false, danger: false },
+                ];
+                selected(id) => { root.action(id); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text { text: root.found-label; font-size: 12px; color: Style.p.mut-fg; vertical-alignment: center; }
+        }
+
+        Rectangle { height: 1px; background: Style.p.line; }
+
+        if root.hits.length == 0: Text {
+            text: root.t.lang-not-found;
+            font-size: 13px;
+            color: Style.p.mut-fg;
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+            for hit in root.hits: Rectangle {
+                height: 38px;
+                border-radius: 6px;
+                background: hit.active || h-area.has-hover ? Style.p.accent.with-alpha(0.09) : transparent;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 10px;
+                    Text {
+                        text: hit.title;
+                        font-size: 13px;
+                        font-weight: 500;
+                        color: hit.active || h-area.has-hover ? Style.p.accent : Style.p.ink;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: hit.location;
+                        font-size: 12px;
+                        color: Style.p.mut-fg;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Icon { d: Icons.arrow; size: 14px; tint: Style.p.mut-fg; }
+                    }
+                }
+                h-area := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action(hit.cmd); }
+                }
+            }
+        }
+    }
+
+    public function focus-box() { box.focus-box(); }
+    public function clear-box() { box.clear-box(); }
+}

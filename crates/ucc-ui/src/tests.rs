@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! No live transport, file import or host telemetry in this suite.
+use crate::{
+    ipc::{self, Call, Client, Reply, Route, Update, Work},
+    keyboard,
+    model::{fan_floor, groups, lookup_group, Feature, Vm, PUMPS},
+    render::{sample, Mock},
+    settings::{PowerSource, Preferences, INTERVALS},
+    view, Result,
+};
+use serde_json::{json, Value};
+
+fn vm(hub: usize, tab: usize) -> Vm {
+    let mut vm = Vm::new(Preferences::default());
+    sample(&mut vm, Route(hub, tab));
+    vm
+}
+
+fn job(v: &Vm, write: Option<Call>) -> Work {
+    Work {
+        light_mode: 0,
+        route: v.route,
+        full: true,
+        write,
+        since: 0,
+        version: v.draft.revision,
+    }
+}
+
+#[test]
+fn dirty_fields_survive_visual_changes_search_and_late_reply() -> Result<()> {
+    let mut v = vm(1, 0);
+    v.edit("name", "Edited".into());
+    let pending = job(
+        &v,
+        Some(
+            v.draft
+                .build_profile()
+                .map(|_| Call::Text("SaveCustomProfile", "profileJson", "{}".into()))
+                .ok_or("profile")?,
+        ),
+    );
+    v.edit("name", "Игра".into());
+    v.edit("pl1", "-".into());
+    v.command("language");
+    assert_eq!(v.route, Route(6, 0));
+    assert!(v.highlight);
+    for command in [
+        "lang:1",
+        "tab:1",
+        "theme:3",
+        "window:65",
+        "side:70",
+        "nav:1",
+        "home:1",
+        "search",
+    ] {
+        v.command(command);
+    }
+    assert!(v.pref.english && v.pref.rail && v.pref.modular);
+    assert_eq!((v.pref.side, v.pref.window, v.pref.theme), (70, 65, 3));
+    assert!(!v.pref.linked_side);
+    v.edit("search", "Keyboard".into());
+    assert!(!view::results(&v).is_empty());
+    assert_eq!(v.poll(true), None);
+    v.command("search");
+    v.apply(ipc::collect(&mut Mock::default(), pending));
+    v.command("hub:1");
+    assert!(v.command("pick:quiet").is_none());
+    assert!(v.draft.dirty.contains(&1));
+    assert_eq!(v.draft.value("name"), "Игра");
+    assert_eq!(v.draft.value("pl1"), "-");
+    assert!(v.command("save-profile").is_none());
+    Ok(())
+}
+
+#[test]
+fn profile_brightness_creates_private_preset_before_reference() -> Result<()> {
+    let mut v = vm(1, 0);
+    v.edit("keys", "91".into());
+    v.edit("display", "58".into());
+    let cmd = v.command("save-profile").ok_or("save")?;
+    let mut m = Mock::default();
+    let response = ipc::collect(&mut m, job(&v, Some(cmd)));
+    let [Call::SaveKeys(id, _, states), Call::Text("SaveCustomProfile", _, payload), ..] =
+        m.calls.as_slice()
+    else {
+        return Err("wrong save order".into());
+    };
+    let p = ucc_dbus::validate_profile_json(payload)?;
+    let zones: Vec<ucc_core::KeyboardBacklightState> = serde_json::from_str(states)?;
+    assert_eq!(p.selected_keyboard_profile.as_ref(), Some(id));
+    assert_eq!(zones.len(), 126);
+    assert!(zones.iter().all(|z| z.brightness == 91));
+    assert!(p.display.use_brightness && p.display.brightness == 58);
+    v.apply(response);
+    assert!(v.draft.dirty.is_empty());
+    assert_eq!(v.draft.profile.as_ref().map(|p| &p.id), Some(&p.id));
+    Ok(())
+}
+
+#[test]
+fn failed_write_retains_dirty_and_does_not_retry() {
+    struct Denied(usize);
+    impl Client for Denied {
+        fn call(&mut self, _: &Call) -> Reply {
+            self.0 += 1;
+            Ok(json!(false))
+        }
+    }
+    let mut c = Denied(0);
+    let mut v = vm(1, 0);
+    v.edit("keys", "74".into());
+    let reply = v
+        .command("save-profile")
+        .and_then(|cmd| cmd.checked(&mut c).err());
+    assert!(reply.is_some());
+    assert_eq!(c.0, 1);
+    v.apply(Update {
+        version: v.draft.revision,
+        result: Some(Err("Denied".into())),
+        ..Default::default()
+    });
+    assert_eq!(v.draft.value("keys"), "74");
+    assert!(v.draft.dirty.contains(&1));
+    assert!(Call::Read("ScanPowerDevices").checked(&mut c).is_err());
+}
+
+#[test]
+fn no_forbidden_pump_code_even_at_transport_boundary() -> Result<()> {
+    let mut v = vm(2, 2);
+    let mut m = Mock::default();
+    for (i, p) in PUMPS.iter().enumerate() {
+        let cmd = v.command(&format!("pump:{i}")).ok_or("level")?;
+        assert!(
+            matches!(cmd, Call::Int("SetWaterCoolerPumpVoltage", _, n) if n == p.to_discrete_code() && n != 1)
+        );
+        cmd.checked(&mut m)?;
+        v.command(&format!("step:{i}"));
+        assert_eq!(v.points()[0].1, p.speed_level());
+    }
+    for bad in [-1, 1, 5, 12, 255] {
+        assert!(Call::Int("SetWaterCoolerPumpVoltage", "voltage", bad)
+            .checked(&mut m)
+            .is_err());
+    }
+    assert_eq!(m.calls.len(), 4);
+    assert!(v.command("pump:4").is_none());
+    Ok(())
+}
+
+#[test]
+fn safe_hw_003_and_water_duty() {
+    for speed in 1..25 {
+        assert_eq!(fan_floor(65, speed, false), 25);
+        assert_eq!(fan_floor(65, speed, true), speed);
+    }
+    for (temp, min) in [(79, 0), (80, 80), (89, 80), (90, 100), (99, 100)] {
+        assert_eq!(fan_floor(temp, 0, false), min);
+    }
+    let mut v = vm(2, 0);
+    v.set_point(12, 1);
+    assert_eq!(v.points()[12], (80, 80));
+    assert!(v.points().windows(2).all(|pair| pair[0].1 <= pair[1].1));
+    assert!(v.cooling_call(false).is_some());
+    v.command("channel:2");
+    v.set_point(4, 11);
+    assert_eq!(v.points()[4].1, 11);
+    assert!(v.cooling_call(false).is_some());
+}
+
+#[test]
+fn missing_l2_is_not_inferred_and_fixed_cores_survive_with_numeric_cluster_order() {
+    let mut v = vm(1, 1);
+    let grouped = groups(v.get("GetCpuTopologyJSON"));
+    let labels: Vec<&str> = grouped.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "P · L2 0",
+            "P · L2 1",
+            "P · L2 2",
+            "P · L2 3",
+            "P · L2 4",
+            "P · L2 5",
+            "P · L2 6",
+            "P · L2 7",
+            "E · L2 8",
+            "E · L2 9",
+            "E · L2 10",
+            "E · L2 11",
+        ]
+    );
+    assert_eq!(
+        lookup_group(&grouped, "E · L2 8").map(Vec::as_slice),
+        Some([8, 9, 10, 11].as_slice())
+    );
+    assert_eq!(
+        lookup_group(&groups(&json!([{"id":7,"type":"E"}])), "E").map(Vec::as_slice),
+        Some([7].as_slice())
+    );
+    v.command("core:E");
+    assert!(v
+        .draft
+        .profile
+        .as_ref()
+        .and_then(|p| p.cpu.enabled_cores.as_ref())
+        .is_some_and(|ids| ids.len() == 17 && ids.contains(&0)));
+}
+
+#[test]
+fn motion_stops_on_battery_unless_overridden_or_hidden() {
+    let mut v = vm(0, 0);
+    for save_battery in [false, true] {
+        v.pref.motion_battery_save = save_battery;
+        for mode in 0..=2 {
+            v.pref.motion = mode;
+            for power in [PowerSource::Unknown, PowerSource::Ac, PowerSource::Battery] {
+                assert!(!v.pref.animate(power, false));
+                let expected = if save_battery {
+                    mode == 2 && power == PowerSource::Ac
+                } else {
+                    mode == 2
+                };
+                assert_eq!(v.pref.animate(power, true), expected);
+            }
+        }
+    }
+    v.command("motion-battery");
+    assert!(!v.pref.motion_battery_save);
+    let mut u = Update {
+        connected: true,
+        ..Default::default()
+    };
+    u.data
+        .insert("GetPowerPolicyJSON", json!({"real_power_source":"bat"}));
+    u.data.insert("fallback", json!(false));
+    v.apply(u);
+    assert_eq!(v.power, PowerSource::Battery);
+    let mut u = Update::default();
+    u.data.insert("fallback", json!(false));
+    v.apply(u);
+    assert_eq!(v.power, PowerSource::Ac);
+}
+
+#[test]
+fn monitor_rates_are_focus_gated() {
+    let mut v = vm(0, 1);
+    assert_eq!(v.pref.shortcut, "Ctrl+Space");
+    assert!(!v.pref.rail && !v.pref.modular && !v.pref.fast);
+    for (i, interval) in INTERVALS.iter().enumerate() {
+        v.command(&format!("interval:{i}"));
+        assert_eq!(v.poll(true), Some(*interval));
+        assert_eq!(v.poll(false), None);
+    }
+    v.command("fast");
+    assert_eq!(v.poll(true), Some(250));
+    assert_eq!(v.pref.interval_ms(false), 10000);
+    v.command("pause");
+    assert_eq!(v.poll(true), None);
+}
+
+#[test]
+fn sleeping_gpu_has_a_gap_and_no_info_request() {
+    struct Sleeping(Mock);
+    impl Client for Sleeping {
+        fn call(&mut self, c: &Call) -> Reply {
+            if matches!(c, Call::Session(_)) {
+                return Ok(json!({"gpuState":"suspended"}));
+            }
+            self.0.call(c)
+        }
+    }
+    let mut v = Vm::new(Preferences::default());
+    let mut m = Sleeping(Mock::default());
+    v.apply(ipc::collect(&mut m, job(&v, None)));
+    assert!(ipc::sleeping(&v.data));
+    assert!(!m
+        .0
+        .calls
+        .iter()
+        .any(|c| matches!(c, Call::Read("GetDGpuInfoValuesJSON"))));
+    assert!(
+        !v.history.is_empty()
+            && v.history
+                .iter()
+                .all(|row| row["4"].is_null() && row["0"].is_number())
+    );
+}
+
+#[test]
+fn process_scan_only_on_devices_and_pid_reuse_invalidates_confirmation() {
+    let mut v = vm(3, 1);
+    for route in [
+        Route(0, 0),
+        Route(3, 0),
+        Route(3, 1),
+        Route(3, 2),
+        Route(7, 0),
+    ] {
+        v.change(route);
+        let mut m = Mock::default();
+        v.apply(ipc::collect(&mut m, job(&v, None)));
+        assert_eq!(
+            m.calls.iter().any(|c| matches!(c, Call::Session(true))),
+            route == Route(3, 1)
+        );
+    }
+    v.change(Route(3, 1));
+    assert_eq!(v.poll(true), Some(2000));
+    assert!(v.command("stop:2480:168").is_none());
+    v.data.insert(
+        "session",
+        json!({"processes":[{"pid":2480,"startTime":233}]}),
+    );
+    assert!(v.command("confirm").is_none());
+    v.command("stop:2480:233");
+    assert!(matches!(
+        v.command("confirm"),
+        Some(Call::Terminate(2480, 233))
+    ));
+}
+
+#[test]
+fn bounded_ipc_and_native_endian_history() -> Result<()> {
+    let mut m = Mock::default();
+    let huge = "x".repeat(ucc_dbus::MAX_JSON_PAYLOAD_BYTES + 1);
+    assert!(Call::Text("SaveCustomProfile", "profileJson", huge.clone())
+        .checked(&mut m)
+        .is_err());
+    assert!(m.calls.is_empty());
+    struct Oversized(String);
+    impl Client for Oversized {
+        fn call(&mut self, _: &Call) -> Reply {
+            Ok(Value::String(self.0.clone()))
+        }
+    }
+    assert!(Call::Read("GetProfilesJSON")
+        .checked(&mut Oversized(huge))
+        .is_err());
+    let mut buf = vec![0];
+    buf.extend(1u32.to_ne_bytes());
+    buf.extend(42i64.to_ne_bytes());
+    buf.extend(68.5f64.to_ne_bytes());
+    assert_eq!(ipc::decode(&buf)?, json!([{"t":42,"0":68.5}]));
+    assert!(ipc::decode(&buf[..buf.len() - 1]).is_err());
+    Ok(())
+}
+
+#[test]
+fn key_contrast_layout_device_order_and_import() {
+    let mut v = vm(4, 0);
+    assert!(!keyboard::dark_text([148; 3]) && keyboard::dark_text([149; 3]));
+    let calibrated = keyboard::tiles(&v);
+    assert!(calibrated
+        .iter()
+        .any(|k| k.title == "W" && k.id == "key:66"));
+    v.data.insert(
+        "GetKeyboardBacklightCapabilitiesJSON",
+        json!({"zones":101,"ledIds":[66,44,45,46]}),
+    );
+    assert!(keyboard::tiles(&v)
+        .iter()
+        .any(|k| k.title == "W" && k.id == "key:0"));
+    v.data.remove("GetSystemInfoJSON");
+    let ansi = keyboard::tiles(&v);
+    v.command("layout:1");
+    let iso = keyboard::tiles(&v);
+    assert_eq!(ansi.len() + 1, iso.len());
+    assert!(iso
+        .iter()
+        .all(|k| k.x + k.w <= 1.00001 && k.y + k.h <= 1.00001));
+    assert!(v
+        .pref
+        .import_qt("[General]\nlanguage=en_US\ntheme=light\nanimations=false"));
+    assert!(v.pref.english && v.pref.theme == 1 && v.pref.motion == 0);
+    for (i, name) in ["NVIDIA", "Wi-Fi", "Audio", "USB", "Other"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(view::device_order(&json!({"name":name})), i);
+    }
+}
+
+#[test]
+fn no_speculative_calls_for_extensions() {
+    let mut v = vm(5, 0);
+    for (i, feature) in [
+        Feature::Plugins,
+        Feature::Input,
+        Feature::Automation,
+        Feature::Rapl,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        v.change(if i == 3 { Route(1, 3) } else { Route(5, i) });
+        let mut m = Mock::default();
+        v.apply(ipc::collect(&mut m, job(&v, None)));
+        assert!(!feature.advertised(v.get("GetCapabilitiesJSON")));
+        assert!(m
+            .calls
+            .iter()
+            .all(|c| matches!(c, Call::Read(n) if !n.to_lowercase().contains(feature.id()))));
+    }
+}
+
+#[test]
+fn dirty_forms_are_independent_across_subtabs() -> Result<()> {
+    let mut v = vm(4, 0);
+    v.command("key:66");
+    v.edit("rgb0-0", "#CC4488".into());
+    v.command("tab:2");
+    v.edit("rgb2-0", "#AABBCC".into());
+    let write = v.command("lights").ok_or("logo")?;
+    v.apply(ipc::collect(&mut Mock::default(), job(&v, Some(write))));
+    assert_eq!(v.draft.value("rgb2-0"), "");
+    assert_eq!(v.draft.value("rgb0-0"), "#CC4488");
+    assert!(v.draft.dirty.contains(&4));
+    v.command("language");
+    v.command("hub:4");
+    assert_eq!(v.route, Route(4, 2));
+    v.command("tab:0");
+    assert!(v.draft.zones.contains(&66));
+    assert!(matches!(
+        v.command("lights"),
+        Some(Call::Text("SetKeyboardBacklightStatesJSON", _, _))
+    ));
+    Ok(())
+}
+
+#[test]
+fn profile_validation_and_charge_options_come_from_service() {
+    let mut v = vm(3, 0);
+    assert!(v.command("priority:unavailable").is_none());
+    assert!(matches!(
+        v.command("charging-profile:balanced"),
+        Some(Call::Text("SetChargingProfile", _, _))
+    ));
+    assert!(v.command("charge:from:71").is_none());
+    assert!(matches!(
+        v.command("charge:to:80"),
+        Some(Call::Int("SetChargeEndThreshold", _, 80))
+    ));
+    v.command("policy:ac:governor");
+    assert!(v.draft.dirty.contains(&3));
+    let before = v.draft.policy.clone();
+    v.command("language");
+    v.command("theme:1");
+    sample(&mut v, Route(3, 0));
+    assert_eq!(v.draft.policy, before);
+}
+
+#[test]
+fn pump_curve_uses_orthogonal_steps_and_no_diagonal_lines() {
+    let points = vec![(20, 0), (40, 1), (55, 2), (70, 3), (100, 3)];
+    let path = view::stepped_pump_path(&points);
+    assert!(path.starts_with("M0.0 138.0H"));
+    assert!(path.contains('V'));
+    assert!(!path.contains('L'));
+}
+
+#[test]
+fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
+    let proxy = include_str!("../../ucc-dbus/src/proxy.rs");
+    let mut methods = std::collections::BTreeSet::new();
+    for file in [
+        include_str!("ipc.rs"),
+        include_str!("model.rs"),
+        include_str!("actions.rs"),
+        include_str!("keyboard.rs"),
+    ] {
+        for token in file.split('"').skip(1).step_by(2) {
+            if token.chars().all(|c| c.is_ascii_alphanumeric())
+                && [
+                    "Get", "Set", "Is", "Scan", "Uccd", "Has", "Enable", "Apply", "Revert",
+                    "Update", "Save",
+                ]
+                .iter()
+                .any(|p| token.starts_with(p))
+            {
+                methods.insert(token);
+                assert_eq!(
+                    proxy.matches(&format!("name = \"{token}\"")).count(),
+                    2,
+                    "{token}"
+                );
+            }
+        }
+    }
+    assert!(methods.len() >= 70);
+}

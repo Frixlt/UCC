@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Choice, Icon, Icons, Style } from "theme.slint";
+
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> chosen: false;
+    in property <bool> flat: false;
+    in property <bool> disabled: false;
+    in property <bool> danger: false;
+    in property <string> icon-d: "";
+    in property <bool> icon-right: false;
+    in property <bool> compact: false;
+    callback clicked();
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    min-height: root.compact ? 28px : 34px;
+    min-width: root.compact ? 32px : 40px;
+    border-radius: root.compact ? 6px : 8px;
+    border-width: root.flat && !area.has-hover ? 0px : 1px;
+    border-color: root.disabled ? Style.p.strong
+        : (root.primary || root.chosen) ? (area.has-hover ? Style.p.accent-hover : Style.p.accent)
+        : root.danger ? Style.p.bad
+        : area.has-hover ? Style.p.accent
+        : Style.p.line;
+    background: (root.primary || root.chosen) && !root.disabled ? (area.has-hover ? Style.p.accent-hover : Style.p.accent)
+        : root.flat && !area.has-hover ? transparent
+        : Style.p.solid;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: !root.disabled;
+    accessible-action-default => {
+        if !root.disabled { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: root.compact ? 9px : 12px;
+        padding-right: root.compact ? 9px : 12px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 7px;
+        alignment: center;
+
+        if root.icon-d != "" && !root.icon-right: VerticalLayout {
+            alignment: center;
+            Icon {
+                d: root.icon-d;
+                size: root.compact ? 14px : 16px;
+                tint: root.disabled ? Style.p.mut-fg
+                    : (root.primary || root.chosen) ? Style.p.on
+                    : root.danger ? Style.p.bad
+                    : area.has-hover ? Style.p.accent
+                    : Style.p.sub;
+            }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            font-size: root.compact ? 12px : 13px;
+            font-weight: (root.primary || root.chosen) ? 600 : 500;
+            vertical-alignment: center;
+            color: root.disabled ? Style.p.mut-fg
+                : (root.primary || root.chosen) ? Style.p.on
+                : root.danger ? Style.p.bad
+                : area.has-hover ? Style.p.accent
+                : Style.p.ink;
+        }
+        if root.icon-d != "" && root.icon-right: VerticalLayout {
+            alignment: center;
+            Icon {
+                d: root.icon-d;
+                size: root.compact ? 14px : 15px;
+                tint: root.disabled ? Style.p.mut-fg
+                    : (root.primary || root.chosen) ? Style.p.on
+                    : area.has-hover ? Style.p.accent
+                    : Style.p.sub;
+            }
+        }
+    }
+
+    area := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SegmentedControl inherits Rectangle {
+    in property <[Choice]> items;
+    in property <bool> compact: false;
+    callback selected(string);
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    background: Style.p.solid;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Style.p.line;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        for item in root.items: Rectangle {
+            min-height: root.compact ? 26px : 28px;
+            border-radius: 6px;
+            background: item.active ? (seg-area.has-hover && !item.disabled ? Style.p.accent-hover : Style.p.accent)
+                : seg-area.has-hover && !item.disabled ? Style.p.card
+                : transparent;
+            border-width: item.active && item.disabled ? 1px : 0px;
+            border-color: Style.p.accent;
+
+            accessible-role: button;
+            accessible-label: item.title;
+            accessible-checkable: true;
+            accessible-checked: item.active;
+            accessible-enabled: !item.disabled;
+            accessible-action-default => {
+                if !item.disabled { root.selected(item.id); }
+            }
+
+            HorizontalLayout {
+                padding-left: root.compact ? 8px : 11px;
+                padding-right: root.compact ? 8px : 11px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                alignment: center;
+                Text {
+                    text: item.title;
+                    font-size: root.compact ? 12px : 13px;
+                    font-weight: item.active ? 600 : 500;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    color: item.disabled ? Style.p.mut-fg
+                        : item.active ? Style.p.on
+                        : seg-area.has-hover ? Style.p.accent
+                        : Style.p.sub;
+                }
+            }
+
+            seg-area := TouchArea {
+                enabled: !item.disabled;
+                mouse-cursor: pointer;
+                clicked => { root.selected(item.id); }
+            }
+        }
+    }
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> disabled: false;
+    in property <string> label: "";
+    in property <string> on-text: "On";
+    in property <string> off-text: "Off";
+    callback toggled();
+
+    min-height: 28px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    background: transparent;
+
+    accessible-role: switch;
+    accessible-label: root.label != "" ? root.label : (root.checked ? root.on-text : root.off-text);
+    accessible-checked: root.checked;
+    accessible-enabled: !root.disabled;
+    accessible-action-default => {
+        if !root.disabled { root.toggled(); }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Text {
+            text: root.checked ? root.on-text : root.off-text;
+            font-size: 12px;
+            vertical-alignment: center;
+            color: root.disabled ? Style.p.mut-fg : Style.p.sub;
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 36px;
+                height: 20px;
+                border-radius: 10px;
+                background: root.checked && !root.disabled ? Style.p.accent : Style.p.solid;
+                border-width: 1px;
+                border-color: root.disabled ? Style.p.strong
+                    : root.checked ? Style.p.accent
+                    : area.has-hover ? Style.p.accent
+                    : Style.p.strong;
+
+                Rectangle {
+                    x: root.checked ? 19px : 3px;
+                    y: 3px;
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: root.checked && !root.disabled ? Style.p.on : Style.p.sub;
+                }
+            }
+        }
+    }
+
+    area := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+export component RangeSlider inherits Rectangle {
+    in property <int> low: 0;
+    in property <int> high: 100;
+    in-out property <int> value: 50;
+    in property <string> suffix: "%";
+    in property <bool> disabled: false;
+    in property <length> bar-width: 126px;
+    in property <string> label: "";
+    callback changed(int);
+
+    property <float> ratio: clamp((root.value - root.low) / max(1, root.high - root.low), 0, 1);
+    height: 26px;
+    min-width: root.bar-width + 58px;
+    background: transparent;
+
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value-minimum: root.low;
+    accessible-value-maximum: root.high;
+    accessible-value: root.value;
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: end;
+        track-wrap := Rectangle {
+            width: root.bar-width;
+            height: 26px;
+            background: transparent;
+            Rectangle {
+                x: 0px;
+                y: 11px;
+                width: parent.width;
+                height: 4px;
+                border-radius: 2px;
+                background: Style.p.line;
+            }
+            Rectangle {
+                x: 0px;
+                y: 11px;
+                width: parent.width * root.ratio;
+                height: 4px;
+                border-radius: 2px;
+                background: root.disabled ? Style.p.mut-fg : Style.p.accent;
+            }
+            Rectangle {
+                x: clamp(parent.width * root.ratio - 7px, 0px, parent.width - 14px);
+                y: 6px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: root.disabled ? Style.p.mut-fg : Style.p.accent;
+                border-width: 2px;
+                border-color: Style.p.solid;
+            }
+            TouchArea {
+                enabled: !root.disabled;
+                mouse-cursor: pointer;
+                function emit-at() {
+                    let frac = clamp(self.mouse-x / max(1px, self.width), 0, 1);
+                    let next = clamp(root.low + round(frac * (root.high - root.low)), root.low, root.high);
+                    if next != root.value {
+                        root.value = next;
+                        root.changed(next);
+                    }
+                }
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        self.emit-at();
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        self.emit-at();
+                    }
+                }
+            }
+        }
+        Text {
+            width: 52px;
+            text: root.value + root.suffix;
+            font-size: 13px;
+            font-weight: 600;
+            color: root.disabled ? Style.p.mut-fg : Style.p.ink;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component DropdownPicker inherits Rectangle {
+    in property <string> value;
+    in property <bool> disabled: false;
+    in property <bool> dirty: false;
+    in property <bool> compact: false;
+    callback clicked();
+
+    min-height: root.compact ? 29px : 34px;
+    min-width: root.compact ? 84px : 140px;
+    border-radius: 8px;
+    background: Style.p.solid;
+    border-width: root.dirty ? 2px : 1px;
+    border-color: root.dirty ? Style.p.warn
+        : root.disabled ? Style.p.strong
+        : area.has-hover ? Style.p.accent
+        : Style.p.strong;
+
+    HorizontalLayout {
+        padding-left: root.compact ? 7px : 10px;
+        padding-right: root.compact ? 6px : 9px;
+        spacing: 6px;
+        Text {
+            text: root.value;
+            font-size: root.compact ? 12px : 13px;
+            font-weight: 500;
+            color: root.disabled ? Style.p.mut-fg : (area.has-hover ? Style.p.accent : Style.p.ink);
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                d: Icons.down;
+                size: 14px;
+                tint: root.disabled ? Style.p.mut-fg : (area.has-hover ? Style.p.accent : Style.p.sub);
+            }
+        }
+    }
+
+    area := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    // tone: 0=neutral, 1=accent, 2=ok, 3=warn, 4=bad, 5=gpu, 6=info
+    in property <int> tone: 0;
+    in property <bool> compact: false;
+
+    height: root.compact ? 22px : 26px;
+    border-radius: 13px;
+    background: Style.p.solid;
+    border-width: 1px;
+    border-color: root.tone == 1 ? Style.p.accent
+        : root.tone == 2 ? Style.p.ok
+        : root.tone == 3 ? Style.p.warn
+        : root.tone == 4 ? Style.p.bad
+        : root.tone == 5 ? Style.p.gpu
+        : root.tone == 6 ? Style.p.info
+        : Style.p.line;
+
+    HorizontalLayout {
+        padding-left: root.compact ? 8px : 10px;
+        padding-right: root.compact ? 8px : 10px;
+        alignment: center;
+        Text {
+            text: root.text;
+            font-size: root.compact ? 11px : 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: root.tone == 1 ? Style.p.accent
+                : root.tone == 2 ? Style.p.ok
+                : root.tone == 3 ? Style.p.warn
+                : root.tone == 4 ? Style.p.bad
+                : root.tone == 5 ? Style.p.gpu
+                : root.tone == 6 ? Style.p.info
+                : Style.p.sub;
+        }
+    }
+}
+
+export component Card inherits Rectangle {
+    in property <bool> dense: false;
+    in property <bool> highlighted: false;
+
+    border-radius: 14px;
+    background: root.dense ? Style.p.solid : Style.p.card;
+    border-width: root.highlighted ? 2px : 1px;
+    border-color: root.highlighted ? Style.p.accent : Style.p.glass;
+}
+
+export component InputBox inherits Rectangle {
+    in-out property <string> value;
+    in property <string> placeholder: "";
+    in property <bool> search-icon: false;
+    in property <bool> disabled: false;
+    callback edited(string);
+    callback submitted();
+
+    height: 38px;
+    vertical-stretch: 0;
+    border-radius: 8px;
+    background: Style.p.solid;
+    border-width: 1px;
+    border-color: edit.has-focus ? Style.p.accent : Style.p.strong;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        if root.search-icon: VerticalLayout {
+            alignment: center;
+            Icon {
+                d: Icons.search;
+                size: 16px;
+                tint: Style.p.mut-fg;
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+            background: transparent;
+            if root.value == "" && root.placeholder != "": Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                font-size: 13px;
+                color: Style.p.mut-fg;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            edit := TextInput {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.value;
+                enabled: !root.disabled;
+                font-size: 13px;
+                color: root.disabled ? Style.p.mut-fg : Style.p.ink;
+                vertical-alignment: center;
+                single-line: true;
+                edited => {
+                    root.edited(self.text);
+                }
+                accepted => { root.submitted(); }
+            }
+        }
+    }
+
+    public function focus-box() { edit.focus(); }
+    public function clear-box() { edit.text = ""; }
+}
+
+export component ColorSwatchBar inherits HorizontalLayout {
+    in property <string> current-hex;
+    in property <bool> disabled: false;
+    callback picked(string);
+
+    spacing: 8px;
+    for hex-color in [
+        { label: "#66EED1", c: #66EED1 },
+        { label: "#8FB5FF", c: #8FB5FF },
+        { label: "#B193FF", c: #B193FF },
+        { label: "#FF839B", c: #FF839B },
+        { label: "#FFD06A", c: #FFD06A },
+        { label: "#FFFFFF", c: #FFFFFF },
+        { label: "#000000", c: #000000 },
+    ]: Rectangle {
+        width: 30px;
+        height: 30px;
+        border-radius: 8px;
+        background: hex-color.c;
+        border-width: root.current-hex == hex-color.label ? 2px : 1px;
+        border-color: root.current-hex == hex-color.label ? Style.p.accent : Style.p.strong;
+        TouchArea {
+            enabled: !root.disabled;
+            mouse-cursor: pointer;
+            clicked => { root.picked(hex-color.label); }
+        }
+    }
+}

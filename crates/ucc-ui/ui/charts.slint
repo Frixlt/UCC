@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { ChartCardData, CurveKnot, Style } from "theme.slint";
+import { ActionButton, Card } from "widgets.slint";
+
+export component Sparkline inherits Rectangle {
+    in property <string> fill-path;
+    in property <string> line-path;
+    in property <color> line-color: Style.p.accent;
+
+    background: transparent;
+    if root.fill-path != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 140;
+        viewbox-height: 48;
+        fill: root.line-color.with-alpha(0.18);
+        stroke: transparent;
+        commands: root.fill-path;
+    }
+    if root.line-path != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 140;
+        viewbox-height: 48;
+        fill: transparent;
+        stroke: root.line-color;
+        stroke-width: 2px;
+        stroke-line-join: round;
+        commands: root.line-path;
+    }
+}
+
+export component TimeSeriesChart inherits Card {
+    in property <ChartCardData> chart;
+    in property <string> link-label: "";
+    in property <bool> tall: false;
+    in property <bool> mini: false;
+    callback link-clicked();
+
+    dense: true;
+
+    property <bool> hovering: plot-area.has-hover;
+    property <float> hover-frac: clamp(plot-area.mouse-x / max(1px, plot-area.width), 0, 1);
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: root.chart.title;
+                font-size: 15px;
+                font-weight: 600;
+                color: Style.p.ink;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            if root.link-label != "": ActionButton {
+                text: root.link-label;
+                flat: true;
+                compact: true;
+                icon-right: true;
+                icon-d: "M5 12h14m-6-6 6 6-6 6";
+                clicked => { root.link-clicked(); }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 16px;
+            for s in root.chart.series: HorizontalLayout {
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 16px;
+                        height: 3px;
+                        border-radius: 1.5px;
+                        background: s.color-kind == 0 ? Style.p.accent
+                            : s.color-kind == 1 ? Style.p.gpu
+                            : s.color-kind == 2 ? Style.p.warn
+                            : s.color-kind == 3 ? Style.p.ok
+                            : s.color-kind == 4 ? Style.p.info
+                            : Style.p.light-w;
+                    }
+                }
+                Text {
+                    text: s.label + " " + s.value;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: s.color-kind == 0 ? Style.p.accent
+                        : s.color-kind == 1 ? Style.p.gpu
+                        : s.color-kind == 2 ? Style.p.warn
+                        : s.color-kind == 3 ? Style.p.ok
+                        : s.color-kind == 4 ? Style.p.info
+                        : Style.p.light-w;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            // Left Y-axis ticks
+            VerticalLayout {
+                width: 36px;
+                height: root.mini ? 112px : root.tall ? 184px : 132px;
+                alignment: space-between;
+                Text { text: root.chart.y2; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                Text { text: root.chart.y1; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                Text { text: root.chart.y0; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+            }
+
+            plot-box := Rectangle {
+                height: root.mini ? 112px : root.tall ? 184px : 132px;
+                horizontal-stretch: 1;
+                clip: true;
+                background: transparent;
+
+                // Grid lines
+                for i in 3: Rectangle {
+                    y: (parent.height - 1px) * i / 2;
+                    width: 100%;
+                    height: 1px;
+                    background: Style.p.line.with-alpha(0.65);
+                }
+                for i in 5: Rectangle {
+                    x: (parent.width - 1px) * i / 4;
+                    width: 1px;
+                    height: 100%;
+                    background: Style.p.line.with-alpha(0.5);
+                }
+
+                // D3cold sleep bands
+                for band in root.chart.bands: Rectangle {
+                    x: band.x * parent.width;
+                    width: band.w * parent.width;
+                    height: 100%;
+                    background: Style.p.gpu.with-alpha(0.11);
+                    if band.w > 0.14: Text {
+                        text: "D3cold";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Style.p.gpu;
+                        horizontal-alignment: center;
+                        y: 6px;
+                    }
+                }
+
+                // SVG series lines
+                for s in root.chart.series: Path {
+                    width: 100%;
+                    height: 100%;
+                    fit: fill;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 800;
+                    viewbox-height: 140;
+                    fill: transparent;
+                    commands: s.path;
+                    stroke: s.color-kind == 0 ? Style.p.accent
+                        : s.color-kind == 1 ? Style.p.gpu
+                        : s.color-kind == 2 ? Style.p.warn
+                        : s.color-kind == 3 ? Style.p.ok
+                        : s.color-kind == 4 ? Style.p.info
+                        : Style.p.light-w;
+                    stroke-width: s.dashed ? 1.8px : 2.1px;
+                    stroke-line-join: round;
+                }
+
+                if root.hovering: Rectangle {
+                    x: clamp(root.hover-frac * parent.width, 0px, parent.width - 1px);
+                    y: 0px;
+                    width: 1px;
+                    height: 100%;
+                    background: Style.p.strong;
+                }
+
+                if root.hovering && root.chart.series.length > 0: Rectangle {
+                    x: root.hover-frac > 0.55 ? max(4px, root.hover-frac * parent.width - 142px) : min(parent.width - 142px, root.hover-frac * parent.width + 8px);
+                    y: 4px;
+                    width: 136px;
+                    height: min(parent.height - 8px, 24px + root.chart.series.length * 16px);
+                    border-radius: 7px;
+                    background: Style.p.solid;
+                    border-width: 1px;
+                    border-color: Style.p.strong;
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 2px;
+                        for s in root.chart.series: HorizontalLayout {
+                            Text {
+                                text: s.label;
+                                font-size: 11px;
+                                color: s.color-kind == 0 ? Style.p.accent : Style.p.gpu;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: s.value;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Style.p.ink;
+                            }
+                        }
+                    }
+                }
+
+                plot-area := TouchArea {
+                    mouse-cursor: crosshair;
+                }
+            }
+        }
+
+        // Bottom X-axis timestamps
+        HorizontalLayout {
+            padding-left: 42px;
+            Text { text: root.chart.x0; font-size: 11px; color: Style.p.mut-fg; horizontal-stretch: 1; }
+            Text { text: root.chart.x1; font-size: 11px; color: Style.p.mut-fg; horizontal-stretch: 1; horizontal-alignment: center; }
+            Text { text: root.chart.x2; font-size: 11px; color: Style.p.mut-fg; horizontal-stretch: 1; horizontal-alignment: center; }
+            Text { text: root.chart.x3; font-size: 11px; color: Style.p.mut-fg; horizontal-stretch: 1; horizontal-alignment: center; }
+            Text { text: root.chart.x4; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+        }
+    }
+}
+
+export component CurveEditorCard inherits Card {
+    in property <string> header-left;
+    in property <string> header-right;
+    in property <bool> pump-mode: false;
+    in property <bool> water-channel: false;
+    in property <bool> readonly: false;
+    in property <string> curve-path;
+    in property <string> live-line-path;
+    in property <[CurveKnot]> knots;
+    callback plot(float, float);
+
+    dense: true;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            Text {
+                text: root.header-left;
+                font-size: 14px;
+                font-weight: 600;
+                color: Style.p.accent;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.header-right;
+                font-size: 12px;
+                font-weight: 600;
+                color: Style.p.warn;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            // Y axis ticks
+            VerticalLayout {
+                width: 40px;
+                height: 224px;
+                alignment: space-between;
+                if root.pump-mode: Text { text: "11 V"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if root.pump-mode: Text { text: "8 V"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if root.pump-mode: Text { text: "7 V"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if root.pump-mode: Text { text: "Off"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+
+                if !root.pump-mode: Text { text: "100%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if !root.pump-mode: Text { text: "75%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if !root.pump-mode: Text { text: "50%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if !root.pump-mode: Text { text: "25%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if !root.pump-mode: Text { text: "0%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+            }
+
+            plot-box := Rectangle {
+                height: 224px;
+                horizontal-stretch: 1;
+                clip: true;
+                background: transparent;
+
+                // Gridlines
+                for i in (root.pump-mode ? 4 : 5): Rectangle {
+                    y: (parent.height - 1px) * i / (root.pump-mode ? 3 : 4);
+                    width: 100%;
+                    height: 1px;
+                    background: Style.p.line.with-alpha(0.65);
+                }
+                for i in 9: Rectangle {
+                    x: (parent.width - 1px) * i / 8;
+                    width: 1px;
+                    height: 100%;
+                    background: Style.p.line.with-alpha(0.5);
+                }
+
+                // SAFE-HW-003 forbidden floor zone (80°C..90°C below 80%, >=90°C below 100%) & air deadband 1..24%
+                if !root.pump-mode: Rectangle {
+                    x: parent.width * 0.75;
+                    y: parent.height * 0.20;
+                    width: parent.width * 0.125;
+                    height: parent.height * 0.80;
+                    background: Style.p.bad.with-alpha(0.11);
+                    border-width: 1px;
+                    border-color: Style.p.bad.with-alpha(0.45);
+                }
+                if !root.pump-mode: Rectangle {
+                    x: parent.width * 0.875;
+                    y: 0px;
+                    width: parent.width * 0.125;
+                    height: parent.height;
+                    background: Style.p.bad.with-alpha(0.11);
+                    border-width: 1px;
+                    border-color: Style.p.bad.with-alpha(0.45);
+                }
+                if !root.pump-mode && !root.water-channel: Rectangle {
+                    x: 0px;
+                    y: parent.height * 0.76;
+                    width: parent.width * 0.75;
+                    height: parent.height * 0.23;
+                    background: Style.p.bad.with-alpha(0.08);
+                    border-width: 1px;
+                    border-color: Style.p.bad.with-alpha(0.35);
+                }
+
+                // Live / selected vertical line
+                if root.live-line-path != "": Path {
+                    width: 100%;
+                    height: 100%;
+                    fit: fill;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 800;
+                    viewbox-height: 140;
+                    fill: transparent;
+                    commands: root.live-line-path;
+                    stroke: Style.p.cursor;
+                    stroke-width: 1.6px;
+                }
+
+                // Curve SVG path
+                Path {
+                    width: 100%;
+                    height: 100%;
+                    fit: fill;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 800;
+                    viewbox-height: 140;
+                    fill: transparent;
+                    commands: root.curve-path;
+                    stroke: Style.p.accent;
+                    stroke-width: 2.4px;
+                    stroke-line-join: round;
+                }
+
+                // Interactive circular handles
+                for k in root.knots: Rectangle {
+                    x: clamp(k.x * parent.width - self.width / 2, 0px, parent.width - self.width);
+                    y: clamp(k.y * parent.height - self.height / 2, 0px, parent.height - self.height);
+                    width: k.selected ? 15px : 11px;
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: k.selected ? Style.p.accent : Style.p.solid;
+                    border-width: 2px;
+                    border-color: k.selected ? Style.p.warn : Style.p.accent;
+                }
+
+                TouchArea {
+                    enabled: !root.readonly;
+                    mouse-cursor: root.pump-mode ? ew-resize : ns-resize;
+                    function emit-plot() {
+                        root.plot(
+                            clamp(self.mouse-x / max(1px, self.width), 0, 1),
+                            clamp(1 - self.mouse-y / max(1px, self.height), 0, 1),
+                        );
+                    }
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down {
+                            self.emit-plot();
+                        }
+                    }
+                    moved => {
+                        if self.pressed {
+                            self.emit-plot();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact proportional X axis ticks
+        Rectangle {
+            height: 16px;
+            background: transparent;
+            for tick[ti] in ["20°", "30°", "40°", "50°", "60°", "70°", "80°", "90°", "100°"]: Text {
+                x: clamp(48px + (parent.width - 48px) * ti / 8 - self.width / 2, 48px, parent.width - self.width);
+                text: tick;
+                font-size: 11px;
+                color: Style.p.mut-fg;
+            }
+        }
+    }
+}
+
+export component MiniCurvePreview inherits Rectangle {
+    in property <string> path-cpu;
+    in property <string> path-gpu;
+    in property <string> path-wc;
+
+    height: 56px;
+    background: transparent;
+
+    if root.path-wc != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: -5;
+        viewbox-width: 160;
+        viewbox-height: 110;
+        fill: transparent;
+        stroke: Style.p.warn;
+        stroke-width: 1.6px;
+        commands: root.path-wc;
+    }
+    if root.path-gpu != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: -5;
+        viewbox-width: 160;
+        viewbox-height: 110;
+        fill: transparent;
+        stroke: Style.p.gpu;
+        stroke-width: 1.7px;
+        commands: root.path-gpu;
+    }
+    if root.path-cpu != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: -5;
+        viewbox-width: 160;
+        viewbox-height: 110;
+        fill: transparent;
+        stroke: Style.p.accent;
+        stroke-width: 1.8px;
+        commands: root.path-cpu;
+    }
+}

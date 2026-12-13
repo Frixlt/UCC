@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import {
+    Choice,
+    CoolPresetTileData,
+    CurveKnot,
+    Icon,
+    Icons,
+    Labels,
+    Style,
+} from "../theme.slint";
+import {
+    ActionButton,
+    Badge,
+    Card,
+    DropdownPicker,
+    InputBox,
+    RangeSlider,
+    SegmentedControl,
+    ToggleSwitch,
+} from "../widgets.slint";
+import { CurveEditorCard, MiniCurvePreview } from "../charts.slint";
+
+export component CoolingPage inherits VerticalLayout {
+    in property <Labels> t;
+    in property <int> tab;
+    in property <bool> online;
+    in property <bool> dirty;
+
+    // Presets & toolbar
+    in property <string> current-fan-name;
+    in property <string> new-fan-name;
+    in property <bool> temp-override-active;
+    in property <[CoolPresetTileData]> presets;
+    in property <string> assigned-profiles-text;
+
+    // Curve editor
+    in property <int> channel;
+    in property <[Choice]> channel-choices;
+    in property <string> curve-left;
+    in property <string> curve-right;
+    in property <string> curve-path;
+    in property <string> live-line-path;
+    in property <[CurveKnot]> knots;
+    in property <string> selected-point-label;
+
+    // BLE Water Cooler
+    in property <bool> wc-supported;
+    in property <bool> wc-connected;
+    in property <bool> wc-enabled;
+    in property <bool> wc-auto;
+    in property <int> wc-manual-level;
+    in property <[Choice]> wc-pump-choices;
+    in property <int> wc-fan-val;
+
+    callback action(string);
+    callback edit(string, string);
+    callback plot(float, float);
+
+    spacing: 14px;
+
+    // Shared cooling toolbar
+    Card {
+        dense: true;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 10px;
+                if root.tab == 1: Text {
+                    text: root.current-fan-name + (root.dirty ? " *" : "");
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Style.p.ink;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if root.tab != 1: DropdownPicker {
+                    value: root.current-fan-name + (root.dirty ? " *" : "");
+                    disabled: !root.online;
+                    clicked => { root.action("cycle-fan-preset"); }
+                }
+                if root.tab != 1: Rectangle { horizontal-stretch: 1; }
+                ActionButton {
+                    text: root.t.apply-temporarily;
+                    primary: true;
+                    compact: true;
+                    disabled: !root.online;
+                    clicked => { root.action("apply-fan"); }
+                }
+                ActionButton {
+                    text: root.t.revert;
+                    compact: true;
+                    disabled: !root.online;
+                    clicked => { root.action("revert"); }
+                }
+                ActionButton {
+                    text: root.t.discard;
+                    compact: true;
+                    disabled: !root.dirty;
+                    clicked => { root.action("discard"); }
+                }
+            }
+        }
+    }
+
+    // Tab 0: Fan curves editor
+    if root.tab == 0: VerticalLayout {
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 10px;
+            SegmentedControl {
+                items: root.channel-choices;
+                selected(id) => { root.action(id); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Badge { text: "SAFE-HW-003 · ≥80°C → 80% · ≥90°C → 100%"; tone: 2; }
+        }
+
+        if root.knots.length > 0: CurveEditorCard {
+            header-left: root.curve-left;
+            header-right: root.curve-right;
+            pump-mode: false;
+            water-channel: root.channel == 2;
+            readonly: !root.online;
+            curve-path: root.curve-path;
+            live-line-path: root.live-line-path;
+            knots: root.knots;
+            plot(x, y) => { root.plot(x, y); }
+        }
+
+        Card {
+            dense: true;
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 8px;
+                Text {
+                    text: root.selected-point-label;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Style.p.ink;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                ActionButton { text: "←"; compact: true; clicked => { root.action("point:prev"); } }
+                ActionButton { text: "→"; compact: true; clicked => { root.action("point:next"); } }
+                ActionButton { text: "−"; compact: true; disabled: !root.online; clicked => { root.action("point:dec"); } }
+                ActionButton { text: "+"; compact: true; disabled: !root.online; clicked => { root.action("point:inc"); } }
+            }
+        }
+    }
+
+    // Tab 1: Cooling profiles 3-column grid with mini 3-curve SVG previews
+    if root.tab == 1: VerticalLayout {
+        spacing: 14px;
+        Card {
+            dense: true;
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 10px;
+                InputBox {
+                    horizontal-stretch: 1;
+                    value: root.new-fan-name;
+                    placeholder: root.t.new-profile;
+                    edited(s) => { root.edit("fan-name", s); }
+                }
+                ActionButton {
+                    text: root.t.save;
+                    primary: true;
+                    disabled: !root.online || root.new-fan-name == "";
+                    clicked => { root.action("save-fan"); }
+                }
+            }
+        }
+
+        // Legend strip
+        HorizontalLayout {
+            spacing: 16px;
+            HorizontalLayout {
+                spacing: 6px;
+                Rectangle { width: 18px; height: 3px; y: 7px; background: Style.p.accent; }
+                Text { text: "CPU"; font-size: 12px; font-weight: 600; color: Style.p.accent; }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Rectangle { width: 18px; height: 3px; y: 7px; background: Style.p.gpu; }
+                Text { text: "dGPU"; font-size: 12px; font-weight: 600; color: Style.p.gpu; }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Rectangle { width: 18px; height: 3px; y: 7px; background: Style.p.warn; }
+                Text { text: root.t.ble-word; font-size: 12px; font-weight: 600; color: Style.p.warn; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            ActionButton { text: root.t.fan-word; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("tab:0"); } }
+            ActionButton { text: root.t.pump-word; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("tab:2"); } }
+        }
+
+        // 3-column grid of preset tiles
+        for r in Math.ceil(root.presets.length / 3): HorizontalLayout {
+            spacing: 12px;
+            for c in 3: Rectangle {
+                horizontal-stretch: 1;
+                height: 138px;
+                background: transparent;
+                property <int> idx: r * 3 + c;
+                if idx < root.presets.length: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    border-radius: 12px;
+                    background: Style.p.solid;
+                    border-width: root.presets[idx].selected ? 2px : 1px;
+                    border-color: root.presets[idx].selected ? Style.p.accent : p-area.has-hover ? Style.p.accent : Style.p.line;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 7px;
+                        HorizontalLayout {
+                            Text {
+                                text: root.presets[idx].name;
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: root.presets[idx].selected ? Style.p.accent : Style.p.ink;
+                                horizontal-stretch: 1;
+                            }
+                            if root.presets[idx].selected: Icon { d: Icons.check; size: 16px; tint: Style.p.accent; }
+                        }
+                        MiniCurvePreview {
+                            path-cpu: root.presets[idx].path-cpu;
+                            path-gpu: root.presets[idx].path-gpu;
+                            path-wc: root.presets[idx].path-wc;
+                        }
+                        Text {
+                            text: root.presets[idx].meta;
+                            font-size: 12px;
+                            color: Style.p.mut-fg;
+                            overflow: elide;
+                        }
+                    }
+                    p-area := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.action("fan:" + root.presets[idx].id); }
+                    }
+                }
+            }
+        }
+
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 8px;
+                HorizontalLayout {
+                    Text { text: root.t.assigned-to; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                    ActionButton { text: root.t.catalog; compact: true; clicked => { root.action("hub:1"); } }
+                }
+                Text { text: root.assigned-profiles-text != "" ? root.assigned-profiles-text : root.t.assigned-hint; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+            }
+        }
+    }
+
+    // Tab 2: Water Cooler BLE + stepped pump curve
+    if root.tab == 2: VerticalLayout {
+        spacing: 14px;
+        if !root.wc-supported: Card {
+            dense: true;
+            HorizontalLayout {
+                padding: 18px;
+                Text { text: "Watercool BLE"; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                Badge { text: root.t.unsupported; tone: 3; }
+            }
+        }
+        if root.wc-supported: VerticalLayout {
+            spacing: 14px;
+            Card {
+                dense: true;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Icon { d: Icons.drop; size: 18px; tint: Style.p.accent; }
+                        Text { text: "Watercool BLE"; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                        Badge {
+                            text: root.wc-connected ? root.t.connected : root.t.offline;
+                            tone: root.wc-connected ? 2 : 3;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        ToggleSwitch {
+                            checked: root.wc-enabled;
+                            on-text: root.t.on;
+                            off-text: root.t.off;
+                            disabled: !root.online;
+                            toggled => { root.action("ble"); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        SegmentedControl {
+                            compact: true;
+                            items: [
+                                { title: root.t.auto-by-curves, id: "ble-auto:1", active: root.wc-auto, disabled: !root.online, danger: false },
+                                { title: root.t.manual-mode, id: "ble-auto:0", active: !root.wc-auto, disabled: !root.online, danger: false },
+                            ];
+                            selected(id) => { root.action(id); }
+                        }
+                    }
+                    if root.wc-auto: HorizontalLayout {
+                        Text { text: root.t.water-fan-curve; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                        ActionButton {
+                            text: root.t.edit-curve;
+                            compact: true;
+                            icon-right: true;
+                            icon-d: Icons.arrow;
+                            clicked => { root.action("channel:2"); root.action("tab:0"); }
+                        }
+                    }
+                }
+            }
+
+            if root.wc-auto && root.knots.length > 0: VerticalLayout {
+                spacing: 10px;
+                CurveEditorCard {
+                    header-left: root.curve-left;
+                    header-right: root.curve-right;
+                    pump-mode: true;
+                    water-channel: true;
+                    readonly: !root.online;
+                    curve-path: root.curve-path;
+                    live-line-path: root.live-line-path;
+                    knots: root.knots;
+                    plot(x, y) => { root.plot(x, y); }
+                }
+                Card {
+                    dense: true;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: root.selected-point-label; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                            ActionButton { text: "←"; compact: true; clicked => { root.action("point:prev"); } }
+                            ActionButton { text: "→"; compact: true; clicked => { root.action("point:next"); } }
+                            SegmentedControl {
+                                compact: true;
+                                items: root.wc-pump-choices;
+                                selected(id) => { root.action(id); }
+                            }
+                        }
+                        Text { text: root.t.pump-curve-note; font-size: 12px; color: Style.p.mut-fg; wrap: word-wrap; }
+                    }
+                }
+            }
+
+            if !root.wc-auto: Card {
+                dense: true;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    Text { text: root.t.manual-mode; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+                    HorizontalLayout {
+                        Text { text: root.t.pump-word; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        SegmentedControl {
+                            items: root.wc-pump-choices;
+                            selected(id) => { root.action(id); }
+                        }
+                    }
+                    HorizontalLayout {
+                        Text { text: root.t.fan-word; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        RangeSlider {
+                            low: 0;
+                            high: 100;
+                            value: root.wc-fan-val;
+                            suffix: "%";
+                            disabled: !root.online;
+                            changed(v) => { root.action("water-pct:" + v); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
