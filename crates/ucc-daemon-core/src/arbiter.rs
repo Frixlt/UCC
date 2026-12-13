@@ -375,6 +375,12 @@ impl HardwareArbiter {
         self.ownership_and_epoch().0
     }
 
+    #[inline]
+    fn monotonic_now() -> Instant {
+        // CLOCK_HYGIENE: RealClock adapter
+        Instant::now()
+    }
+
     /// Waits up to `timeout` until all domains in `HardwareDomain::ALL` have no live queued
     /// work and no in-flight task (`W9-R3`), returning `true` once quiescent or `false` if
     /// `timeout` elapses, any worker stopped, `shutting_down` is set, `HardwareDomain::Ec` is
@@ -384,7 +390,7 @@ impl HardwareArbiter {
         timeout: Duration,
         mut cancelled: impl FnMut() -> bool,
     ) -> bool {
-        let deadline = Instant::now().checked_add(timeout);
+        let deadline = Self::monotonic_now().checked_add(timeout);
         loop {
             if cancelled()
                 || self.fence.shutting_down.load(Ordering::SeqCst)
@@ -425,7 +431,7 @@ impl HardwareArbiter {
                 return true;
             }
             if let Some(deadline) = deadline {
-                let now = Instant::now();
+                let now = Self::monotonic_now();
                 if now >= deadline {
                     return false;
                 }
