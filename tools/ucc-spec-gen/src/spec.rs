@@ -242,7 +242,7 @@ pub struct ForbiddenRegisterRange {
     pub reason: String,
 }
 
-/// Complete validated SSOT `HardwareSpec`.
+/// Zero-allocation view over an already-sorted slice, falling back to an owned sorted pointer `Vec`.
 pub(crate) enum SortedView<'a, T> {
     Borrowed(&'a [T]),
     Owned(Vec<&'a T>),
@@ -295,6 +295,7 @@ impl<'a, T> Iterator for SortedViewIter<'_, 'a, T> {
     }
 }
 
+/// Complete validated SSOT `HardwareSpec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareSpec {
     pub meta: HardwareMeta,
