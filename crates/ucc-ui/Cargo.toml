@@ -12,8 +12,9 @@ rust-version = "1.95"
 publish = false
 
 [features]
+default = ["gpu-femtovg"]
 render-png = ["dep:png"]
-gpu-skia = ["i-slint-backend-winit/renderer-skia-opengl"]
+gpu-femtovg = ["i-slint-backend-winit/renderer-femtovg"]
 
 [dependencies]
 ucc-i18n = { path = "../ucc-i18n" }

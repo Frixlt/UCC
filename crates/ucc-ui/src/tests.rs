@@ -794,7 +794,7 @@ fn hardware_limits_ctgp_wheel_snap_dashboard_and_hsv_popover() -> Result<()> {
     // Renderer selection matrix: CPU / Prefer iGPU / dGPU / battery eco
     assert_eq!(
         crate::settings::resolve_renderer(1, true, false, true, true),
-        ("skia-opengl", "iGPU")
+        ("femtovg", "iGPU")
     );
     assert_eq!(
         crate::settings::resolve_renderer(1, true, false, false, true),
@@ -802,11 +802,11 @@ fn hardware_limits_ctgp_wheel_snap_dashboard_and_hsv_popover() -> Result<()> {
     );
     assert_eq!(
         crate::settings::resolve_renderer(2, true, true, true, true),
-        ("skia-opengl", "iGPU")
+        ("femtovg", "iGPU")
     );
     assert_eq!(
         crate::settings::resolve_renderer(2, false, true, true, true),
-        ("skia-opengl", "dGPU")
+        ("femtovg", "dGPU")
     );
     assert_eq!(
         crate::settings::resolve_renderer(2, false, false, true, false),

@@ -443,7 +443,7 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     let glass = !compositor().is_empty() && !preferences.opaque && eff_theme < 2;
     let on_battery = !mock && live.backup_power().unwrap_or(false);
     let has_igpu = detect_igpu_available();
-    let has_gpu_backend = cfg!(feature = "gpu-skia");
+    let has_gpu_backend = cfg!(feature = "gpu-femtovg");
     let (chosen_renderer, active_label) = resolve_renderer(
         preferences.renderer_mode,
         preferences.renderer_battery_eco,
@@ -451,9 +451,21 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
         has_igpu,
         has_gpu_backend,
     );
+    #[cfg(target_os = "linux")]
     if active_label == "iGPU" {
         std::env::set_var("DRI_PRIME", "0");
         std::env::set_var("__GLX_VENDOR_LIBRARY_NAME", "mesa");
+        let mesa_egl = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+        if std::path::Path::new(mesa_egl).exists() {
+            std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", mesa_egl);
+        }
+    } else if active_label == "dGPU" {
+        std::env::set_var("__NV_PRIME_RENDER_OFFLOAD", "1");
+        std::env::set_var("__GLX_VENDOR_LIBRARY_NAME", "nvidia");
+        let nv_egl = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json";
+        if std::path::Path::new(nv_egl).exists() {
+            std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", nv_egl);
+        }
     }
     let (backend, active_renderer) = match Backend::builder()
         .with_renderer_name(chosen_renderer)

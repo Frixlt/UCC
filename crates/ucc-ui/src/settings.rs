@@ -258,11 +258,11 @@ pub fn resolve_renderer(
     }
     if mode == 1 || (mode == 2 && battery_eco && on_battery) {
         if has_igpu {
-            ("skia-opengl", "iGPU")
+            ("femtovg", "iGPU")
         } else {
             ("software", "CPU")
         }
     } else {
-        ("skia-opengl", "dGPU")
+        ("femtovg", "dGPU")
     }
 }
