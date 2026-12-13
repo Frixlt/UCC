@@ -1073,6 +1073,8 @@ impl BluezCoolerClient {
             return;
         }
         if let Ok(dev_obj) = OwnedObjectPath::try_from(device_path) {
+            let device_lock = self.device_lock(device_path);
+            let _dev_guard = device_lock.lock().await;
             let _ = tokio::time::timeout(
                 BLUEZ_GATT_TIMEOUT,
                 self.conn.call_method(

@@ -780,8 +780,12 @@ mod winrt_ffi {
     }
 
     /// RAII guard balancing `RoInitialize` / `RoUninitialize` on the current thread.
+    ///
+    /// Marked `!Send + !Sync` because COM/WinRT apartment init/uninit must occur on the
+    /// same OS thread.
     struct ComApartmentGuard {
         should_uninit: bool,
+        _not_send_sync: core::marker::PhantomData<*mut ()>,
     }
 
     impl ComApartmentGuard {
@@ -790,9 +794,11 @@ mod winrt_ffi {
             match hr {
                 S_OK | S_FALSE => Ok(Self {
                     should_uninit: true,
+                    _not_send_sync: core::marker::PhantomData,
                 }),
                 RPC_E_CHANGED_MODE => Ok(Self {
                     should_uninit: false,
+                    _not_send_sync: core::marker::PhantomData,
                 }),
                 err => Err(WinRtBleError::WinRtFailure {
                     hresult: err as u32,

@@ -260,10 +260,14 @@ mod linux_ioctl {
                 return Ok(());
             }
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) && attempt < MAX_EINTR_RETRIES {
-                continue;
+            match err.raw_os_error() {
+                Some(libc::EINTR) if attempt < MAX_EINTR_RETRIES => continue,
+                Some(libc::EAGAIN) if attempt < MAX_EINTR_RETRIES => {
+                    std::thread::yield_now();
+                    continue;
+                }
+                _ => return Err(err),
             }
-            return Err(err);
         }
         Err(std::io::Error::from_raw_os_error(libc::EINTR))
     }
