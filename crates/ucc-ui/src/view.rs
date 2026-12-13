@@ -11,11 +11,11 @@ use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 use ucc_i18n::Message::{self as M, *};
 use ucc_ui::{
-    AboutDocItem, AboutPackageRow, BannerItem, ChartCardData, ChartSample, Choice, ColorSwatchItem,
-    CoolPresetTileData, CoreClusterData, CoreSingleData, CurveKnot, DevicePolicyRow, DiagPair,
-    FanMeterData, HomeModuleData, LangOptionData, LeaseRowData, MetricFilterItem, MetricTileData,
-    PendingChangeItem, PolicyTripleRow, ProcessRowData, ProfileListItem, SearchHit, Shell,
-    SleepBand, Style, ThreadTileData, TimeSeriesItem, TipRow,
+    AboutDocBlock, AboutDocItem, AboutPackageRow, BannerItem, ChartCardData, ChartSample, Choice,
+    ColorSwatchItem, CoolPresetTileData, CoreClusterData, CoreSingleData, CurveKnot,
+    DevicePolicyRow, DiagPair, FanMeterData, HomeModuleData, LangOptionData, LeaseRowData,
+    MetricFilterItem, MetricTileData, PendingChangeItem, PolicyTripleRow, ProcessRowData,
+    ProfileListItem, SearchHit, Shell, SleepBand, Style, ThreadTileData, TimeSeriesItem, TipRow,
 };
 
 fn list<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
@@ -626,25 +626,33 @@ fn first_str<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
 
 fn fan_icon_path(angle_deg: i32) -> SharedString {
     use std::fmt::Write;
-    let rad = (angle_deg as f32).to_radians();
-    let mut s = String::from("M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0");
-    let rot = |dx: f32, dy: f32, th: f32| -> (f32, f32) {
-        let (st, ct) = th.sin_cos();
-        (12.0 + dx * ct - dy * st, 12.0 + dx * st + dy * ct)
-    };
-    for k in 0..4 {
-        let th = rad + (k as f32) * std::f32::consts::FRAC_PI_2;
-        let (x0, y0) = rot(2.0, -0.5, th);
-        let (cx1, cy1) = rot(6.5, -8.5, th);
-        let (x1, y1) = rot(9.6, -2.0, th);
-        let (cx2, cy2) = rot(9.8, 3.8, th);
-        let (x2, y2) = rot(2.0, 1.3, th);
-        let _ = write!(
-            s,
-            " M{x0:.1} {y0:.1}Q{cx1:.1} {cy1:.1} {x1:.1} {y1:.1}Q{cx2:.1} {cy2:.1} {x2:.1} {y2:.1}"
-        );
-    }
-    s.into()
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<[SharedString; 18]> = OnceLock::new();
+    let table = CACHE.get_or_init(|| {
+        std::array::from_fn(|step| {
+            let rad = ((step * 5) as f32).to_radians();
+            let mut s = String::from("M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0");
+            let rot = |dx: f32, dy: f32, th: f32| -> (f32, f32) {
+                let (st, ct) = th.sin_cos();
+                (12.0 + dx * ct - dy * st, 12.0 + dx * st + dy * ct)
+            };
+            for k in 0..4 {
+                let th = rad + (k as f32) * std::f32::consts::FRAC_PI_2;
+                let (x0, y0) = rot(2.0, -0.5, th);
+                let (cx1, cy1) = rot(6.5, -8.5, th);
+                let (x1, y1) = rot(9.6, -2.0, th);
+                let (cx2, cy2) = rot(9.8, 3.8, th);
+                let (x2, y2) = rot(2.0, 1.3, th);
+                let _ = write!(
+                    s,
+                    " M{x0:.1} {y0:.1}Q{cx1:.1} {cy1:.1} {x1:.1} {y1:.1}Q{cx2:.1} {cy2:.1} {x2:.1} {y2:.1}"
+                );
+            }
+            SharedString::from(s)
+        })
+    });
+    let idx = (angle_deg.rem_euclid(90) / 5) as usize;
+    table[idx].clone()
 }
 
 pub struct View {
@@ -989,7 +997,7 @@ fn update_overview(view: &mut View, ui: &Shell, v: &Vm, wave_colors: [slint::Col
     let total_profiles = array(v.get("GetProfilesJSON")).len();
     qps.push(choice(
         format!("{} · {}", t(AllProfiles), total_profiles),
-        "hub:1",
+        "jump:1:0",
         false,
     ));
     set_model(ui.get_quick_profiles(), |m| ui.set_quick_profiles(m), qps);
@@ -2951,7 +2959,11 @@ fn update_diagnostics(ui: &Shell, v: &Vm) {
         svc_rows.push(DiagPair {
             label: t(Safety).into(),
             value: safety.into(),
-            tone: if safety == "Normal" { 1 } else { 2 },
+            tone: if safety.eq_ignore_ascii_case("normal") {
+                1
+            } else {
+                2
+            },
         });
     }
     if !v.failure.is_empty() {
@@ -3015,6 +3027,20 @@ fn update_diagnostics(ui: &Shell, v: &Vm) {
         ui.get_about_packages(),
         |m| ui.set_about_packages(m),
         pkg_rows,
+    );
+    let open_blocks: Vec<AboutDocBlock> = about_docs::open_doc_blocks(&v.about_doc_open)
+        .into_iter()
+        .map(|b| AboutDocBlock {
+            kind: b.kind,
+            text: b.text.into(),
+            col2: b.col2.into(),
+            col3: b.col3.into(),
+        })
+        .collect();
+    set_model(
+        ui.get_about_open_doc_blocks(),
+        |m| ui.set_about_open_doc_blocks(m),
+        open_blocks,
     );
 }
 

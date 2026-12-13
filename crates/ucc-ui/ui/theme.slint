@@ -275,6 +275,13 @@ export struct AboutDocItem {
     expanded: bool,
 }
 
+export struct AboutDocBlock {
+    kind: int,
+    text: string,
+    col2: string,
+    col3: string,
+}
+
 export struct AboutPackageRow {
     name: string,
     version: string,
@@ -502,6 +509,13 @@ export struct Labels {
     file-path: string,
     yes-no-on: string,
     no-warranty: string,
+    author-title: string,
+    author-desc: string,
+    thanks-title: string,
+    thanks-note: string,
+    thanks-notemaster: string,
+    thanks-nanomatters: string,
+    thanks-tuxedo: string,
     extensions-20: string,
 }
 

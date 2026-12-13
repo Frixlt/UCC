@@ -169,9 +169,7 @@ impl Desktop {
         }
         if self.power_stale.get()
             || !(vm.pref.animate(vm.power, self.visible())
-                && (ui.get_hero()
-                    || vm.route == Route(0, 0)
-                    || matches!(vm.route, Route(2, 0 | 2))))
+                && (ui.get_hero() || vm.route == Route(0, 0) || vm.route == Route(2, 2)))
         {
             self.wave.stop()
         } else if !self.wave.running() {
@@ -181,8 +179,14 @@ impl Desktop {
                 Duration::from_millis(FRAME_MS),
                 move || {
                     if let Some(ui) = weak.upgrade() {
-                        crate::advance(&ui);
-                        crate::advance_icons(&ui);
+                        if ui.get_hero() {
+                            crate::advance(&ui);
+                        }
+                        if (ui.get_hub() == 0 && ui.get_tab() == 0)
+                            || (ui.get_hub() == 2 && ui.get_tab() == 2)
+                        {
+                            crate::advance_icons(&ui);
+                        }
                     }
                 },
             );

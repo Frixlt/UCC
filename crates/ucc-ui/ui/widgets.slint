@@ -150,12 +150,9 @@ export component SegmentedControl inherits Rectangle {
                 width: self.tip-w;
                 height: tip-lbl.preferred-height + 12px;
                 border-radius: 8px;
-                background: Style.p.solid;
+                background: Style.p.solid.with-alpha(1.0);
                 border-width: 1px;
                 border-color: Style.p.strong;
-                drop-shadow-blur: 10px;
-                drop-shadow-color: #00000033;
-                drop-shadow-offset-y: 2px;
                 tip-lbl := Text {
                     x: 10px;
                     y: 6px;
@@ -352,7 +349,6 @@ export component DropdownPicker inherits Rectangle {
         : root.disabled ? Style.p.strong
         : (root.menu-open || area.has-hover) ? Style.p.accent
         : Style.p.strong;
-    animate border-color { duration: 150ms; easing: ease-out; }
 
     accessible-role: combobox;
     accessible-value: root.value;
@@ -417,13 +413,10 @@ export component DropdownPicker inherits Rectangle {
                 y: 0px;
                 width: root.menu-w;
                 height: root.menu-h;
-                background: Style.p.solid;
+                background: Style.p.solid.with-alpha(1.0);
                 border-radius: 8px;
                 border-width: 1px;
                 border-color: Style.p.strong;
-                drop-shadow-blur: 12px;
-                drop-shadow-color: #00000033;
-                drop-shadow-offset-y: 3px;
                 clip: true;
 
                 Flickable {

@@ -824,10 +824,26 @@ fn hardware_limits_ctgp_wheel_snap_dashboard_and_hsv_popover() -> Result<()> {
         Some(Call::Pair("SetStateMap", k, v)) if k == "bat" && v.is_empty()
     ));
 
-    // About Cargo.lock package inventory & search filter
+    // About Cargo.lock package inventory & search filter + Markdown doc parser
     let (total, filtered) = crate::about_docs::packages("slint");
     assert!(total > 20 && !filtered.is_empty());
     assert!(!crate::about_docs::license_docs().is_empty());
     assert!(!crate::about_docs::credit_docs().is_empty());
+    let md_blocks = crate::about_docs::open_doc_blocks("third_party");
+    assert!(md_blocks.iter().any(|b| b.kind == 1));
+    assert!(md_blocks.iter().any(|b| b.kind == 2));
+    assert!(md_blocks.iter().any(|b| b.kind == 4));
+    assert!(md_blocks.iter().any(|b| b.kind == 7));
+    assert!(md_blocks.iter().any(|b| b.kind == 8));
+    assert!(md_blocks
+        .iter()
+        .all(|b| !b.text.contains("**") && !b.text.contains("](")));
+
+    // Jump to Profiles Catalog ignores previously remembered tab (e.g. tab 2 Auto switching)
+    let mut vj = vm(1, 2);
+    vj.command("jump:0:0");
+    assert_eq!(vj.route, Route(0, 0));
+    vj.command("jump:1:0");
+    assert_eq!(vj.route, Route(1, 0));
     Ok(())
 }

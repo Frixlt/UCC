@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import {
+    AboutDocBlock,
     AboutDocItem,
     AboutPackageRow,
     Choice,
@@ -11,8 +12,134 @@ import {
     SearchHit,
     Style,
 } from "../theme.slint";
-import { ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import { ActionButton, Badge, Card, InputBox, SegmentedControl } from "../widgets.slint";
+
+component DocViewer inherits Rectangle {
+    in property <[AboutDocBlock]> blocks;
+    in property <length> viewer-h: 280px;
+
+    height: root.viewer-h;
+    border-radius: 6px;
+    background: Style.p.window;
+    border-width: 1px;
+    border-color: Style.p.line;
+
+    ScrollView {
+        width: 100%;
+        height: 100%;
+        content-height: md-col.preferred-height;
+
+        md-col := VerticalLayout {
+            width: parent.visible-width - 4px;
+            padding: 12px;
+            spacing: 6px;
+
+            for blk in root.blocks: VerticalLayout {
+                spacing: 2px;
+
+                if blk.kind == 1: Text {
+                    text: blk.text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Style.p.accent;
+                    wrap: word-wrap;
+                }
+                if blk.kind == 2: VerticalLayout {
+                    padding-top: 6px;
+                    Text {
+                        text: blk.text;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Style.p.ink;
+                        wrap: word-wrap;
+                    }
+                }
+                if blk.kind == 3: VerticalLayout {
+                    padding-top: 4px;
+                    Text {
+                        text: blk.text;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Style.p.accent;
+                        wrap: word-wrap;
+                    }
+                }
+                if blk.kind == 4: HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "•"; font-size: 12px; font-weight: 700; color: Style.p.accent; }
+                    Text {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        text: blk.text;
+                        font-size: 12px;
+                        color: Style.p.sub;
+                        wrap: word-wrap;
+                    }
+                }
+                if blk.kind == 5: Rectangle {
+                    border-radius: 6px;
+                    background: Style.p.solid;
+                    border-width: 1px;
+                    border-color: Style.p.line;
+                    VerticalLayout {
+                        padding: 8px;
+                        Text {
+                            text: blk.text;
+                            font-size: 11px;
+                            color: Style.p.ink;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                if blk.kind == 6: Rectangle {
+                    height: 1px;
+                    background: Style.p.line;
+                }
+                if blk.kind == 7 || blk.kind == 8: VerticalLayout {
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 2;
+                            preferred-width: 0px;
+                            text: blk.text;
+                            font-size: 11px;
+                            font-weight: blk.kind == 7 ? 700 : 600;
+                            color: Style.p.ink;
+                            wrap: word-wrap;
+                        }
+                        if blk.col2 != "": Text {
+                            horizontal-stretch: 2;
+                            preferred-width: 0px;
+                            text: blk.col2;
+                            font-size: 11px;
+                            font-weight: blk.kind == 7 ? 700 : 400;
+                            color: blk.kind == 7 ? Style.p.ink : Style.p.sub;
+                            wrap: word-wrap;
+                        }
+                        if blk.col3 != "": Text {
+                            horizontal-stretch: 2;
+                            preferred-width: 0px;
+                            text: blk.col3;
+                            font-size: 11px;
+                            font-weight: blk.kind == 7 ? 700 : 400;
+                            color: blk.kind == 7 ? Style.p.ink : Style.p.accent;
+                            wrap: word-wrap;
+                        }
+                    }
+                    Rectangle { height: 1px; background: Style.p.line; }
+                }
+                if blk.kind == 0: Text {
+                    text: blk.text;
+                    font-size: 12px;
+                    color: Style.p.sub;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}
 
 export component ExtensionsPage inherits Card {
     in property <Labels> t;
@@ -74,6 +201,8 @@ export component DiagnosticsPage inherits VerticalLayout {
     in property <string> driver-status;
     in property <[AboutDocItem]> license-docs;
     in property <[AboutDocItem]> credit-docs;
+    in property <[AboutDocBlock]> open-doc-blocks;
+    in property <length> viewport-h: 640px;
     in-out property <string> pkg-query;
     in property <int> pkg-total;
     in property <[AboutPackageRow]> packages;
@@ -89,7 +218,6 @@ export component DiagnosticsPage inherits VerticalLayout {
         HorizontalLayout {
             spacing: 10px;
             ActionButton { text: root.t.refresh; icon-d: Icons.graph; clicked => { root.action("refresh"); } }
-            ActionButton { text: root.t.about-ucc; icon-d: Icons.info; clicked => { root.action("tab:1"); } }
             Rectangle { horizontal-stretch: 1; }
         }
 
@@ -241,25 +369,9 @@ export component DiagnosticsPage inherits VerticalLayout {
                             }
                             Icon { d: doc.expanded ? Icons.up : Icons.down; size: 15px; tint: Style.p.sub; }
                         }
-                        if doc.expanded: Rectangle {
-                            height: 210px;
-                            border-radius: 6px;
-                            background: Style.p.window;
-                            border-width: 1px;
-                            border-color: Style.p.line;
-                            ScrollView {
-                                width: 100%;
-                                height: 100%;
-                                Text {
-                                    width: parent.visible-width - 16px;
-                                    x: 8px;
-                                    y: 8px;
-                                    text: doc.body;
-                                    font-size: 11px;
-                                    color: Style.p.sub;
-                                    wrap: word-wrap;
-                                }
-                            }
+                        if doc.expanded: DocViewer {
+                            blocks: root.open-doc-blocks;
+                            viewer-h: clamp(root.viewport-h - 320px, 260px, 460px);
                         }
                     }
                     TouchArea {
@@ -293,19 +405,21 @@ export component DiagnosticsPage inherits VerticalLayout {
                     }
                 }
                 Rectangle {
-                    height: 310px;
+                    height: max(380px, root.viewport-h - 210px);
                     border-radius: 8px;
                     background: Style.p.solid;
                     border-width: 1px;
                     border-color: Style.p.line;
-                    ScrollView {
+                    ListView {
                         width: 100%;
                         height: 100%;
-                        VerticalLayout {
-                            width: parent.visible-width - 12px;
-                            padding: 8px;
-                            spacing: 4px;
-                            for pkg in root.packages: Rectangle {
+                        for pkg in root.packages: Rectangle {
+                            height: 32px;
+                            background: transparent;
+                            Rectangle {
+                                x: 8px;
+                                y: 2px;
+                                width: parent.width - 16px;
                                 height: 28px;
                                 border-radius: 6px;
                                 background: Style.p.card;
@@ -323,14 +437,48 @@ export component DiagnosticsPage inherits VerticalLayout {
                 }
             }
 
-            // Credits subtab + bundled PROJECT_ORIGINS.md & THIRD_PARTY.md
+            // Credits subtab: distinct Author & Maintainer vs Open-source Acknowledgements
             if root.about-tab == 3: VerticalLayout {
-                spacing: 10px;
-                Text { text: "Frixit · github.com/Frixlt/UCC"; font-size: 14px; font-weight: 600; color: Style.p.accent; }
-                Text { text: "Power & device policies, calibrated per-key RGB, lightbar integration, Rust migration & 1.3 β Slint UI."; font-size: 12px; color: Style.p.sub; wrap: word-wrap; }
-                Text { text: "noteMASTER11 · UCC Revorked / Mechrevo-Yaoshi-Linux"; font-size: 13px; font-weight: 600; color: Style.p.ink; }
-                Text { text: "nanomatters · Uniwill Control Center"; font-size: 13px; font-weight: 600; color: Style.p.ink; }
-                Text { text: "TUXEDO Computers · TUXEDO Control Center IO UAPI"; font-size: 13px; font-weight: 600; color: Style.p.ink; }
+                spacing: 12px;
+                Rectangle {
+                    border-radius: 8px;
+                    background: Style.p.accent.with-alpha(0.08);
+                    border-width: 1px;
+                    border-color: Style.p.accent.with-alpha(0.35);
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: root.t.author-title; font-size: 12px; font-weight: 700; color: Style.p.accent; horizontal-stretch: 1; vertical-alignment: center; }
+                            Text { text: "Frixit · github.com/Frixlt/UCC"; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; }
+                        }
+                        Text { text: root.t.author-desc; font-size: 12px; color: Style.p.sub; wrap: word-wrap; }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: root.t.thanks-title; font-size: 13px; font-weight: 600; color: Style.p.ink; }
+                    Text { text: root.t.thanks-note; font-size: 11px; color: Style.p.mut-fg; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "noteMASTER11 · UCC-Revorked / Mechrevo-Yaoshi-Linux"; font-size: 12px; font-weight: 600; color: Style.p.sub; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; preferred-width: 0px; text: root.t.thanks-notemaster; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "nanomatters · Uniwill Control Center"; font-size: 12px; font-weight: 600; color: Style.p.sub; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; preferred-width: 0px; text: root.t.thanks-nanomatters; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "TUXEDO Computers · TUXEDO Control Center IO UAPI"; font-size: 12px; font-weight: 600; color: Style.p.sub; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; preferred-width: 0px; text: root.t.thanks-tuxedo; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                    }
+                }
                 Rectangle { height: 1px; background: Style.p.line; }
                 for doc in root.credit-docs: Rectangle {
                     border-radius: 8px;
@@ -350,25 +498,9 @@ export component DiagnosticsPage inherits VerticalLayout {
                             }
                             Icon { d: doc.expanded ? Icons.up : Icons.down; size: 15px; tint: Style.p.sub; }
                         }
-                        if doc.expanded: Rectangle {
-                            height: 210px;
-                            border-radius: 6px;
-                            background: Style.p.window;
-                            border-width: 1px;
-                            border-color: Style.p.line;
-                            ScrollView {
-                                width: 100%;
-                                height: 100%;
-                                Text {
-                                    width: parent.visible-width - 16px;
-                                    x: 8px;
-                                    y: 8px;
-                                    text: doc.body;
-                                    font-size: 11px;
-                                    color: Style.p.sub;
-                                    wrap: word-wrap;
-                                }
-                            }
+                        if doc.expanded: DocViewer {
+                            blocks: root.open-doc-blocks;
+                            viewer-h: clamp(root.viewport-h - 320px, 260px, 460px);
                         }
                     }
                     TouchArea {

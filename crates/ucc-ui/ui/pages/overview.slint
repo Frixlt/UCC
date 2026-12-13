@@ -392,7 +392,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                 spacing: 10px;
                 HorizontalLayout {
                     Text { text: root.t.charge-limit; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
-                    ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("hub:3"); } }
+                    ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("jump:3:0"); } }
                 }
                 if root.charge-limit-choices.length > 0: SegmentedControl {
                     items: root.charge-limit-choices;
@@ -421,7 +421,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                     disabled: !root.online;
                     toggled => { root.action("home-boost"); }
                 }
-                ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("hub:2"); } }
+                ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("jump:2:0"); } }
             }
         }
 
@@ -440,7 +440,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                     disabled: !root.online;
                     toggled => { root.action("home-rgb"); }
                 }
-                ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("hub:4"); } }
+                ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("jump:4:0"); } }
             }
         }
 
@@ -461,7 +461,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                     bar-width: 180px;
                     changed(v) => { root.action("display-slider:" + v); }
                 }
-                ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("hub:1"); } }
+                ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("jump:1:0"); } }
             }
         }
     }

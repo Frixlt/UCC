@@ -590,9 +590,11 @@ export component ProfilesPage inherits VerticalLayout {
                     spacing: 10px;
                     for c in 4: Rectangle {
                         horizontal-stretch: 1;
+                        height: 114px;
                         property <int> idx: r * 4 + c;
                         if idx < root.e-clusters.length: Rectangle {
                             width: 100%;
+                            height: 100%;
                             border-radius: 10px;
                             background: Style.p.solid;
                             border-width: 1px;

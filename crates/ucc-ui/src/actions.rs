@@ -116,7 +116,8 @@ impl Vm {
             "tab" => route.1 = num()?,
             "jump" => {
                 let (a, b) = idx()?;
-                route = Route(a.parse().ok()?, b.parse().ok()?)
+                route = Route(a.parse().ok()?, b.parse().ok()?);
+                self.search = None;
             }
             "jump-policy" => {
                 route = Route(1, 0);

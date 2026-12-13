@@ -299,7 +299,7 @@ export component CoolingPage inherits VerticalLayout {
                 spacing: 8px;
                 HorizontalLayout {
                     Text { text: root.t.assigned-to; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
-                    ActionButton { text: root.t.catalog; compact: true; clicked => { root.action("hub:1"); } }
+                    ActionButton { text: root.t.catalog; compact: true; clicked => { root.action("jump:1:0"); } }
                 }
                 Text { text: root.assigned-profiles-text != "" ? root.assigned-profiles-text : root.t.assigned-hint; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
             }

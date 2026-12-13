@@ -232,6 +232,13 @@ pub fn labels(lang: Language) -> Labels {
         file_path: t(Path),
         yes_no_on: t(On),
         no_warranty: t(NoWarranty),
+        author_title: t(AuthorTitle),
+        author_desc: t(AuthorDesc),
+        thanks_title: t(ThanksTitle),
+        thanks_note: t(ThanksNote),
+        thanks_notemaster: t(ThanksNoteMaster),
+        thanks_nanomatters: t(ThanksNanomatters),
+        thanks_tuxedo: t(ThanksTuxedo),
         extensions_20: "WIP".into(),
     }
 }

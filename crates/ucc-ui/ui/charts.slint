@@ -61,12 +61,9 @@ component ChartTip inherits Rectangle {
         ? clamp(preferred-y, top-edge, bottom-edge - self.height)
         : clamp(preferred-y, bounds.top - origin.y, bounds.bottom - origin.y - self.height);
     border-radius: 7px;
-    background: Style.p.solid;
+    background: Style.p.solid.with-alpha(1.0);
     border-width: 1px;
     border-color: Style.p.strong;
-    drop-shadow-blur: 10px;
-    drop-shadow-color: #00000028;
-    drop-shadow-offset-y: 2px;
 }
 
 export component TimeSeriesChart inherits Card {

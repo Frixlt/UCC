@@ -364,6 +364,13 @@ catalog! {
     ResultsCount: "Results", "Найдено";
     UccControl: "Managed by UCC", "Управление UCC";
     NoWarranty: "This program comes with ABSOLUTELY NO WARRANTY under GNU GPL v3+.", "Программа поставляется без каких-либо гарантий (GNU GPL v3+).";
+    AuthorTitle: "Author & Maintainer", "Автор и разработчик";
+    AuthorDesc: "Full Rust rewrite, uwcc-rs kernel driver, power & device policies, calibrated per-key RGB, lightbar integration, and 1.3 β Slint UI.", "Полная переработка на Rust, драйвер ядра uwcc-rs, политики питания и устройств, калиброванный per-key RGB, световая панель и Slint UI 1.3 β.";
+    ThanksTitle: "Open-source Acknowledgements & Upstream Foundations", "Благодарности и исходные open-source проекты";
+    ThanksNote: "Independent upstream projects referenced or derived from under their respective open-source licenses (not affiliated with or maintaining this fork):", "Независимые проекты, чьи идеи и исходный код использовались как отправная точка по их лицензиям (не являются участниками или мейнтейнерами данного форка):";
+    ThanksNoteMaster: "Upstream UCC-Revorked fork and Mechrevo hardware research", "Исходный форк UCC-Revorked и исследование оборудования Mechrevo";
+    ThanksNanomatters: "Original Uniwill Control Center project", "Первоначальный проект Uniwill Control Center";
+    ThanksTuxedo: "Reference IO interface and driver UAPI (GPL)", "Референсный IO-интерфейс и драйвер UAPI (GPL)";
 }
 
 #[cfg(test)]

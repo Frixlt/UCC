@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { ScrollView } from "std-widgets.slint";
 import {
+    AboutDocBlock,
     AboutDocItem,
     AboutPackageRow,
     BannerItem,
@@ -536,6 +537,7 @@ export component Shell inherits Window {
     in property <string> diag-driver;
     in property <[AboutDocItem]> about-license-docs;
     in property <[AboutDocItem]> about-credit-docs;
+    in property <[AboutDocBlock]> about-open-doc-blocks;
     in-out property <string> about-pkg-query;
     in property <int> about-pkg-total;
     in property <[AboutPackageRow]> about-packages;
@@ -1407,6 +1409,8 @@ export component Shell inherits Window {
                             driver-status: root.diag-driver;
                             license-docs: root.about-license-docs;
                             credit-docs: root.about-credit-docs;
+                            open-doc-blocks: root.about-open-doc-blocks;
+                            viewport-h: scroller.height;
                             pkg-query <=> root.about-pkg-query;
                             pkg-total: root.about-pkg-total;
                             packages: root.about-packages;
@@ -1459,12 +1463,9 @@ export component Shell inherits Window {
             ? clamp(root.tip-anchor-y, 8px, root.height - self.height - 8px)
             : clamp(root.tip-anchor-y - self.height / 2, 8px, root.height - self.height - 8px);
         border-radius: 7px;
-        background: Style.p.solid;
+        background: Style.p.solid.with-alpha(1.0);
         border-width: 1px;
         border-color: Style.p.strong;
-        drop-shadow-blur: 10px;
-        drop-shadow-color: #00000033;
-        drop-shadow-offset-y: 2px;
         tip-lbl := Text {
             x: 10px;
             y: 6px;
