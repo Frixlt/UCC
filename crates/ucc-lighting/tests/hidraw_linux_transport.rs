@@ -526,8 +526,10 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
     );
     let reports_7000 = mock_7000.recorded_reports();
     // 3 front brightness (hinge 0x21 + base 0x22 + 500ms base repeat 0x22)
-    // + 1 logo color (0x14 0x03) + 2 front off (logo active -> no 0x08 0x05) + 1 logo black = 7
-    assert_eq!(reports_7000.len(), 7);
+    // + 2 logo color (0x14 0x03 + 0x08 0x23 apply)
+    // + 2 front off (logo active -> no 0x08 0x05)
+    // + 3 logo black (0x14 0x03 black + 0x08 0x05 global stop + 0x08 0x01 0x03 off) = 10
+    assert_eq!(reports_7000.len(), 10);
     let expected_lvl = UniwillHidTransport::scale_keyboard_brightness(200);
     assert_eq!(
         reports_7000[0].1,
@@ -542,8 +544,15 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
         vec![0x08, 0x22, 0x01, 0x01, expected_lvl, 0x01, 0, 0]
     );
     assert_eq!(reports_7000[3].1, vec![0x14, 0x03, 0x01, 12, 34, 56, 0, 0]);
-    assert_eq!(reports_7000[4].1, vec![0x08, 0x01, 0x01, 0, 0, 0, 0, 0]);
-    assert_eq!(reports_7000[5].1, vec![0x08, 0x01, 0x02, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        reports_7000[4].1,
+        vec![0x08, 0x23, 0x01, 0x01, expected_lvl, 0x01, 0, 0]
+    );
+    assert_eq!(reports_7000[5].1, vec![0x08, 0x01, 0x01, 0, 0, 0, 0, 0]);
+    assert_eq!(reports_7000[6].1, vec![0x08, 0x01, 0x02, 0, 0, 0, 0, 0]);
+    assert_eq!(reports_7000[7].1, vec![0x14, 0x03, 0x01, 0, 0, 0, 0, 0]);
+    assert_eq!(reports_7000[8].1, vec![0x08, 0x05, 0x00, 0, 0, 0, 0, 0]);
+    assert_eq!(reports_7000[9].1, vec![0x08, 0x01, 0x03, 0, 0, 0, 0, 0]);
 
     // Writing all 3 zones (hinge + base + logo) re-enables EC power automatically for non-black
     mock_7000.clear_reports();

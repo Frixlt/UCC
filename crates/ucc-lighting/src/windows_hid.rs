@@ -666,7 +666,21 @@ mod win_hid_ffi {
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_IO_PENDING: i32 = 997;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const HID_OUTPUT_WRITE_TIMEOUT_MS: u32 = 5_000;
     const HIDP_STATUS_SUCCESS: NtStatus = 0x0011_0000_u32 as i32;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: Handle,
+    }
 
     #[cfg(target_pointer_width = "64")]
     const SP_DEVICE_INTERFACE_DETAIL_DATA_W_CB_SIZE: u32 = 8;
@@ -783,8 +797,22 @@ mod win_hid_ffi {
             buffer: *const c_void,
             number_of_bytes_to_write: u32,
             number_of_bytes_written: *mut u32,
-            overlapped: *mut c_void,
+            overlapped: *mut Overlapped,
         ) -> Bool;
+        fn CreateEventW(
+            event_attributes: *const c_void,
+            manual_reset: Bool,
+            initial_state: Bool,
+            name: *const u16,
+        ) -> Handle;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        fn GetOverlappedResult(
+            file: Handle,
+            overlapped: *const Overlapped,
+            number_of_bytes_transferred: *mut u32,
+            wait: Bool,
+        ) -> Bool;
+        fn CancelIoEx(file: Handle, overlapped: *const Overlapped) -> Bool;
         fn CloseHandle(object: Handle) -> Bool;
     }
 
@@ -806,7 +834,7 @@ mod win_hid_ffi {
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     ptr::null(),
                     OPEN_EXISTING,
-                    0,
+                    FILE_FLAG_OVERLAPPED,
                     ptr::null_mut(),
                 )
             };
@@ -1144,6 +1172,18 @@ mod win_hid_ffi {
                 LightingError::InvalidConfig("HID output report length exceeds u32::MAX".into())
             })?;
             self.with_open_handle(path, |handle| {
+                let raw_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+                if raw_event.is_null() {
+                    return Err(LightingError::Io(std::io::Error::last_os_error()));
+                }
+                let event = WinHandleGuard { handle: raw_event };
+                let mut overlapped = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    h_event: event.as_raw(),
+                };
                 let mut written: u32 = 0;
                 let ok = unsafe {
                     WriteFile(
@@ -1151,11 +1191,48 @@ mod win_hid_ffi {
                         report.as_ptr().cast::<c_void>(),
                         len,
                         &mut written,
-                        ptr::null_mut(),
+                        &mut overlapped,
                     )
                 };
                 if ok == 0 {
-                    return Err(LightingError::Io(std::io::Error::last_os_error()));
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(ERROR_IO_PENDING) {
+                        return Err(LightingError::Io(err));
+                    }
+                    let wait =
+                        unsafe { WaitForSingleObject(event.as_raw(), HID_OUTPUT_WRITE_TIMEOUT_MS) };
+                    if wait == WAIT_OBJECT_0 {
+                        let done = unsafe {
+                            GetOverlappedResult(handle.as_raw(), &overlapped, &mut written, 0)
+                        };
+                        if done == 0 {
+                            return Err(LightingError::Io(std::io::Error::last_os_error()));
+                        }
+                    } else {
+                        let wait_err = if wait == WAIT_TIMEOUT {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!(
+                                    "HID WriteFile timed out after {HID_OUTPUT_WRITE_TIMEOUT_MS} ms"
+                                ),
+                            )
+                        } else {
+                            std::io::Error::last_os_error()
+                        };
+                        // Cancel pending IRP and wait for completion before `overlapped` and
+                        // `report` leave scope so the kernel cannot write to freed stack memory.
+                        unsafe {
+                            let _ = CancelIoEx(handle.as_raw(), &overlapped);
+                            let mut cancelled_bytes: u32 = 0;
+                            let _ = GetOverlappedResult(
+                                handle.as_raw(),
+                                &overlapped,
+                                &mut cancelled_bytes,
+                                1,
+                            );
+                        }
+                        return Err(LightingError::Io(wait_err));
+                    }
                 }
                 if written != len {
                     return Err(LightingError::WriteFailed(format!(

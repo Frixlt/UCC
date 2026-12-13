@@ -715,3 +715,91 @@ fn rev10_p3_ite7000_write_lightbar_color_black_powers_off_ec_rail() {
         "048D:7000 write_lightbar_color(BLACK) must power off EC rail when logo and brightness are off"
     );
 }
+
+#[test]
+fn r2_10_ite7000_lid_logo_color_applies_0x08_and_base_repeats_on_cold_activation() {
+    let path = "/dev/hidraw-7000-r2-10";
+    let mock = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+        vendor_id: ITE_VENDOR_ID,
+        product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+        path: path.to_string(),
+    }]));
+    mock.set_device_usage_page(path, ITE_USAGE_PAGE_PER_KEY);
+    mock.set_feature_response(path, 0xA2, vec![0xA2, 0x04, 0, 0, 0, 0, 0, 0]);
+
+    let transport = UniwillHidTransport::new(Arc::clone(&mock) as _);
+    assert!(transport.detect_lightbar().unwrap().is_some());
+    mock.clear_reports();
+
+    // Cold write_lightbar_color (no prior write_lightbar_brightness) activates Base (0x22)
+    // and must repeat 0x08 0x22 after 500 ms.
+    transport
+        .write_lightbar_color(RgbColor::new(10, 20, 30))
+        .unwrap();
+    assert_eq!(
+        mock.recorded_events(),
+        vec![
+            feature_event(path, &[0x14, 0x01, 0x01, 10, 20, 30, 0x00, 0x00]),
+            feature_event(path, &[0x14, 0x02, 0x01, 10, 20, 30, 0x00, 0x00]),
+            feature_event(path, &[0x08, 0x21, 0x01, 0x01, 50, 0x01, 0x00, 0x00]),
+            feature_event(path, &[0x08, 0x22, 0x01, 0x01, 50, 0x01, 0x00, 0x00]),
+            MockHidEvent::Delay(ITE_7000_BASE_REPEAT_DELAY),
+            feature_event(path, &[0x08, 0x22, 0x01, 0x01, 50, 0x01, 0x00, 0x00]),
+        ]
+    );
+
+    // Subsequent animation frame (including dip to BLACK and back) must NOT stall 500 ms.
+    mock.clear_reports();
+    transport.write_lightbar_color(RgbColor::BLACK).unwrap();
+    transport
+        .write_lightbar_color(RgbColor::new(40, 50, 60))
+        .unwrap();
+    assert!(mock.recorded_delays().is_empty());
+
+    // After brightness(0) turns Base off, a cold write_lightbar_zones must repeat 0x08 0x22 again.
+    transport.write_lightbar_brightness(0).unwrap();
+    mock.clear_reports();
+    // Cached brightness is 0 so level=0; set non-zero brightness via zones only when brightness > 0:
+    // Re-create transport to test cold write_lightbar_zones with default level=50.
+    let transport_zones = UniwillHidTransport::new(Arc::clone(&mock) as _);
+    assert!(transport_zones.detect_lightbar().unwrap().is_some());
+    mock.clear_reports();
+    transport_zones
+        .write_lightbar_zones(&[
+            RgbColor::new(1, 2, 3),
+            RgbColor::new(4, 5, 6),
+            RgbColor::new(7, 8, 9),
+        ])
+        .unwrap();
+    assert_eq!(mock.recorded_delays(), vec![ITE_7000_BASE_REPEAT_DELAY]);
+    assert_eq!(
+        mock.recorded_events().last(),
+        Some(&feature_event(
+            path,
+            &[0x08, 0x22, 0x01, 0x01, 50, 0x01, 0x00, 0x00]
+        ))
+    );
+
+    // write_lid_logo_color must emit 0x08 0x23 apply on non-black and 0x08 0x05 + 0x08 0x01 0x03 on black.
+    mock.clear_reports();
+    transport
+        .write_lid_logo_color(RgbColor::new(12, 34, 56))
+        .unwrap();
+    assert_eq!(
+        mock.recorded_events(),
+        vec![
+            feature_event(path, &[0x14, 0x03, 0x01, 12, 34, 56, 0x00, 0x00]),
+            feature_event(path, &[0x08, 0x23, 0x01, 0x01, 50, 0x01, 0x00, 0x00]),
+        ]
+    );
+    mock.clear_reports();
+    transport.write_lid_logo_color(RgbColor::BLACK).unwrap();
+    assert_eq!(
+        mock.recorded_events(),
+        vec![
+            feature_event(path, &[0x14, 0x03, 0x01, 0, 0, 0, 0x00, 0x00]),
+            feature_event(path, &[0x08, 0x05, 0x00, 0, 0, 0, 0x00, 0x00]),
+            feature_event(path, &[0x08, 0x01, 0x03, 0, 0, 0, 0x00, 0x00]),
+        ]
+    );
+}

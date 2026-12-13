@@ -594,6 +594,7 @@ struct LightbarHidState {
     lightbar_7001_powered: bool,
     lightbar_7001_zone3_powered: bool,
     lightbar_7000_active_zones: u8,
+    base_7000_static_primed: bool,
     cached_7001_zone2_colors: Option<[RgbColor; LIGHTBAR_FRONT_ZONES]>,
     lid_logo_active: bool,
     cached_ite7000_zones: Option<Ite7000ZoneMask>,
@@ -687,6 +688,7 @@ impl HidDeviceCacheState for LightbarHidState {
         self.lightbar_7001_powered = false;
         self.lightbar_7001_zone3_powered = false;
         self.lightbar_7000_active_zones = 0;
+        self.base_7000_static_primed = false;
         self.cached_7001_zone2_colors = None;
         self.cached_ite7000_zones = None;
     }
@@ -815,6 +817,7 @@ impl UniwillHidTransport {
                 state.lightbar_7001_powered = false;
                 state.lightbar_7001_zone3_powered = false;
                 state.lightbar_7000_active_zones = 0;
+                state.base_7000_static_primed = false;
             }
         }
         Ok(())
@@ -1183,7 +1186,45 @@ impl UniwillHidTransport {
             0x00,
             0x00,
         ];
-        let io_res = self.hid.send_feature_report(&dev.path, &packet);
+        let io_res = (|| -> Result<(), LightingError> {
+            self.hid.send_feature_report(&dev.path, &packet)?;
+            if rgb != RgbColor::BLACK {
+                let level = match state.cached_brightness {
+                    Some(b) if b > 0 => Self::scale_keyboard_brightness(b),
+                    _ => ITE_KEYBOARD_MAX_HW_BRIGHTNESS,
+                };
+                let apply = [
+                    0x08,
+                    Ite7000Zone::Logo.effect_ctrl(),
+                    0x01,
+                    0x01,
+                    level,
+                    0x01,
+                    0x00,
+                    0x00,
+                ];
+                self.hid.send_feature_report(&dev.path, &apply)?;
+            } else {
+                let front_off = state.lightbar_7000_active_zones == 0
+                    && state.cached_brightness.unwrap_or(0) == 0;
+                if front_off {
+                    let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                    self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                }
+                let off_logo = [
+                    0x08,
+                    0x01,
+                    Ite7000Zone::Logo.color_flag(),
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                ];
+                self.hid.send_feature_report(&dev.path, &off_logo)?;
+            }
+            Ok(())
+        })();
         if let Err(err) = io_res {
             if turned_on_ec
                 && !state.lid_logo_active
@@ -1507,6 +1548,7 @@ impl UniwillHidTransport {
                     }
                 }
                 if level > 0 {
+                    let mut base_activated = false;
                     for (zone, rgb) in topology[..max_zones].iter().zip(zone_colors.iter()) {
                         let zone_was_active = match *zone {
                             Ite7000Zone::Hinge => (state.lightbar_7000_active_zones & 0b01) != 0,
@@ -1525,7 +1567,28 @@ impl UniwillHidTransport {
                                 0x00,
                             ];
                             self.hid.send_feature_report(&dev.path, &apply)?;
+                            if *zone == Ite7000Zone::Base
+                                && *rgb != RgbColor::BLACK
+                                && !state.base_7000_static_primed
+                            {
+                                base_activated = true;
+                            }
                         }
+                    }
+                    if base_activated {
+                        self.protocol_delay(ITE_7000_BASE_REPEAT_DELAY);
+                        let base_repeat = [
+                            0x08,
+                            Ite7000Zone::Base.effect_ctrl(),
+                            0x01,
+                            0x01,
+                            level,
+                            0x01,
+                            0x00,
+                            0x00,
+                        ];
+                        self.hid.send_feature_report(&dev.path, &base_repeat)?;
+                        state.base_7000_static_primed = true;
                     }
                 }
                 Ok(())
@@ -1889,6 +1952,9 @@ impl LightingTransport for UniwillHidTransport {
                         }
                     }
                     state.lightbar_7000_active_zones = active_bits;
+                    if (active_bits & 0b10) != 0 {
+                        state.base_7000_static_primed = true;
+                    }
                 } else {
                     // Per EC_04_LIGHTING_AND_HID.md §4.1 B3: emit global stop (0x08 0x05) before
                     // per-zone off (0x08 0x01 <flag>) when lid logo is inactive so active logo
@@ -1902,6 +1968,7 @@ impl LightingTransport for UniwillHidTransport {
                         self.hid.send_feature_report(&dev.path, &pkt)?;
                     }
                     state.lightbar_7000_active_zones = 0;
+                    state.base_7000_static_primed = false;
                     if !state.lid_logo_active {
                         self.set_lightbar_ec_power_locked(state, false)?;
                     }
@@ -1959,6 +2026,7 @@ impl LightingTransport for UniwillHidTransport {
                     if level > 0
                         && (rgb != RgbColor::BLACK || state.lightbar_7000_active_zones != 0)
                     {
+                        let mut base_activated = false;
                         for &zone in &front_zones[..front_len] {
                             let apply = [
                                 0x08,
@@ -1971,6 +2039,27 @@ impl LightingTransport for UniwillHidTransport {
                                 0x00,
                             ];
                             self.hid.send_feature_report(&dev.path, &apply)?;
+                            if zone == Ite7000Zone::Base
+                                && rgb != RgbColor::BLACK
+                                && !state.base_7000_static_primed
+                            {
+                                base_activated = true;
+                            }
+                        }
+                        if base_activated {
+                            self.protocol_delay(ITE_7000_BASE_REPEAT_DELAY);
+                            let base_repeat = [
+                                0x08,
+                                Ite7000Zone::Base.effect_ctrl(),
+                                0x01,
+                                0x01,
+                                level,
+                                0x01,
+                                0x00,
+                                0x00,
+                            ];
+                            self.hid.send_feature_report(&dev.path, &base_repeat)?;
+                            state.base_7000_static_primed = true;
                         }
                     }
                     state.lightbar_7000_active_zones = if rgb != RgbColor::BLACK {
