@@ -802,4 +802,23 @@ fn r2_10_ite7000_lid_logo_color_applies_0x08_and_base_repeats_on_cold_activation
             feature_event(path, &[0x08, 0x01, 0x03, 0, 0, 0, 0x00, 0x00]),
         ]
     );
+
+    // Without EC power hook: color -> BLACK -> write_lid_logo_color(BLACK) emits stop_fx (0x08 0x05),
+    // which must reset base_7000_static_primed so the next write_lightbar_color repeats 0x08 0x22.
+    let transport_no_ec = UniwillHidTransport::new(Arc::clone(&mock) as _);
+    assert!(transport_no_ec.detect_lightbar().unwrap().is_some());
+    transport_no_ec
+        .write_lightbar_color(RgbColor::new(5, 6, 7))
+        .unwrap();
+    transport_no_ec
+        .write_lightbar_color(RgbColor::BLACK)
+        .unwrap();
+    transport_no_ec
+        .write_lid_logo_color(RgbColor::BLACK)
+        .unwrap();
+    mock.clear_reports();
+    transport_no_ec
+        .write_lightbar_color(RgbColor::new(8, 9, 10))
+        .unwrap();
+    assert_eq!(mock.recorded_delays(), vec![ITE_7000_BASE_REPEAT_DELAY]);
 }

@@ -1184,13 +1184,12 @@ mod win_hid_ffi {
                     offset_high: 0,
                     h_event: event.as_raw(),
                 };
-                let mut written: u32 = 0;
                 let ok = unsafe {
                     WriteFile(
                         handle.as_raw(),
                         report.as_ptr().cast::<c_void>(),
                         len,
-                        &mut written,
+                        ptr::null_mut(),
                         &mut overlapped,
                     )
                 };
@@ -1201,14 +1200,7 @@ mod win_hid_ffi {
                     }
                     let wait =
                         unsafe { WaitForSingleObject(event.as_raw(), HID_OUTPUT_WRITE_TIMEOUT_MS) };
-                    if wait == WAIT_OBJECT_0 {
-                        let done = unsafe {
-                            GetOverlappedResult(handle.as_raw(), &overlapped, &mut written, 0)
-                        };
-                        if done == 0 {
-                            return Err(LightingError::Io(std::io::Error::last_os_error()));
-                        }
-                    } else {
+                    if wait != WAIT_OBJECT_0 {
                         let wait_err = if wait == WAIT_TIMEOUT {
                             std::io::Error::new(
                                 std::io::ErrorKind::TimedOut,
@@ -1233,6 +1225,12 @@ mod win_hid_ffi {
                         }
                         return Err(LightingError::Io(wait_err));
                     }
+                }
+                let mut written: u32 = 0;
+                let done =
+                    unsafe { GetOverlappedResult(handle.as_raw(), &overlapped, &mut written, 0) };
+                if done == 0 {
+                    return Err(LightingError::Io(std::io::Error::last_os_error()));
                 }
                 if written != len {
                     return Err(LightingError::WriteFailed(format!(

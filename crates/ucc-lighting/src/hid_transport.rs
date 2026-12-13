@@ -1210,6 +1210,7 @@ impl UniwillHidTransport {
                 if front_off {
                     let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                     self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                    state.base_7000_static_primed = false;
                 }
                 let off_logo = [
                     0x08,
@@ -1339,6 +1340,7 @@ impl UniwillHidTransport {
                     if front_off {
                         let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                        state.base_7000_static_primed = false;
                     }
                     self.hid.send_feature_report(&dev.path, &off_logo)?;
                     state.lid_logo_active = false;
