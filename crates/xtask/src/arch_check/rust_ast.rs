@@ -589,14 +589,20 @@ fn resolve_external_mod_candidates(
     ]
 }
 
+fn is_named_dir_root(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+        "lib.rs" | "main.rs" | "mod.rs"
+    )
+}
+
 struct ExternalModCollector<'a> {
     parent_path: &'a Path,
     parent_is_dir_root: bool,
     in_cfg_test: bool,
     mod_stack: Vec<(String, bool)>,
-    test_targets: Vec<PathBuf>,
-    prod_targets: Vec<PathBuf>,
-    path_loaded_targets: Vec<PathBuf>,
+    test_targets: Vec<(PathBuf, bool)>,
+    prod_targets: Vec<(PathBuf, bool)>,
 }
 
 impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
@@ -634,7 +640,12 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
                     &self.mod_stack,
                     &mod_name,
                     None,
-                );
+                )
+                .into_iter()
+                .map(|p| {
+                    let dir_root = is_named_dir_root(&p);
+                    (p, dir_root)
+                });
                 if mod_in_cfg_test {
                     self.test_targets.extend(default_candidates);
                 } else {
@@ -642,14 +653,18 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
                 }
             }
             for (path_attr, path_is_test) in &path_attrs.paths {
+                // In `rustc`, any external module loaded via `#[path = "..."]`
+                // (or `#[cfg_attr(..., path = "...")]`) gets `mod-rs`
+                // (directory-root) status.
                 let candidates = resolve_external_mod_candidates(
                     self.parent_path,
                     self.parent_is_dir_root,
                     &self.mod_stack,
                     &mod_name,
                     Some(path_attr.as_str()),
-                );
-                self.path_loaded_targets.extend(candidates.iter().cloned());
+                )
+                .into_iter()
+                .map(|p| (p, true));
                 if *path_is_test || mod_in_cfg_test {
                     self.test_targets.extend(candidates);
                 } else {
@@ -756,10 +771,11 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
             if let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
                 let parent_dir = self.parent_path.parent().unwrap_or_else(|| Path::new(""));
                 let target = normalize_lexical_path(&parent_dir.join(lit.value()));
+                let target_dir_root = self.parent_is_dir_root || is_named_dir_root(&target);
                 if self.in_cfg_test {
-                    self.test_targets.push(target);
+                    self.test_targets.push((target, target_dir_root));
                 } else {
-                    self.prod_targets.push(target);
+                    self.prod_targets.push((target, target_dir_root));
                 }
             }
         }
@@ -820,6 +836,35 @@ fn is_crate_target_root(path: &Path, file: &syn::File) -> bool {
     false
 }
 
+struct CollectedModEdges {
+    prod_targets: Vec<(PathBuf, bool)>,
+    test_targets: Vec<(PathBuf, bool)>,
+}
+
+fn collect_mod_edges_cached<'c>(
+    parsed_map: &BTreeMap<PathBuf, &syn::File>,
+    cache: &'c mut BTreeMap<(PathBuf, bool), CollectedModEdges>,
+    node: &(PathBuf, bool),
+) -> Option<&'c CollectedModEdges> {
+    let &file = parsed_map.get(&node.0)?;
+    let edges = cache.entry(node.clone()).or_insert_with(|| {
+        let mut collector = ExternalModCollector {
+            parent_path: &node.0,
+            parent_is_dir_root: node.1,
+            in_cfg_test: false,
+            mod_stack: Vec::new(),
+            test_targets: Vec::new(),
+            prod_targets: Vec::new(),
+        };
+        collector.visit_file(file);
+        CollectedModEdges {
+            prod_targets: collector.prod_targets,
+            test_targets: collector.test_targets,
+        }
+    });
+    Some(edges)
+}
+
 fn compute_cfg_test_only_set<'a>(
     parsed_files: impl IntoIterator<Item = (&'a PathBuf, &'a syn::File)>,
 ) -> HashSet<PathBuf> {
@@ -829,129 +874,153 @@ fn compute_cfg_test_only_set<'a>(
         .collect();
     let mut inner_cfg_test_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut crate_roots: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut cfg_test_files: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut prod_edges: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-    let mut dir_root_files: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut path_loaded_targets: BTreeSet<PathBuf> = BTreeSet::new();
 
     for (norm, &file) in &parsed_map {
-        let is_crate_root = is_crate_target_root(norm, file);
-        let is_named_dir_root = matches!(
-            norm.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-            "lib.rs" | "main.rs" | "mod.rs"
-        );
-        let is_dir_root = is_crate_root || is_named_dir_root;
-        if is_dir_root {
-            dir_root_files.insert(norm.clone());
-        }
         if has_cfg_test_attr(&file.attrs) {
             inner_cfg_test_files.insert(norm.clone());
-            cfg_test_files.insert(norm.clone());
-        } else if is_crate_root {
+        } else if is_crate_target_root(norm, file) {
             crate_roots.insert(norm.clone());
         }
-        let mut collector = ExternalModCollector {
-            parent_path: norm,
-            parent_is_dir_root: is_dir_root,
-            in_cfg_test: false,
-            mod_stack: Vec::new(),
-            test_targets: Vec::new(),
-            prod_targets: Vec::new(),
-            path_loaded_targets: Vec::new(),
-        };
-        collector.visit_file(file);
-        cfg_test_files.extend(collector.test_targets);
-        prod_edges.insert(norm.clone(), collector.prod_targets);
-        path_loaded_targets.extend(collector.path_loaded_targets);
     }
 
-    // In `rustc`, any external module loaded via `#[path = "..."]` (or
-    // `#[cfg_attr(..., path = "...")]`) gets `mod-rs` (directory-root) status,
-    // so its child `mod sub;` declarations resolve relative to its parent
-    // directory rather than `<parent_dir>/<file_stem>/`. Re-collect such files
-    // with `parent_is_dir_root = true` until a fixed point is reached.
-    loop {
-        let newly_dir_root: Vec<PathBuf> = path_loaded_targets
-            .iter()
-            .filter(|p| parsed_map.contains_key(*p) && !dir_root_files.contains(*p))
-            .cloned()
-            .collect();
-        if newly_dir_root.is_empty() {
-            break;
-        }
-        for norm in newly_dir_root {
-            dir_root_files.insert(norm.clone());
-            let file = parsed_map[&norm];
-            let mut collector = ExternalModCollector {
-                parent_path: &norm,
-                parent_is_dir_root: true,
-                in_cfg_test: false,
-                mod_stack: Vec::new(),
-                test_targets: Vec::new(),
-                prod_targets: Vec::new(),
-                path_loaded_targets: Vec::new(),
-            };
-            collector.visit_file(file);
-            let ExternalModCollector {
-                test_targets,
-                prod_targets,
-                path_loaded_targets: loaded,
-                ..
-            } = collector;
-            cfg_test_files.extend(test_targets);
-            prod_edges.entry(norm).or_default().extend(prod_targets);
-            path_loaded_targets.extend(loaded);
+    let mut edge_cache: BTreeMap<(PathBuf, bool), CollectedModEdges> = BTreeMap::new();
+    let mut prod_visited: BTreeSet<(PathBuf, bool)> = BTreeSet::new();
+    let mut prod_reachable_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut prod_queue: VecDeque<(PathBuf, bool)> = VecDeque::new();
+    let mut test_visited: BTreeSet<(PathBuf, bool)> = BTreeSet::new();
+    let mut test_reachable_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut test_queue: VecDeque<(PathBuf, bool)> = VecDeque::new();
+
+    // Seed production reachability from all crate target root files that do
+    // not have an inner `#![cfg(test)]`.
+    for root in &crate_roots {
+        let node = (root.clone(), true);
+        if prod_visited.insert(node.clone()) {
+            prod_queue.push_back(node);
         }
     }
 
-    // Transitively mark external submodules declared inside `#[cfg(test)]` files.
-    loop {
-        let before = cfg_test_files.len();
-        let current: Vec<PathBuf> = cfg_test_files.iter().cloned().collect();
-        for f in current {
-            if let Some(targets) = prod_edges.get(&f) {
-                for t in targets {
-                    cfg_test_files.insert(t.clone());
+    while let Some(node) = prod_queue.pop_front() {
+        prod_reachable_files.insert(node.0.clone());
+        if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
+            for target in &edges.prod_targets {
+                if !parsed_map.contains_key(&target.0) {
+                    continue;
+                }
+                if inner_cfg_test_files.contains(&target.0) {
+                    if test_visited.insert(target.clone()) {
+                        test_queue.push_back(target.clone());
+                    }
+                } else if prod_visited.insert(target.clone()) {
+                    prod_queue.push_back(target.clone());
                 }
             }
-        }
-        if cfg_test_files.len() == before {
-            break;
-        }
-    }
-
-    // Explicitly seed production reachability with all crate target root files
-    // (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs` with a production entry point,
-    // `src/bin/*/main.rs`) that do not have their own inner `#![cfg(test)]`,
-    // plus any non-cfg(test) files.
-    let mut prod_referenced: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
-    let mut queued: BTreeSet<PathBuf> = BTreeSet::new();
-
-    for parent in prod_edges.keys() {
-        if crate_roots.contains(parent) {
-            prod_referenced.insert(parent.clone());
-            if queued.insert(parent.clone()) {
-                queue.push_back(parent.clone());
-            }
-        } else if !cfg_test_files.contains(parent) && queued.insert(parent.clone()) {
-            queue.push_back(parent.clone());
-        }
-    }
-
-    while let Some(curr) = queue.pop_front() {
-        if let Some(targets) = prod_edges.get(&curr) {
-            for t in targets {
-                if prod_referenced.insert(t.clone()) && queued.insert(t.clone()) {
-                    queue.push_back(t.clone());
+            for target in &edges.test_targets {
+                if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone()) {
+                    test_queue.push_back(target.clone());
                 }
             }
         }
     }
 
-    cfg_test_files
+    // Seed `#[cfg(test)]` reachability from inner `#![cfg(test)]` files as well
+    // as all test edges discovered during production traversal.
+    for path in &inner_cfg_test_files {
+        let dir_root = is_named_dir_root(path) || is_crate_target_root(path, parsed_map[path]);
+        let node = (path.clone(), dir_root);
+        if test_visited.insert(node.clone()) {
+            test_queue.push_back(node);
+        }
+    }
+
+    while let Some(node) = test_queue.pop_front() {
+        test_reachable_files.insert(node.0.clone());
+        if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
+            for target in edges.prod_targets.iter().chain(edges.test_targets.iter()) {
+                if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone()) {
+                    test_queue.push_back(target.clone());
+                }
+            }
+        }
+    }
+
+    // Handle any remaining files not reachable from a standard crate root
+    // (e.g., custom `[lib] path = "..."` targets or partial file lists).
+    let unvisited: Vec<PathBuf> = parsed_map
+        .keys()
+        .filter(|p| {
+            !prod_reachable_files.contains(*p)
+                && !test_reachable_files.contains(*p)
+                && !inner_cfg_test_files.contains(*p)
+        })
+        .cloned()
+        .collect();
+    if !unvisited.is_empty() {
+        for p in &unvisited {
+            let node = (p.clone(), is_named_dir_root(p));
+            if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
+                for target in &edges.test_targets {
+                    if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone()) {
+                        test_queue.push_back(target.clone());
+                    }
+                }
+            }
+        }
+        while let Some(node) = test_queue.pop_front() {
+            test_reachable_files.insert(node.0.clone());
+            if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
+                for target in edges.prod_targets.iter().chain(edges.test_targets.iter()) {
+                    if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone()) {
+                        test_queue.push_back(target.clone());
+                    }
+                }
+            }
+        }
+        for p in &unvisited {
+            if !test_reachable_files.contains(p) {
+                let node = (p.clone(), is_named_dir_root(p));
+                if prod_visited.insert(node.clone()) {
+                    prod_queue.push_back(node);
+                }
+            }
+        }
+        while let Some(node) = prod_queue.pop_front() {
+            prod_reachable_files.insert(node.0.clone());
+            if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
+                for target in &edges.prod_targets {
+                    if !parsed_map.contains_key(&target.0) {
+                        continue;
+                    }
+                    if inner_cfg_test_files.contains(&target.0) {
+                        if test_visited.insert(target.clone()) {
+                            test_queue.push_back(target.clone());
+                        }
+                    } else if prod_visited.insert(target.clone()) {
+                        prod_queue.push_back(target.clone());
+                    }
+                }
+                for target in &edges.test_targets {
+                    if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone()) {
+                        test_queue.push_back(target.clone());
+                    }
+                }
+            }
+        }
+        while let Some(node) = test_queue.pop_front() {
+            test_reachable_files.insert(node.0.clone());
+            if let Some(edges) = collect_mod_edges_cached(&parsed_map, &mut edge_cache, &node) {
+                for target in edges.prod_targets.iter().chain(edges.test_targets.iter()) {
+                    if parsed_map.contains_key(&target.0) && test_visited.insert(target.clone()) {
+                        test_queue.push_back(target.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    test_reachable_files
         .into_iter()
-        .filter(|p| inner_cfg_test_files.contains(p) || !prod_referenced.contains(p))
+        .filter(|p| inner_cfg_test_files.contains(p) || !prod_reachable_files.contains(p))
         .collect()
 }
 
@@ -2124,6 +2193,119 @@ mod test_entry;
         assert!(
             excluded.contains(&normalize_lexical_path(&src.join("test_helper.rs"))),
             "test_helper.rs loaded from #[cfg(test)] #[path]-loaded test_entry.rs must be cfg_test_only: {excluded:?}"
+        );
+    }
+
+    #[test]
+    fn r12_r1_01_mixed_prod_mod_and_cfg_test_path_do_not_conflate_dir_root_edges() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(src.join("shared")).unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+mod shared;
+
+#[cfg(test)]
+#[path = "shared.rs"]
+mod test_shared;
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("shared.rs"),
+            "pub mod sub;
+",
+        )
+        .unwrap();
+        fs::write(
+            src.join("shared/sub.rs"),
+            "pub fn prod_sub() -> i32 { 0o400000 }
+",
+        )
+        .unwrap();
+        fs::write(
+            src.join("sub.rs"),
+            "pub fn test_only_sub() -> i32 { 0o400000 }
+",
+        )
+        .unwrap();
+
+        let excluded = collect_cfg_test_only_files(&[
+            src.join("lib.rs"),
+            src.join("shared.rs"),
+            src.join("shared/sub.rs"),
+            src.join("sub.rs"),
+        ])
+        .unwrap();
+        assert!(
+            !excluded.contains(&normalize_lexical_path(&src.join("shared.rs"))),
+            "shared.rs is loaded in prod and must not be cfg_test_only: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&normalize_lexical_path(&src.join("shared/sub.rs"))),
+            "shared/sub.rs is loaded via non-dir-root prod mod shared and must not be cfg_test_only: {excluded:?}"
+        );
+        assert!(
+            excluded.contains(&normalize_lexical_path(&src.join("sub.rs"))),
+            "sub.rs is reachable only via #[cfg(test)] #[path = \"shared.rs\"] dir-root edge and must be cfg_test_only: {excluded:?}"
+        );
+    }
+
+    #[test]
+    fn r12_r1_01_path_only_prod_module_has_no_phantom_non_dir_root_edge() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(src.join("entry")).unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+#[path = "entry.rs"]
+mod entry;
+
+#[cfg(test)]
+#[path = "entry/sub.rs"]
+mod test_only_sub;
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("entry.rs"),
+            "pub mod sub;
+",
+        )
+        .unwrap();
+        fs::write(
+            src.join("sub.rs"),
+            "pub fn prod_sub() -> i32 { 1 }
+",
+        )
+        .unwrap();
+        fs::write(
+            src.join("entry/sub.rs"),
+            "pub fn test_sub() -> i32 { 0o400000 }
+",
+        )
+        .unwrap();
+
+        let excluded = collect_cfg_test_only_files(&[
+            src.join("lib.rs"),
+            src.join("entry.rs"),
+            src.join("sub.rs"),
+            src.join("entry/sub.rs"),
+        ])
+        .unwrap();
+        assert!(
+            !excluded.contains(&normalize_lexical_path(&src.join("entry.rs"))),
+            "entry.rs is loaded in prod and must not be cfg_test_only: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&normalize_lexical_path(&src.join("sub.rs"))),
+            "sub.rs is loaded from #[path]-loaded entry.rs and must not be cfg_test_only: {excluded:?}"
+        );
+        assert!(
+            excluded.contains(&normalize_lexical_path(&src.join("entry/sub.rs"))),
+            "entry/sub.rs must not gain a phantom non-dir-root prod edge from #[path]-only entry.rs: {excluded:?}"
         );
     }
 }

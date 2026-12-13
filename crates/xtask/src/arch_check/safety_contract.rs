@@ -1711,10 +1711,14 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
 
     fn visit_expr_struct(&mut self, es: &'ast ExprStruct) {
         let is_inv = es
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| self.name_is_invariant(&unraw_ident(&s.ident)));
+            .qself
+            .as_ref()
+            .is_some_and(|q| self.type_is_invariant(&q.ty))
+            || es
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| self.name_is_invariant(&unraw_ident(&s.ident)));
         if is_inv {
             self.check_invariant_struct(es, es.span().start().line);
         }
@@ -2752,6 +2756,49 @@ pub fn bad_test() -> SafetyInvariant { SafetyInvariant { citation: "" } }
                 .iter()
                 .any(|m| m.contains("must be a non-empty string literal")),
             "expected empty citation violation via <SafetyInvariant as Id>::This alias, got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn r12_r2_01_visit_expr_struct_checks_qself_associated_type_projection() {
+        let bad_code = r#"
+            pub struct SafetyInvariant { pub citation: &'static str }
+            trait Id { type This; }
+            impl Id for SafetyInvariant { type This = Self; }
+            pub const BAD: SafetyInvariant = <SafetyInvariant as Id>::This { citation: "" };
+        "#;
+        let bad_file = syn::parse_file(bad_code).unwrap();
+        let mut violations = Vec::new();
+        let mut cv = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        cv.collect_aliases(&bad_file);
+        cv.visit_file(&bad_file);
+        assert_eq!(
+            cv.citation_count, 1,
+            "expected <SafetyInvariant as Id>::This struct expr to be counted, got: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("must be a non-empty string literal")),
+            "expected empty citation violation on <SafetyInvariant as Id>::This struct expr, got: {violations:?}"
+        );
+
+        let ok_code = r#"
+            pub struct SafetyInvariant { pub citation: &'static str }
+            trait Id { type This; }
+            impl Id for SafetyInvariant { type This = Self; }
+            pub const OK: SafetyInvariant = <SafetyInvariant as Id>::This { citation: "REF-1" };
+        "#;
+        let ok_file = syn::parse_file(ok_code).unwrap();
+        let mut ok_violations = Vec::new();
+        let mut ok_cv =
+            CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut ok_violations);
+        ok_cv.collect_aliases(&ok_file);
+        ok_cv.visit_file(&ok_file);
+        assert_eq!(ok_cv.citation_count, 1);
+        assert!(
+            ok_violations.is_empty(),
+            "expected valid <SafetyInvariant as Id>::This citation to pass, got: {ok_violations:?}"
         );
     }
 }

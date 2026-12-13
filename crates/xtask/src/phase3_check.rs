@@ -1338,6 +1338,27 @@ struct ToolsHygieneFindings {
     has_unsafe_code: bool,
 }
 
+struct CfgAttrArgs {
+    attrs: syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>,
+}
+
+impl syn::parse::Parse for CfgAttrArgs {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        if input.peek(syn::LitBool) {
+            let _pred: syn::LitBool = input.parse()?;
+        } else {
+            let _pred: syn::Meta = input.parse()?;
+        }
+        let attrs = if input.peek(syn::Token![,]) {
+            let _comma: syn::Token![,] = input.parse()?;
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated(input)?
+        } else {
+            syn::punctuated::Punctuated::new()
+        };
+        Ok(Self { attrs })
+    }
+}
+
 fn check_tools_lint_meta(meta: &syn::Meta, findings: &mut ToolsHygieneFindings) {
     let syn::Meta::List(list) = meta else {
         return;
@@ -1345,10 +1366,8 @@ fn check_tools_lint_meta(meta: &syn::Meta, findings: &mut ToolsHygieneFindings) 
     let attr_name = path_unraw_string(&list.path);
     match attr_name.as_str() {
         "cfg_attr" => {
-            if let Ok(items) = list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            ) {
-                for nested in items.iter().skip(1) {
+            if let Ok(args) = list.parse_args::<CfgAttrArgs>() {
+                for nested in &args.attrs {
                     check_tools_lint_meta(nested, findings);
                 }
             }
@@ -2971,10 +2990,13 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
         violations.push("tools/: no workspace crates found".to_string());
     }
 
+    let canonical_tools_dir = fs::canonicalize(&tools_dir).unwrap_or_else(|_| tools_dir.clone());
     let canonical_repo_root =
         fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let mut root_targets: BTreeSet<PathBuf> = BTreeSet::new();
     for cdir in &crate_dirs {
+        let is_tools_root =
+            fs::canonicalize(cdir).unwrap_or_else(|_| cdir.clone()) == canonical_tools_dir;
         let manifest_path = cdir.join("Cargo.toml");
         let manifest_rel = manifest_path
             .strip_prefix(repo_root)
@@ -2991,6 +3013,11 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
         let manifest_doc = match manifest_raw.as_deref() {
             Some(raw) => match TomlDocument::parse(raw) {
                 Ok(doc) => {
+                    if !is_tools_root && doc.get("workspace").is_some() {
+                        violations.push(format!(
+                            "{manifest_rel}: nested `[workspace]` tables are forbidden in `tools/` subcrates"
+                        ));
+                    }
                     if !crate_inherits_workspace_lints(&doc) {
                         violations.push(format!(
                             "{manifest_rel}: missing `[lints]` `workspace = true`"
@@ -7263,6 +7290,116 @@ pub fn make_wrapper() -> Wrapper {
         assert!(
             violations.is_empty(),
             "#[cfg(test)] struct literal field UccdFacade must be skipped: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn r12_r8_01_cfg_attr_bool_predicates_catch_lint_overrides_and_unsafe_attrs() {
+        let allow_true = syn::parse_file(
+            r#"
+#[cfg_attr(true, allow(clippy::disallowed_types))]
+pub fn f() {}
+"#,
+        )
+        .unwrap();
+        let f_allow_true = scan_tools_hygiene_ast(&allow_true);
+        assert!(
+            f_allow_true.has_allow_override,
+            "#[cfg_attr(true, allow(clippy::disallowed_types))] must be flagged: {f_allow_true:?}"
+        );
+
+        let allow_false = syn::parse_file(
+            r#"
+#[cfg_attr(false, allow(clippy::disallowed_types))]
+pub fn f() {}
+"#,
+        )
+        .unwrap();
+        let f_allow_false = scan_tools_hygiene_ast(&allow_false);
+        assert!(
+            f_allow_false.has_allow_override,
+            "#[cfg_attr(false, allow(clippy::disallowed_types))] must be flagged: {f_allow_false:?}"
+        );
+
+        let unsafe_true = syn::parse_file(
+            r#"
+#[cfg_attr(true, unsafe(no_mangle))]
+pub extern "C" fn f() {}
+"#,
+        )
+        .unwrap();
+        let f_unsafe_true = scan_tools_hygiene_ast(&unsafe_true);
+        assert!(
+            f_unsafe_true.has_unsafe_code,
+            "#[cfg_attr(true, unsafe(no_mangle))] must be flagged: {f_unsafe_true:?}"
+        );
+
+        let combined = syn::parse_file(
+            r#"
+#[cfg_attr(all(true, unix), allow(clippy::disallowed_types), unsafe(no_mangle))]
+pub extern "C" fn f() {}
+"#,
+        )
+        .unwrap();
+        let f_combined = scan_tools_hygiene_ast(&combined);
+        assert!(
+            f_combined.has_allow_override && f_combined.has_unsafe_code,
+            "combined cfg_attr must flag both allow override and unsafe attr: {f_combined:?}"
+        );
+    }
+
+    #[test]
+    fn r12_r8_02_tools_workspace_hygiene_rejects_nested_workspace_in_subcrate() {
+        let tmp = TempDir::new().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        let demo_dir = tools_dir.join("demo-tool");
+        let rogue_dir = tools_dir.join("rogue");
+        fs::create_dir_all(demo_dir.join("src")).unwrap();
+        fs::create_dir_all(rogue_dir.join("src")).unwrap();
+
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"demo-tool\"]\n[workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tools_dir.join("clippy.toml"),
+            "disallowed-types = [\"std::collections::HashMap\", \"std::collections::HashSet\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            demo_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo-tool\"\nversion = \"0.1.0\"\n[lints]\nworkspace = true\n",
+        )
+        .unwrap();
+        fs::write(
+            demo_dir.join("src/lib.rs"),
+            "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\n",
+        )
+        .unwrap();
+        fs::write(
+            rogue_dir.join("Cargo.toml"),
+            "[workspace]\n[workspace.lints.clippy]\ndisallowed_types = \"allow\"\n[package]\nname = \"rogue\"\nversion = \"0.1.0\"\n[lints]\nworkspace = true\n",
+        )
+        .unwrap();
+        fs::write(
+            rogue_dir.join("src/lib.rs"),
+            "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\n",
+        )
+        .unwrap();
+
+        let report = check_tools_workspace_hygiene(tmp.path());
+        assert!(
+            !report.passed,
+            "nested [workspace] in tools/rogue/Cargo.toml must fail hygiene check: {report:#?}"
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("tools/rogue/Cargo.toml") && v.contains("[workspace]")),
+            "expected nested [workspace] violation for tools/rogue/Cargo.toml, got: {:?}",
+            report.violations
         );
     }
 }

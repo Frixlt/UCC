@@ -727,6 +727,23 @@ impl<'a> ClockHygieneVisitor<'a> {
             let slice_ts: proc_macro2::TokenStream = slice.iter().cloned().collect();
             if let Ok(expr) = syn::parse2::<Expr>(slice_ts) {
                 self.visit_expr(&expr);
+            } else if let Some(colon_pos) = find_top_level_single_colon(slice) {
+                let rhs_ts: proc_macro2::TokenStream =
+                    slice[colon_pos + 1..].iter().cloned().collect();
+                if let Ok(rhs_expr) = syn::parse2::<Expr>(rhs_ts) {
+                    let lhs = &slice[..colon_pos];
+                    if !lhs.is_empty() {
+                        let lhs_ts: proc_macro2::TokenStream = lhs.iter().cloned().collect();
+                        if let Ok(lhs_expr) = syn::parse2::<Expr>(lhs_ts) {
+                            self.visit_expr(&lhs_expr);
+                        } else {
+                            self.scan_macro_tokens_fallback(lhs);
+                        }
+                    }
+                    self.visit_expr(&rhs_expr);
+                } else {
+                    self.scan_macro_tokens_fallback(slice);
+                }
             } else {
                 self.scan_macro_tokens_fallback(slice);
             }
@@ -940,6 +957,21 @@ fn is_macro_item_start(tokens: &[proc_macro2::TokenTree], i: usize) -> bool {
         .any(|t| matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ';'))
 }
 
+fn find_top_level_single_colon(tokens: &[proc_macro2::TokenTree]) -> Option<usize> {
+    tokens.iter().enumerate().position(|(idx, tt)| {
+        matches!(
+            tt,
+            proc_macro2::TokenTree::Punct(p)
+                if p.as_char() == ':' && p.spacing() == proc_macro2::Spacing::Alone
+        ) && (idx == 0
+            || !matches!(
+                &tokens[idx - 1],
+                proc_macro2::TokenTree::Punct(prev)
+                    if prev.as_char() == ':' && prev.spacing() == proc_macro2::Spacing::Joint
+            ))
+    })
+}
+
 fn is_prefix_sigil_pos(tokens: &[proc_macro2::TokenTree], i: usize) -> bool {
     i == 0
         || matches!(
@@ -981,7 +1013,7 @@ fn macro_delim_len(tokens: &[proc_macro2::TokenTree], i: usize) -> Option<usize>
                                 if prev.spacing() == proc_macro2::Spacing::Joint
                                     && matches!(
                                         prev.as_char(),
-                                        '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
+                                        '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '.'
                                     )
                         ))
                 {
@@ -2120,6 +2152,36 @@ mod tests {
             v.len(),
             2,
             "expected both tracing::info! calls with postfix `?` on RealClock to be flagged, got: {v:?}"
+        );
+    }
+
+    #[test]
+    fn r12_r2_02_macro_inclusive_range_operator_is_not_split() {
+        let code = r#"
+            fn f() {
+                tracing::info!(a = ?|c: RealClock| 0..=c.awake_now(), "msg");
+            }
+        "#;
+        let v = scan_snippet("crates/ucc-core/src/lib.rs", code);
+        assert_eq!(
+            v.len(),
+            1,
+            "expected closure with `..=` and c.awake_now() inside tracing::info! to be flagged, got: {v:?}"
+        );
+    }
+
+    #[test]
+    fn r12_r2_03_macro_key_colon_expr_parses_rhs_via_ast() {
+        let code = r#"
+            fn f() {
+                let _ = serde_json::json!({ "t": Clock::awake_now(&RealClock) });
+            }
+        "#;
+        let v = scan_snippet("crates/ucc-core/src/lib.rs", code);
+        assert_eq!(
+            v.len(),
+            1,
+            "expected Clock::awake_now(&RealClock) inside serde_json::json! key: value pair to be flagged via AST, got: {v:?}"
         );
     }
 }

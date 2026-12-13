@@ -542,12 +542,16 @@ fn strip_yaml_plain_scalar_comment(line: &str) -> &str {
 }
 
 fn strip_yaml_comment(line: &str) -> &str {
+    strip_yaml_comment_with_flow_depth(line, 0)
+}
+
+fn strip_yaml_comment_with_flow_depth(line: &str, initial_flow_depth: usize) -> &str {
     let bytes = line.as_bytes();
     let mut in_sq = false;
     let mut in_dq = false;
     let mut at_scalar_start = true;
     let mut just_closed_quote = false;
-    let mut flow_depth = 0usize;
+    let mut flow_depth = initial_flow_depth;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -3263,12 +3267,11 @@ fn find_unclosed_yaml_line_quote(line: &str, initial_flow_depth: usize) -> Optio
 
 fn check_yaml_segments_for_secrets_inherit(segments: &[&str], context_line: &str) {
     for segment in segments {
+        let segment = strip_yaml_explicit_key_prefix(segment);
         if let Some((raw_key, raw_val)) =
             yaml_key_value_split(segment).or_else(|| segment.split_once(':'))
         {
-            let key = decode_yaml_quoted_scalar(
-                strip_yaml_anchor(strip_yaml_explicit_key_prefix(raw_key)).trim(),
-            );
+            let key = decode_yaml_quoted_scalar(strip_yaml_anchor(raw_key).trim());
             let val = decode_yaml_quoted_scalar(strip_yaml_anchor(raw_val).trim());
             if key.trim().eq_ignore_ascii_case("secrets")
                 && val.trim().eq_ignore_ascii_case("inherit")
@@ -3278,6 +3281,63 @@ fn check_yaml_segments_for_secrets_inherit(segments: &[&str], context_line: &str
                 );
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_after_closing_quote(
+    after_close_raw: &str,
+    indent: usize,
+    flow_depth: &mut usize,
+    pending_secrets_indent: &mut Option<usize>,
+    pending_secrets_is_block: &mut bool,
+    pending_secrets_in_flow: &mut bool,
+    pending_secrets_quote: &mut Option<(String, u8)>,
+    other_block_scalar_indent: &mut Option<usize>,
+    other_open_quote: &mut Option<u8>,
+) {
+    let after_close_no_comment = strip_yaml_comment_with_flow_depth(after_close_raw, *flow_depth);
+    let after_close_clean = after_close_no_comment.trim();
+    if after_close_clean.is_empty() {
+        return;
+    }
+    let flow_depth_before = *flow_depth;
+    let (segments, ended_with_delim) = split_yaml_flow_segments(after_close_clean);
+    check_yaml_segments_for_secrets_inherit(&segments, after_close_clean);
+    update_yaml_flow_depth_strict(after_close_clean, flow_depth);
+
+    let mut handled_secrets_pending = false;
+    if !ended_with_delim {
+        if let Some(last_seg) = segments.last() {
+            let last_seg = strip_yaml_explicit_key_prefix(last_seg);
+            if let Some((raw_key, raw_val)) =
+                yaml_key_value_split(last_seg).or_else(|| last_seg.split_once(':'))
+            {
+                let key = decode_yaml_quoted_scalar(strip_yaml_anchor(raw_key).trim());
+                if key.trim().eq_ignore_ascii_case("secrets") {
+                    check_secrets_value_spec(
+                        raw_val,
+                        indent,
+                        *flow_depth > 0,
+                        after_close_clean,
+                        pending_secrets_indent,
+                        pending_secrets_is_block,
+                        pending_secrets_in_flow,
+                        pending_secrets_quote,
+                    );
+                    handled_secrets_pending = true;
+                }
+            }
+        }
+    }
+
+    if !handled_secrets_pending && *flow_depth == 0 {
+        if let Some(bi) = detect_yaml_block_scalar_start(after_close_no_comment) {
+            *other_block_scalar_indent = Some(bi);
+        }
+    }
+    if pending_secrets_quote.is_none() && other_block_scalar_indent.is_none() {
+        *other_open_quote = find_unclosed_yaml_line_quote(after_close_raw, flow_depth_before);
     }
 }
 
@@ -3478,8 +3538,20 @@ fn assert_job_has_no_secrets(job_block: &str) {
                         "job must not inherit workflow secrets (`secrets: inherit`): `{decoded}`"
                     );
                 }
-                let after_close = strip_yaml_comment(&line[up_to_close.len()..]);
-                update_yaml_flow_depth_strict(after_close, &mut flow_depth);
+                let after_close_raw = &line[up_to_close.len()..];
+                let trimmed_start = line.trim_start_matches([' ', '\t']);
+                let indent = line.len() - trimmed_start.len();
+                process_after_closing_quote(
+                    after_close_raw,
+                    indent,
+                    &mut flow_depth,
+                    &mut pending_secrets_indent,
+                    &mut pending_secrets_is_block,
+                    &mut pending_secrets_in_flow,
+                    &mut pending_secrets_quote,
+                    &mut other_block_scalar_indent,
+                    &mut other_open_quote,
+                );
             } else {
                 buf.push_str(line);
                 buf.push('\n');
@@ -3492,53 +3564,19 @@ fn assert_job_has_no_secrets(job_block: &str) {
             if let Some(up_to_close) = truncate_after_closing_quote(line, q) {
                 other_open_quote = None;
                 let after_close_raw = &line[up_to_close.len()..];
-                let after_close_no_comment = strip_yaml_comment(after_close_raw);
-                let after_close_clean = after_close_no_comment.trim();
-                if !after_close_clean.is_empty() {
-                    let flow_depth_before = flow_depth;
-                    let (segments, ended_with_delim) = split_yaml_flow_segments(after_close_clean);
-                    check_yaml_segments_for_secrets_inherit(&segments, after_close_clean);
-                    update_yaml_flow_depth_strict(after_close_clean, &mut flow_depth);
-
-                    let mut handled_secrets_pending = false;
-                    if !ended_with_delim {
-                        if let Some(last_seg) = segments.last() {
-                            if let Some((raw_key, raw_val)) =
-                                yaml_key_value_split(last_seg).or_else(|| last_seg.split_once(':'))
-                            {
-                                let key = decode_yaml_quoted_scalar(
-                                    strip_yaml_anchor(strip_yaml_explicit_key_prefix(raw_key))
-                                        .trim(),
-                                );
-                                if key.trim().eq_ignore_ascii_case("secrets") {
-                                    let trimmed_start = line.trim_start_matches([' ', '\t']);
-                                    let indent = line.len() - trimmed_start.len();
-                                    check_secrets_value_spec(
-                                        raw_val,
-                                        indent,
-                                        flow_depth > 0,
-                                        after_close_clean,
-                                        &mut pending_secrets_indent,
-                                        &mut pending_secrets_is_block,
-                                        &mut pending_secrets_in_flow,
-                                        &mut pending_secrets_quote,
-                                    );
-                                    handled_secrets_pending = true;
-                                }
-                            }
-                        }
-                    }
-
-                    if !handled_secrets_pending && flow_depth == 0 {
-                        if let Some(bi) = detect_yaml_block_scalar_start(after_close_no_comment) {
-                            other_block_scalar_indent = Some(bi);
-                        }
-                    }
-                    if pending_secrets_quote.is_none() && other_block_scalar_indent.is_none() {
-                        other_open_quote =
-                            find_unclosed_yaml_line_quote(after_close_raw, flow_depth_before);
-                    }
-                }
+                let trimmed_start = line.trim_start_matches([' ', '\t']);
+                let indent = line.len() - trimmed_start.len();
+                process_after_closing_quote(
+                    after_close_raw,
+                    indent,
+                    &mut flow_depth,
+                    &mut pending_secrets_indent,
+                    &mut pending_secrets_is_block,
+                    &mut pending_secrets_in_flow,
+                    &mut pending_secrets_quote,
+                    &mut other_block_scalar_indent,
+                    &mut other_open_quote,
+                );
             }
             continue;
         }
@@ -3554,7 +3592,7 @@ fn assert_job_has_no_secrets(job_block: &str) {
             }
         }
 
-        let no_comment_full = strip_yaml_comment(line);
+        let no_comment_full = strip_yaml_comment_with_flow_depth(line, flow_depth);
         let clean = no_comment_full.trim();
         if clean.is_empty() {
             continue;
@@ -3610,7 +3648,17 @@ fn assert_job_has_no_secrets(job_block: &str) {
                     pending_secrets_indent = None;
                     pending_secrets_in_flow = false;
                     if !had_flow_delim {
+                        let flow_depth_before = flow_depth;
                         update_yaml_flow_depth_strict(clean, &mut flow_depth);
+                        if flow_depth == 0 {
+                            if let Some(bi) = detect_yaml_block_scalar_start(no_comment_full) {
+                                other_block_scalar_indent = Some(bi);
+                            }
+                        }
+                        if other_block_scalar_indent.is_none() {
+                            other_open_quote =
+                                find_unclosed_yaml_line_quote(line, flow_depth_before);
+                        }
                         continue;
                     }
                 }
@@ -3627,15 +3675,20 @@ fn assert_job_has_no_secrets(job_block: &str) {
             {
                 let exp_key = exp_state.finish();
                 let after_colon = trimmed_start[1..].trim_start();
-                let raw_v_full = strip_yaml_comment(after_colon).trim_end();
+                let raw_v_full =
+                    strip_yaml_comment_with_flow_depth(after_colon, flow_depth).trim_end();
                 let raw_v = if flow_depth > 0 {
                     trim_flow_value_tail(raw_v_full)
                 } else {
                     raw_v_full
                 };
+                let had_flow_delim = flow_depth > 0 && raw_v.len() < raw_v_full.len();
                 let flow_depth_before = flow_depth;
                 update_yaml_flow_depth_strict(clean, &mut flow_depth);
-                if exp_key.trim().eq_ignore_ascii_case("secrets") {
+                let mut handled_secrets_pending = false;
+                if exp_key.trim().eq_ignore_ascii_case("secrets")
+                    && (!had_flow_delim || !raw_v.is_empty())
+                {
                     check_secrets_value_spec(
                         raw_v,
                         exp_col,
@@ -3646,9 +3699,45 @@ fn assert_job_has_no_secrets(job_block: &str) {
                         &mut pending_secrets_in_flow,
                         &mut pending_secrets_quote,
                     );
-                } else if flow_depth == 0 && is_yaml_block_scalar_header(strip_yaml_anchor(raw_v)) {
+                    handled_secrets_pending =
+                        pending_secrets_indent.is_some() || pending_secrets_quote.is_some();
+                }
+                if had_flow_delim {
+                    let (segments, ended_with_delim) = split_yaml_flow_segments(raw_v_full);
+                    check_yaml_segments_for_secrets_inherit(&segments, clean);
+                    if !ended_with_delim {
+                        if let Some(last_seg) = segments.last() {
+                            let last_seg = strip_yaml_explicit_key_prefix(last_seg);
+                            if let Some((raw_key, raw_val)) =
+                                yaml_key_value_split(last_seg).or_else(|| last_seg.split_once(':'))
+                            {
+                                let key =
+                                    decode_yaml_quoted_scalar(strip_yaml_anchor(raw_key).trim());
+                                if key.trim().eq_ignore_ascii_case("secrets") {
+                                    check_secrets_value_spec(
+                                        raw_val,
+                                        indent,
+                                        flow_depth > 0,
+                                        clean,
+                                        &mut pending_secrets_indent,
+                                        &mut pending_secrets_is_block,
+                                        &mut pending_secrets_in_flow,
+                                        &mut pending_secrets_quote,
+                                    );
+                                    handled_secrets_pending = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !handled_secrets_pending
+                    && flow_depth == 0
+                    && !exp_key.trim().eq_ignore_ascii_case("secrets")
+                    && is_yaml_block_scalar_header(strip_yaml_anchor(raw_v))
+                {
                     other_block_scalar_indent = Some(exp_col);
-                } else if pending_secrets_quote.is_none() {
+                }
+                if pending_secrets_quote.is_none() && other_block_scalar_indent.is_none() {
                     other_open_quote =
                         find_unclosed_yaml_line_quote(after_colon, flow_depth_before);
                 }
@@ -3670,17 +3759,19 @@ fn assert_job_has_no_secrets(job_block: &str) {
             without_dash = without_dash[1..].trim_start_matches([' ', '\t']);
         }
         let key_col = line.len() - without_dash.len();
-        let anchored = strip_yaml_anchor(strip_yaml_comment(without_dash).trim_end());
+        let anchored = strip_yaml_anchor(
+            strip_yaml_comment_with_flow_depth(without_dash, flow_depth).trim_end(),
+        );
         if let Some(exp_rest) = anchored
             .strip_prefix('?')
             .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
             .map(str::trim_start)
             .filter(|exp_rest| {
-                flow_depth == 0
-                    || (yaml_key_value_split(exp_rest).is_none()
-                        && !exp_rest.contains(':')
-                        && !exp_rest.contains(',')
-                        && !exp_rest.contains('}'))
+                yaml_key_value_split(exp_rest).is_none()
+                    && (flow_depth == 0
+                        || (!exp_rest.contains(':')
+                            && !exp_rest.contains(',')
+                            && !exp_rest.contains('}')))
             })
         {
             pending_explicit_key = Some((ExplicitKeyState::from_rest(exp_rest), key_col));
@@ -3696,12 +3787,11 @@ fn assert_job_has_no_secrets(job_block: &str) {
         let mut handled_secrets_pending = false;
         if !ended_with_delim {
             if let Some(last_seg) = segments.last() {
+                let last_seg = strip_yaml_explicit_key_prefix(last_seg);
                 if let Some((raw_key, raw_val)) =
                     yaml_key_value_split(last_seg).or_else(|| last_seg.split_once(':'))
                 {
-                    let key = decode_yaml_quoted_scalar(
-                        strip_yaml_anchor(strip_yaml_explicit_key_prefix(raw_key)).trim(),
-                    );
+                    let key = decode_yaml_quoted_scalar(strip_yaml_anchor(raw_key).trim());
                     if key.trim().eq_ignore_ascii_case("secrets") {
                         check_secrets_value_spec(
                             raw_val,
@@ -6949,6 +7039,143 @@ fn r11_r9_03_assert_job_has_no_secrets_tracks_other_open_quotes() {
         (
             "flow context: escaped '' before closing single quote and , secrets: inherit",
             "  job: {\n    name: 'hello\n      '' still inside ', secrets: inherit\n  }\n",
+        ),
+    ];
+
+    for (label, fixture) in fixtures {
+        let err = std::panic::catch_unwind(|| assert_job_has_no_secrets(fixture))
+            .expect_err(&format!("assert_job_has_no_secrets must reject `{label}`"));
+        let msg = panic_payload_msg(err.as_ref());
+        assert!(
+            msg.contains("secrets: inherit"),
+            "assert_job_has_no_secrets must reject `{label}`: unexpected panic message: {msg}"
+        );
+    }
+}
+
+#[test]
+fn r12_r9_01_strip_yaml_comment_tracks_flow_depth_for_multiline_flow_mappings() {
+    assert_eq!(
+        strip_yaml_comment_with_flow_depth(r#"  a: 1, "b # c": 2, secrets: inherit"#, 1),
+        r#"  a: 1, "b # c": 2, secrets: inherit"#
+    );
+    assert_eq!(
+        strip_yaml_comment_with_flow_depth(r#", "a # b": 1, secrets: inherit # trailing"#, 1),
+        r#", "a # b": 1, secrets: inherit "#
+    );
+
+    let clean_multiline_flow = r#"
+  job: {
+    uses: ./x.yml,
+    a: 1, "b # c": 2
+  }
+"#;
+    assert_job_has_no_secrets(clean_multiline_flow);
+
+    let fixtures = [
+        (
+            "multiline flow mapping with quoted key containing ` #` after `,` before secrets: inherit",
+            "  job: {\n    uses: ./x.yml,\n    a: 1, \"b # c\": 2, secrets: inherit\n  }\n",
+        ),
+        (
+            "multiline flow mapping with single-quoted value containing ` #` after `,` before secrets: inherit",
+            "  job: {\n    uses: ./x.yml,\n    a: 1, 'b # c': 'v # 2', secrets: inherit\n  }\n",
+        ),
+        (
+            "multiline flow mapping closing quote followed by `, \"a # b\": 1, secrets: inherit`",
+            "  job: {\n    name: \"hello\n    \", \"a # b\": 1, secrets: inherit\n  }\n",
+        ),
+        (
+            "multiline flow mapping closing secrets quote followed by `, \"a # b\": 1, secrets: inherit`",
+            "  job: {\n    secrets: \"foo\n    \", \"a # b\": 1, secrets: inherit\n  }\n",
+        ),
+    ];
+
+    for (label, fixture) in fixtures {
+        let err = std::panic::catch_unwind(|| assert_job_has_no_secrets(fixture))
+            .expect_err(&format!("assert_job_has_no_secrets must reject `{label}`"));
+        let msg = panic_payload_msg(err.as_ref());
+        assert!(
+            msg.contains("secrets: inherit"),
+            "assert_job_has_no_secrets must reject `{label}`: unexpected panic message: {msg}"
+        );
+    }
+}
+
+#[test]
+fn r12_r9_02_assert_job_has_no_secrets_scans_flow_tails_and_nested_secrets_quotes() {
+    let clean_cases = [
+        "  job: {\n    ? name\n    : clean-job, uses: ./x.yml\n  }\n",
+        "  job: {\n    secrets: \"foo\n      \", name: clean-job\n  }\n",
+        "  job:\n    secrets:\n      nested: \"hello\nrun: |\n  \"\n    uses: ./x.yml\n",
+    ];
+    for fixture in clean_cases {
+        assert_job_has_no_secrets(fixture);
+    }
+
+    let fixtures = [
+        (
+            "pending_explicit_key flow tail: `? name\\n: clean-job, secrets: inherit`",
+            "  job: {\n    uses: ./x.yml,\n    ? name\n    : clean-job, secrets: inherit\n  }\n",
+        ),
+        (
+            "pending_explicit_key flow tail with unclosed quote hiding run: | before secrets: inherit",
+            "  job: {\n    ? name\n    : clean-job, note: \"hello\nrun: |\n  \"\n  , secrets: inherit\n  }\n",
+        ),
+        (
+            "pending_secrets_quote close flow tail: `secrets: \"foo\\n  \", secrets: inherit`",
+            "  job: {\n    uses: ./x.yml,\n    secrets: \"foo\n      \", secrets: inherit\n  }\n",
+        ),
+        (
+            "pending_secrets_quote close flow tail opening another quote before secrets: inherit",
+            "  job: {\n    secrets: \"foo\n      \", note: \"bar\nrun: |\n  \", secrets: inherit\n  }\n",
+        ),
+        (
+            "pending_secrets_indent nested unclosed quote before `run: |` and `secrets: inherit`",
+            "  job:\n    uses: ./x.yml\n    secrets:\n      nested: \"hello\nrun: |\n  \"\n    secrets: inherit\n",
+        ),
+        (
+            "top-level pending_secrets_indent nested unclosed quote before `run: |` and indented `secrets: inherit`",
+            "secrets:\n  nested: \"hello\nrun: |\n  \"\n  secrets: inherit\n",
+        ),
+    ];
+
+    for (label, fixture) in fixtures {
+        let err = std::panic::catch_unwind(|| assert_job_has_no_secrets(fixture))
+            .expect_err(&format!("assert_job_has_no_secrets must reject `{label}`"));
+        let msg = panic_payload_msg(err.as_ref());
+        assert!(
+            msg.contains("secrets: inherit"),
+            "assert_job_has_no_secrets must reject `{label}`: unexpected panic message: {msg}"
+        );
+    }
+}
+
+#[test]
+fn r12_r9_03_assert_job_has_no_secrets_strips_explicit_key_before_verbatim_tag_split() {
+    let clean_verbatim_tag = r#"
+  job:
+    uses: ./x.yml
+    ? !<tag:yaml.org,2002:str> "name":"clean-job"
+"#;
+    assert_job_has_no_secrets(clean_verbatim_tag);
+
+    let fixtures = [
+        (
+            "block style: `? !<tag:yaml.org,2002:str> \"secrets\":\"inherit\"`",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    ? !<tag:yaml.org,2002:str> \"secrets\":\"inherit\"\n",
+        ),
+        (
+            "block style two-line: `? !<tag:yaml.org,2002:str> \"secrets\"\\n: \"inherit\"`",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    ? !<tag:yaml.org,2002:str> \"secrets\"\n    : \"inherit\"\n",
+        ),
+        (
+            "flow style: `{ uses: ./x.yml, ? !<tag:yaml.org,2002:str> \"secrets\":\"inherit\" }`",
+            "  job: { uses: ./x.yml, ? !<tag:yaml.org,2002:str> \"secrets\":\"inherit\" }\n",
+        ),
+        (
+            "flow style multiline after closing quote: `? !<tag:yaml.org,2002:str> \"secrets\":\"inh\\\\n  erit\"`",
+            "  job: {\n    name: \"ok\n    \", ? !<tag:yaml.org,2002:str> \"secrets\":\"inh\\\n      erit\"\n  }\n",
         ),
     ];
 
