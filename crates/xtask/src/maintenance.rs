@@ -1958,6 +1958,11 @@ fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
     let mut found: Option<String> = None;
     crate::release::for_each_top_level_bash_assignment(pkgbuild, |_idx, line, start, end| {
         let tok = &line[start..end];
+        if tok.starts_with("epoch+=") || tok.starts_with("epoch[") {
+            return Err(format!(
+                "Unsupported epoch assignment in PKGBUILD (expected plain epoch=<non-negative integer>): {line}"
+            ));
+        }
         if let Some(rest) = tok.strip_prefix("epoch=") {
             let unquoted = if rest.starts_with('"') {
                 rest.strip_prefix('"')
@@ -6324,6 +6329,22 @@ mod tests {
         assert_eq!(
             parse_pkgbuild_epoch("build() \\\n{\n  epoch=8\n}\n").unwrap(),
             "0"
+        );
+    }
+
+    #[test]
+    fn r11_r7_01_parse_pkgbuild_epoch_rejects_unsupported_assignment_forms() {
+        for bad in ["epoch+=1\n", "epoch[0]=1\n", "epoch[0]+=2\n"] {
+            let err = parse_pkgbuild_epoch(bad)
+                .expect_err("unsupported epoch assignment form must fail closed");
+            assert!(
+                err.contains("Unsupported epoch assignment in PKGBUILD"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+        assert_eq!(
+            parse_pkgbuild_epoch("declare \\\n  -i epoch=3\n").unwrap(),
+            "3"
         );
     }
 }

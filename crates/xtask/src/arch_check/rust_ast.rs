@@ -553,7 +553,7 @@ fn extract_path_attrs(attrs: &[Attribute]) -> ExtractedPathAttrs {
 
 fn resolve_external_mod_candidates(
     parent_path: &Path,
-    parent_is_crate_root: bool,
+    parent_is_dir_root: bool,
     mod_stack: &[(String, bool)],
     mod_name: &str,
     path_attr: Option<&str>,
@@ -563,7 +563,7 @@ fn resolve_external_mod_candidates(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let is_dir_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") || parent_is_crate_root;
+    let is_dir_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") || parent_is_dir_root;
     let outermost_is_path = mod_stack.first().is_some_and(|(_, is_path)| *is_path);
 
     let mut base =
@@ -591,11 +591,12 @@ fn resolve_external_mod_candidates(
 
 struct ExternalModCollector<'a> {
     parent_path: &'a Path,
-    parent_is_crate_root: bool,
+    parent_is_dir_root: bool,
     in_cfg_test: bool,
     mod_stack: Vec<(String, bool)>,
     test_targets: Vec<PathBuf>,
     prod_targets: Vec<PathBuf>,
+    path_loaded_targets: Vec<PathBuf>,
 }
 
 impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
@@ -629,7 +630,7 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
             if !path_attrs.has_unconditional_path {
                 let default_candidates = resolve_external_mod_candidates(
                     self.parent_path,
-                    self.parent_is_crate_root,
+                    self.parent_is_dir_root,
                     &self.mod_stack,
                     &mod_name,
                     None,
@@ -643,11 +644,12 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
             for (path_attr, path_is_test) in &path_attrs.paths {
                 let candidates = resolve_external_mod_candidates(
                     self.parent_path,
-                    self.parent_is_crate_root,
+                    self.parent_is_dir_root,
                     &self.mod_stack,
                     &mod_name,
                     Some(path_attr.as_str()),
                 );
+                self.path_loaded_targets.extend(candidates.iter().cloned());
                 if *path_is_test || mod_in_cfg_test {
                     self.test_targets.extend(candidates);
                 } else {
@@ -821,13 +823,27 @@ fn is_crate_target_root(path: &Path, file: &syn::File) -> bool {
 fn compute_cfg_test_only_set<'a>(
     parsed_files: impl IntoIterator<Item = (&'a PathBuf, &'a syn::File)>,
 ) -> HashSet<PathBuf> {
+    let parsed_map: BTreeMap<PathBuf, &'a syn::File> = parsed_files
+        .into_iter()
+        .map(|(norm, file)| (norm.clone(), file))
+        .collect();
     let mut inner_cfg_test_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut crate_roots: BTreeSet<PathBuf> = BTreeSet::new();
     let mut cfg_test_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut prod_edges: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    let mut dir_root_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut path_loaded_targets: BTreeSet<PathBuf> = BTreeSet::new();
 
-    for (norm, file) in parsed_files {
+    for (norm, &file) in &parsed_map {
         let is_crate_root = is_crate_target_root(norm, file);
+        let is_named_dir_root = matches!(
+            norm.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+            "lib.rs" | "main.rs" | "mod.rs"
+        );
+        let is_dir_root = is_crate_root || is_named_dir_root;
+        if is_dir_root {
+            dir_root_files.insert(norm.clone());
+        }
         if has_cfg_test_attr(&file.attrs) {
             inner_cfg_test_files.insert(norm.clone());
             cfg_test_files.insert(norm.clone());
@@ -836,15 +852,56 @@ fn compute_cfg_test_only_set<'a>(
         }
         let mut collector = ExternalModCollector {
             parent_path: norm,
-            parent_is_crate_root: is_crate_root,
+            parent_is_dir_root: is_dir_root,
             in_cfg_test: false,
             mod_stack: Vec::new(),
             test_targets: Vec::new(),
             prod_targets: Vec::new(),
+            path_loaded_targets: Vec::new(),
         };
         collector.visit_file(file);
         cfg_test_files.extend(collector.test_targets);
         prod_edges.insert(norm.clone(), collector.prod_targets);
+        path_loaded_targets.extend(collector.path_loaded_targets);
+    }
+
+    // In `rustc`, any external module loaded via `#[path = "..."]` (or
+    // `#[cfg_attr(..., path = "...")]`) gets `mod-rs` (directory-root) status,
+    // so its child `mod sub;` declarations resolve relative to its parent
+    // directory rather than `<parent_dir>/<file_stem>/`. Re-collect such files
+    // with `parent_is_dir_root = true` until a fixed point is reached.
+    loop {
+        let newly_dir_root: Vec<PathBuf> = path_loaded_targets
+            .iter()
+            .filter(|p| parsed_map.contains_key(*p) && !dir_root_files.contains(*p))
+            .cloned()
+            .collect();
+        if newly_dir_root.is_empty() {
+            break;
+        }
+        for norm in newly_dir_root {
+            dir_root_files.insert(norm.clone());
+            let file = parsed_map[&norm];
+            let mut collector = ExternalModCollector {
+                parent_path: &norm,
+                parent_is_dir_root: true,
+                in_cfg_test: false,
+                mod_stack: Vec::new(),
+                test_targets: Vec::new(),
+                prod_targets: Vec::new(),
+                path_loaded_targets: Vec::new(),
+            };
+            collector.visit_file(file);
+            let ExternalModCollector {
+                test_targets,
+                prod_targets,
+                path_loaded_targets: loaded,
+                ..
+            } = collector;
+            cfg_test_files.extend(test_targets);
+            prod_edges.entry(norm).or_default().extend(prod_targets);
+            path_loaded_targets.extend(loaded);
+        }
     }
 
     // Transitively mark external submodules declared inside `#[cfg(test)]` files.
@@ -2006,6 +2063,67 @@ pub enum E {
         assert!(
             !excluded.contains(&normalize_lexical_path(&src.join("prod_field_inc.rs"))),
             "production struct field include! target must not be excluded: {excluded:?}"
+        );
+    }
+
+    #[test]
+    fn r1_01_path_loaded_module_resolves_children_relative_to_parent_dir_in_prod() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+#[path = "prod_entry.rs"]
+mod entry;
+
+#[cfg(test)]
+#[path = "sub.rs"]
+mod shadow_sub;
+"#,
+        )
+        .unwrap();
+        fs::write(src.join("prod_entry.rs"), "pub mod sub;\n").unwrap();
+        fs::write(src.join("sub.rs"), "pub fn sub_fn() -> i32 { 1 }\n").unwrap();
+
+        let excluded = collect_cfg_test_only_files(&[
+            src.join("lib.rs"),
+            src.join("prod_entry.rs"),
+            src.join("sub.rs"),
+        ])
+        .unwrap();
+        assert!(
+            !excluded.contains(&normalize_lexical_path(&src.join("sub.rs"))),
+            "sub.rs loaded from #[path]-loaded prod_entry.rs must not be cfg_test_only: {excluded:?}"
+        );
+    }
+
+    #[test]
+    fn r1_01_path_loaded_module_resolves_children_relative_to_parent_dir_in_cfg_test() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("crates/demo/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+#[cfg(test)]
+#[path = "test_entry.rs"]
+mod test_entry;
+"#,
+        )
+        .unwrap();
+        fs::write(src.join("test_entry.rs"), "mod test_helper;\n").unwrap();
+        fs::write(src.join("test_helper.rs"), "pub fn helper() -> i32 { 1 }\n").unwrap();
+
+        let excluded = collect_cfg_test_only_files(&[
+            src.join("lib.rs"),
+            src.join("test_entry.rs"),
+            src.join("test_helper.rs"),
+        ])
+        .unwrap();
+        assert!(
+            excluded.contains(&normalize_lexical_path(&src.join("test_helper.rs"))),
+            "test_helper.rs loaded from #[cfg(test)] #[path]-loaded test_entry.rs must be cfg_test_only: {excluded:?}"
         );
     }
 }

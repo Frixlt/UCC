@@ -940,22 +940,27 @@ fn is_macro_item_start(tokens: &[proc_macro2::TokenTree], i: usize) -> bool {
         .any(|t| matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ';'))
 }
 
+fn is_prefix_sigil_pos(tokens: &[proc_macro2::TokenTree], i: usize) -> bool {
+    i == 0
+        || matches!(
+            &tokens[i - 1],
+            proc_macro2::TokenTree::Punct(prev)
+                if matches!(prev.as_char(), ',' | ';' | '=' | '>' | ':')
+        )
+}
+
 fn macro_delim_len(tokens: &[proc_macro2::TokenTree], i: usize) -> Option<usize> {
     match &tokens[i] {
         proc_macro2::TokenTree::Punct(p) => match p.as_char() {
-            ',' | ';' | '?' => Some(1),
-            '%' => {
-                if p.spacing() == proc_macro2::Spacing::Joint
+            ',' | ';' => Some(1),
+            '?' => is_prefix_sigil_pos(tokens, i).then_some(1),
+            '%' => (is_prefix_sigil_pos(tokens, i)
+                && !(p.spacing() == proc_macro2::Spacing::Joint
                     && matches!(
                         tokens.get(i + 1),
                         Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == '='
-                    )
-                {
-                    None
-                } else {
-                    Some(1)
-                }
-            }
+                    )))
+            .then_some(1),
             '=' => {
                 if p.spacing() == proc_macro2::Spacing::Joint
                     && matches!(
@@ -2098,6 +2103,23 @@ mod tests {
             v.len(),
             1,
             "expected <<Instant as Id>::This>::now() to be flagged, got: {v:?}"
+        );
+    }
+
+    #[test]
+    fn r2_01_macro_try_operator_after_tracing_sigil_is_not_split() {
+        let code = r#"
+            fn f() -> Option<()> {
+                tracing::info!(ts = ?Some(RealClock)?.now(), "msg");
+                tracing::info!(val = %Some(RealClock)?.awake_now_ns(), "msg");
+                Some(())
+            }
+        "#;
+        let v = scan_snippet("crates/ucc-core/src/lib.rs", code);
+        assert_eq!(
+            v.len(),
+            2,
+            "expected both tracing::info! calls with postfix `?` on RealClock to be flagged, got: {v:?}"
         );
     }
 }
