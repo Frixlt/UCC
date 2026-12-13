@@ -156,11 +156,19 @@ impl<'a> ClockHygieneVisitor<'a> {
 
     fn collect_impl_assoc_types(&mut self, item: &syn::ItemImpl) {
         let self_qual = type_head_ident(&item.self_ty);
-        let trait_qual = item
-            .trait_
-            .as_ref()
-            .and_then(|(_, path, _)| path.segments.last())
-            .map(|s| unraw_ident(&s.ident));
+        let self_is_blanket_or_non_path = self_qual.as_ref().is_none_or(|q| {
+            item.generics
+                .type_params()
+                .any(|tp| unraw_ident(&tp.ident) == *q)
+        });
+        let trait_qual = if self_is_blanket_or_non_path {
+            item.trait_
+                .as_ref()
+                .and_then(|(_, path, _)| path.segments.last())
+                .map(|s| unraw_ident(&s.ident))
+        } else {
+            None
+        };
         let self_is_inst = self.type_is_instant(&item.self_ty);
         let self_is_rc = self.type_is_real_clock(&item.self_ty);
         for ii in &item.items {
@@ -461,7 +469,12 @@ impl<'a> ClockHygieneVisitor<'a> {
                     });
                     if qself_is_rc_ctor
                         || (s.len() >= 2
-                            && self.name_is_real_clock(&s[s.len() - 2])
+                            && (self.name_is_real_clock(&s[s.len() - 2])
+                                || qself_or_path_parent_matches_assoc(
+                                    fp.qself.as_ref(),
+                                    &fp.path,
+                                    &self.real_clock_assoc_types,
+                                ))
                             && matches!(s[s.len() - 1].as_str(), "default" | "new"))
                     {
                         true
@@ -1095,25 +1108,62 @@ fn qself_or_path_matches_assoc(
     }
 }
 
-fn find_top_level_single_colon(tokens: &[proc_macro2::TokenTree]) -> Option<usize> {
-    tokens.iter().enumerate().position(|(idx, tt)| {
-        let is_colon = matches!(
-            tt,
-            proc_macro2::TokenTree::Punct(p) if p.as_char() == ':'
-        );
-        if !is_colon {
+fn qself_or_path_parent_matches_assoc(
+    qself: Option<&syn::QSelf>,
+    path: &SynPath,
+    assoc_types: &BTreeSet<(String, String)>,
+) -> bool {
+    if path.segments.len() < 2 {
+        return false;
+    }
+    let parent_idx = path.segments.len() - 2;
+    let assoc = unraw_ident(&path.segments[parent_idx].ident);
+    if let Some(q) = qself {
+        if parent_idx < q.position {
             return false;
         }
-        let prev_is_colon = idx > 0
+        if let Some(self_qual) = type_head_ident(&q.ty) {
+            if assoc_types.contains(&(self_qual, assoc.clone())) {
+                return true;
+            }
+        }
+        if q.position > 0 {
+            if let Some(trait_seg) = path.segments.iter().nth(q.position - 1) {
+                let trait_qual = unraw_ident(&trait_seg.ident);
+                if assoc_types.contains(&(trait_qual, assoc)) {
+                    return true;
+                }
+            }
+        }
+        false
+    } else if path.segments.len() >= 3 {
+        let qual = unraw_ident(&path.segments[path.segments.len() - 3].ident);
+        assoc_types.contains(&(qual, assoc))
+    } else {
+        false
+    }
+}
+
+fn find_top_level_single_colon(tokens: &[proc_macro2::TokenTree]) -> Option<usize> {
+    tokens.iter().enumerate().position(|(idx, tt)| {
+        let proc_macro2::TokenTree::Punct(p) = tt else {
+            return false;
+        };
+        if p.as_char() != ':' {
+            return false;
+        }
+        let prev_is_joint_colon = idx > 0
             && matches!(
                 &tokens[idx - 1],
-                proc_macro2::TokenTree::Punct(prev) if prev.as_char() == ':'
+                proc_macro2::TokenTree::Punct(prev)
+                    if prev.as_char() == ':' && prev.spacing() == proc_macro2::Spacing::Joint
             );
-        let next_is_colon = matches!(
-            tokens.get(idx + 1),
-            Some(proc_macro2::TokenTree::Punct(next)) if next.as_char() == ':'
-        );
-        !prev_is_colon && !next_is_colon
+        let next_is_joint_colon = p.spacing() == proc_macro2::Spacing::Joint
+            && matches!(
+                tokens.get(idx + 1),
+                Some(proc_macro2::TokenTree::Punct(next)) if next.as_char() == ':'
+            );
+        !prev_is_joint_colon && !next_is_joint_colon
     })
 }
 
@@ -1633,7 +1683,20 @@ impl<'ast> Visit<'ast> for ClockHygieneVisitor<'_> {
             (Self::is_instant_fn(&last) && self.type_is_instant(&q.ty))
                 || (!self.is_entrypoint && is_rc_fn && self.type_is_real_clock(&q.ty))
         });
-        if self.path_is_instant_now(&ep.path) || bad_rc_static || bad_qself {
+        let bad_assoc = (Self::is_instant_fn(&last)
+            && qself_or_path_parent_matches_assoc(
+                ep.qself.as_ref(),
+                &ep.path,
+                &self.instant_assoc_types,
+            ))
+            || (!self.is_entrypoint
+                && is_rc_fn
+                && qself_or_path_parent_matches_assoc(
+                    ep.qself.as_ref(),
+                    &ep.path,
+                    &self.real_clock_assoc_types,
+                ));
+        if self.path_is_instant_now(&ep.path) || bad_rc_static || bad_qself || bad_assoc {
             self.record_violation(ep.span().start().line);
         }
         visit::visit_expr_path(self, ep);
@@ -1655,6 +1718,19 @@ impl<'ast> Visit<'ast> for ClockHygieneVisitor<'_> {
                 (is_inst && self.type_is_instant(&q.ty))
                     || (!self.is_entrypoint && is_rc_fn && self.type_is_real_clock(&q.ty))
             });
+            let bad_assoc = (is_inst
+                && qself_or_path_parent_matches_assoc(
+                    fp.qself.as_ref(),
+                    &fp.path,
+                    &self.instant_assoc_types,
+                ))
+                || (!self.is_entrypoint
+                    && is_rc_fn
+                    && qself_or_path_parent_matches_assoc(
+                        fp.qself.as_ref(),
+                        &fp.path,
+                        &self.real_clock_assoc_types,
+                    ));
             let bad_arg = !self.is_entrypoint
                 && is_rc_fn
                 && call
@@ -1662,7 +1738,12 @@ impl<'ast> Visit<'ast> for ClockHygieneVisitor<'_> {
                     .first()
                     .is_some_and(|a| self.expr_is_real_clock(a));
             let bad_rc_path = !self.is_entrypoint && self.path_is_real_clock_now(&fp.path);
-            if self.path_is_instant_now(&fp.path) || bad_qself || bad_arg || bad_rc_path {
+            if self.path_is_instant_now(&fp.path)
+                || bad_qself
+                || bad_assoc
+                || bad_arg
+                || bad_rc_path
+            {
                 self.record_violation(call.span().start().line);
             }
         }
@@ -2421,6 +2502,76 @@ mod tests {
         assert!(
             v_ok.is_empty(),
             "unqualified Inst::now() must not be falsely flagged by Maker::Inst, got: {v_ok:?}"
+        );
+    }
+
+    #[test]
+    fn r14_r2_01_qself_assoc_ctor_and_trait_alias_calls_flagged() {
+        let code = r#"
+            struct Helper;
+            trait Maker {
+                type Inst;
+                type Clk;
+            }
+            impl Maker for Helper {
+                type Inst = std::time::Instant;
+                type Clk = RealClock;
+            }
+            use self::Maker as M;
+            fn f() {
+                let _ = <Helper as Maker>::Clk::default().now();
+                let _ = <Helper as M>::Inst::now();
+                let _ = <Helper as M>::Clk::now();
+            }
+        "#;
+        let v = scan_snippet("crates/ucc-core/src/lib.rs", code);
+        assert_eq!(
+            v.len(),
+            3,
+            "expected <Helper as Maker>::Clk::default().now(), <Helper as M>::Inst::now(), and <Helper as M>::Clk::now() to all be flagged, got: {v:?}"
+        );
+    }
+
+    #[test]
+    fn r14_r2_03_concrete_impl_assoc_type_does_not_taint_unrelated_impl() {
+        let ok_code = r#"
+            struct RealHolder(RealClock);
+            impl std::ops::Deref for RealHolder {
+                type Target = RealClock;
+                fn deref(&self) -> &Self::Target { &self.0 }
+            }
+            struct FakeClock;
+            impl FakeClock {
+                fn now(&self) -> u64 { 0 }
+            }
+            struct FakeHolder(FakeClock);
+            impl std::ops::Deref for FakeHolder {
+                type Target = FakeClock;
+                fn deref(&self) -> &Self::Target { &self.0 }
+            }
+            fn ok(c: &<FakeHolder as std::ops::Deref>::Target) -> u64 {
+                c.now()
+            }
+        "#;
+        let v = scan_snippet("crates/ucc-core/src/lib.rs", ok_code);
+        assert!(
+            v.is_empty(),
+            "unrelated <FakeHolder as std::ops::Deref>::Target calling .now() must produce 0 violations, got: {v:?}"
+        );
+    }
+
+    #[test]
+    fn r14_r2_04_macro_key_colon_before_leading_double_colon_path() {
+        let code = r#"
+            fn f() {
+                let _ = serde_json::json!({ "t": ::ucc_hardware::Clock::awake_now(&RealClock) });
+            }
+        "#;
+        let v = scan_snippet("crates/ucc-core/src/lib.rs", code);
+        assert_eq!(
+            v.len(),
+            1,
+            "expected `: ::ucc_hardware::Clock::awake_now(&RealClock)` in serde_json::json! to be flagged, got: {v:?}"
         );
     }
 }

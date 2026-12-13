@@ -1131,17 +1131,35 @@ fn collect_use_citation_aliases(
     }
 }
 
+fn is_arrow_gt(tokens: &[proc_macro2::TokenTree], idx: usize) -> bool {
+    idx > 0
+        && matches!(
+            &tokens[idx - 1],
+            proc_macro2::TokenTree::Punct(prev)
+                if prev.spacing() == proc_macro2::Spacing::Joint
+                    && matches!(prev.as_char(), '-' | '=')
+        )
+}
+
 fn collect_impl_citation_assoc_types(
     item: &syn::ItemImpl,
     invariant_names: &BTreeSet<String>,
     invariant_assoc_types: &mut BTreeSet<(String, String)>,
 ) {
     let self_qual = type_head_ident(&item.self_ty);
-    let trait_qual = item
-        .trait_
-        .as_ref()
-        .and_then(|(_, path, _)| path.segments.last())
-        .map(|s| unraw_ident(&s.ident));
+    let self_is_blanket_or_non_path = self_qual.as_ref().is_none_or(|q| {
+        item.generics
+            .type_params()
+            .any(|tp| unraw_ident(&tp.ident) == *q)
+    });
+    let trait_qual = if self_is_blanket_or_non_path {
+        item.trait_
+            .as_ref()
+            .and_then(|(_, path, _)| path.segments.last())
+            .map(|s| unraw_ident(&s.ident))
+    } else {
+        None
+    };
     let self_is_inv =
         type_matches_invariant_names(&item.self_ty, invariant_names, invariant_assoc_types, false);
     for ii in &item.items {
@@ -1541,7 +1559,7 @@ impl<'a> CitationVisitor<'a> {
                         if let proc_macro2::TokenTree::Punct(q) = &tokens[j] {
                             if q.as_char() == '<' {
                                 depth += 1;
-                            } else if q.as_char() == '>' {
+                            } else if q.as_char() == '>' && !is_arrow_gt(&tokens, j) {
                                 depth -= 1;
                                 if depth == 0 {
                                     break;
@@ -1586,7 +1604,7 @@ impl<'a> CitationVisitor<'a> {
                                     if let proc_macro2::TokenTree::Punct(q) = &tokens[m] {
                                         if q.as_char() == '<' {
                                             td += 1;
-                                        } else if q.as_char() == '>' {
+                                        } else if q.as_char() == '>' && !is_arrow_gt(&tokens, m) {
                                             td -= 1;
                                             if td == 0 {
                                                 break;
@@ -1723,7 +1741,7 @@ impl<'a> CitationVisitor<'a> {
                                 if let proc_macro2::TokenTree::Punct(p) = &tokens[j] {
                                     if p.as_char() == '<' {
                                         depth += 1;
-                                    } else if p.as_char() == '>' {
+                                    } else if p.as_char() == '>' && !is_arrow_gt(&tokens, j) {
                                         depth -= 1;
                                         if depth == 0 {
                                             break;
@@ -3170,6 +3188,69 @@ pub fn bad_test() -> SafetyInvariant { SafetyInvariant { citation: "" } }
         assert!(
             ok_violations.is_empty(),
             "unqualified Out struct literal must not trigger violations, got: {ok_violations:?}"
+        );
+    }
+
+    #[test]
+    fn r14_r2_02_macro_qself_with_fn_arrow_types_flagged() {
+        let code = r#"
+            pub struct SafetyInvariant { pub citation: &'static str }
+            struct Helper;
+            trait Maker { type Out; }
+            impl Maker for fn() -> () { type Out = SafetyInvariant; }
+            trait MakerGen<T> { type Out; }
+            impl MakerGen<fn() -> ()> for Helper { type Out = SafetyInvariant; }
+            fn f() {
+                let _ = serde_json::json!({
+                    "a": <fn() -> () as Maker>::Out { citation: "" },
+                    "b": <Helper as MakerGen<fn() -> ()>>::Out { citation: "" }
+                });
+            }
+        "#;
+        let file = syn::parse_file(code).unwrap();
+        let mut violations = Vec::new();
+        let mut cv = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        cv.collect_aliases(&file);
+        cv.visit_file(&file);
+        assert_eq!(
+            cv.citation_count, 2,
+            "expected both fn()-arrow qself struct literals inside serde_json::json! to be counted, got: {violations:?}"
+        );
+        assert_eq!(
+            violations
+                .iter()
+                .filter(|m| m.contains("must be a non-empty string literal"))
+                .count(),
+            2,
+            "expected 2 empty citation violations for fn()-arrow qself struct literals, got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn r14_r2_03_concrete_impl_assoc_type_does_not_taint_unrelated_spec() {
+        let ok_code = r#"
+            pub struct SafetyInvariant { pub citation: &'static str }
+            struct InvariantSpec;
+            struct MetaSpec;
+            struct MetaItem { pub x: u32 }
+            trait Spec { type Item; }
+            impl Spec for InvariantSpec { type Item = SafetyInvariant; }
+            impl Spec for MetaSpec { type Item = MetaItem; }
+            pub const META: MetaItem = <MetaSpec as Spec>::Item { x: 1 };
+        "#;
+        let ok_file = syn::parse_file(ok_code).unwrap();
+        let mut ok_violations = Vec::new();
+        let mut ok_cv =
+            CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut ok_violations);
+        ok_cv.collect_aliases(&ok_file);
+        ok_cv.visit_file(&ok_file);
+        assert_eq!(
+            ok_cv.citation_count, 0,
+            "unrelated <MetaSpec as Spec>::Item must not be counted as SafetyInvariant, got: {ok_violations:?}"
+        );
+        assert!(
+            ok_violations.is_empty(),
+            "unrelated <MetaSpec as Spec>::Item must produce 0 violations, got: {ok_violations:?}"
         );
     }
 }
