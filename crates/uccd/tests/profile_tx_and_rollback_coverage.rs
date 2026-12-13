@@ -417,8 +417,9 @@ impl HookSysfs {
 
 impl Sysfs for HookSysfs {
     fn read(&self, path: &Path) -> Result<String, std::io::Error> {
+        let p_norm = path.to_string_lossy().replace('\\', "/");
         if let Some(ref pat) = *self.fail_read_substr.lock().unwrap() {
-            if path.to_string_lossy().contains(pat) {
+            if p_norm.contains(pat) {
                 return Err(std::io::Error::other(format!(
                     "injected sysfs read failure for {pat}"
                 )));
@@ -435,8 +436,9 @@ impl Sysfs for HookSysfs {
         if let Some(mut f) = maybe_hook {
             f(path, content);
         }
+        let p_norm = path.to_string_lossy().replace('\\', "/");
         if let Some(ref pat) = *self.fail_write_substr.lock().unwrap() {
-            if path.to_string_lossy().contains(pat) {
+            if p_norm.contains(pat) {
                 return Err(std::io::Error::other(format!(
                     "injected sysfs write failure for {pat}"
                 )));
@@ -2034,6 +2036,7 @@ fn phase2_live_abort_and_supersede_sweep_across_subsystems() {
                 *rig.sysfs.on_write.lock().unwrap() = Some(Box::new(move |path, _| {
                     if path
                         .to_string_lossy()
+                        .replace('\\', "/")
                         .contains("intel_backlight/brightness")
                     {
                         b.mark_suspending_immediate();
