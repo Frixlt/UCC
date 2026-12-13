@@ -713,7 +713,10 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
 
         // Release ownership and attempt claim_ownership while HidLighting has an aborted P0 in queue.
         let _ = arbiter.release_ownership(OwnershipState::Free);
-        let _ = arbiter.claim_ownership();
+        assert!(matches!(
+            arbiter.claim_ownership(),
+            Err(ArbiterError::Fenced { .. })
+        ));
         release.wait();
         let _ = blk_t.join();
         arbiter.shutdown_workers();

@@ -47,21 +47,37 @@ fn r01_fan_control_logic_never_drops_below_min_speed_when_off_unavailable() {
     let initial = logic.report_temperature(30);
     assert_eq!(initial, 0, "Initial fan speed at 30°C should be 0%");
 
+    let mut reached_min_speed = false;
     for tick in 1..=20 {
         let emitted = logic.report_temperature(60);
         assert!(
             emitted == 0 || emitted >= MIN_SPEED as u8,
             "R01: post-EWMA rising transition 0% -> 20% emitted forbidden speed {emitted}% on tick {tick}"
         );
+        if emitted >= MIN_SPEED as u8 {
+            reached_min_speed = true;
+        }
     }
+    assert!(
+        reached_min_speed,
+        "R01: rising transition must reach at least {MIN_SPEED}%"
+    );
 
+    let mut returned_to_zero = false;
     for tick in 1..=30 {
         let emitted = logic.report_temperature(30);
         assert!(
             emitted == 0 || emitted >= MIN_SPEED as u8,
             "R01: post-EWMA falling transition 20% -> 0% emitted forbidden speed {emitted}% on tick {tick}"
         );
+        if emitted == 0 {
+            returned_to_zero = true;
+        }
     }
+    assert!(
+        returned_to_zero,
+        "R01: falling transition must return to 0%"
+    );
 }
 
 #[test]

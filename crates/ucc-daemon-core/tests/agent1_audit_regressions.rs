@@ -581,7 +581,8 @@ fn ucc_12_per_resource_degradation_prevents_premature_converged_both_orders() {
         None,
     ));
     assert!(matches!(acq_fan2.outcome, ActionOutcome::Applied { .. }));
-    let _ = exec.reconcile_temp_fan_curves_only();
+    exec.reconcile_temp_fan_curves_only()
+        .expect("UCC-12 Order 2: fan curves reconcile succeeds");
     assert_eq!(
         store.load().transition_status,
         TransitionStatus::PartialDegraded,

@@ -3880,14 +3880,14 @@ fn deadman_claim_retries_transient_eagain_and_fails_fast_on_ebusy() {
                 let prev = self.fail_remaining.load(Ordering::SeqCst);
                 if prev > 0 {
                     self.fail_remaining.fetch_sub(1, Ordering::SeqCst);
-                    let kind = if self.fail_with_busy {
-                        std::io::ErrorKind::Other
+                    let errno = if self.fail_with_busy {
+                        libc::EBUSY
                     } else {
-                        std::io::ErrorKind::WouldBlock
+                        libc::EAGAIN
                     };
                     return Err(PlatformError::Io {
                         context: "heartbeat_claim",
-                        source: std::io::Error::from(kind),
+                        source: std::io::Error::from_raw_os_error(errno),
                     });
                 }
             }

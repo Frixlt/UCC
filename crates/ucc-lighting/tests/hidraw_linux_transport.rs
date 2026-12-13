@@ -771,24 +771,24 @@ fn hidraw_open_rejects_non_char_traversal_and_invalid_lengths() {
     // Invalid feature report lengths: len == 0 and len > 0x3FFF (plus 0x3FFF + 1 Report ID).
     assert!(matches!(
         hidraw.send_feature_report(&regular_path, &[]),
-        Err(LightingError::InvalidConfig(_))
+        Err(LightingError::InvalidConfig(ref msg)) if msg.contains("Invalid HID feature report length")
     ));
     assert!(matches!(
         hidraw.get_feature_report(&regular_path, 0),
-        Err(LightingError::InvalidConfig(_))
+        Err(LightingError::InvalidConfig(ref msg)) if msg.contains("Invalid HID feature report length")
     ));
     let oversized = vec![0x01u8; HIDRAW_MAX_FEATURE_REPORT_LEN + 1];
     assert!(matches!(
         hidraw.send_feature_report(&regular_path, &oversized),
-        Err(LightingError::InvalidConfig(_))
+        Err(LightingError::InvalidConfig(ref msg)) if msg.contains("Invalid HID feature report length")
     ));
     assert!(matches!(
         hidraw.send_feature_report(&regular_path, &oversized[..HIDRAW_MAX_FEATURE_REPORT_LEN]),
-        Err(LightingError::InvalidConfig(_))
+        Err(LightingError::InvalidConfig(ref msg)) if msg.contains("Invalid HID feature report length")
     ));
     assert!(matches!(
         hidraw.get_feature_report(&regular_path, HIDRAW_MAX_FEATURE_REPORT_LEN + 1),
-        Err(LightingError::InvalidConfig(_))
+        Err(LightingError::InvalidConfig(ref msg)) if msg.contains("Invalid HID feature report length")
     ));
 }
 

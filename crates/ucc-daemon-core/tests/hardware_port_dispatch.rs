@@ -906,6 +906,7 @@ fn w13_set_active_profile_keeps_profile_bound_temp_fan_curves_intact_during_io()
         exec.get_active_leases_dto().leases.is_empty(),
         "ProfileBound TempFanCurves must be revoked after SetActiveProfile succeeds"
     );
+    *port.on_set_active_profile.lock().unwrap() = None;
 }
 
 #[test]
@@ -980,4 +981,5 @@ fn w14_set_active_profile_reverts_concurrent_profile_bound_temp_fan_lease_acquir
         exec.needs_temp_fan_curves_reconcile(),
         "failed RevertFanProfiles must keep applied key dirty for recovery"
     );
+    *port.on_set_active_profile.lock().unwrap() = None;
 }

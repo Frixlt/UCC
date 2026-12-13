@@ -80,29 +80,37 @@ fn make_session(conn: &str, principal: &str, gen: u64) -> SessionIdentity {
 }
 
 fn poison_domain(arbiter: &Arc<HardwareArbiter>, domain: HardwareDomain) {
-    let entered = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
-    let e2 = Arc::clone(&entered);
+    // Warm up the worker thread so the subsequent short timeout fires post-start reliably.
+    arbiter
+        .execute_sync(
+            domain,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .expect("warmup");
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let r2 = Arc::clone(&release);
     let res = arbiter.execute_sync(
         domain,
         ArbiterPriority::P2Interactive,
         None,
-        Duration::from_millis(10),
+        Duration::from_millis(50),
         move |_| {
-            e2.wait();
-            r2.wait();
+            let (lock, cv) = &*r2;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
         },
     );
     assert!(matches!(res, Err(ArbiterError::TimedOut { .. })));
-    // Wait for worker to have entered, then release so the thread doesn't leak forever.
-    // Note: execute_sync already returned TimedOut after 10ms while worker was waiting on entered or release.
-    let e3 = Arc::clone(&entered);
-    let r3 = Arc::clone(&release);
-    std::thread::spawn(move || {
-        e3.wait();
-        r3.wait();
-    });
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
     assert_eq!(arbiter.domain_health(domain), HardwareHealth::Poisoned);
 }
 

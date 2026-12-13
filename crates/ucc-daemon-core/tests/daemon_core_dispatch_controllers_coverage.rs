@@ -939,6 +939,7 @@ fn executor_leases_temp_profile_fan_curves_and_reconcile_edge_cases() {
 fn controllers_cover_error_poison_and_lid_state_paths() {
     let ss = Arc::new(StateStore::new(StateSnapshot::default()));
     let arb = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arb.claim_ownership().expect("claim");
 
     // LightingController: custom_profile, save_custom_profile bounds, on_lid_state_changed, EC/HID errors
     let lighting = LightingController::new(Arc::clone(&arb), Arc::clone(&ss));

@@ -742,6 +742,9 @@ fn w8_01_temp_profile_reconcile_failure_returns_partially_applied_and_fresh_data
         fail_clear: std::sync::atomic::AtomicBool,
     }
     impl ActionHardwarePort for FailReconcilePort {
+        fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
         fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
             self.clock.advance_awake(std::time::Duration::from_secs(2));
             self.clock.advance_boot(std::time::Duration::from_secs(2));
@@ -837,10 +840,15 @@ fn w8_01_temp_profile_reconcile_failure_returns_partially_applied_and_fresh_data
         None,
     ));
     assert!(
-        matches!(resp_active.outcome, ActionOutcome::PartiallyApplied { .. }),
-        "SetActiveProfile with failed post-I/O reconcile must return PartiallyApplied, got {:?}",
+        matches!(
+            resp_active.outcome,
+            ActionOutcome::PartiallyApplied { ref details, .. }
+                if !details.as_object().is_some_and(|m| m.contains_key("persist_error"))
+        ),
+        "SetActiveProfile with failed post-I/O reconcile must return PartiallyApplied (not persist_error), got {:?}",
         resp_active.outcome
     );
+    assert_eq!(store.load().desired.base_profile_id, "quiet");
 }
 
 // ===========================================================================

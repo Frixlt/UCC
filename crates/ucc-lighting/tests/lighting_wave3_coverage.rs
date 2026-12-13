@@ -627,9 +627,27 @@ fn uniwill_hid_transport_invokes_ec_lid_logo_hook_and_ite7001_zone2_restore() {
     );
 
     // Turn lid logo OFF -> restores cached zone2 colors on ITE 7001 (lines 1237, 1239).
+    hid.clear_reports();
     transport
         .write_lid_logo(false, RgbColor::BLACK, 0)
         .expect("write_lid_logo off");
+    assert_eq!(
+        hook_calls.lock().unwrap().last(),
+        Some(&(false, RgbColor::BLACK, 0))
+    );
+    let restore_reports = hid.recorded_reports();
+    assert!(
+        restore_reports
+            .iter()
+            .any(|(_, r)| r.len() >= 2 && r[0] == 0x1A && r[1] == 0x02),
+        "turning off lid logo on ITE 7001 must re-enable Zone 2 power (0x1A 0x02)"
+    );
+    assert!(
+        restore_reports
+            .iter()
+            .any(|(_, r)| r.len() >= 2 && r[0] == 0x08 && r[1] == 0x22),
+        "turning off lid logo on ITE 7001 must commit Zone 2 restore (0x08 0x22)"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -642,8 +660,11 @@ fn hidraw_linux_get_feature_report_rejects_overflow_length() {
     let transport = HidrawDeviceTransport::with_roots(dir.path(), dir.path());
     let err = transport
         .get_feature_report("/dev/hidraw0", usize::MAX)
-        .expect_err("usize::MAX feature report length must fail checked_add");
+        .expect_err("usize::MAX feature report length must fail");
+    #[cfg(target_os = "linux")]
     assert!(matches!(err, LightingError::InvalidConfig(_)));
+    #[cfg(not(target_os = "linux"))]
+    assert!(matches!(err, LightingError::Unavailable));
 }
 
 #[test]
