@@ -973,7 +973,9 @@ impl<'a> ClockHygieneVisitor<'a> {
                         }
                     }
                 }
-                proc_macro2::TokenTree::Punct(p) if p.as_char() == '>' => {
+                proc_macro2::TokenTree::Punct(p)
+                    if p.as_char() == '>' && !super::rust_ast::is_arrow_gt(tokens, i) =>
+                {
                     let is_path_sep = matches!(
                         tokens.get(i + 1),
                         Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == ':'
@@ -987,9 +989,12 @@ impl<'a> ClockHygieneVisitor<'a> {
                             let mut depth = 1usize;
                             let mut has_instant = false;
                             let mut has_real_clock = false;
-                            for prev in tokens[..i].iter().rev() {
+                            for (prev_idx, prev) in tokens[..i].iter().enumerate().rev() {
                                 match prev {
-                                    proc_macro2::TokenTree::Punct(q) if q.as_char() == '>' => {
+                                    proc_macro2::TokenTree::Punct(q)
+                                        if q.as_char() == '>'
+                                            && !super::rust_ast::is_arrow_gt(tokens, prev_idx) =>
+                                    {
                                         depth += 1;
                                     }
                                     proc_macro2::TokenTree::Punct(q) if q.as_char() == '<' => {
@@ -2572,6 +2577,38 @@ mod tests {
             v.len(),
             1,
             "expected `: ::ucc_hardware::Clock::awake_now(&RealClock)` in serde_json::json! to be flagged, got: {v:?}"
+        );
+    }
+
+    #[test]
+    fn r15_r2_01_macro_fallback_ignores_arrow_gt_in_angle_balancing() {
+        let code = r#"
+            fn f() {
+                custom_macro!(@tag <std::time::Instant as Tr<fn() -> ()>>::now());
+            }
+        "#;
+        let v = scan_snippet("crates/ucc-core/src/lib.rs", code);
+        assert_eq!(
+            v.len(),
+            1,
+            "expected `<std::time::Instant as Tr<fn() -> ()>>::now()` inside fallback macro to be flagged, got: {v:?}"
+        );
+
+        let fat_arrow_src = "@tag <std::time::Instant as Tr<a => b>>::now()";
+        let fat_arrow_tokens: Vec<proc_macro2::TokenTree> = fat_arrow_src
+            .parse::<proc_macro2::TokenStream>()
+            .expect("valid token stream")
+            .into_iter()
+            .collect();
+        let fat_arrow_lines = [fat_arrow_src];
+        let mut visitor =
+            ClockHygieneVisitor::new("crates/ucc-core/src/lib.rs", &fat_arrow_lines, false, false);
+        visitor.scan_macro_tokens_fallback(&fat_arrow_tokens);
+        assert_eq!(
+            visitor.violations.len(),
+            1,
+            "expected `=>` inside `<...>::now()` in fallback scanner to be flagged, got: {:?}",
+            visitor.violations
         );
     }
 }

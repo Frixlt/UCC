@@ -18,6 +18,17 @@ pub(crate) fn unraw_ident(ident: &syn::Ident) -> String {
     s.strip_prefix("r#").map(str::to_owned).unwrap_or(s)
 }
 
+/// Returns `true` if `tokens[idx]` (`>`) is the second character of a `->` or `=>` arrow.
+pub(super) fn is_arrow_gt(tokens: &[proc_macro2::TokenTree], idx: usize) -> bool {
+    idx > 0
+        && matches!(
+            tokens.get(idx - 1),
+            Some(proc_macro2::TokenTree::Punct(prev))
+                if prev.spacing() == proc_macro2::Spacing::Joint
+                    && matches!(prev.as_char(), '-' | '=')
+        )
+}
+
 /// A `cfg(...)` / `cfg_attr(...)` predicate, supporting Rust 1.88+ boolean
 /// literals (`true` / `false`) in addition to standard `syn::Meta` predicates.
 pub(crate) enum CfgPred {

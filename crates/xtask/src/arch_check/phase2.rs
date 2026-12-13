@@ -528,6 +528,12 @@ fn validate_kernel_validation_source(
         return (violations, extracted);
     };
 
+    if file.attrs.iter().any(attr_is_cfg_or_cfg_attr) {
+        violations.push(format!(
+            "{rel_path}: file-level `#![cfg]` or `#![cfg_attr]` attributes are forbidden"
+        ));
+    }
+
     let allow_ssot = rel_path == KERNEL_VALIDATION_REL_PATH;
     let mut gen_reexports = BTreeSet::new();
     let mut top_consts: BTreeMap<String, Result<u64, String>> = BTreeMap::new();
@@ -1453,6 +1459,58 @@ pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{ super::validation_ge
                 .iter()
                 .any(|m| m.contains("forbidden `include!` macro")),
             "production include! must still be flagged by ValidationHygieneVisitor: {prod_violations:?}"
+        );
+    }
+
+    #[test]
+    fn r3_01_file_level_cfg_and_cfg_attr_are_rejected_while_allow_passes() {
+        let valid_clear_mask = "pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 { match addr { 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 } }";
+
+        let cfg_test_src = format!(
+            "#![cfg(test)]\n{}\n{valid_clear_mask}\nfn helper() {{ include!(\"evil.rs\"); }}\n",
+            sample_consts()
+        );
+        let errs_cfg_test =
+            validate_kernel_validation_content(&cfg_test_src, KernelSafetyBounds::default());
+        assert!(
+            errs_cfg_test.iter().any(|e| {
+                e.contains("file-level `#![cfg]` or `#![cfg_attr]` attributes are forbidden")
+            }),
+            "expected file-level #![cfg(test)] rejection, got: {errs_cfg_test:?}"
+        );
+
+        let cfg_any_src = format!("#![cfg(any())]\n{}\n{valid_clear_mask}\n", sample_consts());
+        let errs_cfg_any =
+            validate_kernel_validation_content(&cfg_any_src, KernelSafetyBounds::default());
+        assert!(
+            errs_cfg_any.iter().any(|e| {
+                e.contains("file-level `#![cfg]` or `#![cfg_attr]` attributes are forbidden")
+            }),
+            "expected file-level #![cfg(any())] rejection, got: {errs_cfg_any:?}"
+        );
+
+        let cfg_attr_src = format!(
+            "#![cfg_attr(all(), cfg(any()))]\n{}\n{valid_clear_mask}\n",
+            sample_consts()
+        );
+        let errs_cfg_attr =
+            validate_kernel_validation_content(&cfg_attr_src, KernelSafetyBounds::default());
+        assert!(
+            errs_cfg_attr.iter().any(|e| {
+                e.contains("file-level `#![cfg]` or `#![cfg_attr]` attributes are forbidden")
+            }),
+            "expected file-level #![cfg_attr(...)] rejection, got: {errs_cfg_attr:?}"
+        );
+
+        let allow_src = format!(
+            "#![allow(dead_code)]\n{}\n{valid_clear_mask}\n",
+            sample_consts()
+        );
+        let errs_allow =
+            validate_kernel_validation_content(&allow_src, KernelSafetyBounds::default());
+        assert!(
+            errs_allow.is_empty(),
+            "expected #![allow(dead_code)] to pass without violations, got: {errs_allow:?}"
         );
     }
 }

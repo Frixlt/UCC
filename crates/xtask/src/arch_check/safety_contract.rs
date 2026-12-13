@@ -1131,16 +1131,6 @@ fn collect_use_citation_aliases(
     }
 }
 
-fn is_arrow_gt(tokens: &[proc_macro2::TokenTree], idx: usize) -> bool {
-    idx > 0
-        && matches!(
-            &tokens[idx - 1],
-            proc_macro2::TokenTree::Punct(prev)
-                if prev.spacing() == proc_macro2::Spacing::Joint
-                    && matches!(prev.as_char(), '-' | '=')
-        )
-}
-
 fn collect_impl_citation_assoc_types(
     item: &syn::ItemImpl,
     invariant_names: &BTreeSet<String>,
@@ -1559,7 +1549,9 @@ impl<'a> CitationVisitor<'a> {
                         if let proc_macro2::TokenTree::Punct(q) = &tokens[j] {
                             if q.as_char() == '<' {
                                 depth += 1;
-                            } else if q.as_char() == '>' && !is_arrow_gt(&tokens, j) {
+                            } else if q.as_char() == '>'
+                                && !super::rust_ast::is_arrow_gt(&tokens, j)
+                            {
                                 depth -= 1;
                                 if depth == 0 {
                                     break;
@@ -1604,7 +1596,9 @@ impl<'a> CitationVisitor<'a> {
                                     if let proc_macro2::TokenTree::Punct(q) = &tokens[m] {
                                         if q.as_char() == '<' {
                                             td += 1;
-                                        } else if q.as_char() == '>' && !is_arrow_gt(&tokens, m) {
+                                        } else if q.as_char() == '>'
+                                            && !super::rust_ast::is_arrow_gt(&tokens, m)
+                                        {
                                             td -= 1;
                                             if td == 0 {
                                                 break;
@@ -1741,7 +1735,9 @@ impl<'a> CitationVisitor<'a> {
                                 if let proc_macro2::TokenTree::Punct(p) = &tokens[j] {
                                     if p.as_char() == '<' {
                                         depth += 1;
-                                    } else if p.as_char() == '>' && !is_arrow_gt(&tokens, j) {
+                                    } else if p.as_char() == '>'
+                                        && !super::rust_ast::is_arrow_gt(&tokens, j)
+                                    {
                                         depth -= 1;
                                         if depth == 0 {
                                             break;
