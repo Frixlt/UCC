@@ -2938,6 +2938,7 @@ mod tests {
         assert!(!is_fatal_nvml_error(99));
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_nvidia_device_by_bdf_normalizes_uppercase_hex_bdf() {
         let tmp = tempfile::tempdir().unwrap();

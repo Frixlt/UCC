@@ -398,7 +398,7 @@ impl Wave4Sysfs {
 
 impl Sysfs for Wave4Sysfs {
     fn read(&self, path: &Path) -> Result<String, std::io::Error> {
-        let p_str = path.to_string_lossy();
+        let p_str = path.to_string_lossy().replace('\\', "/");
         let hook = {
             let mut map = self.read_hooks.lock().unwrap();
             let key = map.keys().find(|k| p_str.contains(k.as_str())).cloned();
@@ -418,7 +418,7 @@ impl Sysfs for Wave4Sysfs {
     }
 
     fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
-        let p_str = path.to_string_lossy();
+        let p_str = path.to_string_lossy().replace('\\', "/");
         let hook = {
             let mut map = self.write_hooks.lock().unwrap();
             let key = map.keys().find(|k| p_str.contains(k.as_str())).cloned();
