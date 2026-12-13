@@ -279,7 +279,6 @@ fn eval_u64_lit(expr: &Expr) -> Option<u64> {
                 syn::BinOp::Div(_) => l.checked_div(r),
                 syn::BinOp::BitOr(_) => Some(l | r),
                 syn::BinOp::BitAnd(_) => Some(l & r),
-                syn::BinOp::Shl(_) => u32::try_from(r).ok().and_then(|s| l.checked_shl(s)),
                 _ => None,
             }
         }
@@ -1511,6 +1510,73 @@ pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{ super::validation_ge
         assert!(
             errs_allow.is_empty(),
             "expected #![allow(dead_code)] to pass without violations, got: {errs_allow:?}"
+        );
+    }
+
+    #[test]
+    fn r17_r3_01_left_shift_expressions_fail_closed_in_eval_u64_lit() {
+        let shl_clear_mask_src = format!(
+            "{}
+pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{
+    match addr {{
+        0x07C5 => (0x80 << 1) / 16,
+        0x07B9 => (0x80 << 1) / 2,
+        _ => 0x00,
+    }}
+}}
+",
+            sample_consts()
+        );
+        let (mask_errs, _) = validate_kernel_validation_source(
+            KERNEL_VALIDATION_REL_PATH,
+            "ec_write_clear_mask",
+            &shl_clear_mask_src,
+            KernelSafetyBounds::default(),
+            None,
+        );
+        assert!(
+            mask_errs
+                .iter()
+                .any(|e| e.contains("invalid or duplicate `0x07C5` mapping")),
+            "expected `(0x80 << 1) / 16` in 0x07C5 arm to be rejected, got: {mask_errs:?}"
+        );
+        assert!(
+            mask_errs
+                .iter()
+                .any(|e| e.contains("invalid or duplicate `0x07B9` mapping")),
+            "expected `(0x80 << 1) / 2` in 0x07B9 arm to be rejected, got: {mask_errs:?}"
+        );
+
+        let shl_consts_src = sample_consts()
+            .replace(
+                "pub(crate) const EC_READ_ADDR_MIN: u16 = 0x0400;",
+                "pub(crate) const EC_READ_ADDR_MIN: u16 = (0x8000 << 1) / 64;",
+            )
+            .replace(
+                "pub(crate) const UWCC_DEADMAN_MIN_MS: u32 = 5000;",
+                "pub(crate) const UWCC_DEADMAN_MIN_MS: u32 = (0x8000_0000 << 1) / 858_993;",
+            )
+            + "
+pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 { match addr { 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 } }
+";
+        let (const_errs, _) = validate_kernel_validation_source(
+            KERNEL_VALIDATION_REL_PATH,
+            "ec_write_clear_mask",
+            &shl_consts_src,
+            KernelSafetyBounds::default(),
+            None,
+        );
+        assert!(
+            const_errs
+                .iter()
+                .any(|e| e.contains("non-literal safety constant `EC_READ_ADDR_MIN`")),
+            "expected `(0x8000 << 1) / 64` in EC_READ_ADDR_MIN to be rejected, got: {const_errs:?}"
+        );
+        assert!(
+            const_errs
+                .iter()
+                .any(|e| e.contains("non-literal safety constant `UWCC_DEADMAN_MIN_MS`")),
+            "expected `(0x8000_0000 << 1) / 858_993` in UWCC_DEADMAN_MIN_MS to be rejected, got: {const_errs:?}"
         );
     }
 }

@@ -827,6 +827,7 @@ impl<'a> ClockHygieneVisitor<'a> {
             }
             let start = i;
             let mut angle_depth = 0usize;
+            let mut skipped_delim_in_angles = false;
             while i < tokens.len() {
                 if matches!(
                     &tokens[i],
@@ -834,27 +835,27 @@ impl<'a> ClockHygieneVisitor<'a> {
                 ) {
                     break;
                 }
-                if angle_depth == 0
-                    && (macro_delim_len(&tokens, i).is_some()
-                        || (i != start && is_macro_item_start(&tokens, i)))
-                {
+                let is_delim = macro_delim_len(&tokens, i).is_some()
+                    || (i != start && is_macro_item_start(&tokens, i));
+                if angle_depth == 0 && is_delim {
                     break;
+                }
+                if angle_depth > 0 && is_delim {
+                    skipped_delim_in_angles = true;
                 }
                 if has_matching_angle_gt(&tokens, i) {
                     angle_depth += 1;
-                } else if matches!(
-                    &tokens[i],
-                    proc_macro2::TokenTree::Punct(p)
-                        if p.as_char() == '>' && !super::rust_ast::is_arrow_gt(&tokens, i)
-                ) {
+                } else if is_angle_gt(&tokens, i) {
                     angle_depth = angle_depth.saturating_sub(1);
                 }
                 i += 1;
             }
             let slice = &tokens[start..i];
             let slice_ts: proc_macro2::TokenStream = slice.iter().cloned().collect();
+            let mut parsed = false;
             if let Ok(expr) = syn::parse2::<Expr>(slice_ts) {
                 self.visit_expr(&expr);
+                parsed = true;
             } else if let Some(colon_pos) = find_top_level_single_colon(slice) {
                 let rhs_ts: proc_macro2::TokenStream =
                     slice[colon_pos + 1..].iter().cloned().collect();
@@ -869,10 +870,13 @@ impl<'a> ClockHygieneVisitor<'a> {
                         }
                     }
                     self.visit_expr(&rhs_expr);
-                } else {
-                    self.scan_macro_tokens_fallback(slice);
+                    parsed = true;
                 }
-            } else {
+            }
+            if !parsed {
+                if skipped_delim_in_angles {
+                    self.scan_macro_slice_flat_exprs(slice);
+                }
                 self.scan_macro_tokens_fallback(slice);
             }
         }
@@ -880,6 +884,43 @@ impl<'a> ClockHygieneVisitor<'a> {
         self.instant_names = saved_instant;
         self.real_clock_names = saved_real_clock;
         self.const_clock_names = saved_const_clock;
+    }
+
+    fn scan_macro_slice_flat_exprs(&mut self, slice: &[proc_macro2::TokenTree]) {
+        let mut j = 0usize;
+        while j < slice.len() {
+            if let Some(delim_len) = macro_delim_len(slice, j) {
+                j += delim_len;
+                continue;
+            }
+            let sub_start = j;
+            while j < slice.len() {
+                if macro_delim_len(slice, j).is_some()
+                    || (j != sub_start && is_macro_item_start(slice, j))
+                {
+                    break;
+                }
+                j += 1;
+            }
+            let sub_slice = &slice[sub_start..j];
+            let sub_ts: proc_macro2::TokenStream = sub_slice.iter().cloned().collect();
+            if let Ok(expr) = syn::parse2::<Expr>(sub_ts) {
+                self.visit_expr(&expr);
+            } else if let Some(colon_pos) = find_top_level_single_colon(sub_slice) {
+                let rhs_ts: proc_macro2::TokenStream =
+                    sub_slice[colon_pos + 1..].iter().cloned().collect();
+                if let Ok(rhs_expr) = syn::parse2::<Expr>(rhs_ts) {
+                    let lhs = &sub_slice[..colon_pos];
+                    if !lhs.is_empty() {
+                        let lhs_ts: proc_macro2::TokenStream = lhs.iter().cloned().collect();
+                        if let Ok(lhs_expr) = syn::parse2::<Expr>(lhs_ts) {
+                            self.visit_expr(&lhs_expr);
+                        }
+                    }
+                    self.visit_expr(&rhs_expr);
+                }
+            }
+        }
     }
 
     fn try_parse_macro_item(
@@ -1081,6 +1122,22 @@ impl<'a> ClockHygieneVisitor<'a> {
                                 }
                             }
                             if depth == 0 {
+                                for (idx_a, assoc) in inner_idents.iter().enumerate() {
+                                    for qual in &inner_idents[idx_a + 1..] {
+                                        if self
+                                            .instant_assoc_types
+                                            .contains(&(qual.clone(), assoc.clone()))
+                                        {
+                                            has_instant = true;
+                                        }
+                                        if self
+                                            .real_clock_assoc_types
+                                            .contains(&(qual.clone(), assoc.clone()))
+                                        {
+                                            has_real_clock = true;
+                                        }
+                                    }
+                                }
                                 if (has_instant && Self::is_instant_fn(&b))
                                     || (!self.is_entrypoint
                                         && has_real_clock
@@ -1283,6 +1340,20 @@ fn is_angle_lt(tokens: &[proc_macro2::TokenTree], idx: usize) -> bool {
     )
 }
 
+fn is_angle_gt(tokens: &[proc_macro2::TokenTree], idx: usize) -> bool {
+    matches!(
+        tokens.get(idx),
+        Some(proc_macro2::TokenTree::Punct(p))
+            if p.as_char() == '>'
+                && !super::rust_ast::is_arrow_gt(tokens, idx)
+                && !(p.spacing() == proc_macro2::Spacing::Joint
+                    && matches!(
+                        tokens.get(idx + 1),
+                        Some(proc_macro2::TokenTree::Punct(n)) if n.as_char() == '='
+                    ))
+    )
+}
+
 fn has_matching_angle_gt(tokens: &[proc_macro2::TokenTree], lt_idx: usize) -> bool {
     if !is_angle_lt(tokens, lt_idx) {
         return false;
@@ -1292,9 +1363,7 @@ fn has_matching_angle_gt(tokens: &[proc_macro2::TokenTree], lt_idx: usize) -> bo
         match tt {
             proc_macro2::TokenTree::Punct(p) if p.as_char() == ';' => return false,
             _ if is_angle_lt(tokens, j) => depth += 1,
-            proc_macro2::TokenTree::Punct(p)
-                if p.as_char() == '>' && !super::rust_ast::is_arrow_gt(tokens, j) =>
-            {
+            _ if is_angle_gt(tokens, j) => {
                 depth -= 1;
                 if depth == 0 {
                     return true;
@@ -2843,6 +2912,78 @@ mod tests {
         assert!(
             v_ok.is_empty(),
             "unqualified Inst::now() in fallback macro must not be flagged by Holder::Inst, got: {v_ok:?}"
+        );
+    }
+
+    #[test]
+    fn r17_r2_01_macro_comparison_operators_do_not_swallow_clock_args() {
+        let tracing_code = r#"
+            fn f(a: u32, b: u32, c: u32, d: u32) {
+                tracing::info!(?a, lt = a < b, ts = (RealClock).now(), gt = c > d);
+            }
+        "#;
+        let v_tracing = scan_snippet("crates/ucc-core/src/lib.rs", tracing_code);
+        assert_eq!(
+            v_tracing.len(),
+            1,
+            "expected `(RealClock).now()` between `<` and `>` args in tracing::info! to produce 1 violation, got: {v_tracing:?}"
+        );
+
+        let ge_code = r#"
+            fn f(a: u32, b: u32, c: u32, d: u32) {
+                custom_macro!(a < b, RealClock::default().now(), c >= d);
+            }
+        "#;
+        let v_ge = scan_snippet("crates/ucc-core/src/lib.rs", ge_code);
+        assert_eq!(
+            v_ge.len(),
+            1,
+            "expected `RealClock::default().now()` between `<` and `>=` args in custom_macro! to produce 1 violation, got: {v_ge:?}"
+        );
+    }
+
+    #[test]
+    fn r17_r2_02_macro_fallback_nested_qself_assoc_types_flagged() {
+        let inst_code = r#"
+            struct Holder;
+            trait HasClock {
+                type Inst;
+                type Clk;
+            }
+            impl HasClock for Holder {
+                type Inst = std::time::Instant;
+                type Clk = RealClock;
+            }
+            fn f() {
+                custom_macro!(@tag <<Holder as HasClock>::Inst>::now());
+            }
+        "#;
+        let v_inst = scan_snippet("crates/ucc-core/src/lib.rs", inst_code);
+        assert_eq!(
+            v_inst.len(),
+            1,
+            "expected `<<Holder as HasClock>::Inst>::now()` in fallback macro to produce 1 violation, got: {v_inst:?}"
+        );
+
+        let clk_code = r#"
+            struct Holder;
+            trait HasClock {
+                type Inst;
+                type Clk;
+            }
+            impl HasClock for Holder {
+                type Inst = std::time::Instant;
+                type Clk = RealClock;
+            }
+            fn f() {
+                custom_macro!(@tag <<Holder as HasClock>::Clk>::now());
+            }
+        "#;
+        let v_clk = scan_snippet("crates/ucc-core/src/lib.rs", clk_code);
+        assert_eq!(
+            v_clk.len(),
+            1,
+            "expected `<<Holder as HasClock>::Clk>::now()` in fallback macro to produce 1 violation, got: {v_clk:?}"
         );
     }
 }

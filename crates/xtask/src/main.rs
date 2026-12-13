@@ -2498,6 +2498,23 @@ fn parse_shell_value_strict(raw: &str) -> Result<String, String> {
     }
 }
 
+fn reject_unsupported_shell_version_mutation(
+    tok: &str,
+    var_names: &[&str],
+    label: &str,
+) -> Result<(), String> {
+    for &name in var_names {
+        if let Some(rest) = tok.strip_prefix(name) {
+            if rest.starts_with("+=") || rest.starts_with('[') {
+                return Err(format!(
+                    "Unsupported shell version mutation `{tok}` for `{name}` in {label}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_rpm_spec_section_boundary(line: &str) -> bool {
     let trimmed = line.trim_start();
     [
@@ -2578,6 +2595,11 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut distver = None;
             xtask::release::for_each_top_level_bash_assignment(content, |_, line, start, end| {
                 let tok = &line[start..end];
+                reject_unsupported_shell_version_mutation(
+                    tok,
+                    &["pkgver", "_distver", "pkgrel"],
+                    "PKGBUILD",
+                )?;
                 if let Some(rest) = tok.strip_prefix("pkgver=") {
                     pkgver = Some(parse_shell_value_strict(rest)?);
                 } else if let Some(rest) = tok.strip_prefix("_distver=") {
@@ -2665,6 +2687,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut version = None;
             xtask::release::for_each_top_level_bash_assignment(content, |_, line, start, end| {
                 let tok = &line[start..end];
+                reject_unsupported_shell_version_mutation(tok, &["PACKAGE_VERSION"], "dkms.conf")?;
                 if let Some(rest) = tok.strip_prefix("PACKAGE_VERSION=") {
                     version = Some(parse_shell_quoted_string_strict(rest)?);
                 }
@@ -2679,6 +2702,11 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut dkms_ver = None;
             xtask::release::for_each_top_level_bash_assignment(content, |_, line, start, end| {
                 let tok = &line[start..end];
+                reject_unsupported_shell_version_mutation(
+                    tok,
+                    &["pkgver", "_dkms_ver", "pkgrel"],
+                    "kernel PKGBUILD",
+                )?;
                 if let Some(rest) = tok.strip_prefix("pkgver=") {
                     pkgver = Some(parse_shell_value_strict(rest)?);
                 } else if let Some(rest) = tok.strip_prefix("_dkms_ver=") {
@@ -3057,6 +3085,11 @@ fn rewrite_manifest_version(
                 content,
                 |idx, line, abs_start, abs_end| {
                     let tok = &line[abs_start..abs_end];
+                    reject_unsupported_shell_version_mutation(
+                        tok,
+                        &["pkgver", "_distver", "pkgrel"],
+                        "PKGBUILD",
+                    )?;
                     if let Some(rest) = tok.strip_prefix("pkgver=") {
                         let _ = parse_shell_value_strict(rest)?;
                         per_line_edits.push((
@@ -3168,6 +3201,11 @@ fn rewrite_manifest_version(
                 content,
                 |idx, line, abs_start, abs_end| {
                     let tok = &line[abs_start..abs_end];
+                    reject_unsupported_shell_version_mutation(
+                        tok,
+                        &["PACKAGE_VERSION"],
+                        "dkms.conf",
+                    )?;
                     if let Some(rest) = tok.strip_prefix("PACKAGE_VERSION=") {
                         let _ = parse_shell_quoted_string_strict(rest)?;
                         per_line_edits.push((
@@ -3201,6 +3239,11 @@ fn rewrite_manifest_version(
                 content,
                 |idx, line, abs_start, abs_end| {
                     let tok = &line[abs_start..abs_end];
+                    reject_unsupported_shell_version_mutation(
+                        tok,
+                        &["pkgver", "_dkms_ver", "pkgrel"],
+                        "kernel PKGBUILD",
+                    )?;
                     if let Some(rest) = tok.strip_prefix("pkgver=") {
                         let _ = parse_shell_value_strict(rest)?;
                         per_line_edits.push((
@@ -6200,5 +6243,106 @@ mod tests {
         assert!(find_safe_bash_insert_idx(&eof_lines, 0).is_err());
         let eof_pipe = vec!["pkgver=1.0.0; echo hi |".to_string()];
         assert!(find_safe_bash_insert_idx(&eof_pipe, 0).is_err());
+    }
+
+    #[test]
+    fn r17_r10_01_reject_unsupported_shell_version_mutations() {
+        let cases: &[(ManifestKind, &str, &str)] = &[
+            // PKGBUILD: pkgver, _distver, pkgrel with `+=` and `[0]=`
+            (
+                ManifestKind::Pkgbuild,
+                "PKGBUILD pkgver+=",
+                "pkgver=1.2.0\npkgver+=.1\npkgrel=1\n",
+            ),
+            (
+                ManifestKind::Pkgbuild,
+                "PKGBUILD pkgver[0]=",
+                "pkgver=1.2.0\npkgver[0]=1.2.1\npkgrel=1\n",
+            ),
+            (
+                ManifestKind::Pkgbuild,
+                "PKGBUILD _distver+=",
+                "pkgver=1.2.0\n_distver=1.2.0\n_distver+=.1\npkgrel=1\n",
+            ),
+            (
+                ManifestKind::Pkgbuild,
+                "PKGBUILD _distver[0]=",
+                "pkgver=1.2.0\n_distver[0]=1.2.0\npkgrel=1\n",
+            ),
+            (
+                ManifestKind::Pkgbuild,
+                "PKGBUILD pkgrel+=",
+                "pkgver=1.2.0\npkgrel=1\npkgrel+=1\n",
+            ),
+            (
+                ManifestKind::Pkgbuild,
+                "PKGBUILD pkgrel[0]=",
+                "pkgver=1.2.0\npkgrel[0]=1\n",
+            ),
+            // dkms.conf: PACKAGE_VERSION with `+=` and `[0]=`
+            (
+                ManifestKind::DkmsConf,
+                "dkms.conf PACKAGE_VERSION+=",
+                "PACKAGE_VERSION=\"1.2.0\"\nPACKAGE_VERSION+=\".1\"\n",
+            ),
+            (
+                ManifestKind::DkmsConf,
+                "dkms.conf PACKAGE_VERSION[0]=",
+                "PACKAGE_VERSION=\"1.2.0\"\nPACKAGE_VERSION[0]=\"1.2.1\"\n",
+            ),
+            // kernel/uwcc-rs/packaging/arch/PKGBUILD: pkgver, _dkms_ver, pkgrel with `+=` and `[0]=`
+            (
+                ManifestKind::KernelPkgbuild,
+                "kernel PKGBUILD pkgver+=",
+                "pkgver=1.2.0\npkgver+=.1\npkgrel=1\n",
+            ),
+            (
+                ManifestKind::KernelPkgbuild,
+                "kernel PKGBUILD pkgver[0]=",
+                "pkgver=1.2.0\npkgver[0]=1.2.1\npkgrel=1\n",
+            ),
+            (
+                ManifestKind::KernelPkgbuild,
+                "kernel PKGBUILD _dkms_ver+=",
+                "pkgver=1.2.0\n_dkms_ver=1.2.0\n_dkms_ver+=.1\npkgrel=1\n",
+            ),
+            (
+                ManifestKind::KernelPkgbuild,
+                "kernel PKGBUILD _dkms_ver[0]=",
+                "pkgver=1.2.0\n_dkms_ver[0]=1.2.0\npkgrel=1\n",
+            ),
+            (
+                ManifestKind::KernelPkgbuild,
+                "kernel PKGBUILD pkgrel+=",
+                "pkgver=1.2.0\npkgrel=1\npkgrel+=1\n",
+            ),
+            (
+                ManifestKind::KernelPkgbuild,
+                "kernel PKGBUILD pkgrel[0]=",
+                "pkgver=1.2.0\npkgrel[0]=1\n",
+            ),
+        ];
+
+        for &(kind, label, content) in cases {
+            let parse_err = match parse_manifest_version(kind, content) {
+                Err(err) => err,
+                Ok(val) => panic!("parse_manifest_version must reject {label}, got Ok({val:?})"),
+            };
+            assert!(
+                parse_err.contains("Unsupported shell version mutation"),
+                "unexpected parse error for {label}: {parse_err}"
+            );
+
+            let rewrite_err = match rewrite_manifest_version(kind, content, "1.3.0") {
+                Err(err) => err,
+                Ok(val) => {
+                    panic!("rewrite_manifest_version must reject {label}, got Ok({val:?})")
+                }
+            };
+            assert!(
+                rewrite_err.contains("Unsupported shell version mutation"),
+                "unexpected rewrite error for {label}: {rewrite_err}"
+            );
+        }
     }
 }

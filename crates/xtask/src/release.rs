@@ -211,12 +211,38 @@ fn is_bash_comment_start_with_glued_at(
     ) && !has_odd_leading_backslashes(bytes, i - 1)
 }
 
-fn is_bash_comment_start_with_glued(bytes: &[u8], i: usize, glued_at_start: bool) -> bool {
-    is_bash_comment_start_with_glued_at(bytes, i, 0, glued_at_start, false)
+fn is_process_subst_start(bytes: &[u8], i: usize) -> bool {
+    i + 1 < bytes.len()
+        && matches!(bytes[i], b'<' | b'>')
+        && bytes[i + 1] == b'('
+        && (i == 0 || bytes[i - 1] != bytes[i])
 }
 
-fn is_bash_comment_start(bytes: &[u8], i: usize) -> bool {
-    is_bash_comment_start_with_glued(bytes, i, false)
+fn is_array_assign_open_paren(bytes: &[u8], paren_idx: usize) -> bool {
+    if paren_idx < 2 || bytes[paren_idx - 1] != b'=' {
+        return false;
+    }
+    let ident_end = if paren_idx >= 3 && bytes[paren_idx - 2] == b'+' {
+        paren_idx - 2
+    } else {
+        paren_idx - 1
+    };
+    let mut ident_start = ident_end;
+    while ident_start > 0
+        && (bytes[ident_start - 1].is_ascii_alphanumeric() || bytes[ident_start - 1] == b'_')
+    {
+        ident_start -= 1;
+    }
+    if ident_start == ident_end
+        || !(bytes[ident_start].is_ascii_alphabetic() || bytes[ident_start] == b'_')
+    {
+        return false;
+    }
+    ident_start == 0
+        || (matches!(
+            bytes[ident_start - 1],
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}'
+        ) && !has_odd_leading_backslashes(bytes, ident_start - 1))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,7 +254,12 @@ enum DqEmbedKind {
     NestedAnsiSq,
 }
 
-fn step_embed_stack(bytes: &[u8], i: usize, stack: &mut Vec<DqEmbedKind>) -> usize {
+fn step_embed_stack(
+    bytes: &[u8],
+    i: usize,
+    stack: &mut Vec<DqEmbedKind>,
+    last_closed_word_paren_end: &mut Option<usize>,
+) -> usize {
     let len = bytes.len();
     let b = bytes[i];
     match stack.last_mut() {
@@ -312,16 +343,33 @@ fn step_embed_stack(bytes: &[u8], i: usize, stack: &mut Vec<DqEmbedKind>) -> usi
                     return i + 2;
                 }
             }
+            if is_process_subst_start(bytes, i) {
+                stack.push(DqEmbedKind::CmdSubst { paren_depth: 0 });
+                return i + 2;
+            }
             match b {
                 b'\'' => stack.push(DqEmbedKind::NestedSq),
                 b'"' => stack.push(DqEmbedKind::NestedDq),
-                b'#' if is_bash_comment_start(bytes, i) => return len,
+                b'#' if is_bash_comment_start_with_glued_at(
+                    bytes,
+                    i,
+                    0,
+                    false,
+                    *last_closed_word_paren_end == Some(i),
+                ) =>
+                {
+                    return len;
+                }
+                b'(' if is_array_assign_open_paren(bytes, i) => {
+                    stack.push(DqEmbedKind::CmdSubst { paren_depth: 0 });
+                }
                 b'(' => *paren_depth += 1,
                 b')' => {
                     if *paren_depth > 0 {
                         *paren_depth -= 1;
                     } else {
                         stack.pop();
+                        *last_closed_word_paren_end = Some(i + 1);
                     }
                 }
                 _ => {}
@@ -332,9 +380,15 @@ fn step_embed_stack(bytes: &[u8], i: usize, stack: &mut Vec<DqEmbedKind>) -> usi
     }
 }
 
-fn step_in_dq(bytes: &[u8], i: usize, in_dq: &mut bool, stack: &mut Vec<DqEmbedKind>) -> usize {
+fn step_in_dq(
+    bytes: &[u8],
+    i: usize,
+    in_dq: &mut bool,
+    stack: &mut Vec<DqEmbedKind>,
+    last_closed_word_paren_end: &mut Option<usize>,
+) -> usize {
     if !stack.is_empty() {
-        return step_embed_stack(bytes, i, stack);
+        return step_embed_stack(bytes, i, stack, last_closed_word_paren_end);
     }
     let len = bytes.len();
     let b = bytes[i];
@@ -366,6 +420,7 @@ struct BashQuoteState {
     in_dq: bool,
     dq_embed_stack: Vec<DqEmbedKind>,
     param_embed_stack: Vec<DqEmbedKind>,
+    paren_stack: Vec<ParenKind>,
     last_closed_word_paren_end: Option<usize>,
 }
 
@@ -402,16 +457,16 @@ impl BashQuoteState {
                 i,
                 &mut self.in_dq,
                 &mut self.dq_embed_stack,
+                &mut self.last_closed_word_paren_end,
             ));
         }
         if !self.param_embed_stack.is_empty() {
-            let was_cmd_subst = self.param_embed_stack.len() == 1
-                && matches!(self.param_embed_stack[0], DqEmbedKind::CmdSubst { .. });
-            let next_i = step_embed_stack(bytes, i, &mut self.param_embed_stack);
-            if was_cmd_subst && self.param_embed_stack.is_empty() {
-                self.last_closed_word_paren_end = Some(next_i);
-            }
-            return Some(next_i);
+            return Some(step_embed_stack(
+                bytes,
+                i,
+                &mut self.param_embed_stack,
+                &mut self.last_closed_word_paren_end,
+            ));
         }
         if b == b'\\' && i + 1 < len {
             return Some(i + 2);
@@ -432,6 +487,11 @@ impl BashQuoteState {
                 return Some(i + 2);
             }
         }
+        if is_process_subst_start(bytes, i) {
+            self.param_embed_stack
+                .push(DqEmbedKind::CmdSubst { paren_depth: 0 });
+            return Some(i + 2);
+        }
         match b {
             b'\'' => {
                 self.in_sq = true;
@@ -440,6 +500,21 @@ impl BashQuoteState {
             b'"' => {
                 self.in_dq = true;
                 Some(i + 1)
+            }
+            b'(' => {
+                let kind = if is_array_assign_open_paren(bytes, i) {
+                    ParenKind::CmdSubst
+                } else {
+                    ParenKind::Subshell
+                };
+                self.paren_stack.push(kind);
+                None
+            }
+            b')' => {
+                if self.paren_stack.pop() == Some(ParenKind::CmdSubst) {
+                    self.last_closed_word_paren_end = Some(i + 1);
+                }
+                None
             }
             _ => None,
         }
@@ -1151,6 +1226,7 @@ impl BashLineTracker {
         let bytes = line.as_bytes();
         let len = bytes.len();
         let mut i = 0usize;
+        let mut last_closed_word_paren_end: Option<usize> = None;
         while i < len {
             let b = bytes[i];
             if self.in_sq {
@@ -1174,7 +1250,13 @@ impl BashLineTracker {
                 continue;
             }
             if self.in_dq {
-                i = step_in_dq(bytes, i, &mut self.in_dq, &mut self.dq_embed_stack);
+                i = step_in_dq(
+                    bytes,
+                    i,
+                    &mut self.in_dq,
+                    &mut self.dq_embed_stack,
+                    &mut last_closed_word_paren_end,
+                );
                 if !self.in_dq {
                     return Some(i);
                 }
@@ -1239,11 +1321,22 @@ impl BashLineTracker {
                 continue;
             }
             if self.in_dq {
-                i = step_in_dq(bytes, i, &mut self.in_dq, &mut self.dq_embed_stack);
+                i = step_in_dq(
+                    bytes,
+                    i,
+                    &mut self.in_dq,
+                    &mut self.dq_embed_stack,
+                    &mut last_closed_word_paren_end,
+                );
                 continue;
             }
             if !self.param_embed_stack.is_empty() {
-                i = step_embed_stack(bytes, i, &mut self.param_embed_stack);
+                i = step_embed_stack(
+                    bytes,
+                    i,
+                    &mut self.param_embed_stack,
+                    &mut last_closed_word_paren_end,
+                );
                 if stop_at_top_level && self.is_at_top_level_expr() {
                     return Some(i);
                 }
@@ -1330,8 +1423,11 @@ impl BashLineTracker {
                 }
                 continue;
             }
-            // Command substitution `$( ... )` (distinct from subshell `(...)`)
-            if b == b'$' && i + 1 < len && bytes[i + 1] == b'(' {
+            // Command substitution `$( ... )` or process substitution `<( ... )` / `>( ... )`
+            // (distinct from subshell `(...)`)
+            if (b == b'$' && i + 1 < len && bytes[i + 1] == b'(')
+                || is_process_subst_start(bytes, i)
+            {
                 self.paren_stack.push(ParenKind::CmdSubst);
                 i += 2;
                 continue;
@@ -1356,7 +1452,12 @@ impl BashLineTracker {
                     break;
                 }
                 b'(' => {
-                    self.paren_stack.push(ParenKind::Subshell);
+                    let kind = if is_array_assign_open_paren(bytes, i) {
+                        ParenKind::CmdSubst
+                    } else {
+                        ParenKind::Subshell
+                    };
+                    self.paren_stack.push(kind);
                     i += 1;
                 }
                 b')' => {
@@ -1441,7 +1542,7 @@ impl BashLineTracker {
                             prior_in_cmd,
                             prior_builtin,
                             prior_has_assign_prefix,
-                            tail_start == expr_end && closed_word_paren,
+                            tail_start > expr_end || closed_word_paren,
                         );
                         if !self.in_func {
                             if let Some((offset, same_stmt)) = top_level_tail_offset_after(
@@ -1472,7 +1573,7 @@ impl BashLineTracker {
                         prior_in_cmd,
                         prior_builtin,
                         prior_has_assign_prefix,
-                        false,
+                        tail_start > tail_offset,
                     );
                     if !self.in_func {
                         if let Some((offset, same_stmt)) =
@@ -1509,7 +1610,7 @@ impl BashLineTracker {
                     prior_in_cmd,
                     prior_builtin,
                     prior_has_assign_prefix,
-                    tail_start == expr_end && closed_word_paren,
+                    tail_start > expr_end || closed_word_paren,
                 );
                 if !self.in_func {
                     if let Some((offset, same_stmt)) =
@@ -1697,6 +1798,7 @@ impl ParenScanState {
         let len = bytes.len();
         let var_bytes = var.map(str::as_bytes);
         let mut found_var = false;
+        let mut last_closed_word_paren_end: Option<usize> = None;
         let mut i = 0;
         while i < len {
             let b = bytes[i];
@@ -1730,7 +1832,13 @@ impl ParenScanState {
                         found_var = true;
                     }
                 }
-                i = step_in_dq(bytes, i, &mut self.in_dq, &mut self.dq_embed_stack);
+                i = step_in_dq(
+                    bytes,
+                    i,
+                    &mut self.in_dq,
+                    &mut self.dq_embed_stack,
+                    &mut last_closed_word_paren_end,
+                );
                 continue;
             }
             if !self.param_embed_stack.is_empty() {
@@ -1745,7 +1853,12 @@ impl ParenScanState {
                         found_var = true;
                     }
                 }
-                i = step_embed_stack(bytes, i, &mut self.param_embed_stack);
+                i = step_embed_stack(
+                    bytes,
+                    i,
+                    &mut self.param_embed_stack,
+                    &mut last_closed_word_paren_end,
+                );
                 continue;
             }
             if b == b'\\' && i + 1 < len {
@@ -1768,10 +1881,25 @@ impl ParenScanState {
                 i += 2;
                 continue;
             }
+            if (b == b'$' && bytes.get(i + 1) == Some(&b'(')) || is_process_subst_start(bytes, i) {
+                self.param_embed_stack
+                    .push(DqEmbedKind::CmdSubst { paren_depth: 0 });
+                i += 2;
+                continue;
+            }
             match b {
                 b'\'' => self.in_sq = true,
                 b'"' => self.in_dq = true,
-                b'#' if is_bash_comment_start(bytes, i) => break,
+                b'#' if is_bash_comment_start_with_glued_at(
+                    bytes,
+                    i,
+                    0,
+                    false,
+                    last_closed_word_paren_end == Some(i),
+                ) =>
+                {
+                    break;
+                }
                 b'(' => self.paren_depth += 1,
                 b')' => {
                     if self.paren_depth == 0 {
@@ -5244,6 +5372,126 @@ sha256sums=(
         assert!(
             found.iter().any(|t| t == "epoch=3"),
             "bar=$((1))\\ + #baz; epoch=3 must discover epoch=3: {found:?}"
+        );
+    }
+
+    #[test]
+    fn r17_r4_01_nested_cmd_subst_close_glues_hash_inside_outer_cmd_subst() {
+        // Double-quoted nested command substitution: `foo="$(echo $(echo b)#c)"` must not treat
+        // `#c)"` as a comment that swallows the closing `)"` and hides subsequent `_release_sha256=`.
+        let dq_nested = concat!(
+            "foo=\"$(echo $(echo b)#c)\"\n",
+            "_release_sha256='1111111111111111111111111111111111111111111111111111111111111111'\n",
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"$_release_sha256\")\n",
+        );
+        let err1 = rewrite_pkgbuild_sha256(dq_nested, SAMPLE_HASH_A)
+            .expect_err("foo=\"$(echo $(echo b)#c)\" + duplicate _release_sha256= must error");
+        assert!(
+            err1.contains("Found 2 _release_sha256="),
+            "unexpected Pass 1 nested CmdSubst error: {err1}"
+        );
+
+        // Unquoted nested command substitution: `foo=$(echo $(echo b)#c); sha256sums=('SECOND')`
+        // must close both `$(...)` levels and detect the duplicate `sha256sums=`.
+        let unquoted_nested = concat!(
+            "sha256sums=('FIRST')\n",
+            "foo=$(echo $(echo b)#c); sha256sums=('SECOND')\n",
+        );
+        let err2 = rewrite_pkgbuild_sha256(unquoted_nested, SAMPLE_HASH_A)
+            .expect_err("foo=$(echo $(echo b)#c); sha256sums=('SECOND') must detect duplicate");
+        assert!(
+            err2.contains("Found 2 non-empty sha256sums="),
+            "unexpected Pass 2 nested CmdSubst error: {err2}"
+        );
+    }
+
+    #[test]
+    fn r17_r4_02_multiline_tail_attached_cmd_subst_glues_next_line_hash() {
+        // Multiline double quote closed with attached `$(echo c)\` before `#baz; _release_sha256=`.
+        let dq_tail_cmd = concat!(
+            "foo=\"a\n",
+            "b\"$(echo c)\\\n",
+            "#baz; _release_sha256='1111111111111111111111111111111111111111111111111111111111111111'\n",
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"$_release_sha256\")\n",
+        );
+        let err1 = rewrite_pkgbuild_sha256(dq_tail_cmd, SAMPLE_HASH_A).expect_err(
+            "multiline dq + $(echo c)\\ + #baz; _release_sha256= must detect duplicate",
+        );
+        assert!(
+            err1.contains("Found 2 _release_sha256="),
+            "unexpected Pass 1 multiline dq tail error: {err1}"
+        );
+
+        // Multiline `$(...)` closed with attached `x$(echo b)\` before `#baz; sha256sums=('SECOND')`.
+        let cmd_tail_cmd = concat!(
+            "sha256sums=('FIRST')\n",
+            "foo=$(echo a\n",
+            ")x$(echo b)\\\n",
+            "#baz; sha256sums=('SECOND')\n",
+        );
+        let err2 = rewrite_pkgbuild_sha256(cmd_tail_cmd, SAMPLE_HASH_A).expect_err(
+            "multiline $(...) + )x$(echo b)\\ + #baz; sha256sums= must detect duplicate",
+        );
+        assert!(
+            err2.contains("Found 2 non-empty sha256sums="),
+            "unexpected Pass 2 multiline cmd tail error: {err2}"
+        );
+    }
+
+    #[test]
+    fn r17_r4_03_cmd_subst_close_glues_hash_inside_sha256sums_array() {
+        // Single-line `sha256sums=($(echo a)#bar "$_release_sha256")` must not treat `#bar` as a
+        // comment so `$_release_sha256` and the closing `)` are recognized.
+        let single_line = concat!(
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=($(echo a)#bar \"$_release_sha256\")\n",
+        );
+        let out_single = rewrite_pkgbuild_sha256(single_line, SAMPLE_HASH_B)
+            .expect("single-line sha256sums=($(echo a)#bar \"$_release_sha256\") must succeed");
+        assert!(out_single.contains(&format!("_release_sha256='{SAMPLE_HASH_B}'\n")));
+
+        // Multi-line `sha256sums=(\n  $(echo a)#bar "$_release_sha256"\n)` must also recognize
+        // `$_release_sha256`.
+        let multi_line = concat!(
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\n",
+            "  $(echo a)#bar \"$_release_sha256\"\n",
+            ")\n",
+        );
+        let out_multi = rewrite_pkgbuild_sha256(multi_line, SAMPLE_HASH_B).expect(
+            "multi-line sha256sums=(\n  $(echo a)#bar \"$_release_sha256\"\n) must succeed",
+        );
+        assert!(out_multi.contains(&format!("_release_sha256='{SAMPLE_HASH_B}'\n")));
+    }
+
+    #[test]
+    fn r17_r4_04_process_subst_and_array_assign_close_glue_hash() {
+        // Process substitution: `true <(echo a)#bar; sha256sums=('SECOND')` glues `#bar` onto
+        // `<(...)` so `; sha256sums=('SECOND')` is detected as a duplicate.
+        let proc_subst = concat!(
+            "sha256sums=('FIRST')\n",
+            "true <(echo a)#bar; sha256sums=('SECOND')\n",
+        );
+        let err1 = rewrite_pkgbuild_sha256(proc_subst, SAMPLE_HASH_A)
+            .expect_err("true <(echo a)#bar; sha256sums=('SECOND') must detect duplicate");
+        assert!(
+            err1.contains("Found 2 non-empty sha256sums="),
+            "unexpected process-subst error: {err1}"
+        );
+
+        // Array assignment: `foo=(a b)#bar; sha256sums=('SECOND')` glues `#bar` onto `foo=(a b)`
+        // so `; sha256sums=('SECOND')` is detected as a duplicate.
+        let array_assign = concat!(
+            "sha256sums=('FIRST')\n",
+            "foo=(a b)#bar; sha256sums=('SECOND')\n",
+        );
+        let err2 = rewrite_pkgbuild_sha256(array_assign, SAMPLE_HASH_A)
+            .expect_err("foo=(a b)#bar; sha256sums=('SECOND') must detect duplicate");
+        assert!(
+            err2.contains("Found 2 non-empty sha256sums="),
+            "unexpected array-assign error: {err2}"
         );
     }
 }

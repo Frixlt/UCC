@@ -2830,36 +2830,20 @@ fn assert_text_has_no_secrets(text: &str) {
 
 fn detect_yaml_block_scalar_start(no_comment_line: &str) -> Option<usize> {
     let mut cur = no_comment_line.trim_start_matches([' ', '\t']);
-    let mut last_dash_col: Option<usize> = None;
-    while is_yaml_compact_seq_start(cur) {
-        last_dash_col = Some(no_comment_line.len() - cur.len());
+    let mut last_indicator_col: Option<usize> = None;
+    loop {
+        let is_indicator = matches!(cur.as_bytes().first(), Some(b'-' | b'?' | b':'))
+            && (cur.len() == 1 || cur.as_bytes()[1].is_ascii_whitespace());
+        if !is_indicator {
+            break;
+        }
+        last_indicator_col = Some(no_comment_line.len() - cur.len());
         cur = cur[1..].trim_start_matches([' ', '\t']);
     }
     let body_col = no_comment_line.len() - cur.len();
     let body = cur.trim_end();
     if is_yaml_block_scalar_header(strip_yaml_anchor(body)) {
-        return Some(last_dash_col.unwrap_or(body_col));
-    }
-    if let Some(after_colon) = body
-        .strip_prefix(':')
-        .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
-    {
-        if is_yaml_block_scalar_header(strip_yaml_anchor(after_colon)) {
-            return Some(last_dash_col.unwrap_or(body_col));
-        }
-    }
-    if let Some(q_rest) = body
-        .strip_prefix('?')
-        .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_whitespace())
-    {
-        if is_yaml_block_scalar_header(strip_yaml_anchor(q_rest)) {
-            return Some(last_dash_col.unwrap_or(body_col));
-        }
-        if let Some((_, val)) = yaml_key_value_split(q_rest) {
-            if is_yaml_block_scalar_header(strip_yaml_anchor(val)) {
-                return Some(last_dash_col.unwrap_or(body_col));
-            }
-        }
+        return Some(last_indicator_col.unwrap_or(body_col));
     }
     if let Some((_, val)) = yaml_key_value_split(body) {
         if is_yaml_block_scalar_header(strip_yaml_anchor(val)) {
@@ -7572,7 +7556,7 @@ fn r16_r9_01_assert_job_has_no_secrets_detects_explicit_key_block_scalars() {
         ),
         (
             "sequence explicit key block scalar `- ? |` with `# ${{ secrets.FOO }}`",
-            "- ? |\n  # ${{ secrets.FOO }}\n  : ok",
+            "- ? |\n    # ${{ secrets.FOO }}\n  : ok",
         ),
         (
             "explicit key chomped block scalar `? |-` with `# ${{ secrets.FOO }}`",
@@ -7588,11 +7572,51 @@ fn r16_r9_01_assert_job_has_no_secrets_detects_explicit_key_block_scalars() {
         ),
         (
             "explicit key mapping block scalar `? key: |` with `# ${{ secrets.FOO }}`",
-            "? key: |\n  # ${{ secrets.FOO }}\n: ok",
+            "? key: |\n    # ${{ secrets.FOO }}\n: ok",
         ),
     ];
 
     for (label, fixture) in fixtures {
+        let err = std::panic::catch_unwind(|| assert_job_has_no_secrets(fixture))
+            .expect_err(&format!("assert_job_has_no_secrets must reject `{label}`"));
+        let msg = panic_payload_msg(err.as_ref());
+        assert!(
+            msg.contains("must not reference secrets"),
+            "assert_job_has_no_secrets must reject `{label}`: unexpected panic message: {msg}"
+        );
+    }
+}
+
+#[test]
+fn r17_r9_01_02_compact_indicator_block_scalars() {
+    assert_job_has_no_secrets("- ? |\n    benign\n  : ok\n  # ${{ secrets.FOO }}");
+
+    let inherit_err = std::panic::catch_unwind(|| {
+        assert_job_has_no_secrets("- ? key: |\n      benign\n  : ok\n  secrets: inherit");
+    })
+    .expect_err("assert_job_has_no_secrets must reject `secrets: inherit` after `- ? key: |`");
+    let inherit_msg = panic_payload_msg(inherit_err.as_ref());
+    assert!(
+        inherit_msg.contains("secrets: inherit"),
+        "assert_job_has_no_secrets must reject `- ? key: |` followed by `secrets: inherit`: unexpected panic message: {inherit_msg}"
+    );
+
+    let secret_fixtures = [
+        (
+            "explicit value mapping block scalar `: key: |` with `# ${{ secrets.FOO }}`",
+            "? foo\n: key: |\n    # ${{ secrets.FOO }}",
+        ),
+        (
+            "explicit value compact sequence block scalar `: - |` with `# ${{ secrets.FOO }}`",
+            "? foo\n: - |\n    # ${{ secrets.FOO }}",
+        ),
+        (
+            "explicit key compact sequence block scalar `? - |` with `# ${{ secrets.FOO }}`",
+            "? - |\n    # ${{ secrets.FOO }}\n: ok",
+        ),
+    ];
+
+    for (label, fixture) in secret_fixtures {
         let err = std::panic::catch_unwind(|| assert_job_has_no_secrets(fixture))
             .expect_err(&format!("assert_job_has_no_secrets must reject `{label}`"));
         let msg = panic_payload_msg(err.as_ref());
