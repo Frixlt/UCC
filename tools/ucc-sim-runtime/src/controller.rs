@@ -329,13 +329,21 @@ impl ProfileTxController {
             }
         }
 
+        let mut was_absent: Vec<bool> = Vec::with_capacity(steps.len());
         let mut entries: Vec<JournalEntry> = steps
             .iter()
             .map(|step| {
-                let (baseline_value, expected_resource_rev) = ports
-                    .read_resource(&step.resource)
-                    .map(|s| (s.value.clone(), s.rev))
-                    .unwrap_or((ResourceValue::Int(0), 0));
+                let (baseline_value, expected_resource_rev) =
+                    match ports.read_resource(&step.resource) {
+                        Some(s) => {
+                            was_absent.push(false);
+                            (s.value.clone(), s.rev)
+                        }
+                        None => {
+                            was_absent.push(true);
+                            (ResourceValue::Int(0), 0)
+                        }
+                    };
                 JournalEntry {
                     op_id: 0,
                     resource: step.resource.clone(),
@@ -422,6 +430,23 @@ impl ProfileTxController {
                     self.state
                         .desired_state
                         .insert(entry.resource.clone(), entry.target_value.clone());
+                }
+                if entry.resource == ResourceKey::FanMode {
+                    self.state.thermal_state = if self.state.health == ControllerHealth::Poisoned {
+                        ThermalSafetyState::Unknown
+                    } else if ports.hardware.deadman_tripped {
+                        ThermalSafetyState::FailsafeVerified
+                    } else {
+                        match &entry.target_value {
+                            ResourceValue::Text(mode) if mode == "auto" => {
+                                ThermalSafetyState::AutoVerified
+                            }
+                            ResourceValue::Text(mode) if mode == "manual" => {
+                                ThermalSafetyState::ManualArmed
+                            }
+                            _ => ThermalSafetyState::Unknown,
+                        }
+                    };
                 }
                 self.state.drifted_resources.remove(&entry.resource);
             }
@@ -524,12 +549,13 @@ impl ProfileTxController {
             }
             entry.state = WriteState::CompensationPending;
 
-            let cas = ports.compare_and_compensate(
+            let cas = ports.compare_and_compensate_with_absence(
                 tx_id,
                 &entry.resource,
                 entry.expected_resource_rev,
                 &entry.target_value,
                 &entry.baseline_value,
+                was_absent[idx],
                 clock,
                 faults,
             );
@@ -785,7 +811,11 @@ impl ProfileTxController {
         }
 
         self.state.drifted_resources.clear();
-        self.state.thermal_state = ThermalSafetyState::AutoVerified;
+        self.state.thermal_state = if ports.hardware.deadman_tripped {
+            ThermalSafetyState::FailsafeVerified
+        } else {
+            ThermalSafetyState::AutoVerified
+        };
         self.state.health = ControllerHealth::Healthy;
         self.state.health
     }
@@ -805,6 +835,17 @@ impl FanSafetyController {
         controller: &mut ProfileTxController,
         ports: &mut SimExecutionPorts,
     ) -> SleepPrepareReport {
+        if matches!(
+            ports.execution.lifecycle,
+            LifecycleState::ShuttingDown | LifecycleState::Stopped
+        ) {
+            return SleepPrepareReport {
+                cancelled_not_started: 0,
+                unresolved_in_flight: 0,
+                lifecycle: ports.execution.lifecycle,
+                ownership: ports.execution.ownership,
+            };
+        }
         ports.execution.lifecycle = LifecycleState::Suspending;
         let gen = ports.current_generation();
         ports.execution.ownership = OwnershipState::Revoking(gen);
@@ -881,12 +922,21 @@ impl FanSafetyController {
             (ResourceKey::Pwup, ResourceValue::Bool(false)),
             (ResourceKey::ModeEnable, ResourceValue::Bool(false)),
         ] {
-            if let Some(slot) = ports.hardware.resources.get_mut(&key) {
-                slot.value = safe_val.clone();
-                slot.rev = slot.rev.saturating_add(1);
-                slot.last_origin = WriteOrigin::SafeReset;
-                slot.thermal_override_active = false;
-            }
+            let slot = ports
+                .hardware
+                .resources
+                .entry(key.clone())
+                .or_insert_with(|| crate::ports::ResourceSlot {
+                    value: safe_val.clone(),
+                    rev: 0,
+                    last_origin: WriteOrigin::SafeReset,
+                    cas_supported: true,
+                    thermal_override_active: false,
+                });
+            slot.value = safe_val.clone();
+            slot.rev = slot.rev.saturating_add(1);
+            slot.last_origin = WriteOrigin::SafeReset;
+            slot.thermal_override_active = false;
             controller.state.desired_state.insert(key, safe_val);
         }
         for (key, slot) in &mut ports.hardware.resources {
@@ -896,6 +946,8 @@ impl FanSafetyController {
         }
         controller.state.thermal_state = if controller.state.health == ControllerHealth::Poisoned {
             ThermalSafetyState::Unknown
+        } else if ports.hardware.deadman_tripped {
+            ThermalSafetyState::FailsafeVerified
         } else {
             ThermalSafetyState::AutoVerified
         };
@@ -924,6 +976,20 @@ impl FanSafetyController {
         clock: &SimClock,
     ) -> ResumeReconcileReport {
         let old_gen = ports.current_generation();
+        if !matches!(
+            ports.execution.lifecycle,
+            LifecycleState::Suspended | LifecycleState::Resuming
+        ) || old_gen == 0
+        {
+            return ResumeReconcileReport {
+                expired_boot_leases: 0,
+                readback_resources: 0,
+                new_generation: old_gen,
+                lifecycle: ports.execution.lifecycle,
+                ownership: ports.execution.ownership,
+                thermal_state: controller.state.thermal_state,
+            };
+        }
         ports.execution.lifecycle = LifecycleState::Resuming;
         ports.execution.ownership = OwnershipState::Fenced(old_gen);
 

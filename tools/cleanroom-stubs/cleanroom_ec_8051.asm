@@ -7,7 +7,6 @@ ORG 0x0000
     LJMP MAIN
 
 MAIN:
-    CLR A
     MOV DPTR, #0x0421
     MOV A, #0x40
     MOVX @DPTR, A

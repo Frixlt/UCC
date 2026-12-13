@@ -176,6 +176,8 @@ pub enum DispatchReject {
     Resuming,
     #[error("runtime is shutting down")]
     RuntimeShuttingDown,
+    #[error("dead-man failsafe tripped; unsafe fan/power mutation blocked")]
+    DeadmanFailsafe,
 }
 
 /// Receipt returned on successful `CommandPort::dispatch`.
@@ -519,6 +521,10 @@ impl SimExecutionPorts {
             }
         }
 
+        if self.is_blocked_by_deadman(&cmd.resource, &cmd.target_value) {
+            return Err(DispatchReject::DeadmanFailsafe);
+        }
+
         if self.execution.pending_ops.len() >= self.execution.max_in_flight {
             return Err(DispatchReject::Backpressure {
                 lane: cmd.lane,
@@ -615,6 +621,29 @@ impl SimExecutionPorts {
                         "stale or fenced owner generation (op={}, current={:?})",
                         op.owner_generation, self.execution.ownership
                     ),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
+        if self.is_blocked_by_deadman(&op.command.resource, &op.command.target_value) {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: "dead-man failsafe tripped; unsafe fan/power mutation blocked"
+                        .to_owned(),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
+        if matches!(op.command.origin, WriteOrigin::Normal(_))
+            && self
+                .hardware
+                .resources
+                .get(&op.command.resource)
+                .is_some_and(|slot| slot.thermal_override_active)
+        {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: "resource locked by active EC thermal override".to_owned(),
                 },
                 PersistOutcome::NotApplied,
             );
@@ -933,6 +962,26 @@ impl SimExecutionPorts {
     /// - If `live == baseline_value` → `AlreadyBaseline`.
     /// - If `live == target_value` → swaps to `baseline_value` with `WriteOrigin::Compensation(tx_id)`.
     /// - Otherwise (`live != target && live != baseline`) → `Conflict { observed }` with 0 writes!
+    pub(crate) fn is_blocked_by_deadman(
+        &self,
+        resource: &ResourceKey,
+        target_value: &ResourceValue,
+    ) -> bool {
+        if !self.hardware.deadman_tripped {
+            return false;
+        }
+        match resource {
+            ResourceKey::FanDuty(_) => true,
+            ResourceKey::FanMode => {
+                !matches!(target_value, ResourceValue::Text(mode) if mode == "auto")
+            }
+            ResourceKey::Pwup | ResourceKey::ModeEnable => {
+                !matches!(target_value, ResourceValue::Bool(false))
+            }
+            _ => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn compare_and_compensate(
         &mut self,
@@ -944,6 +993,60 @@ impl SimExecutionPorts {
         clock: &SimClock,
         faults: &mut FaultEngine,
     ) -> CasOutcome {
+        self.compare_and_compensate_inner(
+            tx_id,
+            resource,
+            expected_resource_rev,
+            target_value,
+            baseline_value,
+            false,
+            clock,
+            faults,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compare_and_compensate_with_absence(
+        &mut self,
+        tx_id: u64,
+        resource: &ResourceKey,
+        expected_resource_rev: u64,
+        target_value: &ResourceValue,
+        baseline_value: &ResourceValue,
+        was_absent: bool,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> CasOutcome {
+        self.compare_and_compensate_inner(
+            tx_id,
+            resource,
+            expected_resource_rev,
+            target_value,
+            baseline_value,
+            was_absent,
+            clock,
+            faults,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_and_compensate_inner(
+        &mut self,
+        tx_id: u64,
+        resource: &ResourceKey,
+        expected_resource_rev: u64,
+        target_value: &ResourceValue,
+        baseline_value: &ResourceValue,
+        was_absent: bool,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> CasOutcome {
+        if !was_absent && self.is_blocked_by_deadman(resource, baseline_value) {
+            return CasOutcome::Failed {
+                reason: "dead-man failsafe tripped; unsafe compensation write blocked".to_owned(),
+                unknown: false,
+            };
+        }
         let t_ns = clock.awake_now().as_nanos();
         let res_label = resource.canonical_label();
 
@@ -980,6 +1083,9 @@ impl SimExecutionPorts {
         }
 
         let Some(slot) = self.hardware.resources.get(resource) else {
+            if was_absent {
+                return CasOutcome::AlreadyBaseline;
+            }
             return CasOutcome::Failed {
                 reason: "resource not found".to_owned(),
                 unknown: false,
@@ -1016,7 +1122,7 @@ impl SimExecutionPorts {
             };
         }
 
-        if slot.value == *baseline_value {
+        if !was_absent && slot.value == *baseline_value {
             return CasOutcome::AlreadyBaseline;
         }
 
@@ -1058,7 +1164,10 @@ impl SimExecutionPorts {
             };
         }
 
-        let new_rev = {
+        let new_rev = if was_absent {
+            self.hardware.resources.remove(resource);
+            0
+        } else {
             let entry = self
                 .hardware
                 .resources
@@ -1108,6 +1217,9 @@ impl SimExecutionPorts {
     /// returns a deterministic safe auto-cooling curve driven by `cpu_temp_c` so restoring
     /// auto mode causally restores cooling even if `FanDuty(0)` was previously `0`.
     pub fn current_fan_duty_pct(&self) -> u8 {
+        if self.hardware.deadman_tripped {
+            return 100;
+        }
         if let Some(mode_slot) = self.hardware.resources.get(&ResourceKey::FanMode) {
             if matches!(&mode_slot.value, ResourceValue::Text(mode) if mode == "auto") {
                 let t = self.hardware.cpu_temp_c;

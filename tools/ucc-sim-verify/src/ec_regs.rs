@@ -184,12 +184,13 @@ pub const fn validate_ctgp_only_0743(old: u8, new: u8) -> Result<u8, EcValidatio
     Ok(new)
 }
 
-/// Validates a `0x0743` write for general cTGP/DB register semantics.
-pub const fn validate_ctgp_db_0743(value: u8) -> Result<u8, EcValidationError> {
-    if (value & !mask::CTGP_DB_VALID_BITS) != 0 {
-        return Err(EcValidationError::InvalidCtgpDb0743(value));
+/// Validates a `0x0743` write for general cTGP/DB register semantics:
+/// upper reserved bits `BITS(7:3)` must be preserved unchanged from `old` to `new`.
+pub const fn validate_ctgp_db_0743(old: u8, new: u8) -> Result<u8, EcValidationError> {
+    if ((old ^ new) & !mask::CTGP_DB_VALID_BITS) != 0 {
+        return Err(EcValidationError::InvalidCtgpDb0743(new));
     }
-    Ok(value)
+    Ok(new)
 }
 
 /// Validates `PWBT` (Base TGP) in `1/8 W` units (`0..=2400`).
@@ -216,5 +217,24 @@ pub const fn validate_pwup(index: u8) -> Result<u8, EcValidationError> {
         Ok(index)
     } else {
         Err(EcValidationError::PwupOutOfRange(index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_ctgp_db_0743_preserves_upper_bits_and_rejects_clobber() {
+        assert_eq!(validate_ctgp_db_0743(0xA0, 0xA7), Ok(0xA7));
+        assert_eq!(validate_ctgp_db_0743(0xF8, 0xFB), Ok(0xFB));
+        assert_eq!(
+            validate_ctgp_db_0743(0xA0, 0x20),
+            Err(EcValidationError::InvalidCtgpDb0743(0x20))
+        );
+        assert_eq!(
+            validate_ctgp_db_0743(0x00, 0x08),
+            Err(EcValidationError::InvalidCtgpDb0743(0x08))
+        );
     }
 }

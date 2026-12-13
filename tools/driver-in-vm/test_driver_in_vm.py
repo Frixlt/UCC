@@ -1207,5 +1207,138 @@ class CausalVmRestoreTests(unittest.TestCase):
             self.assertEqual(list(pathlib.Path(td).iterdir()), [])
 
 
+    def test_resolve_qemu_empty_explicit_fails_closed_and_share_decoupled(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "must not be empty"):
+            RUNNER.resolve_qemu("")
+        with tempfile.TemporaryDirectory() as td:
+            prefix = pathlib.Path(td) / "bundled_qemu"
+            bin_dir = prefix / "bin"
+            share_dir = prefix / "share" / "qemu"
+            bin_dir.mkdir(parents=True)
+            share_dir.mkdir(parents=True)
+            fake_qemu = bin_dir / "qemu-system-x86_64"
+            fake_qemu.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_qemu.chmod(0o755)
+            # No lib/ directory exists, yet share/qemu must still be wired via -L.
+            cand, _env, extra = RUNNER.resolve_qemu(str(fake_qemu))
+            self.assertEqual(cand, fake_qemu)
+            self.assertEqual(extra, ["-L", str(share_dir)])
+            with unittest.mock.patch.dict(os.environ, {"QEMU_BIN": str(fake_qemu)}, clear=False):
+                cand2, _env2, extra2 = RUNNER.resolve_qemu(None)
+                self.assertEqual(cand2, fake_qemu)
+                self.assertEqual(extra2, ["-L", str(share_dir)])
+
+    def test_discover_elf_deps_uses_c_locale_and_strips_ld_vars(self) -> None:
+        import subprocess
+        captured_env: dict[str, str] = {}
+
+        def _fake_run(cmd, *, capture_output, text, timeout, env=None):
+            nonlocal captured_env
+            captured_env = dict(env or {})
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="\tnot a dynamic executable\n", stderr=""
+            )
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {
+                "LC_ALL": "fr_FR.UTF-8",
+                "LANG": "de_DE.UTF-8",
+                "LD_PRELOAD": "/tmp/evil.so",
+                "LD_LIBRARY_PATH": "/tmp/evil_lib",
+                "LD_AUDIT": "/tmp/audit.so",
+            },
+            clear=False,
+        ), unittest.mock.patch.object(RUNNER.subprocess, "run", side_effect=_fake_run):
+            deps = RUNNER.discover_elf_deps(pathlib.Path("/bin/true"))
+        self.assertEqual(deps, [])
+        self.assertEqual(captured_env.get("LC_ALL"), "C")
+        self.assertEqual(captured_env.get("LANG"), "C")
+        self.assertNotIn("LD_PRELOAD", captured_env)
+        self.assertNotIn("LD_LIBRARY_PATH", captured_env)
+        self.assertNotIn("LD_AUDIT", captured_env)
+
+    def test_is_wmi_builtin_detects_modules_builtin_and_kconfig(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mod_root = pathlib.Path(td) / "6.12.0-builtin"
+            mod_root.mkdir()
+            (mod_root / "modules.builtin").write_text(
+                "kernel/drivers/platform/x86/wmi.ko\n", encoding="utf-8"
+            )
+            self.assertTrue(RUNNER.is_wmi_builtin("6.12.0-builtin", module_roots=(mod_root,)))
+
+            mod_root2 = pathlib.Path(td) / "6.12.0-kcfg"
+            kdir2 = mod_root2 / "build"
+            kdir2.mkdir(parents=True)
+            (kdir2 / ".config").write_text("CONFIG_ACPI_WMI=y\n", encoding="utf-8")
+            self.assertTrue(
+                RUNNER.is_wmi_builtin("6.12.0-kcfg", module_roots=(mod_root2,), kdir=kdir2)
+            )
+            self.assertFalse(
+                RUNNER.is_wmi_builtin("6.12.0-none", module_roots=(pathlib.Path(td) / "missing",))
+            )
+
+    def test_build_guest_initramfs_supports_loadable_and_builtin_wmi(self) -> None:
+        for with_wmi in (True, False):
+            with tempfile.TemporaryDirectory() as td:
+                wd = pathlib.Path(td)
+                fake_bin = wd / "fake_bin"
+                fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                fake_bin.chmod(0o755)
+                uwcc_ko = wd / "uwcc_rs.ko"
+                uwcc_ko.write_bytes(b"UWCC")
+                wmi_ko = wd / "wmi.ko" if with_wmi else None
+                if wmi_ko is not None:
+                    wmi_ko.write_bytes(b"WMI")
+
+                with unittest.mock.patch.object(RUNNER, "resolve_busybox", return_value=fake_bin), \
+                     unittest.mock.patch.object(RUNNER.shutil, "which", return_value=str(fake_bin)), \
+                     unittest.mock.patch.object(RUNNER, "discover_elf_deps", return_value=[]), \
+                     unittest.mock.patch.object(RUNNER, "create_cpio_newc", side_effect=lambda _s, out: out.write_bytes(b"cpio")):
+                    out = RUNNER.build_guest_initramfs(wd, uwcc_ko, wmi_ko, fake_bin)
+                self.assertTrue(out.is_file())
+                init_text = (wd / "initramfs_root" / "init").read_text(encoding="utf-8")
+                if with_wmi:
+                    self.assertTrue((wd / "initramfs_root" / "lib" / "modules" / "wmi.ko").is_file())
+                    self.assertIn("insmod /lib/modules/wmi.ko", init_text)
+                else:
+                    self.assertFalse((wd / "initramfs_root" / "lib" / "modules" / "wmi.ko").exists())
+                    self.assertIn("[ -d /sys/bus/wmi ]", init_text)
+
+    def test_check_dmesg_and_serial_tail_searches_end_marker_after_begin(self) -> None:
+        serial_ok = (
+            "===UWCC_DRIVER_VM_DMESG_END=== stray before begin\n"
+            "===UWCC_DRIVER_VM_DMESG_BEGIN===\n"
+            "clean kernel log\n"
+            "===UWCC_DRIVER_VM_DMESG_END===\n"
+            "clean shutdown\n"
+        )
+        self.assertIn("clean kernel log", RUNNER.check_dmesg_and_serial_tail(serial_ok))
+        serial_bad_tail = (
+            "===UWCC_DRIVER_VM_DMESG_END=== stray\n"
+            "===UWCC_DRIVER_VM_DMESG_BEGIN===\n"
+            "clean kernel log\n"
+            "===UWCC_DRIVER_VM_DMESG_END===\n"
+            "Kernel panic - not syncing\n"
+        )
+        with self.assertRaisesRegex(RuntimeError, "serial tail"):
+            RUNNER.check_dmesg_and_serial_tail(serial_bad_tail)
+
+    def test_parse_guest_report_rejects_malformed_duplicates_and_extra_failures(self) -> None:
+        import json
+        with self.assertRaisesRegex(RuntimeError, "JSON object"):
+            RUNNER.parse_guest_report("[]")
+        with self.assertRaisesRegex(RuntimeError, "not an object"):
+            RUNNER.parse_guest_report(json.dumps({"all_passed": True, "tests": ["bad"]}))
+        valid_tests = [{"name": n, "passed": True} for n in RUNNER.EXPECTED_GUEST_TESTS]
+        parsed = RUNNER.parse_guest_report(json.dumps({"all_passed": True, "tests": valid_tests}))
+        self.assertTrue(parsed["all_passed"])
+        dup_tests = valid_tests + [{"name": RUNNER.EXPECTED_GUEST_TESTS[0], "passed": True}]
+        with self.assertRaisesRegex(RuntimeError, "duplicate test name"):
+            RUNNER.parse_guest_report(json.dumps({"all_passed": True, "tests": dup_tests}))
+        extra_fail = valid_tests + [{"name": "unexpected_extra_test", "passed": False}]
+        with self.assertRaisesRegex(RuntimeError, "guest test failed"):
+            RUNNER.parse_guest_report(json.dumps({"all_passed": True, "tests": extra_fail}))
+
 if __name__ == "__main__":
     unittest.main()

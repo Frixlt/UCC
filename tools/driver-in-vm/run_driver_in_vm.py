@@ -120,7 +120,9 @@ def sha256_file(path: pathlib.Path) -> str:
 def resolve_qemu(explicit: str | None) -> tuple[pathlib.Path, dict[str, str], list[str]]:
     env = os.environ.copy()
     candidates: list[pathlib.Path] = []
-    if explicit:
+    if explicit is not None:
+        if not explicit.strip():
+            raise RuntimeError("explicit --qemu binary path must not be empty")
         cand = pathlib.Path(explicit)
         if not (cand.is_file() and os.access(cand, os.X_OK)):
             raise RuntimeError(f"explicit --qemu binary not found or not executable: {explicit}")
@@ -145,13 +147,14 @@ def resolve_qemu(explicit: str | None) -> tuple[pathlib.Path, dict[str, str], li
             lib_dir = prefix / "lib"
             qemu_lib_dir = lib_dir / "qemu"
             share_qemu = prefix / "share" / "qemu"
-            if prefix not in (pathlib.Path("/usr"), pathlib.Path("/")) and lib_dir.is_dir():
-                ld_parts = [str(lib_dir)]
-                if qemu_lib_dir.is_dir():
-                    ld_parts.append(str(qemu_lib_dir))
-                if env.get("LD_LIBRARY_PATH"):
-                    ld_parts.append(env["LD_LIBRARY_PATH"])
-                env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
+            if prefix not in (pathlib.Path("/usr"), pathlib.Path("/")):
+                if lib_dir.is_dir():
+                    ld_parts = [str(lib_dir)]
+                    if qemu_lib_dir.is_dir():
+                        ld_parts.append(str(qemu_lib_dir))
+                    if env.get("LD_LIBRARY_PATH"):
+                        ld_parts.append(env["LD_LIBRARY_PATH"])
+                    env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
                 if share_qemu.is_dir():
                     extra_args.extend(["-L", str(share_qemu)])
             return cand, env, extra_args
@@ -170,7 +173,12 @@ def resolve_busybox() -> pathlib.Path:
 
 
 def discover_elf_deps(binary: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
-    res = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, timeout=15)
+    ldd_env = os.environ.copy()
+    for var in ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"):
+        ldd_env.pop(var, None)
+    ldd_env["LC_ALL"] = "C"
+    ldd_env["LANG"] = "C"
+    res = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, timeout=15, env=ldd_env)
     combined = f"{res.stdout}\n{res.stderr}"
     if "not a dynamic executable" in combined or "statically linked" in combined:
         return []
@@ -238,7 +246,7 @@ def create_cpio_newc(staging: pathlib.Path, out_gz: pathlib.Path) -> None:
 def build_guest_initramfs(
     workdir: pathlib.Path,
     uwcc_ko: pathlib.Path,
-    wmi_ko: pathlib.Path,
+    wmi_ko: pathlib.Path | None,
     guest_probe: pathlib.Path,
 ) -> pathlib.Path:
     rootfs = workdir / "initramfs_root"
@@ -276,7 +284,8 @@ def build_guest_initramfs(
     shutil.copy2(guest_probe, rootfs / "bin" / "guest_probe")
     (rootfs / "bin" / "guest_probe").chmod(0o755)
 
-    shutil.copy2(wmi_ko, rootfs / "lib" / "modules" / "wmi.ko")
+    if wmi_ko is not None:
+        shutil.copy2(wmi_ko, rootfs / "lib" / "modules" / "wmi.ko")
     shutil.copy2(uwcc_ko, rootfs / "lib" / "modules" / "uwcc_rs.ko")
 
     for bin_path in (guest_probe, busybox, mount_bin, kmod_bin):
@@ -287,6 +296,11 @@ def build_guest_initramfs(
                 shutil.copy2(src_lib, dst)
                 dst.chmod(0o755)
 
+    wmi_init_cmd = (
+        'insmod /lib/modules/wmi.ko || { echo "INSMOD_WMI_FAILED"; poweroff -f; }'
+        if wmi_ko is not None
+        else '[ -d /sys/bus/wmi ] || { echo "WMI_BUS_MISSING"; poweroff -f; }'
+    )
     init_script = rootfs / "init"
     init_script.write_text(
         """#!/bin/sh
@@ -296,7 +310,7 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mkdir -p /dev/pts /tmp
 
-insmod /lib/modules/wmi.ko || { echo "INSMOD_WMI_FAILED"; poweroff -f; }
+__WMI_INIT_CMD__
 insmod /lib/modules/uwcc_rs.ko || { echo "INSMOD_UWCC_FAILED"; poweroff -f; }
 
 /bin/guest_probe
@@ -321,6 +335,10 @@ fi
 echo "===UWCC_DRIVER_VM_INIT_DONE:rc=$FINAL_RC==="
 poweroff -f
 """,
+        encoding="utf-8",
+    )
+    init_script.write_text(
+        init_script.read_text(encoding="utf-8").replace("__WMI_INIT_CMD__", wmi_init_cmd),
         encoding="utf-8",
     )
     init_script.chmod(0o755)
@@ -784,7 +802,8 @@ def check_dmesg_and_serial_tail(serial_out: str) -> str:
     bad_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in dmesg_text]
     if bad_hits:
         raise RuntimeError(f"kernel dmesg reported unsafe diagnostics {bad_hits}:\n{dmesg_text}")
-    end_pos = serial_out.find(end_marker)
+    begin_pos = serial_out.find(begin_marker)
+    end_pos = serial_out.find(end_marker, begin_pos + len(begin_marker)) if begin_pos != -1 else -1
     tail_text = serial_out[end_pos + len(end_marker) :] if end_pos != -1 else ""
     tail_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in tail_text]
     if tail_hits:
@@ -792,6 +811,37 @@ def check_dmesg_and_serial_tail(serial_out: str) -> str:
             f"serial tail after {end_marker} reported unsafe diagnostics {tail_hits}:\n{tail_text}"
         )
     return dmesg_text
+
+
+def parse_guest_report(report_json_text: str) -> dict[str, Any]:
+    guest_report = json.loads(report_json_text)
+    if not isinstance(guest_report, dict):
+        raise RuntimeError(f"guest report root must be a JSON object, got {type(guest_report).__name__}")
+    tests = guest_report.get("tests")
+    if guest_report.get("all_passed") is not True or not isinstance(tests, list):
+        raise RuntimeError(f"guest report malformed or failed: {json.dumps(guest_report, indent=2)}")
+    by_name: dict[str, dict[str, Any]] = {}
+    for idx, item in enumerate(tests):
+        if not isinstance(item, dict):
+            raise RuntimeError(f"guest report test entry #{idx} is not an object: {item!r}")
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            raise RuntimeError(f"guest report test entry #{idx} missing valid string name: {item!r}")
+        if name in by_name:
+            raise RuntimeError(f"guest report contains duplicate test name: {name!r}")
+        if item.get("passed") is not True:
+            raise RuntimeError(f"guest test failed: {name!r}: {json.dumps(item)}")
+        by_name[name] = item
+    missing_or_failed = [
+        name
+        for name in EXPECTED_GUEST_TESTS
+        if name not in by_name or by_name[name].get("passed") is not True
+    ]
+    if missing_or_failed:
+        raise RuntimeError(
+            f"guest tests missing or failed {missing_or_failed}: {json.dumps(guest_report, indent=2)}"
+        )
+    return guest_report
 
 
 def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
@@ -816,8 +866,18 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         pathlib.Path(f"/boot/vmlinuz-{kver}"),
     ]
     vmlinuz = next((p for p in vmlinuz_candidates if p.exists()), vmlinuz_candidates[0])
-    wmi_src = resolve_wmi_module_path(kver)
-    for p in (kdir, vmlinuz, wmi_src, ASL_PATH, PROBE_C_PATH):
+    wmi_src: pathlib.Path | None
+    try:
+        wmi_src = resolve_wmi_module_path(kver)
+    except FileNotFoundError:
+        if is_wmi_builtin(kver, kdir=kdir):
+            wmi_src = None
+        else:
+            raise
+    required_paths = [kdir, vmlinuz, ASL_PATH, PROBE_C_PATH]
+    if wmi_src is not None:
+        required_paths.append(wmi_src)
+    for p in required_paths:
         if not p.exists():
             raise RuntimeError(f"required path missing: {p}")
 
@@ -851,9 +911,11 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         uwcc_ko = modbuild / "uwcc_rs.ko"
         uwcc_ko_sha256 = sha256_file(uwcc_ko)
 
-        # 2. Decompress wmi.ko from matching host kernel package
-        wmi_ko = workdir / "wmi.ko"
-        wmi_ko.write_bytes(decompress_kernel_module(wmi_src))
+        # 2. Decompress wmi.ko from matching host kernel package (unless CONFIG_ACPI_WMI=y)
+        wmi_ko: pathlib.Path | None = None
+        if wmi_src is not None:
+            wmi_ko = workdir / "wmi.ko"
+            wmi_ko.write_bytes(decompress_kernel_module(wmi_src))
 
         # 3. Compile clean-room ACPI SSDT AML with iasl (wrap table header in workdir)
         asl_copy = workdir / "uwcc_vm_ssdt.asl"
@@ -1100,24 +1162,7 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             "===UWCC_DRIVER_VM_REPORT_BEGIN===",
             "===UWCC_DRIVER_VM_REPORT_END===",
         )
-        guest_report = json.loads(report_json_text)
-        tests = guest_report.get("tests")
-        if guest_report.get("all_passed") is not True or not isinstance(tests, list):
-            raise RuntimeError(f"guest report malformed or failed: {json.dumps(guest_report, indent=2)}")
-        by_name = {
-            t.get("name"): t
-            for t in tests
-            if isinstance(t, dict) and isinstance(t.get("name"), str)
-        }
-        missing_or_failed = [
-            name
-            for name in EXPECTED_GUEST_TESTS
-            if name not in by_name or by_name[name].get("passed") is not True
-        ]
-        if missing_or_failed:
-            raise RuntimeError(
-                f"guest tests missing or failed {missing_or_failed}: {json.dumps(guest_report, indent=2)}"
-            )
+        guest_report = parse_guest_report(report_json_text)
 
         if "===UWCC_DRIVER_VM_UNLOAD:rmmod_rc=0,dev_gone=1===" not in serial_out:
             raise RuntimeError("uwcc_rs rmmod or /dev/uwcc removal check failed")
@@ -1333,6 +1378,62 @@ def resolve_wmi_module_path(
         if _contained_file(p, root_real):
             return p
     raise FileNotFoundError(f"contained wmi kernel module not found for kernel {kver}")
+
+
+def is_wmi_builtin(
+    kver: str,
+    module_roots: tuple[pathlib.Path, ...] | None = None,
+    kdir: pathlib.Path | None = None,
+) -> bool:
+    """Return True when ACPI WMI is built into the kernel (CONFIG_ACPI_WMI=y)."""
+    if module_roots is None:
+        _validate_kver(kver)
+    roots = (
+        module_roots
+        if module_roots is not None
+        else (
+            pathlib.Path(f"/usr/lib/modules/{kver}"),
+            pathlib.Path(f"/lib/modules/{kver}"),
+        )
+    )
+    for root in roots:
+        try:
+            root_real = root.resolve()
+        except OSError:
+            continue
+        builtin_file = root / "modules.builtin"
+        try:
+            if builtin_file.is_file() and builtin_file.resolve().is_relative_to(root_real):
+                raw = _read_file_bytes_bounded(
+                    builtin_file, MAX_MODULES_DEP_BYTES, label="modules.builtin", nofollow=True
+                )
+                for line in raw.decode("utf-8", errors="ignore").splitlines():
+                    entry = line.strip()
+                    if entry == "wmi.ko" or entry.endswith("/wmi.ko"):
+                        return True
+        except OSError:
+            pass
+
+    cfg_dirs: list[pathlib.Path] = []
+    if kdir is not None:
+        cfg_dirs.append(kdir)
+    for root in roots:
+        cfg_dirs.append(root / "build")
+    for cfg_dir in cfg_dirs:
+        for rel in (".config", "include/config/auto.conf"):
+            cfg_path = cfg_dir / rel
+            if not cfg_path.is_file():
+                continue
+            try:
+                raw = _read_file_bytes_bounded(
+                    cfg_path, MAX_MODULES_DEP_BYTES, label=rel, nofollow=False
+                )
+                for line in raw.decode("utf-8", errors="ignore").splitlines():
+                    if line.strip() == "CONFIG_ACPI_WMI=y":
+                        return True
+            except OSError:
+                pass
+    return False
 
 
 MAX_MODULES_DEP_BYTES = 16 * 1024 * 1024

@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 
 use ucc_sim_verify::ec_regs::{
     limits, mask, rmw_charge_mode_07a6, rmw_ctgp_only_0743, rmw_dynamic_boost_0743,
-    validate_charge_end_07b9, validate_charge_mode_07a6_transition, validate_ctgp_only_0743,
-    validate_oem_byte5_07c5, validate_pwbt_eighth_watts, validate_pwdb_eighth_watts, validate_pwup,
-    ChargeMode07A6, EcValidationError,
+    validate_charge_end_07b9, validate_charge_mode_07a6_transition, validate_ctgp_db_0743,
+    validate_ctgp_only_0743, validate_oem_byte5_07c5, validate_pwbt_eighth_watts,
+    validate_pwdb_eighth_watts, validate_pwup, ChargeMode07A6, EcValidationError,
 };
 use ucc_sim_verify::prng::{
     parse_regression_seeds, run_property, PropConfig, Shrink, DEFAULT_PROP_CASES,
@@ -181,6 +181,16 @@ fn prop_ec_0743_ctgp_and_dynamic_boost_control() {
             if db_enabled != enable {
                 return Err(format!(
                     "DB BIT(1) mismatch: expected {enable}, got 0x{db_next:02X}"
+                ));
+            }
+            validate_ctgp_db_0743(raw_reg, db_next)
+                .map_err(|e| format!("ctgp/db validator failed: {e:?}"))?;
+            // Negative mutation check: flipping any upper reserved bit in BITS(7:3) must be rejected.
+            let upper_bit = 1u8 << (3 + (flags % 5));
+            let mutated = db_next ^ upper_bit;
+            if validate_ctgp_db_0743(raw_reg, mutated).is_ok() {
+                return Err(format!(
+                    "validate_ctgp_db_0743 failed to reject BITS(7:3) flip: old=0x{raw_reg:02X} mutated=0x{mutated:02X}"
                 ));
             }
             Ok(())
