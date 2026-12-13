@@ -611,23 +611,53 @@ pub fn skip_cmake_comment(bytes: &[u8], mut i: usize) -> usize {
 pub fn cmake_stmt_insert_pos_after(content: &str, close_paren: usize) -> usize {
     let bytes = content.as_bytes();
     let len = bytes.len();
-    let mut i = (close_paren + 1).min(len);
+    let mut i = close_paren.saturating_add(1).min(len);
+    let mut depth = 0usize;
     while i < len {
         match bytes[i] {
-            b' ' | b'\t' | b'\r' => i += 1,
-            b'\n' => return i,
+            b'\n' if depth == 0 => return i,
             b'#' => {
                 i = skip_cmake_comment(bytes, i);
             }
-            _ => {
-                while i < len && bytes[i] != b'\n' {
-                    if bytes[i] == b'#' {
-                        i = skip_cmake_comment(bytes, i);
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                let mut escaped = false;
+                while i < len {
+                    let c = bytes[i];
+                    if escaped {
+                        escaped = false;
+                        i += 1;
+                    } else if c == b'\\' {
+                        escaped = true;
+                        i += 1;
+                    } else if c == b'"' {
+                        i += 1;
+                        break;
                     } else {
                         i += 1;
                     }
                 }
-                return i;
+            }
+            b'[' => {
+                if let Some(bracket) = scan_cmake_bracket(bytes, i) {
+                    i = bracket.next_pos;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\\' if depth > 0 => {
+                i = i.saturating_add(2).min(len);
+            }
+            _ => {
+                i += 1;
             }
         }
     }
@@ -2169,5 +2199,31 @@ mod tests {
         assert!(rewrite_workspace_package_version(std_toml, "").is_err());
         assert!(rewrite_workspace_package_version(std_toml, "1.2.0\"bad").is_err());
         assert!(rewrite_workspace_package_version(std_toml, "1.2.0\\n").is_err());
+    }
+
+    #[test]
+    fn r5_01_cmake_stmt_insert_pos_after_handles_quoted_hashes_brackets_and_multiline_calls() {
+        let s1 = "project(ucc VERSION 1.2.0) message(\"a # b\") #[[\ntrailing\n]]";
+        let close1 = s1.find(')').unwrap();
+        assert_eq!(cmake_stmt_insert_pos_after(s1, close1), s1.len());
+
+        let s1_with_next =
+            "project(ucc VERSION 1.2.0) message(\"a # b\") #[[\ntrailing\n]]\nadd_subdirectory(src)";
+        let close1_next = s1_with_next.find(')').unwrap();
+        assert_eq!(
+            cmake_stmt_insert_pos_after(s1_with_next, close1_next),
+            s1_with_next.rfind('\n').unwrap()
+        );
+
+        let s2 = "project(ucc VERSION 1.2.0) message(\"foo #[[ bar\")\nadd_subdirectory(src)";
+        let close2 = s2.find(')').unwrap();
+        assert_eq!(
+            cmake_stmt_insert_pos_after(s2, close2),
+            s2.find('\n').unwrap()
+        );
+
+        let s3 = "project(ucc VERSION 1.2.0) message(\n  \"hello\"\n)";
+        let close3 = s3.find(')').unwrap();
+        assert_eq!(cmake_stmt_insert_pos_after(s3, close3), s3.len());
     }
 }

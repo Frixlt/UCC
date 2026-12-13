@@ -2532,20 +2532,25 @@ where
     F: FnMut(usize, &str, usize, usize) -> Result<(), String>,
 {
     let mut tracker = xtask::release::BashLineTracker::new();
+    let mut prev_continued = false;
     for (idx, line) in content.lines().enumerate() {
         let Some(col_offset) = tracker.top_level_tail_offset_and_advance(line) else {
+            prev_continued = false;
             continue;
         };
         let code = xtask::release::strip_bash_comment_from(line, col_offset);
-        let remainder = &code[col_offset..];
-        for (seg_start, seg_end) in xtask::release::split_bash_statements(remainder) {
-            let seg = &remainder[seg_start..seg_end];
-            for (tok_start, tok_end) in xtask::release::iter_leading_bash_assignments(seg) {
-                let abs_start = col_offset + seg_start + tok_start;
-                let abs_end = col_offset + seg_start + tok_end;
-                f(idx, &line[abs_start..abs_end], abs_start, abs_end)?;
+        if !prev_continued {
+            let remainder = &code[col_offset..];
+            for (seg_start, seg_end) in xtask::release::split_bash_statements(remainder) {
+                let seg = &remainder[seg_start..seg_end];
+                for (tok_start, tok_end) in xtask::release::iter_leading_bash_assignments(seg) {
+                    let abs_start = col_offset + seg_start + tok_start;
+                    let abs_end = col_offset + seg_start + tok_end;
+                    f(idx, &line[abs_start..abs_end], abs_start, abs_end)?;
+                }
             }
         }
+        prev_continued = bash_line_ends_with_unescaped_backslash(code);
     }
     Ok(())
 }
@@ -3106,7 +3111,7 @@ fn rewrite_manifest_version(
                 return Err("Could not update pkgver= in PKGBUILD".to_string());
             };
             if !found_distver && new_version.contains('-') {
-                let insert_idx = find_safe_bash_insert_idx(&lines, ver_idx);
+                let insert_idx = find_safe_bash_insert_idx(&lines, ver_idx)?;
                 lines.insert(insert_idx, format!("_distver={new_version}"));
             }
         }
@@ -3237,7 +3242,7 @@ fn rewrite_manifest_version(
                 return Err("Could not update pkgver= in kernel PKGBUILD".to_string());
             };
             if !found_dkms_ver && new_version.contains('-') {
-                let insert_idx = find_safe_bash_insert_idx(&lines, ver_idx);
+                let insert_idx = find_safe_bash_insert_idx(&lines, ver_idx)?;
                 lines.insert(insert_idx, format!("_dkms_ver={new_version}"));
             }
         }
@@ -3272,17 +3277,29 @@ fn bash_line_ends_with_unescaped_backslash(line: &str) -> bool {
     bs_count % 2 == 1
 }
 
-fn find_safe_bash_insert_idx(lines: &[String], ver_idx: usize) -> usize {
+fn find_safe_bash_insert_idx(lines: &[String], ver_idx: usize) -> Result<usize, String> {
     let mut tracker = xtask::release::BashLineTracker::new();
     let mut prev_continued = false;
     for (idx, line) in lines.iter().enumerate() {
         let offset = tracker.top_level_tail_offset_and_advance(line);
         if idx > ver_idx && offset == Some(0) && !prev_continued {
-            return idx;
+            return Ok(idx);
         }
-        prev_continued = bash_line_ends_with_unescaped_backslash(line);
+        prev_continued = match offset {
+            Some(col_offset) => {
+                let code = xtask::release::strip_bash_comment_from(line, col_offset);
+                bash_line_ends_with_unescaped_backslash(code)
+            }
+            None => false,
+        };
     }
-    lines.len()
+    if prev_continued {
+        return Err(
+            "Cannot safely insert version assignment after trailing backslash line continuation"
+                .to_string(),
+        );
+    }
+    Ok(lines.len())
 }
 
 fn format_unix_secs_rfc2822_utc(secs: u64) -> String {
@@ -5956,6 +5973,67 @@ mod tests {
         assert_eq!(
             parse_manifest_version(ManifestKind::Pkgbuild, &out).unwrap(),
             "1.0.0-rc.1"
+        );
+    }
+
+    #[test]
+    fn r8_r6_02_r10_01_pkgbuild_distver_insert_skips_multiline_array_on_pkgver_line() {
+        let pk = concat!(
+            "pkgver=0.3.0; source=(\n",
+            "  \"https://example.com/a.tar.gz\"\n",
+            ")\n",
+            "pkgrel=1\n",
+        );
+        let out = rewrite_manifest_version(ManifestKind::Pkgbuild, pk, "1.0.0-rc.1")
+            .expect("inserting _distver= after multiline array on pkgver line must succeed");
+        assert_eq!(
+            out,
+            concat!(
+                "pkgver=1.0.0rc1; source=(\n",
+                "  \"https://example.com/a.tar.gz\"\n",
+                ")\n",
+                "_distver=1.0.0-rc.1\n",
+                "pkgrel=1\n",
+            )
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, &out).unwrap(),
+            "1.0.0-rc.1"
+        );
+    }
+
+    #[test]
+    fn r8_r6_01_bash_line_continuation_and_comment_backslash_handling() {
+        // 1. Continuation line after `echo \` must not be parsed/rewritten as top-level `pkgver=`.
+        let cont = "pkgver=1.2.0\necho \\\npkgver=9.9.9\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, cont).unwrap(),
+            "1.2.0"
+        );
+        let cont_out = rewrite_manifest_version(ManifestKind::Pkgbuild, cont, "1.3.0").unwrap();
+        assert_eq!(cont_out, "pkgver=1.3.0\necho \\\npkgver=9.9.9\n");
+
+        // 2. Trailing unescaped backslash at EOF must fail closed when inserting `_distver=`.
+        let trailing_bs = "pkgver=0.3.0; echo \\\n";
+        let err = rewrite_manifest_version(ManifestKind::Pkgbuild, trailing_bs, "1.0.0-rc.1")
+            .expect_err("trailing backslash continuation at EOF must fail closed");
+        assert!(
+            err.contains("trailing backslash line continuation"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Backslash inside `# note \` comment is NOT a line continuation.
+        let comment_bs = "pkgver=1.0.0 # note \\\n";
+        let comment_out =
+            rewrite_manifest_version(ManifestKind::Pkgbuild, comment_bs, "1.1.0-rc.1")
+                .expect("backslash inside comment must not block _distver= insertion");
+        assert_eq!(
+            comment_out,
+            "pkgver=1.1.0rc1 # note \\\n_distver=1.1.0-rc.1\n"
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, &comment_out).unwrap(),
+            "1.1.0-rc.1"
         );
     }
 }

@@ -1319,6 +1319,8 @@ impl<'a> CitationVisitor<'a> {
             return;
         }
 
+        let saved = self.invariant_names.clone();
+        let saved_mac = self.forbidden_macro_aliases.clone();
         let tokens: Vec<proc_macro2::TokenTree> = ts.into_iter().collect();
         let mut i = 0usize;
         while i < tokens.len() {
@@ -1335,6 +1337,36 @@ impl<'a> CitationVisitor<'a> {
                 }
                 proc_macro2::TokenTree::Ident(id) => {
                     let name = unraw_ident(id);
+                    if name == "use" {
+                        if let Some(semi_rel) = tokens[i..].iter().position(
+                            |t| matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ';'),
+                        ) {
+                            let start = vis_prefix_start(&tokens, i);
+                            let end = i + semi_rel;
+                            let slice_ts: proc_macro2::TokenStream =
+                                tokens[start..=end].iter().cloned().collect();
+                            if let Ok(item_use) = syn::parse2::<ItemUse>(slice_ts) {
+                                self.collect_use(&item_use.tree);
+                                self.visit_item_use(&item_use);
+                                i = end + 1;
+                                continue;
+                            }
+                        }
+                    } else if name == "type" {
+                        if let Some(semi_rel) = tokens[i..].iter().position(
+                            |t| matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ';'),
+                        ) {
+                            let start = vis_prefix_start(&tokens, i);
+                            let end = i + semi_rel;
+                            let slice_ts: proc_macro2::TokenStream =
+                                tokens[start..=end].iter().cloned().collect();
+                            if let Ok(item_type) = syn::parse2::<syn::ItemType>(slice_ts) {
+                                self.collect_type(&item_type);
+                                i = end + 1;
+                                continue;
+                            }
+                        }
+                    }
                     if (matches!(
                         name.as_str(),
                         "include" | "include_str" | "include_bytes" | "macro_rules"
@@ -1428,6 +1460,8 @@ impl<'a> CitationVisitor<'a> {
                 }
             }
         }
+        self.invariant_names = saved;
+        self.forbidden_macro_aliases = saved_mac;
     }
 }
 
@@ -2395,6 +2429,48 @@ members = ["."]
                 .count(),
             2,
             "expected 2 #[path] violations in CitationVisitor fallback, got: {cit_violations:?}"
+        );
+    }
+
+    #[test]
+    fn r2_01_citation_visitor_macro_token_tree_fallback_tracks_use_and_type_aliases() {
+        let code = r#"
+            fn f() {
+                custom_mac!(foo => use core::include as inc; inc!("evil.rs"););
+                custom_mac!(foo => type Inv = SafetyInvariant; Inv { citation: "" });
+                custom_mac!(foo => use crate::SafetyInvariant as SI; SI { citation: "" });
+            }
+        "#;
+        let file = syn::parse_file(code).unwrap();
+        let mut violations = Vec::new();
+        let mut cv = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        cv.collect_aliases(&file);
+        cv.visit_file(&file);
+        let citation_count = cv.citation_count;
+
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `include!` macro rename to `inc`")),
+            "expected include! rename violation in token-tree fallback, got: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("forbidden `inc!` macro in macro body")),
+            "expected inc! macro violation in token-tree fallback, got: {violations:?}"
+        );
+        assert_eq!(
+            citation_count, 2,
+            "expected 2 SafetyInvariant literals (Inv and SI), got violations: {violations:?}"
+        );
+        assert_eq!(
+            violations
+                .iter()
+                .filter(|m| m.contains("must be a non-empty string literal"))
+                .count(),
+            2,
+            "expected 2 empty citation violations (Inv and SI), got: {violations:?}"
         );
     }
 }

@@ -575,6 +575,13 @@ impl<'ast> Visit<'ast> for UccdFacadeVisitor<'_> {
         visit::visit_trait_item(self, item);
     }
 
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if has_cfg_test_attr(&field.attrs) {
+            return;
+        }
+        visit::visit_field(self, field);
+    }
+
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
         if stmt_is_cfg_test(stmt) {
             return;
@@ -587,6 +594,20 @@ impl<'ast> Visit<'ast> for UccdFacadeVisitor<'_> {
             return;
         }
         visit::visit_arm(self, arm);
+    }
+
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if has_cfg_test_attr(&variant.attrs) {
+            return;
+        }
+        visit::visit_variant(self, variant);
+    }
+
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        if has_cfg_test_attr(&fv.attrs) {
+            return;
+        }
+        visit::visit_field_value(self, fv);
     }
 
     fn visit_expr(&mut self, expr: &'ast syn::Expr) {
@@ -783,6 +804,9 @@ fn check_daemon_core_loc(repo_root: &Path) -> Phase3GateReport {
             },
             Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
         }
+    }
+    if checked == 0 && violations.is_empty() {
+        violations.push("crates/ucc-daemon-core/src: no non-test .rs files found".to_string());
     }
     Phase3GateReport {
         rule: "DAEMON_CORE_FILE_LOC_LIMIT",
@@ -7179,5 +7203,66 @@ pub fn dispatch(x: u8) {
             "out-of-line #[cfg(test)] executor_tests.rs must be excluded: {report:#?}"
         );
         assert_eq!(report.items_checked, 1);
+    }
+
+    #[test]
+    fn r8_01_daemon_core_loc_fails_closed_when_only_cfg_test_file_exists() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let core_src = root.join("crates/ucc-daemon-core/src");
+        fs::create_dir_all(&core_src).unwrap();
+        fs::write(
+            core_src.join("lib.rs"),
+            "#![cfg(test)]\npub fn test_only() -> u32 { 1 }\n",
+        )
+        .unwrap();
+
+        let report = check_daemon_core_loc(root);
+        assert_eq!(report.rule, "DAEMON_CORE_FILE_LOC_LIMIT");
+        assert!(
+            !report.passed,
+            "daemon core with only #![cfg(test)] files must fail closed: {report:#?}"
+        );
+        assert_eq!(report.items_checked, 0);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("no non-test .rs files found")),
+            "expected fail-closed violation, got: {report:#?}"
+        );
+    }
+
+    #[test]
+    fn r8_02_uccd_facade_visitor_skips_cfg_test_struct_literal_field() {
+        let src = r#"
+pub struct UccdFacade {
+    handle: u32,
+}
+
+struct Wrapper {
+    a: u32,
+    #[cfg(test)]
+    b: (),
+}
+
+pub fn make_wrapper() -> Wrapper {
+    Wrapper {
+        a: 1,
+        #[cfg(test)]
+        b: {
+            struct UccdFacade {
+                lock: std::sync::Mutex<u8>,
+            }
+        },
+    }
+}
+"#;
+        let violations = check_uccd_facade_struct("crates/uccd/src/lib.rs", src)
+            .expect("production UccdFacade should be detected");
+        assert!(
+            violations.is_empty(),
+            "#[cfg(test)] struct literal field UccdFacade must be skipped: {violations:?}"
+        );
     }
 }
