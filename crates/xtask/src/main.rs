@@ -2523,36 +2523,6 @@ fn is_rpm_spec_section_boundary(line: &str) -> bool {
     })
 }
 
-fn for_each_top_level_bash_assignment<F>(content: &str, mut f: F) -> Result<(), String>
-where
-    F: FnMut(usize, &str, usize, usize) -> Result<(), String>,
-{
-    let mut tracker = xtask::release::BashLineTracker::new();
-    for (idx, line) in content.lines().enumerate() {
-        let prev_continued = tracker.prev_line_continued();
-        let Some(col_offset) = tracker.top_level_tail_offset_and_advance(line) else {
-            continue;
-        };
-        let code = xtask::release::strip_bash_comment_from(line, col_offset);
-        let remainder = &code[col_offset..];
-        for (seg_idx, (seg_start, seg_end)) in xtask::release::split_bash_statements(remainder)
-            .into_iter()
-            .enumerate()
-        {
-            if prev_continued && col_offset == 0 && seg_idx == 0 {
-                continue;
-            }
-            let seg = &remainder[seg_start..seg_end];
-            for (tok_start, tok_end) in xtask::release::iter_leading_bash_assignments(seg) {
-                let abs_start = col_offset + seg_start + tok_start;
-                let abs_end = col_offset + seg_start + tok_end;
-                f(idx, &line[abs_start..abs_end], abs_start, abs_end)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, String> {
     match kind {
         ManifestKind::CargoToml => xtask::read_workspace_package_version(content),
@@ -2606,7 +2576,8 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             xtask::release::validate_bash_syntax(content, "PKGBUILD")?;
             let mut pkgver = None;
             let mut distver = None;
-            for_each_top_level_bash_assignment(content, |_, tok, _, _| {
+            xtask::release::for_each_top_level_bash_assignment(content, |_, line, start, end| {
+                let tok = &line[start..end];
                 if let Some(rest) = tok.strip_prefix("pkgver=") {
                     pkgver = Some(parse_shell_value_strict(rest)?);
                 } else if let Some(rest) = tok.strip_prefix("_distver=") {
@@ -2692,7 +2663,8 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
         ManifestKind::DkmsConf => {
             xtask::release::validate_bash_syntax(content, "dkms.conf")?;
             let mut version = None;
-            for_each_top_level_bash_assignment(content, |_, tok, _, _| {
+            xtask::release::for_each_top_level_bash_assignment(content, |_, line, start, end| {
+                let tok = &line[start..end];
                 if let Some(rest) = tok.strip_prefix("PACKAGE_VERSION=") {
                     version = Some(parse_shell_quoted_string_strict(rest)?);
                 }
@@ -2705,7 +2677,8 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             xtask::release::validate_bash_syntax(content, "kernel PKGBUILD")?;
             let mut pkgver = None;
             let mut dkms_ver = None;
-            for_each_top_level_bash_assignment(content, |_, tok, _, _| {
+            xtask::release::for_each_top_level_bash_assignment(content, |_, line, start, end| {
+                let tok = &line[start..end];
                 if let Some(rest) = tok.strip_prefix("pkgver=") {
                     pkgver = Some(parse_shell_value_strict(rest)?);
                 } else if let Some(rest) = tok.strip_prefix("_dkms_ver=") {
@@ -3080,28 +3053,37 @@ fn rewrite_manifest_version(
             let mut found_ver_idx = None;
             let mut found_distver = false;
             let mut per_line_edits: Vec<(usize, usize, usize, String)> = Vec::new();
-            for_each_top_level_bash_assignment(content, |idx, tok, abs_start, abs_end| {
-                if let Some(rest) = tok.strip_prefix("pkgver=") {
-                    let _ = parse_shell_value_strict(rest)?;
-                    per_line_edits.push((idx, abs_start, abs_end, format!("pkgver={arch_ver}")));
-                    found_ver_idx = Some(idx);
-                } else if let Some(rest) = tok.strip_prefix("_distver=") {
-                    let _ = parse_shell_value_strict(rest)?;
-                    per_line_edits.push((
-                        idx,
-                        abs_start,
-                        abs_end,
-                        format!("_distver={new_version}"),
-                    ));
-                    found_distver = true;
-                } else if let Some(rest) = tok.strip_prefix("pkgrel=") {
-                    let _ = parse_shell_value_strict(rest)?;
-                    if version_changed {
-                        per_line_edits.push((idx, abs_start, abs_end, "pkgrel=1".to_string()));
+            xtask::release::for_each_top_level_bash_assignment(
+                content,
+                |idx, line, abs_start, abs_end| {
+                    let tok = &line[abs_start..abs_end];
+                    if let Some(rest) = tok.strip_prefix("pkgver=") {
+                        let _ = parse_shell_value_strict(rest)?;
+                        per_line_edits.push((
+                            idx,
+                            abs_start,
+                            abs_end,
+                            format!("pkgver={arch_ver}"),
+                        ));
+                        found_ver_idx = Some(idx);
+                    } else if let Some(rest) = tok.strip_prefix("_distver=") {
+                        let _ = parse_shell_value_strict(rest)?;
+                        per_line_edits.push((
+                            idx,
+                            abs_start,
+                            abs_end,
+                            format!("_distver={new_version}"),
+                        ));
+                        found_distver = true;
+                    } else if let Some(rest) = tok.strip_prefix("pkgrel=") {
+                        let _ = parse_shell_value_strict(rest)?;
+                        if version_changed {
+                            per_line_edits.push((idx, abs_start, abs_end, "pkgrel=1".to_string()));
+                        }
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
             for (idx, start, end, repl) in per_line_edits.into_iter().rev() {
                 lines[idx].replace_range(start..end, &repl);
             }
@@ -3182,19 +3164,23 @@ fn rewrite_manifest_version(
             xtask::release::validate_bash_syntax(content, "dkms.conf")?;
             let mut found = false;
             let mut per_line_edits: Vec<(usize, usize, usize, String)> = Vec::new();
-            for_each_top_level_bash_assignment(content, |idx, tok, abs_start, abs_end| {
-                if let Some(rest) = tok.strip_prefix("PACKAGE_VERSION=") {
-                    let _ = parse_shell_quoted_string_strict(rest)?;
-                    per_line_edits.push((
-                        idx,
-                        abs_start,
-                        abs_end,
-                        format!("PACKAGE_VERSION=\"{new_version}\""),
-                    ));
-                    found = true;
-                }
-                Ok(())
-            })?;
+            xtask::release::for_each_top_level_bash_assignment(
+                content,
+                |idx, line, abs_start, abs_end| {
+                    let tok = &line[abs_start..abs_end];
+                    if let Some(rest) = tok.strip_prefix("PACKAGE_VERSION=") {
+                        let _ = parse_shell_quoted_string_strict(rest)?;
+                        per_line_edits.push((
+                            idx,
+                            abs_start,
+                            abs_end,
+                            format!("PACKAGE_VERSION=\"{new_version}\""),
+                        ));
+                        found = true;
+                    }
+                    Ok(())
+                },
+            )?;
             for (idx, start, end, repl) in per_line_edits.into_iter().rev() {
                 lines[idx].replace_range(start..end, &repl);
             }
@@ -3211,28 +3197,37 @@ fn rewrite_manifest_version(
             let mut found_ver_idx = None;
             let mut found_dkms_ver = false;
             let mut per_line_edits: Vec<(usize, usize, usize, String)> = Vec::new();
-            for_each_top_level_bash_assignment(content, |idx, tok, abs_start, abs_end| {
-                if let Some(rest) = tok.strip_prefix("pkgver=") {
-                    let _ = parse_shell_value_strict(rest)?;
-                    per_line_edits.push((idx, abs_start, abs_end, format!("pkgver={arch_ver}")));
-                    found_ver_idx = Some(idx);
-                } else if let Some(rest) = tok.strip_prefix("_dkms_ver=") {
-                    let _ = parse_shell_value_strict(rest)?;
-                    per_line_edits.push((
-                        idx,
-                        abs_start,
-                        abs_end,
-                        format!("_dkms_ver={new_version}"),
-                    ));
-                    found_dkms_ver = true;
-                } else if let Some(rest) = tok.strip_prefix("pkgrel=") {
-                    let _ = parse_shell_value_strict(rest)?;
-                    if version_changed {
-                        per_line_edits.push((idx, abs_start, abs_end, "pkgrel=1".to_string()));
+            xtask::release::for_each_top_level_bash_assignment(
+                content,
+                |idx, line, abs_start, abs_end| {
+                    let tok = &line[abs_start..abs_end];
+                    if let Some(rest) = tok.strip_prefix("pkgver=") {
+                        let _ = parse_shell_value_strict(rest)?;
+                        per_line_edits.push((
+                            idx,
+                            abs_start,
+                            abs_end,
+                            format!("pkgver={arch_ver}"),
+                        ));
+                        found_ver_idx = Some(idx);
+                    } else if let Some(rest) = tok.strip_prefix("_dkms_ver=") {
+                        let _ = parse_shell_value_strict(rest)?;
+                        per_line_edits.push((
+                            idx,
+                            abs_start,
+                            abs_end,
+                            format!("_dkms_ver={new_version}"),
+                        ));
+                        found_dkms_ver = true;
+                    } else if let Some(rest) = tok.strip_prefix("pkgrel=") {
+                        let _ = parse_shell_value_strict(rest)?;
+                        if version_changed {
+                            per_line_edits.push((idx, abs_start, abs_end, "pkgrel=1".to_string()));
+                        }
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
             for (idx, start, end, repl) in per_line_edits.into_iter().rev() {
                 lines[idx].replace_range(start..end, &repl);
             }
@@ -3280,8 +3275,7 @@ fn find_safe_bash_insert_idx(lines: &[String], ver_idx: usize) -> Result<usize, 
     }
     if tracker.prev_line_continued() {
         return Err(
-            "Cannot safely insert version assignment after trailing backslash line continuation"
-                .to_string(),
+            "Cannot safely insert version assignment after trailing line continuation".to_string(),
         );
     }
     Ok(lines.len())
@@ -6003,7 +5997,7 @@ mod tests {
         let err = rewrite_manifest_version(ManifestKind::Pkgbuild, trailing_bs, "1.0.0-rc.1")
             .expect_err("trailing backslash continuation at EOF must fail closed");
         assert!(
-            err.contains("trailing backslash line continuation"),
+            err.contains("trailing line continuation"),
             "unexpected error: {err}"
         );
 
@@ -6119,5 +6113,92 @@ mod tests {
         let out_cs = rewrite_manifest_version(ManifestKind::Pkgbuild, pk_cont_second_seg, "2.1.0")
             .expect("second statement on continuation line must be rewritten");
         assert_eq!(out_cs, "echo \\\n  hello; pkgver=2.1.0\n");
+    }
+
+    #[test]
+    fn r10_r4_01_r6_02_assignment_continuations_and_operator_insert_safety() {
+        // 1. R4-01 / R6-01: `true && \`, `pkgname=ucc; \`, `export \`, `declare -a \`
+        //    must NOT skip `seg_idx == 0` on the following line.
+        let pk_and = "true && \\\npkgver=9.9.9\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, pk_and).unwrap(),
+            "9.9.9"
+        );
+        let out_and = rewrite_manifest_version(ManifestKind::Pkgbuild, pk_and, "1.2.3")
+            .expect("pkgver= after `true && \\` must be rewritten");
+        assert_eq!(out_and, "true && \\\npkgver=1.2.3\n");
+
+        let pk_semi = "pkgname=ucc; \\\npkgver=1.2.3\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, pk_semi).unwrap(),
+            "1.2.3"
+        );
+        let out_semi = rewrite_manifest_version(ManifestKind::Pkgbuild, pk_semi, "1.2.4")
+            .expect("pkgver= after `pkgname=ucc; \\` must be rewritten");
+        assert_eq!(out_semi, "pkgname=ucc; \\\npkgver=1.2.4\n");
+
+        let pk_export = "export \\\npkgver=1.2.3\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, pk_export).unwrap(),
+            "1.2.3"
+        );
+
+        // 2. R6-02: Implicit operator continuations (`&&`, `||`, `|`, `|&`) must delay
+        //    `_distver=` / `_dkms_ver=` insertion until the first safe top-level line.
+        let pk_and_op = concat!(
+            "pkgver=1.0.0; false &&\n",
+            "echo \"should not run\"\n",
+            "pkgrel=1\n",
+        );
+        let out_and_op = rewrite_manifest_version(ManifestKind::Pkgbuild, pk_and_op, "1.0.0-rc.1")
+            .expect("_distver= must be inserted after `false &&\necho ...`");
+        assert_eq!(
+            out_and_op,
+            concat!(
+                "pkgver=1.0.0rc1; false &&\n",
+                "echo \"should not run\"\n",
+                "_distver=1.0.0-rc.1\n",
+                "pkgrel=1\n",
+            )
+        );
+
+        let pk_pipe_op = concat!("pkgver=1.0.0; echo hi |\n", "cat\n");
+        let out_pipe_op =
+            rewrite_manifest_version(ManifestKind::Pkgbuild, pk_pipe_op, "1.0.0-rc.1")
+                .expect("_distver= must be inserted after `echo hi |\ncat`");
+        assert_eq!(
+            out_pipe_op,
+            concat!(
+                "pkgver=1.0.0rc1; echo hi |\n",
+                "cat\n",
+                "_distver=1.0.0-rc.1\n",
+            )
+        );
+
+        let pk_and_comment = concat!(
+            "pkgver=1.0.0; false &&\n",
+            "# comment between operator and rhs\n",
+            "echo \"should not run\"\n",
+            "pkgrel=1\n",
+        );
+        let out_and_comment =
+            rewrite_manifest_version(ManifestKind::Pkgbuild, pk_and_comment, "1.0.0-rc.1")
+                .expect("_distver= must skip comment-only lines after `&&`");
+        assert_eq!(
+            out_and_comment,
+            concat!(
+                "pkgver=1.0.0rc1; false &&\n",
+                "# comment between operator and rhs\n",
+                "echo \"should not run\"\n",
+                "_distver=1.0.0-rc.1\n",
+                "pkgrel=1\n",
+            )
+        );
+
+        // Trailing continuation operator at EOF must fail closed in `find_safe_bash_insert_idx`.
+        let eof_lines = vec!["pkgver=1.0.0; false &&".to_string()];
+        assert!(find_safe_bash_insert_idx(&eof_lines, 0).is_err());
+        let eof_pipe = vec!["pkgver=1.0.0; echo hi |".to_string()];
+        assert!(find_safe_bash_insert_idx(&eof_pipe, 0).is_err());
     }
 }

@@ -14,8 +14,8 @@ use toml_edit::{Document, Item as TomlItem, TableLike, Value as TomlValue};
 
 use super::rust_ast::{
     attr_has_path_override, collect_cfg_test_only_files, expr_is_cfg_test, has_cfg_test_attr,
-    impl_item_attrs, item_attrs, meta_has_path_override, normalize_lexical_path, stmt_is_cfg_test,
-    trait_item_attrs, unraw_ident,
+    impl_item_attrs, item_attrs, meta_has_path_override, meta_is_cfg_test, normalize_lexical_path,
+    path_is_unraw_ident, stmt_is_cfg_test, trait_item_attrs, unraw_ident,
 };
 use super::{
     check_path_no_symlinks, collect_all_rs_files, Phase2GateReport, FORBIDDEN_SAFETY_CONTRACT_DEPS,
@@ -735,6 +735,20 @@ impl<'a> IsolationVisitor<'a> {
         self.std_aliases = saved_std;
         self.forbidden_macro_aliases = saved_mac;
     }
+
+    fn visit_cfg_attr_list(&mut self, list: &syn::MetaList) {
+        if path_is_unraw_ident(&list.path, "cfg_attr") {
+            if let Ok(items) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) {
+                if items.first().is_some_and(|pred| !meta_is_cfg_test(pred)) {
+                    for nested in items.iter().skip(1) {
+                        self.visit_meta(nested);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn token_attr_has_path_override(tokens: &[proc_macro2::TokenTree], i: usize) -> bool {
@@ -890,6 +904,12 @@ impl<'ast> Visit<'ast> for IsolationVisitor<'_> {
     }
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
+        if has_cfg_test_attr(&item.attrs) {
+            return;
+        }
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
+        }
         let is_pub = !matches!(item.vis, syn::Visibility::Inherited);
         self.check_use_tree(
             &item.tree,
@@ -902,6 +922,9 @@ impl<'ast> Visit<'ast> for IsolationVisitor<'_> {
     fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
         if has_cfg_test_attr(&item.attrs) {
             return;
+        }
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
         }
         let name = unraw_ident(&item.ident);
         let line = item.span().start().line;
@@ -945,6 +968,11 @@ impl<'ast> Visit<'ast> for IsolationVisitor<'_> {
             ));
         }
         visit::visit_attribute(self, attr);
+    }
+
+    fn visit_meta_list(&mut self, list: &'ast syn::MetaList) {
+        self.visit_cfg_attr_list(list);
+        visit::visit_meta_list(self, list);
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
@@ -1002,10 +1030,14 @@ fn type_matches_invariant_names(
     self_is_invariant: bool,
 ) -> bool {
     match ty {
-        syn::Type::Path(tp) => tp.path.segments.last().is_some_and(|s| {
-            let name = unraw_ident(&s.ident);
-            invariant_names.contains(&name) || (self_is_invariant && name == "Self")
-        }),
+        syn::Type::Path(tp) => {
+            tp.qself.as_ref().is_some_and(|q| {
+                type_matches_invariant_names(&q.ty, invariant_names, self_is_invariant)
+            }) || tp.path.segments.last().is_some_and(|s| {
+                let name = unraw_ident(&s.ident);
+                invariant_names.contains(&name) || (self_is_invariant && name == "Self")
+            })
+        }
         syn::Type::Paren(p) => {
             type_matches_invariant_names(&p.elem, invariant_names, self_is_invariant)
         }
@@ -1479,6 +1511,20 @@ impl<'a> CitationVisitor<'a> {
         self.invariant_names = saved;
         self.forbidden_macro_aliases = saved_mac;
     }
+
+    fn visit_cfg_attr_list(&mut self, list: &syn::MetaList) {
+        if path_is_unraw_ident(&list.path, "cfg_attr") {
+            if let Ok(items) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) {
+                if items.first().is_some_and(|pred| !meta_is_cfg_test(pred)) {
+                    for nested in items.iter().skip(1) {
+                        self.visit_meta(nested);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for CitationVisitor<'_> {
@@ -1611,6 +1657,12 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
     }
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
+        if has_cfg_test_attr(&item.attrs) {
+            return;
+        }
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
+        }
         self.check_use_tree(&item.tree, item.span().start().line);
     }
 
@@ -1623,6 +1675,11 @@ impl<'ast> Visit<'ast> for CitationVisitor<'_> {
             ));
         }
         visit::visit_attribute(self, attr);
+    }
+
+    fn visit_meta_list(&mut self, list: &'ast syn::MetaList) {
+        self.visit_cfg_attr_list(list);
+        visit::visit_meta_list(self, list);
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
@@ -2594,6 +2651,107 @@ pub fn bad_test() -> SafetyInvariant { SafetyInvariant { citation: "" } }
         assert!(
             cit_ok.passed,
             "empty citation in out-of-line #[cfg(test)] file must be ignored: {cit_ok:?}"
+        );
+    }
+
+    #[test]
+    fn r2_01_item_use_extern_crate_and_cfg_attr_doc_include_str() {
+        let cases = [
+            (
+                "doc include_str on use",
+                r#"#[doc = include_str!("../../../crates/ucc-hardware/src/lib.rs")] use core::fmt;"#,
+            ),
+            (
+                "doc include_str on extern crate",
+                r#"#[doc = include_str!("../../../crates/ucc-hardware/src/lib.rs")] extern crate serde;"#,
+            ),
+            (
+                "cfg_attr all() doc include_str",
+                r#"#[cfg_attr(all(), doc = include_str!("../../../crates/ucc-hardware/src/lib.rs"))] pub const X: u32 = 1;"#,
+            ),
+            (
+                "nested cfg_attr doc concat include_str",
+                r#"#[cfg_attr(all(), cfg_attr(not(test), doc = concat!(include_str!("../../../crates/ucc-hardware/src/lib.rs"))))] pub const Z: u32 = 3;"#,
+            ),
+        ];
+
+        for (label, code) in cases {
+            let file = syn::parse_file(code).unwrap();
+
+            let mut iso_violations = Vec::new();
+            let mut iv =
+                IsolationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut iso_violations);
+            iv.visit_file(&file);
+            assert!(
+                iso_violations
+                    .iter()
+                    .any(|m| m.contains("forbidden `include_str!` macro")),
+                "IsolationVisitor must flag `{label}`, got: {iso_violations:?}"
+            );
+
+            let mut cit_violations = Vec::new();
+            let mut cv =
+                CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut cit_violations);
+            cv.collect_aliases(&file);
+            cv.visit_file(&file);
+            assert!(
+                cit_violations
+                    .iter()
+                    .any(|m| m.contains("forbidden `include_str!` macro")),
+                "CitationVisitor must flag `{label}`, got: {cit_violations:?}"
+            );
+        }
+
+        let cfg_test_code = r#"
+            #[cfg_attr(test, doc = include_str!("../../../crates/ucc-hardware/src/lib.rs"))]
+            pub const Y: u32 = 2;
+            #[cfg(test)]
+            #[doc = include_str!("../../../crates/ucc-hardware/src/lib.rs")]
+            use core::fmt;
+        "#;
+        let cfg_test_file = syn::parse_file(cfg_test_code).unwrap();
+
+        let mut iso_ok = Vec::new();
+        let mut iv = IsolationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut iso_ok);
+        iv.visit_file(&cfg_test_file);
+        assert!(
+            iso_ok.is_empty(),
+            "cfg_attr(test, ...) and #[cfg(test)] use must not trigger IsolationVisitor: {iso_ok:?}"
+        );
+
+        let mut cit_ok = Vec::new();
+        let mut cv = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut cit_ok);
+        cv.collect_aliases(&cfg_test_file);
+        cv.visit_file(&cfg_test_file);
+        assert!(
+            cit_ok.is_empty(),
+            "cfg_attr(test, ...) and #[cfg(test)] use must not trigger CitationVisitor: {cit_ok:?}"
+        );
+    }
+
+    #[test]
+    fn r2_03_type_matches_invariant_names_checks_qself() {
+        let code = r#"
+            pub struct SafetyInvariant { pub citation: &'static str }
+            trait Id { type This; }
+            impl Id for SafetyInvariant { type This = Self; }
+            type InvAlias = <SafetyInvariant as Id>::This;
+            pub const BAD: InvAlias = InvAlias { citation: "" };
+        "#;
+        let file = syn::parse_file(code).unwrap();
+        let mut violations = Vec::new();
+        let mut cv = CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut violations);
+        cv.collect_aliases(&file);
+        cv.visit_file(&file);
+        assert_eq!(
+            cv.citation_count, 1,
+            "expected <SafetyInvariant as Id>::This alias to be tracked as invariant, got: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("must be a non-empty string literal")),
+            "expected empty citation violation via <SafetyInvariant as Id>::This alias, got: {violations:?}"
         );
     }
 }

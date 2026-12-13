@@ -8,8 +8,8 @@ use std::path::Path;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Expr, ExprCall, ExprMethodCall, FnArg, Item, ItemFn, ItemType, ItemUse, Local, Pat,
-    Path as SynPath, Type, UseTree,
+    Expr, ExprCall, ExprMethodCall, FnArg, Item, ItemConst, ItemFn, ItemStatic, ItemType, ItemUse,
+    Local, Pat, Path as SynPath, Type, UseTree,
 };
 
 use super::rust_ast::{
@@ -226,23 +226,28 @@ impl<'a> ClockHygieneVisitor<'a> {
 
     fn type_in_set(ty: &Type, names: &BTreeSet<String>, self_matches: bool) -> bool {
         match ty {
-            Type::Path(tp) => tp.path.segments.last().is_some_and(|seg| {
-                let ident = unraw_ident(&seg.ident);
-                if names.contains(&ident) || (self_matches && ident == "Self") {
-                    return true;
-                }
-                if matches!(ident.as_str(), "Arc" | "Box" | "Rc" | "Option" | "Result") {
-                    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
-                        return ab.args.iter().any(|arg| match arg {
-                            syn::GenericArgument::Type(inner) => {
-                                Self::type_in_set(inner, names, self_matches)
+            Type::Path(tp) => {
+                tp.qself
+                    .as_ref()
+                    .is_some_and(|q| Self::type_in_set(&q.ty, names, self_matches))
+                    || tp.path.segments.last().is_some_and(|seg| {
+                        let ident = unraw_ident(&seg.ident);
+                        if names.contains(&ident) || (self_matches && ident == "Self") {
+                            return true;
+                        }
+                        if matches!(ident.as_str(), "Arc" | "Box" | "Rc" | "Option" | "Result") {
+                            if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                                return ab.args.iter().any(|arg| match arg {
+                                    syn::GenericArgument::Type(inner) => {
+                                        Self::type_in_set(inner, names, self_matches)
+                                    }
+                                    _ => false,
+                                });
                             }
-                            _ => false,
-                        });
-                    }
-                }
-                false
-            }),
+                        }
+                        false
+                    })
+            }
             Type::Reference(r) => Self::type_in_set(&r.elem, names, self_matches),
             Type::Ptr(p) => Self::type_in_set(&p.elem, names, self_matches),
             Type::Tuple(t) => t
@@ -697,7 +702,107 @@ impl<'a> ClockHygieneVisitor<'a> {
         }
 
         let tokens: Vec<proc_macro2::TokenTree> = ts.into_iter().collect();
-        for tt in &tokens {
+        let saved_instant = self.instant_names.clone();
+        let saved_real_clock = self.real_clock_names.clone();
+        let saved_const_clock = self.const_clock_names.clone();
+
+        let mut i = 0usize;
+        while i < tokens.len() {
+            if let Some(next_i) = self.try_parse_macro_item(&tokens, i) {
+                i = next_i;
+                continue;
+            }
+            if let Some(delim_len) = macro_delim_len(&tokens, i) {
+                i += delim_len;
+                continue;
+            }
+            let start = i;
+            while i < tokens.len()
+                && macro_delim_len(&tokens, i).is_none()
+                && (i == start || !is_macro_item_start(&tokens, i))
+            {
+                i += 1;
+            }
+            let slice = &tokens[start..i];
+            let slice_ts: proc_macro2::TokenStream = slice.iter().cloned().collect();
+            if let Ok(expr) = syn::parse2::<Expr>(slice_ts) {
+                self.visit_expr(&expr);
+            } else {
+                self.scan_macro_tokens_fallback(slice);
+            }
+        }
+
+        self.instant_names = saved_instant;
+        self.real_clock_names = saved_real_clock;
+        self.const_clock_names = saved_const_clock;
+    }
+
+    fn try_parse_macro_item(
+        &mut self,
+        tokens: &[proc_macro2::TokenTree],
+        i: usize,
+    ) -> Option<usize> {
+        let mut kw_idx = i;
+        if let Some(proc_macro2::TokenTree::Ident(id)) = tokens.get(kw_idx) {
+            if unraw_ident(id) == "pub" {
+                kw_idx += 1;
+                if matches!(
+                    tokens.get(kw_idx),
+                    Some(proc_macro2::TokenTree::Group(g))
+                        if g.delimiter() == proc_macro2::Delimiter::Parenthesis
+                ) {
+                    kw_idx += 1;
+                }
+            }
+        }
+        let proc_macro2::TokenTree::Ident(kw) = tokens.get(kw_idx)? else {
+            return None;
+        };
+        let kw_str = unraw_ident(kw);
+        if !matches!(kw_str.as_str(), "use" | "type" | "const" | "static") {
+            return None;
+        }
+        let semi_rel = tokens[kw_idx..]
+            .iter()
+            .position(|t| matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ';'))?;
+        let end = kw_idx + semi_rel;
+        let slice_ts: proc_macro2::TokenStream = tokens[i..=end].iter().cloned().collect();
+        match kw_str.as_str() {
+            "use" => {
+                let item = syn::parse2::<ItemUse>(slice_ts).ok()?;
+                if !has_cfg_test_attr(&item.attrs) {
+                    self.collect_use_aliases(&item.tree);
+                    self.visit_item_use(&item);
+                }
+            }
+            "type" => {
+                let item = syn::parse2::<ItemType>(slice_ts).ok()?;
+                if !has_cfg_test_attr(&item.attrs) {
+                    self.collect_type_alias(&item);
+                    self.visit_item_type(&item);
+                }
+            }
+            "const" => {
+                let item = syn::parse2::<ItemConst>(slice_ts).ok()?;
+                if !has_cfg_test_attr(&item.attrs) {
+                    self.collect_const_clock(&item.ident, &item.ty, &item.expr);
+                    self.visit_item_const(&item);
+                }
+            }
+            "static" => {
+                let item = syn::parse2::<ItemStatic>(slice_ts).ok()?;
+                if !has_cfg_test_attr(&item.attrs) {
+                    self.collect_const_clock(&item.ident, &item.ty, &item.expr);
+                    self.visit_item_static(&item);
+                }
+            }
+            _ => return None,
+        }
+        Some(end + 1)
+    }
+
+    fn scan_macro_tokens_fallback(&mut self, tokens: &[proc_macro2::TokenTree]) {
+        for tt in tokens {
             if let proc_macro2::TokenTree::Group(g) = tt {
                 self.scan_macro_tokens(g.stream());
             }
@@ -807,6 +912,82 @@ impl<'a> ClockHygieneVisitor<'a> {
                 _ => {}
             }
         }
+    }
+}
+
+fn is_macro_item_start(tokens: &[proc_macro2::TokenTree], i: usize) -> bool {
+    let mut kw_idx = i;
+    if let Some(proc_macro2::TokenTree::Ident(id)) = tokens.get(kw_idx) {
+        if unraw_ident(id) == "pub" {
+            kw_idx += 1;
+            if matches!(
+                tokens.get(kw_idx),
+                Some(proc_macro2::TokenTree::Group(g))
+                    if g.delimiter() == proc_macro2::Delimiter::Parenthesis
+            ) {
+                kw_idx += 1;
+            }
+        }
+    }
+    let Some(proc_macro2::TokenTree::Ident(kw)) = tokens.get(kw_idx) else {
+        return false;
+    };
+    matches!(
+        unraw_ident(kw).as_str(),
+        "use" | "type" | "const" | "static"
+    ) && tokens[kw_idx..]
+        .iter()
+        .any(|t| matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ';'))
+}
+
+fn macro_delim_len(tokens: &[proc_macro2::TokenTree], i: usize) -> Option<usize> {
+    match &tokens[i] {
+        proc_macro2::TokenTree::Punct(p) => match p.as_char() {
+            ',' | ';' | '?' => Some(1),
+            '%' => {
+                if p.spacing() == proc_macro2::Spacing::Joint
+                    && matches!(
+                        tokens.get(i + 1),
+                        Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == '='
+                    )
+                {
+                    None
+                } else {
+                    Some(1)
+                }
+            }
+            '=' => {
+                if p.spacing() == proc_macro2::Spacing::Joint
+                    && matches!(
+                        tokens.get(i + 1),
+                        Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == '>'
+                    )
+                {
+                    Some(2)
+                } else if (p.spacing() == proc_macro2::Spacing::Joint
+                    && matches!(
+                        tokens.get(i + 1),
+                        Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == '='
+                    ))
+                    || (i > 0
+                        && matches!(
+                            &tokens[i - 1],
+                            proc_macro2::TokenTree::Punct(prev)
+                                if prev.spacing() == proc_macro2::Spacing::Joint
+                                    && matches!(
+                                        prev.as_char(),
+                                        '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
+                                    )
+                        ))
+                {
+                    None
+                } else {
+                    Some(1)
+                }
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1881,6 +2062,42 @@ mod tests {
         assert!(
             !rep_prod.passed && rep_prod.violations.len() == 1,
             "production mod helper_tests must be scanned and flagged: {rep_prod:?}"
+        );
+    }
+
+    #[test]
+    fn r2_02_macro_fallback_parses_items_and_delimited_exprs() {
+        let code = r#"
+            fn f() {
+                tracing::info!(ts = ?RealClock::default().now(), "msg");
+                tracing::info!(ts = ?Clock::now(&RealClock), "msg");
+                tracing::info!(ts = ?(RealClock).now(), "msg");
+                custom_mac!(foo => type I = Instant; I::now());
+                custom_mac!(foo => use std::time::Instant as I; I::now());
+            }
+        "#;
+        let v = scan_snippet("crates/ucc-core/src/lib.rs", code);
+        assert_eq!(
+            v.len(),
+            5,
+            "expected exactly 5 violations across all R2-02 macro counterexamples, got: {v:?}"
+        );
+    }
+
+    #[test]
+    fn r2_03_type_in_set_checks_qself_for_instant_alias() {
+        let code = r#"
+            trait Id { type This; }
+            impl Id for std::time::Instant { type This = Self; }
+            fn f() {
+                let _ = <<Instant as Id>::This>::now();
+            }
+        "#;
+        let v = scan_snippet("crates/ucc-core/src/lib.rs", code);
+        assert_eq!(
+            v.len(),
+            1,
+            "expected <<Instant as Id>::This>::now() to be flagged, got: {v:?}"
         );
     }
 }

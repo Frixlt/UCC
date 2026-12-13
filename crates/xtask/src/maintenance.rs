@@ -1956,48 +1956,36 @@ pub struct DeploymentState {
 
 fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
     let mut found: Option<String> = None;
-    let mut tracker = crate::release::BashLineTracker::new();
-    for line in pkgbuild.lines() {
-        let Some(col_offset) = tracker.top_level_tail_offset_and_advance(line) else {
-            continue;
-        };
-        let code = crate::release::strip_bash_comment_from(line, col_offset);
-        let remainder = &code[col_offset..];
-        for (seg_start, seg_end) in crate::release::split_bash_statements(remainder) {
-            let seg = &remainder[seg_start..seg_end];
-            for (tok_start, tok_end) in crate::release::iter_leading_bash_assignments(seg) {
-                let tok = &seg[tok_start..tok_end];
-                if let Some(rest) = tok.strip_prefix("epoch=") {
-                    let unquoted = if rest.starts_with('"') {
-                        rest.strip_prefix('"')
-                            .and_then(|s| s.strip_suffix('"'))
-                            .ok_or_else(|| {
-                                format!("Unterminated double-quoted epoch= in PKGBUILD: {line}")
-                            })?
-                    } else if rest.starts_with('\'') {
-                        rest.strip_prefix('\'')
-                            .and_then(|s| s.strip_suffix('\''))
-                            .ok_or_else(|| {
-                                format!("Unterminated single-quoted epoch= in PKGBUILD: {line}")
-                            })?
-                    } else {
-                        rest
-                    };
-                    if unquoted.is_empty() || !unquoted.chars().all(|c| c.is_ascii_digit()) {
-                        return Err(format!(
-                            "Invalid epoch= in PKGBUILD (expected non-negative integer): {line}"
-                        ));
-                    }
-                    let epoch: u64 = unquoted.parse().map_err(|_| {
-                        format!(
-                            "Invalid epoch= in PKGBUILD (expected non-negative integer): {line}"
-                        )
-                    })?;
-                    found = Some(epoch.to_string());
-                }
+    crate::release::for_each_top_level_bash_assignment(pkgbuild, |_idx, line, start, end| {
+        let tok = &line[start..end];
+        if let Some(rest) = tok.strip_prefix("epoch=") {
+            let unquoted = if rest.starts_with('"') {
+                rest.strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .ok_or_else(|| {
+                        format!("Unterminated double-quoted epoch= in PKGBUILD: {line}")
+                    })?
+            } else if rest.starts_with('\'') {
+                rest.strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                    .ok_or_else(|| {
+                        format!("Unterminated single-quoted epoch= in PKGBUILD: {line}")
+                    })?
+            } else {
+                rest
+            };
+            if unquoted.is_empty() || !unquoted.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!(
+                    "Invalid epoch= in PKGBUILD (expected non-negative integer): {line}"
+                ));
             }
+            let epoch: u64 = unquoted.parse().map_err(|_| {
+                format!("Invalid epoch= in PKGBUILD (expected non-negative integer): {line}")
+            })?;
+            found = Some(epoch.to_string());
         }
-    }
+        Ok(())
+    })?;
     crate::release::validate_bash_syntax(pkgbuild, "PKGBUILD")?;
     Ok(found.unwrap_or_else(|| "0".to_string()))
 }
@@ -6317,5 +6305,25 @@ mod tests {
                 "malformed numeric ref {malformed:?} must not be decoded"
             );
         }
+    }
+
+    #[test]
+    fn r10_02_parse_pkgbuild_epoch_respects_command_vs_assignment_continuations() {
+        assert_eq!(parse_pkgbuild_epoch("echo \\\n  epoch=99\n").unwrap(), "0");
+        assert_eq!(
+            parse_pkgbuild_epoch("echo \\\n  arg; epoch=2\n").unwrap(),
+            "2"
+        );
+        assert_eq!(parse_pkgbuild_epoch("true && \\\nepoch=4\n").unwrap(), "4");
+        assert_eq!(
+            parse_pkgbuild_epoch("pkgname=ucc; \\\nepoch=5\n").unwrap(),
+            "5"
+        );
+        assert_eq!(parse_pkgbuild_epoch("pkgrel=1 \\\nepoch=6\n").unwrap(), "6");
+        assert_eq!(parse_pkgbuild_epoch("export \\\nepoch=7\n").unwrap(), "7");
+        assert_eq!(
+            parse_pkgbuild_epoch("build() \\\n{\n  epoch=8\n}\n").unwrap(),
+            "0"
+        );
     }
 }

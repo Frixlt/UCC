@@ -532,6 +532,9 @@ pub struct BashLineTracker {
     arith_paren_depths: Vec<usize>,
     pending_heredocs: Vec<(String, bool)>,
     prev_line_continued: bool,
+    prev_line_continued_by_op: bool,
+    prev_line_continues_command: bool,
+    multiline_in_command: bool,
 }
 
 impl BashLineTracker {
@@ -542,10 +545,25 @@ impl BashLineTracker {
     }
 
     /// Returns `true` if the previous line ended at top-level with an unescaped trailing `\`
-    /// line continuation.
+    /// line continuation or an implicit binary continuation operator (`&&`, `||`, `|`, `|&`),
+    /// making it unsafe to insert a new top-level statement before the next line.
     #[must_use]
     pub fn prev_line_continued(&self) -> bool {
         self.prev_line_continued
+    }
+
+    /// Returns `true` if the previous line ended at top-level with an unescaped trailing `\`
+    /// that continues an active non-assignment command or glues directly onto the next token,
+    /// meaning segment 0 of the next line cannot start a top-level assignment.
+    #[must_use]
+    pub fn prev_line_continues_command(&self) -> bool {
+        self.prev_line_continues_command
+    }
+
+    fn clear_line_continuation(&mut self) {
+        self.prev_line_continued = false;
+        self.prev_line_continued_by_op = false;
+        self.prev_line_continues_command = false;
     }
 
     fn in_multiline_quote(&self) -> bool {
@@ -569,14 +587,76 @@ impl BashLineTracker {
             && self.pending_heredocs.is_empty()
     }
 
-    fn update_line_continuation(&mut self, line: &str, top_level_start: Option<usize>) {
-        self.prev_line_continued = match top_level_start {
-            Some(start) if self.is_top_level_state() => {
-                let code = strip_bash_comment_from(line, start);
-                ends_with_unescaped_backslash(&code[start..])
-            }
-            _ => false,
+    fn tail_ends_in_command(tail: &str, prior_in_cmd: bool) -> bool {
+        let segments = split_bash_statements(tail);
+        let Some(&(last_start, last_end)) = segments.last() else {
+            return prior_in_cmd;
         };
+        if segments.len() == 1 && prior_in_cmd {
+            return true;
+        }
+        let last_seg = &tail[last_start..last_end];
+        scan_leading_bash_assignments(last_seg).1
+    }
+
+    fn line_tail_ends_in_command(line: &str, start: usize, prior_in_cmd: bool) -> bool {
+        let code = strip_bash_comment_from(line, start);
+        Self::tail_ends_in_command(&code[start..], prior_in_cmd)
+    }
+
+    fn finish_top_level_tail(&mut self, line: &str, start: usize, prior_in_cmd: bool) {
+        if self.is_at_top_level_expr() {
+            self.multiline_in_command = false;
+        } else {
+            self.multiline_in_command = Self::line_tail_ends_in_command(line, start, prior_in_cmd);
+        }
+        self.update_line_continuation(line, Some(start), prior_in_cmd);
+    }
+
+    fn update_line_continuation(
+        &mut self,
+        line: &str,
+        top_level_start: Option<usize>,
+        prior_in_cmd: bool,
+    ) {
+        let Some(start) = top_level_start.filter(|_| self.is_top_level_state()) else {
+            self.clear_line_continuation();
+            return;
+        };
+        let code = strip_bash_comment_from(line, start);
+        let tail = &code[start..];
+        if ends_with_unescaped_backslash(tail) {
+            self.prev_line_continued = true;
+            self.prev_line_continued_by_op = false;
+            let tail_no_cr = tail.strip_suffix('\r').unwrap_or(tail);
+            let tail_before_bs = &tail_no_cr[..tail_no_cr.len() - 1];
+            let code_no_cr = code.strip_suffix('\r').unwrap_or(code);
+            let code_before_bs = &code_no_cr[..code_no_cr.len() - 1];
+            let code_before_bytes = code_before_bs.as_bytes();
+            let glued_token = code_before_bytes.last().is_some_and(|&b| {
+                let is_sep = matches!(b, b' ' | b'\t')
+                    || (matches!(b, b';' | b'&' | b'|')
+                        && !has_odd_leading_backslashes(
+                            code_before_bytes,
+                            code_before_bytes.len() - 1,
+                        ));
+                !is_sep
+            });
+            self.prev_line_continues_command = if glued_token {
+                true
+            } else {
+                Self::tail_ends_in_command(tail_before_bs, prior_in_cmd)
+            };
+        } else if ends_with_bash_continuation_operator(tail) {
+            self.prev_line_continued = true;
+            self.prev_line_continued_by_op = true;
+            self.prev_line_continues_command = false;
+        } else if self.prev_line_continued_by_op && tail.trim().is_empty() {
+            self.prev_line_continued = true;
+            self.prev_line_continues_command = false;
+        } else {
+            self.clear_line_continuation();
+        }
     }
 
     fn is_top_level_func_header_without_brace(line: &str) -> bool {
@@ -584,6 +664,11 @@ impl BashLineTracker {
             return false;
         }
         let code = strip_bash_comment(line).trim_end();
+        let code = if ends_with_unescaped_backslash(code) {
+            code[..code.len() - 1].trim_end()
+        } else {
+            code
+        };
         if code.is_empty() || code.ends_with('{') {
             return false;
         }
@@ -956,7 +1041,7 @@ impl BashLineTracker {
             if candidate == delim.as_str() {
                 self.pending_heredocs.remove(0);
             }
-            self.prev_line_continued = false;
+            self.clear_line_continuation();
             return None;
         }
 
@@ -966,36 +1051,39 @@ impl BashLineTracker {
                     if let Some(expr_end) =
                         self.scan_quotes_and_heredocs_until_top_level(line, tail_offset, true)
                     {
+                        let prior_in_cmd = self.multiline_in_command;
                         self.scan_quotes_and_heredocs_from(line, expr_end);
-                        self.update_line_continuation(line, Some(expr_end));
+                        self.finish_top_level_tail(line, expr_end, prior_in_cmd);
                         if !self.in_func {
                             return next_statement_offset_after(line, expr_end);
                         }
                     } else {
-                        self.prev_line_continued = false;
+                        self.clear_line_continuation();
                     }
                 } else {
+                    let prior_in_cmd = self.multiline_in_command;
                     self.scan_quotes_and_heredocs_from(line, tail_offset);
-                    self.update_line_continuation(line, Some(tail_offset));
+                    self.finish_top_level_tail(line, tail_offset, prior_in_cmd);
                     if !self.in_func {
                         return next_statement_offset_after(line, tail_offset);
                     }
                 }
             } else {
-                self.prev_line_continued = false;
+                self.clear_line_continuation();
             }
             return None;
         }
 
         if self.in_nested_expr() {
             if let Some(expr_end) = self.scan_quotes_and_heredocs_until_top_level(line, 0, true) {
+                let prior_in_cmd = self.multiline_in_command;
                 self.scan_quotes_and_heredocs_from(line, expr_end);
-                self.update_line_continuation(line, Some(expr_end));
+                self.finish_top_level_tail(line, expr_end, prior_in_cmd);
                 if !self.in_func {
                     return next_statement_offset_after(line, expr_end);
                 }
             } else {
-                self.prev_line_continued = false;
+                self.clear_line_continuation();
             }
             return None;
         }
@@ -1004,11 +1092,11 @@ impl BashLineTracker {
             if is_top_level_func_end(line) {
                 self.in_func = false;
                 self.scan_quotes_and_heredocs_from(line, 1);
-                self.update_line_continuation(line, Some(1));
+                self.finish_top_level_tail(line, 1, false);
                 return next_statement_offset_after(line, 1);
             }
             self.scan_quotes_and_heredocs(line);
-            self.prev_line_continued = false;
+            self.clear_line_continuation();
             return None;
         }
 
@@ -1017,7 +1105,7 @@ impl BashLineTracker {
             let trimmed_start = code.trim_start();
             let trimmed = trimmed_start.trim_end();
             if trimmed.is_empty() {
-                self.prev_line_continued = false;
+                self.clear_line_continuation();
                 return None;
             }
             self.pending_func_brace = false;
@@ -1025,11 +1113,12 @@ impl BashLineTracker {
                 let brace_idx = code.len() - trimmed_start.len();
                 self.scan_quotes_and_heredocs(line);
                 if let Some(rel_end) = Self::brace_group_closes_on_line(trimmed) {
-                    self.update_line_continuation(line, Some(brace_idx + rel_end));
+                    self.finish_top_level_tail(line, brace_idx + rel_end, false);
                     return next_statement_offset_after(line, brace_idx + rel_end);
                 }
                 self.in_func = true;
-                self.prev_line_continued = false;
+                self.multiline_in_command = false;
+                self.clear_line_continuation();
                 return None;
             }
         }
@@ -1037,22 +1126,25 @@ impl BashLineTracker {
         if let Some((brace_idx, after_header)) = split_top_level_func_header_with_brace(line) {
             self.scan_quotes_and_heredocs(line);
             if let Some(rel_end) = Self::brace_group_closes_on_line(after_header) {
-                self.update_line_continuation(line, Some(brace_idx + rel_end));
+                self.finish_top_level_tail(line, brace_idx + rel_end, false);
                 return next_statement_offset_after(line, brace_idx + rel_end);
             }
             self.in_func = true;
-            self.prev_line_continued = false;
+            self.multiline_in_command = false;
+            self.clear_line_continuation();
             return None;
         }
 
         if Self::is_top_level_func_header_without_brace(line) {
             self.pending_func_brace = true;
-            self.prev_line_continued = false;
+            self.multiline_in_command = false;
+            self.clear_line_continuation();
             return None;
         }
 
+        let prior_in_cmd = self.prev_line_continues_command;
         self.scan_quotes_and_heredocs(line);
-        self.update_line_continuation(line, Some(0));
+        self.finish_top_level_tail(line, 0, prior_in_cmd);
         Some(0)
     }
 
@@ -1207,12 +1299,44 @@ impl ParenScanState {
     }
 }
 
+fn has_odd_leading_backslashes(bytes: &[u8], idx: usize) -> bool {
+    bytes[..idx]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
 /// Returns `true` if `s` (ignoring a single trailing `\r`) ends with an odd number of
 /// consecutive backslashes (`\`), indicating an unescaped trailing backslash.
 pub fn ends_with_unescaped_backslash(s: &str) -> bool {
     let trimmed = s.strip_suffix('\r').unwrap_or(s);
     let bs_count = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
     bs_count % 2 == 1
+}
+
+/// Returns `true` if comment-stripped top-level Bash code `s` ends with an unescaped
+/// binary continuation operator (`&&`, `||`, `|`, or `|&`), excluding clobber redirection `>|`.
+pub fn ends_with_bash_continuation_operator(s: &str) -> bool {
+    let trimmed = s.trim_end();
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    if bytes.ends_with(b"&&") || bytes.ends_with(b"||") {
+        return !has_odd_leading_backslashes(bytes, len - 2);
+    }
+    if bytes.ends_with(b"|&") {
+        let is_clobber =
+            len >= 3 && bytes[len - 3] == b'>' && !has_odd_leading_backslashes(bytes, len - 3);
+        return !is_clobber && !has_odd_leading_backslashes(bytes, len - 2);
+    }
+    if bytes.ends_with(b"|") {
+        let is_clobber =
+            len >= 2 && bytes[len - 2] == b'>' && !has_odd_leading_backslashes(bytes, len - 2);
+        return !is_clobber && !has_odd_leading_backslashes(bytes, len - 1);
+    }
+    false
 }
 
 fn check_unsupported_checksum_assignment(tok: &str) -> Result<(), String> {
@@ -1252,7 +1376,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     let mut tracker = BashLineTracker::new();
     let mut sha_paren_state: Option<ParenScanState> = None;
     for (idx, line) in lines.iter().enumerate() {
-        let prev_continued = tracker.prev_line_continued();
+        let prev_continued = tracker.prev_line_continues_command();
         let col_offset = if let Some(ref mut paren_state) = sha_paren_state {
             tracker.scan_quotes_and_heredocs(line);
             let (close_pos, refs_var) =
@@ -1263,11 +1387,11 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             match close_pos {
                 Some(close_pos) => {
                     sha_paren_state = None;
-                    tracker.update_line_continuation(line, Some(close_pos + 1));
+                    tracker.finish_top_level_tail(line, close_pos + 1, false);
                     close_pos + 1
                 }
                 None => {
-                    tracker.prev_line_continued = false;
+                    tracker.clear_line_continuation();
                     continue;
                 }
             }
@@ -1360,7 +1484,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     let mut col_offset = 0usize;
     while i < lines.len() {
         let prev_continued = if col_offset == 0 {
-            let pc = tracker.prev_line_continued();
+            let pc = tracker.prev_line_continues_command();
             let Some(offset) = tracker.top_level_tail_offset_and_advance(&lines[i]) else {
                 i += 1;
                 continue;
@@ -1504,8 +1628,11 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             // Continue inspecting any statements after the closing `)` on `end_j` via the
             // same loop logic using `col_offset`.
             let next_offset = end_close_pos + 1;
-            tracker
-                .update_line_continuation(&lines[end_j], Some(next_offset.min(lines[end_j].len())));
+            tracker.finish_top_level_tail(
+                &lines[end_j],
+                next_offset.min(lines[end_j].len()),
+                false,
+            );
             let end_code =
                 strip_bash_comment_from(&lines[end_j], next_offset.min(lines[end_j].len()));
             if next_offset < end_code.len() {
@@ -1692,11 +1819,7 @@ fn is_bash_identifier(tok: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Iterates leading `NAME=VALUE` assignment tokens in a simple Bash command segment `seg`,
-/// skipping leading compound-command keywords (`if`, `while`, `until`, `then`, `else`, `elif`,
-/// `do`, `{`, `!`) and assignment builtins (`export`, `readonly`, `declare`, `typeset` and their
-/// `-*` / `+*` flags), and stopping at the first non-assignment command word.
-pub fn iter_leading_bash_assignments(seg: &str) -> Vec<(usize, usize)> {
+fn scan_leading_bash_assignments(seg: &str) -> (Vec<(usize, usize)>, bool) {
     let bytes = seg.as_bytes();
     let len = bytes.len();
     let mut out = Vec::new();
@@ -1750,15 +1873,60 @@ pub fn iter_leading_bash_assignments(seg: &str) -> Vec<(usize, usize)> {
                 i = tok_end;
                 continue;
             }
-            break;
+            return (out, true);
         }
         if !is_bash_assignment_token(tok) {
-            break;
+            return (out, true);
         }
         out.push((i, tok_end));
         i = tok_end;
     }
-    out
+    (out, false)
+}
+
+/// Iterates leading `NAME=VALUE` assignment tokens in a simple Bash command segment `seg`,
+/// skipping leading compound-command keywords (`if`, `while`, `until`, `then`, `else`, `elif`,
+/// `do`, `{`, `!`) and assignment builtins (`export`, `readonly`, `declare`, `typeset` and their
+/// `-*` / `+*` flags), and stopping at the first non-assignment command word.
+pub fn iter_leading_bash_assignments(seg: &str) -> Vec<(usize, usize)> {
+    scan_leading_bash_assignments(seg).0
+}
+
+/// Visits every top-level leading `NAME=VALUE` assignment token in shell manifest `content`
+/// outside function bodies, multiline strings/expressions, heredocs, and continued command lines.
+///
+/// Calls `on_assignment(line_idx, line, tok_start, tok_end)` where `&line[tok_start..tok_end]`
+/// is the assignment token.
+pub fn for_each_top_level_bash_assignment<F>(
+    content: &str,
+    mut on_assignment: F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, &str, usize, usize) -> Result<(), String>,
+{
+    let mut tracker = BashLineTracker::new();
+    for (idx, line) in content.lines().enumerate() {
+        let prev_continues_cmd = tracker.prev_line_continues_command();
+        let Some(col_offset) = tracker.top_level_tail_offset_and_advance(line) else {
+            continue;
+        };
+        let code = strip_bash_comment_from(line, col_offset);
+        let remainder = &code[col_offset..];
+        for (seg_idx, (seg_start, seg_end)) in
+            split_bash_statements(remainder).into_iter().enumerate()
+        {
+            if prev_continues_cmd && col_offset == 0 && seg_idx == 0 {
+                continue;
+            }
+            let seg = &remainder[seg_start..seg_end];
+            for (tok_start, tok_end) in iter_leading_bash_assignments(seg) {
+                let abs_start = col_offset + seg_start + tok_start;
+                let abs_end = col_offset + seg_start + tok_end;
+                on_assignment(idx, line, abs_start, abs_end)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn split_first_bash_token(s: &str) -> (&str, &str) {
@@ -3083,5 +3251,180 @@ sha256sums=(
             .expect("Pass 2 must skip continued first segment and rewrite second segment");
         assert!(out2.contains("echo \\\nsha256sums='arg'\n"));
         assert!(out2.contains(&format!("  arg; sha256sums=('{SAMPLE_HASH_B}')\n")));
+    }
+
+    #[test]
+    fn r10_r4_01_r6_01_continuation_command_vs_assignment_and_multiline_array() {
+        // 1. `true && \`, `pkgname=ucc; \`, `pkgrel=1 \`, `export \`, `declare -a \`
+        //    set `prev_line_continued` (unsafe insert) but NOT `prev_line_continues_command`.
+        for line in [
+            "true && \\",
+            "pkgname=ucc; \\",
+            "pkgrel=1 \\",
+            "export \\",
+            "declare -a \\",
+            "\\",
+        ] {
+            let mut t = BashLineTracker::new();
+            assert_eq!(t.top_level_tail_offset_and_advance(line), Some(0));
+            assert!(
+                t.prev_line_continued(),
+                "expected prev_line_continued=true for {line:?}"
+            );
+            assert!(
+                !t.prev_line_continues_command(),
+                "expected prev_line_continues_command=false for {line:?}"
+            );
+        }
+
+        // 2. Non-assignment commands and glued tokens set `prev_line_continues_command`.
+        for line in ["echo foo \\", "cat \\", "foo\\", "pkgrel=1\\"] {
+            let mut t = BashLineTracker::new();
+            assert_eq!(t.top_level_tail_offset_and_advance(line), Some(0));
+            assert!(t.prev_line_continued());
+            assert!(
+                t.prev_line_continues_command(),
+                "expected prev_line_continues_command=true for {line:?}"
+            );
+        }
+
+        // 3. `echo "a\nb" \` continues a command, whereas `sha256sums=(\n 'SKIP'\n) \`
+        //    closes a leading assignment so the next line is a fresh assignment position.
+        let mut t_cmd = BashLineTracker::new();
+        assert_eq!(t_cmd.top_level_tail_offset_and_advance("echo \"a"), Some(0));
+        assert_eq!(t_cmd.top_level_tail_offset_and_advance("b\" \\"), None);
+        assert!(t_cmd.prev_line_continued());
+        assert!(t_cmd.prev_line_continues_command());
+
+        let mut t_arr = BashLineTracker::new();
+        assert_eq!(
+            t_arr.top_level_tail_offset_and_advance("sha256sums=("),
+            Some(0)
+        );
+        assert_eq!(t_arr.top_level_tail_offset_and_advance("  'SKIP'"), None);
+        assert_eq!(t_arr.top_level_tail_offset_and_advance(") \\"), None);
+        assert!(t_arr.prev_line_continued());
+        assert!(!t_arr.prev_line_continues_command());
+
+        // 4. `pkgrel=1 \\n_release_sha256='stale'` must be detected as a duplicate assignment.
+        let dup_var = concat!(
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "pkgrel=1 \\\n",
+            "_release_sha256='stale'\n",
+            "sha256sums=(\"$_release_sha256\")\n",
+        );
+        let err_var = rewrite_pkgbuild_sha256(dup_var, SAMPLE_HASH_A)
+            .expect_err("duplicate _release_sha256= after `pkgrel=1 \\` must be detected");
+        assert!(
+            err_var.contains("Found 2 _release_sha256="),
+            "unexpected error: {err_var}"
+        );
+
+        // 5. `sha256sums=(\n 'SKIP'\n) \\\nsha256sums=('STALE')` must be detected as duplicate.
+        let dup_arr = concat!(
+            "sha256sums=(\n",
+            "  'SKIP'\n",
+            ") \\\n",
+            "sha256sums=('STALE')\n",
+        );
+        let err_arr = rewrite_pkgbuild_sha256(dup_arr, SAMPLE_HASH_A)
+            .expect_err("duplicate sha256sums= after multiline array + `\\` must be detected");
+        assert!(
+            err_arr.contains("Found 2 non-empty sha256sums="),
+            "unexpected error: {err_arr}"
+        );
+
+        // 6. Glued token `foo\\\n_release_sha256=1` is NOT a top-level assignment.
+        let glued = concat!(
+            "foo\\\n",
+            "_release_sha256=1\n",
+            "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "sha256sums=(\"$_release_sha256\")\n",
+        );
+        let out_glued = rewrite_pkgbuild_sha256(glued, SAMPLE_HASH_A)
+            .expect("glued token continuation must not create a false _release_sha256=");
+        assert!(out_glued.contains(&format!("\n_release_sha256='{SAMPLE_HASH_A}'\n")));
+    }
+
+    #[test]
+    fn r10_r4_02_func_header_with_trailing_backslash_enters_func_body() {
+        for header in ["build() \\", "function build \\", "function build() \\"] {
+            let pkgbuild = format!(
+                concat!(
+                    "_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+                    "sha256sums=(\"$_release_sha256\")\n",
+                    "{header}\n",
+                    "{{\n",
+                    "  _release_sha256='inside'\n",
+                    "}}\n",
+                ),
+                header = header,
+            );
+            let out = rewrite_pkgbuild_sha256(&pkgbuild, SAMPLE_HASH_A)
+                .unwrap_or_else(|e| panic!("header {header:?} must enter function body: {e}"));
+            assert!(out.contains(&format!("_release_sha256='{SAMPLE_HASH_A}'\n")));
+            assert!(out.contains("  _release_sha256='inside'\n"));
+        }
+    }
+
+    #[test]
+    fn r10_r6_02_operator_continuation_sets_prev_line_continued_without_command_skip() {
+        for line in [
+            "pkgver=1.0.0; false &&",
+            "pkgver=1.0.0; false ||",
+            "pkgver=1.0.0; echo hi |",
+            "pkgver=1.0.0; echo hi |&",
+            "pkgver=1.0.0; false && # trailing comment",
+        ] {
+            let mut t = BashLineTracker::new();
+            assert_eq!(t.top_level_tail_offset_and_advance(line), Some(0));
+            assert!(
+                t.prev_line_continued(),
+                "operator continuation must set prev_line_continued for {line:?}"
+            );
+            assert!(
+                !t.prev_line_continues_command(),
+                "operator continuation must not set prev_line_continues_command for {line:?}"
+            );
+        }
+
+        // Clobber redirect `>|`, escaped `\|`, background `&`, and comments must NOT trigger.
+        for line in [
+            "echo hi >|",
+            "echo hi \\|",
+            "echo hi \\&&",
+            "echo hi &",
+            "echo hi # &&",
+            "echo \"hi |\"",
+        ] {
+            assert!(
+                !ends_with_bash_continuation_operator(strip_bash_comment(line)),
+                "unexpected operator continuation for {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r10_02_for_each_top_level_bash_assignment_handles_continuations() {
+        let script = concat!(
+            "true && \\\n",
+            "pkgver=9.9.9\n",
+            "pkgname=ucc; \\\n",
+            "pkgrel=2\n",
+            "echo \\\n",
+            "  epoch=99\n",
+            "export \\\n",
+            "  epoch=3\n",
+        );
+        let mut found = Vec::new();
+        for_each_top_level_bash_assignment(script, |_idx, line, start, end| {
+            found.push(line[start..end].to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            found,
+            vec!["pkgver=9.9.9", "pkgname=ucc", "pkgrel=2", "epoch=3"]
+        );
     }
 }

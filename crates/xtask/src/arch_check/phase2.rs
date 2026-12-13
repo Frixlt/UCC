@@ -13,8 +13,9 @@ use syn::{
 };
 
 use super::rust_ast::{
-    attr_has_path_override, expr_is_cfg_test, has_cfg_test_attr, impl_item_attrs, item_attrs,
-    path_is_unraw_ident, stmt_is_cfg_test, trait_item_attrs, unraw_ident,
+    attr_has_path_override, collect_cfg_test_only_files, expr_is_cfg_test, has_cfg_test_attr,
+    impl_item_attrs, item_attrs, normalize_lexical_path, path_is_unraw_ident, stmt_is_cfg_test,
+    trait_item_attrs, unraw_ident,
 };
 use super::{
     check_existing_ancestors_no_symlinks, check_path_no_symlinks, Phase2GateReport,
@@ -146,11 +147,18 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
         Ok(f) => f,
         Err(e) => return Phase2GateReport::err(RULE, e),
     };
+    let cfg_test_only = match collect_cfg_test_only_files(&rs_files) {
+        Ok(set) => set,
+        Err(e) => return Phase2GateReport::err(RULE, e),
+    };
 
     let mut bounds = KernelSafetyBounds::default();
     let (mut saw_min, mut saw_max) = (false, false);
     let mut violations = Vec::new();
     for path in &rs_files {
+        if cfg_test_only.contains(&normalize_lexical_path(path)) {
+            continue;
+        }
         let rel = path
             .strip_prefix(repo_root)
             .unwrap_or(path)
@@ -430,6 +438,56 @@ struct ValidationHygieneVisitor<'a> {
 }
 
 impl<'ast> Visit<'ast> for ValidationHygieneVisitor<'_> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        if !has_cfg_test_attr(&file.attrs) {
+            visit::visit_file(self, file);
+        }
+    }
+    fn visit_item(&mut self, item: &'ast Item) {
+        if !has_cfg_test_attr(item_attrs(item)) {
+            visit::visit_item(self, item);
+        }
+    }
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if !has_cfg_test_attr(impl_item_attrs(item)) {
+            visit::visit_impl_item(self, item);
+        }
+    }
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if !has_cfg_test_attr(trait_item_attrs(item)) {
+            visit::visit_trait_item(self, item);
+        }
+    }
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if !stmt_is_cfg_test(stmt) {
+            visit::visit_stmt(self, stmt);
+        }
+    }
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if !has_cfg_test_attr(&arm.attrs) {
+            visit::visit_arm(self, arm);
+        }
+    }
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if !expr_is_cfg_test(expr) {
+            visit::visit_expr(self, expr);
+        }
+    }
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if !has_cfg_test_attr(&field.attrs) {
+            visit::visit_field(self, field);
+        }
+    }
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if !has_cfg_test_attr(&variant.attrs) {
+            visit::visit_variant(self, variant);
+        }
+    }
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        if !has_cfg_test_attr(&fv.attrs) {
+            visit::visit_field_value(self, fv);
+        }
+    }
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
         if !has_cfg_test_attr(&item.attrs) {
             visit::visit_item_mod(self, item);
@@ -1287,6 +1345,114 @@ pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{ match addr {{ 0x07B9
                 ("MAX_DEADMAN_MS".to_string(), 30_000),
             ],
             "expected only production field/variant bound constants"
+        );
+    }
+
+    #[test]
+    fn r10_01_kernel_validation_bounds_skips_out_of_line_cfg_test_modules() {
+        let tmp = TempDir::new().unwrap();
+        let val_dir = tmp.path().join("kernel/uwcc-rs/src");
+        let sc_dir = tmp.path().join("tools/ucc-safety-contract/src");
+        fs::create_dir_all(&val_dir).unwrap();
+        fs::create_dir_all(&sc_dir).unwrap();
+
+        let gen_src = format!(
+            "{}
+pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {{ match addr {{ 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 }} }}
+",
+            sample_consts()
+        );
+        let val_src = format!(
+            "{}
+pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {{ super::validation_gen::ec_write_clear_mask_gen(addr) }}
+",
+            sample_consts()
+        );
+        fs::write(val_dir.join("validation_gen.rs"), &gen_src).unwrap();
+        fs::write(val_dir.join("validation.rs"), &val_src).unwrap();
+
+        // Out-of-line #[cfg(test)] mod tests must NOT bypass missing production bounds.
+        fs::write(sc_dir.join("lib.rs"), "#[cfg(test)]\nmod tests;\n").unwrap();
+        fs::write(
+            sc_dir.join("tests.rs"),
+            "pub const MIN_DEADMAN_MS: u64 = 1000;\npub const MAX_DEADMAN_MS: u64 = 30_000;\n",
+        )
+        .unwrap();
+        let rep_missing = check_kernel_validation_bounds(tmp.path());
+        assert!(
+            !rep_missing.passed,
+            "out-of-line #[cfg(test)] mod tests must not satisfy missing production bounds: {rep_missing:?}"
+        );
+        assert!(
+            rep_missing
+                .violations
+                .iter()
+                .any(|m| m.contains("missing `deadman_min_ms`/`MIN_DEADMAN_MS`")),
+            "expected missing MIN_DEADMAN_MS violation, got: {rep_missing:?}"
+        );
+        assert!(
+            rep_missing
+                .violations
+                .iter()
+                .any(|m| m.contains("missing `deadman_max_ms`/`MAX_DEADMAN_MS`")),
+            "expected missing MAX_DEADMAN_MS violation, got: {rep_missing:?}"
+        );
+
+        // With valid production bounds, out-of-line #[cfg(test)] mod tests must NOT cause false positives.
+        fs::write(
+            sc_dir.join("lib.rs"),
+            "#[cfg(test)]\nmod tests;\npub const MIN_DEADMAN_MS: u64 = 5_000;\npub const MAX_DEADMAN_MS: u64 = 30_000;\n",
+        )
+        .unwrap();
+        fs::write(
+            sc_dir.join("tests.rs"),
+            "pub const MIN_DEADMAN_MS: u64 = 1000;\npub const MAX_DEADMAN_MS: u64 = 1;\n",
+        )
+        .unwrap();
+        let rep_ok = check_kernel_validation_bounds(tmp.path());
+        assert!(
+            rep_ok.passed && rep_ok.error.is_none(),
+            "out-of-line #[cfg(test)] mod tests must not cause false positives: {rep_ok:?}"
+        );
+    }
+
+    #[test]
+    fn r10_03_validation_hygiene_visitor_skips_cfg_test_items() {
+        let test_only = r#"
+            #[cfg(test)]
+            fn test_helper() {
+                include!("fixture.rs");
+            }
+        "#;
+        let file = syn::parse_file(test_only).unwrap();
+        let mut violations = Vec::new();
+        ValidationHygieneVisitor {
+            rel: KERNEL_VALIDATION_REL_PATH,
+            violations: &mut violations,
+        }
+        .visit_file(&file);
+        assert!(
+            violations.is_empty(),
+            "#[cfg(test)] fn with include! must be skipped by ValidationHygieneVisitor: {violations:?}"
+        );
+
+        let prod_code = r#"
+            fn prod_helper() {
+                include!("fixture.rs");
+            }
+        "#;
+        let prod_file = syn::parse_file(prod_code).unwrap();
+        let mut prod_violations = Vec::new();
+        ValidationHygieneVisitor {
+            rel: KERNEL_VALIDATION_REL_PATH,
+            violations: &mut prod_violations,
+        }
+        .visit_file(&prod_file);
+        assert!(
+            prod_violations
+                .iter()
+                .any(|m| m.contains("forbidden `include!` macro")),
+            "production include! must still be flagged by ValidationHygieneVisitor: {prod_violations:?}"
         );
     }
 }
