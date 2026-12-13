@@ -2823,15 +2823,52 @@ fn assert_job_has_no_secrets(job_block: &str) {
         );
     }
 
-    // (c) Forbid `secrets: inherit` (ignoring case and whitespace).
+    // (c) Forbid `secrets: inherit` (ignoring case and whitespace), including
+    // multiline YAML scalars and block scalars (`|`, `>`, `>-`, ...).
+    let mut pending_secrets_indent: Option<usize> = None;
+    let mut pending_secrets_is_block = false;
     for line in job_block.lines() {
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
         let clean = strip_yaml_comment(line).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(pending_indent) = pending_secrets_indent {
+            if indent <= pending_indent {
+                pending_secrets_indent = None;
+                pending_secrets_is_block = false;
+            } else {
+                if clean
+                    .trim_matches(['"', '\''])
+                    .eq_ignore_ascii_case("inherit")
+                {
+                    panic!("job must not inherit workflow secrets (`secrets: inherit`): `{clean}`");
+                }
+                if pending_secrets_is_block {
+                    continue;
+                }
+                pending_secrets_indent = None;
+            }
+        }
         for segment in clean.split([',', '{', '}']) {
             if let Some((key, val)) = segment.split_once(':') {
                 let key = key.trim().trim_matches(|c| c == '"' || c == '\'');
                 let val = val.trim().trim_matches(|c| c == '"' || c == '\'');
                 if key.eq_ignore_ascii_case("secrets") && val.eq_ignore_ascii_case("inherit") {
                     panic!("job must not inherit workflow secrets (`secrets: inherit`): `{clean}`");
+                }
+            }
+        }
+        if let Some((key, val)) = clean.split_once(':') {
+            let key = key.trim().trim_matches(['"', '\'']);
+            let val = val.trim();
+            if key.eq_ignore_ascii_case("secrets") {
+                if val.is_empty() {
+                    pending_secrets_indent = Some(indent);
+                    pending_secrets_is_block = false;
+                } else if is_yaml_block_scalar_header(val) {
+                    pending_secrets_indent = Some(indent);
+                    pending_secrets_is_block = true;
                 }
             }
         }
@@ -5730,6 +5767,18 @@ fn assert_job_has_no_secrets_rejects_case_bracket_tojson_and_inherit() {
         (
             "arch_repo_gpg_passphrase (mixed case)",
             "  job:\n    env:\n      PASS: $Arch_Repo_Gpg_Passphrase\n",
+        ),
+        (
+            "secrets:\\n      inherit",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    secrets:\n      inherit\n",
+        ),
+        (
+            "secrets: >-\\n      inherit",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    secrets: >-\n      inherit\n",
+        ),
+        (
+            "secrets: |\\n      INHERIT",
+            "  job:\n    uses: ./.github/workflows/reusable.yml\n    secrets: |\n      INHERIT\n",
         ),
     ];
 

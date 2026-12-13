@@ -1047,6 +1047,14 @@ fn find_close_tag_skipping_special(
                 .find("-->")
                 .ok_or_else(|| format!("Unterminated XML comment in {}", path.display()))?;
             pos = lt + 4 + end + 3;
+        } else if xml[lt..].starts_with("<?") {
+            let end = xml[lt + 2..].find("?>").ok_or_else(|| {
+                format!(
+                    "Unterminated XML processing instruction in {}",
+                    path.display()
+                )
+            })?;
+            pos = lt + 2 + end + 2;
         } else if let Some(close_end) = match_xml_close_tag(xml, lt, tag_name) {
             return Ok(Some((lt, close_end)));
         } else {
@@ -1086,6 +1094,16 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
                 .find("-->")
                 .ok_or_else(|| format!("Unterminated XML comment in {}", path.display()))?;
             pos = tag_start + 4 + end + 3;
+            continue;
+        }
+        if xml[tag_start..].starts_with("<?") {
+            let end = xml[tag_start + 2..].find("?>").ok_or_else(|| {
+                format!(
+                    "Unterminated XML processing instruction in {}",
+                    path.display()
+                )
+            })?;
+            pos = tag_start + 2 + end + 2;
             continue;
         }
         if let Some(close_end) = match_xml_close_tag(&xml, tag_start, "testsuites") {
@@ -1249,6 +1267,11 @@ fn has_child_tag(body: &str, tag: &str) -> bool {
                 Some(end) => pos = lt + 4 + end + 3,
                 None => return false,
             }
+        } else if body[lt..].starts_with("<?") {
+            match body[lt + 2..].find("?>") {
+                Some(end) => pos = lt + 2 + end + 2,
+                None => return false,
+            }
         } else if body[lt..].starts_with(&pat) {
             let after = lt + pat.len();
             let next_b = body.as_bytes().get(after).copied().unwrap_or(0);
@@ -1287,6 +1310,9 @@ fn decode_xml_entities(raw: &str) -> String {
         } else if let Some(tail) = after.strip_prefix("&apos;") {
             out.push('\'');
             rest = tail;
+        } else if let Some((ch, tail)) = decode_xml_numeric_char_ref(after) {
+            out.push(ch);
+            rest = tail;
         } else {
             out.push('&');
             rest = &after[1..];
@@ -1294,6 +1320,29 @@ fn decode_xml_entities(raw: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn decode_xml_numeric_char_ref(after: &str) -> Option<(char, &str)> {
+    let body = after.strip_prefix("&#")?;
+    let semi = body.find(';')?;
+    let digits = &body[..semi];
+    let tail = &body[semi + 1..];
+    let code = if let Some(hex) = digits
+        .strip_prefix('x')
+        .or_else(|| digits.strip_prefix('X'))
+    {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u32>().ok()?
+    };
+    let ch = char::from_u32(code)?;
+    Some((ch, tail))
 }
 
 fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
@@ -6157,5 +6206,116 @@ mod tests {
             ),
             Some("a & b <c> \"d\" 'e' &lt;".to_string())
         );
+    }
+
+    #[test]
+    fn r7_01_parse_junit_xml_handles_processing_instructions() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let close_in_pi = tmp.path().join("close_in_pi.xml");
+        fs::write(
+            &close_in_pi,
+            r#"<testsuite><testcase name="real_fail"><?pi </testcase> ?><failure/></testcase></testsuite>"#,
+        )
+        .unwrap();
+        let summary =
+            parse_junit_xml(&close_in_pi).expect("PI containing </testcase> must be skipped");
+        assert_eq!(summary.total, 1);
+        assert_eq!(summary.failed_names, vec!["real_fail".to_string()]);
+
+        let failure_in_pi = tmp.path().join("failure_in_pi.xml");
+        fs::write(
+            &failure_in_pi,
+            r#"<testsuite><testcase name="ok"><?pi <failure/> ?></testcase></testsuite>"#,
+        )
+        .unwrap();
+        let summary =
+            parse_junit_xml(&failure_in_pi).expect("PI containing <failure/> must be skipped");
+        assert_eq!(summary.total, 1);
+        assert!(summary.failed_names.is_empty());
+
+        let suite_in_pi = tmp.path().join("suite_in_pi.xml");
+        fs::write(
+            &suite_in_pi,
+            r#"<?pi <testsuite><testcase name="ghost"/></testsuite> ?><not-junit/>"#,
+        )
+        .unwrap();
+        let err = parse_junit_xml(&suite_in_pi)
+            .expect_err("PI containing <testsuite> must not satisfy root check");
+        assert!(
+            err.contains("Missing <testsuite> or <testsuites> root element"),
+            "unexpected error: {err}"
+        );
+
+        let unterminated_pi = tmp.path().join("unterminated_pi.xml");
+        fs::write(&unterminated_pi, r#"<?xml version="1.0""#).unwrap();
+        let err = parse_junit_xml(&unterminated_pi)
+            .expect_err("unterminated XML processing instruction must fail closed");
+        assert!(
+            err.contains("Unterminated XML processing instruction in"),
+            "unexpected error: {err}"
+        );
+
+        let unterminated_in_tc = tmp.path().join("unterminated_in_tc.xml");
+        fs::write(
+            &unterminated_in_tc,
+            r#"<testsuite><testcase name="x"><?pi unterminated</testcase></testsuite>"#,
+        )
+        .unwrap();
+        let err = parse_junit_xml(&unterminated_in_tc)
+            .expect_err("unterminated PI inside testcase must fail closed");
+        assert!(
+            err.contains("Unterminated XML processing instruction in"),
+            "unexpected error: {err}"
+        );
+        assert!(!has_child_tag("<?pi <failure/>", "failure"));
+    }
+
+    #[test]
+    fn r7_02_decode_xml_entities_supports_numeric_char_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let zero_failures = tmp.path().join("numeric_failures.xml");
+        fs::write(
+            &zero_failures,
+            r#"<testsuite failures="&#48;"><testcase name="ok"/></testsuite>"#,
+        )
+        .unwrap();
+        let summary = parse_junit_xml(&zero_failures)
+            .expect("numeric character reference in failures attribute must parse");
+        assert_eq!(summary.total, 1);
+        assert!(summary.failed_names.is_empty());
+
+        let gui_audit = tmp.path().join("numeric_name.xml");
+        fs::write(
+            &gui_audit,
+            r#"<testsuite failures="&#49;"><testcase name="test&#95;gui&#x5f;audit"><failure/></testcase></testsuite>"#,
+        )
+        .unwrap();
+        let summary = verify_junit_report(&gui_audit, true)
+            .expect("decoded test_gui_audit failure must be allowed when enabled");
+        assert_eq!(summary.total, 1);
+        assert_eq!(summary.failed_names, vec!["test_gui_audit".to_string()]);
+
+        assert_eq!(decode_xml_entities("&#48;&#95;&#x5f;&#X5F;"), "0___");
+        assert_eq!(decode_xml_entities("&#38;lt;"), "&lt;");
+        for malformed in [
+            "&#;",
+            "&#x;",
+            "&#X;",
+            "&#+48;",
+            "&#x+5f;",
+            "&#48abc;",
+            "&#48",
+            "&#xD800;",
+            "&#x110000;",
+            "&#999999999999;",
+        ] {
+            assert_eq!(
+                decode_xml_entities(malformed),
+                malformed,
+                "malformed numeric ref {malformed:?} must not be decoded"
+            );
+        }
     }
 }

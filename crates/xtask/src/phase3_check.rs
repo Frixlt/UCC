@@ -748,7 +748,23 @@ fn check_daemon_core_loc(repo_root: &Path) -> Phase3GateReport {
         }
     }
 
+    let cfg_test_only_files = match crate::arch_check::collect_cfg_test_only_files(&files) {
+        Ok(set) => set,
+        Err(err) => {
+            violations.push(format!(
+                "crates/ucc-daemon-core/src: failed collecting cfg(test) modules: {err}"
+            ));
+            std::collections::HashSet::new()
+        }
+    };
+
+    let mut checked = 0usize;
     for file in &files {
+        let norm_path = normalize_lexical_path(file);
+        if cfg_test_only_files.contains(&norm_path) {
+            continue;
+        }
+        checked += 1;
         let rel = file
             .strip_prefix(repo_root)
             .unwrap_or(file)
@@ -771,7 +787,7 @@ fn check_daemon_core_loc(repo_root: &Path) -> Phase3GateReport {
     Phase3GateReport {
         rule: "DAEMON_CORE_FILE_LOC_LIMIT",
         passed: violations.is_empty(),
-        items_checked: files.len(),
+        items_checked: checked,
         violations,
     }
 }
@@ -7137,5 +7153,31 @@ pub fn dispatch(x: u8) {
             violations.is_empty(),
             "#[cfg(test)] match arm UccdFacade must be skipped: {violations:?}"
         );
+    }
+
+    #[test]
+    fn r8_01_daemon_core_loc_excludes_out_of_line_cfg_test_only_files() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let core_src = root.join("crates/ucc-daemon-core/src");
+        fs::create_dir_all(&core_src).unwrap();
+        fs::write(
+            core_src.join("lib.rs"),
+            "#[cfg(test)]\nmod executor_tests;\npub fn run() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        let mut big_test_file = String::new();
+        for i in 0..850 {
+            big_test_file.push_str(&format!("fn test_helper_{i}() -> usize {{ {i} }}\n"));
+        }
+        fs::write(core_src.join("executor_tests.rs"), big_test_file).unwrap();
+
+        let report = check_daemon_core_loc(root);
+        assert_eq!(report.rule, "DAEMON_CORE_FILE_LOC_LIMIT");
+        assert!(
+            report.passed,
+            "out-of-line #[cfg(test)] executor_tests.rs must be excluded: {report:#?}"
+        );
+        assert_eq!(report.items_checked, 1);
     }
 }

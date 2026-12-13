@@ -14,7 +14,7 @@ use toml_edit::{Document, Item as TomlItem, TableLike, Value as TomlValue};
 
 use super::rust_ast::{
     attr_has_path_override, expr_is_cfg_test, has_cfg_test_attr, impl_item_attrs, item_attrs,
-    stmt_is_cfg_test, trait_item_attrs, unraw_ident,
+    meta_has_path_override, stmt_is_cfg_test, trait_item_attrs, unraw_ident,
 };
 use super::{
     check_path_no_symlinks, collect_all_rs_files, Phase2GateReport, FORBIDDEN_SAFETY_CONTRACT_DEPS,
@@ -617,13 +617,65 @@ impl<'a> IsolationVisitor<'a> {
             return;
         }
 
+        let saved_std = self.std_aliases.clone();
+        let saved_mac = self.forbidden_macro_aliases.clone();
         let tokens: Vec<proc_macro2::TokenTree> = ts.into_iter().collect();
-        for (i, tt) in tokens.iter().enumerate() {
-            match tt {
-                proc_macro2::TokenTree::Group(g) => self.scan_macro_tokens_inner(g.stream()),
+        let mut i = 0usize;
+        while i < tokens.len() {
+            match &tokens[i] {
+                proc_macro2::TokenTree::Punct(p) if p.as_char() == '#' => {
+                    if token_attr_has_path_override(&tokens, i) {
+                        self.violations.push(format!(
+                            "{}:{}: forbidden `#[path]` attribute in safety-contract source",
+                            self.rel,
+                            p.span().start().line
+                        ));
+                    }
+                    i += 1;
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    self.scan_macro_tokens_inner(g.stream());
+                    i += 1;
+                }
                 proc_macro2::TokenTree::Ident(id) => {
                     let id_str = unraw_ident(id);
                     let line = id.span().start().line;
+                    if id_str == "use" {
+                        if let Some(semi_rel) = tokens[i..].iter().position(
+                            |t| matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ';'),
+                        ) {
+                            let start = vis_prefix_start(&tokens, i);
+                            let end = i + semi_rel;
+                            let slice_ts: proc_macro2::TokenStream =
+                                tokens[start..=end].iter().cloned().collect();
+                            if let Ok(item_use) = syn::parse2::<ItemUse>(slice_ts) {
+                                self.collect_use_aliases(&item_use.tree, &mut Vec::new());
+                                self.visit_item_use(&item_use);
+                                i = end + 1;
+                                continue;
+                            }
+                        }
+                    } else if id_str == "extern"
+                        && matches!(
+                            tokens.get(i + 1),
+                            Some(proc_macro2::TokenTree::Ident(next))
+                                if unraw_ident(next) == "crate"
+                        )
+                    {
+                        if let Some(semi_rel) = tokens[i..].iter().position(
+                            |t| matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ';'),
+                        ) {
+                            let start = vis_prefix_start(&tokens, i);
+                            let end = i + semi_rel;
+                            let slice_ts: proc_macro2::TokenStream =
+                                tokens[start..=end].iter().cloned().collect();
+                            if let Ok(item_ec) = syn::parse2::<syn::ItemExternCrate>(slice_ts) {
+                                self.visit_item_extern_crate(&item_ec);
+                                i = end + 1;
+                                continue;
+                            }
+                        }
+                    }
                     if is_forbidden_dep(&id_str)
                         || id_str.eq_ignore_ascii_case("FirmwareDisassembly")
                     {
@@ -665,10 +717,59 @@ impl<'a> IsolationVisitor<'a> {
                             self.rel
                         ));
                     }
+                    i += 1;
                 }
-                _ => {}
+                _ => {
+                    i += 1;
+                }
             }
         }
+        self.std_aliases = saved_std;
+        self.forbidden_macro_aliases = saved_mac;
+    }
+}
+
+fn token_attr_has_path_override(tokens: &[proc_macro2::TokenTree], i: usize) -> bool {
+    let group_idx = if matches!(
+        tokens.get(i + 1),
+        Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == '!'
+    ) {
+        i + 2
+    } else {
+        i + 1
+    };
+    if let Some(proc_macro2::TokenTree::Group(g)) = tokens.get(group_idx) {
+        if g.delimiter() == proc_macro2::Delimiter::Bracket {
+            if let Ok(meta) = syn::parse2::<syn::Meta>(g.stream()) {
+                return meta_has_path_override(&meta);
+            }
+        }
+    }
+    false
+}
+
+fn vis_prefix_start(tokens: &[proc_macro2::TokenTree], i: usize) -> usize {
+    if i >= 1
+        && matches!(
+            &tokens[i - 1],
+            proc_macro2::TokenTree::Ident(id) if unraw_ident(id) == "pub"
+        )
+    {
+        i - 1
+    } else if i >= 2
+        && matches!(
+            &tokens[i - 2],
+            proc_macro2::TokenTree::Ident(id) if unraw_ident(id) == "pub"
+        )
+        && matches!(
+            &tokens[i - 1],
+            proc_macro2::TokenTree::Group(g)
+                if g.delimiter() == proc_macro2::Delimiter::Parenthesis
+        )
+    {
+        i - 2
+    } else {
+        i
     }
 }
 
@@ -1222,6 +1323,16 @@ impl<'a> CitationVisitor<'a> {
         let mut i = 0usize;
         while i < tokens.len() {
             match &tokens[i] {
+                proc_macro2::TokenTree::Punct(p) if p.as_char() == '#' => {
+                    if token_attr_has_path_override(&tokens, i) {
+                        self.violations.push(format!(
+                            "{}:{}: forbidden `#[path]` attribute in safety-contract source",
+                            self.rel,
+                            p.span().start().line
+                        ));
+                    }
+                    i += 1;
+                }
                 proc_macro2::TokenTree::Ident(id) => {
                     let name = unraw_ident(id);
                     if (matches!(
@@ -2223,6 +2334,67 @@ members = ["."]
                 .count(),
             3,
             "expected 3 empty citation violations without duplicates, got: {cit_violations:?}"
+        );
+    }
+
+    #[test]
+    fn r2_04_macro_token_tree_fallback_catches_path_attrs_and_use_items() {
+        let iso_code = r#"
+            fn f() {
+                custom_mac!(foo => #[path = "evil.rs"] mod evil;);
+                custom_mac!(foo => #[cfg_attr(all(), path = "evil.rs")] mod evil2;);
+                custom_mac!(foo => use std::{fs}; fs::read("secret"));
+                custom_mac!(foo => use std as s; s::fs::read("secret"));
+            }
+        "#;
+        let iso_file = syn::parse_file(iso_code).unwrap();
+        let mut iso_violations = Vec::new();
+        let mut iv =
+            IsolationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut iso_violations);
+        iv.collect_file_aliases(&iso_file);
+        iv.visit_file(&iso_file);
+        assert_eq!(
+            iso_violations
+                .iter()
+                .filter(|m| m.contains("forbidden `#[path]`"))
+                .count(),
+            2,
+            "expected 2 #[path] violations in IsolationVisitor fallback, got: {iso_violations:?}"
+        );
+        assert!(
+            iso_violations
+                .iter()
+                .filter(|m| m.contains("std::fs"))
+                .count()
+                >= 2,
+            "expected std::fs violations for `use std::{{fs}}` and `s::fs::read`, got: {iso_violations:?}"
+        );
+        assert!(
+            iso_violations
+                .iter()
+                .any(|m| m.contains("forbidden `std` rename/re-export to `s`")),
+            "expected std rename violation in IsolationVisitor fallback, got: {iso_violations:?}"
+        );
+
+        let cit_code = r#"
+            fn f() {
+                custom_mac!(foo => #[path = "evil.rs"] mod evil;);
+                custom_mac!(foo => #[cfg_attr(all(), path = "evil.rs")] mod evil2;);
+            }
+        "#;
+        let cit_file = syn::parse_file(cit_code).unwrap();
+        let mut cit_violations = Vec::new();
+        let mut cv =
+            CitationVisitor::new("tools/ucc-safety-contract/src/lib.rs", &mut cit_violations);
+        cv.collect_aliases(&cit_file);
+        cv.visit_file(&cit_file);
+        assert_eq!(
+            cit_violations
+                .iter()
+                .filter(|m| m.contains("forbidden `#[path]`"))
+                .count(),
+            2,
+            "expected 2 #[path] violations in CitationVisitor fallback, got: {cit_violations:?}"
         );
     }
 }

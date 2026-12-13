@@ -3106,7 +3106,8 @@ fn rewrite_manifest_version(
                 return Err("Could not update pkgver= in PKGBUILD".to_string());
             };
             if !found_distver && new_version.contains('-') {
-                lines.insert(ver_idx + 1, format!("_distver={new_version}"));
+                let insert_idx = find_safe_bash_insert_idx(&lines, ver_idx);
+                lines.insert(insert_idx, format!("_distver={new_version}"));
             }
         }
         ManifestKind::RpmSpec => {
@@ -3236,7 +3237,8 @@ fn rewrite_manifest_version(
                 return Err("Could not update pkgver= in kernel PKGBUILD".to_string());
             };
             if !found_dkms_ver && new_version.contains('-') {
-                lines.insert(ver_idx + 1, format!("_dkms_ver={new_version}"));
+                let insert_idx = find_safe_bash_insert_idx(&lines, ver_idx);
+                lines.insert(insert_idx, format!("_dkms_ver={new_version}"));
             }
         }
     }
@@ -3248,9 +3250,39 @@ fn rewrite_manifest_version(
         kind,
         ManifestKind::Pkgbuild | ManifestKind::DkmsConf | ManifestKind::KernelPkgbuild
     ) {
+        let label = match kind {
+            ManifestKind::Pkgbuild => "PKGBUILD",
+            ManifestKind::DkmsConf => "dkms.conf",
+            ManifestKind::KernelPkgbuild => "kernel PKGBUILD",
+            _ => unreachable!(),
+        };
         xtask::release::validate_bash_syntax(&out, "rewritten shell manifest")?;
+        let reparsed = parse_manifest_version(kind, &out)?;
+        if reparsed != new_version {
+            return Err(format!(
+                "Post-rewrite verification failed for {label}: expected {new_version}, parsed {reparsed}"
+            ));
+        }
     }
     Ok(out)
+}
+fn bash_line_ends_with_unescaped_backslash(line: &str) -> bool {
+    let trimmed = line.strip_suffix('\r').unwrap_or(line);
+    let bs_count = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
+    bs_count % 2 == 1
+}
+
+fn find_safe_bash_insert_idx(lines: &[String], ver_idx: usize) -> usize {
+    let mut tracker = xtask::release::BashLineTracker::new();
+    let mut prev_continued = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let offset = tracker.top_level_tail_offset_and_advance(line);
+        if idx > ver_idx && offset == Some(0) && !prev_continued {
+            return idx;
+        }
+        prev_continued = bash_line_ends_with_unescaped_backslash(line);
+    }
+    lines.len()
 }
 
 fn format_unix_secs_rfc2822_utc(secs: u64) -> String {
@@ -5902,5 +5934,28 @@ mod tests {
         let err_crlf = find_nix_version_value_span(nix_crlf)
             .expect_err("backslash-CRLF inside package.nix version string must error");
         assert_eq!(err_crlf, "Unterminated version string in package.nix");
+    }
+    #[test]
+    fn r7_r6_01_pkgbuild_distver_insert_skips_multiline_string_on_pkgver_line() {
+        let pk = concat!(
+            "pkgver=0.3.0; pkgdesc=\"multi\n",
+            "line description\"\n",
+            "pkgrel=1\n",
+        );
+        let out = rewrite_manifest_version(ManifestKind::Pkgbuild, pk, "1.0.0-rc.1")
+            .expect("inserting _distver= after multiline string on pkgver line must succeed");
+        assert_eq!(
+            out,
+            concat!(
+                "pkgver=1.0.0rc1; pkgdesc=\"multi\n",
+                "line description\"\n",
+                "_distver=1.0.0-rc.1\n",
+                "pkgrel=1\n",
+            )
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, &out).unwrap(),
+            "1.0.0-rc.1"
+        );
     }
 }

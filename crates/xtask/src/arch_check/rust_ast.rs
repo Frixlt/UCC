@@ -18,7 +18,7 @@ pub(crate) fn unraw_ident(ident: &syn::Ident) -> String {
     s.strip_prefix("r#").map(str::to_owned).unwrap_or(s)
 }
 
-fn meta_has_path_override(meta: &syn::Meta) -> bool {
+pub(crate) fn meta_has_path_override(meta: &syn::Meta) -> bool {
     if path_is_unraw_ident(meta.path(), "path") {
         true
     } else if path_is_unraw_ident(meta.path(), "cfg_attr") {
@@ -747,12 +747,26 @@ impl<'ast> Visit<'ast> for ExternalModCollector<'_> {
     }
 }
 
+fn meta_has_prod_no_main(meta: &syn::Meta) -> bool {
+    if path_is_unraw_ident(meta.path(), "no_main") {
+        true
+    } else if path_is_unraw_ident(meta.path(), "cfg_attr") {
+        if let syn::Meta::List(list) = meta {
+            if let Ok(items) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) {
+                return !items.first().is_some_and(meta_is_cfg_test)
+                    && items.iter().skip(1).any(meta_has_prod_no_main);
+            }
+        }
+        false
+    } else {
+        false
+    }
+}
+
 fn file_has_prod_main_or_no_main(file: &syn::File) -> bool {
-    if file
-        .attrs
-        .iter()
-        .any(|a| path_is_unraw_ident(a.path(), "no_main"))
-    {
+    if file.attrs.iter().any(|a| meta_has_prod_no_main(&a.meta)) {
         return true;
     }
     file.items.iter().any(|item| match item {
@@ -1880,6 +1894,53 @@ include!("test_only_inc.rs");
         assert!(
             excluded.contains(&normalize_lexical_path(&src.join("test_only_inc.rs"))),
             "#[cfg(test)] include! target must be excluded: {excluded:?}"
+        );
+    }
+
+    #[test]
+    fn r1_01_cfg_attr_no_main_recognizes_prod_and_rejects_cfg_test() {
+        let prod = syn::parse_file(
+            r#"
+#![cfg_attr(not(test), no_main)]
+"#,
+        )
+        .unwrap();
+        assert!(
+            file_has_prod_main_or_no_main(&prod),
+            "#![cfg_attr(not(test), no_main)] must count as a production no_main entry point"
+        );
+
+        let nested_prod = syn::parse_file(
+            r#"
+#![cfg_attr(not(test), cfg_attr(unix, no_main))]
+"#,
+        )
+        .unwrap();
+        assert!(
+            file_has_prod_main_or_no_main(&nested_prod),
+            "nested prod cfg_attr(..., no_main) must count as a production no_main entry point"
+        );
+
+        let test_only = syn::parse_file(
+            r#"
+#![cfg_attr(test, no_main)]
+"#,
+        )
+        .unwrap();
+        assert!(
+            !file_has_prod_main_or_no_main(&test_only),
+            "#![cfg_attr(test, no_main)] must not count as a production entry point"
+        );
+
+        let nested_test_only = syn::parse_file(
+            r#"
+#![cfg_attr(not(test), cfg_attr(all(unix, test), no_main))]
+"#,
+        )
+        .unwrap();
+        assert!(
+            !file_has_prod_main_or_no_main(&nested_test_only),
+            "nested cfg_attr with test predicate must not count as a production entry point"
         );
     }
 }
