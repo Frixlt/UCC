@@ -929,11 +929,31 @@ fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
         );
     }
 
-    // 5. Live non-uccd process (our own test binary PID) -> refused by comm check.
+    // 5a. Unlocked recycled live PID -> cleaned up safely and exits 0.
     fs::write(&pid_path, format!("{}\n", std::process::id())).unwrap();
+    let out_unlocked = run_stop(tmp.path()).expect("isolated /run stop");
+    assert!(out_unlocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_unlocked.stderr).contains("is not locked by a running daemon")
+    );
+    assert!(
+        !pid_path.exists(),
+        "unlocked recycled PID file should have been unlinked"
+    );
+
+    // 5b. Locked live non-uccd process (our own test binary PID) -> refused by comm check.
+    fs::write(&pid_path, format!("{}\n", std::process::id())).unwrap();
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pid_path)
+        .unwrap();
+    let _pid_lock = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .expect("acquire exclusive flock on test PID file");
     let out_self = run_stop(tmp.path()).expect("isolated /run stop");
     assert!(!out_self.status.success());
     assert!(String::from_utf8_lossy(&out_self.stderr).contains("does not match daemon name 'uccd'"));
+    drop(_pid_lock);
 
     // 6. Stale exited PID -> ESRCH -> remove_pid_file_if_same_inode removes file and exits 0.
     let mut short_child = Command::new("sh")
