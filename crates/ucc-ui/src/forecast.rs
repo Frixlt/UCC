@@ -19,7 +19,7 @@ pub fn target(
     for &(next, speed) in &points[1..] {
         if temp < next as f32 {
             // The air fan's off-to-on edge is vertical in the curve editor.
-            if (water || duty != 0) && next > t {
+            if (water || min_speed == 0 || duty != 0) && next > t {
                 let fraction = ((temp - t as f32) / (next - t) as f32).clamp(0., 1.);
                 level += (f32::from(speed) - level) * fraction;
             }

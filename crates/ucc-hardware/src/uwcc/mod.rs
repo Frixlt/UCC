@@ -568,6 +568,7 @@ impl UwccBackend {
             || (api_version_valid
                 && (info.project_id == CHASSIS_PROJECT_0X1A
                     || is_water_cooler_supported(device_id)));
+        let ramfan_0x1a = has_ec && ramfan_supported && info.project_id == CHASSIS_PROJECT_0X1A;
 
         let capabilities = PlatformCapabilities {
             backend: PlatformBackendKind::Uwcc,
@@ -575,7 +576,9 @@ impl UwccBackend {
                 vendor: DeviceVendor::Uniwill,
                 device_id,
                 number_of_fans: if has_ec { 2 } else { 0 },
-                fans_min_speed: if has_ec { 20 } else { 0 },
+                // Uniwill 0x1A with RamFan 1.5 natively drives 0..=200 PWM with built-in EC kickstart
+                // (0x32 / 25% for 20 ticks from 0) and anti-chatter off-hold; no 20% software clamp needed.
+                fans_min_speed: if has_ec && !ramfan_0x1a { 20 } else { 0 },
                 fans_off_available: has_ec && (info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0,
                 fan_control: has_ec && (info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0,
                 tdp_control: has_ec,
@@ -3722,5 +3725,23 @@ mod tests {
         assert!(backend.deadman_claimed.load(Ordering::Acquire));
         assert_eq!(backend.current_deadman_gen(), Some(3));
         assert_eq!(transport.inner.get_reg(uwcc_ec_reg::TCC_OFFSET_C), Some(12));
+    }
+
+    #[test]
+    fn ramfan_0x1a_unlocks_zero_min_fan_speed_while_legacy_keeps_20() {
+        let ramfan_transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        ramfan_transport.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        let ramfan_backend = UwccBackend::new(ramfan_transport as _, None, None);
+        assert_eq!(ramfan_backend.capabilities().device.fans_min_speed, 0);
+        assert!(ramfan_backend.capabilities().device.fans_off_available);
+
+        let legacy_transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        legacy_transport.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, 0x00);
+        let legacy_backend = UwccBackend::new(legacy_transport as _, None, None);
+        assert_eq!(legacy_backend.capabilities().device.fans_min_speed, 20);
+        assert!(legacy_backend.capabilities().device.fans_off_available);
     }
 }

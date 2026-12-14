@@ -1230,7 +1230,7 @@ impl Vm {
             let right = points.iter().find(|(t, _)| *t > temp).copied();
             let raw = match (left, right) {
                 (Some((lt, ls)), Some((rt, rs))) => {
-                    if self.channel < 2 && ls == 0 && rs > 0 {
+                    if self.channel < 2 && self.fans_min_speed() > 0 && ls == 0 && rs > 0 {
                         0
                     } else {
                         ls + ((f32::from(rs - ls) * (temp - lt) as f32) / (rt - lt) as f32).round()

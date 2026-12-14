@@ -666,8 +666,10 @@ export component CurveEditorCard inherits Card {
                     property <int> hit: Style.curve-hit(root.knots, root.pump-mode, self.frac,
                         self.mouse-y / max(1px,self.height), self.width / 1px, self.height / 1px);
                     property <bool> line-hit: !root.readonly && self.hit == 0
-                        && Style.curve-line-hit(root.knots, root.pump-mode, root.water-channel,
-                            self.frac, self.mouse-y / max(1px, self.height), self.width / 1px, self.height / 1px);
+                        && Style.curve-line-hit(root.knots, root.pump-mode,
+                            !root.pump-mode && !root.water-channel && root.fans-min-speed > 0,
+                            self.frac, self.mouse-y / max(1px, self.height),
+                            self.width / 1px, self.height / 1px);
                     property <int> grabbed: 0;
                     property <int> target: root.readonly ? 0 : self.pressed ? self.grabbed : self.hit;
                     mouse-cursor: self.target > 0 ? ns-resize : self.target < 0 ? ew-resize : (!self.pressed && self.line-hit) ? pointer : crosshair;

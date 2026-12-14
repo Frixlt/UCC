@@ -333,7 +333,7 @@ fn point_segment_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f
 pub(crate) fn curve_line_hit(
     knots: ModelRc<CurveKnot>,
     pump: bool,
-    water: bool,
+    step_edge: bool,
     x: f32,
     y: f32,
     width: f32,
@@ -380,7 +380,7 @@ pub(crate) fn curve_line_hit(
             };
             let (x0, y0) = (k0.x * width, k0.y * height);
             let (x1, y1) = (k1.x * width, k1.y * height);
-            if !water && (k0.y - 138.0 / 140.0).abs() < 0.002 && k1.y < 137.0 / 140.0 {
+            if step_edge && (k0.y - 138.0 / 140.0).abs() < 0.002 && k1.y < 137.0 / 140.0 {
                 best = best
                     .min(point_segment_dist(px, py, x0, y0, x1, y0))
                     .min(point_segment_dist(px, py, x1, y0, x1, y1));
@@ -2249,6 +2249,8 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         return;
     }
 
+    let min_speed = v.fans_min_speed();
+    let off_available = v.fans_off_available();
     let sel = v.selected.min(points.len() - 1);
     let (temp, duty) = points[sel];
     let val_label = if c == 3 {
@@ -2270,7 +2272,7 @@ fn update_cooling(ui: &Shell, v: &Vm) {
             if i == 0 {
                 p.push_str(&format!("M{ax:.1} {ay:.1}"));
             } else {
-                if c < 2 && prev_y == Some(0) && *y > 0 {
+                if c < 2 && min_speed > 0 && prev_y == Some(0) && *y > 0 {
                     p.push_str(&format!("L{ax:.1} {prev_ay:.1}"));
                 }
                 p.push_str(&format!("L{ax:.1} {ay:.1}"));
@@ -2305,8 +2307,6 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         1 => "dGPU",
         _ => t(SensorMax),
     };
-    let min_speed = v.fans_min_speed();
-    let off_available = v.fans_off_available();
     ui.set_fans_min_speed(i32::from(min_speed));
     ui.set_fans_off_available(off_available);
     let reading = sensor.map_or_else(|| "—".into(), |temp| format!("{temp} °C"));
