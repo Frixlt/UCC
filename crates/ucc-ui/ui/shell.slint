@@ -126,15 +126,15 @@ component NavItemButton inherits Rectangle {
 
 component DaemonStatusCard inherits Rectangle {
     in property <bool> online;
-    in property <string> status-short;
     in property <string> connection;
     in property <string> active-profile;
     in property <bool> about-active;
     in property <bool> compact: false;
     callback about-clicked();
     callback info-hovered(bool, length, length);
+    callback dot-hovered(bool, length, length);
 
-    height: root.compact ? 66px : 54px;
+    height: root.compact ? 62px : 54px;
     vertical-stretch: 0;
     border-radius: 10px;
     background: Style.p.solid;
@@ -145,7 +145,7 @@ component DaemonStatusCard inherits Rectangle {
         width: 100%;
         height: 100%;
         padding: 6px;
-        spacing: 5px;
+        spacing: 4px;
         alignment: center;
 
         HorizontalLayout {
@@ -169,33 +169,33 @@ component DaemonStatusCard inherits Rectangle {
                     mouse-cursor: pointer;
                     clicked => { root.about-clicked(); }
                     changed has-hover => {
-                        root.info-hovered(self.has-hover, root.absolute-position.x + root.width + 8px, root.absolute-position.y + root.height / 2);
+                        root.info-hovered(self.has-hover, root.absolute-position.x + root.width + 8px, self.absolute-position.y + self.height / 2);
                     }
                 }
             }
         }
 
         HorizontalLayout {
-            spacing: 4px;
             alignment: center;
-            VerticalLayout {
-                alignment: center;
+            compact-dot := Rectangle {
+                width: 24px;
+                height: 16px;
+                background: transparent;
                 Rectangle {
-                    width: 7px;
-                    height: 7px;
-                    border-radius: 4px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 9px;
+                    height: 9px;
+                    border-radius: 4.5px;
                     background: root.online ? Style.p.ok : transparent;
                     border-width: 1.5px;
                     border-color: root.online ? Style.p.ok : Style.p.warn;
                 }
-            }
-            Text {
-                text: root.status-short;
-                font-size: 10px;
-                font-weight: 600;
-                color: root.online ? Style.p.ok : Style.p.warn;
-                vertical-alignment: center;
-                overflow: elide;
+                TouchArea {
+                    changed has-hover => {
+                        root.dot-hovered(self.has-hover, root.absolute-position.x + root.width + 8px, compact-dot.absolute-position.y + compact-dot.height / 2);
+                    }
+                }
             }
         }
     }
@@ -446,6 +446,7 @@ export component Shell inherits Window {
     in property <int> fans-min-speed: 20;
     in property <bool> fans-off-available: true;
     in property <string> selected-point-label;
+    in property <bool> curve-has-selected: false;
     in property <bool> can-curve-undo;
     in property <bool> can-curve-redo;
     in property <bool> wc-supported;
@@ -793,14 +794,24 @@ export component Shell inherits Window {
                     DaemonStatusCard {
                         compact: root.rail;
                         online: root.online;
-                        status-short: root.online ? root.t.status-ok-short : root.t.status-off-short;
                         connection: root.connection;
                         active-profile: root.active-profile-short;
                         about-active: root.hub == 7 && root.tab == 1;
                         about-clicked => { root.action("about"); }
                         info-hovered(on, ax, ay) => {
-                            if root.rail && on { root.tip-text = "uccd · " + root.connection + " · " + root.t.about-ucc; root.tip-anchor-x = ax; root.tip-anchor-y = ay; root.tip-below = false; }
+                            if root.rail && on { root.tip-text = root.t.about-ucc; root.tip-anchor-x = ax; root.tip-anchor-y = ay; root.tip-below = false; }
                             else if !on { root.tip-text = ""; }
+                        }
+                        dot-hovered(on, ax, ay) => {
+                            if root.rail && on {
+                                root.tip-text = "uccd · " + root.connection
+                                    + (root.active-profile-short != "" ? " · " + root.active-profile-short : "");
+                                root.tip-anchor-x = ax;
+                                root.tip-anchor-y = ay;
+                                root.tip-below = false;
+                            } else if !on {
+                                root.tip-text = "";
+                            }
                         }
                     }
                 }
@@ -1328,6 +1339,7 @@ export component Shell inherits Window {
                             fans-min-speed: root.fans-min-speed;
                             fans-off-available: root.fans-off-available;
                             selected-point-label: root.selected-point-label;
+                            curve-has-selected: root.curve-has-selected;
                             can-undo: root.can-curve-undo;
                             can-redo: root.can-curve-redo;
                             ctrl-held: root.ctrl-held;
@@ -1679,7 +1691,7 @@ export component Shell inherits Window {
 
     if !Picker.open && root.tip-text != "": Rectangle {
         z: 200;
-        width: min(260px, tip-lbl.preferred-width + 20px);
+        width: min(340px, tip-lbl.preferred-width + 20px);
         height: 28px;
         x: root.tip-below
             ? clamp(root.tip-anchor-x - self.width / 2, 8px, root.width - self.width - 8px)
@@ -1694,10 +1706,12 @@ export component Shell inherits Window {
         tip-lbl := Text {
             x: 10px;
             y: 6px;
+            width: parent.width - 20px;
             text: root.tip-text;
             font-size: 12px;
             font-weight: 500;
             color: Style.p.ink;
+            overflow: elide;
         }
     }
 }

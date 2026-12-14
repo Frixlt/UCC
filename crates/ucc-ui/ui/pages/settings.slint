@@ -70,7 +70,10 @@ export component SettingsPage inherits VerticalLayout {
 
                 HorizontalLayout {
                     spacing: 10px;
-                    Icon { d: Icons.globe; size: 18px; tint: root.highlight-lang ? Style.p.accent : Style.p.ink; }
+                    VerticalLayout {
+                        alignment: center;
+                        Icon { d: Icons.globe; size: 18px; tint: root.highlight-lang ? Style.p.accent : Style.p.ink; }
+                    }
                     Text {
                         text: root.t.language-title;
                         font-size: 15px;

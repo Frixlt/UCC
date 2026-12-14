@@ -776,6 +776,11 @@ fn curve_prompt_scroll_and_anchor(s: &mut Studio) -> Result<()> {
     s.draw();
     s.draw();
     assert!(
+        !s.ui.get_curve_has_selected(),
+        "curve tab must open with no knot pre-selected"
+    );
+    assert_eq!(s.ui.get_selected_point_label().as_str(), "—");
+    assert!(
         s.ui.get_scroll_y().abs() < 0.5,
         "expected top scroll before click, got {}",
         s.ui.get_scroll_y()

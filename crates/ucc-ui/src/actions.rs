@@ -774,32 +774,47 @@ impl Vm {
             "channel" => {
                 self.channel = num()?.min(2);
                 self.selected = 0;
+                self.curve_selected = None;
             }
             "point" | "step" => {
                 let points = self.points();
                 if points.is_empty() {
                     return None;
                 }
-                self.selected = self.selected.min(points.len() - 1);
-                let speed = points[self.selected].1;
                 match arg {
-                    "prev" => self.selected = self.selected.saturating_sub(1),
-                    "next" => self.selected = (self.selected + 1).min(points.len() - 1),
-                    "inc" => self.set_point(self.selected, speed.saturating_add(1)),
-                    "dec" => {
-                        let min_s = self.fans_min_speed();
-                        let dec = if self.channel < 2
-                            && self.fans_off_available()
-                            && min_s > 0
-                            && speed <= min_s
-                        {
-                            0
-                        } else {
-                            speed.saturating_sub(1)
-                        };
-                        self.set_point(self.selected, dec);
+                    "prev" => {
+                        self.curve_selected = Some(match self.curve_selected {
+                            Some(i) => i.min(points.len() - 1).saturating_sub(1),
+                            None => points.len() - 1,
+                        });
                     }
-                    _ => self.set_point(self.selected, PUMPS.get(num()?)?.speed_level()),
+                    "next" => {
+                        self.curve_selected = Some(match self.curve_selected {
+                            Some(i) => (i.min(points.len() - 1) + 1).min(points.len() - 1),
+                            None => 0,
+                        });
+                    }
+                    _ => {
+                        let idx = self.curve_selected.map(|i| i.min(points.len() - 1))?;
+                        let speed = points[idx].1;
+                        match arg {
+                            "inc" => self.set_point(idx, speed.saturating_add(1)),
+                            "dec" => {
+                                let min_s = self.fans_min_speed();
+                                let dec = if self.channel < 2
+                                    && self.fans_off_available()
+                                    && min_s > 0
+                                    && speed <= min_s
+                                {
+                                    0
+                                } else {
+                                    speed.saturating_sub(1)
+                                };
+                                self.set_point(idx, dec);
+                            }
+                            _ => self.set_point(idx, PUMPS.get(num()?)?.speed_level()),
+                        }
+                    }
                 }
             }
             "curve-begin" => self.curve_drag = self.draft.fans.clone(),
@@ -1160,7 +1175,24 @@ impl Vm {
                 }
                 *call = Some(Call::Pair("SetHotkeyAction", key.into(), val.into()))
             }
-            "stop" | "mux" => self.confirmation = Some(cmd.into()),
+            "stop" => self.confirmation = Some(cmd.into()),
+            "mux" => {
+                let mux = self.get("GetMuxStateJSON");
+                if mux["writable"] != true
+                    || !array(&mux["supportedModes"]).iter().any(|m| m == arg)
+                    || mux["bootMode"].as_str() == Some(arg)
+                {
+                    if self
+                        .confirmation
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("mux:"))
+                    {
+                        self.confirmation = None;
+                    }
+                    return None;
+                }
+                self.confirmation = Some(cmd.into());
+            }
             "cancel" => {
                 if self.curve_prompt.is_some() {
                     self.cancel_curve_point();
@@ -1187,6 +1219,7 @@ impl Vm {
                     *call = Some(Call::Terminate(pid, start))
                 } else if op == "mux"
                     && self.get("GetMuxStateJSON")["writable"] == true
+                    && self.get("GetMuxStateJSON")["bootMode"].as_str() != Some(s)
                     && array(&self.get("GetMuxStateJSON")["supportedModes"])
                         .iter()
                         .any(|m| m == s)

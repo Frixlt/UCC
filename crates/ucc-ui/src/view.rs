@@ -2245,18 +2245,20 @@ fn update_cooling(ui: &Shell, v: &Vm) {
     let levels = [t(Off), "7 V", "8 V", "11 V"];
     let points = v.points();
     if points.is_empty() {
+        ui.set_curve_has_selected(false);
         set_model(ui.get_knots(), |m| ui.set_knots(m), vec![]);
         return;
     }
 
     let min_speed = v.fans_min_speed();
     let off_available = v.fans_off_available();
-    let sel = v.selected.min(points.len() - 1);
-    let (temp, duty) = points[sel];
-    let val_label = if c == 3 {
-        levels.get(duty as usize).unwrap_or(&"—").to_string()
-    } else {
-        format!("{duty}%")
+    let sel = v.curve_selected.map(|i| i.min(points.len() - 1));
+    let val_label = |duty: u8| {
+        if c == 3 {
+            levels.get(duty as usize).unwrap_or(&"—").to_string()
+        } else {
+            format!("{duty}%")
+        }
     };
 
     let curve_path = if c == 3 {
@@ -2291,15 +2293,19 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         .map(|(i, (pt, py))| CurveKnot {
             x: (((*pt as f32) - 20.0) / 80.0).clamp(0.0, 1.0),
             y: (138.0 - 134.0 * (*py as f32) / denom).clamp(2.0, 138.0) / 140.0,
-            selected: i == sel,
+            selected: sel == Some(i),
         })
         .collect();
 
+    let curve_title = if c == 3 { t(Pump) } else { t(Fans) };
     ui.set_curve_left(
-        format!(
-            "{}: {temp} °C · {val_label}",
-            if c == 3 { t(Pump) } else { t(Fans) }
-        )
+        match sel {
+            Some(i) => {
+                let (temp, duty) = points[i];
+                format!("{curve_title}: {temp} °C · {}", val_label(duty))
+            }
+            None => curve_title.to_string(),
+        }
         .into(),
     );
     let sensor_label = match c {
@@ -2406,14 +2412,25 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         .collect();
     ui.set_curve_trail_path(path.into());
     set_model(ui.get_curve_trail(), |m| ui.set_curve_trail(m), trail);
-    ui.set_selected_point_label(format!("{temp} °C · {val_label}").into());
+    ui.set_curve_has_selected(sel.is_some());
+    ui.set_selected_point_label(
+        match sel {
+            Some(i) => {
+                let (temp, duty) = points[i];
+                format!("{temp} °C · {}", val_label(duty))
+            }
+            None => "—".to_string(),
+        }
+        .into(),
+    );
     set_model(ui.get_knots(), |m| ui.set_knots(m), knots);
 
     if v.route.1 == 2 && wc_auto {
+        let active_step = sel.map_or(usize::MAX, |i| points[i].1 as usize);
         set_model(
             ui.get_wc_pump_choices(),
             |m| ui.set_wc_pump_choices(m),
-            choices(&levels, "step", duty as usize),
+            choices(&levels, "step", active_step),
         );
     } else {
         set_model(

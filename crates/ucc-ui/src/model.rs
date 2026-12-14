@@ -276,6 +276,7 @@ pub struct Vm {
     pub fan_history: [VecDeque<(i32, f32)>; 3],
     pub battery_history: VecDeque<f64>,
     pub selected: usize,
+    pub curve_selected: Option<usize>,
     pub channel: usize,
     pub confirm_removal: Option<Removal>,
     pub undo_removal: Option<Removal>,
@@ -342,6 +343,7 @@ impl Vm {
             fan_history: Default::default(),
             battery_history: VecDeque::new(),
             selected: 0,
+            curve_selected: None,
             channel: 0,
             confirm_removal: None,
             undo_removal: None,
@@ -491,6 +493,7 @@ impl Vm {
         }
         if self.route != r {
             self.curve_drag = None;
+            self.curve_selected = None;
             if !matches!(r, Route(2, 0 | 2)) {
                 self.fan_history = Default::default();
             }
@@ -787,6 +790,7 @@ impl Vm {
                             self.draft.fans = loaded;
                             self.draft.original_fans = self.draft.fans.clone();
                             self.selected = 0;
+                            self.curve_selected = None;
                             self.curve_drag = None;
                             self.curve_prompt = None;
                             self.curve_undo.clear();
@@ -884,6 +888,7 @@ impl Vm {
                     self.draft.original_fans = Some(f.clone());
                     self.draft.fans = Some(f);
                     self.selected = 0;
+                    self.curve_selected = None;
                     self.curve_drag = None;
                     self.curve_prompt = None;
                     self.curve_undo.clear();
@@ -1008,7 +1013,7 @@ impl Vm {
         let Some((_, old)) = self.points().get(idx).copied() else {
             return;
         };
-        self.selected = idx;
+        self.curve_selected = Some(idx);
         if horizontal {
             if self.channel != 3 {
                 return;
@@ -1076,10 +1081,13 @@ impl Vm {
         if points.is_empty() {
             return;
         }
-        let idx = usize::try_from(index)
+        let Some(idx) = usize::try_from(index)
             .ok()
             .filter(|&i| i < points.len())
-            .unwrap_or_else(|| self.selected.min(points.len() - 1));
+            .or_else(|| self.curve_selected.map(|i| i.min(points.len() - 1)))
+        else {
+            return;
+        };
         let cur = points[idx].1;
         let min_s = self.fans_min_speed();
         let off_ok = self.fans_off_available();
@@ -1122,7 +1130,7 @@ impl Vm {
         } else {
             cur.saturating_sub(1)
         };
-        self.selected = idx;
+        self.curve_selected = Some(idx);
         if next_lvl != cur {
             self.set_point(idx, next_lvl);
         }
@@ -1160,11 +1168,10 @@ impl Vm {
             self.curve_redo.push(cur);
         }
         let len = self.points().len();
-        self.selected = if len > 0 {
-            self.selected.min(len - 1)
-        } else {
-            0
-        };
+        self.curve_selected = self
+            .curve_selected
+            .filter(|_| len > 0)
+            .map(|i| i.min(len - 1));
         self.draft.mark(2);
         true
     }
@@ -1179,11 +1186,10 @@ impl Vm {
             self.curve_undo.push(cur);
         }
         let len = self.points().len();
-        self.selected = if len > 0 {
-            self.selected.min(len - 1)
-        } else {
-            0
-        };
+        self.curve_selected = self
+            .curve_selected
+            .filter(|_| len > 0)
+            .map(|i| i.min(len - 1));
         self.draft.mark(2);
         true
     }
@@ -1279,14 +1285,18 @@ impl Vm {
             return false;
         }
         let points = self.points();
-        let min_len = if self.channel == 3 { 1 } else { 2 };
-        if points.len() <= min_len {
+        let forbidden = if self.channel == 3 {
+            points.len() <= 1
+        } else {
+            points.len() <= 2 || index == 0 || index + 1 >= points.len()
+        };
+        if forbidden {
             return false;
         }
         let Some(&(temp, speed)) = points.get(index) else {
             return false;
         };
-        self.selected = index;
+        self.curve_selected = Some(index);
         self.curve_prompt = Some(CurvePointPrompt {
             op: CurvePointOp::Delete { index, temp, speed },
             anchor_x,
@@ -1324,7 +1334,7 @@ impl Vm {
                     if ucc_core::PumpPoint::validate_slice(&f.table_pump).is_err() {
                         return false;
                     }
-                    self.selected = pos;
+                    self.curve_selected = Some(pos);
                     self.commit_curve(f);
                     true
                 } else {
@@ -1353,7 +1363,7 @@ impl Vm {
                     if ucc_core::FanCurve::validate_slice(table).is_err() {
                         return false;
                     }
-                    self.selected = pos;
+                    self.curve_selected = Some(pos);
                     self.commit_curve(f);
                     true
                 }
@@ -1369,7 +1379,8 @@ impl Vm {
                     if ucc_core::PumpPoint::validate_slice(&f.table_pump).is_err() {
                         return false;
                     }
-                    self.selected = self.selected.min(f.table_pump.len() - 1);
+                    self.curve_selected =
+                        self.curve_selected.map(|i| i.min(f.table_pump.len() - 1));
                     self.commit_curve(f);
                     true
                 } else {
@@ -1378,14 +1389,18 @@ impl Vm {
                         1 => &mut f.table_gpu,
                         _ => &mut f.table_water_cooler_fan,
                     };
-                    if table.len() <= 2 || table.get(index).is_none_or(|p| p.temp != temp) {
+                    if table.len() <= 2
+                        || index == 0
+                        || index + 1 >= table.len()
+                        || table.get(index).is_none_or(|p| p.temp != temp)
+                    {
                         return false;
                     }
                     table.remove(index);
                     if ucc_core::FanCurve::validate_slice(table).is_err() {
                         return false;
                     }
-                    self.selected = self.selected.min(table.len() - 1);
+                    self.curve_selected = self.curve_selected.map(|i| i.min(table.len() - 1));
                     self.commit_curve(f);
                     true
                 }
@@ -1410,6 +1425,7 @@ impl Vm {
             let Some(p) = f.table_pump.get_mut(idx) else {
                 return;
             };
+            self.curve_selected = Some(idx);
             let speed = speed.min(3);
             p.speed = speed;
             for (i, p) in f.table_pump.iter_mut().enumerate() {
@@ -1428,6 +1444,7 @@ impl Vm {
                 _ => &mut f.table_water_cooler_fan,
             };
             let Some(point) = table.get(idx) else { return };
+            self.curve_selected = Some(idx);
             // Apply the selected knot's hardware minimum deadzone and safety limit BEFORE enforcing monotonicity.
             let water = self.channel == 2;
             let snapped = if !water && min_s > 0 && speed < min_s {
@@ -1455,7 +1472,6 @@ impl Vm {
                 }
             }
         }
-        self.selected = idx;
         self.commit_curve(f);
     }
 

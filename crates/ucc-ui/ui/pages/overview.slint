@@ -46,22 +46,30 @@ component MetricTile inherits Card {
             height: 48px;
             HorizontalLayout {
                 spacing: 4px;
-                horizontal-stretch: 1;
+                horizontal-stretch: 0;
                 Text {
+                    min-width: item.unit != "" ? 66px : 0px;
+                    horizontal-stretch: 0;
+                    horizontal-alignment: item.unit != "" ? right : left;
                     text: item.value;
                     font-size: 32px;
                     font-weight: 700;
                     color: item.accent ? Style.p.accent : Style.p.ink;
                     vertical-alignment: center;
                 }
-                if item.unit != "": Text {
-                    text: item.unit;
-                    font-size: 17px;
-                    font-weight: 500;
-                    color: Style.p.sub;
-                    vertical-alignment: bottom;
+                if item.unit != "": VerticalLayout {
+                    alignment: end;
+                    padding-bottom: 6px;
+                    horizontal-stretch: 0;
+                    Text {
+                        text: item.unit;
+                        font-size: 17px;
+                        font-weight: 500;
+                        color: Style.p.sub;
+                    }
                 }
             }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
             if !item.sleeping && (item.spark-line != ""): Sparkline {
                 width: 96px;
                 height: 44px;

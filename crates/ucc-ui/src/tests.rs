@@ -3,7 +3,10 @@
 use crate::{
     ipc::{self, Call, Client, Reply, Route, Update, Work},
     keyboard,
-    model::{fan_floor, groups, hw_fan_floor, lookup_group, CurvePointOp, Feature, Vm, PUMPS},
+    model::{
+        fan_floor, groups, hw_fan_floor, lookup_group, CurvePointOp, CurvePointPrompt, Feature, Vm,
+        PUMPS,
+    },
     render::{sample, Mock},
     settings::{PowerSource, Preferences, INTERVALS},
     view, Result,
@@ -129,6 +132,8 @@ fn failed_write_retains_dirty_and_does_not_retry() {
 #[test]
 fn no_forbidden_pump_code_even_at_transport_boundary() -> Result<()> {
     let mut v = vm(2, 2);
+    assert!(v.command("step:1").is_none());
+    v.command("point:next");
     let mut m = Mock::default();
     for (i, p) in PUMPS.iter().enumerate() {
         let cmd = v.command(&format!("pump:{i}")).ok_or("level")?;
@@ -628,6 +633,12 @@ fn curve_clamp_undo_redo_and_explicit_dropdown_actions() {
         fans.table_cpu[0].temp = 10;
     }
     let first = v.points()[0].1;
+    // Nothing is pre-focused on curve open; point:inc requires selecting a point first.
+    assert_eq!(v.curve_selected, None);
+    assert!(v.command("point:inc").is_none());
+    assert_eq!(v.points()[0].1, first);
+    v.command("point:next");
+    assert_eq!(v.curve_selected, Some(0));
     v.command("point:inc");
     assert!(v.message.is_none());
     let second = v.points()[0].1;
@@ -1012,6 +1023,7 @@ fn change_descriptions_follow_edits_and_undo() {
     v.edit("display", "80".into());
     assert!(crate::changes::pending(&v)[0].detail.contains("65 → 80"));
     let mut v = vm(2, 0);
+    v.curve_selected = Some(0);
     v.command("point:inc");
     assert!(crate::changes::pending(&v)[0].detail.contains("0% → 20%"));
     v.command("curve-undo");
@@ -1121,7 +1133,7 @@ fn curve_point_add_confirm_cancel_and_undo() -> Result<()> {
         .ok_or("missing inserted 62°C point")?;
     assert_eq!(added[pos].1, expected_speed);
     assert_eq!(added[pos].1, fan_floor(62, added[pos].1, false));
-    assert_eq!(v.selected, pos);
+    assert_eq!(v.curve_selected, Some(pos));
     assert!(v.draft.dirty.contains(&2));
     let fan = v.draft.fans.as_ref().ok_or("missing fan draft")?;
     ucc_core::FanCurve::validate_slice(&fan.table_cpu)?;
@@ -1191,7 +1203,7 @@ fn curve_point_delete_confirm_cancel_min_guard_and_undo() -> Result<()> {
     assert!(v
         .command(&format!("curve-del-prompt:{idx}:350:420"))
         .is_none());
-    assert_eq!(v.selected, idx);
+    assert_eq!(v.curve_selected, Some(idx));
     assert!(matches!(
         v.curve_prompt.map(|p| p.op),
         Some(CurvePointOp::Delete {
@@ -1329,7 +1341,7 @@ fn curve_zero_min_speed_unlocks_full_range_and_linear_ramp() -> Result<()> {
         .collect();
 
     // Stepping up from 0% increments cleanly by 1% instead of jumping to 20%.
-    v.selected = 0;
+    v.curve_selected = Some(0);
     v.command("point:inc");
     assert_eq!(v.points()[0].1, 1);
     v.wheel_curve(0, 1, false);
@@ -1390,4 +1402,109 @@ fn about_build_commit_is_hidden_only_on_official_main_releases() {
         view::format_build_commit(false, "phase3/v1.2.0", None, "", true),
         ""
     );
+}
+
+#[test]
+fn curve_selection_clears_on_route_profile_and_channel_switch() {
+    let mut v = vm(2, 0);
+    assert_eq!(v.curve_selected, None);
+
+    // Wheel without an explicit point hover or selection does nothing.
+    let before = v.points();
+    v.wheel_curve(-1, 1, false);
+    assert_eq!(v.points(), before);
+    assert_eq!(v.curve_selected, None);
+
+    // Explicitly stepping selects index 0 (next) or last (prev).
+    v.command("point:next");
+    assert_eq!(v.curve_selected, Some(0));
+
+    // Switching channels clears curve focus.
+    v.command("channel:1");
+    assert_eq!(v.curve_selected, None);
+
+    // Hovering a specific knot selects it cleanly, then switching tabs/routes clears focus.
+    v.set_point(2, v.points()[2].1);
+    assert_eq!(v.curve_selected, Some(2));
+    v.change(Route(1, 0));
+    assert_eq!(v.curve_selected, None);
+    v.change(Route(2, 0));
+    assert_eq!(v.curve_selected, None);
+
+    // Selecting a knot and rolling back / reloading profile clears curve focus too.
+    v.command("point:next");
+    assert_eq!(v.curve_selected, Some(0));
+    v.restore(2);
+    assert_eq!(v.curve_selected, None);
+}
+
+#[test]
+fn curve_endpoints_cannot_be_deleted_on_fan_curves() -> Result<()> {
+    let mut v = vm(2, 0);
+    let len = v.points().len();
+    assert!(len >= 3);
+    let last = len - 1;
+
+    // Neither the leftmost nor the rightmost endpoint can be prompted or deleted.
+    assert!(!v.prompt_delete_curve_point(0, 100.0, 480.0));
+    assert!(v.curve_prompt.is_none());
+    assert!(!v.prompt_delete_curve_point(last, 850.0, 220.0));
+    assert!(v.curve_prompt.is_none());
+    assert!(v
+        .command(&format!("curve-del-prompt:{last}:850:220"))
+        .is_none());
+    assert!(v.curve_prompt.is_none());
+
+    // Defense in depth: even a forged Delete prompt for index 0 or last is rejected on confirm.
+    let (t0, s0) = v.points()[0];
+    v.curve_prompt = Some(CurvePointPrompt {
+        op: CurvePointOp::Delete {
+            index: 0,
+            temp: t0,
+            speed: s0,
+        },
+        anchor_x: 100.0,
+        anchor_y: 480.0,
+    });
+    assert!(!v.confirm_curve_point());
+    let (tl, sl) = v.points()[last];
+    v.curve_prompt = Some(CurvePointPrompt {
+        op: CurvePointOp::Delete {
+            index: last,
+            temp: tl,
+            speed: sl,
+        },
+        anchor_x: 850.0,
+        anchor_y: 220.0,
+    });
+    assert!(!v.confirm_curve_point());
+    assert_eq!(v.points().len(), len);
+    Ok(())
+}
+
+#[test]
+fn mux_same_boot_mode_does_not_prompt_or_confirm() {
+    let mut v = vm(6, 2);
+    assert_eq!(v.get("GetMuxStateJSON")["bootMode"], "mshybrid");
+
+    // Clicking the already active bootMode must not open confirmation.
+    assert!(v.command("mux:mshybrid").is_none());
+    assert_eq!(v.confirmation, None);
+
+    // Choosing a different supported mode opens confirmation; clicking the current mode cancels it.
+    assert!(v.command("mux:dgpu_only").is_none());
+    assert_eq!(v.confirmation.as_deref(), Some("mux:dgpu_only"));
+    assert!(v.command("mux:mshybrid").is_none());
+    assert_eq!(v.confirmation, None);
+
+    // Even if a same-mode confirmation existed, confirm refuses to emit SetMuxBootMode.
+    v.confirmation = Some("mux:mshybrid".into());
+    assert!(v.command("confirm").is_none());
+
+    // Switching to a different mode emits SetMuxBootMode properly.
+    assert!(v.command("mux:dgpu_only").is_none());
+    assert!(matches!(
+        v.command("confirm"),
+        Some(Call::Text("SetMuxBootMode", "mode", ref mode)) if mode == "dgpu_only"
+    ));
 }
