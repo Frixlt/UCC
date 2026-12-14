@@ -2770,17 +2770,40 @@ fn r10_3_partial_apply_fan_profiles_preserves_existing_temporary_cpu_curve() {
 #[test]
 fn a4_p1_thermal_watchdog_fences_when_cpu_sensor_dead_from_boot_with_live_gpu() {
     let tmp = tempfile::tempdir().unwrap();
-    let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::new(MockSysfs::new()));
-    backend.activate_hardware();
-
-    // Simulate a multi-fan laptop where CPU sensor (fan 0) is unreadable from boot
-    // (0 C -> invalid), while GPU sensor (fan 1) reports a valid 45 C.
+    let sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &sysfs);
+    let platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
     platform.set_fan_temp(0, 0);
     platform.set_fan_temp(1, 45);
+    let lighting = Arc::new(MockLightingTransport::new());
+    let clock = Arc::new(ucc_hardware::MockClock::new());
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "Test Laptop".into(),
+            platform: platform.clone(),
+            sysfs: sysfs as Arc<dyn Sysfs>,
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: LidPolicyConfig::default(),
+        })
+        .with_clock(Arc::clone(&clock) as Arc<dyn ucc_hardware::Clock>),
+    );
+    backend.activate_hardware();
 
     let _ = backend.tick_fans_once();
     // Advance beyond the 3s sensor watchdog window while CPU remains dead and GPU stays valid.
-    std::thread::sleep(std::time::Duration::from_millis(3_150));
+    clock.advance(Duration::from_millis(3_150));
     let _ = backend.tick_fans_once();
 
     assert!(

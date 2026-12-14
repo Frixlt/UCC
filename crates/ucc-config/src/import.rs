@@ -628,7 +628,7 @@ pub fn merge_tcc(
             .to_string();
         let custom = name == "Custom";
         let source_preset = if custom {
-            if let Some(curve_val) = fan.get("customFanCurve") {
+            if let Some(curve_val) = fan.get("customFanCurve").filter(|v| !v.is_null()) {
                 Some(preset_from_value(curve_val)?)
             } else {
                 presets.get("Custom").cloned()
@@ -863,9 +863,7 @@ pub fn merge_tcc(
         }
     }
 
-    let merged_value = Value::Object(result_map);
-    let mut validation_value = merged_value.clone();
-    if let Some(Value::Object(profiles_map)) = validation_value.get_mut("profiles") {
+    if let Some(Value::Object(profiles_map)) = result_map.get_mut("profiles") {
         for (key, prof_val) in profiles_map.iter_mut() {
             if let Some(prof_obj) = prof_val.as_object_mut() {
                 prof_obj
@@ -877,8 +875,10 @@ pub fn merge_tcc(
             }
         }
     }
-    let parsed: crate::UccSettings = serde_json::from_value(validation_value)
-        .map_err(|e| ConfigError::Validation(format!("Invalid merged TCC settings: {e}")))?;
+    let merged_value = Value::Object(result_map);
+    let parsed: crate::UccSettings =
+        <crate::UccSettings as serde::Deserialize>::deserialize(&merged_value)
+            .map_err(|e| ConfigError::Validation(format!("Invalid merged TCC settings: {e}")))?;
     crate::ConfigManager::validate_settings(&parsed)?;
 
     let report = json!({

@@ -33,6 +33,12 @@ type ShutdownWaiter = (u64, watch::Receiver<ShutdownOutcome>);
 type ShutdownRegistryMap = HashMap<String, Vec<ShutdownWaiter>>;
 
 static NEXT_SHUTDOWN_ID: AtomicU64 = AtomicU64::new(1);
+static SUSPEND_TEARDOWN_TIMEOUT_MS: AtomicU64 = AtomicU64::new(4_000);
+
+#[doc(hidden)]
+pub fn set_suspend_teardown_timeout_ms_for_test(timeout_ms: u64) -> u64 {
+    SUSPEND_TEARDOWN_TIMEOUT_MS.swap(timeout_ms.max(1), Ordering::SeqCst)
+}
 static IN_FLIGHT_SHUTDOWNS: OnceLock<Mutex<ShutdownRegistryMap>> = OnceLock::new();
 
 fn shutdown_registry() -> &'static Mutex<ShutdownRegistryMap> {
@@ -2650,8 +2656,11 @@ async fn run_logind_monitor_session(
                         // offloading hardware teardown so long-running P1-P4 mutations abort/reject
                         // and P0 fencing is guaranteed active before releasing `sleep_inhibitor_fd`.
                         b.mark_suspending_immediate();
+                        let suspend_timeout = Duration::from_millis(
+                            SUSPEND_TEARDOWN_TIMEOUT_MS.load(Ordering::SeqCst).max(1),
+                        );
                         let prep = tokio::time::timeout(
-                            Duration::from_secs(4),
+                            suspend_timeout,
                             run_detached_blocking("uccd-suspend-hw", move || {
                                 if let Some(_g) = b.enter_worker_hw_op() {
                                     b.on_system_suspend_epoch(epoch);

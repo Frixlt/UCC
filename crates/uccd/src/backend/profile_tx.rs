@@ -4733,7 +4733,13 @@ impl LiveUccdBackend {
                             // an active water cooler must go through EnableWaterCooler(false)
                             // under ManageHardware privilege.
                             if prof.fan.enable_water_cooler && prev_stored_wc != Some(true) {
-                                self.sync_saved_profile_wc_flag(true, prev_wc_enabled);
+                                let active_applied_wc = {
+                                    let active = self.read_rw(&self.active_profile);
+                                    active.id == prof.id && active.fan.enable_water_cooler
+                                };
+                                if active_applied_wc {
+                                    self.sync_saved_profile_wc_flag(true, prev_wc_enabled);
+                                }
                             }
                             if self.facade.needs_temp_fan_curves_reconcile() {
                                 self.notify_power_event();
@@ -4952,6 +4958,9 @@ impl LiveUccdBackend {
                     Some(removed_name.as_str()),
                 );
                 drop(_guard);
+                if base_changed {
+                    self.notify_power_event();
+                }
                 return (true, revoked_leases > 0);
             }
             return (false, false);

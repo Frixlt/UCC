@@ -158,6 +158,17 @@ impl SettingsManager {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::Object(fps)) => {
                 for (k, v) in fps {
+                    if k.trim().is_empty() {
+                        return None;
+                    }
+                    if let Some(id_val) = v.as_object().and_then(|obj| obj.get("id")) {
+                        if !id_val.is_null() {
+                            let id_str = id_val.as_str()?;
+                            if !id_str.is_empty() && id_str != k {
+                                return None;
+                            }
+                        }
+                    }
                     validate_legacy_fan_profile_pump_safety(k, v, 0).ok()?;
                     settings
                         .custom_fan_profiles
@@ -352,7 +363,26 @@ impl SettingsManager {
 
         let mut fanp_json = serde_json::Map::new();
         for (k, v) in &settings.custom_fan_profiles {
+            if k.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "customFanProfiles key must not be empty".to_string(),
+                ));
+            }
             let val: serde_json::Value = serde_json::from_str(v)?;
+            if let Some(id_val) = val.as_object().and_then(|obj| obj.get("id")) {
+                if !id_val.is_null() {
+                    let Some(id_str) = id_val.as_str() else {
+                        return Err(ConfigError::Validation(format!(
+                            "customFanProfiles[{k:?}] has non-string id"
+                        )));
+                    };
+                    if !id_str.is_empty() && id_str != k {
+                        return Err(ConfigError::Validation(format!(
+                            "customFanProfiles[{k:?}] embedded id {id_str:?} does not match key"
+                        )));
+                    }
+                }
+            }
             validate_legacy_fan_profile_pump_safety(k, &val, 0)?;
             fanp_json.insert(k.clone(), val);
         }

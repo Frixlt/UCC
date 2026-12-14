@@ -926,7 +926,15 @@ fn charging_apply_for_profile_rollback_and_unmanaged_baseline_restore() {
         entered.wait();
         let b2 = Arc::clone(&backend);
         let id_b = prof_b.id.clone();
-        let t2 = std::thread::spawn(move || b2.set_active_profile(&id_b));
+        let t2_started = Arc::new(AtomicBool::new(false));
+        let t2_started_c = Arc::clone(&t2_started);
+        let t2 = std::thread::spawn(move || {
+            t2_started_c.store(true, Ordering::Release);
+            b2.set_active_profile(&id_b)
+        });
+        while !t2_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
         std::thread::sleep(Duration::from_millis(20));
         release.wait();
 

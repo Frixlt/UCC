@@ -765,6 +765,9 @@ fn resolve_downgrade_guard(
 
 /// Executes `ucc-cli import` without requiring a live D-Bus connection.
 pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
+    if !args.dry_run {
+        crate::client::ensure_writable(json_mode)?;
+    }
     let raw = match read_file_bounded(&args.input, ucc_config::MAX_CONFIG_FILE_BYTES) {
         Ok(Some(bytes)) => match String::from_utf8(bytes) {
             Ok(s) => s,
@@ -1246,12 +1249,31 @@ pub async fn run_reset(client: &CliClient, args: &ResetArgs, json_mode: bool) ->
         .run_write_rpc_quiet(client.proxy().revert_fan_profiles(), json_mode)
         .await?;
 
-    client
-        .run_write_rpc_quiet(
-            client.proxy().set_active_profile(PROFILE_ID_OFFICE),
-            json_mode,
-        )
-        .await?;
+    match crate::client::with_write_rpc_timeout(
+        client.proxy().set_active_profile(PROFILE_ID_OFFICE),
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(err_json(
+                &format!(
+                    "Manual fan overrides were reverted, but daemon rejected activating safe profile '{PROFILE_ID_OFFICE}'"
+                ),
+                json_mode,
+                1,
+            ));
+        }
+        Err(err) => {
+            return Err(crate::client::emit_rpc_error(
+                &err,
+                &format!(
+                    "Manual fan overrides were reverted, but activating safe profile '{PROFILE_ID_OFFICE}' failed"
+                ),
+                json_mode,
+            ));
+        }
+    }
 
     if json_mode {
         print_json(&json!({

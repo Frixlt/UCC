@@ -1023,6 +1023,8 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
         "set_monitor_history_horizon",
         "set_mode_button_action",
         "set_hotkey_action",
+        "set_active_profile",
+        "apply_profile",
     ];
 
     // Explicit allowlist for non-mutating queries, disconnect cleanup, and thin delegating wrappers
@@ -1037,8 +1039,6 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
         "register_power_request_with_sender",
         "unregister_power_request",
         "set_temp_profile",
-        "set_active_profile",
-        "apply_profile",
         "odm_profiles_available",
         "odm_power_limits_json",
         "on_client_disconnected",

@@ -1077,11 +1077,20 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
             "webcam write should succeed before PrepareForSleep(true)"
         );
 
+        struct TimeoutRestore(u64);
+        impl Drop for TimeoutRestore {
+            fn drop(&mut self) {
+                uccd::orchestrator::set_suspend_teardown_timeout_ms_for_test(self.0);
+            }
+        }
+        let _timeout_guard =
+            TimeoutRestore(uccd::orchestrator::set_suspend_teardown_timeout_ms_for_test(120));
+
         let fans_auto_started = Arc::new(Notify::new());
         *h.platform.on_set_fans_auto_notify.lock().unwrap() = Some(fans_auto_started.clone());
         h.platform
             .delay_set_fans_auto_ms
-            .store(4250, Ordering::SeqCst);
+            .store(350, Ordering::SeqCst);
 
         let iface_ref = login_conn
             .object_server()
@@ -1095,8 +1104,8 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         tokio::time::timeout(Duration::from_secs(2), fans_auto_started.notified())
             .await
             .expect("timed out waiting for fans_auto_started notification");
-        // Wait past the 4s PrepareForSleep teardown timeout.
-        tokio::time::sleep(Duration::from_millis(4350)).await;
+        // Wait past the configured 120ms PrepareForSleep teardown timeout.
+        tokio::time::sleep(Duration::from_millis(220)).await;
         h.platform.delay_set_fans_auto_ms.store(0, Ordering::SeqCst);
         assert!(
             !h.backend.set_webcam(false),

@@ -155,7 +155,7 @@ impl Win32IpcProxy {
         let _ = self
             .call_raw_with_timeout_and_reconnect(
                 "GetPowerState",
-                json!([]),
+                json!({}),
                 READ_IPC_TIMEOUT_MS,
                 false,
             )
@@ -203,8 +203,18 @@ impl Win32IpcProxy {
             }
             if guard.is_none() && allow_reconnect_retry {
                 if let Some(path) = pipe_path.as_deref() {
-                    if let Ok(reconnected) = Win32NamedPipeClient::connect(path) {
-                        *guard = Some(reconnected);
+                    match Win32NamedPipeClient::connect(path) {
+                        Ok(reconnected) => *guard = Some(reconnected),
+                        Err(err @ NamedPipeError::InvalidAcl(_)) => {
+                            return Err(map_named_pipe_error(err));
+                        }
+                        Err(NamedPipeError::Io(ref io_err))
+                            if io_err.kind() == std::io::ErrorKind::PermissionDenied
+                                || io_err.raw_os_error() == Some(5) =>
+                        {
+                            return Err(zbus::Error::Failure(format!("AccessDenied: {io_err}")));
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -268,6 +278,15 @@ impl Win32IpcProxy {
                                 )),
                                 Err(err2) => Err(map_named_pipe_error(err2)),
                             }
+                        }
+                        Err(connect_err @ NamedPipeError::InvalidAcl(_)) => {
+                            Err(map_named_pipe_error(connect_err))
+                        }
+                        Err(NamedPipeError::Io(ref io_err))
+                            if io_err.kind() == std::io::ErrorKind::PermissionDenied
+                                || io_err.raw_os_error() == Some(5) =>
+                        {
+                            Err(zbus::Error::Failure(format!("AccessDenied: {io_err}")))
                         }
                         Err(_) => Err(map_named_pipe_error(err)),
                     }

@@ -176,7 +176,14 @@ fn tcc_exported_ucc_profile_and_cooler_settings_are_preserved() {
         &presets,
     )
     .unwrap();
-    assert_eq!(merged["profiles"]["user"], exported["profiles"]["user"]);
+    assert_eq!(
+        merged["profiles"]["user"],
+        json!({
+            "id": "user",
+            "name": "user",
+            "fan": { "autoControlWC": true, "manualPumpVoltage": 4 }
+        })
+    );
     assert_eq!(merged["stateMap"], exported["stateMap"]);
     assert_eq!(merged["keyboardBacklightControlSupported"], json!(false));
 }

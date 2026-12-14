@@ -2010,8 +2010,10 @@ async fn main() {
                         match res {
                             None => break,
                             Some(Ok(true)) => {
-                                let (enabled, wc_conn) = readback
-                                    .unwrap_or((target, state.wc_connected.unwrap_or(false)));
+                                let (enabled, wc_conn) = readback.unwrap_or((
+                                    target,
+                                    target && state.wc_connected.unwrap_or(false),
+                                ));
                                 state.wc_enabled = Some(enabled);
                                 state.wc_connected = Some(wc_conn);
                                 update_water_cooler_state(&handle, enabled, wc_conn).await;
@@ -2204,7 +2206,7 @@ async fn main() {
                         let task_proxy = proxy.clone();
                         let task_read_sem = Arc::clone(&read_sem);
                         let task_shutdown = shutdown_rx.clone();
-                        let fallback_connected = state.wc_connected.unwrap_or(false);
+                        let fallback_connected = target && state.wc_connected.unwrap_or(false);
                         write_tasks.spawn_category(WriteCategory::WaterCooler, async move {
                             let res = run_write_rpc_or_shutdown(
                                 &task_shutdown,

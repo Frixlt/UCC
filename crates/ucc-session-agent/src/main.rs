@@ -2476,8 +2476,8 @@ async fn main() {
                                         .await;
                                     state.policy_source.clear();
                                     state.policy_source.push_str(new_source);
-                                    state.schedule_refresh_check(&comp_tx);
                                 }
+                                state.schedule_refresh_check(&comp_tx);
                             }
                         }
                         Err(err) => { if !err.is_access_denied() { any_err = true; } }

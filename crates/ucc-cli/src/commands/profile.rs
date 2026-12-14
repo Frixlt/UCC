@@ -439,6 +439,11 @@ pub async fn run_profile(
         ProfileAction::Apply { json } => {
             client.ensure_writable(json_mode)?;
             validate_json_payload_mode(json, json_mode)?;
+            if let Ok(val) = serde_json::from_str::<Value>(json) {
+                if let Err(err) = ucc_contracts::validate_profile_pump_safety(&val) {
+                    return Err(err_json(&err.message, json_mode, 1));
+                }
+            }
             client
                 .run_write_rpc(client.proxy().apply_profile(json), json_mode)
                 .await
@@ -446,6 +451,11 @@ pub async fn run_profile(
         ProfileAction::Save { json } => {
             client.ensure_writable(json_mode)?;
             validate_json_payload_mode(json, json_mode)?;
+            if let Ok(val) = serde_json::from_str::<Value>(json) {
+                if let Err(err) = ucc_contracts::validate_profile_pump_safety(&val) {
+                    return Err(err_json(&err.message, json_mode, 1));
+                }
+            }
             client
                 .run_write_rpc(client.proxy().save_custom_profile(json), json_mode)
                 .await
