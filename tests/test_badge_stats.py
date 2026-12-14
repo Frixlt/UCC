@@ -344,6 +344,11 @@ class DbusAndSpdxTests(unittest.TestCase):
                 "int vendor(void) { return 0; }\n",
                 encoding="utf-8",
             )
+            (tmp_repo / "third_party" / "softbuffer").mkdir(parents=True)
+            (tmp_repo / "third_party" / "softbuffer" / "vendor.rs").write_text(
+                "pub fn vendor() {}\n",
+                encoding="utf-8",
+            )
             (tmp_repo / "docs").mkdir()
             (tmp_repo / "docs" / "gen.py").write_text(
                 "print('excluded prefix')\n",
@@ -355,6 +360,7 @@ class DbusAndSpdxTests(unittest.TestCase):
                 "CMakeLists.txt",
                 "src/missing.py",
                 "uccd/3rdparty/vendor.c",
+                "third_party/softbuffer/vendor.rs",
                 "docs/gen.py",
                 "README.md",
             ]

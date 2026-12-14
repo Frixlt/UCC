@@ -45,7 +45,7 @@ SPDX_SOURCE_EXTS = {
     ".nix",
     ".cmake",
 }
-SPDX_EXCLUDED_PREFIXES = ("uccd/3rdparty/", "target/", "docs/")
+SPDX_EXCLUDED_PREFIXES = ("uccd/3rdparty/", "third_party/", "target/", "docs/")
 
 EXIT_STALE = 10  # Distinct from argparse CLI parse error exit code 2
 

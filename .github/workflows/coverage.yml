@@ -64,6 +64,7 @@ jobs:
       - name: Generate LCOV coverage report
         run: |
           set -euo pipefail
+          cargo fetch --manifest-path tools/Cargo.toml --locked
           dbus-run-session -- cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
           printf '{"check":"coverage","status":"SCENARIO_TESTED","kind":"line_function_lcov","mcdc_status":"BLOCKED","reason":"llvm_mcdc_counters_not_enabled"}\n' > coverage-status.json
 
