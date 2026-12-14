@@ -1559,19 +1559,24 @@ impl LiveUccdBackend {
             let active = self.read_rw(&self.active_profile);
             (active.fan.clone(), active.fan.auto_control_wc)
         };
-        if !self.persist_active_profile_and_settings(
-            |_| {},
-            |prof| {
-                prof.fan.auto_control_wc = false;
-                if let Some(spd) = fan_speed {
-                    prof.fan.manual_fan_speed = Some(spd);
-                }
-                if let Some(code) = pump_voltage {
-                    prof.fan.manual_pump_voltage = Some(code);
-                }
-            },
-        ) || self.is_tx_journal_blocked()
-        {
+        let (persisted, mut durability_unknown) = self
+            .persist_active_profile_and_settings_deferred(
+                |_| {},
+                |prof| {
+                    prof.fan.auto_control_wc = false;
+                    if let Some(spd) = fan_speed {
+                        prof.fan.manual_fan_speed = Some(spd);
+                    }
+                    if let Some(code) = pump_voltage {
+                        prof.fan.manual_pump_voltage = Some(code);
+                    }
+                },
+            );
+        if !persisted || self.is_tx_journal_blocked() {
+            drop(reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
+            }
             return false;
         }
         let ok = {
@@ -1594,20 +1599,24 @@ impl LiveUccdBackend {
                     && !self.is_tx_journal_blocked()
                     && self.allows_runtime_mutation()
                 {
-                    if !self.persist_active_profile_and_settings(
-                        |_| {},
-                        |prof| {
-                            prof.fan.auto_control_wc = prev_fan.auto_control_wc;
-                            prof.fan.manual_fan_speed = prev_fan.manual_fan_speed;
-                            prof.fan.manual_pump_voltage = prev_fan.manual_pump_voltage;
-                        },
-                    ) {
+                    let (rb_ok, rb_durability_unknown) = self
+                        .persist_active_profile_and_settings_deferred(
+                            |_| {},
+                            |prof| {
+                                prof.fan.auto_control_wc = prev_fan.auto_control_wc;
+                                prof.fan.manual_fan_speed = prev_fan.manual_fan_speed;
+                                prof.fan.manual_pump_voltage = prev_fan.manual_pump_voltage;
+                            },
+                        );
+                    durability_unknown |= rb_durability_unknown;
+                    if !rb_ok {
                         tracing::error!(
                             "Failed to roll back persisted water cooler manual settings after hardware apply failure"
                         );
                         drop(reconcile_guard);
                         self.set_mode_reapply_pending(true);
                         self.facade.mark_journal_durability_unknown();
+                        return false;
                     }
                 } else if self.cooler_suspending.load(Ordering::SeqCst)
                     || !self.allows_runtime_mutation()
@@ -1616,6 +1625,9 @@ impl LiveUccdBackend {
                         "Skipped water cooler manual settings rollback due to suspend/lifecycle gate; marking mode_reapply_pending and PartialDegraded"
                     );
                     drop(reconcile_guard);
+                    if durability_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
                     self.set_mode_reapply_pending(true);
                     self.facade.state_store().commit_transition(|st| {
                         st.applied.mode_reapply_pending = true;
@@ -1624,7 +1636,12 @@ impl LiveUccdBackend {
                                 ucc_daemon_core::TransitionStatus::PartialDegraded;
                         }
                     });
+                    return false;
                 }
+            }
+            drop(reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
             }
             return false;
         }
@@ -1641,6 +1658,10 @@ impl LiveUccdBackend {
         };
         self.sync_latest_committed_profile(&updated);
         self.emit_profile_changed(&updated);
+        drop(reconcile_guard);
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
         if was_auto {
             self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                 status: "manual".to_string(),
@@ -2124,13 +2145,18 @@ impl LiveUccdBackend {
             return false;
         }
         let prev_auto = self.read_rw(&self.active_profile).fan.auto_control_wc;
-        if !self.persist_active_profile_and_settings(
-            |_| {},
-            |prof| {
-                prof.fan.auto_control_wc = enabled;
-            },
-        ) || self.is_tx_journal_blocked()
-        {
+        let (persisted, mut durability_unknown) = self
+            .persist_active_profile_and_settings_deferred(
+                |_| {},
+                |prof| {
+                    prof.fan.auto_control_wc = enabled;
+                },
+            );
+        if !persisted || self.is_tx_journal_blocked() {
+            drop(reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
+            }
             return false;
         }
         let (applied, updated, changed) = {
@@ -2167,18 +2193,22 @@ impl LiveUccdBackend {
                     && !self.is_tx_journal_blocked()
                     && self.allows_runtime_mutation()
                 {
-                    if !self.persist_active_profile_and_settings(
-                        |_| {},
-                        |prof| {
-                            prof.fan.auto_control_wc = prev_auto;
-                        },
-                    ) {
+                    let (rb_ok, rb_durability_unknown) = self
+                        .persist_active_profile_and_settings_deferred(
+                            |_| {},
+                            |prof| {
+                                prof.fan.auto_control_wc = prev_auto;
+                            },
+                        );
+                    durability_unknown |= rb_durability_unknown;
+                    if !rb_ok {
                         tracing::error!(
                             "Failed to roll back persisted water cooler auto_control_wc after gate abort"
                         );
                         drop(reconcile_guard);
                         self.set_mode_reapply_pending(true);
                         self.facade.mark_journal_durability_unknown();
+                        return false;
                     }
                 } else if self.cooler_suspending.load(Ordering::SeqCst)
                     || !self.allows_runtime_mutation()
@@ -2187,6 +2217,9 @@ impl LiveUccdBackend {
                         "Skipped water cooler auto_control_wc rollback due to suspend/lifecycle gate; marking mode_reapply_pending and PartialDegraded"
                     );
                     drop(reconcile_guard);
+                    if durability_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
                     self.set_mode_reapply_pending(true);
                     self.facade.state_store().commit_transition(|st| {
                         st.applied.mode_reapply_pending = true;
@@ -2195,9 +2228,18 @@ impl LiveUccdBackend {
                                 ucc_daemon_core::TransitionStatus::PartialDegraded;
                         }
                     });
+                    return false;
                 }
             }
+            drop(reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
+            }
             return false;
+        }
+        drop(reconcile_guard);
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
         }
         let updated = updated.expect("applied branch always populates updated profile");
         self.emit_profile_changed(&updated);

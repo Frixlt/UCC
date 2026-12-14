@@ -482,7 +482,7 @@ impl LiveUccdBackend {
         )
     }
 
-    fn defer_facade_partial_degraded(&self) {
+    pub(super) fn defer_facade_partial_degraded(&self) {
         let epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
         let mut cur = self
             .pending_facade_partial_degraded_epoch

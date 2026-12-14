@@ -2480,6 +2480,14 @@ fn w6_reconcile_power_state_hid_lighting_arbiter_resume_and_poison_guards() {
         zones: 4,
         max_brightness: 255,
     }));
+    lighting.set_keyboard_caps(Some(ucc_lighting::KeyboardCapabilities {
+        zones: 1,
+        max_brightness: 255,
+        max_red: 255,
+        max_green: 255,
+        max_blue: 255,
+        led_ids: vec![0],
+    }));
     let backend = LiveUccdBackend::new(UccdDependencies {
         device_name: "TestW6HidLighting".into(),
         platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
@@ -2617,7 +2625,13 @@ fn w6_reconcile_power_state_hid_lighting_arbiter_resume_and_poison_guards() {
         "deferred lightbar power mode must switch to bat once ownership is reclaimed"
     );
 
-    // 4. Poisoned HidLighting domain must skip lightbar HID writes and clear `is_lightbar_animating()` (`W5-03`/`W6-02`/`W7-01`).
+    // 4. Poisoned HidLighting domain must skip lightbar/keyboard HID writes and clear `is_lightbar_animating()` (`W5-03`/`W6-02`/`W7-01`).
+    assert!(
+        backend.set_keyboard_backlight_states_json(
+            r#"[{"mode":0,"brightness":40,"red":10,"green":20,"blue":30}]"#
+        ),
+        "set_keyboard_backlight_states_json must succeed while HidLighting is healthy"
+    );
     assert!(backend.trigger_lightbar_animation(true));
     assert!(backend.is_lightbar_animating());
     backend
@@ -2722,14 +2736,26 @@ fn w8_domain_poison_ble_cooler_sysfs_cpu_and_ctgp_guards() {
     backend.facade().mark_running(true);
     assert!(backend.enable_water_cooler(true));
     backend.set_cooler_connected_state(true);
-    // Drain any initial startup commands.
-    let _ = backend.drain_cooler_commands();
+    // Drain ALL initial startup commands advancing a monotonic timestamp past BLE_WRITE_GAP.
+    let mut ble_now = std::time::Instant::now();
+    for _ in 0..32 {
+        ble_now += ucc_hardware::BLE_WRITE_GAP + std::time::Duration::from_millis(5);
+        if backend.drain_cooler_commands_at(ble_now).is_empty() {
+            break;
+        }
+    }
+    ble_now += ucc_hardware::BLE_WRITE_GAP + std::time::Duration::from_millis(5);
+    assert!(
+        backend.drain_cooler_commands_at(ble_now).is_empty(),
+        "all startup BLE packets must be drained before poisoning BleCooler"
+    );
 
-    // 1. Poison BleCooler: manual writes, LED writes, replay, and normal temp ticks are blocked.
+    // 1. Poison BleCooler: manual writes, enable_water_cooler, LED writes, replay, and normal temp ticks are blocked.
     backend
         .facade()
         .arbiter()
         .mark_domain_poisoned(HardwareDomain::BleCooler);
+    assert!(!backend.enable_water_cooler(false));
     assert!(!backend.set_water_cooler_auto_control(false));
     assert!(!backend.set_water_cooler_led_color(10, 20, 30, 1));
     assert!(!backend.turn_off_water_cooler_led());
@@ -2739,18 +2765,18 @@ fn w8_domain_poison_ble_cooler_sysfs_cpu_and_ctgp_guards() {
     platform.set_fan_temp(0, 50);
     platform.set_fan_temp(1, 48);
     let _ = backend.tick_fans_once();
+    ble_now += ucc_hardware::BLE_WRITE_GAP + std::time::Duration::from_millis(5);
     assert!(
-        backend.drain_cooler_commands().is_empty(),
+        backend.drain_cooler_commands_at(ble_now).is_empty(),
         "poisoned BleCooler must not enqueue normal curve, replay, or LED packets"
     );
     // Overheat emergency temperature MUST still enqueue failsafe packet (W8-03).
     platform.set_fan_temp(0, ucc_hardware::cooler::OVERHEAT_TRIGGER_TEMP_C + 2);
     platform.set_fan_temp(1, 50);
     let _ = backend.tick_fans_once();
+    ble_now += ucc_hardware::BLE_WRITE_GAP + std::time::Duration::from_millis(5);
     assert!(
-        !backend
-            .drain_cooler_commands_at(std::time::Instant::now() + std::time::Duration::from_secs(1))
-            .is_empty(),
+        !backend.drain_cooler_commands_at(ble_now).is_empty(),
         "poisoned BleCooler must still preserve emergency overheat failsafe packet generation"
     );
 
@@ -2927,4 +2953,175 @@ fn w8_deferred_durability_uncertain_and_backup_recovery_has_persisted_config() {
         "80",
         "W8-07: backup-recovered settings.json.bak must preserve has_persisted_config = true and apply global charge_end_threshold"
     );
+}
+
+#[test]
+fn w9_w10_domain_poison_and_deferred_durability_regressions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let sysfs = Arc::new(MockSysfs::new());
+    let lighting = Arc::new(MockLightingTransport::default());
+    lighting.set_keyboard_caps(Some(ucc_lighting::KeyboardCapabilities {
+        zones: 1,
+        max_brightness: 255,
+        max_red: 255,
+        max_green: 255,
+        max_blue: 255,
+        led_ids: vec![0],
+    }));
+
+    // Set up mock backlight and fn_lock sysfs.
+    let bl_dir = tmp.path().join("sys/class/backlight/intel_backlight");
+    sysfs.set_file(bl_dir.join("max_brightness"), "100\n");
+    let bl_brightness = bl_dir.join("brightness");
+    sysfs.set_file(&bl_brightness, "50\n");
+
+    let fn_lock_path = tmp
+        .path()
+        .join("sys/devices/platform/tuxedo_keyboard/fn_lock");
+    sysfs.set_file(&fn_lock_path, "0\n");
+
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestW9W10".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
+        lighting_transport: Arc::clone(&lighting) as Arc<dyn ucc_lighting::LightingTransport>,
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+    backend.facade().mark_running(true);
+
+    // 1. Healthy baselines before poisoning SysfsDevice.
+    assert!(
+        backend.set_display_brightness(70),
+        "healthy SysfsDevice must allow set_display_brightness"
+    );
+    assert_eq!(sysfs.read(&bl_brightness).unwrap().trim(), "70");
+    assert!(
+        backend.set_fn_lock_status(true).is_ok(),
+        "healthy SysfsDevice must allow set_fn_lock_status"
+    );
+    assert_eq!(sysfs.read(&fn_lock_path).unwrap().trim(), "1");
+
+    // 2. Poison SysfsDevice: set_display_brightness and set_fn_lock_status must fail closed.
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
+    assert!(
+        !backend.set_display_brightness(30),
+        "poisoned SysfsDevice must block set_display_brightness"
+    );
+    assert_eq!(sysfs.read(&bl_brightness).unwrap().trim(), "70");
+    assert!(
+        backend.set_fn_lock_status(false).is_err(),
+        "poisoned SysfsDevice must block set_fn_lock_status"
+    );
+    assert_eq!(sysfs.read(&fn_lock_path).unwrap().trim(), "1");
+
+    // 3. Poison HidLighting on a fresh uninitialized backend: get_keyboard_backlight_control_supported
+    // and get_keyboard_backlight_states_json must skip ctrl.init()/hydrate_from_hardware().
+    let tmp_hid = tempfile::tempdir().unwrap();
+    let lighting2 = Arc::new(MockLightingTransport::default());
+    lighting2.set_keyboard_caps(Some(ucc_lighting::KeyboardCapabilities {
+        zones: 1,
+        max_brightness: 255,
+        max_red: 255,
+        max_green: 255,
+        max_blue: 255,
+        led_ids: vec![0],
+    }));
+    let backend_hid = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestW9HidGetter".into(),
+        platform: Arc::new(MockPlatformBackend::uniwill_default()),
+        sysfs: Arc::new(MockSysfs::new()),
+        lighting_transport: Arc::clone(&lighting2) as Arc<dyn ucc_lighting::LightingTransport>,
+        config_manager: ConfigManager::with_custom_path(tmp_hid.path().join("settings.json")),
+        sys_root: tmp_hid.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp_hid.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend_hid
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::HidLighting);
+    assert!(
+        !backend_hid.get_keyboard_backlight_control_supported(),
+        "poisoned HidLighting must skip ctrl.init() in get_keyboard_backlight_control_supported"
+    );
+    assert_eq!(
+        backend_hid.get_keyboard_backlight_states_json(),
+        "[]",
+        "poisoned HidLighting must skip ctrl.init()/hydrate in get_keyboard_backlight_states_json"
+    );
+
+    // 4. Deferred DurabilityUncertain Lock-DAG coverage for W9/W10 setters (fn_lock, webcam, enable_water_cooler, mode_button).
+    for case in ["fn_lock", "webcam", "enable_water_cooler", "mode_button"] {
+        let tmp_d = tempfile::tempdir().unwrap();
+        let cfg_d = tmp_d.path().join("settings.json");
+        let sysfs_d = Arc::new(MockSysfs::new());
+        sysfs_d.set_file(
+            tmp_d
+                .path()
+                .join("sys/devices/platform/tuxedo_keyboard/fn_lock"),
+            "0\n",
+        );
+        let b = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestW9W10Durability".into(),
+            platform: Arc::new(MockPlatformBackend::new(uniwill_caps(true))),
+            sysfs: Arc::clone(&sysfs_d) as Arc<dyn Sysfs>,
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(cfg_d),
+            sys_root: tmp_d.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp_d.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        b.activate_hardware();
+        b.facade().mark_running(true);
+        if case == "webcam" {
+            let mut custom: ucc_core::UccProfile =
+                serde_json::from_str(&b.get_active_profile_json()).unwrap();
+            custom.id = "custom_webcam_durability".to_string();
+            custom.name = "Custom Webcam Durability".to_string();
+            let custom_json = serde_json::to_string(&custom).unwrap();
+            assert!(b.save_custom_profile(&custom_json));
+            assert!(b.set_active_profile("custom_webcam_durability"));
+        }
+        b.inject_next_settings_durability_uncertain_for_test();
+        let ok = match case {
+            "fn_lock" => b.set_fn_lock_status(true).is_ok(),
+            "webcam" => b.set_webcam(false),
+            "enable_water_cooler" => b.enable_water_cooler(true),
+            "mode_button" => b.set_mode_button_action("cycle_profiles".to_string()),
+            _ => unreachable!(),
+        };
+        assert!(
+            !ok,
+            "W9/W10 case {case}: mutation must return false on DurabilityUncertain"
+        );
+        assert!(
+            b.facade().is_profile_journal_blocked(),
+            "W9/W10 case {case}: journal_recovery_blocked must be latched"
+        );
+        assert!(
+            b.facade().state_store().load().applied.durability_unknown,
+            "W9/W10 case {case}: durability_unknown must be flushed after dropping hw_reconcile_lock"
+        );
+    }
 }

@@ -1541,6 +1541,7 @@ impl LiveUccdBackend {
         let (_baseline_guard, prev_hw) =
             self.register_in_flight_charging_u8_baseline(is_start, my_seq, prev_hw);
         let mut needs_degraded = false;
+        let mut needs_durability_unknown = false;
         let committed = {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             'reconcile: {
@@ -1658,8 +1659,8 @@ impl LiveUccdBackend {
                     }
                     break 'reconcile false;
                 }
-                if self
-                    .update_settings_with_commit(
+                let (persisted_opt, durability_unknown) = self
+                    .update_settings_with_commit_deferred(
                         |s| {
                             if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                                 return None;
@@ -1697,9 +1698,9 @@ impl LiveUccdBackend {
                                 committed.end_seq = my_seq;
                             }
                         },
-                    )
-                    .is_none()
-                {
+                    );
+                needs_durability_unknown |= durability_unknown;
+                if persisted_opt.is_none() {
                     if !self.cooler_suspending.load(Ordering::SeqCst) {
                         if field_seq.seq.load(Ordering::SeqCst) == my_seq {
                             let restore_val = restore_target();
@@ -1789,6 +1790,9 @@ impl LiveUccdBackend {
                 !self.is_tx_journal_blocked()
             }
         }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
+        if needs_durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
         if needs_degraded {
             self.mark_charging_degraded();
         }
@@ -1817,6 +1821,7 @@ impl LiveUccdBackend {
             self.register_in_flight_charging_token_baseline(kind, my_seq, prev_hw);
         let prev_hw = prev_hw_owned.as_str();
         let mut needs_degraded = false;
+        let mut needs_durability_unknown = false;
         let committed = {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             'reconcile: {
@@ -1895,8 +1900,8 @@ impl LiveUccdBackend {
                     }
                     break 'reconcile false;
                 }
-                if self
-                    .update_settings_with_commit(
+                let (persisted_opt, durability_unknown) = self
+                    .update_settings_with_commit_deferred(
                         |s| {
                             if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                                 return None;
@@ -1937,9 +1942,9 @@ impl LiveUccdBackend {
                                 }
                             }
                         },
-                    )
-                    .is_none()
-                {
+                    );
+                needs_durability_unknown |= durability_unknown;
+                if persisted_opt.is_none() {
                     if !self.cooler_suspending.load(Ordering::SeqCst) {
                         if field_seq.seq.load(Ordering::SeqCst) == my_seq {
                             let restore_val = restore_target();
@@ -2029,6 +2034,9 @@ impl LiveUccdBackend {
                 !self.is_tx_journal_blocked()
             }
         }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
+        if needs_durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
         if needs_degraded {
             self.mark_charging_degraded();
         }
@@ -2193,6 +2201,7 @@ impl LiveUccdBackend {
         );
         let prev_hw = prev_hw_owned.as_str();
         let mut needs_degraded = false;
+        let mut needs_durability_unknown = false;
         let committed = {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             'reconcile: {
@@ -2219,8 +2228,8 @@ impl LiveUccdBackend {
                     needs_degraded |= self.restore_platform_charging_or_reconcile(my_seq, prev_hw);
                     break 'reconcile false;
                 }
-                let persisted = self
-                    .update_settings_with_commit(
+                let (persisted_opt, durability_unknown) = self
+                    .update_settings_with_commit_deferred(
                         |s| {
                             if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                                 return None;
@@ -2235,8 +2244,9 @@ impl LiveUccdBackend {
                                 st.charging_profile_seq = my_seq;
                             }
                         },
-                    )
-                    .is_some();
+                    );
+                needs_durability_unknown |= durability_unknown;
+                let persisted = persisted_opt.is_some();
                 if !persisted {
                     needs_degraded |= self.restore_platform_charging_or_reconcile(my_seq, prev_hw);
                     break 'reconcile false;
@@ -2286,6 +2296,9 @@ impl LiveUccdBackend {
                 !self.is_tx_journal_blocked()
             }
         }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
+        if needs_durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
         if needs_degraded {
             self.mark_charging_degraded();
         }

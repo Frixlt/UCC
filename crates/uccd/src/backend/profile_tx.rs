@@ -910,78 +910,89 @@ impl LiveUccdBackend {
                 {
                     let mut stale_err = false;
                     let mut deleted_name: Option<String> = None;
-                    let updated = self.update_settings(|s| {
-                        if let Some(expected) = expected_stored_profile {
-                            match s.profiles.get(&expected.id) {
-                                None => return None,
-                                Some(current) if current != expected => {
-                                    stale_err = true;
+                    let (updated, durability_unknown) = self.update_settings_with_commit_deferred(
+                        |s| {
+                            if let Some(expected) = expected_stored_profile {
+                                match s.profiles.get(&expected.id) {
+                                    None => return None,
+                                    Some(current) if current != expected => {
+                                        stale_err = true;
+                                        return None;
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                            if let Some((updated_prof, require_existing)) = persist_profile_update {
+                                if super::profile_readback::is_builtin_profile_id(&updated_prof.id)
+                                    || (require_existing
+                                        && !s.profiles.contains_key(&updated_prof.id))
+                                {
                                     return None;
                                 }
-                                Some(_) => {}
+                                if !s.profiles.contains_key(&updated_prof.id) {
+                                    let custom_count = s
+                                        .profiles
+                                        .keys()
+                                        .filter(|id| {
+                                            !super::profile_readback::is_builtin_profile_id(id)
+                                        })
+                                        .count();
+                                    if custom_count >= MAX_CUSTOM_PROFILES {
+                                        return None;
+                                    }
+                                }
+                                s.profiles
+                                    .insert(updated_prof.id.clone(), updated_prof.clone());
                             }
-                        }
-                        if let Some((updated_prof, require_existing)) = persist_profile_update {
-                            if super::profile_readback::is_builtin_profile_id(&updated_prof.id)
-                                || (require_existing && !s.profiles.contains_key(&updated_prof.id))
-                            {
-                                return None;
-                            }
-                            if !s.profiles.contains_key(&updated_prof.id) {
-                                let custom_count = s
-                                    .profiles
-                                    .keys()
-                                    .filter(|id| {
-                                        !super::profile_readback::is_builtin_profile_id(id)
-                                    })
-                                    .count();
-                                if custom_count >= MAX_CUSTOM_PROFILES {
+                            if let Some(del_id) = delete_profile_id {
+                                if super::profile_readback::is_builtin_profile_id(del_id)
+                                    || del_id == committed_profile.id
+                                {
                                     return None;
                                 }
-                            }
-                            s.profiles
-                                .insert(updated_prof.id.clone(), updated_prof.clone());
-                        }
-                        if let Some(del_id) = delete_profile_id {
-                            if super::profile_readback::is_builtin_profile_id(del_id)
-                                || del_id == committed_profile.id
-                            {
-                                return None;
-                            }
-                            let removed = s.profiles.remove(del_id)?;
-                            deleted_name = Some(removed.name);
-                            let fallback_id = default_office_profile().id;
-                            for target in s.state_map.values_mut() {
-                                if target == del_id {
-                                    *target = fallback_id.clone();
+                                let removed = s.profiles.remove(del_id)?;
+                                deleted_name = Some(removed.name);
+                                let fallback_id = default_office_profile().id;
+                                for target in s.state_map.values_mut() {
+                                    if target == del_id {
+                                        *target = fallback_id.clone();
+                                    }
                                 }
                             }
-                        }
-                        if let Some(updates) = persist_state_updates {
-                            if updates
-                                .iter()
-                                .any(|(_, pid)| !pid.is_empty() && !s.profiles.contains_key(pid))
-                            {
-                                return None;
-                            }
-                            for (k, pid) in updates {
-                                if pid.is_empty() {
-                                    s.state_map.remove(k);
-                                } else {
-                                    s.state_map.insert(k.clone(), pid.clone());
+                            if let Some(updates) = persist_state_updates {
+                                if updates.iter().any(|(_, pid)| {
+                                    !pid.is_empty() && !s.profiles.contains_key(pid)
+                                }) {
+                                    return None;
+                                }
+                                for (k, pid) in updates {
+                                    if pid.is_empty() {
+                                        s.state_map.remove(k);
+                                    } else {
+                                        s.state_map.insert(k.clone(), pid.clone());
+                                    }
                                 }
                             }
-                        }
-                        Some(())
-                    });
+                            Some(())
+                        },
+                        || {},
+                    );
                     if updated.is_none() {
+                        drop(_guard);
+                        if durability_unknown {
+                            self.facade.mark_journal_durability_unknown();
+                        }
                         return if stale_err {
                             ApplyOutcome::StaleRevision
                         } else {
                             ApplyOutcome::Failed
                         };
                     }
-                    if self.is_tx_journal_blocked() {
+                    if durability_unknown || self.is_tx_journal_blocked() {
+                        drop(_guard);
+                        if durability_unknown {
+                            self.facade.mark_journal_durability_unknown();
+                        }
                         return ApplyOutcome::OutcomeUnknown;
                     }
                     if let Some(slot) = deleted_profile_name_out.as_deref_mut() {
@@ -4412,26 +4423,19 @@ impl LiveUccdBackend {
                         self.set_mode_reapply_pending(true);
                     }
                     ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
-                        if self.profile_commit_epoch.load(Ordering::SeqCst) == pre_apply_epoch {
-                            *self.lock_mutex(&self.last_applied_profile_state) = None;
-                            self.set_mode_reapply_pending(true);
-                            let _ = self.facade.state_store().try_commit_transition_result(
-                                None,
-                                |st| {
-                                    if self.profile_commit_epoch.load(Ordering::SeqCst)
-                                        == pre_apply_epoch
-                                    {
-                                        st.applied.mode_reapply_pending = true;
-                                        if *st.transition_status
-                                            != ucc_daemon_core::TransitionStatus::Unknown
-                                        {
-                                            *st.transition_status =
-                                                ucc_daemon_core::TransitionStatus::PartialDegraded;
-                                        }
-                                    }
-                                    Ok::<_, ()>(())
-                                },
-                            );
+                        let marked_degraded = {
+                            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                            if self.profile_commit_epoch.load(Ordering::SeqCst) == pre_apply_epoch {
+                                *self.lock_mutex(&self.last_applied_profile_state) = None;
+                                self.set_mode_reapply_pending(true);
+                                self.defer_facade_partial_degraded();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if marked_degraded {
+                            self.flush_pending_facade_partial_degraded();
                         }
                         let cur_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
                         let mut slot = self.lock_mutex(&self.reconcile_backoff);
@@ -4627,12 +4631,17 @@ impl LiveUccdBackend {
                         prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
                     return applied_profile_now;
                 }
-                self.power_devices.apply(side_effect_mode.mode_name());
-                *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
-                if prev_pd_rev.is_some() && (pd_changed || effective_changed_for_side_effects) {
-                    self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
-                        json: self.power_devices.status().to_string(),
-                    });
+                if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+                    *self.lock_mutex(&self.last_power_device_revision) =
+                        prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
+                } else {
+                    self.power_devices.apply(side_effect_mode.mode_name());
+                    *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
+                    if prev_pd_rev.is_some() && (pd_changed || effective_changed_for_side_effects) {
+                        self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
+                            json: self.power_devices.status().to_string(),
+                        });
+                    }
                 }
             }
             if !applied_profile_now || cpu_overlay_pending {
@@ -4863,8 +4872,8 @@ impl LiveUccdBackend {
             if self.read_rw(&self.active_profile).id == prof.id {
                 continue;
             }
-            let persisted = self
-                .update_settings(|s| {
+            let (persisted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
+                |s| {
                     if require_existing && !s.profiles.contains_key(&prof.id) {
                         return None;
                     }
@@ -4880,9 +4889,14 @@ impl LiveUccdBackend {
                     }
                     s.profiles.insert(prof.id.clone(), prof.clone());
                     Some(())
-                })
-                .is_some();
-            return persisted && !self.is_tx_journal_blocked();
+                },
+                || {},
+            );
+            drop(_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
+            }
+            return persisted_opt.is_some() && !self.is_tx_journal_blocked();
         }
         false
     }

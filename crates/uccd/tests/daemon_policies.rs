@@ -640,8 +640,11 @@ fn n30_concurrent_save_custom_profile_respects_max_limit() {
             "profile_tx.rs must reference persist_or_reapply_custom_profile or save_custom_profile",
         );
     let update_pos = source[fn_start..]
-        .find(".update_settings(|s|")
-        .expect("save_custom_profile must call update_settings");
+        .find(".update_settings_with_commit_deferred(")
+        .or_else(|| source[fn_start..].find(".update_settings(|s|"))
+        .expect(
+            "save_custom_profile must call update_settings or update_settings_with_commit_deferred",
+        );
     let update_block =
         &source[fn_start + update_pos..source.len().min(fn_start + update_pos + 600)];
     assert!(

@@ -385,6 +385,14 @@ impl LiveUccdBackend {
 
     #[must_use]
     pub(super) fn rollback_cpu_writes(&self, writes: Vec<(PathBuf, String)>) -> bool {
+        if writes.is_empty() {
+            return true;
+        }
+        if self.rollback_aborted()
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        {
+            return false;
+        }
         let mut ok = true;
         let apply_one = |path: PathBuf, prev: String, ok: &mut bool| -> bool {
             if self.rollback_aborted()
@@ -477,6 +485,11 @@ impl LiveUccdBackend {
         let mut min_first_by_dir: std::collections::HashMap<PathBuf, bool> =
             std::collections::HashMap::new();
         for (dir, (target_min, target_max)) in freq_targets {
+            if self.rollback_aborted()
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+            {
+                return false;
+            }
             let cur_min = self
                 .sysfs
                 .read(&dir.join("scaling_min_freq"))
@@ -1025,9 +1038,11 @@ impl LiveUccdBackend {
 
     #[must_use]
     pub(super) fn write_sysfs_if_changed(&self, path: &Path, target: &str) -> bool {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
-        {
+        let aborted = || {
+            self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        };
+        if aborted() {
             return false;
         }
         if self
@@ -1037,14 +1052,14 @@ impl LiveUccdBackend {
         {
             return true;
         }
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if aborted() {
             return false;
         }
         if let Err(err) = self.sysfs.write(path, target) {
             warn!("Failed restoring CPU sysfs node {}: {err}", path.display());
             return false;
         }
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if aborted() {
             return false;
         }
         match self.sysfs.read(path) {
@@ -1061,9 +1076,11 @@ impl LiveUccdBackend {
 
     #[must_use]
     fn write_sysfs_if_changed_allow_ebusy(&self, path: &Path, target: &str) -> bool {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
-        {
+        let aborted = || {
+            self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        };
+        if aborted() {
             return false;
         }
         if self
@@ -1073,11 +1090,12 @@ impl LiveUccdBackend {
         {
             return true;
         }
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if aborted() {
             return false;
         }
         if let Err(err) = self.sysfs.write(path, target) {
             if is_ebusy_error(&err)
+                && !aborted()
                 && path
                     .parent()
                     .and_then(|dir| self.sysfs.read(&dir.join("scaling_governor")).ok())
@@ -1092,7 +1110,7 @@ impl LiveUccdBackend {
             warn!("Failed restoring CPU sysfs node {}: {err}", path.display());
             return false;
         }
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if aborted() {
             return false;
         }
         match self.sysfs.read(path) {
@@ -1109,85 +1127,87 @@ impl LiveUccdBackend {
 
     #[must_use]
     pub(super) fn apply_cpu_defaults_snapshot(&self, defaults: &CpuDefaultsSnapshot) -> bool {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
-        {
+        let aborted = || {
+            self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        };
+        if aborted() {
             return false;
         }
         let mut all_ok = true;
         let cpu_root = self.sys_root.join("sys/devices/system/cpu");
         if let Some(ref nt) = defaults.no_turbo {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if aborted() {
                 return false;
             }
             if !self.write_sysfs_if_changed(&cpu_root.join("intel_pstate/no_turbo"), nt) {
-                if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                if aborted() {
                     return false;
                 }
                 all_ok = false;
             }
         }
         if let Some(ref boost) = defaults.amd_boost {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if aborted() {
                 return false;
             }
             if !self.write_sysfs_if_changed(&cpu_root.join("cpufreq/boost"), boost) {
-                if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                if aborted() {
                     return false;
                 }
                 all_ok = false;
             }
         }
         if let Some(ref hwp) = defaults.hwp_dynamic_boost {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if aborted() {
                 return false;
             }
             if !self.write_sysfs_if_changed(&cpu_root.join("intel_pstate/hwp_dynamic_boost"), hwp) {
-                if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                if aborted() {
                     return false;
                 }
                 all_ok = false;
             }
         }
         for (dir, snap) in &defaults.per_cpu {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if aborted() {
                 return false;
             }
             if snap.online.as_deref() == Some("1")
                 && !self.write_sysfs_if_changed(&dir.join("online"), "1")
             {
-                if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                if aborted() {
                     return false;
                 }
                 all_ok = false;
             }
             let cpufreq = dir.join("cpufreq");
             if let Some(ref gov) = snap.governor {
-                if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                if aborted() {
                     return false;
                 }
                 if !self.write_sysfs_if_changed(&cpufreq.join("scaling_governor"), gov) {
-                    if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                    if aborted() {
                         return false;
                     }
                     all_ok = false;
                 }
             }
             if let Some(ref epp) = snap.epp {
-                if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                if aborted() {
                     return false;
                 }
                 if !self.write_sysfs_if_changed_allow_ebusy(
                     &cpufreq.join("energy_performance_preference"),
                     epp,
                 ) {
-                    if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                    if aborted() {
                         return false;
                     }
                     all_ok = false;
                 }
             }
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if aborted() {
                 return false;
             }
             let min_path = cpufreq.join("scaling_min_freq");
@@ -1213,7 +1233,7 @@ impl LiveUccdBackend {
                 if !min_matches {
                     if let Some(ref min_khz) = snap.min_freq_khz {
                         if !self.write_sysfs_if_changed(&min_path, min_khz) {
-                            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                            if aborted() {
                                 return false;
                             }
                             all_ok = false;
@@ -1223,7 +1243,7 @@ impl LiveUccdBackend {
                 if !max_matches {
                     if let Some(ref max_khz) = snap.max_freq_khz {
                         if !self.write_sysfs_if_changed(&max_path, max_khz) {
-                            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                            if aborted() {
                                 return false;
                             }
                             all_ok = false;
@@ -1234,7 +1254,7 @@ impl LiveUccdBackend {
                 if !max_matches {
                     if let Some(ref max_khz) = snap.max_freq_khz {
                         if !self.write_sysfs_if_changed(&max_path, max_khz) {
-                            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                            if aborted() {
                                 return false;
                             }
                             all_ok = false;
@@ -1244,7 +1264,7 @@ impl LiveUccdBackend {
                 if !min_matches {
                     if let Some(ref min_khz) = snap.min_freq_khz {
                         if !self.write_sysfs_if_changed(&min_path, min_khz) {
-                            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                            if aborted() {
                                 return false;
                             }
                             all_ok = false;
@@ -1255,7 +1275,7 @@ impl LiveUccdBackend {
             if snap.online.as_deref() == Some("0")
                 && !self.write_sysfs_if_changed(&dir.join("online"), "0")
             {
-                if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                if aborted() {
                     return false;
                 }
                 all_ok = false;

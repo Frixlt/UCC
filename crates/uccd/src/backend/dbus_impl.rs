@@ -253,8 +253,8 @@ impl LiveUccdBackend {
                 }
             }
         }
-        let persisted = self
-            .update_settings(|s| {
+        let (persisted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
+            |s| {
                 s.experimental.mode_button_0x00b0_action = trimmed.to_string();
                 if trimmed == "firmware" {
                     s.experimental.hotkey_actions.remove("mode_button");
@@ -264,8 +264,10 @@ impl LiveUccdBackend {
                         .insert("mode_button".to_string(), trimmed.to_string());
                 }
                 Some(())
-            })
-            .is_some();
+            },
+            || {},
+        );
+        let persisted = persisted_opt.is_some();
         if !persisted {
             let mut rollback_failed = false;
             if !self.is_vendor_unsupported() && self.platform.is_available() {
@@ -283,6 +285,9 @@ impl LiveUccdBackend {
                 }
             }
             drop(_reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
+            }
             if rollback_failed
                 && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                 && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -296,6 +301,10 @@ impl LiveUccdBackend {
                 });
             }
             return false;
+        }
+        drop(_reconcile_guard);
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
         }
         !self.is_tx_journal_blocked()
     }
@@ -375,8 +384,8 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            let persisted = self
-                .update_settings(|s| {
+            let (persisted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
+                |s| {
                     if act_t == "default" || act_t == "firmware" {
                         s.experimental.hotkey_actions.remove("mode_button");
                         s.experimental.mode_button_0x00b0_action = "firmware".to_string();
@@ -389,8 +398,10 @@ impl LiveUccdBackend {
                         }
                     }
                     Some(())
-                })
-                .is_some();
+                },
+                || {},
+            );
+            let persisted = persisted_opt.is_some();
             if !persisted {
                 let mut rollback_failed = false;
                 if !self.is_vendor_unsupported() && self.platform.is_available() {
@@ -408,6 +419,9 @@ impl LiveUccdBackend {
                     }
                 }
                 drop(_reconcile_guard);
+                if durability_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
                 if rollback_failed
                     && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -422,6 +436,10 @@ impl LiveUccdBackend {
                     });
                 }
                 return false;
+            }
+            drop(_reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
             }
             return !self.is_tx_journal_blocked();
         }
@@ -680,13 +698,14 @@ impl UccdBackend for LiveUccdBackend {
             if !self.set_webcam_internal(enabled) {
                 return false;
             }
-            let persisted = self.persist_active_profile_and_settings(
-                |_| {},
-                |prof| {
-                    prof.webcam.use_status = true;
-                    prof.webcam.status = enabled;
-                },
-            );
+            let (persisted, durability_unknown) = self
+                .persist_active_profile_and_settings_deferred(
+                    |_| {},
+                    |prof| {
+                        prof.webcam.use_status = true;
+                        prof.webcam.status = enabled;
+                    },
+                );
             if !persisted {
                 let rollback_failed = if self.rollback_aborted() {
                     true
@@ -725,6 +744,9 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 }
                 drop(_reconcile_guard);
+                if durability_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
                 if rollback_failed
                     && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -762,6 +784,10 @@ impl UccdBackend for LiveUccdBackend {
                 for (_, base) in baselines.iter_mut() {
                     *base = enabled;
                 }
+            }
+            drop(_reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
             }
             if self.is_tx_journal_blocked() {
                 return false;
@@ -2002,97 +2028,99 @@ impl UccdBackend for LiveUccdBackend {
         let mut updated_active_after_delete: Option<(UccProfile, u64)> = None;
         let unique_removed_name: std::cell::RefCell<(Option<String>, Vec<String>)> =
             std::cell::RefCell::new((None, Vec::new()));
-        let deleted = self
-            .update_settings_with_commit(
-                |s| {
-                    if !self.allows_runtime_mutation()
-                        || self.cooler_suspending.load(Ordering::SeqCst)
-                    {
-                        return None;
-                    }
-                    let removed = s
-                        .custom_keyboard_profiles
-                        .as_mut()
-                        .and_then(|m| m.remove(id))?;
-                    let trimmed_name = removed.name.trim();
-                    let name_still_present = !trimmed_name.is_empty()
-                        && s.custom_keyboard_profiles.as_ref().is_some_and(|m| {
-                            m.values()
-                                .any(|e| e.name.trim().eq_ignore_ascii_case(trimmed_name))
-                        });
-                    let colliding_keys: Vec<String> = if trimmed_name.is_empty() {
-                        Vec::new()
-                    } else {
-                        s.custom_keyboard_profiles
-                            .as_ref()
-                            .map(|m| {
-                                m.keys()
-                                    .filter(|k| k.trim().eq_ignore_ascii_case(trimmed_name))
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                    let removed_name = (!trimmed_name.is_empty() && !name_still_present)
-                        .then(|| trimmed_name.to_string());
-                    let matches_removed = |val: &str| {
-                        let t = val.trim();
-                        t == id
-                            || (removed_name
-                                .as_deref()
-                                .is_some_and(|n| t.eq_ignore_ascii_case(n))
-                                && !colliding_keys.iter().any(|k| k == t))
-                    };
-                    for prof in s.profiles.values_mut() {
-                        if prof
-                            .selected_keyboard_profile
+        let (deleted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
+            |s| {
+                if !self.allows_runtime_mutation() || self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    return None;
+                }
+                let removed = s
+                    .custom_keyboard_profiles
+                    .as_mut()
+                    .and_then(|m| m.remove(id))?;
+                let trimmed_name = removed.name.trim();
+                let name_still_present = !trimmed_name.is_empty()
+                    && s.custom_keyboard_profiles.as_ref().is_some_and(|m| {
+                        m.values()
+                            .any(|e| e.name.trim().eq_ignore_ascii_case(trimmed_name))
+                    });
+                let colliding_keys: Vec<String> = if trimmed_name.is_empty() {
+                    Vec::new()
+                } else {
+                    s.custom_keyboard_profiles
+                        .as_ref()
+                        .map(|m| {
+                            m.keys()
+                                .filter(|k| k.trim().eq_ignore_ascii_case(trimmed_name))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let removed_name = (!trimmed_name.is_empty() && !name_still_present)
+                    .then(|| trimmed_name.to_string());
+                let matches_removed = |val: &str| {
+                    let t = val.trim();
+                    t == id
+                        || (removed_name
                             .as_deref()
-                            .is_some_and(matches_removed)
-                        {
-                            prof.selected_keyboard_profile = None;
-                        }
-                        if matches_removed(&prof.keyboard.keyboard_profile_id) {
-                            prof.keyboard.keyboard_profile_id.clear();
-                        }
-                    }
-                    *unique_removed_name.borrow_mut() = (removed_name, colliding_keys);
-                    Some(())
-                },
-                || {
-                    let removed_info = unique_removed_name.borrow();
-                    let (ref removed_name, ref colliding_keys) = *removed_info;
-                    let matches_removed = |val: &str| {
-                        let t = val.trim();
-                        t == id
-                            || (removed_name
-                                .as_deref()
-                                .is_some_and(|n| t.eq_ignore_ascii_case(n))
-                                && !colliding_keys.iter().any(|k| k == t))
-                    };
-                    let mut active = self.write_rw(&self.active_profile);
-                    let mut active_changed = false;
-                    if active
+                            .is_some_and(|n| t.eq_ignore_ascii_case(n))
+                            && !colliding_keys.iter().any(|k| k == t))
+                };
+                for prof in s.profiles.values_mut() {
+                    if prof
                         .selected_keyboard_profile
                         .as_deref()
                         .is_some_and(matches_removed)
                     {
-                        active.selected_keyboard_profile = None;
-                        active_changed = true;
+                        prof.selected_keyboard_profile = None;
                     }
-                    if matches_removed(&active.keyboard.keyboard_profile_id) {
-                        active.keyboard.keyboard_profile_id.clear();
-                        active_changed = true;
+                    if matches_removed(&prof.keyboard.keyboard_profile_id) {
+                        prof.keyboard.keyboard_profile_id.clear();
                     }
-                    let updated = active_changed.then(|| active.clone());
-                    drop(active);
-                    if let Some(ref prof) = updated {
-                        self.sync_latest_committed_profile(prof);
-                    }
-                    updated_active_after_delete = updated
-                        .map(|prof| (prof, self.profile_commit_epoch.load(Ordering::SeqCst)));
-                },
-            )
-            .is_some();
+                }
+                *unique_removed_name.borrow_mut() = (removed_name, colliding_keys);
+                Some(())
+            },
+            || {
+                let removed_info = unique_removed_name.borrow();
+                let (ref removed_name, ref colliding_keys) = *removed_info;
+                let matches_removed = |val: &str| {
+                    let t = val.trim();
+                    t == id
+                        || (removed_name
+                            .as_deref()
+                            .is_some_and(|n| t.eq_ignore_ascii_case(n))
+                            && !colliding_keys.iter().any(|k| k == t))
+                };
+                let mut active = self.write_rw(&self.active_profile);
+                let mut active_changed = false;
+                if active
+                    .selected_keyboard_profile
+                    .as_deref()
+                    .is_some_and(matches_removed)
+                {
+                    active.selected_keyboard_profile = None;
+                    active_changed = true;
+                }
+                if matches_removed(&active.keyboard.keyboard_profile_id) {
+                    active.keyboard.keyboard_profile_id.clear();
+                    active_changed = true;
+                }
+                let updated = active_changed.then(|| active.clone());
+                drop(active);
+                if let Some(ref prof) = updated {
+                    self.sync_latest_committed_profile(prof);
+                }
+                updated_active_after_delete =
+                    updated.map(|prof| (prof, self.profile_commit_epoch.load(Ordering::SeqCst)));
+            },
+        );
+        let deleted = deleted_opt.is_some();
+        drop(_reconcile_guard);
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
         if deleted && !self.is_tx_journal_blocked() {
             if let Some((ref prof, commit_epoch)) = updated_active_after_delete {
                 if self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch {
@@ -3902,7 +3930,14 @@ impl LiveUccdBackend {
                             allow_during_resume,
                         );
                     }
-                    let Some((committed_phys_src, wc_connected, dec_revision)) = ({
+                    let Some((
+                        committed_phys_src,
+                        wc_connected,
+                        dec_revision,
+                        committed,
+                        commit_epoch,
+                        reapply_pending,
+                    )) = ({
                         let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                         let still_allowed = if allow_during_resume {
                             self.allows_runtime_resume_reconcile()
@@ -3958,20 +3993,28 @@ impl LiveUccdBackend {
                         let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || self.is_ec_poisoned();
-                        let _ = self
-                            .facade
-                            .sync_committed_base_profile_at_epoch_with_options(
-                                &committed.id,
-                                false,
-                                true,
-                                reapply_pending,
-                                Some((&self.profile_commit_epoch, commit_epoch)),
-                            );
-                        self.emit_profile_changed(&committed);
-                        Some((committed_phys_src, wc_connected, dec.revision))
-                    }) else {
+                        Some((
+                            committed_phys_src,
+                            wc_connected,
+                            dec.revision,
+                            committed,
+                            commit_epoch,
+                            reapply_pending,
+                        ))
+                    })
+                    else {
                         return false;
                     };
+                    let _ = self
+                        .facade
+                        .sync_committed_base_profile_at_epoch_with_options(
+                            &committed.id,
+                            false,
+                            true,
+                            reapply_pending,
+                            Some((&self.profile_commit_epoch, commit_epoch)),
+                        );
+                    self.emit_profile_changed(&committed);
                     if self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
                         && self.detect_physical_power_source() == committed_phys_src
                     {

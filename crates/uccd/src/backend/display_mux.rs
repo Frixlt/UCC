@@ -173,7 +173,9 @@ impl LiveUccdBackend {
             } else {
                 self.write_aborted_by_shutdown()
             };
-            shutdown_aborted || self.cooler_suspending.load(Ordering::SeqCst)
+            shutdown_aborted
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
         };
         if !(0..=100).contains(&brightness) || aborted() {
             return (false, own_writes);
@@ -1017,6 +1019,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
             || !self.allows_runtime_mutation()
             || self.is_tx_journal_blocked()
         {

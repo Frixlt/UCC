@@ -57,6 +57,8 @@ impl LiveUccdBackend {
             || self.nvml_permanently_unavailable.load(Ordering::Acquire)
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
         {
             return false;
         }
@@ -79,6 +81,8 @@ impl LiveUccdBackend {
             || self.nvml_permanently_unavailable.load(Ordering::Acquire)
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
         {
             return false;
         }
@@ -246,7 +250,9 @@ impl LiveUccdBackend {
         }
         let has_non_nvml_ctrl = has_sysfs_ctgp || self.platform.read_ctgp_limits().is_some();
         if !has_non_nvml_ctrl {
-            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml) {
+            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            {
                 return;
             }
             if !(dgpu_bdf.is_some() && has_baseline) {
@@ -280,7 +286,8 @@ impl LiveUccdBackend {
             || (has_sysfs_ctgp
                 && self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice))
             || (!has_non_nvml_ctrl
-                && self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml))
+                && (self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml)
+                    || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)))
             || !self.allows_runtime_mutation()
             || self.is_tx_journal_blocked()
             || !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
