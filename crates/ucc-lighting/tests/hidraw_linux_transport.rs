@@ -1870,3 +1870,104 @@ fn rc012_048d_7000_zones_at_zero_brightness_preserves_independent_lid_logo_activ
         "EC rail must stay powered while lid logo remains active"
     );
 }
+
+#[test]
+fn rc018_transient_retry_preserves_active_state_for_black_writes_and_lid_logo_off() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailOnceHid {
+        inner: Arc<MockHidTransport>,
+        fail_next_send: AtomicBool,
+    }
+    impl HidDeviceTransport for FailOnceHid {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            self.inner.enumerate_devices()
+        }
+        fn send_feature_report(&self, path: &str, data: &[u8]) -> Result<(), LightingError> {
+            if self.fail_next_send.swap(false, Ordering::AcqRel) {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "transient EAGAIN",
+                )));
+            }
+            self.inner.send_feature_report(path, data)
+        }
+        fn get_feature_report(&self, path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+            self.inner.get_feature_report(path, len)
+        }
+    }
+
+    let inner = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+        vendor_id: ITE_VENDOR_ID,
+        product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+        path: "/dev/hidraw7000_rc019".to_string(),
+    }]));
+    inner.set_feature_response(
+        "/dev/hidraw7000_rc019",
+        0xA2,
+        vec![0xA2, 0x04, 0, 0, 0, 0, 0, 0],
+    );
+    let hid = Arc::new(FailOnceHid {
+        inner: Arc::clone(&inner),
+        fail_next_send: AtomicBool::new(false),
+    });
+    let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let ec_events_hook = Arc::clone(&ec_events);
+    let transport = UniwillHidTransport::new(Arc::clone(&hid) as _).with_ec_lightbar_power_hook(
+        Arc::new(move |on| {
+            ec_events_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(on);
+            Ok(())
+        }),
+    );
+
+    // 1. Light up front lightbar via write_lightbar_color (cached_brightness stays None)
+    //    and lid logo via write_lid_logo(true, ...).
+    transport
+        .write_lightbar_color(RgbColor::new(0, 128, 255))
+        .expect("front lightbar on");
+    transport
+        .write_lid_logo(true, RgbColor::WHITE, 200)
+        .expect("lid logo on");
+
+    // 2. Inject a transient failure on attempt 1 of write_lid_logo(false, ...).
+    //    Retry must still see front lightbar as active -> no stop_fx (0x08 0x05), no EC rail cut.
+    inner.clear_reports();
+    ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    hid.fail_next_send.store(true, Ordering::Release);
+    transport
+        .write_lid_logo(false, RgbColor::BLACK, 0)
+        .expect("lid logo off succeeds on retry");
+    let reports = inner.recorded_reports();
+    assert!(
+        !reports
+            .iter()
+            .any(|(_, r)| r == &vec![0x08, 0x05, 0x00, 0, 0, 0, 0, 0]),
+        "lid logo off retry must not emit global stop_fx while front lightbar is active"
+    );
+    assert!(
+        !ec_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&false),
+        "lid logo off retry must not cut EC rail while front lightbar is active"
+    );
+
+    // 3. Re-light front lightbar, then inject a transient failure on attempt 1 of
+    //    write_lightbar_color(RgbColor::BLACK). Retry must still emit 0x08 apply packets.
+    transport
+        .write_lightbar_color(RgbColor::new(255, 64, 0))
+        .expect("front lightbar re-lit");
+    inner.clear_reports();
+    hid.fail_next_send.store(true, Ordering::Release);
+    transport
+        .write_lightbar_color(RgbColor::BLACK)
+        .expect("black write succeeds on retry");
+    let black_reports = inner.recorded_reports();
+    assert!(
+        black_reports.iter().any(|(_, r)| r.first() == Some(&0x08)),
+        "write_lightbar_color(BLACK) retry must still emit 0x08 apply to turn off active zones"
+    );
+}

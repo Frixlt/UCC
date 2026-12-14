@@ -1164,6 +1164,8 @@ impl UniwillHidTransport {
         state: &mut LightbarHidState,
         dev: &HidDeviceInfo,
         rgb: RgbColor,
+        saved_7000_active_zones: u8,
+        saved_brightness: Option<u32>,
     ) -> Result<(), LightingError> {
         if dev.product_id != ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
             return Err(LightingError::Unavailable);
@@ -1205,8 +1207,11 @@ impl UniwillHidTransport {
                 ];
                 self.hid.send_feature_report(&dev.path, &apply)?;
             } else {
-                let front_off = state.lightbar_7000_active_zones == 0
-                    && state.cached_brightness.unwrap_or(0) == 0;
+                let effective_7000_active =
+                    state.lightbar_7000_active_zones | saved_7000_active_zones;
+                let effective_brightness =
+                    state.cached_brightness.or(saved_brightness).unwrap_or(0);
+                let front_off = effective_7000_active == 0 && effective_brightness == 0;
                 if front_off {
                     let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                     self.hid.send_feature_report(&dev.path, &stop_fx)?;
@@ -1239,8 +1244,8 @@ impl UniwillHidTransport {
         }
         state.lid_logo_active = rgb != RgbColor::BLACK;
         if !state.lid_logo_active
-            && state.lightbar_7000_active_zones == 0
-            && state.cached_brightness.unwrap_or(0) == 0
+            && (state.lightbar_7000_active_zones | saved_7000_active_zones) == 0
+            && state.cached_brightness.or(saved_brightness).unwrap_or(0) == 0
         {
             self.set_lightbar_ec_power_locked(state, false)?;
         }
@@ -1279,6 +1284,7 @@ impl UniwillHidTransport {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
         let saved_z2_powered = state.lightbar_7001_powered;
         let saved_z2_colors = state.cached_7001_zone2_colors;
+        let saved_7000_active_zones = state.lightbar_7000_active_zones;
         let saved_brightness = state.cached_brightness;
         self.with_cached_device_retry(&mut *state, |state, dev| {
             if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
@@ -1335,8 +1341,9 @@ impl UniwillHidTransport {
                         0x00,
                         0x00,
                     ];
-                    let front_off = state.lightbar_7000_active_zones == 0
-                        && state.cached_brightness.unwrap_or(0) == 0;
+                    let front_off = (state.lightbar_7000_active_zones | saved_7000_active_zones)
+                        == 0
+                        && state.cached_brightness.or(saved_brightness).unwrap_or(0) == 0;
                     if front_off {
                         let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &stop_fx)?;
@@ -1444,6 +1451,9 @@ impl UniwillHidTransport {
     /// Writes individual per-zone RGB colors to Lightbar zones (`048D:7001` Zone 2 or `048D:7000` topology).
     pub fn write_lightbar_zones(&self, zone_colors: &[RgbColor]) -> Result<(), LightingError> {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_7001_powered = state.lightbar_7001_powered;
+        let saved_7000_active_zones = state.lightbar_7000_active_zones;
+        let saved_lid_logo_active = state.lid_logo_active;
         self.with_cached_device_retry(&mut *state, |state, dev| {
             if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_4ZONE {
                 let max_zones = LIGHTBAR_FRONT_ZONES;
@@ -1472,7 +1482,9 @@ impl UniwillHidTransport {
                         .cached_brightness
                         .map(Self::scale_lightbar_7001_brightness)
                         .unwrap_or(100);
-                    if lb_level > 0 && (any_non_black || state.lightbar_7001_powered) {
+                    if lb_level > 0
+                        && (any_non_black || state.lightbar_7001_powered || saved_7001_powered)
+                    {
                         let apply = [0x08, 0x22, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &apply)?;
                     }
@@ -1552,10 +1564,12 @@ impl UniwillHidTransport {
                 if level > 0 {
                     let mut base_activated = false;
                     for (zone, rgb) in topology[..max_zones].iter().zip(zone_colors.iter()) {
+                        let effective_7000_active =
+                            state.lightbar_7000_active_zones | saved_7000_active_zones;
                         let zone_was_active = match *zone {
-                            Ite7000Zone::Hinge => (state.lightbar_7000_active_zones & 0b01) != 0,
-                            Ite7000Zone::Base => (state.lightbar_7000_active_zones & 0b10) != 0,
-                            Ite7000Zone::Logo => state.lid_logo_active,
+                            Ite7000Zone::Hinge => (effective_7000_active & 0b01) != 0,
+                            Ite7000Zone::Base => (effective_7000_active & 0b10) != 0,
+                            Ite7000Zone::Logo => state.lid_logo_active || saved_lid_logo_active,
                         };
                         if *rgb != RgbColor::BLACK || zone_was_active {
                             let apply = [
@@ -1633,8 +1647,10 @@ impl UniwillHidTransport {
     /// attached controller is `048D:7001`, or if `048D:7000` does not report a `Logo` zone.
     pub fn write_lid_logo_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_7000_active_zones = state.lightbar_7000_active_zones;
+        let saved_brightness = state.cached_brightness;
         self.with_cached_device_retry(&mut *state, |state, dev| {
-            self.send_lid_logo_color_for(state, dev, rgb)
+            self.send_lid_logo_color_for(state, dev, rgb, saved_7000_active_zones, saved_brightness)
         })
     }
 }
@@ -1992,6 +2008,8 @@ impl LightingTransport for UniwillHidTransport {
 
     fn write_lightbar_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_7001_powered = state.lightbar_7001_powered;
+        let saved_7000_active_zones = state.lightbar_7000_active_zones;
         self.with_cached_device_retry(&mut *state, |state, dev| {
             let turned_on_ec = rgb != RgbColor::BLACK && state.last_ec_lightbar_power != Some(true);
             let was_7001_powered = state.lightbar_7001_powered;
@@ -2009,7 +2027,11 @@ impl LightingTransport for UniwillHidTransport {
                         .cached_brightness
                         .map(Self::scale_lightbar_7001_brightness)
                         .unwrap_or(100);
-                    if lb_level > 0 && (rgb != RgbColor::BLACK || state.lightbar_7001_powered) {
+                    if lb_level > 0
+                        && (rgb != RgbColor::BLACK
+                            || state.lightbar_7001_powered
+                            || saved_7001_powered)
+                    {
                         let apply = [0x08, 0x22, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &apply)?;
                     }
@@ -2034,7 +2056,8 @@ impl LightingTransport for UniwillHidTransport {
                         .map(Self::scale_keyboard_brightness)
                         .unwrap_or(ITE_KEYBOARD_MAX_HW_BRIGHTNESS);
                     if level > 0
-                        && (rgb != RgbColor::BLACK || state.lightbar_7000_active_zones != 0)
+                        && (rgb != RgbColor::BLACK
+                            || (state.lightbar_7000_active_zones | saved_7000_active_zones) != 0)
                     {
                         let mut base_activated = false;
                         for &zone in &front_zones[..front_len] {
