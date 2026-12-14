@@ -443,10 +443,14 @@ pub fn apply_wakeup_policy(
                         if matches!(fname, "subsystem" | "driver" | "firmware_node") {
                             continue;
                         }
-                        if let Ok(meta) = std::fs::symlink_metadata(&child) {
-                            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                                continue;
+                        match std::fs::symlink_metadata(&child) {
+                            Ok(meta) => {
+                                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                                    continue;
+                                }
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => continue,
                         }
                         stack.push((child, depth + 1));
                     }

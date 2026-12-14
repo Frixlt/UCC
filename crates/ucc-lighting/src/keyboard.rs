@@ -61,8 +61,8 @@ impl BufferInputGuard {
     }
 
     pub fn release(mut self) -> Result<(), LightingError> {
-        self.transport.set_keyboard_buffer_input(false)?;
         self.released = true;
+        self.transport.set_keyboard_buffer_input(false)?;
         Ok(())
     }
 }
@@ -142,6 +142,22 @@ impl KeyboardBacklightController {
         let Some(caps) = self.capabilities.as_ref().filter(|c| c.zones > 0) else {
             return;
         };
+        if caps.max_red == 0 {
+            let Some(raw_br) = self.transport.read_keyboard_brightness().ok().flatten() else {
+                return;
+            };
+            let brightness = raw_br.min(caps.max_brightness).min(u8::MAX as u32) as u8;
+            self.current_states = vec![
+                KeyboardBacklightState {
+                    brightness,
+                    red: 0,
+                    green: 0,
+                    blue: 0,
+                };
+                caps.zones
+            ];
+            return;
+        }
         let colors = self.transport.read_keyboard_colors().unwrap_or_default();
         if colors.len() != caps.zones {
             return;
@@ -183,9 +199,9 @@ impl KeyboardBacklightController {
             .ok()
             .flatten()
             .or_else(|| self.current_states.first().map(|s| s.brightness as u32));
-        let states = if !colors.is_empty() {
+        let states = if colors.len() == caps.zones {
             let b_val = brightness
-                .unwrap_or(0)
+                .unwrap_or(caps.max_brightness)
                 .min(caps.max_brightness)
                 .min(u8::MAX as u32) as u8;
             colors
@@ -197,6 +213,21 @@ impl KeyboardBacklightController {
                     blue: c.b,
                 })
                 .collect()
+        } else if caps.max_red == 0 {
+            if let Some(b) = brightness {
+                let b_val = b.min(caps.max_brightness).min(u8::MAX as u32) as u8;
+                vec![
+                    KeyboardBacklightState {
+                        brightness: b_val,
+                        red: 0,
+                        green: 0,
+                        blue: 0,
+                    };
+                    caps.zones
+                ]
+            } else {
+                self.current_states.clone()
+            }
         } else {
             let mut fallback = self.current_states.clone();
             if let Some(b) = brightness {
@@ -219,7 +250,7 @@ impl KeyboardBacklightController {
         snapshot: &KeyboardHardwareSnapshot,
     ) -> Result<(), LightingError> {
         if !self.is_available() {
-            let _ = self.init();
+            self.init()?;
         }
         let (max_brightness, max_red, fallback_colors) = {
             let caps = self
@@ -236,6 +267,15 @@ impl KeyboardBacklightController {
             (caps.max_brightness, caps.max_red, fallback_colors)
         };
 
+        let prev_brightness = if snapshot.brightness.is_some() {
+            self.transport
+                .read_keyboard_brightness()
+                .ok()
+                .flatten()
+                .or_else(|| self.current_states.first().map(|s| s.brightness as u32))
+        } else {
+            None
+        };
         let buffer_guard = BufferInputGuard::acquire(Arc::clone(&self.transport))?;
         let write_res = (|| -> Result<(), LightingError> {
             if let Some(brightness) = snapshot.brightness {
@@ -243,10 +283,22 @@ impl KeyboardBacklightController {
                     .write_keyboard_brightness(brightness.min(max_brightness))?;
             }
             if max_red > 0 {
-                if !snapshot.colors.is_empty() {
-                    self.transport.write_keyboard_zones(&snapshot.colors)?;
+                let zones_res = if !snapshot.colors.is_empty() {
+                    self.transport.write_keyboard_zones(&snapshot.colors)
                 } else if let Some(colors) = fallback_colors.as_deref() {
-                    self.transport.write_keyboard_zones(colors)?;
+                    self.transport.write_keyboard_zones(colors)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = zones_res {
+                    if snapshot.brightness.is_some() {
+                        if let Some(prev_b) = prev_brightness {
+                            let _ = self
+                                .transport
+                                .write_keyboard_brightness(prev_b.min(max_brightness));
+                        }
+                    }
+                    return Err(err);
                 }
             }
             Ok(())
@@ -327,19 +379,41 @@ impl KeyboardBacklightController {
         };
         let buffer_guard = BufferInputGuard::acquire(Arc::clone(&self.transport))?;
 
-        let max_b_u8 = caps.max_brightness.min(u8::MAX as u32) as u8;
         let target_brightness = (states[0].brightness as u32).min(caps.max_brightness);
         let clamped_brightness = target_brightness.min(u8::MAX as u32) as u8;
+        let clamped_states: Vec<KeyboardBacklightState> = states
+            .iter()
+            .map(|state| KeyboardBacklightState {
+                brightness: clamped_brightness,
+                red: if caps.max_red > 0 {
+                    state.red.min(caps.max_red)
+                } else {
+                    state.red
+                },
+                green: if caps.max_green > 0 {
+                    state.green.min(caps.max_green)
+                } else {
+                    state.green
+                },
+                blue: if caps.max_blue > 0 {
+                    state.blue.min(caps.max_blue)
+                } else {
+                    state.blue
+                },
+            })
+            .collect();
 
         let write_res = (|| -> Result<(), LightingError> {
             self.transport
                 .write_keyboard_brightness(target_brightness)?;
 
             if caps.max_red > 0 {
-                let zone_colors = map_states_by_led_id(caps, states);
+                let zone_colors = map_states_by_led_id(caps, &clamped_states);
                 if let Err(err) = self.transport.write_keyboard_zones(&zone_colors) {
                     if let Some(prev_b) = prev_brightness {
-                        let _ = self.transport.write_keyboard_brightness(prev_b);
+                        let _ = self
+                            .transport
+                            .write_keyboard_brightness(prev_b.min(caps.max_brightness));
                     }
                     return Err(err);
                 }
@@ -351,37 +425,55 @@ impl KeyboardBacklightController {
         write_res?;
         release_res?;
 
-        if states.len() < self.current_states.len() {
-            for (idx, state) in states.iter().enumerate() {
-                let mut clamped = *state;
-                clamped.brightness = state.brightness.min(max_b_u8);
-                self.current_states[idx] = clamped;
+        if clamped_states.len() < caps.zones && clamped_states.len() < self.current_states.len() {
+            if self.current_states.len() > caps.zones && caps.led_ids.len() == caps.zones {
+                let compact_colors = map_states_by_led_id(caps, &self.current_states);
+                self.current_states = compact_colors
+                    .into_iter()
+                    .map(|c| KeyboardBacklightState {
+                        brightness: clamped_brightness,
+                        red: c.r,
+                        green: c.g,
+                        blue: c.b,
+                    })
+                    .collect();
             }
-            for untouched in &mut self.current_states[states.len()..] {
+            for (idx, state) in clamped_states.iter().enumerate() {
+                if idx < self.current_states.len() {
+                    self.current_states[idx] = *state;
+                }
+            }
+            for untouched in &mut self.current_states[clamped_states.len()..] {
                 untouched.brightness = clamped_brightness;
             }
         } else {
-            self.current_states = states
-                .iter()
-                .map(|state| KeyboardBacklightState {
-                    brightness: state.brightness.min(max_b_u8),
-                    red: state.red,
-                    green: state.green,
-                    blue: state.blue,
-                })
-                .collect();
+            self.current_states = clamped_states;
         }
         Ok(())
     }
 
     fn apply_raw_states(&mut self, raw: Vec<KeyboardStateDto>) -> Result<(), LightingError> {
-        let max_b = self
+        let caps = self
             .capabilities
             .as_ref()
             .filter(|c| c.zones > 0)
-            .ok_or(LightingError::Unavailable)?
-            .max_brightness
-            .min(u8::MAX as u32) as i64;
+            .ok_or(LightingError::Unavailable)?;
+        let max_b = caps.max_brightness.min(u8::MAX as u32) as i64;
+        let max_r = if caps.max_red > 0 {
+            i64::from(caps.max_red)
+        } else {
+            255
+        };
+        let max_g = if caps.max_green > 0 {
+            i64::from(caps.max_green)
+        } else {
+            255
+        };
+        let max_bl = if caps.max_blue > 0 {
+            i64::from(caps.max_blue)
+        } else {
+            255
+        };
         if raw.is_empty() {
             return Err(LightingError::InvalidConfig(
                 "Keyboard states JSON cannot be empty".into(),
@@ -392,9 +484,9 @@ impl KeyboardBacklightController {
             .into_iter()
             .map(|entry| KeyboardBacklightState {
                 brightness: entry.brightness.clamp(0, max_b) as u8,
-                red: entry.red.clamp(0, 255) as u8,
-                green: entry.green.clamp(0, 255) as u8,
-                blue: entry.blue.clamp(0, 255) as u8,
+                red: entry.red.clamp(0, max_r) as u8,
+                green: entry.green.clamp(0, max_g) as u8,
+                blue: entry.blue.clamp(0, max_bl) as u8,
             })
             .collect();
 
@@ -532,6 +624,144 @@ mod tests {
         assert_eq!(
             *transport.zone_writes.lock().unwrap(),
             vec![vec![RgbColor::new(10, 20, 30), RgbColor::new(40, 50, 60)]]
+        );
+    }
+
+    #[test]
+    fn w19_05_restore_hardware_state_propagates_detect_keyboard_io_error() {
+        struct FailingDetectTransport;
+
+        impl LightingTransport for FailingDetectTransport {
+            fn detect_keyboard(
+                &self,
+            ) -> Result<Option<crate::transport::KeyboardCapabilities>, LightingError> {
+                Err(LightingError::Io(std::io::Error::other(
+                    "transient hidraw detect failure",
+                )))
+            }
+            fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn write_keyboard_zones(&self, _colors: &[RgbColor]) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+                Ok(Vec::new())
+            }
+            fn write_keyboard_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn detect_lightbar(
+                &self,
+            ) -> Result<Option<crate::transport::LightbarCapabilities>, LightingError> {
+                Ok(None)
+            }
+            fn write_lightbar_color(&self, _rgb: RgbColor) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn write_lightbar_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+                Ok(())
+            }
+        }
+
+        let mut ctrl = KeyboardBacklightController::new(Arc::new(FailingDetectTransport));
+        let snap = KeyboardHardwareSnapshot {
+            brightness: Some(50),
+            colors: vec![RgbColor::WHITE],
+            states: Vec::new(),
+        };
+        let err = ctrl.restore_hardware_state(&snap);
+        assert!(
+            matches!(err, Err(LightingError::Io(_))),
+            "restore_hardware_state must propagate detect_keyboard Io error instead of Unavailable, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn w20_03_white_only_snapshot_populates_states_when_current_states_empty() {
+        struct WhiteOnlyTransport {
+            brightness: std::sync::Mutex<u32>,
+            writes: std::sync::Mutex<Vec<u32>>,
+        }
+        impl LightingTransport for WhiteOnlyTransport {
+            fn detect_keyboard(
+                &self,
+            ) -> Result<Option<crate::transport::KeyboardCapabilities>, LightingError> {
+                Ok(Some(crate::transport::KeyboardCapabilities {
+                    zones: 1,
+                    max_brightness: 2,
+                    max_red: 0,
+                    max_green: 0,
+                    max_blue: 0,
+                    led_ids: Vec::new(),
+                }))
+            }
+            fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn write_keyboard_zones(&self, _colors: &[RgbColor]) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+                Ok(Vec::new())
+            }
+            fn read_keyboard_brightness(&self) -> Result<Option<u32>, LightingError> {
+                Ok(Some(*self.brightness.lock().unwrap()))
+            }
+            fn write_keyboard_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+                *self.brightness.lock().unwrap() = brightness;
+                self.writes.lock().unwrap().push(brightness);
+                Ok(())
+            }
+            fn detect_lightbar(
+                &self,
+            ) -> Result<Option<crate::transport::LightbarCapabilities>, LightingError> {
+                Ok(None)
+            }
+            fn write_lightbar_color(&self, _rgb: RgbColor) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn write_lightbar_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+                Ok(())
+            }
+        }
+
+        let transport = Arc::new(WhiteOnlyTransport {
+            brightness: std::sync::Mutex::new(2),
+            writes: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut ctrl = KeyboardBacklightController::new(Arc::clone(&transport) as _);
+        // Do NOT call hydrate_from_hardware() or apply_states() beforehand; snapshot_hardware_state
+        // lazily calls init() on a white-only keyboard where read_keyboard_colors() is empty.
+        let snap = ctrl.snapshot_hardware_state().expect("snapshot");
+        assert_eq!(snap.brightness, Some(2));
+        assert_eq!(
+            snap.states,
+            vec![KeyboardBacklightState {
+                brightness: 2,
+                red: 0,
+                green: 0,
+                blue: 0,
+            }],
+            "white-only snapshot must synthesize states from brightness when current_states is empty"
+        );
+
+        ctrl.apply_states(&[KeyboardBacklightState {
+            brightness: 0,
+            red: 0,
+            green: 0,
+            blue: 0,
+        }])
+        .unwrap();
+        ctrl.restore_hardware_state(&snap).unwrap();
+        assert_eq!(ctrl.current_states(), snap.states.as_slice());
+
+        transport.writes.lock().unwrap().clear();
+        ctrl.on_resume().unwrap();
+        assert_eq!(
+            *transport.writes.lock().unwrap(),
+            vec![2],
+            "on_resume after restore_hardware_state must re-apply restored white-only brightness"
         );
     }
 }

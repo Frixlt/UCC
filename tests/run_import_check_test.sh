@@ -9,6 +9,7 @@ fi
 
 PYTHON_BIN="$1"
 SOURCE_DIR="$2"
+SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd)"
 
 # shellcheck source=tests/lib_test_env.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib_test_env.sh"

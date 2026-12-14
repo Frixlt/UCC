@@ -1,5 +1,5 @@
-#![cfg(unix)]
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
@@ -117,7 +117,7 @@ async fn default_backend_does_not_report_a_successful_noop_write() {
         .unwrap();
     register_uccd_service(
         &conn,
-        Arc::new(DefaultUccdBackend),
+        Arc::new(DefaultUccdBackend::new()),
         Arc::new(AllowAllAuthorizer),
     )
     .await

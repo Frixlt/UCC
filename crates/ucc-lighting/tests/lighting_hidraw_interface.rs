@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! Regression tests for V2-P2-13 in `ucc-lighting`:
 //! - `read_sysfs_hidraw_interface_number` checks `device/../bInterfaceNumber` first

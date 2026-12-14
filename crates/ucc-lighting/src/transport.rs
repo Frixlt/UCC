@@ -94,6 +94,13 @@ pub trait LightingTransport: Send + Sync {
         Ok(false)
     }
 
+    /// Returns `true` when turning off the lid logo (`write_lid_logo(false, ...)`)
+    /// extinguishes the front lightbar (e.g., `048D:7001` global `stop_fx` `0x08 0x05`).
+    /// Returns `false` for independent/shared-zone topologies such as `048D:7000`.
+    fn lid_logo_off_extinguishes_front(&self) -> bool {
+        true
+    }
+
     /// Applies lid logo LED state (`enabled`, RGB `0..=255`, brightness `0..=255`).
     fn write_lid_logo(
         &self,
@@ -181,16 +188,20 @@ impl SysfsLedTransport {
         self.root.join(rel.trim_start_matches('/'))
     }
 
-    fn parse_zone_id(name: &str, fallback_idx: usize) -> u32 {
+    fn parse_explicit_zone_id(name: &str) -> Option<u32> {
         if name == "rgb:kbd_backlight" || name.ends_with(":rgb:kbd_backlight") {
-            return 0;
+            return Some(0);
         }
         if let Some((_, rest)) = name.split_once("rgb:kbd_backlight_") {
             if let Ok(num) = rest.parse::<u32>() {
-                return num;
+                return Some(num);
             }
         }
-        fallback_idx as u32
+        None
+    }
+
+    fn parse_zone_id(name: &str, fallback_idx: usize) -> u32 {
+        Self::parse_explicit_zone_id(name).unwrap_or(fallback_idx as u32)
     }
 
     fn read_trimmed(&self, path: &Path) -> Option<String> {
@@ -198,7 +209,7 @@ impl SysfsLedTransport {
     }
 
     fn read_u32(&self, path: &Path) -> Option<u32> {
-        self.read_trimmed(path)?.parse::<u32>().ok()
+        self.sysfs.read(path).ok()?.trim().parse::<u32>().ok()
     }
 
     fn check_white_backlight(
@@ -246,21 +257,48 @@ impl SysfsLedTransport {
                 };
                 led_entries.sort();
 
-                let mut found: Vec<(PathBuf, u32)> = Vec::new();
-                for (fallback_idx, led_path) in led_entries.into_iter().enumerate() {
+                let mut matched: Vec<(PathBuf, Option<u32>)> = Vec::new();
+                let mut used_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+                for led_path in led_entries {
                     let Some(name) = led_path.file_name().and_then(|n| n.to_str()) else {
                         continue;
                     };
                     if !name.contains("rgb:kbd_backlight") {
                         continue;
                     }
-                    let zone_id = Self::parse_zone_id(name, fallback_idx);
-                    found.push((led_path, zone_id));
+                    let explicit = Self::parse_explicit_zone_id(name);
+                    if let Some(id) = explicit {
+                        used_ids.insert(id);
+                    }
+                    matched.push((led_path, explicit));
+                }
+                let mut next_fallback = 0u32;
+                let mut found: Vec<(PathBuf, Option<u32>, u32)> = Vec::with_capacity(matched.len());
+                for (led_path, explicit) in matched {
+                    let zone_id = match explicit {
+                        Some(id) => id,
+                        None => {
+                            while used_ids.contains(&next_fallback) {
+                                next_fallback = next_fallback.saturating_add(1);
+                            }
+                            let assigned = next_fallback;
+                            used_ids.insert(assigned);
+                            next_fallback = next_fallback.saturating_add(1);
+                            assigned
+                        }
+                    };
+                    found.push((led_path, explicit, zone_id));
                 }
 
                 if !found.is_empty() {
-                    found.sort_by(|(pa, ida), (pb, idb)| ida.cmp(idb).then_with(|| pa.cmp(pb)));
-                    return found;
+                    found.sort_by(|(pa, ea, _), (pb, eb, _)| {
+                        (ea.is_none(), ea.unwrap_or(u32::MAX), pa).cmp(&(
+                            eb.is_none(),
+                            eb.unwrap_or(u32::MAX),
+                            pb,
+                        ))
+                    });
+                    return found.into_iter().map(|(p, _, id)| (p, id)).collect();
                 }
             }
         }
@@ -446,10 +484,10 @@ impl LightingTransport for SysfsLedTransport {
         for p in paths.iter() {
             self.sysfs.write(&p.brightness, &val)?;
         }
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_kbd_brightness = Some(brightness);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::ptr_eq(&cache.kbd_led_paths, &paths) {
+            cache.last_kbd_brightness = Some(brightness);
+        }
         Ok(())
     }
 
@@ -502,16 +540,32 @@ impl LightingTransport for SysfsLedTransport {
                 return Ok(Vec::new());
             }
             let mut out = Vec::with_capacity(cached.len());
+            let mut complete = true;
             for p in cached.iter() {
                 if !p.has_multi_intensity {
-                    continue;
+                    complete = false;
+                    break;
                 }
-                if let Ok(text) = self.sysfs.read(&p.multi_intensity) {
-                    Self::parse_rgb_triples_into(&text, &mut out);
+                let before = out.len();
+                match self.sysfs.read(&p.multi_intensity) {
+                    Ok(text) => {
+                        Self::parse_rgb_triples_into(&text, &mut out);
+                        if out.len() == before {
+                            complete = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        complete = false;
+                        break;
+                    }
                 }
             }
-            if !out.is_empty() {
+            if complete && !out.is_empty() {
                 return Ok(out);
+            }
+            if !complete {
+                return Ok(Vec::new());
             }
         }
 
@@ -519,22 +573,29 @@ impl LightingTransport for SysfsLedTransport {
         let mut out = Vec::new();
         if let Ok(mut entries) = self.sysfs.read_dir(&leds_dir) {
             entries.sort();
-            let mut kbd_entries: Vec<(u32, PathBuf)> = entries
+            let mut kbd_entries: Vec<((bool, u32), PathBuf)> = entries
                 .into_iter()
-                .enumerate()
-                .filter_map(|(fallback_idx, entry)| {
+                .filter_map(|entry| {
                     let name = entry.file_name().and_then(|n| n.to_str())?;
                     if !name.contains("rgb:kbd_backlight") {
                         return None;
                     }
-                    Some((Self::parse_zone_id(name, fallback_idx), entry))
+                    let explicit = Self::parse_explicit_zone_id(name);
+                    Some(((explicit.is_none(), explicit.unwrap_or(u32::MAX)), entry))
                 })
                 .collect();
-            kbd_entries.sort_by(|(ida, pa), (idb, pb)| ida.cmp(idb).then_with(|| pa.cmp(pb)));
+            kbd_entries.sort_by(|(ka, pa), (kb, pb)| ka.cmp(kb).then_with(|| pa.cmp(pb)));
             out.reserve(kbd_entries.len());
             for (_, entry) in kbd_entries {
-                if let Ok(text) = self.sysfs.read(&entry.join("multi_intensity")) {
-                    Self::parse_rgb_triples_into(&text, &mut out);
+                let before = out.len();
+                match self.sysfs.read(&entry.join("multi_intensity")) {
+                    Ok(text) => {
+                        Self::parse_rgb_triples_into(&text, &mut out);
+                        if out.len() == before {
+                            return Ok(Vec::new());
+                        }
+                    }
+                    Err(_) => return Ok(Vec::new()),
                 }
             }
         }
@@ -620,10 +681,14 @@ impl LightingTransport for SysfsLedTransport {
             .clone()
             .ok_or(LightingError::Unavailable)?;
         self.sysfs.write(&lb.brightness, &brightness.to_string())?;
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_lightbar_brightness = Some(brightness);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache
+            .lightbar
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &lb))
+        {
+            cache.last_lightbar_brightness = Some(brightness);
+        }
         Ok(())
     }
 
@@ -646,7 +711,19 @@ impl LightingTransport for SysfsLedTransport {
         self.sysfs.write(&lb.multi_intensity, &payload)?;
         // Linux led-class-multicolor drivers (e.g. ite_8291_lb, tuxedo-keyboard) stage
         // multi_intensity in kernel memory and only flush to hardware on a brightness write.
-        let commit_brightness = last_brightness.or_else(|| self.read_u32(&lb.brightness));
+        let commit_brightness = last_brightness.or_else(|| {
+            let b = self.read_u32(&lb.brightness)?;
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .lightbar
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &lb))
+            {
+                Some(*cache.last_lightbar_brightness.get_or_insert(b))
+            } else {
+                Some(b)
+            }
+        });
         if let Some(b) = commit_brightness {
             self.sysfs.write(&lb.brightness, &b.to_string())?;
         }
@@ -702,7 +779,19 @@ impl LightingTransport for SysfsLedTransport {
             }
         }
         self.sysfs.write(&lb.multi_intensity, &payload)?;
-        let commit_brightness = last_brightness.or_else(|| self.read_u32(&lb.brightness));
+        let commit_brightness = last_brightness.or_else(|| {
+            let b = self.read_u32(&lb.brightness)?;
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .lightbar
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &lb))
+            {
+                Some(*cache.last_lightbar_brightness.get_or_insert(b))
+            } else {
+                Some(b)
+            }
+        });
         if let Some(b) = commit_brightness {
             self.sysfs.write(&lb.brightness, &b.to_string())?;
         }

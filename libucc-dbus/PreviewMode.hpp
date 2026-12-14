@@ -18,6 +18,7 @@ inline bool mayDispatchUccdMethod(const QString &method) {
          method == QStringLiteral("FanHwmonAvailable") ||
          method == QStringLiteral("ODMProfilesAvailable") ||
          method == QStringLiteral("TuxedoWmiAvailable") ||
+         method == QStringLiteral("HasTemporaryFanCurves") ||
          method == QStringLiteral("UccdVersion");
 }
 }

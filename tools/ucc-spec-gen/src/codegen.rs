@@ -41,35 +41,104 @@ fn is_unsafe_comment_char(c: char) -> bool {
         )
 }
 
-fn sanitize_line_comment(s: &str) -> String {
-    s.chars()
-        .map(|c| if is_unsafe_comment_char(c) { ' ' } else { c })
-        .collect()
-}
+struct SanitizedLineComment<'a>(&'a str);
 
-fn sanitize_md_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if is_unsafe_comment_char(c) {
-            out.push(' ');
-        } else {
-            match c {
-                '\\' => out.push_str("\\\\"),
-                '|' => out.push_str("\\|"),
-                '`' => out.push_str("\\`"),
-                '[' => out.push_str("\\["),
-                ']' => out.push_str("\\]"),
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                other => out.push(other),
+impl std::fmt::Display for SanitizedLineComment<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut start = 0usize;
+        for (idx, c) in self.0.char_indices() {
+            if is_unsafe_comment_char(c) {
+                if idx > start {
+                    f.write_str(&self.0[start..idx])?;
+                }
+                f.write_str(" ")?;
+                start = idx + c.len_utf8();
             }
         }
+        if start < self.0.len() {
+            f.write_str(&self.0[start..])?;
+        }
+        Ok(())
     }
-    out
 }
 
-fn covers_all_u16(sorted_ranges: &[&crate::spec::EcWriteRange]) -> bool {
+struct SanitizedInlineCode<'a>(&'a str);
+
+impl std::fmt::Display for SanitizedInlineCode<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut start = 0usize;
+        for (idx, c) in self.0.char_indices() {
+            let rep = if is_unsafe_comment_char(c) {
+                Some(" ")
+            } else if c == '`' {
+                Some("")
+            } else {
+                None
+            };
+            if let Some(r) = rep {
+                if idx > start {
+                    f.write_str(&self.0[start..idx])?;
+                }
+                if !r.is_empty() {
+                    f.write_str(r)?;
+                }
+                start = idx + c.len_utf8();
+            }
+        }
+        if start < self.0.len() {
+            f.write_str(&self.0[start..])?;
+        }
+        Ok(())
+    }
+}
+
+struct SanitizedMdCell<'a>(&'a str);
+
+impl std::fmt::Display for SanitizedMdCell<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut start = 0usize;
+        for (idx, c) in self.0.char_indices() {
+            let rep = if is_unsafe_comment_char(c) {
+                Some(" ")
+            } else {
+                match c {
+                    '\\' => Some("\\\\"),
+                    '|' => Some("\\|"),
+                    '`' => Some("\\`"),
+                    '[' => Some("\\["),
+                    ']' => Some("\\]"),
+                    '&' => Some("&amp;"),
+                    '<' => Some("&lt;"),
+                    '>' => Some("&gt;"),
+                    _ => None,
+                }
+            };
+            if let Some(r) = rep {
+                if idx > start {
+                    f.write_str(&self.0[start..idx])?;
+                }
+                f.write_str(r)?;
+                start = idx + c.len_utf8();
+            }
+        }
+        if start < self.0.len() {
+            f.write_str(&self.0[start..])?;
+        }
+        Ok(())
+    }
+}
+
+const fn sanitize_line_comment(s: &str) -> SanitizedLineComment<'_> {
+    SanitizedLineComment(s)
+}
+
+const fn sanitize_md_cell(s: &str) -> SanitizedMdCell<'_> {
+    SanitizedMdCell(s)
+}
+
+fn covers_all_u16<'a>(
+    sorted_ranges: impl IntoIterator<Item = &'a crate::spec::EcWriteRange>,
+) -> bool {
     let mut next_uncovered: u32 = 0;
     for r in sorted_ranges {
         let start = u32::from(r.start);
@@ -88,7 +157,12 @@ fn covers_all_u16(sorted_ranges: &[&crate::spec::EcWriteRange]) -> bool {
 #[must_use]
 pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     let l = &spec.limits;
-    let mut out = String::new();
+    let est_cap = 2048
+        + (spec.ec_write_ranges.len()
+            + spec.ec_rmw_rules.len() * 2
+            + spec.safe_fan_auto_rules.len())
+            * 112;
+    let mut out = String::with_capacity(est_cap);
 
     let _ = writeln!(out, "// SPDX-License-Identifier: GPL-2.0-only");
     let _ = writeln!(
@@ -252,13 +326,10 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
-    // Sort local reference views for caller-independent deterministic output.
-    let mut write_ranges: Vec<_> = spec.ec_write_ranges.iter().collect();
-    write_ranges.sort_by_key(|r| (r.start, r.end));
-    let mut rmw_rules: Vec<_> = spec.ec_rmw_rules.iter().collect();
-    rmw_rules.sort_by_key(|r| r.addr);
-    let mut safe_auto_rules: Vec<_> = spec.safe_fan_auto_rules.iter().collect();
-    safe_auto_rules.sort_by_key(|r| r.addr);
+    // Sort local reference views for caller-independent deterministic output (0-alloc when already sorted).
+    let write_ranges = crate::spec::SortedView::new(&spec.ec_write_ranges, |r| (r.start, r.end));
+    let rmw_rules = crate::spec::SortedView::new(&spec.ec_rmw_rules, |r| r.addr);
+    let safe_auto_rules = crate::spec::SortedView::new(&spec.safe_fan_auto_rules, |r| r.addr);
 
     // is_valid_ec_write_addr_gen
     let _ = writeln!(out, "#[inline]");
@@ -269,12 +340,12 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     if write_ranges.is_empty() {
         let _ = writeln!(out, "    let _ = addr;");
         let _ = writeln!(out, "    false");
-    } else if covers_all_u16(&write_ranges) {
+    } else if covers_all_u16(write_ranges.iter()) {
         let _ = writeln!(out, "    let _ = addr;");
         let _ = writeln!(out, "    true");
     } else {
         let _ = writeln!(out, "    match addr {{");
-        for r in &write_ranges {
+        for r in write_ranges.iter() {
             let desc = sanitize_line_comment(&r.description);
             if r.start == r.end {
                 let _ = writeln!(
@@ -303,7 +374,7 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
         "pub(crate) const fn ec_write_mask_gen(addr: u16) -> u8 {{"
     );
     let _ = writeln!(out, "    match addr {{");
-    for r in &rmw_rules {
+    for r in rmw_rules.iter() {
         let _ = writeln!(
             out,
             "        0x{:04X} => 0x{:02X}, // [{}] {}",
@@ -325,22 +396,18 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     let _ = writeln!(out);
 
     // ec_write_clear_mask_gen
-    let clear_rules: Vec<_> = rmw_rules
-        .iter()
-        .copied()
-        .filter(|r| r.force_clear_mask != 0)
-        .collect();
+    let clear_count = rmw_rules.iter().filter(|r| r.force_clear_mask != 0).count();
     let _ = writeln!(out, "#[inline]");
     let _ = writeln!(
         out,
         "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {{"
     );
-    if clear_rules.is_empty() {
+    if clear_count == 0 {
         let _ = writeln!(out, "    let _ = addr;");
         let _ = writeln!(out, "    0x00");
     } else {
         let _ = writeln!(out, "    match addr {{");
-        for r in &clear_rules {
+        for r in rmw_rules.iter().filter(|r| r.force_clear_mask != 0) {
             let _ = writeln!(
                 out,
                 "        0x{:04X} => 0x{:02X}, // [{}] {}",
@@ -350,7 +417,7 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
                 sanitize_line_comment(&r.notes)
             );
         }
-        if clear_rules.len() < usize::from(u16::MAX) + 1 {
+        if clear_count < usize::from(u16::MAX) + 1 {
             let _ = writeln!(out, "        _ => 0x00,");
         }
         let _ = writeln!(out, "    }}");
@@ -383,17 +450,18 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
         let _ = writeln!(out, "    let _ = addr;");
         let _ = writeln!(out, "    true");
     } else {
-        let manual_arms: Vec<String> = manual_merged
-            .iter()
-            .map(|&(start, end)| {
-                if start == end {
-                    format!("0x{start:04X}")
-                } else {
-                    format!("0x{start:04X}..=0x{end:04X}")
-                }
-            })
-            .collect();
-        let _ = writeln!(out, "    matches!(addr, {})", manual_arms.join(" | "));
+        let _ = write!(out, "    matches!(addr, ");
+        for (i, &(start, end)) in manual_merged.iter().enumerate() {
+            if i > 0 {
+                let _ = write!(out, " | ");
+            }
+            if start == end {
+                let _ = write!(out, "0x{start:04X}");
+            } else {
+                let _ = write!(out, "0x{start:04X}..=0x{end:04X}");
+            }
+        }
+        let _ = writeln!(out, ")");
     }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
@@ -409,7 +477,7 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
         let _ = writeln!(out, "    false");
     } else {
         let _ = writeln!(out, "    match addr {{");
-        for r in &safe_auto_rules {
+        for r in safe_auto_rules.iter() {
             let comment = sanitize_line_comment(&r.notes);
             if r.clear_mask == u8::MAX {
                 let _ = writeln!(
@@ -439,7 +507,13 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
 #[must_use]
 pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let l = &spec.limits;
-    let mut out = String::new();
+    let est_cap = 2048
+        + (spec.ec_write_ranges.len()
+            + spec.ec_rmw_rules.len()
+            + spec.safe_fan_auto_rules.len()
+            + spec.forbidden_registers.len())
+            * 128;
+    let mut out = String::with_capacity(est_cap);
 
     let _ = writeln!(
         out,
@@ -452,7 +526,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let _ = writeln!(
         out,
         "> **Auto-generated** by `tools/ucc-spec-gen` from `{DEFAULT_SPEC_REL}` (schema `{}` | evidence floor `{}`). Do not edit manually.",
-        sanitize_line_comment(&spec.meta.schema_version).replace('`', ""),
+        SanitizedInlineCode(&spec.meta.schema_version),
         spec.meta.evidence_floor
     );
     let _ = writeln!(out);
@@ -496,7 +570,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
         "| `UWCC_DEADMAN_MIN_MS` / `DEFAULT` / `MAX` | `{}` / `{}` / `{}` ms |",
         l.deadman_min_ms, l.deadman_default_ms, l.deadman_max_ms
     );
-    let _ = writeln!(out, "| `deadman_claim_flag` | `{}` |", l.deadman_claim_flag);
+    let _ = writeln!(out, "| `UWCC_HB_CLAIM` | `{}` |", l.deadman_claim_flag);
     let _ = writeln!(
         out,
         "| `UWCC_DEADMAN_MAX_GEN_JUMP` | `{}` |",
@@ -504,14 +578,11 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     );
     let _ = writeln!(out);
 
-    let mut write_ranges: Vec<_> = spec.ec_write_ranges.iter().collect();
-    write_ranges.sort_by_key(|r| (r.start, r.end));
-    let mut rmw_rules: Vec<_> = spec.ec_rmw_rules.iter().collect();
-    rmw_rules.sort_by_key(|r| r.addr);
-    let mut safe_auto_rules: Vec<_> = spec.safe_fan_auto_rules.iter().collect();
-    safe_auto_rules.sort_by_key(|r| r.addr);
-    let mut forbidden_regs: Vec<_> = spec.forbidden_registers.iter().collect();
-    forbidden_regs.sort_by_key(|f| (f.start, f.end));
+    let write_ranges = crate::spec::SortedView::new(&spec.ec_write_ranges, |r| (r.start, r.end));
+    let rmw_rules = crate::spec::SortedView::new(&spec.ec_rmw_rules, |r| r.addr);
+    let safe_auto_rules = crate::spec::SortedView::new(&spec.safe_fan_auto_rules, |r| r.addr);
+    let forbidden_regs =
+        crate::spec::SortedView::new(&spec.forbidden_registers, |f| (f.start, f.end));
 
     let _ = writeln!(out, "## 2. Writable EC Register Allowlist");
     let _ = writeln!(out);
@@ -520,15 +591,15 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
         "| Address Range | Manual Fan | Evidence | Description |"
     );
     let _ = writeln!(out, "| :--- | :---: | :---: | :--- |");
-    for r in &write_ranges {
-        let addr_str = if r.start == r.end {
-            format!("`0x{:04X}`", r.start)
+    for r in write_ranges.iter() {
+        if r.start == r.end {
+            let _ = write!(out, "| `0x{:04X}`", r.start);
         } else {
-            format!("`0x{:04X}..=0x{:04X}`", r.start, r.end)
-        };
+            let _ = write!(out, "| `0x{:04X}..=0x{:04X}`", r.start, r.end);
+        }
         let _ = writeln!(
             out,
-            "| {addr_str} | `{}` | `{}` | {} |",
+            " | `{}` | `{}` | {} |",
             r.manual_fan,
             r.evidence,
             sanitize_md_cell(&r.description)
@@ -543,7 +614,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
         "| Address | `write_mask` | `force_clear_mask` | `forbidden_bits` | Evidence | Notes |"
     );
     let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :--- |");
-    for r in &rmw_rules {
+    for r in rmw_rules.iter() {
         let _ = writeln!(
             out,
             "| `0x{:04X}` | `0x{:02X}` | `0x{:02X}` | `0x{:02X}` | `{}` | {} |",
@@ -561,7 +632,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "| Address | `clear_mask` | Evidence | Notes |");
     let _ = writeln!(out, "| :--- | :---: | :---: | :--- |");
-    for r in &safe_auto_rules {
+    for r in safe_auto_rules.iter() {
         let _ = writeln!(
             out,
             "| `0x{:04X}` | `0x{:02X}` | `{}` | {} |",
@@ -577,15 +648,15 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "| Address Range | Evidence | Reason |");
     let _ = writeln!(out, "| :--- | :---: | :--- |");
-    for f in &forbidden_regs {
-        let addr_str = if f.start == f.end {
-            format!("`0x{:04X}`", f.start)
+    for f in forbidden_regs.iter() {
+        if f.start == f.end {
+            let _ = write!(out, "| `0x{:04X}`", f.start);
         } else {
-            format!("`0x{:04X}..=0x{:04X}`", f.start, f.end)
-        };
+            let _ = write!(out, "| `0x{:04X}..=0x{:04X}`", f.start, f.end);
+        }
         let _ = writeln!(
             out,
-            "| {addr_str} | `{}` | {} |",
+            " | `{}` | {} |",
             f.evidence,
             sanitize_md_cell(&f.reason)
         );
@@ -596,13 +667,15 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
 
 /// Writes both generated outputs to disk under `repo_root`.
 pub fn write_generated_files(repo_root: &Path) -> Result<(), SpecError> {
-    let spec_path = ensure_safe_repo_target(repo_root, DEFAULT_SPEC_REL, false)?;
+    let mut canon_root = None;
+    let spec_path = ensure_safe_repo_target(repo_root, DEFAULT_SPEC_REL, false, &mut canon_root)?;
     let spec = load_hardware_spec(&spec_path)?;
     let val_rs = generate_validation_gen_rs(&spec);
     let doc_md = generate_hardware_doc_md(&spec);
 
-    let val_path = ensure_safe_repo_target(repo_root, DEFAULT_VALIDATION_GEN_REL, true)?;
-    let doc_path = ensure_safe_repo_target(repo_root, DEFAULT_DOC_OUT_REL, true)?;
+    let val_path =
+        ensure_safe_repo_target(repo_root, DEFAULT_VALIDATION_GEN_REL, true, &mut canon_root)?;
+    let doc_path = ensure_safe_repo_target(repo_root, DEFAULT_DOC_OUT_REL, true, &mut canon_root)?;
 
     write_atomic(&val_path, val_rs.as_bytes())?;
     write_atomic(&doc_path, doc_md.as_bytes())?;
@@ -613,6 +686,7 @@ fn ensure_safe_repo_target(
     repo_root: &Path,
     rel: &str,
     create_parents: bool,
+    canon_root_cache: &mut Option<std::path::PathBuf>,
 ) -> Result<std::path::PathBuf, SpecError> {
     let mut cur = repo_root.to_path_buf();
     let rel_path = Path::new(rel);
@@ -644,16 +718,22 @@ fn ensure_safe_repo_target(
     }
     if let Some(parent) = cur.parent() {
         if parent.exists() {
-            let canon_root = fs::canonicalize(repo_root).map_err(|e| {
-                SpecError::Io(format!(
-                    "failed to canonicalize repo root {}: {e}",
-                    repo_root.display()
-                ))
-            })?;
+            let canon_root = match canon_root_cache {
+                Some(p) => p.as_path(),
+                None => {
+                    let resolved = fs::canonicalize(repo_root).map_err(|e| {
+                        SpecError::Io(format!(
+                            "failed to canonicalize repo root {}: {e}",
+                            repo_root.display()
+                        ))
+                    })?;
+                    canon_root_cache.insert(resolved).as_path()
+                }
+            };
             let canon_parent = fs::canonicalize(parent).map_err(|e| {
                 SpecError::Io(format!("failed to canonicalize {}: {e}", parent.display()))
             })?;
-            if !canon_parent.starts_with(&canon_root) {
+            if !canon_parent.starts_with(canon_root) {
                 return Err(SpecError::Io(format!(
                     "target parent {} escapes repository root {}",
                     canon_parent.display(),
@@ -673,7 +753,8 @@ fn write_atomic(target: &Path, data: &[u8]) -> Result<(), SpecError> {
         .unwrap_or("generated");
     let pid = std::process::id();
 
-    let (tmp_path, mut file) = loop {
+    let mut created = None;
+    for _ in 0..32 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = target.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
         match fs::OpenOptions::new()
@@ -681,7 +762,10 @@ fn write_atomic(target: &Path, data: &[u8]) -> Result<(), SpecError> {
             .create_new(true)
             .open(&candidate)
         {
-            Ok(f) => break (candidate, f),
+            Ok(f) => {
+                created = Some((candidate, f));
+                break;
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return Err(SpecError::Io(format!(
@@ -690,7 +774,13 @@ fn write_atomic(target: &Path, data: &[u8]) -> Result<(), SpecError> {
                 )));
             }
         }
-    };
+    }
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        SpecError::Io(format!(
+            "failed to allocate unique temporary file for {} after 32 attempts",
+            target.display()
+        ))
+    })?;
 
     if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
         drop(file);
@@ -746,7 +836,17 @@ fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
             return Err("generated file changed identity between stat and open".to_string());
         }
     }
-    let mut bytes = Vec::new();
+    if fd_meta.len() > MAX_GENERATED_BYTES {
+        return Err(format!(
+            "refusing to read oversized generated file `{}` (> {MAX_GENERATED_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(fd_meta.len().min(MAX_GENERATED_BYTES))
+            .unwrap_or(0)
+            .saturating_add(1),
+    );
     file.take(MAX_GENERATED_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("failed to read: {e}"))?;
@@ -763,15 +863,17 @@ fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
 /// Returns `Ok(())` iff both `kernel/uwcc-rs/src/validation_gen.rs` and
 /// `docs/hardware/N133MRO62_GEN.md` exist and match the generated output byte-for-byte.
 pub fn check_zero_diff(repo_root: &Path) -> Result<(), Vec<SpecDiff>> {
-    let spec_path = match ensure_safe_repo_target(repo_root, DEFAULT_SPEC_REL, false) {
-        Ok(p) => p,
-        Err(e) => {
-            return Err(vec![SpecDiff {
-                path: DEFAULT_SPEC_REL.to_string(),
-                reason: e.to_string(),
-            }]);
-        }
-    };
+    let mut canon_root = None;
+    let spec_path =
+        match ensure_safe_repo_target(repo_root, DEFAULT_SPEC_REL, false, &mut canon_root) {
+            Ok(p) => p,
+            Err(e) => {
+                return Err(vec![SpecDiff {
+                    path: DEFAULT_SPEC_REL.to_string(),
+                    reason: e.to_string(),
+                }]);
+            }
+        };
     let spec = match load_hardware_spec(&spec_path) {
         Ok(s) => s,
         Err(e) => {
@@ -792,7 +894,7 @@ pub fn check_zero_diff(repo_root: &Path) -> Result<(), Vec<SpecDiff>> {
 
     let mut diffs = Vec::new();
     for (rel, expected) in expected_files {
-        let full = match ensure_safe_repo_target(repo_root, rel, false) {
+        let full = match ensure_safe_repo_target(repo_root, rel, false, &mut canon_root) {
             Ok(p) => p,
             Err(e) => {
                 diffs.push(SpecDiff {

@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Reproduction integration tests for confirmed `ucc-desktop` findings on commit `1d07126`:
-//! - R09: Preview tray fallback must not launch production `ucc-gui` and must reap spawned children.
-//! - M-DESK-04: `pidfd.rs` must re-check `pidfd_exited` after the final sleep before reporting failure.
+//! Integration tests for `ucc-desktop` launcher and process-termination behavior:
+//! - R09: Preview tray fallback must fail rather than launching production `ucc-gui`.
+//! - M-DESK-04: `ProcessTerminator` must handle empty target lists cleanly and reject invalid PIDs.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use ucc_desktop::activate_or_launch_gui;
+
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct TempDirGuard {
     path: PathBuf,
@@ -38,13 +41,19 @@ impl Drop for TempDirGuard {
 
 struct EnvVarGuard {
     key: &'static str,
-    prev: Option<String>,
+    prev: Option<OsString>,
 }
 
 impl EnvVarGuard {
-    fn set(key: &'static str, value: &str) -> Self {
-        let prev = std::env::var(key).ok();
+    fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
+        let prev = std::env::var_os(key);
         std::env::set_var(key, value);
+        Self { key, prev }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::remove_var(key);
         Self { key, prev }
     }
 }
@@ -58,11 +67,11 @@ impl Drop for EnvVarGuard {
     }
 }
 
-/// R09: When preview tray activation falls back from D-Bus (`preview = true`), it must NOT launch
-/// a production `ucc-gui` without preview mode, and `launch_gui` must reap spawned child processes
-/// instead of discarding `Child` with `cmd.spawn().map(|_| ())`.
+/// R09: When preview tray activation falls back from D-Bus (`preview = true`) and no preview
+/// binary is configured, it must return an error rather than launching production `ucc-gui`.
 #[tokio::test]
 async fn r09_preview_tray_fallback_must_not_launch_production_gui_and_reaps_children() {
+    let _env_lock = ENV_LOCK.lock().await;
     let tmp = TempDirGuard::new("ucc_repro_r09");
     let marker = tmp.path().join("production_launched.marker");
     let fake_gui = tmp.path().join("ucc-gui");
@@ -110,8 +119,10 @@ async fn r09_preview_tray_fallback_must_not_launch_production_gui_and_reaps_chil
     let addr = addr.trim().to_string();
     let _bus_guard = PrivateBusGuard(dbus);
 
-    let _gui_env = EnvVarGuard::set("UCC_GUI_BIN", fake_gui.to_str().unwrap());
-    let _path_env = EnvVarGuard::set("PATH", fake_gui.parent().unwrap().to_str().unwrap());
+    let _read_only_env = EnvVarGuard::remove("UCC_READ_ONLY_PREVIEW");
+    let _preview_bin_env = EnvVarGuard::remove("UCC_GUI_PREVIEW_BIN");
+    let _gui_env = EnvVarGuard::set("UCC_GUI_BIN", &fake_gui);
+    let _path_env = EnvVarGuard::set("PATH", fake_gui.parent().unwrap());
     let _bus_env = EnvVarGuard::set("DBUS_SESSION_BUS_ADDRESS", &addr);
 
     // Live session bus has no com.uniwill.UccGuiPreview owner -> triggers ServiceUnknown
@@ -127,10 +138,12 @@ async fn r09_preview_tray_fallback_must_not_launch_production_gui_and_reaps_chil
     );
 }
 
-/// M-DESK-04: Behavioral check that ProcessTerminator terminates an empty target list cleanly
-/// and rejects invalid/self targets without killing the test process.
+/// M-DESK-04: Behavioral check that `ProcessTerminator` handles an empty target list cleanly
+/// and rejects an invalid negative PID with an error without terminating anything.
 #[tokio::test]
 async fn m_desk_04_pidfd_terminator_handles_empty_and_invalid_targets() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _read_only_env = EnvVarGuard::remove("UCC_READ_ONLY_PREVIEW");
     let terminator = ucc_desktop::ProcessTerminator::new(ucc_desktop::SessionPaths::default())
         .with_timeouts(
             std::time::Duration::from_millis(50),

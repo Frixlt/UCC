@@ -11,7 +11,7 @@ fn transport_agnostic_json_rpc_dispatches_backend_methods() {
     assert!(WINDOWS_NAMED_PIPE_PATH.contains("ucc-rusted"));
     let _host_transport = IpcTransportKind::host_default();
 
-    let backend = DefaultUccdBackend;
+    let backend = DefaultUccdBackend::new();
     let req = IpcRequest {
         id: 1,
         method: "GetDeviceName".to_string(),

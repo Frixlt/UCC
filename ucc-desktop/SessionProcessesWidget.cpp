@@ -31,13 +31,16 @@ SessionProcessesWidget::SessionProcessesWidget(SessionPaths paths,DesktopMonitor
 void SessionProcessesWidget::setSnapshot(const QJsonObject &snapshot) {
   m_battery->setText(batterySummary(snapshot));m_gpu->setText("dGPU: "+snapshot["gpuState"].toString("unknown"));
   if(!snapshot["processesSampled"].toBool()) return;
+  const auto processes=snapshot["processes"].toArray();const bool truncated=snapshot["truncated"].toBool();
+  if(m_hasSampledProcesses && processes==m_lastProcesses && truncated==m_lastTruncated) return;
+  m_hasSampledProcesses=true;m_lastProcesses=processes;m_lastTruncated=truncated;
   QSet<QString> selection;for(const auto &item:selected()) {const auto p=item.toObject();selection.insert(QString::number(p["pid"].toInteger())+":"+p["startTime"].toString());}
-  const QSignalBlocker blocker(m_table);const auto processes=snapshot["processes"].toArray();m_table->setRowCount(0);m_table->setRowCount(static_cast<int>(processes.size()));
+  const QSignalBlocker blocker(m_table);m_table->setRowCount(0);m_table->setRowCount(static_cast<int>(processes.size()));
   for(int row=0;row<processes.size();++row) {
     const auto p=processes[row].toObject();auto *pid=new QTableWidgetItem(QString::number(p["pid"].toInteger()));pid->setData(Qt::UserRole,p);m_table->setItem(row,0,pid);m_table->setItem(row,1,new QTableWidgetItem(p["name"].toString()));
     if(selection.contains(pid->text()+":"+p["startTime"].toString())) for(int column=0;column<2;++column) m_table->item(row,column)->setSelected(true);
   }
-  if(!m_job->isRunning()) m_status->setText(snapshot["truncated"].toBool() ? "Showing the first 512 matching processes; refresh after terminating these" : processes.isEmpty() ? "No visible GPU processes" : QString("GPU processes: %1 · Refreshes every 2 seconds while visible").arg(processes.size()));
+  if(!m_job->isRunning()) m_status->setText(truncated ? "Showing the first 512 matching processes; refresh after terminating these" : processes.isEmpty() ? "No visible GPU processes" : QString("GPU processes: %1 · Refreshes every 2 seconds while visible").arg(processes.size()));
   updateActions();
 }
 QJsonArray SessionProcessesWidget::selected() const {

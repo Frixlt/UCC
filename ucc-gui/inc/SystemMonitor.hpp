@@ -30,7 +30,7 @@ namespace ucc
 {
 
 /**
- * @brief System monitoring for QML interface
+ * @brief System monitoring for Qt Widgets UI
  *
  * Provides real-time system metrics
  */
@@ -117,6 +117,7 @@ public slots:
   void setWebcamEnabled( bool enabled );
   void setFnLock( bool enabled );
   void setMonitoringActive( bool active );
+  void setWaterCoolerSupported( bool supported ) { m_waterCoolerSupported = supported; }
   void refreshAll();
 
 signals:
@@ -204,6 +205,7 @@ private:
   std::optional< bool > m_queuedFnLock;
   unsigned m_fnLockRevision = 0;
   bool m_monitoringActive = false;
+  bool m_waterCoolerSupported = true;
 };
 
 } // namespace ucc

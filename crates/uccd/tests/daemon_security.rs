@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod common;
+
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use ucc_config::{create_default_settings, ConfigManager};
@@ -14,7 +15,9 @@ use ucc_hardware::{
     PowerDeviceController, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
-use uccd::{DbusSignalEvent, LidPolicyConfig, LiveUccdBackend, UccdDependencies, WakeupPolicy};
+#[cfg(unix)]
+use uccd::WakeupPolicy;
+use uccd::{DbusSignalEvent, LidPolicyConfig, LiveUccdBackend, UccdDependencies};
 
 type CustomBackendParts = (
     Arc<LiveUccdBackend>,
@@ -174,6 +177,7 @@ fn t_daemon_04_manual_wc_controls_disable_auto_control_and_persist() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn t_daemon_05_wakeup_policy_no_double_sys_proc_join_and_wired_to_power_devices() {
     let tmp = tempfile::tempdir().unwrap();
@@ -327,14 +331,29 @@ fn t_daemon_11_read_rpcs_avoid_unwrap_lock_poison_panics() {
         files.len() >= 2,
         "expected src/backend.rs and src/backend/*.rs modules to be scanned"
     );
-    let mut unwrap_count = 0usize;
+    const FORBIDDEN_LOCK_UNWRAPS: &[&str] = &[
+        ".lock().unwrap()",
+        ".read().unwrap()",
+        ".write().unwrap()",
+        ".lock().expect(",
+        ".read().expect(",
+        ".write().expect(",
+    ];
+    let mut violations = Vec::new();
     for path in &files {
         let src = std::fs::read_to_string(path).unwrap();
-        unwrap_count += src.matches(".unwrap()").count();
+        let compact: String = src.split_whitespace().collect();
+        for pattern in FORBIDDEN_LOCK_UNWRAPS {
+            let count = compact.matches(pattern).count();
+            if count > 0 {
+                violations.push(format!("{}: {count}x `{pattern}`", path.display()));
+            }
+        }
     }
     assert!(
-        unwrap_count <= 5,
-        "crates/uccd/src/backend{{.rs,/*.rs}} still has {unwrap_count} raw .unwrap() calls on locks/state that cause cascading panics after worker unwind (ISSUE-19)"
+        violations.is_empty(),
+        "crates/uccd/src/backend{{.rs,/*.rs}} must have 0 raw lock/RwLock unwrap/expect calls (ISSUE-19), found: {:?}",
+        violations
     );
 }
 
@@ -678,6 +697,7 @@ fn t_hw_07_no_dgpu_returns_neutral_unknown_vendor() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
     let main_src =
@@ -692,11 +712,22 @@ fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
         "stop_daemon must verify exact comm == \"uccd\" rather than starts_with(\"ucc\")"
     );
 
-    // Spawn compiled uccd with isolated XDG_RUNTIME_DIR and unreachable system bus and verify it
-    // reaches the system D-Bus check and fails closed (does NOT fall back to session bus).
+    // Spawn compiled uccd with isolated /run (via `unshare -r -m` when /run is writable or
+    // running as root) and isolated XDG_RUNTIME_DIR, verifying it reaches the system D-Bus
+    // check and fails closed without ever touching host `/run/uccd.pid`.
+    let Some(mut cmd) = common::isolated_run_command(env!("CARGO_BIN_EXE_uccd"), Some("3s")) else {
+        assert!(
+            !common::require_run_isolation(),
+            "t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid requires /run isolation (unshare -r -m) under CI/GITHUB_ACTIONS or UCC_REQUIRE_NON_ROOT_TESTS/UCC_REQUIRE_USERNS_TESTS"
+        );
+        eprintln!(
+            "SKIPPED: t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid cannot isolate /run under current privileges (unshare -r -m unavailable)"
+        );
+        return;
+    };
     let tmp = tempfile::tempdir().unwrap();
-    let out = Command::new("timeout")
-        .args(["3s", env!("CARGO_BIN_EXE_uccd"), "--start"])
+    let out = cmd
+        .arg("--start")
         .env("XDG_RUNTIME_DIR", tmp.path())
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",

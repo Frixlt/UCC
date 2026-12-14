@@ -1,0 +1,25 @@
+[package]
+name = "ucc-e6-registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Intentional version pin (>= 5.1.0) required for ed25519-dalek.
+curve25519-dalek = { version = "5.1.0", default-features = false }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["zeroize"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+ucc-sim-runtime = { workspace = true }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

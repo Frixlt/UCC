@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(target_os = "linux")]
 use libloading::Library;
 use std::process::Command;
 use std::{
@@ -74,9 +75,35 @@ fn gpu(root: &Path, id: &str, status: &str) -> std::path::PathBuf {
     node
 }
 
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    fn set(pairs: &[(&'static str, std::ffi::OsString)]) -> Self {
+        let mut saved = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            saved.push((*k, std::env::var_os(k)));
+            std::env::set_var(k, v);
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, prev) in self.saved.iter().rev() {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
 #[test]
 fn nvml_index_order_is_not_an_environment_override() {
-    let _lock = TEST_MUTEX.lock().unwrap();
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_stand_nvml(lib_dir.path());
     let lib = unsafe { Library::new(&so_path).unwrap() };
@@ -89,18 +116,18 @@ fn nvml_index_order_is_not_an_environment_override() {
     gpu(dir.path(), "0000:03:00.0", "suspended");
     // Only the fake driver knows its actual device order.
     assert!(std::env::var_os("UCC_AUDIT_REVERSED_NVML_INDEX").is_none());
-    std::env::set_var("UCC_E1_FIXTURE_REVERSED_ORDER", "1");
+    let _env = EnvGuard::set(&[("UCC_E1_FIXTURE_REVERSED_ORDER", "1".into())]);
     let wrapper =
         unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
             .unwrap();
     let _ = wrapper.get_telemetry(0);
-    std::env::remove_var("UCC_E1_FIXTURE_REVERSED_ORDER");
+    drop(_env);
     assert_eq!(unsafe { count() }, 0, "handle requested for suspended BDF");
 }
 
 #[test]
 fn concurrent_first_queries_leave_no_nvml_initialization_reference() {
-    let _lock = TEST_MUTEX.lock().unwrap();
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_stand_nvml(lib_dir.path());
     let lib = unsafe { Library::new(&so_path).unwrap() };
@@ -115,7 +142,7 @@ fn concurrent_first_queries_leave_no_nvml_initialization_reference() {
             .unwrap(),
     );
     fs::write(status, "active").unwrap();
-    std::env::set_var("UCC_E1_FIXTURE_SLOW_INIT", "1");
+    let _env = EnvGuard::set(&[("UCC_E1_FIXTURE_SLOW_INIT", "1".into())]);
     let gate = Arc::new(Barrier::new(3));
     let threads: Vec<_> = (0..2)
         .map(|_| {
@@ -131,7 +158,7 @@ fn concurrent_first_queries_leave_no_nvml_initialization_reference() {
     for thread in threads {
         assert_eq!(thread.join().unwrap(), 42);
     }
-    std::env::remove_var("UCC_E1_FIXTURE_SLOW_INIT");
+    drop(_env);
     drop(wrapper);
     assert_eq!(
         unsafe { refs() },
@@ -142,6 +169,7 @@ fn concurrent_first_queries_leave_no_nvml_initialization_reference() {
 
 #[test]
 fn caller_tdp_range_does_not_bypass_unavailable_hardware_limits() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let hw = MockHardwareIo::new();
     let result = set_uniwill_tdp(&hw, 0, 500, Some((1, 500)));
     assert!(
@@ -153,13 +181,15 @@ fn caller_tdp_range_does_not_bypass_unavailable_hardware_limits() {
 
 #[test]
 fn ancestor_replacement_cannot_truncate_an_external_file() {
-    let _lock = TEST_MUTEX.lock().unwrap();
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var_os("UCC_PRELOAD_CHILD").is_none() {
         let preload_dir = tempfile::tempdir().unwrap();
         let so_path = compile_open_ancestor(preload_dir.path());
 
         let exe = std::env::current_exe().unwrap();
-        let status = Command::new(exe)
+        let out = Command::new(exe)
+            .env_remove("UCC_E1_FIXTURE_REVERSED_ORDER")
+            .env_remove("UCC_E1_FIXTURE_SLOW_INIT")
             .env("LD_PRELOAD", &so_path)
             .env("UCC_PRELOAD_CHILD", "1")
             .args([
@@ -167,11 +197,13 @@ fn ancestor_replacement_cannot_truncate_an_external_file() {
                 "ancestor_replacement_cannot_truncate_an_external_file",
                 "--nocapture",
             ])
-            .status()
+            .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            status.success(),
-            "preload child failed for ancestor_replacement_cannot_truncate_an_external_file"
+            out.status.success() && stdout.contains("1 passed"),
+            "preload child did not pass 1 test for ancestor_replacement_cannot_truncate_an_external_file:\nstdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
         return;
     }
@@ -185,17 +217,19 @@ fn ancestor_replacement_cannot_truncate_an_external_file() {
     fs::create_dir(&outside).unwrap();
     let external_file = outside.join("node");
     fs::write(&external_file, "must survive").unwrap();
-    std::env::set_var("UCC_E1_SWAP_ANCESTOR", &parent);
-    std::env::set_var("UCC_E1_SWAP_OPEN_PATH", parent.join("node"));
-    std::env::set_var("UCC_E1_SWAP_DESTINATION", &outside);
+    let _env = EnvGuard::set(&[
+        ("UCC_E1_SWAP_ANCESTOR", parent.as_os_str().to_os_string()),
+        (
+            "UCC_E1_SWAP_OPEN_PATH",
+            parent.join("node").into_os_string(),
+        ),
+        (
+            "UCC_E1_SWAP_DESTINATION",
+            outside.as_os_str().to_os_string(),
+        ),
+    ]);
     let result = SysfsRoot::custom(root).write_string("/sub/node", "changed");
-    for key in [
-        "UCC_E1_SWAP_ANCESTOR",
-        "UCC_E1_SWAP_OPEN_PATH",
-        "UCC_E1_SWAP_DESTINATION",
-    ] {
-        std::env::remove_var(key);
-    }
+    drop(_env);
     assert!(
         fs::symlink_metadata(&parent)
             .map(|m| m.is_symlink())

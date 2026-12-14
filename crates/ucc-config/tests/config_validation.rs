@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Reproduction integration tests for confirmed `ucc-config` findings on commit `1d07126`:
 //! - N19: `effective_tcc_fan_table` accepts inverted fan speed bounds (`minimum > maximum`).
-//! - R13: `persistence.rs` hardcodes `0o400000` (x86_64-only `O_NOFOLLOW`) instead of `libc::O_NOFOLLOW`.
+//! - R13: `persistence.rs` hardcodes `0o400000` (x86_64-only `O_NOFOLLOW`) instead of `nix::fcntl::OFlag::O_NOFOLLOW`.
 
 use std::fs;
 use std::path::Path;
@@ -49,7 +49,7 @@ fn r13_persistence_uses_libc_o_nofollow_not_hardcoded_octal() {
     );
     assert!(
         code_without_line_comments.contains("O_NOFOLLOW"),
-        "R13: {} must use target-specific libc::O_NOFOLLOW",
+        "R13: {} must use target-specific nix::fcntl::OFlag::O_NOFOLLOW",
         persistence_path.display()
     );
 }
@@ -117,7 +117,7 @@ fn m_cfg_06_load_from_path_enforces_max_size_limit() {
     let tmp = TempDir::new().unwrap();
     let oversized_path = tmp.path().join("oversized_settings.json");
 
-    // Build a valid JSON settings payload padded with >16 MiB of leading whitespace.
+    // Build a valid JSON settings payload padded past MAX_CONFIG_FILE_BYTES (8 MiB).
     let valid_json = create_default_settings().to_json().unwrap();
     let mut payload = vec![b' '; 16 * 1024 * 1024];
     payload.extend_from_slice(valid_json.as_bytes());
@@ -126,6 +126,6 @@ fn m_cfg_06_load_from_path_enforces_max_size_limit() {
     let res = ConfigManager::load_from_path(&oversized_path);
     assert!(
         res.is_err(),
-        "M-CFG-06: ConfigManager::load_from_path must reject oversized (>16 MiB) config files to prevent OOM"
+        "M-CFG-06: ConfigManager::load_from_path must reject oversized (>8 MiB) config files to prevent OOM"
     );
 }

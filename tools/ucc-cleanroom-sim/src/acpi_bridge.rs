@@ -253,6 +253,8 @@ pub struct Inou0000AcpiBridge<B = Xram> {
     boot_ns: u64,
     next_event_seq: u64,
     wmi_events: VecDeque<WmiEvent>,
+    wmi_events_sorted: bool,
+    abbc0f6f_count: usize,
     actuator_events: VecDeque<TimestampedActuatorEvent>,
 }
 
@@ -305,20 +307,49 @@ impl Inou0000AcpiBridge<Tier1EcModel> {
         cpu_temp_c: u8,
         gpu_temp_c: u8,
     ) -> Result<Vec<TimestampedActuatorEvent>, AcpiError> {
-        let (override_c, _) = self.backend.thermal_thresholds();
-        let would_emit_safety = !self.backend.observe().thermal_override_active
-            && cpu_temp_c.max(gpu_temp_c) >= override_c;
-        if would_emit_safety && self.wmi_events.len() >= self.max_wmi_events {
-            return Err(AcpiError::WmiQueueFull {
-                capacity: self.max_wmi_events,
-            });
+        if self.wmi_events.len() >= self.max_wmi_events {
+            let (override_c, _) = self.backend.thermal_thresholds();
+            let watchdog_enabled = self
+                .backend
+                .read_reg(crate::tier1_ec::ec_reg::OEM_BYTE5)
+                .map(|v| (v & crate::tier1_ec::ec_bits::OEM_BYTE5_FORCE_CLEAR) == 0)
+                .unwrap_or(true);
+            if watchdog_enabled
+                && cpu_temp_c.max(gpu_temp_c) >= override_c
+                && !self.backend.observe().thermal_override_active
+            {
+                return Err(AcpiError::WmiQueueFull {
+                    capacity: self.max_wmi_events,
+                });
+            }
         }
         let events = self.backend.step_thermal(boot_ns, cpu_temp_c, gpu_temp_c)?;
         if boot_ns > self.boot_ns {
             self.boot_ns = boot_ns;
         }
-        let _ = self.ingest_actuator_events(&events)?;
+        self.ingest_actuator_events_inner(&events, None)?;
         Ok(events)
+    }
+
+    /// Physical-priority thermal step (`HA3-05`): always executes autonomous EC thermal override
+    /// even if the host WMI notification queue is full (returning `wmi_dropped = true` instead of
+    /// blocking EC safety response).
+    pub fn step_thermal_autonomous_priority(
+        &mut self,
+        boot_ns: u64,
+        cpu_temp_c: u8,
+        gpu_temp_c: u8,
+    ) -> Result<(Vec<TimestampedActuatorEvent>, bool), AcpiError> {
+        let events = self.backend.step_thermal(boot_ns, cpu_temp_c, gpu_temp_c)?;
+        if boot_ns > self.boot_ns {
+            self.boot_ns = boot_ns;
+        }
+        let wmi_dropped = match self.ingest_actuator_events_inner(&events, None) {
+            Ok(()) => false,
+            Err(AcpiError::WmiQueueFull { .. }) => true,
+            Err(other) => return Err(other),
+        };
+        Ok((events, wmi_dropped))
     }
 }
 
@@ -339,6 +370,8 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
             boot_ns: 0,
             next_event_seq: 0,
             wmi_events: VecDeque::new(),
+            wmi_events_sorted: true,
+            abbc0f6f_count: 0,
             actuator_events: VecDeque::new(),
         }
     }
@@ -370,9 +403,12 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
         self.buffer_limit = max_bytes.min(SMRW_MAX_BUFFER_LEN);
     }
 
-    /// Configures the bounded WMI event queue capacity (fail-closed when full).
+    /// Configures the bounded WMI and actuator event queue capacity (fail-closed when full).
     pub fn set_max_wmi_events(&mut self, max_events: usize) {
         self.max_wmi_events = max_events;
+        while self.actuator_events.len() > max_events {
+            let _ = self.actuator_events.pop_front();
+        }
     }
 
     /// Returns the currently applied `PWUP` level (`0..=7`).
@@ -393,20 +429,32 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
     /// Returns all accumulated WMI events matching the requested `guid` without draining.
     #[must_use]
     pub fn wmi_events_for_guid(&self, guid: &str) -> Vec<WmiEvent> {
-        let mut events: Vec<WmiEvent> = self
-            .wmi_events
-            .iter()
-            .copied()
-            .filter(|ev| ev.guid == guid)
-            .collect();
-        events.sort_by_key(|ev| (ev.boot_ns, ev.seq));
+        let expected = if guid == WMI_EVENT_GUID_ABBC0F6F {
+            self.abbc0f6f_count
+        } else if guid == WMI_EVENT_GUID_ABBC0F72 {
+            self.wmi_events.len().saturating_sub(self.abbc0f6f_count)
+        } else {
+            return Vec::new();
+        };
+        if expected == 0 {
+            return Vec::new();
+        }
+        let mut events = Vec::with_capacity(expected);
+        events.extend(self.wmi_events.iter().copied().filter(|ev| ev.guid == guid));
+        if !self.wmi_events_sorted {
+            events.sort_by_key(|ev| (ev.boot_ns, ev.seq));
+        }
         events
     }
 
     /// Drains and returns all queued WMI events in deterministic `(boot_ns, seq)` order.
     pub fn drain_wmi_events(&mut self) -> Vec<WmiEvent> {
         let mut events: Vec<WmiEvent> = self.wmi_events.drain(..).collect();
-        events.sort_by_key(|ev| (ev.boot_ns, ev.seq));
+        if !self.wmi_events_sorted {
+            events.sort_by_key(|ev| (ev.boot_ns, ev.seq));
+        }
+        self.wmi_events_sorted = true;
+        self.abbc0f6f_count = 0;
         events
     }
 
@@ -426,12 +474,23 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
             self.actuator_events.clear();
             return;
         }
-        for ev in events {
-            while self.actuator_events.len() >= self.max_wmi_events {
-                let _ = self.actuator_events.pop_front();
-            }
-            self.actuator_events.push_back(ev);
+        if events.is_empty() {
+            return;
         }
+        if events.len() >= self.max_wmi_events {
+            self.actuator_events.clear();
+            let skip = events.len() - self.max_wmi_events;
+            self.actuator_events.reserve(self.max_wmi_events);
+            self.actuator_events.extend(events.into_iter().skip(skip));
+            return;
+        }
+        let total = self.actuator_events.len().saturating_add(events.len());
+        if total > self.max_wmi_events {
+            let excess = total - self.max_wmi_events;
+            self.actuator_events.drain(..excess);
+        }
+        self.actuator_events.reserve(events.len());
+        self.actuator_events.extend(events);
     }
 
     /// `INOU0000.ECRR(addr)`: reads one byte from EC XRAM (`0x0400..=0x0FFF`).
@@ -605,34 +664,63 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
         &mut self,
         events: &[TimestampedActuatorEvent],
     ) -> Result<Vec<WmiEvent>, AcpiError> {
+        let mut emitted = Vec::new();
+        self.ingest_actuator_events_inner(events, Some(&mut emitted))?;
+        Ok(emitted)
+    }
+
+    fn ingest_actuator_events_inner(
+        &mut self,
+        events: &[TimestampedActuatorEvent],
+        mut out: Option<&mut Vec<WmiEvent>>,
+    ) -> Result<(), AcpiError> {
         // Pre-validate the entire batch and queue capacity before mutating XRAM or wmi_events.
-        let mut pending = Vec::new();
+        let mut valid_count = 0usize;
         for ev in events {
             if let ActuatorChange::WmiEventLatch { code } = ev.change {
                 if code == 0x00 {
                     continue;
                 }
-                let q_code = Self::map_event_code_to_q_code(code)
+                let _ = Self::map_event_code_to_q_code(code)
                     .ok_or(AcpiError::UnknownWmiEventCode { code })?;
-                pending.push((ev.boot_ns, q_code, code));
+                valid_count = valid_count.saturating_add(1);
             }
         }
-        if self.wmi_events.len().saturating_add(pending.len()) > self.max_wmi_events {
+        if valid_count == 0 {
+            return Ok(());
+        }
+        if self.wmi_events.len().saturating_add(valid_count) > self.max_wmi_events {
             return Err(AcpiError::WmiQueueFull {
                 capacity: self.max_wmi_events,
             });
         }
-        let mut emitted = Vec::with_capacity(pending.len());
-        for (boot_ns, q_code, code) in pending {
-            if boot_ns > self.boot_ns {
-                self.boot_ns = boot_ns;
-            }
-            self.backend.ec_latch_wmi_code(code)?;
-            let wmi =
-                self.push_wmi_event(WMI_EVENT_GUID_ABBC0F72, boot_ns, q_code, u32::from(code))?;
-            emitted.push(wmi);
+        if let Some(ref mut emitted) = out {
+            emitted.reserve(valid_count);
         }
-        Ok(emitted)
+        for ev in events {
+            if let ActuatorChange::WmiEventLatch { code } = ev.change {
+                if code == 0x00 {
+                    continue;
+                }
+                let Some(q_code) = Self::map_event_code_to_q_code(code) else {
+                    return Err(AcpiError::UnknownWmiEventCode { code });
+                };
+                if ev.boot_ns > self.boot_ns {
+                    self.boot_ns = ev.boot_ns;
+                }
+                self.backend.ec_latch_wmi_code(code)?;
+                let wmi = self.push_wmi_event(
+                    WMI_EVENT_GUID_ABBC0F72,
+                    ev.boot_ns,
+                    q_code,
+                    u32::from(code),
+                )?;
+                if let Some(ref mut emitted) = out {
+                    emitted.push(wmi);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn push_wmi_event(
@@ -649,6 +737,16 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
         }
         let seq = self.next_event_seq;
         self.next_event_seq = self.next_event_seq.saturating_add(1);
+        if self
+            .wmi_events
+            .back()
+            .is_some_and(|prev| (boot_ns, seq) < (prev.boot_ns, prev.seq))
+        {
+            self.wmi_events_sorted = false;
+        }
+        if guid == WMI_EVENT_GUID_ABBC0F6F {
+            self.abbc0f6f_count = self.abbc0f6f_count.saturating_add(1);
+        }
         let event = WmiEvent {
             guid,
             seq,

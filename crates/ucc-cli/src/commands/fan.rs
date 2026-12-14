@@ -3,6 +3,7 @@
 
 use crate::cli::FanAction;
 use crate::client::{emit_rpc_error, pick_primary_rpc_error, CliClient, LocalAssignments};
+use crate::client::{is_access_denied, is_transport_error};
 use crate::format::*;
 use crate::outln;
 use serde_json::Value;
@@ -28,7 +29,7 @@ pub fn is_empty_fan_profile_payload(raw: Option<&str>) -> bool {
     }
     serde_json::from_str::<Value>(trimmed)
         .ok()
-        .is_some_and(|v| v.as_object().is_some_and(|m| m.is_empty()))
+        .is_some_and(|v| matches!(v, Value::Null) || v.as_object().is_some_and(|m| m.is_empty()))
 }
 
 fn parse_fan_profile_value(raw: &str) -> Result<Option<Value>, serde_json::Error> {
@@ -37,6 +38,7 @@ fn parse_fan_profile_value(raw: &str) -> Result<Option<Value>, serde_json::Error
         return Ok(None);
     }
     match serde_json::from_str::<Value>(trimmed)? {
+        Value::Null => Ok(None),
         Value::Object(m) if m.is_empty() => Ok(None),
         val => Ok(Some(val)),
     }
@@ -64,7 +66,8 @@ fn find_custom_fan_profile(val: Value, id: &str) -> Option<CustomFanProfileMatch
         }),
         Some(Value::Array(a)) => Ok(Some(Value::Array(a))),
         Some(Value::String(s)) => parse_fan_profile_value(&s),
-        _ => Ok(None),
+        None | Some(Value::Null) => Ok(None),
+        Some(other) => Ok(Some(other)),
     };
     Some((name, json))
 }
@@ -155,8 +158,32 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                 }
             };
             let names_val = parse_daemon_json_mode(&names_raw, "fan profile names", json_mode)?;
+            if !names_val.is_array() {
+                return Err(err_json(
+                    "Invalid fan profile names JSON from daemon: expected JSON array",
+                    json_mode,
+                    1,
+                ));
+            }
             let customs_val = match customs_res {
-                Ok(raw) => parse_daemon_json_mode(&raw, "custom fan profiles", json_mode)?,
+                Ok(raw) => {
+                    let val = parse_daemon_json_mode(&raw, "custom fan profiles", json_mode)?;
+                    if !val.is_array() {
+                        return Err(err_json(
+                            "Invalid custom fan profiles JSON from daemon: expected JSON array",
+                            json_mode,
+                            1,
+                        ));
+                    }
+                    val
+                }
+                Err(err) if is_access_denied(&err) || is_transport_error(&err) => {
+                    return Err(emit_rpc_error(
+                        &err,
+                        "Could not retrieve custom fan profiles",
+                        json_mode,
+                    ));
+                }
                 Err(_) => Value::Array(Vec::new()),
             };
 
@@ -203,6 +230,13 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                     Ok(cust_raw) => {
                         let val =
                             parse_daemon_json_mode(&cust_raw, "custom fan profiles", json_mode)?;
+                        if !val.is_array() {
+                            return Err(err_json(
+                                "Invalid custom fan profiles JSON from daemon: expected JSON array",
+                                json_mode,
+                                1,
+                            ));
+                        }
                         if let Some((name, json)) = find_custom_fan_profile(val, id) {
                             if let Some(n) = name {
                                 display_name = Cow::Owned(n);
@@ -217,7 +251,14 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             }
 
             let val = match prof_val {
-                Ok(Some(v)) => v,
+                Ok(Some(v @ Value::Object(_))) => v,
+                Ok(Some(_)) => {
+                    return Err(err_json(
+                        "Invalid fan profile JSON: expected object",
+                        json_mode,
+                        1,
+                    ));
+                }
                 Ok(None) => {
                     return Err(emit_fan_lookup_error(
                         id,
@@ -246,10 +287,16 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             for &(legacy_key, modern_key, label) in FAN_CURVE_FIELDS {
                 if let Some(arr) = val
                     .get(legacy_key)
-                    .or_else(|| val.get(modern_key))
+                    .filter(|v| !v.is_null())
+                    .or_else(|| val.get(modern_key).filter(|v| !v.is_null()))
                     .and_then(Value::as_array)
                 {
-                    print_curve_table(label, arr)?;
+                    let unit_col = if modern_key == "pump" {
+                        "Level"
+                    } else {
+                        "Speed (%)"
+                    };
+                    print_curve_table(label, unit_col, arr)?;
                 }
             }
 
@@ -272,6 +319,13 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                     Ok(cust_raw) => {
                         let val =
                             parse_daemon_json_mode(&cust_raw, "custom fan profiles", json_mode)?;
+                        if !val.is_array() {
+                            return Err(err_json(
+                                "Invalid custom fan profiles JSON from daemon: expected JSON array",
+                                json_mode,
+                                1,
+                            ));
+                        }
                         if let Some((_, json)) = find_custom_fan_profile(val, id) {
                             found_val = json;
                         }
@@ -312,12 +366,13 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
 
             let mut dst = serde_json::Map::new();
             for &(legacy_key, modern_key, _) in FAN_CURVE_FIELDS {
-                if let Some(v) = src_map.remove(legacy_key) {
-                    dst.insert(modern_key.into(), v);
-                }
-            }
-            for &(_, modern_key, _) in FAN_CURVE_FIELDS {
-                if let Some(v) = src_map.remove(modern_key) {
+                let legacy_val = src_map
+                    .remove(legacy_key)
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+                let modern_val = src_map
+                    .remove(modern_key)
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+                if let Some(v) = legacy_val.or(modern_val) {
                     dst.insert(modern_key.into(), v);
                 }
             }
@@ -351,16 +406,22 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
     }
 }
 
-fn print_curve_table(label: &str, arr: &[Value]) -> Result<(), i32> {
+fn print_curve_table(label: &str, unit_col: &str, arr: &[Value]) -> Result<(), i32> {
     if arr.is_empty() {
         return Ok(());
     }
     outln!("\n  {}:", label)?;
-    outln!("    {:<10} Speed (%)", "Temp (°C)")?;
+    outln!("    {:<10} {}", "Temp (°C)", unit_col)?;
     outln!("    {:<10} ---------", "--------")?;
     for item in arr {
-        let temp = item.get("temp").and_then(Value::as_i64).unwrap_or(0);
-        let speed = item.get("speed").and_then(Value::as_i64).unwrap_or(0);
+        let temp = item
+            .get("temp")
+            .and_then(crate::client::json_number_as_i32)
+            .unwrap_or(0);
+        let speed = item
+            .get("speed")
+            .and_then(crate::client::json_number_as_i32)
+            .unwrap_or(0);
         outln!("    {:<10} {}", temp, speed)?;
     }
     Ok(())
@@ -381,6 +442,17 @@ mod tests {
             Some(detail.to_string()),
             msg,
         )
+    }
+
+    #[test]
+    fn test_parse_fan_profile_value_handles_null_and_empty() {
+        assert!(matches!(parse_fan_profile_value(""), Ok(None)));
+        assert!(matches!(parse_fan_profile_value("{}"), Ok(None)));
+        assert!(matches!(parse_fan_profile_value("null"), Ok(None)));
+        assert!(matches!(
+            parse_fan_profile_value(r#"{"tableCPU":[]}"#),
+            Ok(Some(Value::Object(_)))
+        ));
     }
 
     #[test]

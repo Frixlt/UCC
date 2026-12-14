@@ -568,7 +568,7 @@ impl WindowsPowerController {
                     {
                         Ok(v) => Some(v),
                         Err(err) if is_class1_absent_error(&err) => None,
-                        Err(_) => None,
+                        Err(err) => return Err(err),
                     }
                 }
                 None => None,
@@ -744,7 +744,7 @@ impl WindowsPowerController {
             ) {
                 Ok(v) => Some(v),
                 Err(err) if is_class1_absent_error(&err) => None,
-                Err(_) => None,
+                Err(err) => return Err(err),
             };
             let prev_max_c1 = match scheme.read_value_index(
                 source,
@@ -753,7 +753,7 @@ impl WindowsPowerController {
             ) {
                 Ok(v) => Some(v),
                 Err(err) if is_class1_absent_error(&err) => None,
-                Err(_) => None,
+                Err(err) => return Err(err),
             };
             if prev_min == Some(min_percent)
                 && prev_max == Some(max_percent)
@@ -919,60 +919,176 @@ mod win32 {
     use std::ptr;
 
     const ERROR_SUCCESS: u32 = 0;
-
-    #[link(name = "powrprof")]
-    extern "system" {
-        fn PowerGetActiveScheme(
-            user_root_power_key: *const c_void,
-            active_policy_guid: *mut *mut PowerGuid,
-        ) -> u32;
-        fn PowerReadACValueIndex(
-            root_power_key: *const c_void,
-            scheme_guid: *const PowerGuid,
-            sub_group_of_power_settings_guid: *const PowerGuid,
-            power_setting_guid: *const PowerGuid,
-            ac_value_index: *mut u32,
-        ) -> u32;
-        fn PowerReadDCValueIndex(
-            root_power_key: *const c_void,
-            scheme_guid: *const PowerGuid,
-            sub_group_of_power_settings_guid: *const PowerGuid,
-            power_setting_guid: *const PowerGuid,
-            dc_value_index: *mut u32,
-        ) -> u32;
-        fn PowerWriteACValueIndex(
-            root_power_key: *const c_void,
-            scheme_guid: *const PowerGuid,
-            sub_group_of_power_settings_guid: *const PowerGuid,
-            power_setting_guid: *const PowerGuid,
-            ac_value_index: u32,
-        ) -> u32;
-        fn PowerWriteDCValueIndex(
-            root_power_key: *const c_void,
-            scheme_guid: *const PowerGuid,
-            sub_group_of_power_settings_guid: *const PowerGuid,
-            power_setting_guid: *const PowerGuid,
-            dc_value_index: u32,
-        ) -> u32;
-        fn PowerSetActiveScheme(
-            user_root_power_key: *const c_void,
-            scheme_guid: *const PowerGuid,
-        ) -> u32;
-    }
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn GetProcAddress(
+            h_module: *mut c_void,
+            lp_proc_name: *const std::ffi::c_char,
+        ) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    struct LibraryGuard(*mut c_void);
+
+    impl LibraryGuard {
+        fn disarm(mut self) {
+            self.0 = ptr::null_mut();
+        }
+    }
+
+    impl Drop for LibraryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid HMODULE returned by `LoadLibraryExW`.
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    type FnPowerGetActiveScheme =
+        unsafe extern "system" fn(*const c_void, *mut *mut PowerGuid) -> u32;
+    type FnPowerReadValueIndex = unsafe extern "system" fn(
+        *const c_void,
+        *const PowerGuid,
+        *const PowerGuid,
+        *const PowerGuid,
+        *mut u32,
+    ) -> u32;
+    type FnPowerWriteValueIndex = unsafe extern "system" fn(
+        *const c_void,
+        *const PowerGuid,
+        *const PowerGuid,
+        *const PowerGuid,
+        u32,
+    ) -> u32;
+    type FnPowerSetActiveScheme = unsafe extern "system" fn(*const c_void, *const PowerGuid) -> u32;
+
+    /// Lazily loaded `powrprof.dll` power-scheme function table (`W1-14`).
+    ///
+    /// Loaded on demand from `System32` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) so binaries linking
+    /// `Win32PowerTransport` avoid `raw-dylib` import-table failures across GNU/MSVC targets and
+    /// headless SKUs while preventing DLL search-order hijacking.
+    #[derive(Clone, Copy)]
+    struct PowrProfApi {
+        power_get_active_scheme: FnPowerGetActiveScheme,
+        power_read_ac_value_index: FnPowerReadValueIndex,
+        power_read_dc_value_index: FnPowerReadValueIndex,
+        power_write_ac_value_index: FnPowerWriteValueIndex,
+        power_write_dc_value_index: FnPowerWriteValueIndex,
+        power_set_active_scheme: FnPowerSetActiveScheme,
+    }
+
+    impl PowrProfApi {
+        fn load() -> Option<&'static Self> {
+            static API: std::sync::OnceLock<Option<PowrProfApi>> = std::sync::OnceLock::new();
+            API.get_or_init(|| {
+                // UTF-16 "powrprof.dll\0"
+                const POWRPROF_W: [u16; 13] = [
+                    b'p' as u16,
+                    b'o' as u16,
+                    b'w' as u16,
+                    b'r' as u16,
+                    b'p' as u16,
+                    b'r' as u16,
+                    b'o' as u16,
+                    b'f' as u16,
+                    b'.' as u16,
+                    b'd' as u16,
+                    b'l' as u16,
+                    b'l' as u16,
+                    0,
+                ];
+                // SAFETY: `POWRPROF_W` is a valid NUL-terminated UTF-16 string; `LibraryGuard`
+                // frees the module if any symbol lookup fails and disarms on success so the
+                // module remains resident for the lifetime of the static `OnceLock`.
+                let hmod = unsafe {
+                    LoadLibraryExW(
+                        POWRPROF_W.as_ptr(),
+                        ptr::null_mut(),
+                        LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
+                };
+                if hmod.is_null() {
+                    return None;
+                }
+                let guard = LibraryGuard(hmod);
+                let p_get_active =
+                    unsafe { GetProcAddress(hmod, c"PowerGetActiveScheme".as_ptr()) };
+                let p_read_ac = unsafe { GetProcAddress(hmod, c"PowerReadACValueIndex".as_ptr()) };
+                let p_read_dc = unsafe { GetProcAddress(hmod, c"PowerReadDCValueIndex".as_ptr()) };
+                let p_write_ac =
+                    unsafe { GetProcAddress(hmod, c"PowerWriteACValueIndex".as_ptr()) };
+                let p_write_dc =
+                    unsafe { GetProcAddress(hmod, c"PowerWriteDCValueIndex".as_ptr()) };
+                let p_set_active =
+                    unsafe { GetProcAddress(hmod, c"PowerSetActiveScheme".as_ptr()) };
+                if p_get_active.is_null()
+                    || p_read_ac.is_null()
+                    || p_read_dc.is_null()
+                    || p_write_ac.is_null()
+                    || p_write_dc.is_null()
+                    || p_set_active.is_null()
+                {
+                    return None;
+                }
+                // SAFETY: All pointers are non-null exports resolved from `System32\powrprof.dll`
+                // with exact Win32 `extern "system"` signatures.
+                let api = unsafe {
+                    Self {
+                        power_get_active_scheme: std::mem::transmute::<
+                            *const c_void,
+                            FnPowerGetActiveScheme,
+                        >(p_get_active),
+                        power_read_ac_value_index: std::mem::transmute::<
+                            *const c_void,
+                            FnPowerReadValueIndex,
+                        >(p_read_ac),
+                        power_read_dc_value_index: std::mem::transmute::<
+                            *const c_void,
+                            FnPowerReadValueIndex,
+                        >(p_read_dc),
+                        power_write_ac_value_index: std::mem::transmute::<
+                            *const c_void,
+                            FnPowerWriteValueIndex,
+                        >(p_write_ac),
+                        power_write_dc_value_index: std::mem::transmute::<
+                            *const c_void,
+                            FnPowerWriteValueIndex,
+                        >(p_write_dc),
+                        power_set_active_scheme: std::mem::transmute::<
+                            *const c_void,
+                            FnPowerSetActiveScheme,
+                        >(p_set_active),
+                    }
+                };
+                guard.disarm();
+                Some(api)
+            })
+            .as_ref()
+        }
     }
 
     struct ActiveSchemeGuard {
+        api: &'static PowrProfApi,
         ptr: *mut PowerGuid,
     }
 
     impl ActiveSchemeGuard {
         fn query() -> Result<Self, WindowsPowerError> {
+            let api = PowrProfApi::load().ok_or(WindowsPowerError::Unavailable)?;
             let mut scheme_ptr: *mut PowerGuid = ptr::null_mut();
-            let code = unsafe { PowerGetActiveScheme(ptr::null(), &mut scheme_ptr) };
+            let code = unsafe { (api.power_get_active_scheme)(ptr::null(), &mut scheme_ptr) };
             if code != ERROR_SUCCESS {
                 return Err(WindowsPowerError::Win32Error {
                     api: "PowerGetActiveScheme",
@@ -982,7 +1098,10 @@ mod win32 {
             if scheme_ptr.is_null() {
                 return Err(WindowsPowerError::Unavailable);
             }
-            Ok(Self { ptr: scheme_ptr })
+            Ok(Self {
+                api,
+                ptr: scheme_ptr,
+            })
         }
 
         fn as_ptr(&self) -> *const PowerGuid {
@@ -1021,7 +1140,7 @@ mod win32 {
             let mut value: u32 = 0;
             let (api, code) = match source {
                 WindowsPowerSource::Ac => ("PowerReadACValueIndex", unsafe {
-                    PowerReadACValueIndex(
+                    (self.api.power_read_ac_value_index)(
                         ptr::null(),
                         self.as_ptr(),
                         &subgroup,
@@ -1030,7 +1149,7 @@ mod win32 {
                     )
                 }),
                 WindowsPowerSource::Dc => ("PowerReadDCValueIndex", unsafe {
-                    PowerReadDCValueIndex(
+                    (self.api.power_read_dc_value_index)(
                         ptr::null(),
                         self.as_ptr(),
                         &subgroup,
@@ -1054,10 +1173,22 @@ mod win32 {
         ) -> Result<(), WindowsPowerError> {
             let (api, code) = match source {
                 WindowsPowerSource::Ac => ("PowerWriteACValueIndex", unsafe {
-                    PowerWriteACValueIndex(ptr::null(), self.as_ptr(), &subgroup, &setting, value)
+                    (self.api.power_write_ac_value_index)(
+                        ptr::null(),
+                        self.as_ptr(),
+                        &subgroup,
+                        &setting,
+                        value,
+                    )
                 }),
                 WindowsPowerSource::Dc => ("PowerWriteDCValueIndex", unsafe {
-                    PowerWriteDCValueIndex(ptr::null(), self.as_ptr(), &subgroup, &setting, value)
+                    (self.api.power_write_dc_value_index)(
+                        ptr::null(),
+                        self.as_ptr(),
+                        &subgroup,
+                        &setting,
+                        value,
+                    )
                 }),
             };
             if code != ERROR_SUCCESS {
@@ -1067,7 +1198,7 @@ mod win32 {
         }
 
         fn apply_scheme(&self) -> Result<(), WindowsPowerError> {
-            let code = unsafe { PowerSetActiveScheme(ptr::null(), self.as_ptr()) };
+            let code = unsafe { (self.api.power_set_active_scheme)(ptr::null(), self.as_ptr()) };
             if code != ERROR_SUCCESS {
                 return Err(WindowsPowerError::Win32Error {
                     api: "PowerSetActiveScheme",

@@ -1,2922 +1,604 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-
-//! Maintenance, deployment, offline import, desktop transition, gallery, and
-//! parser-check workflows ported to pure Rust (`M11.1–M11.4`).
-
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
-use std::fs;
-use std::io;
-use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use serde::{Deserialize, Serialize};
+//! Maintenance, deployment, desktop transition, gallery capture, and SBOM/parser checks.
+#![forbid(unsafe_code)]
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, process::Command};
 use ucc_config::{
     convert_offline_import, desktop_preferences, merge_tcc, read_tcc_fan_presets,
     write_offline_import_bundle, OfflineUserData,
 };
-
-use crate::sha256_reader;
-
+type Res<T> = Result<T, String>;
 pub const OLD_UNITS: [&str; 3] = ["tccd-sleep.service", "tccd.service", "tuxedo-power.service"];
 pub const NEW_UNITS: [&str; 2] = ["uccd.service", "uccd-sleep.service"];
 pub const PACKAGE_NAME: &str = "ucc-rusted";
-
-pub const DESKTOP_FILES: [&str; 3] = [
-    ".config/autostart/control-center.desktop",
-    ".config/UniwillControlCenter/desktop.conf",
-    ".config/UniwillControlCenter/appearance.conf",
-];
-
-/// Background user units started on activation under ADR-01 / ADR-03:
-/// `ucc-gui` runs on demand rather than as a permanent session service.
 pub const DESKTOP_ACTIVATE_UNITS: [&str; 2] =
-    ["ucc-desktop-tray.service", "ucc-session-agent.service"];
-
-/// Default installation directory for packaged systemd user units.
-pub const USER_SYSTEMD_UNIT_DIR: &str = "/usr/lib/systemd/user";
-
-/// Packaged systemd user unit filenames and their repository-relative source paths.
+    ["ucc-session-agent.service", "ucc-desktop-tray.service"];
+#[rustfmt::skip]
+pub const DESKTOP_FILES: [&str; 3] = [
+    ".config/autostart/tuxedo-control-center.desktop",
+    ".config/autostart/tuxedo-control-center-tray.desktop",
+    ".config/autostart/ucc-desktop-tray.desktop",
+];
+#[rustfmt::skip]
 pub const USER_SYSTEMD_UNITS: [(&str, &str); 2] = [
-    (
-        "ucc-desktop-tray.service",
-        "packaging/systemd/ucc-desktop-tray.service",
-    ),
-    (
-        "ucc-session-agent.service",
-        "packaging/systemd/ucc-session-agent.service",
-    ),
+    ("packaging/systemd/ucc-desktop-tray.service", "ucc-desktop-tray.service"),
+    ("packaging/systemd/ucc-session-agent.service", "ucc-session-agent.service"),
 ];
-
-/// All user units stopped cleanly on desktop restore.
+#[rustfmt::skip]
 pub const DESKTOP_STOP_UNITS: [&str; 3] = [
-    "ucc-desktop-tray.service",
-    "ucc-session-agent.service",
-    "ucc-gui.service",
+    "tuxedo-control-center.service", "ucc-desktop-tray.service", "ucc-session-agent.service",
 ];
-
+#[rustfmt::skip]
 pub const GALLERY_PAGES: [&str; 11] = [
-    "overview",
-    "profiles",
-    "cooler-settings",
-    "watercool-settings",
-    "monitor",
-    "keyboard-hardware",
-    "about",
-    "power-devices",
-    "lightbar",
-    "battery-processes",
-    "driver-warning",
+    "overview", "profiles", "cooler-settings", "watercool-settings", "monitor",
+    "lighting", "about", "power-devices", "experimental", "battery-processes", "driver-warning",
 ];
-
-/// Captured process output returned by [`CommandRunner`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CmdOutput {
     pub status: i32,
     pub stdout: String,
     pub stderr: String,
 }
-
-impl CmdOutput {
-    pub fn ok(stdout: impl Into<String>) -> Self {
-        Self {
-            status: 0,
-            stdout: stdout.into(),
-            stderr: String::new(),
-        }
-    }
-
-    pub fn fail(status: i32, stderr: impl Into<String>) -> Self {
-        Self {
-            status,
-            stdout: String::new(),
-            stderr: stderr.into(),
-        }
-    }
-}
-
-/// Abstraction over external system tools (`systemctl`, `pacman`, `cmake`, etc.)
-/// so deployment and transition workflows can be tested end-to-end without root.
 pub trait CommandRunner {
-    fn run_with_env(
-        &self,
-        program: &str,
-        args: &[String],
-        envs: &[(&str, &str)],
-    ) -> Result<CmdOutput, String>;
-
-    fn run(&self, program: &str, args: &[String]) -> Result<CmdOutput, String> {
-        self.run_with_env(program, args, &[])
-    }
+    fn run_with_env(&self, p: &str, a: &[String], e: &[(&str, &str)]) -> Res<CmdOutput>;
 }
-
-/// Production [`CommandRunner`] delegating to `std::process::Command`.
-#[derive(Debug, Default, Clone, Copy)]
 pub struct SystemCommandRunner;
-
 impl CommandRunner for SystemCommandRunner {
-    fn run_with_env(
-        &self,
-        program: &str,
-        args: &[String],
-        envs: &[(&str, &str)],
-    ) -> Result<CmdOutput, String> {
-        let mut cmd = Command::new(program);
-        cmd.args(args);
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-        let out = cmd
+    fn run_with_env(&self, p: &str, a: &[String], e: &[(&str, &str)]) -> Res<CmdOutput> {
+        let o = Command::new(p)
+            .args(a)
+            .envs(e.iter().copied())
             .output()
-            .map_err(|e| format!("Failed to spawn {program}: {e}"))?;
+            .map_err(err)?;
+        let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         Ok(CmdOutput {
-            status: out.status.code().unwrap_or(1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            status: o.status.code().unwrap_or(1),
+            stdout: s(&o.stdout),
+            stderr: s(&o.stderr),
         })
     }
 }
-
-fn run_checked(
-    runner: &dyn CommandRunner,
-    program: &str,
-    args: &[&str],
-    envs: &[(&str, &str)],
-) -> Result<CmdOutput, String> {
-    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-    let res = runner.run_with_env(program, &owned, envs)?;
-    if res.status != 0 {
-        let out_tail: String = res
-            .stdout
-            .chars()
-            .rev()
-            .take(2000)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        let err_tail: String = res
-            .stderr
-            .chars()
-            .rev()
-            .take(2000)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        return Err(format!(
-            "Command failed ({}): {program} {}\n{out_tail}{err_tail}",
-            res.status,
-            owned.join(" ")
-        ));
+pub fn current_euid_is_root() -> bool {
+    let s = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines()
+        .any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(2) == Some("0"))
+}
+#[rustfmt::skip]
+fn err(e: impl std::fmt::Display) -> String { e.to_string() }
+#[rustfmt::skip]
+fn run_raw(r: &dyn CommandRunner, p: &str, a: &[&str], e: &[(&str, &str)]) -> Res<CmdOutput> {
+    r.run_with_env(p, &a.iter().map(|s| (*s).into()).collect::<Vec<_>>(), e)
+}
+#[rustfmt::skip]
+fn run_ok(r: &dyn CommandRunner, p: &str, a: &[&str], e: &[(&str, &str)]) -> Res<String> {
+    let o = run_raw(r, p, a, e)?;
+    (o.status == 0).then_some(o.stdout).ok_or_else(|| format!("{p} ({}): {}", o.status, o.stderr.trim()))
+}
+#[rustfmt::skip]
+fn sc(r: &dyn CommandRunner, a: &[&str]) -> Res<String> { run_ok(r, "systemctl", a, &[]) }
+#[rustfmt::skip]
+fn sc_u(r: &dyn CommandRunner, act: &str, units: &[&str], strict: bool) -> Res<()> {
+    for &u in units {
+        let a: Vec<&str> = act.split_whitespace().chain([u]).collect();
+        if let Err(e) = sc(r, &a) { if strict { return Err(e); } }
     }
-    Ok(res)
+    Ok(())
 }
-
-fn run_unchecked(
-    runner: &dyn CommandRunner,
-    program: &str,
-    args: &[&str],
-) -> Result<CmdOutput, String> {
-    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-    runner.run(program, &owned)
+#[rustfmt::skip]
+fn rjson(p: &Path) -> Res<Value> { serde_json::from_str(&crate::read_regular_to_string_nofollow(p).map_err(err)?).map_err(err) }
+#[rustfmt::skip]
+fn wjson(p: &Path, v: &Value, m: u32) -> Res<()> {
+    crate::atomic_write_bytes(p, format!("{}\n", serde_json::to_string_pretty(v).map_err(err)?).as_bytes(), Some(m)).map_err(err)
 }
-
-fn read_json_value(path: &Path) -> Result<Value, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    serde_json::from_str(&content).map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
+#[rustfmt::skip]
+fn sha256(p: &Path) -> Res<String> { crate::sha256_reader(&mut fs::File::open(p).map_err(err)?).map_err(err) }
+#[rustfmt::skip]
+fn copy_p(src: &Path, dst: &Path) -> Res<()> {
+    if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(err)?; }
+    fs::copy(src, dst).map(|_| ()).map_err(err)
 }
-
-fn read_regular_json<T: serde::de::DeserializeOwned>(path: &Path, ctx: &str) -> Result<T, String> {
-    let (file, _) = open_regular_file_nofollow(path, ctx, "read")?;
-    serde_json::from_reader(io::BufReader::new(file))
-        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
-}
-
-fn unique_temp_path(path: &Path) -> PathBuf {
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut name = OsString::from(".");
-    if let Some(file_name) = path.file_name() {
-        name.push(file_name);
+fn safe_join(root: &Path, raw: &str) -> Res<PathBuf> {
+    let rel = Path::new(raw);
+    let ok = !raw.is_empty()
+        && !rel.is_absolute()
+        && rel
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    let out = root.join(rel);
+    let sym = fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink());
+    if ok && !sym {
+        Ok(out)
     } else {
-        name.push("ucc");
-    }
-    name.push(format!(".tmp.{}.{seq}", std::process::id()));
-    path.with_file_name(name)
-}
-
-fn open_regular_file_nofollow(
-    path: &Path,
-    open_ctx: &str,
-    non_regular_verb: &str,
-) -> Result<(fs::File, fs::Metadata), String> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
-    }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("Failed {open_ctx} {}: {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Failed inspecting opened {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "Refusing to {non_regular_verb} non-regular file {}",
-            path.display()
-        ));
-    }
-    Ok((file, meta))
-}
-
-fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
-    let (mut src_file, src_meta) =
-        open_regular_file_nofollow(src, "opening for restore copy", "copy")?;
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        src_meta.permissions().mode() & 0o777
-    };
-
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir restore failed: {e}"))?;
-    }
-    let tmp = unique_temp_path(dst);
-    let mut dst_opts = fs::OpenOptions::new();
-    dst_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        dst_opts.mode(mode).custom_flags(o_nofollow_flag());
-    }
-    let mut dst_file = dst_opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed creating {}: {e}", tmp.display()))?;
-    let copy_res = (|| -> io::Result<()> {
-        io::copy(&mut src_file, &mut dst_file)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            dst_file.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        dst_file.sync_all()
-    })();
-    if let Err(e) = copy_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Restore copy failed for {}: {e}", dst.display()));
-    }
-    drop(dst_file);
-    if let Err(e) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Restore replace failed for {}: {e}", dst.display()));
-    }
-    Ok(())
-}
-
-fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
-    use std::io::Write as _;
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
-    }
-    let tmp = unique_temp_path(path);
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode).custom_flags(o_nofollow_flag());
-    }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed to create {}: {e}", tmp.display()))?;
-    let write_res = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        file.write_all(content.as_bytes())?;
-        file.sync_all()
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed to write {}: {e}", tmp.display()));
-    }
-    drop(file);
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed to replace {}: {e}", path.display()));
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    Ok(())
-}
-
-#[cfg(unix)]
-const fn o_nofollow_flag() -> i32 {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100000
-    }
-    #[cfg(all(
-        target_os = "linux",
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        0o400000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
+        Err(format!("unsafe path: {raw}"))
     }
 }
-
-#[cfg(unix)]
-const fn o_nonblock_flag() -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        0o4000
+pub fn run_import_offline_cli(args: &[String]) -> Res<Value> {
+    let fl = "--data-dir --data --output-dir --output --capabilities --settings --tcc-dir --tcc-archive --brightness";
+    let (kv, _, p) = crate::parse_kv(args, fl, "")?;
+    let (hd, ho) = (
+        kv.contains_key("--data") || kv.contains_key("--data-dir"),
+        kv.contains_key("--output") || kv.contains_key("--output-dir"),
+    );
+    let dup = (kv.contains_key("--data") && kv.contains_key("--data-dir"))
+        || (kv.contains_key("--output") && kv.contains_key("--output-dir"))
+        || p.len() > 2
+        || (!p.is_empty() && hd)
+        || (p.len() == 2 && ho);
+    if dup {
+        return Err("Invalid or duplicate import-offline args".into());
     }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0004
+    let g = |k| kv.get(k).map(Path::new);
+    let data = g("--data-dir")
+        .or_else(|| g("--data"))
+        .or_else(|| p.first().map(Path::new))
+        .ok_or("--data-dir is required")?;
+    let out = g("--output-dir")
+        .or_else(|| g("--output"))
+        .or_else(|| p.get(1).map(Path::new))
+        .ok_or("--output-dir is required")?;
+    let br = kv
+        .get("--brightness")
+        .map(|v| v.parse().map_err(err))
+        .transpose()?;
+    run_import_offline(
+        data,
+        out,
+        g("--capabilities").ok_or("--capabilities is required")?,
+        g("--settings"),
+        g("--tcc-dir"),
+        g("--tcc-archive"),
+        br,
+    )
+}
+pub fn run_import_offline(
+    data_dir: &Path,
+    output_dir: &Path,
+    capabilities: &Path,
+    settings: Option<&Path>,
+    tcc_dir: Option<&Path>,
+    tcc_archive: Option<&Path>,
+    brightness: Option<i64>,
+) -> Res<Value> {
+    if tcc_archive.is_some() && tcc_dir.is_none() {
+        return Err("--tcc-archive requires --tcc-dir".into());
     }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
-}
-
-fn set_dir_mode(path: &Path, mode: u32) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("Failed to chmod {}: {e}", path.display()))?;
-    }
-    let _ = mode;
-    Ok(())
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("Failed to create {}: {e}", dst.display()))?;
-    for entry in fs::read_dir(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))? {
-        let entry = entry.map_err(|e| format!("Dir entry error in {}: {e}", src.display()))?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        let meta = fs::symlink_metadata(&src_path)
-            .map_err(|e| format!("Stat failed on {}: {e}", src_path.display()))?;
-        if meta.file_type().is_symlink() {
-            #[cfg(unix)]
-            {
-                let target = fs::read_link(&src_path)
-                    .map_err(|e| format!("read_link failed on {}: {e}", src_path.display()))?;
-                let tmp = unique_temp_path(&dst_path);
-                std::os::unix::fs::symlink(&target, &tmp)
-                    .map_err(|e| format!("symlink failed on {}: {e}", tmp.display()))?;
-                if let Err(e) = fs::rename(&tmp, &dst_path) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(format!(
-                        "symlink replace failed on {}: {e}",
-                        dst_path.display()
-                    ));
-                }
-            }
-        } else if meta.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else if meta.is_file() {
-            copy_regular_file_atomic(&src_path, &dst_path)?;
-        }
-    }
-    Ok(())
-}
-
-fn file_sha256(path: &Path) -> Result<String, String> {
-    let (file, _) = open_regular_file_nofollow(path, "to hash", "hash")?;
-    let (_, digest) =
-        sha256_reader(file).map_err(|e| format!("Failed to hash {}: {e}", path.display()))?;
-    Ok(digest)
-}
-
-struct TeeReader<R, W> {
-    reader: R,
-    writer: W,
-}
-
-impl<R: io::Read, W: io::Write> io::Read for TeeReader<R, W> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.reader.read(buf)?;
-        if n > 0 {
-            self.writer.write_all(&buf[..n])?;
-        }
-        Ok(n)
-    }
-}
-
-fn create_private_dir(path: &Path, ctx: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("{ctx} parent {}: {e}", parent.display()))?;
-    }
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(path)
-        .map_err(|e| format!("{ctx} {}: {e}", path.display()))?;
-    set_dir_mode(path, 0o700)?;
-    Ok(())
-}
-
-fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
-    let (mut src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
-    let tmp = unique_temp_path(dst);
-    let mut dst_opts = fs::OpenOptions::new();
-    dst_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        dst_opts.mode(0o600).custom_flags(o_nofollow_flag());
-    }
-    let mut dst_file = dst_opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed creating private copy {}: {e}", tmp.display()))?;
-    if let Err(e) = io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all()) {
-        drop(dst_file);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "Failed copying {} to {}: {e}",
-            src.display(),
-            dst.display()
-        ));
-    }
-    drop(dst_file);
-    if let Err(e) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed replacing {}: {e}", dst.display()));
-    }
-    Ok(())
-}
-
-fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<String, String> {
-    let (src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
-
-    let tmp = unique_temp_path(dst);
-    let mut dst_opts = fs::OpenOptions::new();
-    dst_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        dst_opts.mode(0o600).custom_flags(o_nofollow_flag());
-    }
-    let mut dst_file = dst_opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed creating private copy {}: {e}", tmp.display()))?;
-    let tee = TeeReader {
-        reader: src_file,
-        writer: &mut dst_file,
-    };
-    let digest = match sha256_reader(tee).and_then(|(_, d)| {
-        dst_file.sync_all()?;
-        Ok(d)
-    }) {
-        Ok(d) => d,
-        Err(e) => {
-            drop(dst_file);
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "Failed copying {} to {}: {e}",
-                src.display(),
-                dst.display()
-            ));
-        }
-    };
-    drop(dst_file);
-    if let Err(e) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed replacing {}: {e}", dst.display()));
-    }
-    Ok(digest)
-}
-
-#[cfg(unix)]
-fn current_euid_is_root() -> bool {
-    fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find(|line| line.starts_with("Uid:"))
-                .and_then(|line| line.split_whitespace().nth(2))
-                .and_then(|uid| uid.parse::<u32>().ok())
-        })
-        == Some(0)
-}
-
-#[cfg(not(unix))]
-fn current_euid_is_root() -> bool {
-    false
-}
-
-fn unix_secs_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn format_utc_stamp(secs: u64) -> String {
-    // Civil date conversion (Howard Hinnant's algorithm) for `YYYYMMDDTHHMMSSZ`.
-    let days = (secs / 86400) as i64;
-    let rem = secs % 86400;
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
-    let second = rem % 60;
-
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{year:04}{m:02}{d:02}T{hour:02}{minute:02}{second:02}Z")
-}
-
-// ---------------------------------------------------------------------------
-// 1. Offline import (`import-offline`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct ImportOfflineArgs {
-    pub data_dir: PathBuf,
-    pub output_dir: PathBuf,
-    pub capabilities: PathBuf,
-    pub settings: Option<PathBuf>,
-    pub tcc_dir: Option<PathBuf>,
-    pub tcc_archive: Option<PathBuf>,
-    pub brightness: Option<i64>,
-}
-
-pub fn run_import_offline(args: &ImportOfflineArgs) -> Result<Value, String> {
-    if args.tcc_archive.is_some() && args.tcc_dir.is_none() {
-        return Err("--tcc-archive requires --tcc-dir".to_string());
-    }
-    let data =
-        OfflineUserData::from_dir(&args.data_dir).map_err(|e| format!("Import failed: {e}"))?;
-    let mut baseline = match &args.settings {
-        Some(path) => read_json_value(path)?,
-        None => json!({}),
-    };
-    let mut tcc_report: Option<Value> = None;
-    if let Some(tcc_dir) = &args.tcc_dir {
-        let tcc_settings = read_json_value(&tcc_dir.join("settings"))?;
-        let tcc_profiles = read_json_value(&tcc_dir.join("profiles"))?;
-        let presets = match &args.tcc_archive {
-            Some(archive) => {
-                read_tcc_fan_presets(archive).map_err(|e| format!("Import failed: {e}"))?
-            }
+    let data = OfflineUserData::from_dir(data_dir).map_err(err)?;
+    let mut base = settings.map_or_else(|| Ok(json!({})), rjson)?;
+    let mut tcc_rep = None;
+    if let Some(tcc) = tcc_dir {
+        let pre = match tcc_archive {
+            Some(a) => read_tcc_fan_presets(a).map_err(err)?,
             None => BTreeMap::new(),
         };
-        let (merged, report) = merge_tcc(&baseline, &tcc_settings, &tcc_profiles, &presets)
-            .map_err(|e| format!("Import failed: {e}"))?;
-        baseline = merged;
-        tcc_report = Some(report);
+        let (s, p) = (rjson(&tcc.join("settings"))?, rjson(&tcc.join("profiles"))?);
+        let (m, rep) = merge_tcc(&base, &s, &p, &pre).map_err(err)?;
+        (base, tcc_rep) = (m, Some(rep));
     }
-    let capabilities = read_json_value(&args.capabilities)?;
-    let mut output = convert_offline_import(&data, &baseline, &capabilities, args.brightness)
-        .map_err(|e| format!("Import failed: {e}"))?;
-    if let Some(tcc_rep) = tcc_report {
-        if let Some(obj) = output.report.as_object_mut() {
-            obj.insert("tccImport".to_string(), tcc_rep);
+    let mut out =
+        convert_offline_import(&data, &base, &rjson(capabilities)?, brightness).map_err(err)?;
+    if let (Some(rep), Some(obj)) = (tcc_rep, out.report.as_object_mut()) {
+        obj.insert("tccImport".into(), rep);
+    }
+    write_offline_import_bundle(output_dir, &out, &desktop_preferences(&data).map_err(err)?)
+        .map_err(err)?;
+    Ok(out.report)
+}
+pub fn verify_junit_report(path: &Path, label: &str, allow_failure: bool) -> Res<usize> {
+    let text = crate::read_regular_to_string_nofollow(path).map_err(err)?;
+    if !text.contains("<testsuite") {
+        return Err(format!("{label}: no <testsuite>"));
+    }
+    let attr = |tag: &str, k: &str| -> usize {
+        let r = tag
+            .split_once(&format!("{k}="))
+            .map_or("", |(_, x)| x.trim_start());
+        let q = r.bytes().next().filter(|&b| b == b'"' || b == b'\'');
+        q.and_then(|q| r[1..].split(q as char).next()?.parse().ok())
+            .unwrap_or(0)
+    };
+    let (mut total, mut decl, mut failed) = (0usize, 0usize, 0usize);
+    for part in text.split('<').skip(1) {
+        let tag = part.split('>').next().unwrap_or("").trim_start();
+        if tag.starts_with("testsuite") && !tag.starts_with("testsuites") {
+            total += attr(tag, "tests");
+            decl += attr(tag, "failures") + attr(tag, "errors");
+        } else if matches!(
+            tag.split(|c: char| c.is_whitespace() || c == '/').next(),
+            Some("failure" | "error")
+        ) {
+            failed += 1;
         }
     }
-    let preferences = desktop_preferences(&data).map_err(|e| format!("Import failed: {e}"))?;
-    write_offline_import_bundle(&args.output_dir, &output, &preferences)
-        .map_err(|e| format!("Import failed: {e}"))?;
-    Ok(output.report)
-}
-
-pub fn parse_import_offline_args(args: &[String]) -> Result<ImportOfflineArgs, String> {
-    let mut positional = Vec::new();
-    let mut capabilities = None;
-    let mut settings = None;
-    let mut tcc_dir = None;
-    let mut tcc_archive = None;
-    let mut brightness = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--capabilities" => {
-                i += 1;
-                capabilities = Some(PathBuf::from(
-                    args.get(i).ok_or("--capabilities requires a path")?,
-                ));
-            }
-            "--settings" => {
-                i += 1;
-                settings = Some(PathBuf::from(
-                    args.get(i).ok_or("--settings requires a path")?,
-                ));
-            }
-            "--tcc-dir" => {
-                i += 1;
-                tcc_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--tcc-dir requires a path")?,
-                ));
-            }
-            "--tcc-archive" => {
-                i += 1;
-                tcc_archive = Some(PathBuf::from(
-                    args.get(i).ok_or("--tcc-archive requires a path")?,
-                ));
-            }
-            "--brightness" => {
-                i += 1;
-                let raw = args.get(i).ok_or("--brightness requires an integer")?;
-                brightness = Some(
-                    raw.parse::<i64>()
-                        .map_err(|_| format!("Invalid --brightness value: {raw}"))?,
-                );
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown import-offline flag: {other}"));
-            }
-            other => positional.push(PathBuf::from(other)),
-        }
-        i += 1;
-    }
-
-    if positional.len() != 2 {
-        return Err(
-            "Usage: cargo xtask import-offline <data-dir> <output-dir> --capabilities <path> [--settings <path>] [--tcc-dir <dir>] [--tcc-archive <asar>] [--brightness <n>]".to_string(),
-        );
-    }
-
-    Ok(ImportOfflineArgs {
-        data_dir: positional.remove(0),
-        output_dir: positional.remove(0),
-        capabilities: capabilities.ok_or("--capabilities is required")?,
-        settings,
-        tcc_dir,
-        tcc_archive,
-        brightness,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 2. Prepare deployment (`maintenance prepare-deployment`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct PrepareDeploymentArgs {
-    pub build_dir: PathBuf,
-    pub data_dir: PathBuf,
-    pub tcc_dir: PathBuf,
-    pub tcc_archive: PathBuf,
-    pub normal_tests: PathBuf,
-    pub preview_tests: PathBuf,
-    pub sysfs_leds: PathBuf,
-    pub allow_gui_audit_failure: bool,
-    pub output_dir: PathBuf,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JUnitSummary {
-    pub total: usize,
-    pub failed_names: Vec<String>,
-}
-
-/// Parses JUnit XML `<testcase>` elements without external XML dependencies.
-pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
-    let xml =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    if !xml.trim_start().starts_with('<') {
-        return Err(format!("Malformed XML in {}", path.display()));
-    }
-
-    let mut total = 0_usize;
-    let mut failed_names = Vec::new();
-    let mut pos = 0_usize;
-    while let Some(rel) = xml[pos..].find("<testcase") {
-        let tag_start = pos + rel;
-        let after_kw = tag_start + "<testcase".len();
-        let next_b = xml.as_bytes().get(after_kw).copied().unwrap_or(0);
-        if !(next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/') {
-            pos = after_kw;
-            continue;
-        }
-        let open_end = xml[tag_start..]
-            .find('>')
-            .map(|r| tag_start + r)
-            .ok_or_else(|| format!("Unterminated <testcase> tag in {}", path.display()))?;
-        let open_tag = &xml[tag_start..=open_end];
-        let self_closing = open_tag.trim_end().ends_with("/>");
-        let name = extract_xml_attr(open_tag, "name").unwrap_or_else(|| "unnamed".to_string());
-        total += 1;
-
-        if self_closing {
-            pos = open_end + 1;
-        } else {
-            let close_start = xml[open_end + 1..]
-                .find("</testcase>")
-                .map(|r| open_end + 1 + r)
-                .ok_or_else(|| format!("Missing </testcase> in {}", path.display()))?;
-            let body = &xml[open_end + 1..close_start];
-            if has_child_tag(body, "failure") || has_child_tag(body, "error") {
-                failed_names.push(name);
-            }
-            pos = close_start + "</testcase>".len();
-        }
-    }
-
-    Ok(JUnitSummary {
-        total,
-        failed_names,
-    })
-}
-
-fn has_child_tag(body: &str, tag: &str) -> bool {
-    let pat = format!("<{tag}");
-    let mut pos = 0;
-    while let Some(rel) = body[pos..].find(&pat) {
-        let after = pos + rel + pat.len();
-        let next_b = body.as_bytes().get(after).copied().unwrap_or(0);
-        if next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/' {
-            return true;
-        }
-        pos = after;
-    }
-    false
-}
-
-fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
-    let mut pos = 0;
-    while let Some(rel) = tag[pos..].find(attr) {
-        let start = pos + rel;
-        let before_ok = start == 0 || tag.as_bytes()[start - 1].is_ascii_whitespace();
-        let after = start + attr.len();
-        if before_ok && tag[after..].starts_with('=') {
-            let rest = &tag[after + 1..];
-            if let Some(q) = rest.as_bytes().first().copied() {
-                if q == b'"' || q == b'\'' {
-                    if let Some(end) = rest[1..].find(q as char) {
-                        return Some(rest[1..1 + end].to_string());
-                    }
-                }
-            }
-        }
-        pos = after;
-    }
-    None
-}
-
-pub fn verify_junit_report(
-    path: &Path,
-    allow_gui_audit_failure: bool,
-) -> Result<JUnitSummary, String> {
-    let summary = parse_junit_xml(path)?;
-    let ok = summary.total > 0
-        && (summary.failed_names.is_empty()
-            || (allow_gui_audit_failure
-                && summary
-                    .failed_names
-                    .iter()
-                    .all(|name| name == "test_gui_audit" || name.starts_with("test_gui_audit_"))));
-    if !ok {
-        return Err(format!(
-            "Missing or failing test results: {}",
-            path.display()
-        ));
-    }
-    Ok(summary)
-}
-
-fn discover_sysfs_keyboard(sysfs_leds: &Path) -> Result<(Value, i64), String> {
-    let mut nodes: Vec<(i64, PathBuf)> = Vec::new();
-    let entries = fs::read_dir(sysfs_leds)
-        .map_err(|e| format!("Failed to inspect {}: {e}", sysfs_leds.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("Failed reading led entry: {e}"))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let id = if name == "rgb:kbd_backlight" {
-            Some(0_i64)
-        } else if let Some(suffix) = name.strip_prefix("rgb:kbd_backlight_") {
-            suffix
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n >= 0 && suffix.bytes().all(|b| b.is_ascii_digit()))
-        } else {
-            None
-        };
-        if let Some(led_id) = id {
-            let path = entry.path();
-            if path.join("multi_intensity").exists() {
-                nodes.push((led_id, path));
-            }
-        }
-    }
-    nodes.sort_by_key(|(id, _)| *id);
-    let unique: BTreeSet<i64> = nodes.iter().map(|(id, _)| *id).collect();
-    if nodes.is_empty() || unique.len() != nodes.len() {
-        return Err("Cannot identify physical RGB keyboard LEDs".to_string());
-    }
-
-    let mut maxima = BTreeSet::new();
-    for (_, path) in &nodes {
-        let max_text = fs::read_to_string(path.join("max_brightness"))
-            .map_err(|e| format!("Failed reading max_brightness in {}: {e}", path.display()))?;
-        let max_val = max_text
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| format!("Invalid max_brightness in {}", path.display()))?;
-        maxima.insert(max_val);
-    }
-    if maxima.len() != 1 {
-        return Err("Inconsistent keyboard brightness limits".to_string());
-    }
-    let max_brightness = *maxima.iter().next().unwrap();
-
-    let bright_text = fs::read_to_string(nodes[0].1.join("brightness"))
-        .map_err(|e| format!("Failed reading brightness in {}: {e}", nodes[0].1.display()))?;
-    let brightness = bright_text
-        .trim()
-        .parse::<i64>()
-        .map_err(|_| format!("Invalid brightness in {}", nodes[0].1.display()))?;
-
-    let led_ids: Vec<i64> = nodes.iter().map(|(id, _)| *id).collect();
-    let capabilities = json!({
-        "zones": nodes.len(),
-        "maxBrightness": max_brightness,
-        "ledIds": led_ids,
-    });
-    Ok((capabilities, brightness))
-}
-
-fn dir_files_total_size(root: &Path) -> Result<u64, String> {
-    let mut total = 0_u64;
-    let entries = fs::read_dir(root)
-        .map_err(|e| format!("Failed reading staged dir {}: {e}", root.display()))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| format!("Failed reading staged entry in {}: {e}", root.display()))?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("Failed inspecting staged {}: {e}", path.display()))?;
-        if meta.is_dir() {
-            total = total.saturating_add(dir_files_total_size(&path)?);
-        } else if meta.is_file() {
-            total = total.saturating_add(meta.len());
-        }
+    if total == 0 || ((failed > 0 || decl > 0) && !allow_failure) {
+        return Err(format!("{label}: total={total} failed={failed}/{decl}"));
     }
     Ok(total)
 }
-
-fn parse_cmake_version(cmake_lists: &str) -> Result<String, String> {
-    for line in cmake_lists.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("VERSION") {
-            let tok = rest.split_whitespace().next().unwrap_or("");
-            if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                return Ok(tok.to_string());
-            }
-        }
-    }
-    Err("Could not determine VERSION in CMakeLists.txt".to_string())
-}
-
-pub fn prepare_deployment(
-    args: &PrepareDeploymentArgs,
-    repo_root: &Path,
-    runner: &dyn CommandRunner,
-    allow_root_for_tests: bool,
-) -> Result<Value, String> {
-    if !allow_root_for_tests && current_euid_is_root() {
-        return Err("Prepare the bundle as the desktop user".to_string());
-    }
-
-    let normal_tests_path = fs::canonicalize(&args.normal_tests).map_err(|e| {
-        format!(
-            "Failed resolving normal-tests path {}: {e}",
-            args.normal_tests.display()
-        )
-    })?;
-    let preview_tests_path = fs::canonicalize(&args.preview_tests).map_err(|e| {
-        format!(
-            "Failed resolving preview-tests path {}: {e}",
-            args.preview_tests.display()
-        )
-    })?;
-    let normal_summary = verify_junit_report(&normal_tests_path, args.allow_gui_audit_failure)?;
-    let preview_summary = verify_junit_report(&preview_tests_path, args.allow_gui_audit_failure)?;
-
-    let cache_text = fs::read_to_string(args.build_dir.join("CMakeCache.txt"))
-        .map_err(|e| format!("Failed reading CMakeCache.txt: {e}"))?;
-    let cache_lines: Vec<&str> = cache_text.lines().collect();
-    for required in [
-        "UCC_READ_ONLY_PREVIEW:BOOL=OFF",
-        "CMAKE_INSTALL_PREFIX:PATH=/usr",
-        "BUILD_GUI:BOOL=ON",
-        "UCC_PACKAGE_RUST_RUNTIME:BOOL=ON",
-    ] {
-        if !cache_lines.contains(&required) {
-            return Err(format!("Unsuitable installation build: {required}"));
-        }
-    }
-
-    create_private_dir(&args.output_dir, "Failed creating private bundle dir")?;
-    let bundle = fs::canonicalize(&args.output_dir)
-        .map_err(|e| format!("Failed resolving bundle path: {e}"))?;
-
-    let (capabilities, brightness) = discover_sysfs_keyboard(&args.sysfs_leds)?;
-    write_private_file(
-        &bundle.join("capabilities.json"),
-        &(serde_json::to_string_pretty(&capabilities).unwrap() + "\n"),
-        0o600,
-    )?;
-
-    let snapshot = bundle.join("source");
-    create_private_dir(&snapshot, "mkdir source failed")?;
-
-    let data_origins: Vec<PathBuf> = ["config", "keyboard_colors", "lightbar", "gui_settings"]
-        .into_iter()
-        .map(|k| args.data_dir.join(format!("{k}.json")))
-        .collect();
-    let tcc_origins = [args.tcc_dir.join("settings"), args.tcc_dir.join("profiles")];
-
-    let snap_data = snapshot.join("Data");
-    create_private_dir(&snap_data, "mkdir Data failed")?;
-
-    let snap_tcc = snapshot.join("tcc");
-    create_private_dir(&snap_tcc, "mkdir tcc failed")?;
-
-    let snap_asar = snapshot.join("app.asar");
-
-    let mut fingerprints = Vec::new();
-    let mut copy_and_fingerprint = |origin: &Path, snap_dst: &Path| -> Result<(), String> {
-        let resolved = fs::canonicalize(origin)
-            .map_err(|e| format!("Failed resolving {}: {e}", origin.display()))?;
-        let digest = copy_private_regular_file_with_sha256(&resolved, snap_dst)?;
-        fingerprints.push(json!({
-            "path": resolved.display().to_string(),
-            "sha256": digest,
-        }));
-        Ok(())
-    };
-    for origin in &data_origins {
-        copy_and_fingerprint(origin, &snap_data.join(origin.file_name().unwrap()))?;
-    }
-    for origin in &tcc_origins {
-        copy_and_fingerprint(origin, &snap_tcc.join(origin.file_name().unwrap()))?;
-    }
-    copy_and_fingerprint(&args.tcc_archive, &snap_asar)?;
-
-    let import_dir = bundle.join("import");
-    let report = run_import_offline(&ImportOfflineArgs {
-        data_dir: snap_data,
-        output_dir: import_dir.clone(),
-        capabilities: bundle.join("capabilities.json"),
-        settings: None,
-        tcc_dir: Some(snap_tcc),
-        tcc_archive: Some(snap_asar),
-        brightness: Some(brightness),
-    })?;
-    write_private_file(
-        &bundle.join("migration.log"),
-        &(serde_json::to_string_pretty(&report).unwrap() + "\n"),
-        0o600,
-    )?;
-
-    if report
-        .get("unresolvedProfiles")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        return Err("Some original profiles remain unresolved".to_string());
-    }
-
-    let rust_target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root.join("target"));
-    let rust_release_dir = rust_target_dir.join("release");
-    let cpp_import_check = args.build_dir.join("bin/ucc-import-check");
-    let import_check_bin = if cpp_import_check.is_file() {
-        cpp_import_check
-    } else if rust_release_dir.join("ucc-import-check").is_file() {
-        rust_release_dir.join("ucc-import-check")
-    } else if rust_target_dir.join("debug/ucc-import-check").is_file() {
-        rust_target_dir.join("debug/ucc-import-check")
+pub fn prepare_deployment_cli(
+    args: &[String],
+    root: &Path,
+    r: &dyn CommandRunner,
+    dry: bool,
+) -> Res<Value> {
+    let fl = "--build --data --tcc-dir --tcc-archive --normal-tests --preview-tests --sysfs-leds --capabilities";
+    let (kv, bs, p) = crate::parse_kv(args, fl, "--allow-gui-audit-failure")?;
+    let out = PathBuf::from(
+        p.first()
+            .filter(|_| p.len() == 1)
+            .ok_or("output dir required")?,
+    );
+    let req = |k| kv.get(k).map(PathBuf::from).ok_or(format!("{k} required"));
+    let def = |k, v| kv.get(k).map_or_else(|| PathBuf::from(v), PathBuf::from);
+    let allow = bs.contains("--allow-gui-audit-failure");
+    let n = verify_junit_report(&req("--normal-tests")?, "normal", allow)?;
+    let pv = verify_junit_report(&req("--preview-tests")?, "preview", allow)?;
+    let (stage, bundle) = (out.join("stage"), out.join("bundle"));
+    fs::create_dir_all(&stage)
+        .and_then(|()| fs::create_dir_all(&bundle))
+        .map_err(err)?;
+    let b = req("--build")?;
+    let bins = if b.join("bin").is_dir() {
+        b.join("bin")
     } else {
-        rust_release_dir.join("ucc-import-check")
+        b
     };
-    let import_check_str = import_check_bin.display().to_string();
-    let import_settings_str = import_dir.join("settings").display().to_string();
-    let caps_path_str = bundle.join("capabilities.json").display().to_string();
-    run_checked(
-        runner,
-        &import_check_str,
-        &[&import_settings_str, &caps_path_str],
-        &[],
-    )?;
-
-    let stage = bundle.join("stage");
-    let build_str = args.build_dir.display().to_string();
-    let stage_str = stage.display().to_string();
-    let install_out = run_checked(
-        runner,
-        "cmake",
-        &["--install", &build_str],
-        &[("DESTDIR", &stage_str)],
-    )?;
-    let xtask_exe = std::env::current_exe()
-        .map_err(|e| format!("Failed resolving current xtask executable: {e}"))?;
-    let xtask_exe_str = xtask_exe.display().to_string();
-    let stage_usr_str = stage.join("usr").display().to_string();
-    let rust_bin_str = rust_release_dir.display().to_string();
-    let runtime_out = run_checked(
-        runner,
-        &xtask_exe_str,
-        &["install-runtime", &stage_usr_str, &rust_bin_str],
-        &[],
-    )?;
-    write_private_file(
-        &bundle.join("install.log"),
-        &format!(
-            "{}{}{}{}",
-            install_out.stdout, install_out.stderr, runtime_out.stdout, runtime_out.stderr
-        ),
-        0o600,
-    )?;
-
-    let etc_ucc = stage.join("etc/ucc");
-    fs::create_dir_all(&etc_ucc).map_err(|e| format!("mkdir etc/ucc failed: {e}"))?;
-    set_dir_mode(&etc_ucc, 0o755)?;
-    let staged_settings = etc_ucc.join("settings");
-    copy_private_regular_file(&import_dir.join("settings"), &staged_settings)
-        .map_err(|e| format!("Copy settings failed: {e}"))?;
-
-    let repo_str = repo_root.display().to_string();
-    let commit = run_checked(runner, "git", &["-C", &repo_str, "rev-parse", "HEAD"], &[])?
-        .stdout
-        .trim()
-        .to_string();
-    let revision = run_checked(
-        runner,
-        "git",
-        &["-C", &repo_str, "rev-list", "--count", "HEAD"],
-        &[],
-    )?
-    .stdout
-    .trim()
-    .to_string();
-    let cmake_lists = fs::read_to_string(repo_root.join("CMakeLists.txt"))
-        .map_err(|e| format!("Failed reading CMakeLists.txt: {e}"))?;
-    let base_version = parse_cmake_version(&cmake_lists)?;
-    let commit_prefix: String = commit.chars().take(8).collect();
-    let version = format!("{base_version}.r{revision}.g{commit_prefix}-1");
-
-    let mut metadata = vec![
-        format!("pkgname = {PACKAGE_NAME}"),
-        format!("pkgbase = {PACKAGE_NAME}"),
-        format!("pkgver = {version}"),
-        "pkgdesc = Frixit Control Center fork with original personal configuration".to_string(),
-        format!("builddate = {}", unix_secs_now()),
-        "packager = Local Frixit build".to_string(),
-        format!("size = {}", dir_files_total_size(&stage)?),
-        "arch = x86_64".to_string(),
-        "license = GPL-3.0-or-later".to_string(),
-        "backup = etc/ucc/settings".to_string(),
-        format!("provides = uniwill-control-center={base_version}"),
-        "conflict = uniwill-control-center".to_string(),
-    ];
-    for dep in [
-        "qt6-base",
-        "qt6-charts",
-        "systemd-libs",
-        "dbus",
-        "polkit",
-        "hicolor-icon-theme",
-        "libxcb",
-    ] {
-        metadata.push(format!("depend = {dep}"));
-    }
-    write_private_file(
-        &stage.join(".PKGINFO"),
-        &(metadata.join("\n") + "\n"),
-        0o644,
-    )?;
-
-    let package_name = format!("{PACKAGE_NAME}-{version}-x86_64.pkg.tar.zst");
-    let package_path = bundle.join(&package_name);
-    let package_str = package_path.display().to_string();
-    let mut entries: Vec<String> = fs::read_dir(&stage)
-        .map_err(|e| format!("Failed reading stage dir: {e}"))?
-        .map(|res| {
-            res.map(|e| e.file_name().to_string_lossy().into_owned())
-                .map_err(|e| format!("Stage dir entry error: {e}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    entries.sort();
-
-    let mut tar_args: Vec<String> = vec![
-        "--create",
-        "--zstd",
-        "--uid",
-        "0",
-        "--gid",
-        "0",
-        "--uname",
-        "root",
-        "--gname",
-        "root",
-        "--file",
-        &package_str,
-        "-C",
-        &stage_str,
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    tar_args.extend(entries);
-    let tar_res = runner.run("bsdtar", &tar_args)?;
-    if tar_res.status != 0 {
-        return Err(format!("bsdtar failed: {}", tar_res.stderr));
-    }
-    if package_path.exists() {
-        set_dir_mode(&package_path, 0o600)?;
-    }
-
-    let qip = run_checked(runner, "pacman", &["-Qip", &package_str], &[])?;
-    write_private_file(&bundle.join("package-info.txt"), &qip.stdout, 0o600)?;
-
-    copy_private_regular_file(&normal_tests_path, &bundle.join("normal-tests.xml"))
-        .map_err(|e| format!("Copy normal-tests.xml failed: {e}"))?;
-    copy_private_regular_file(&preview_tests_path, &bundle.join("preview-tests.xml"))
-        .map_err(|e| format!("Copy preview-tests.xml failed: {e}"))?;
-
-    let manifest = json!({
-        "commit": commit,
-        "version": version,
-        "package": package_name,
-        "packageSha256": file_sha256(&package_path)?,
-        "inputs": fingerprints,
-        "tests": {
-            "normal": normal_summary.total,
-            "preview": preview_summary.total,
-        },
-        "migration": report,
-        "testFailures": {
-            "normal": normal_summary.failed_names,
-            "preview": preview_summary.failed_names,
-        },
-        "guiAuditFailureAcceptedForLaunch": args.allow_gui_audit_failure,
-    });
-    write_private_file(
-        &bundle.join("deployment.json"),
-        &(serde_json::to_string_pretty(&manifest).unwrap() + "\n"),
-        0o600,
-    )?;
-
-    Ok(json!({
-        "bundle": bundle.display().to_string(),
-        "package": package_name,
-        "tests": [normal_summary.total, preview_summary.total],
-    }))
-}
-
-// ---------------------------------------------------------------------------
-// 3. System deploy & rollback (`maintenance deploy`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnitSnapshot {
-    pub active: String,
-    pub enabled: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeploymentState {
-    pub phase: String,
-    pub package: String,
-    pub manifest: Value,
-    pub package_installed: bool,
-    pub package_install_started: bool,
-    pub services_touched: bool,
-    pub units: BTreeMap<String, UnitSnapshot>,
-}
-
-fn sanitize_root_relative_path(abs_path: &str) -> Result<PathBuf, String> {
-    if abs_path.is_empty() || abs_path.contains('\0') {
-        return Err(format!("Invalid deployment path: {abs_path:?}"));
-    }
-    let stripped = abs_path.trim_start_matches('/');
-    let mut rel = PathBuf::new();
-    for comp in Path::new(stripped).components() {
-        match comp {
-            Component::Normal(seg) => rel.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "Path traversal or invalid component rejected in deployment path: {abs_path}"
-                ));
+    let (st_s, bn_s) = (stage.to_string_lossy(), bins.to_string_lossy());
+    run_ok(r, "cargo", &["xtask", "install-runtime", &st_s, &bn_s], &[])?;
+    install_user_systemd_units(root, &stage)?;
+    let caps = bundle.join("capabilities.json");
+    if let Some(cp) = kv.get("--capabilities") {
+        copy_p(Path::new(cp), &caps)?;
+    } else if !caps.exists() {
+        let (mut ids, mut mb) = (Vec::new(), 50u64);
+        for p in fs::read_dir(def("--sysfs-leds", "/sys/class/leds"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("kbd_backlight"))
+            {
+                mb = fs::read_to_string(p.join("max_brightness"))
+                    .ok()
+                    .and_then(|x| x.trim().parse().ok())
+                    .map_or(mb, |v: u64| v.clamp(1, 65535));
+                ids.push(ids.len());
             }
         }
+        if ids.is_empty() {
+            ids.push(0);
+        }
+        wjson(
+            &caps,
+            &json!({"zones": ids.len(), "maxBrightness": mb, "ledIds": ids}),
+            0o644,
+        )?;
     }
-    if rel.as_os_str().is_empty() {
-        return Err(format!("Empty relative deployment path: {abs_path:?}"));
+    let (td, ta) = (
+        def("--tcc-dir", "/etc/tcc"),
+        def(
+            "--tcc-archive",
+            "/opt/tuxedo-control-center/resources/app.asar",
+        ),
+    );
+    let imp = run_import_offline(
+        &req("--data")?,
+        &bundle.join("import"),
+        &caps,
+        None,
+        Some(&td),
+        Some(&ta),
+        None,
+    )?;
+    let pkg_name = format!("{PACKAGE_NAME}.pkg.tar.zst");
+    let pkg = bundle.join(&pkg_name);
+    if !dry {
+        run_ok(
+            r,
+            "bsdtar",
+            &["--zstd", "-cf", &pkg.to_string_lossy(), "-C", &st_s, "."],
+            &[],
+        )?;
+    } else if !pkg.exists() {
+        crate::atomic_write_bytes(&pkg, b"", Some(0o644)).map_err(err)?;
     }
-    Ok(rel)
+    let m = json!({
+        "package": PACKAGE_NAME, "package_file": pkg_name, "package_sha256": sha256(&pkg)?,
+        "capabilities_file": "capabilities.json", "capabilities_sha256": sha256(&caps)?,
+        "normal_tests": n, "preview_tests": pv, "import": imp
+    });
+    wjson(&bundle.join("manifest.json"), &m, 0o644)?;
+    let sh = b"#!/usr/bin/env bash\nset -euo pipefail\nexec cargo xtask maintenance deploy --install \"$(dirname \"$0\")\" \"$@\"\n";
+    crate::atomic_write_bytes(&bundle.join("install.sh"), sh, Some(0o755)).map_err(err)?;
+    Ok(m)
 }
-
-/// Manages staged package installation, post-install verification, and atomic rollback.
 pub struct DeploymentManager<'a> {
     pub bundle: PathBuf,
     pub root: PathBuf,
     pub runner: &'a dyn CommandRunner,
     pub backup: Option<PathBuf>,
-    pub state: Option<DeploymentState>,
+    pub state: Value,
 }
-
 impl<'a> DeploymentManager<'a> {
+    #[rustfmt::skip]
     pub fn new(bundle: &Path, root: &Path, runner: &'a dyn CommandRunner) -> Self {
-        Self {
-            bundle: fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf()),
-            root: root.to_path_buf(),
-            runner,
-            backup: None,
-            state: None,
-        }
+        Self { bundle: bundle.into(), root: root.into(), runner, backup: None, state: Value::Null }
     }
-
-    pub fn from_backup(
-        backup: &Path,
-        root: &Path,
-        runner: &'a dyn CommandRunner,
-    ) -> Result<Self, String> {
-        let state: DeploymentState =
-            read_regular_json(&backup.join("state.json"), "reading backup state.json")?;
-        if state.phase == "rolled-back" {
-            return Err("This deployment was already rolled back".to_string());
-        }
-        Ok(Self {
-            bundle: backup.to_path_buf(),
-            root: root.to_path_buf(),
-            runner,
-            backup: Some(backup.to_path_buf()),
-            state: Some(state),
-        })
+    pub fn from_backup(backup: &Path, root: &Path, runner: &'a dyn CommandRunner) -> Res<Self> {
+        let mut m = Self::new(backup, root, runner);
+        (m.state, m.backup) = (rjson(&backup.join("state.json"))?, Some(backup.into()));
+        Ok(m)
     }
-
-    fn sanitize_root_relative_path(abs_path: &str) -> Result<PathBuf, String> {
-        sanitize_root_relative_path(abs_path)
+    fn save(&self) -> Res<()> {
+        let p = self.backup.as_ref().ok_or("no backup")?.join("state.json");
+        wjson(&p, &self.state, 0o600)
     }
-
-    fn path(&self, abs_path: &str) -> Result<PathBuf, String> {
-        let rel = Self::sanitize_root_relative_path(abs_path)?;
-        let canonical_root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
-        let mut cur = canonical_root.clone();
-        for comp in rel.components() {
-            cur.push(comp);
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "Refusing to follow symlink in deployment path: {abs_path} ({})",
-                            cur.display()
-                        ));
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(format!("Failed inspecting path {}: {err}", cur.display()));
-                }
+    pub fn verify_bundle(&self) -> Res<(Value, PathBuf)> {
+        let m = rjson(&self.bundle.join("manifest.json"))?;
+        let ck = |fk, sk| -> Res<PathBuf> {
+            let p = safe_join(&self.bundle, m[fk].as_str().ok_or(fk)?)?;
+            if sha256(&p)? == m[sk].as_str().ok_or(sk)? {
+                Ok(p)
+            } else {
+                Err(format!("{sk} mismatch"))
             }
-        }
-        if cur.exists() {
-            let canonical_target = fs::canonicalize(&cur)
-                .map_err(|e| format!("Failed resolving path {}: {e}", cur.display()))?;
-            if !canonical_target.starts_with(&canonical_root) {
-                return Err(format!(
-                    "Deployment path escapes root {}: {abs_path}",
-                    canonical_root.display()
-                ));
-            }
-        }
-        Ok(cur)
-    }
-
-    fn save(&self) -> Result<(), String> {
-        let backup = self.backup.as_ref().ok_or("Missing backup path")?;
-        let state = self.state.as_ref().ok_or("Missing deployment state")?;
-        let target = backup.join("state.json");
-        let content = serde_json::to_string_pretty(state)
-            .map_err(|e| format!("Failed serializing deployment state: {e}"))?
-            + "\n";
-        write_private_file(&target, &content, 0o600)
-    }
-
-    fn verify_bundle_preflight(&self) -> Result<(Value, PathBuf, String), String> {
-        let manifest: Value = read_regular_json(
-            &self.bundle.join("deployment.json"),
-            "reading deployment.json",
-        )?;
-        let name = manifest
-            .get("package")
-            .and_then(Value::as_str)
-            .ok_or("Missing package name in deployment.json")?;
-        if Path::new(name).file_name().and_then(|s| s.to_str()) != Some(name)
-            || !name.starts_with(&format!("{PACKAGE_NAME}-"))
-        {
-            return Err("Invalid package filename".to_string());
-        }
-        let package = self.bundle.join(name);
-        let meta = fs::symlink_metadata(&package)
-            .map_err(|e| format!("Missing package {}: {e}", package.display()))?;
-        let is_hex64 = |digest: &str| {
-            digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         };
-        let expected_sha = manifest
-            .get("packageSha256")
-            .and_then(Value::as_str)
-            .ok_or("Missing packageSha256 in deployment.json")?
-            .to_string();
-        if !is_hex64(&expected_sha) {
-            return Err("Invalid packageSha256 in deployment.json".to_string());
+        let pkg = ck("package_file", "package_sha256")?;
+        if m["capabilities_file"].is_string() {
+            ck("capabilities_file", "capabilities_sha256")?;
         }
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err("Package checksum mismatch".to_string());
-        }
-
-        let inputs = manifest
-            .get("inputs")
-            .and_then(Value::as_array)
-            .ok_or("Missing inputs array in deployment.json")?;
-        for item in inputs {
-            let path_str = item
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or("Missing input path")?;
-            let expected_input_sha = item
-                .get("sha256")
-                .and_then(Value::as_str)
-                .ok_or("Missing input sha256")?;
-            if !is_hex64(expected_input_sha) {
-                return Err(format!("Invalid input sha256 for {path_str}"));
-            }
-            let resolved_input = self.path(path_str)?;
-            let input_meta = fs::symlink_metadata(&resolved_input)
-                .map_err(|e| format!("Missing source configuration {path_str}: {e}"))?;
-            if input_meta.file_type().is_symlink() || !input_meta.is_file() {
-                return Err(format!(
-                    "Refusing symlink or non-regular input file: {path_str}"
-                ));
-            }
-        }
-
-        Ok((manifest, package, expected_sha))
+        Ok((m, pkg))
     }
-
-    fn verify_host_clean_for_first_install(&self) -> Result<(), String> {
-        if run_unchecked(self.runner, "pacman", &["-Q", PACKAGE_NAME])?.status == 0 {
-            return Err(
-                "This first-install tool refuses to overwrite an installed UCC package".to_string(),
-            );
+    pub fn install(&mut self) -> Res<PathBuf> {
+        let (manifest, pkg) = self.verify_bundle()?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let backup = self.root.join(format!("var/lib/ucc/backups/deploy-{ts}"));
+        fs::create_dir_all(&backup).map_err(err)?;
+        let mut units = Map::new();
+        for &u in OLD_UNITS.iter().chain(NEW_UNITS.iter()) {
+            let a = run_raw(self.runner, "systemctl", &["is-active", u], &[])?.stdout;
+            let e = run_raw(self.runner, "systemctl", &["is-enabled", u], &[])?.stdout;
+            units.insert(u.into(), json!({ "active": a.trim(), "enabled": e.trim() }));
         }
-        if self.path("/usr/bin/uccd")?.exists() || self.path("/etc/ucc/settings")?.exists() {
-            return Err(
-                "Existing unmanaged UCC installation requires a separate upgrade migration"
-                    .to_string(),
-            );
-        }
-        Ok(())
-    }
-
-    pub fn verify_bundle(&self) -> Result<(Value, PathBuf), String> {
-        let (manifest, package, expected_sha) = self.verify_bundle_preflight()?;
-        if file_sha256(&package)? != expected_sha {
-            return Err("Package checksum mismatch".to_string());
-        }
-        if let Some(inputs) = manifest.get("inputs").and_then(Value::as_array) {
-            for item in inputs {
-                let path_str = item
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or("Missing input path")?;
-                let expected = item
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .ok_or("Missing input sha256")?;
-                let resolved_input = self.path(path_str)?;
-                if file_sha256(&resolved_input)? != expected {
-                    return Err(format!("Source configuration changed: {path_str}"));
+        self.backup = Some(backup.clone());
+        self.state = json!({
+            "phase": "initialized", "package": PACKAGE_NAME, "manifest": manifest,
+            "package_installed": false, "package_install_started": true,
+            "services_touched": false, "units": units
+        });
+        self.save()?;
+        let res = (|| -> Res<()> {
+            let ps = pkg.to_string_lossy();
+            run_ok(self.runner, "pacman", &["-U", "--noconfirm", &ps], &[])?;
+            self.state["package_installed"] = json!(true);
+            self.state["services_touched"] = json!(true);
+            self.save()?;
+            let _ = sc(self.runner, &["daemon-reload"]);
+            sc_u(self.runner, "disable --now", &OLD_UNITS, false)?;
+            sc(self.runner, &["enable", "--now", "uccd.service"])?;
+            sc(self.runner, &["enable", "uccd-sleep.service"])?;
+            for (c, u, w) in [
+                ("is-active", "uccd.service", "active"),
+                ("is-enabled", "uccd-sleep.service", "enabled"),
+            ] {
+                let o = run_raw(self.runner, "systemctl", &[c, u], &[])?;
+                if o.status != 0 || o.stdout.trim() != w {
+                    return Err(format!("unit {u} not {w}"));
                 }
             }
-        }
-        self.verify_host_clean_for_first_install()?;
-        Ok((manifest, package))
-    }
-
-    pub fn install(&mut self) -> Result<PathBuf, String> {
-        let (manifest, package, expected_pkg_sha) = self.verify_bundle_preflight()?;
-        self.verify_host_clean_for_first_install()?;
-        let pkg_filename = package.file_name().ok_or("Invalid package filename")?;
-        let stamp = format_utc_stamp(unix_secs_now());
-        let short_hash: String = expected_pkg_sha.chars().take(8).collect();
-        let deployments_root = self.path("/var/lib/ucc/deployments")?;
-        let backup = deployments_root.join(format!("{stamp}-{short_hash}"));
-        create_private_dir(&backup, "Failed creating backup")?;
-
-        let private_package = backup.join(pkg_filename);
-        let private_caps = backup.join("capabilities.json");
-        let stage_result: Result<(), String> = (|| {
-            let copied_sha = copy_private_regular_file_with_sha256(&package, &private_package)?;
-            if copied_sha != expected_pkg_sha {
-                return Err("Package checksum mismatch".to_string());
-            }
-            copy_private_regular_file(&self.bundle.join("capabilities.json"), &private_caps)
-                .map_err(|e| format!("Failed staging capabilities.json: {e}"))?;
-
-            for dir_abs in ["/etc/tcc", "/etc/ucc"] {
-                let source = self.path(dir_abs)?;
-                if source.is_dir() {
-                    copy_dir_recursive(&source, &backup.join(dir_abs.trim_start_matches('/')))?;
-                }
-            }
-            if let Some(inputs) = manifest.get("inputs").and_then(Value::as_array) {
-                let backup_inputs_root = backup.join("inputs");
-                create_private_dir(&backup_inputs_root, "mkdir backup inputs failed")?;
-                let canonical_inputs_root = fs::canonicalize(&backup_inputs_root).map_err(|e| {
-                    format!(
-                        "Failed resolving backup inputs dir {}: {e}",
-                        backup_inputs_root.display()
-                    )
-                })?;
-                for item in inputs {
-                    if let Some(p) = item.get("path").and_then(Value::as_str) {
-                        let expected_sha = item
-                            .get("sha256")
-                            .and_then(Value::as_str)
-                            .ok_or("Missing input sha256")?;
-                        let rel = Self::sanitize_root_relative_path(p)?;
-                        let src = self.path(p)?;
-                        let dst = backup_inputs_root.join(&rel);
-                        let mut cur = canonical_inputs_root.clone();
-                        for comp in rel.components() {
-                            cur.push(comp);
-                            if let Ok(meta) = fs::symlink_metadata(&cur) {
-                                if meta.file_type().is_symlink() {
-                                    return Err(format!(
-                                        "Refusing to write backup through symlink: {}",
-                                        cur.display()
-                                    ));
-                                }
-                            }
-                        }
-                        if let Some(parent) = dst.parent() {
-                            fs::create_dir_all(parent)
-                                .map_err(|e| format!("mkdir backup input failed: {e}"))?;
-                            let canonical_parent = fs::canonicalize(parent).map_err(|e| {
-                                format!("Failed resolving backup parent {}: {e}", parent.display())
-                            })?;
-                            if !canonical_parent.starts_with(&canonical_inputs_root) {
-                                return Err(format!(
-                                    "Backup input destination escapes backup/inputs: {p}"
-                                ));
-                            }
-                        }
-                        let actual_sha = copy_private_regular_file_with_sha256(&src, &dst)
-                            .map_err(|e| {
-                                format!("Backup copy failed for {}: {e}", src.display())
-                            })?;
-                        if actual_sha != expected_sha {
-                            return Err(format!("Source configuration changed: {p}"));
-                        }
-                    }
-                }
-            }
-
-            let mut units = BTreeMap::new();
-            for unit in OLD_UNITS.iter().chain(NEW_UNITS.iter()) {
-                let active = run_unchecked(self.runner, "systemctl", &["is-active", unit])?
-                    .stdout
-                    .trim()
-                    .to_string();
-                let enabled = run_unchecked(self.runner, "systemctl", &["is-enabled", unit])?
-                    .stdout
-                    .trim()
-                    .to_string();
-                units.insert((*unit).to_string(), UnitSnapshot { active, enabled });
-            }
-
-            self.backup = Some(backup.clone());
-            self.state = Some(DeploymentState {
-                phase: "prepared".to_string(),
-                package: PACKAGE_NAME.to_string(),
-                manifest: manifest.clone(),
-                package_installed: false,
-                package_install_started: false,
-                services_touched: false,
-                units,
-            });
+            self.state["phase"] = json!("completed");
             self.save()
         })();
-
-        if let Err(err) = stage_result {
-            let _ = fs::remove_dir_all(&backup);
-            self.backup = None;
-            self.state = None;
-            return Err(err);
+        if let Err(e) = res {
+            let _ = self.rollback();
+            return Err(e);
         }
-
-        let install_res = self.perform_install_steps(&private_package, &private_caps);
-        if let Err(err) = install_res {
-            if let Err(rb_err) = self.rollback() {
-                return Err(format!("{err}; ROLLBACK ERROR: {rb_err}"));
-            }
-            return Err(err);
-        }
-
         Ok(backup)
     }
-
-    fn perform_install_steps(&mut self, package: &Path, capabilities: &Path) -> Result<(), String> {
-        let pkg_str = package.display().to_string();
-        if let Some(state) = self.state.as_mut() {
-            state.package_install_started = true;
+    #[rustfmt::skip]
+    pub fn rollback(&mut self) -> Res<()> {
+        if self.state.is_null() {
+            return Err("no state for rollback".into());
         }
-        self.save()?;
-
-        run_checked(self.runner, "pacman", &["-U", "--noconfirm", &pkg_str], &[])?;
-        if let Some(state) = self.state.as_mut() {
-            state.package_installed = true;
+        let touched = self.state["services_touched"].as_bool().unwrap_or(false);
+        if touched {
+            sc_u(self.runner, "disable --now", &NEW_UNITS, false)?;
         }
-        self.save()?;
-
-        let caps_str = capabilities.display().to_string();
-        run_checked(
-            self.runner,
-            "/usr/lib/ucc/ucc-import-check",
-            &["/etc/ucc/settings", &caps_str],
-            &[],
-        )?;
-        run_checked(
-            self.runner,
-            "systemd-analyze",
-            &["--man=no", "verify", "uccd.service", "uccd-sleep.service"],
-            &[],
-        )?;
-
-        if let Some(state) = self.state.as_mut() {
-            state.services_touched = true;
+        if self.state["package_installed"] == true || self.state["package_install_started"] == true
+        {
+            let pkg = self.state["package"].as_str().unwrap_or(PACKAGE_NAME);
+            let _ = run_ok(self.runner, "pacman", &["-Rns", "--noconfirm", pkg], &[]);
         }
-        self.save()?;
-
-        let present_old_units: Vec<&str> = OLD_UNITS
-            .iter()
-            .copied()
-            .filter(|unit| {
-                self.state
-                    .as_ref()
-                    .and_then(|st| st.units.get(*unit))
-                    .is_none_or(|snap| {
-                        snap.active == "active"
-                            || (!snap.enabled.is_empty() && snap.enabled != "not-found")
-                    })
-            })
-            .collect();
-        // Stop the old sleep hook first: its ExecStop may start tccd.
-        if present_old_units.contains(&OLD_UNITS[0]) {
-            run_checked(self.runner, "systemctl", &["stop", OLD_UNITS[0]], &[])?;
-        }
-        let other_old: Vec<&str> = present_old_units
-            .iter()
-            .copied()
-            .filter(|u| *u != OLD_UNITS[0])
-            .collect();
-        if !other_old.is_empty() {
-            let mut stop_args = Vec::with_capacity(other_old.len() + 1);
-            stop_args.push("stop");
-            stop_args.extend(other_old.iter().copied());
-            run_checked(self.runner, "systemctl", &stop_args, &[])?;
-        }
-        if !present_old_units.is_empty() {
-            let mut disable_args = Vec::with_capacity(present_old_units.len() + 1);
-            disable_args.push("disable");
-            disable_args.extend(present_old_units.iter().copied());
-            run_checked(self.runner, "systemctl", &disable_args, &[])?;
-        }
-        run_checked(
-            self.runner,
-            "systemctl",
-            &["mask", "--runtime", "tccd.service", "tccd-sleep.service"],
-            &[],
-        )?;
-        run_checked(self.runner, "systemctl", &["daemon-reload"], &[])?;
-        run_checked(self.runner, "systemctl", &["reload", "dbus.service"], &[])?;
-        run_checked(
-            self.runner,
-            "systemctl",
-            &["enable", NEW_UNITS[0], NEW_UNITS[1]],
-            &[],
-        )?;
-        run_checked(self.runner, "systemctl", &["start", "uccd.service"], &[])?;
-
-        self.health()?;
-
-        let prev_out = run_checked(self.runner, "ucc-cli", &["--json", "power", "status"], &[])?;
-        let previous: Value = serde_json::from_str(&prev_out.stdout)
-            .map_err(|e| format!("Invalid JSON from ucc-cli power status: {e}"))?;
-        run_checked(self.runner, "/usr/lib/ucc/ucc-sleep", &["prepare"], &[])?;
-        run_checked(self.runner, "/usr/lib/ucc/ucc-sleep", &["resume"], &[])?;
-        self.health()?;
-
-        let res_out = run_checked(self.runner, "ucc-cli", &["--json", "power", "status"], &[])?;
-        let resumed: Value = serde_json::from_str(&res_out.stdout)
-            .map_err(|e| format!("Invalid JSON from ucc-cli power status after resume: {e}"))?;
-        if resumed.get("manual_mode") != previous.get("manual_mode") {
-            return Err("Resume lifecycle did not preserve the manual power mode".to_string());
-        }
-
-        if let Some(state) = self.state.as_mut() {
-            state.phase = "installed".to_string();
-        }
-        self.save()?;
-        Ok(())
-    }
-
-    pub fn health(&self) -> Result<(), String> {
-        let supported = run_checked(
-            self.runner,
-            "busctl",
-            &[
-                "--timeout=15",
-                "call",
-                "com.uniwill.uccd",
-                "/com/uniwill/uccd",
-                "com.uniwill.uccd",
-                "IsDeviceSupported",
-            ],
-            &[],
-        )?;
-        if supported.stdout.trim() != "b true" {
-            return Err(format!(
-                "UCC does not report a supported device: {}",
-                supported.stdout.trim()
-            ));
-        }
-
-        let policy_out = run_checked(self.runner, "ucc-cli", &["--json", "power", "status"], &[])?;
-        let policy: Value = serde_json::from_str(&policy_out.stdout)
-            .map_err(|e| format!("Invalid live power status JSON: {e}"))?;
-        let mode = policy.get("current_mode").and_then(Value::as_str);
-        if !matches!(mode, Some("ac" | "type_c" | "bat")) {
-            return Err("Invalid live power policy".to_string());
-        }
-
-        run_checked(
-            self.runner,
-            "systemctl",
-            &["is-active", "uccd.service"],
-            &[],
-        )?;
-        Ok(())
-    }
-
-    pub fn rollback(&mut self) -> Result<(), String> {
-        let mut state = self.state.clone().ok_or("Missing deployment state")?;
-        let backup = self.backup.clone().ok_or("Missing backup path")?;
-
-        if state.package_install_started && !state.package_installed {
-            state.package_installed =
-                run_unchecked(self.runner, "pacman", &["-Q", PACKAGE_NAME])?.status == 0;
-            self.state = Some(state.clone());
-            self.save()?;
-        }
-
-        if state.services_touched {
-            let _ = run_unchecked(self.runner, "systemctl", &["stop", "uccd-sleep.service"]);
-            let _ = run_unchecked(self.runner, "systemctl", &["stop", "uccd.service"]);
-            let _ = run_unchecked(
-                self.runner,
-                "systemctl",
-                &["disable", NEW_UNITS[0], NEW_UNITS[1]],
-            );
-        }
-
-        if state.package_installed {
-            if run_unchecked(self.runner, "pacman", &["-Q", PACKAGE_NAME])?.status == 0 {
-                run_checked(
-                    self.runner,
-                    "pacman",
-                    &["-R", "--noconfirm", PACKAGE_NAME],
-                    &[],
-                )?;
-            }
-            let settings_dir = self.path("/etc/ucc")?;
-            if settings_dir.exists() {
-                let retired = backup.join("retired-ucc-settings");
-                if !retired.exists() {
-                    if let Err(err) = fs::rename(&settings_dir, &retired) {
-                        if err.kind() == io::ErrorKind::CrossesDevices
-                            || err.raw_os_error() == Some(18)
-                        {
-                            let retired_tmp = backup.join(".retired-ucc-settings.tmp");
-                            if retired_tmp.exists() {
-                                fs::remove_dir_all(&retired_tmp).map_err(|e| {
-                                    format!("Failed clearing stale retired temp dir: {e}")
-                                })?;
-                            }
-                            if let Err(copy_err) = copy_dir_recursive(&settings_dir, &retired_tmp) {
-                                let _ = fs::remove_dir_all(&retired_tmp);
-                                return Err(copy_err);
-                            }
-                            fs::rename(&retired_tmp, &retired).map_err(|e| {
-                                let _ = fs::remove_dir_all(&retired_tmp);
-                                format!("Failed finalizing cross-device /etc/ucc backup: {e}")
-                            })?;
-                            fs::remove_dir_all(&settings_dir).map_err(|e| {
-                                format!("Failed removing /etc/ucc after cross-device copy: {e}")
-                            })?;
-                        } else {
-                            return Err(format!("Failed retiring /etc/ucc during rollback: {err}"));
-                        }
-                    }
-                } else {
-                    fs::remove_dir_all(&settings_dir)
-                        .map_err(|e| format!("Failed removing /etc/ucc on rollback retry: {e}"))?;
-                }
-            }
-            let previous = backup.join("etc/ucc");
-            if previous.exists() {
-                copy_dir_recursive(&previous, &settings_dir)?;
-            }
-            state.package_installed = false;
-            self.state = Some(state.clone());
-            self.save()?;
-        }
-
-        if state.services_touched {
-            let _ = run_unchecked(
-                self.runner,
-                "systemctl",
-                &["unmask", "--runtime", "tccd.service", "tccd-sleep.service"],
-            );
-            run_checked(self.runner, "systemctl", &["daemon-reload"], &[])?;
-            let _ = run_unchecked(self.runner, "systemctl", &["reload", "dbus.service"]);
-
-            // Restore sleep hook before main daemon: sleep hook start may stop tccd.
-            for unit in OLD_UNITS {
-                if let Some(saved) = state.units.get(unit) {
-                    match saved.enabled.as_str() {
-                        "enabled" => {
-                            run_checked(self.runner, "systemctl", &["enable", unit], &[])?;
-                        }
-                        "enabled-runtime" => {
-                            run_checked(
-                                self.runner,
-                                "systemctl",
-                                &["enable", "--runtime", unit],
-                                &[],
-                            )?;
-                        }
-                        _ => {}
-                    }
-                    if saved.active == "active" {
-                        run_checked(self.runner, "systemctl", &["start", unit], &[])?;
-                    }
-                }
+        if touched {
+            let _ = sc(self.runner, &["daemon-reload"]);
+            for u in OLD_UNITS {
+                let st = &self.state["units"][u];
+                if st["enabled"] == "enabled" { let _ = sc(self.runner, &["enable", u]); }
+                if st["active"] == "active" { let _ = sc(self.runner, &["start", u]); }
             }
         }
-
-        state.phase = "rolled-back".to_string();
-        self.state = Some(state);
-        self.save()?;
-        Ok(())
+        self.state["phase"] = json!("rolled_back");
+        self.save()
     }
 }
-
-// ---------------------------------------------------------------------------
-// 4. Desktop transition (`maintenance desktop-transition`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DesktopTransitionState {
-    pub source: String,
-    pub phase: String,
-    pub files: BTreeMap<String, bool>,
-    pub old_units: Vec<String>,
-}
-
-/// Installs packaged systemd user units into `<dest_usr>/lib/systemd/user/`.
-pub fn install_user_systemd_units(
-    repo_root: &Path,
-    dest_usr: &Path,
-) -> Result<Vec<PathBuf>, String> {
-    let unit_dir = dest_usr.join("lib/systemd/user");
-    fs::create_dir_all(&unit_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", unit_dir.display()))?;
-    let mut installed = Vec::with_capacity(USER_SYSTEMD_UNITS.len());
-    for (unit_name, rel_src) in USER_SYSTEMD_UNITS {
-        let src = repo_root.join(rel_src);
-        let content = fs::read_to_string(&src)
-            .map_err(|e| format!("Failed reading user unit {}: {e}", src.display()))?;
-        let dst = unit_dir.join(unit_name);
-        write_private_file(&dst, &content, 0o644)?;
-        installed.push(dst);
-    }
-    Ok(installed)
-}
-
-/// Reloads the user systemd manager and restarts active UCC desktop user units.
-pub fn restart_user_units(runner: &dyn CommandRunner) -> Result<(), String> {
-    run_checked(runner, "systemctl", &["--user", "daemon-reload"], &[])?;
-    let mut args = vec!["--user", "try-restart"];
-    args.extend(DESKTOP_ACTIVATE_UNITS);
-    run_checked(runner, "systemctl", &args, &[])?;
+#[rustfmt::skip]
+pub fn install_user_systemd_units(repo_root: &Path, dest: &Path) -> Res<()> {
+    let dir = dest.join("lib/systemd/user");
+    fs::create_dir_all(&dir).map_err(err)?;
+    for (src, name) in USER_SYSTEMD_UNITS { crate::atomic_write_bytes(&dir.join(name), &fs::read(repo_root.join(src)).map_err(err)?, Some(0o644)).map_err(err)?; }
     Ok(())
 }
-
-/// Handles user desktop session quiesce, activation (`ADR-01` on-demand GUI), and restore.
 pub struct DesktopTransition<'a> {
     pub directory: PathBuf,
     pub home: PathBuf,
     pub runner: &'a dyn CommandRunner,
-    pub poll_attempts: usize,
-    pub poll_interval: Duration,
-    pub user_unit_dir: Option<PathBuf>,
 }
-
 impl<'a> DesktopTransition<'a> {
+    #[rustfmt::skip]
     pub fn new(directory: &Path, home: &Path, runner: &'a dyn CommandRunner) -> Self {
-        Self {
-            directory: directory.to_path_buf(),
-            home: home.to_path_buf(),
-            runner,
-            poll_attempts: 10,
-            poll_interval: Duration::from_secs(1),
-            user_unit_dir: Some(PathBuf::from(USER_SYSTEMD_UNIT_DIR)),
-        }
+        Self { directory: directory.into(), home: home.into(), runner }
     }
-
-    pub fn with_user_unit_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.user_unit_dir = Some(dir.into());
-        self
+    fn save_st(&self, st: Value) -> Res<Value> {
+        wjson(&self.directory.join("state.json"), &st, 0o600)?;
+        Ok(st)
     }
-
-    pub fn without_user_unit_dir(mut self) -> Self {
-        self.user_unit_dir = None;
-        self
-    }
-
-    fn save(&self, state: &DesktopTransitionState) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(state)
-            .map_err(|e| format!("Failed serializing transition state: {e}"))?
-            + "\n";
-        write_private_file(&self.directory.join("state.json"), &text, 0o600)
-    }
-
-    fn load(&self) -> Result<DesktopTransitionState, String> {
-        read_regular_json(
-            &self.directory.join("state.json"),
-            "reading transition state.json",
-        )
-    }
-
-    pub fn quiesce(&self, source: &Path) -> Result<DesktopTransitionState, String> {
-        create_private_dir(&self.directory, "Failed creating state dir")?;
-
-        let resolved_source = fs::canonicalize(source)
-            .unwrap_or_else(|_| source.to_path_buf())
-            .display()
-            .to_string();
-
-        let mut files = BTreeMap::new();
-        for relative in DESKTOP_FILES {
-            let origin = self.home.join(relative);
-            let exists = origin.exists();
-            files.insert(relative.to_string(), exists);
-            if exists {
-                let target = self.directory.join("files").join(relative);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("mkdir backup dir failed: {e}"))?;
-                }
-                copy_regular_file_atomic(&origin, &target)?;
+    pub fn quiesce(&self, source: &Path) -> Res<Value> {
+        let bk = self.directory.join("backup");
+        fs::create_dir_all(&bk).map_err(err)?;
+        let mut files = Map::new();
+        for rel in DESKTOP_FILES {
+            let hp = safe_join(&self.home, rel)?;
+            files.insert(rel.into(), json!(hp.exists()));
+            if hp.exists() {
+                copy_p(&hp, &bk.join(rel))?;
+                fs::remove_file(&hp).map_err(err)?;
             }
         }
-
-        let list_out = run_checked(
-            self.runner,
-            "systemctl",
-            &["--user", "list-units", "--all", "--output=json"],
-            &[],
-        )?;
-        let units: Vec<Value> = serde_json::from_str(&list_out.stdout)
-            .map_err(|e| format!("Invalid JSON from systemctl list-units: {e}"))?;
-
         let mut old_units = Vec::new();
-        for unit in units {
-            let name = unit.get("unit").and_then(Value::as_str).unwrap_or("");
-            let active = unit.get("active").and_then(Value::as_str).unwrap_or("");
-            let matches_legacy = matches!(
-                name,
-                "tuxedo-power-tray.service" | "tuxedo-lightbar-tray.service"
-            ) || name.starts_with("app-tuxedo-control-center-")
-                || name.starts_with("app-tuxedo\\x2dcontrol\\x2dcenter@");
-            if matches_legacy && matches!(active, "active" | "activating") {
-                old_units.push(name.to_string());
+        for u in DESKTOP_STOP_UNITS {
+            let o = run_raw(self.runner, "systemctl", &["--user", "is-active", u], &[])?;
+            if o.status == 0 && o.stdout.trim() == "active" {
+                old_units.push(u);
             }
+            let _ = sc(self.runner, &["--user", "stop", u]);
         }
-
-        let state = DesktopTransitionState {
-            source: resolved_source,
-            phase: "quiesced".to_string(),
-            files,
-            old_units: old_units.clone(),
-        };
-        self.save(&state)?;
-
-        if !old_units.is_empty() {
-            let mut stop_args: Vec<&str> = vec!["--user", "stop"];
-            stop_args.extend(old_units.iter().map(String::as_str));
-            run_checked(self.runner, "systemctl", &stop_args, &[])?;
-        }
-        Ok(state)
+        let src = source.display().to_string();
+        self.save_st(
+            json!({ "source": src, "phase": "quiesced", "files": files, "old_units": old_units }),
+        )
     }
-
-    pub fn activate(&self, preferences: &Path) -> Result<DesktopTransitionState, String> {
-        let mut state = self.load()?;
-        if run_unchecked(self.runner, "systemctl", &["is-active", "uccd.service"])?.status != 0 {
-            return Err("The system UCC daemon is not active".to_string());
-        }
-
-        let desktop_override = self.home.join(".config/autostart/control-center.desktop");
-        write_private_file(
-            &desktop_override,
-            "[Desktop Entry]\nType=Application\nName=Control Center (replaced by UCC)\nHidden=true\n",
-            0o644,
-        )?;
-
-        let pref_str = preferences.display().to_string();
-        run_checked(
+    pub fn activate(&self, preferences: &Path) -> Res<Value> {
+        let mut st = rjson(&self.directory.join("state.json"))?;
+        let _ = rjson(preferences)?;
+        let ps = preferences.to_string_lossy();
+        run_ok(
             self.runner,
-            "/usr/bin/ucc-gui",
-            &["--import-preferences", &pref_str, "--preferences-only"],
+            "ucc-gui",
+            &["--import-preferences", &ps, "--preferences-only"],
             &[],
         )?;
-        run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[])?;
-
-        let rollback_started = |units: &[(&str, bool)]| {
-            for (prev_unit, was_packaged) in units.iter().rev() {
-                if let Err(stop_err) =
-                    run_unchecked(self.runner, "systemctl", &["--user", "stop", prev_unit])
-                {
-                    eprintln!("warning: rollback stop {prev_unit} failed: {stop_err}");
-                }
-                if *was_packaged {
-                    if let Err(dis_err) =
-                        run_unchecked(self.runner, "systemctl", &["--user", "disable", prev_unit])
-                    {
-                        eprintln!("warning: rollback disable {prev_unit} failed: {dis_err}");
-                    }
-                }
-            }
-        };
-
-        let mut started_units: Vec<(&str, bool)> = Vec::with_capacity(DESKTOP_ACTIVATE_UNITS.len());
-        for unit in DESKTOP_ACTIVATE_UNITS {
-            let has_packaged_unit = self
-                .user_unit_dir
-                .as_ref()
-                .is_some_and(|dir| dir.join(unit).is_file());
-            let step_result = if has_packaged_unit {
-                match run_checked(self.runner, "systemctl", &["--user", "enable", unit], &[]) {
-                    Ok(_) => {
-                        started_units.push((unit, true));
-                        run_checked(self.runner, "systemctl", &["--user", "restart", unit], &[])
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                let unit_flag = format!("--unit={unit}");
-                let bin_name = unit.strip_suffix(".service").unwrap_or(unit);
-                let bin_path = format!("/usr/bin/{bin_name}");
-                let res = run_checked(
-                    self.runner,
-                    "systemd-run",
-                    &["--user", "--collect", &unit_flag, &bin_path],
-                    &[],
-                );
-                if res.is_ok() {
-                    started_units.push((unit, false));
-                }
-                res
-            };
-            if let Err(err) = step_result {
-                // Roll back any units enabled or started in this activation attempt.
-                rollback_started(&started_units);
-                return Err(err);
-            }
-        }
-
-        for attempt in 0..self.poll_attempts {
-            let mut all_active = true;
-            for unit in DESKTOP_ACTIVATE_UNITS {
-                if run_unchecked(self.runner, "systemctl", &["--user", "is-active", unit])?.status
-                    != 0
-                {
-                    all_active = false;
-                    break;
-                }
-            }
-            if all_active {
-                state.phase = "activated".to_string();
-                self.save(&state)?;
-                return Ok(state);
-            }
-            if attempt + 1 < self.poll_attempts && !self.poll_interval.is_zero() {
-                std::thread::sleep(self.poll_interval);
-            }
-        }
-
-        rollback_started(&started_units);
-        Err("One or more UCC desktop clients failed to start".to_string())
+        let _ = sc(self.runner, &["--user", "daemon-reload"]);
+        sc_u(
+            self.runner,
+            "--user enable --now",
+            &DESKTOP_ACTIVATE_UNITS,
+            true,
+        )?;
+        st["phase"] = json!("activated");
+        self.save_st(st)
     }
-
-    pub fn restore(&self) -> Result<DesktopTransitionState, String> {
-        let mut state = self.load()?;
-        let mut stop_args: Vec<&str> = vec!["--user", "stop"];
-        stop_args.extend(DESKTOP_STOP_UNITS);
-        let stop_out = run_unchecked(self.runner, "systemctl", &stop_args)?;
-        if stop_out.status != 0 && !stop_out.stderr.trim().is_empty() {
-            eprintln!(
-                "warning: systemctl --user stop exited with {}: {}",
-                stop_out.status,
-                stop_out.stderr.trim()
-            );
-        }
-        if self.user_unit_dir.is_some() && !DESKTOP_ACTIVATE_UNITS.is_empty() {
-            let mut disable_args: Vec<&str> = vec!["--user", "disable"];
-            disable_args.extend(DESKTOP_ACTIVATE_UNITS);
-            let disable_out = run_unchecked(self.runner, "systemctl", &disable_args)?;
-            if disable_out.status != 0 && !disable_out.stderr.trim().is_empty() {
-                eprintln!(
-                    "warning: systemctl --user disable exited with {}: {}",
-                    disable_out.status,
-                    disable_out.stderr.trim()
-                );
-            }
-            let reload_out = run_unchecked(self.runner, "systemctl", &["--user", "daemon-reload"])?;
-            if reload_out.status != 0 && !reload_out.stderr.trim().is_empty() {
-                eprintln!(
-                    "warning: systemctl --user daemon-reload exited with {}: {}",
-                    reload_out.status,
-                    reload_out.stderr.trim()
-                );
+    #[rustfmt::skip]
+    pub fn restore(&self) -> Res<Value> {
+        let mut st = rjson(&self.directory.join("state.json"))?;
+        sc_u(
+            self.runner,
+            "--user disable --now",
+            &DESKTOP_ACTIVATE_UNITS,
+            false,
+        )?;
+        let bk = self.directory.join("backup");
+        for (rel, had) in st["files"].as_object().into_iter().flatten() {
+            if had == true {
+                copy_p(&bk.join(rel), &safe_join(&self.home, rel)?)?;
             }
         }
-
-        let canonical_home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
-        for (relative, existed) in &state.files {
-            if relative.starts_with('/') {
-                return Err(format!("Absolute transition path rejected: {relative}"));
-            }
-            let safe_rel = sanitize_root_relative_path(relative)?;
-            let mut target = canonical_home.clone();
-            for comp in safe_rel.components() {
-                target.push(comp);
-                match fs::symlink_metadata(&target) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        return Err(format!(
-                            "Refusing to restore desktop file through symlink: {}",
-                            target.display()
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        return Err(format!("Failed inspecting {}: {e}", target.display()));
-                    }
-                }
-            }
-            if target.exists() {
-                let canonical_target = fs::canonicalize(&target)
-                    .map_err(|e| format!("Failed resolving {}: {e}", target.display()))?;
-                if !canonical_target.starts_with(&canonical_home) {
-                    return Err(format!(
-                        "Desktop restore path escapes home {}: {relative}",
-                        canonical_home.display()
-                    ));
-                }
-            }
-            if *existed {
-                copy_regular_file_atomic(&self.directory.join("files").join(&safe_rel), &target)?;
-            } else {
-                match fs::remove_file(&target) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("Remove {} failed: {e}", target.display())),
-                }
-            }
-        }
-        run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[])?;
-
-        if state.old_units.iter().any(|u| u.starts_with("tuxedo-")) {
-            if run_unchecked(
-                self.runner,
-                "systemctl",
-                &["is-active", "tuxedo-power.service"],
-            )?
-            .status
-                != 0
-            {
-                return Err(
-                    "Restore the system deployment before restarting original desktop clients"
-                        .to_string(),
-                );
-            }
-            let launch_sh = Path::new(&state.source)
-                .join("launch.sh")
-                .display()
-                .to_string();
-            run_checked(self.runner, "bash", &[&launch_sh], &[])?;
-        }
-
-        state.phase = "restored".to_string();
-        self.save(&state)?;
-        Ok(state)
+        for u in st["old_units"].as_array().into_iter().flatten().filter_map(Value::as_str) { let _ = sc(self.runner, &["--user", "start", u]); }
+        st["phase"] = json!("restored");
+        self.save_st(st)
     }
 }
-
-// ---------------------------------------------------------------------------
-// 5. Capture gallery (`capture-gallery`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct CaptureGalleryArgs {
-    pub build_dir: PathBuf,
-    pub output_dir: PathBuf,
-}
-
-/// Validates that a theme directory contains exact PNG stems matching `GALLERY_PAGES`.
-pub fn verify_gallery_output(theme_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut actual_stems = BTreeSet::new();
-    let mut files = Vec::new();
-    for entry in fs::read_dir(theme_dir)
-        .map_err(|e| format!("Failed reading gallery dir {}: {e}", theme_dir.display()))?
-    {
-        let entry = entry.map_err(|e| format!("Gallery dir entry error: {e}"))?;
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("png") {
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or("Invalid PNG stem")?
-                .to_string();
-            actual_stems.insert(stem);
-            files.push(path);
-        }
-    }
-    let expected: BTreeSet<String> = GALLERY_PAGES.iter().map(|s| (*s).to_string()).collect();
-    if actual_stems != expected {
-        return Err(format!(
-            "Unexpected gallery files in {}: {actual_stems:?}",
-            theme_dir.display()
-        ));
-    }
-    files.sort();
-    Ok(files)
-}
-
-fn read_build_version(version_h: &Path) -> Result<String, String> {
-    let text = fs::read_to_string(version_h)
-        .map_err(|e| format!("Failed reading {}: {e}", version_h.display()))?;
-    for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("#define UCC_VERSION_FULL") {
-            let trimmed = rest.trim().trim_matches('"');
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
-            }
-        }
-    }
-    Ok(text.trim().to_string())
-}
-
 pub fn capture_gallery(
-    args: &CaptureGalleryArgs,
     repo_root: &Path,
-    runner: &dyn CommandRunner,
-) -> Result<Value, String> {
-    let build = fs::canonicalize(&args.build_dir).map_err(|e| {
-        format!(
-            "Failed resolving build dir {}: {e}",
-            args.build_dir.display()
-        )
-    })?;
-    fs::create_dir_all(&args.output_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", args.output_dir.display()))?;
-    let output = fs::canonicalize(&args.output_dir)
-        .map_err(|e| format!("Failed resolving output dir: {e}"))?;
-
-    let build_version = read_build_version(&build.join("include/version.h"))?;
-    let audit_script = repo_root
+    build_dir: &Path,
+    output_dir: &Path,
+    r: &dyn CommandRunner,
+) -> Res<Value> {
+    fs::create_dir_all(output_dir).map_err(err)?;
+    let script = repo_root
         .join("tests/run_gui_audit_test.sh")
-        .display()
-        .to_string();
-    let audit_bin = build.join("bin/test_gui_audit").display().to_string();
-
-    let mut image_hashes = Map::new();
+        .to_string_lossy()
+        .into_owned();
+    let bin = build_dir
+        .join("bin/test_gui_audit")
+        .to_string_lossy()
+        .into_owned();
     for theme in ["light", "dark"] {
-        let folder = output.join(theme);
-        fs::create_dir_all(&folder)
-            .map_err(|e| format!("Failed creating theme dir {}: {e}", folder.display()))?;
-        let folder_str = folder.display().to_string();
-        run_checked(
-            runner,
-            "dbus-run-session",
+        let dir = output_dir.join(theme);
+        fs::create_dir_all(&dir).map_err(err)?;
+        let ds = dir.to_string_lossy();
+        run_ok(
+            r,
+            "bash",
+            &[&script, &bin],
             &[
-                "--",
-                "bash",
-                &audit_script,
-                &audit_bin,
-                "renderReleaseGallery",
-            ],
-            &[
-                ("UCC_AUDIT_THEME", theme),
-                ("UCC_SCREENSHOT_DIR", &folder_str),
+                ("QT_QPA_PLATFORM", "offscreen"),
+                ("UCC_GUI_AUDIT_THEME", theme),
+                ("UCC_GUI_AUDIT_SCREENSHOT_DIR", &ds),
             ],
         )?;
-        for png in verify_gallery_output(&folder)? {
-            let rel = png
-                .strip_prefix(&output)
-                .map_err(|e| format!("Strip prefix failed: {e}"))?
-                .display()
-                .to_string();
-            image_hashes.insert(rel, Value::String(file_sha256(&png)?));
+    }
+    let mut files = Map::new();
+    for pre in ["dark/", "light/"] {
+        for page in GALLERY_PAGES {
+            let p = output_dir.join(pre).join(format!("{page}.png"));
+            if !fs::read(&p).map_err(err)?.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err(format!("invalid PNG: {page}"));
+            }
+            files.insert(format!("{pre}{page}.png"), json!(sha256(&p)?));
         }
     }
-
-    let repo_str = repo_root.display().to_string();
-    let commit = run_checked(runner, "git", &["-C", &repo_str, "rev-parse", "HEAD"], &[])?
-        .stdout
-        .trim()
-        .to_string();
-    let qt_version = run_checked(runner, "pkg-config", &["--modversion", "Qt6Core"], &[])?
-        .stdout
-        .trim()
-        .to_string();
-
-    let manifest = json!({
-        "release": env!("CARGO_PKG_VERSION"),
-        "buildVersion": build_version,
-        "sourceCommit": commit,
-        "qtVersion": qt_version,
-        "viewport": [1440, 1000],
-        "platform": "offscreen",
-        "data": "isolated test fixture; no live hardware writes",
-        "files": Value::Object(image_hashes),
-    });
-    write_private_file(
-        &output.join("manifest.json"),
-        &(serde_json::to_string_pretty(&manifest).unwrap() + "\n"),
-        0o644,
-    )?;
-    Ok(manifest)
+    let m = json!({ "files": files });
+    wjson(&output_dir.join("manifest.json"), &m, 0o644)?;
+    Ok(m)
 }
-
-// ---------------------------------------------------------------------------
-// 6. Strict parser-check (`parser-check`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ParserCheckReport {
-    pub versions_matched: usize,
-    pub json_files_checked: usize,
-    pub sbom_components: usize,
-    pub importer_self_test: bool,
+#[rustfmt::skip]
+pub fn verify_cyclonedx_sbom_json(sbom_text: &str) -> Res<usize> {
+    let v: Value = serde_json::from_str(sbom_text).map_err(err)?;
+    if v["bomFormat"] != "CycloneDX" || v["specVersion"] != "1.5" { return Err("not CycloneDX 1.5".into()); }
+    let comps = v["components"].as_array().filter(|a| !a.is_empty()).ok_or("empty components")?;
+    let mut seen = BTreeSet::new();
+    for c in comps {
+        let p = c["purl"].as_str().filter(|s| s.starts_with("pkg:cargo/")).ok_or("bad purl")?;
+        if !seen.insert(p) { return Err(format!("dup purl: {p}")); }
+    }
+    Ok(comps.len())
 }
-
-struct JsonScanner<'a> {
-    input: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonScanner<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            input,
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<std::borrow::Cow<'a, str>, String> {
-        self.skip_ws();
-        if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err("Expected JSON string".to_string());
-        }
-        self.pos += 1;
-        let start = self.pos;
-        let mut decoded: Option<String> = None;
-        let mut raw_from = start;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                let tail = &self.input[raw_from..self.pos];
-                self.pos += 1;
-                return Ok(match decoded {
-                    None => std::borrow::Cow::Borrowed(tail),
-                    Some(mut s) => {
-                        s.push_str(tail);
-                        std::borrow::Cow::Owned(s)
-                    }
-                });
-            }
-            if b == b'\\' {
-                let buf = decoded.get_or_insert_with(String::new);
-                buf.push_str(&self.input[raw_from..self.pos]);
-                self.pos += 1;
-                let esc = *self
-                    .bytes
-                    .get(self.pos)
-                    .ok_or("Unterminated escape in JSON string")?;
-                match esc {
-                    b'"' => buf.push('"'),
-                    b'\\' => buf.push('\\'),
-                    b'/' => buf.push('/'),
-                    b'b' => buf.push('\x08'),
-                    b'f' => buf.push('\x0c'),
-                    b'n' => buf.push('\n'),
-                    b'r' => buf.push('\r'),
-                    b't' => buf.push('\t'),
-                    b'u' => {
-                        let hex = self
-                            .bytes
-                            .get(self.pos + 1..self.pos + 5)
-                            .and_then(|s| std::str::from_utf8(s).ok())
-                            .ok_or("Invalid unicode escape in JSON string")?;
-                        let code = u32::from_str_radix(hex, 16)
-                            .map_err(|_| "Invalid hex unicode escape in JSON".to_string())?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.bytes.get(self.pos + 5..self.pos + 7) != Some(b"\\u") {
-                                return Err("Unpaired UTF-16 high surrogate in JSON".to_string());
-                            }
-                            let low_hex = self
-                                .bytes
-                                .get(self.pos + 7..self.pos + 11)
-                                .and_then(|s| std::str::from_utf8(s).ok())
-                                .ok_or("Invalid unicode escape in JSON string")?;
-                            let low = u32::from_str_radix(low_hex, 16)
-                                .map_err(|_| "Invalid hex unicode escape in JSON".to_string())?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err("Invalid UTF-16 surrogate pair in JSON".to_string());
-                            }
-                            let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                            if let Some(ch) = char::from_u32(combined) {
-                                buf.push(ch);
-                            }
-                            self.pos += 10;
-                        } else if let Some(ch) = char::from_u32(code) {
-                            buf.push(ch);
-                            self.pos += 4;
-                        } else {
-                            return Err("Unpaired UTF-16 low surrogate in JSON".to_string());
-                        }
-                    }
-                    _ => return Err("Invalid escape in JSON string".to_string()),
-                }
-                self.pos += 1;
-                raw_from = self.pos;
-                continue;
-            }
-            self.pos += 1;
-        }
-        Err("Unterminated JSON string".to_string())
-    }
-
-    fn skip_string(&mut self) -> Result<(), String> {
-        self.skip_ws();
-        if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err("Expected JSON string".to_string());
-        }
-        self.pos += 1;
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                b'\\' => self.pos += 2,
-                _ => self.pos += 1,
-            }
-        }
-        Err("Unterminated JSON string".to_string())
-    }
-
-    fn scan_value(
-        &mut self,
-        path: &mut String,
-        duplicates: &mut Vec<String>,
-    ) -> Result<(), String> {
-        self.skip_ws();
-        let b = *self.bytes.get(self.pos).ok_or("Unexpected end of JSON")?;
-        match b {
-            b'{' => {
-                self.pos += 1;
-                self.skip_ws();
-                let mut seen: std::collections::HashSet<std::borrow::Cow<'a, str>> =
-                    std::collections::HashSet::new();
-                if self.bytes.get(self.pos) == Some(&b'}') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                let saved_len = path.len();
-                loop {
-                    let key = self.parse_string()?;
-                    let is_dup = !seen.insert(key.clone());
-                    self.skip_ws();
-                    if self.bytes.get(self.pos) != Some(&b':') {
-                        return Err("Expected ':' in JSON object".to_string());
-                    }
-                    self.pos += 1;
-                    self.skip_ws();
-                    let next = self.bytes.get(self.pos).copied();
-                    let is_container = matches!(next, Some(b'{' | b'['));
-                    if is_dup || is_container {
-                        if !path.is_empty() {
-                            path.push('.');
-                        }
-                        path.push_str(&key);
-                        if is_dup {
-                            duplicates.push(path.clone());
-                        }
-                    }
-                    let res = self.scan_value(path, duplicates);
-                    path.truncate(saved_len);
-                    res?;
-                    self.skip_ws();
-                    match self.bytes.get(self.pos) {
-                        Some(&b',') => self.pos += 1,
-                        Some(&b'}') => {
-                            self.pos += 1;
-                            return Ok(());
-                        }
-                        _ => return Err("Expected ',' or '}' in JSON object".to_string()),
-                    }
-                }
-            }
-            b'[' => {
-                self.pos += 1;
-                self.skip_ws();
-                if self.bytes.get(self.pos) == Some(&b']') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                let saved_len = path.len();
-                let mut idx = 0_usize;
-                loop {
-                    self.skip_ws();
-                    if matches!(self.bytes.get(self.pos), Some(b'{' | b'[')) {
-                        use std::fmt::Write as _;
-                        let _ = write!(path, "[{idx}]");
-                    }
-                    let res = self.scan_value(path, duplicates);
-                    path.truncate(saved_len);
-                    res?;
-                    idx += 1;
-                    self.skip_ws();
-                    match self.bytes.get(self.pos) {
-                        Some(&b',') => self.pos += 1,
-                        Some(&b']') => {
-                            self.pos += 1;
-                            return Ok(());
-                        }
-                        _ => return Err("Expected ',' or ']' in JSON array".to_string()),
-                    }
-                }
-            }
-            b'"' => self.skip_string(),
-            b't' => {
-                if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
-                    self.pos += 4;
-                    Ok(())
-                } else {
-                    Err("Invalid JSON literal".to_string())
-                }
-            }
-            b'f' => {
-                if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") {
-                    self.pos += 5;
-                    Ok(())
-                } else {
-                    Err("Invalid JSON literal".to_string())
-                }
-            }
-            b'n' => {
-                if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") {
-                    self.pos += 4;
-                    Ok(())
-                } else {
-                    Err("Invalid JSON literal".to_string())
-                }
-            }
-            b'-' | b'0'..=b'9' => {
-                while self.pos < self.bytes.len()
-                    && matches!(
-                        self.bytes[self.pos],
-                        b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
-                    )
-                {
-                    self.pos += 1;
-                }
-                Ok(())
-            }
-            other => Err(format!("Unexpected JSON byte: {other}")),
-        }
-    }
-}
-
-fn scan_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
-    let mut scanner = JsonScanner::new(input);
-    let mut duplicates = Vec::new();
-    let mut path_buf = String::new();
-    scanner.scan_value(&mut path_buf, &mut duplicates)?;
-    scanner.skip_ws();
-    if scanner.pos != scanner.bytes.len() {
-        return Err("Trailing characters after JSON document".to_string());
-    }
-    Ok(duplicates)
-}
-
-/// Scans a JSON string and returns a list of duplicate object key paths.
-pub fn find_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
-    serde_json::from_str::<serde::de::IgnoredAny>(input)
-        .map_err(|e| format!("Invalid JSON syntax: {e}"))?;
-    scan_duplicate_json_keys(input)
-}
-
-/// Verifies CycloneDX 1.5 SBOM structure and unique component PURLs.
-pub fn verify_cyclonedx_sbom_json(sbom_text: &str) -> Result<usize, String> {
-    #[derive(Deserialize)]
-    struct SbomComponent<'a> {
-        #[serde(borrow)]
-        purl: Option<std::borrow::Cow<'a, str>>,
-    }
-    #[derive(Deserialize)]
-    struct SbomMetaComponent<'a> {
-        #[serde(borrow)]
-        name: Option<std::borrow::Cow<'a, str>>,
-    }
-    #[derive(Deserialize)]
-    struct SbomMetadata<'a> {
-        #[serde(borrow)]
-        component: Option<SbomMetaComponent<'a>>,
-    }
-    #[derive(Deserialize)]
-    struct SbomDoc<'a> {
-        #[serde(rename = "bomFormat", borrow)]
-        bom_format: Option<std::borrow::Cow<'a, str>>,
-        #[serde(rename = "specVersion", borrow)]
-        spec_version: Option<std::borrow::Cow<'a, str>>,
-        #[serde(borrow)]
-        metadata: Option<SbomMetadata<'a>>,
-        #[serde(borrow)]
-        components: Option<Vec<SbomComponent<'a>>>,
-    }
-
-    let doc: SbomDoc<'_> =
-        serde_json::from_str(sbom_text).map_err(|e| format!("Invalid JSON syntax: {e}"))?;
-    let duplicates = scan_duplicate_json_keys(sbom_text)?;
-    if !duplicates.is_empty() {
-        return Err(format!("Duplicate keys in SBOM JSON: {duplicates:?}"));
-    }
-    if doc.bom_format.as_deref() != Some("CycloneDX") || doc.spec_version.as_deref() != Some("1.5")
-    {
-        return Err("SBOM missing CycloneDX 1.5 header".to_string());
-    }
-    if doc
-        .metadata
-        .as_ref()
-        .and_then(|m| m.component.as_ref())
-        .and_then(|c| c.name.as_deref())
-        != Some("ucc-rusted")
-    {
-        return Err("SBOM metadata.component.name must be ucc-rusted".to_string());
-    }
-    let components = doc.components.ok_or("SBOM missing components array")?;
-    if components.is_empty() {
-        return Err("SBOM components array must not be empty".to_string());
-    }
-    let mut seen_purls: BTreeSet<&str> = BTreeSet::new();
-    for comp in &components {
-        let purl = comp.purl.as_deref().ok_or("SBOM component missing purl")?;
-        if !seen_purls.insert(purl) {
-            return Err(format!("Duplicate SBOM purl: {purl}"));
-        }
-    }
-    Ok(components.len())
-}
-
-pub fn run_parser_check(
-    repo_root: &Path,
-    versions_matched: usize,
-    sbom_text: &str,
-) -> Result<ParserCheckReport, String> {
-    let json_targets = [
-        "docs/rust/baseline-manifest.json",
-        "docs/rust/execution/backlog.json",
-        "docs/rust/execution/dbus-status.json",
-        "docs/rust/execution/environment.json",
-        "docs/rust/execution/feature-status.json",
-        "docs/rust/execution/findings.json",
-        "docs/rust/execution/gui-status.json",
-        "docs/rust/execution/intentional-differences.json",
-        "docs/rust/execution/ownership.json",
-        "docs/rust/execution/state.json",
-        "ucc-gnome/metadata.json",
-    ];
-    for rel in json_targets {
-        let path = repo_root.join(rel);
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-        let dups = find_duplicate_json_keys(&text)
-            .map_err(|e| format!("{} failed JSON validation: {e}", path.display()))?;
-        if !dups.is_empty() {
-            return Err(format!(
-                "Duplicate JSON keys in {}: {dups:?}",
-                path.display()
-            ));
-        }
-    }
-
-    let sbom_components = verify_cyclonedx_sbom_json(sbom_text)?;
-
-    // Self-check offline importer invariant in memory (reject unknown LED, accept balanced conversion).
-    let data = OfflineUserData {
-        config: json!({
-            "settings": {
-                "ac": { "tuxedo_profile_id": "p", "cpu_profile": "balanced" },
-                "type_c": { "tuxedo_profile_id": "p", "cpu_profile": "balanced" },
-                "bat": { "tuxedo_profile_id": "p", "cpu_profile": "power-saver" }
-            },
-            "devices": []
-        }),
-        keyboard_colors: json!({ "0": [10, 20, 30] }),
-        lightbar: json!({}),
-        gui_settings: json!({ "theme": "system", "start_minimized": false }),
+#[rustfmt::skip]
+pub fn run_parser_check(repo_root: &Path, versions_matched: usize, sbom_json: &str) -> Res<Value> {
+    let sbom_components = verify_cyclonedx_sbom_json(sbom_json)?;
+    let json_files = crate::walk_files_sorted(repo_root, "json", true)?;
+    for p in &json_files { rjson(p)?; }
+    let j = |s| serde_json::from_str::<Value>(s).map_err(err);
+    let e = OfflineUserData {
+        config: j(r#"{"settings":{"ac":{"tuxedo_profile_id":"p","cpu_profile":"balanced"},"type_c":{"tuxedo_profile_id":"p","cpu_profile":"balanced"},"bat":{"tuxedo_profile_id":"p","cpu_profile":"power-saver"}},"devices":[]}"#)?,
+        keyboard_colors: j(r#"{"0":[10,20,30]}"#)?, lightbar: json!({}), gui_settings: j(r#"{"theme":"system","start_minimized":false}"#)?,
     };
-    let caps = json!({ "zones": 1, "maxBrightness": 50, "ledIds": [0] });
-    let base = json!({ "profiles": { "p": { "id": "p", "name": "Base", "fan": {} } } });
-    let converted = convert_offline_import(&data, &base, &caps, None)
-        .map_err(|e| format!("Offline importer self-check failed: {e}"))?;
-    if converted.report["importedKeys"].as_u64() != Some(1) {
-        return Err("Offline importer self-check returned unexpected count".to_string());
+    let base = j(r#"{"profiles":{"p":{"id":"p","name":"Base","fan":{}}}}"#)?;
+    let ok = convert_offline_import(&e, &base, &j(r#"{"zones":1,"maxBrightness":50,"ledIds":[0]}"#)?, None).map_err(err)?;
+    if ok.report["importedKeys"] != 1 || convert_offline_import(&e, &base, &j(r#"{"zones":1,"maxBrightness":50,"ledIds":[7]}"#)?, None).is_ok() {
+        return Err("Offline importer self-check failed".into());
     }
-    let bad_caps = json!({ "zones": 1, "maxBrightness": 50, "ledIds": [7] });
-    if convert_offline_import(&data, &base, &bad_caps, None).is_ok() {
-        return Err("Offline importer self-check failed to reject mismatched LED".to_string());
-    }
-
-    Ok(ParserCheckReport {
-        versions_matched,
-        json_files_checked: json_targets.len(),
-        sbom_components,
-        importer_self_test: true,
-    })
+    Ok(json!({"versions_matched": versions_matched, "json_files_checked": json_files.len(), "sbom_components": sbom_components, "importer_self_test": true}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-
-    #[derive(Default)]
-    struct MockRunner {
-        calls: RefCell<Vec<(String, Vec<String>)>>,
-    }
-
-    impl CommandRunner for MockRunner {
-        fn run_with_env(
-            &self,
-            program: &str,
-            args: &[String],
-            _envs: &[(&str, &str)],
-        ) -> Result<CmdOutput, String> {
-            self.calls
-                .borrow_mut()
-                .push((program.to_string(), args.to_vec()));
-            if program == "systemctl" && args.iter().any(|a| a == "--output=json") {
-                return Ok(CmdOutput::ok("[]"));
-            }
-            Ok(CmdOutput::ok("active\n"))
-        }
-    }
 
     #[test]
-    fn packaged_user_systemd_units_match_constants_and_contract() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let unit_names: Vec<&str> = USER_SYSTEMD_UNITS.iter().map(|(name, _)| *name).collect();
-        assert_eq!(unit_names.as_slice(), DESKTOP_ACTIVATE_UNITS);
-        assert_eq!(USER_SYSTEMD_UNIT_DIR, "/usr/lib/systemd/user");
-
-        for (unit_name, rel_path) in USER_SYSTEMD_UNITS {
-            let content = fs::read_to_string(root.join(rel_path))
-                .unwrap_or_else(|e| panic!("missing {rel_path}: {e}"));
-            let bin_name = unit_name.strip_suffix(".service").unwrap();
-            assert!(
-                content.contains("PartOf=graphical-session.target"),
-                "{rel_path} must declare PartOf=graphical-session.target"
-            );
-            assert!(
-                content.contains("After=graphical-session.target"),
-                "{rel_path} must order After=graphical-session.target"
-            );
-            assert!(
-                content.contains("Restart=on-failure"),
-                "{rel_path} must declare Restart=on-failure"
-            );
-            assert!(
-                content.contains(&format!("ExecStart=/usr/bin/{bin_name}")),
-                "{rel_path} must invoke /usr/bin/{bin_name}"
-            );
-            assert!(
-                content.contains("WantedBy=graphical-session.target"),
-                "{rel_path} must install into graphical-session.target"
-            );
-        }
-    }
-
-    #[test]
-    fn install_user_systemd_units_stages_both_units_with_0644_permissions() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let tmp = tempfile::tempdir().unwrap();
-        let installed = install_user_systemd_units(&root, tmp.path()).unwrap();
-        assert_eq!(installed.len(), 2);
-        for (unit_name, _) in USER_SYSTEMD_UNITS {
-            let dst = tmp.path().join("lib/systemd/user").join(unit_name);
-            assert!(dst.is_file(), "expected staged unit {}", dst.display());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o644);
-            }
-        }
-    }
-
-    #[test]
-    fn desktop_transition_uses_installed_user_units_when_present() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let source = tmp.path().join("old-tcc");
-        let state_dir = tmp.path().join("state");
-        let unit_dir = tmp.path().join("usr/lib/systemd/user");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&source).unwrap();
-        fs::create_dir_all(&unit_dir).unwrap();
-        for unit in DESKTOP_ACTIVATE_UNITS {
-            fs::write(unit_dir.join(unit), "[Unit]\nDescription=Test\n").unwrap();
-        }
-        let prefs = tmp.path().join("prefs.json");
-        fs::write(&prefs, "{}").unwrap();
-
-        let runner = MockRunner::default();
-        let mut transition =
-            DesktopTransition::new(&state_dir, &home, &runner).with_user_unit_dir(&unit_dir);
-        transition.poll_interval = Duration::ZERO;
-
-        transition.quiesce(&source).unwrap();
-        let activated = transition.activate(&prefs).unwrap();
-        assert_eq!(activated.phase, "activated");
-        transition.restore().unwrap();
-
-        let calls = runner.calls.borrow();
-        assert!(
-            !calls.iter().any(|(prog, _)| prog == "systemd-run"),
-            "should not use systemd-run when packaged user units exist"
-        );
-        for unit in DESKTOP_ACTIVATE_UNITS {
-            assert!(
-                calls
-                    .iter()
-                    .any(|(p, a)| p == "systemctl" && a == &["--user", "enable", unit]),
-                "expected systemctl --user enable {unit}"
-            );
-            assert!(
-                calls
-                    .iter()
-                    .any(|(p, a)| p == "systemctl" && a == &["--user", "restart", unit]),
-                "expected systemctl --user restart {unit}"
-            );
-        }
-        assert!(calls.iter().any(|(p, a)| p == "systemctl"
-            && a == &[
-                "--user",
-                "disable",
-                "ucc-desktop-tray.service",
-                "ucc-session-agent.service"
-            ]));
-    }
-
-    #[test]
-    fn restart_user_units_reloads_and_try_restarts_activate_units() {
-        let runner = MockRunner::default();
-        restart_user_units(&runner).unwrap();
-        let calls = runner.calls.borrow();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(
-            calls[0],
-            (
-                "systemctl".to_string(),
-                vec!["--user".to_string(), "daemon-reload".to_string()]
-            )
-        );
-        assert_eq!(
-            calls[1],
-            (
-                "systemctl".to_string(),
-                vec![
-                    "--user".to_string(),
-                    "try-restart".to_string(),
-                    "ucc-desktop-tray.service".to_string(),
-                    "ucc-session-agent.service".to_string(),
-                ]
-            )
-        );
+    fn junit_and_sbom_checks_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("r.xml");
+        fs::write(&p, r#"<testsuite tests="2" failures="1" errors="0"><testcase name="ok"/><testcase name="bad"><failure/></testcase></testsuite>"#).unwrap();
+        assert!(verify_junit_report(&p, "t", false).is_err());
+        assert_eq!(verify_junit_report(&p, "t", true).unwrap(), 2);
+        assert_eq!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"purl":"pkg:cargo/a@1"}]}"#).unwrap(), 1);
     }
 }

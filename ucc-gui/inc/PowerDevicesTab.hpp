@@ -12,6 +12,7 @@
 #include <QPushButton>
 #include <QVector>
 #include <array>
+#include "AsyncOpSlot.hpp"
 #include "UccdClient.hpp"
 
 namespace ucc {
@@ -34,6 +35,7 @@ private:
   void save();
   void scan();
   void showStatus(const QString &json);
+  void applyStatusObject(const QJsonObject &status);
   void filter();
   UccdClient *m_client;
   QJsonObject m_settings;
@@ -46,8 +48,10 @@ private:
   QLabel *m_status = nullptr;
   QLineEdit *m_search = nullptr;
   QPushButton *m_save = nullptr,*m_scan = nullptr;
-  quint64 m_generation = 0;
-  bool m_busy = false;
+  AsyncOpSlot m_op;
+  AsyncOpSlot m_statusOp;
+  QJsonObject m_lastStatusObject;
+  bool m_hasLastStatus = false;
   bool m_available = false;
 };
 }

@@ -563,10 +563,12 @@ fn custom_fan_profile_accepts_float_pump_temperatures_from_real_settings() {
     let root = tempfile::tempdir().unwrap();
     let settings_path = root.path().join("settings.json");
     let custom_fan_id = "frixit-tcc-l287pgdbmxpmks8k9ai";
+    let mut ac_profile = default_high_performance_profile();
+    ac_profile.id = "frixit-ac".into();
     let settings_json = serde_json::json!({
         "stateMap": { "power_ac": "frixit-ac" },
         "profiles": {
-            "frixit-ac": default_high_performance_profile()
+            "frixit-ac": ac_profile
         },
         "customFanProfiles": {
             custom_fan_id: {
@@ -689,7 +691,13 @@ fn performance_governor_epp_ebusy_does_not_trigger_repeated_reapply() {
 
         fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
             if path.file_name().and_then(|n| n.to_str()) == Some("energy_performance_preference") {
+                #[cfg(unix)]
                 return Err(std::io::Error::from_raw_os_error(nix::libc::EBUSY));
+                #[cfg(not(unix))]
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ResourceBusy,
+                    "EBUSY",
+                ));
             }
             self.inner.write(path, content)
         }

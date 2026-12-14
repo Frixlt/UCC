@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Choice, Icon, Icons, Labels, LangOptionData, PolicyTripleRow, Style } from "../theme.slint";
+import {
+    ActionButton,
+    Badge,
+    Card,
+    DropdownPicker,
+    InputBox,
+    RangeSlider,
+    SegmentedControl,
+    ToggleSwitch,
+} from "../widgets.slint";
+
+export component SettingsPage inherits VerticalLayout {
+    in property <Labels> t;
+    in property <int> tab;
+    in property <bool> online;
+    in property <bool> compact: false;
+
+    // Tab 0: General
+    in property <bool> highlight-lang;
+    in property <string> lang-filter;
+    in property <[LangOptionData]> languages;
+    in property <int> theme-idx;
+    in property <bool> theme-auto;
+    in property <int> renderer-mode;
+    in property <bool> renderer-battery-eco;
+    in property <string> active-renderer-label;
+    in property <int> motion-mode;
+    in property <bool> motion-battery-save;
+    in property <string> shortcut;
+    in property <bool> recorder;
+    in property <string> qt-path;
+
+    // Tab 1: Appearance
+    in property <bool> rail;
+    in property <bool> modular;
+    in property <bool> opaque;
+    in property <int> window-level;
+    in property <int> side-level;
+    in property <bool> linked-side;
+    in property <int> density-idx;
+    in property <int> tint-idx;
+    in property <int> blur-idx;
+    in property <string> compositor-name;
+    in property <string> effective-alpha;
+
+    // Tab 2: Experimental
+    in property <bool> mux-writable;
+    in property <[Choice]> mux-choices;
+    in property <string> mux-confirm-mode;
+    in property <[PolicyTripleRow]> hotkey-rows;
+
+    callback action(string);
+    callback edit(string, string);
+
+    spacing: 14px;
+
+    // Tab 0: General
+    if root.tab == 0: VerticalLayout {
+        spacing: 14px;
+
+        // Language Card (globe button target)
+        Card {
+            dense: true;
+            highlighted: root.highlight-lang;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon { d: Icons.globe; size: 18px; tint: root.highlight-lang ? Style.p.accent : Style.p.ink; }
+                    }
+                    Text {
+                        text: root.t.language-title;
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: root.highlight-lang ? Style.p.accent : Style.p.ink;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    InputBox {
+                        width: 240px;
+                        value: root.lang-filter;
+                        placeholder: root.t.find-language + " · English, ru…";
+                        search-icon: true;
+                        edited(s) => { root.edit("lang-filter", s); }
+                    }
+                }
+
+                if root.languages.length == 0: Text {
+                    text: root.t.lang-not-found;
+                    font-size: 13px;
+                    color: Style.p.mut-fg;
+                }
+
+                if root.languages.length > 0: HorizontalLayout {
+                    spacing: 10px;
+                    for lang in root.languages: Rectangle {
+                        horizontal-stretch: 1;
+                        min-height: 44px;
+                        border-radius: 8px;
+                        background: lang.active ? Style.p.accent.with-alpha(0.08) : Style.p.solid;
+                        border-width: 1px;
+                        border-color: lang.active ? Style.p.accent : l-area.has-hover ? Style.p.accent : Style.p.line;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 8px;
+                            Text {
+                                text: lang.native + "  " + lang.other;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: lang.active ? Style.p.accent : Style.p.ink;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: lang.tag;
+                                font-size: 12px;
+                                color: Style.p.mut-fg;
+                                vertical-alignment: center;
+                            }
+                            if lang.active: VerticalLayout {
+                                alignment: center;
+                                Icon { d: Icons.check; size: 16px; tint: Style.p.accent; }
+                            }
+                        }
+
+                        l-area := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.action(lang.cmd); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Interface Card
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 14px;
+                Text { text: root.t.interface-title; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+
+                HorizontalLayout {
+                    Text { text: root.t.theme; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                    SegmentedControl {
+                        items: [
+                            { title: root.t.dark, id: "theme:0", active: !root.theme-auto && root.theme-idx == 0, disabled: false, danger: false, tip: "" },
+                            { title: root.t.light, id: "theme:1", active: !root.theme-auto && root.theme-idx == 1, disabled: false, danger: false, tip: "" },
+                            { title: root.t.hc-dark, id: "theme:2", active: !root.theme-auto && root.theme-idx == 2, disabled: false, danger: false, tip: "" },
+                            { title: root.t.hc-light, id: "theme:3", active: !root.theme-auto && root.theme-idx == 3, disabled: false, danger: false, tip: "" },
+                            { title: root.t.theme-auto, id: "theme:4", active: root.theme-auto, disabled: false, danger: false, tip: "" },
+                        ];
+                        selected(id) => { root.action(id); }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Style.p.line; }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        Text { text: root.t.motion; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                        SegmentedControl {
+                            items: [
+                                { title: root.t.motion-off, id: "motion:0", active: root.motion-mode == 0, disabled: false, danger: false, tip: "" },
+                                { title: root.t.motion-economy, id: "motion:1", active: root.motion-mode == 1, disabled: false, danger: false, tip: "" },
+                                { title: root.t.motion-full, id: "motion:2", active: root.motion-mode == 2, disabled: false, danger: false, tip: "" },
+                            ];
+                            selected(id) => { root.action(id); }
+                        }
+                    }
+                    HorizontalLayout {
+                        Text { text: root.t.motion-battery-save; font-size: 13px; color: Style.p.sub; vertical-alignment: center; horizontal-stretch: 1; }
+                        ToggleSwitch {
+                            checked: root.motion-battery-save;
+                            on-text: root.t.on;
+                            off-text: root.t.off;
+                            toggled => { root.action("motion-battery"); }
+                        }
+                    }
+                    Text { text: root.t.motion-battery-hint; font-size: 12px; color: Style.p.mut-fg; wrap: word-wrap; }
+                }
+
+                Rectangle { height: 1px; background: Style.p.line; }
+
+                HorizontalLayout {
+                    Text { text: root.t.opacity-density; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                    ActionButton {
+                        text: root.t.appearance;
+                        icon-right: true;
+                        icon-d: Icons.arrow;
+                        clicked => { root.action("tab:1"); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.t.shortcut; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                    ActionButton {
+                        text: root.recorder ? root.t.press-shortcut : root.shortcut;
+                        chosen: root.recorder;
+                        icon-d: Icons.search;
+                        clicked => { root.action("record"); }
+                    }
+                    if root.shortcut != "Ctrl+Space": ActionButton {
+                        text: root.t.reset;
+                        compact: true;
+                        clicked => { root.action("default-key"); }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Style.p.line; }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Qt QSettings · INI"; font-size: 13px; color: Style.p.sub; vertical-alignment: center; }
+                    InputBox {
+                        horizontal-stretch: 1;
+                        value: root.qt-path;
+                        placeholder: "~/.config/uniwill/ucc-gui.conf";
+                        edited(s) => { root.edit("qt", s); }
+                    }
+                    ActionButton { text: root.t.import-qt; clicked => { root.action("import-qt"); } }
+                }
+            }
+        }
+    }
+
+    // Tab 1: Appearance (Layout + Window/Sidebar/Card transparency + Blur + Density + Tint)
+    if root.tab == 1: VerticalLayout {
+        spacing: 14px;
+
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                Text { text: root.t.layout-title; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+                HorizontalLayout {
+                    Text { text: root.t.navigation; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                    SegmentedControl {
+                        items: [
+                            { title: root.t.full, id: "nav:0", active: !root.rail, disabled: false, danger: false, tip: "" },
+                            { title: root.t.rail, id: "nav:1", active: root.rail, disabled: false, danger: false, tip: "" },
+                        ];
+                        selected(id) => { root.action(id); }
+                    }
+                }
+                HorizontalLayout {
+                    Text { text: root.t.overview-layout; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                    ActionButton {
+                        text: root.t.edit-dashboard-btn;
+                        icon-right: true;
+                        icon-d: Icons.arrow;
+                        clicked => { root.action("edit-home-from-settings"); }
+                    }
+                }
+            }
+        }
+
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 14px;
+                HorizontalLayout {
+                    Text { text: root.t.glass-title; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                    Badge { text: root.effective-alpha; tone: 0; }
+                }
+
+                if !root.compact: HorizontalLayout {
+                    spacing: 20px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            Text { text: root.t.window; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                            RangeSlider {
+                                low: 60;
+                                high: 100;
+                                value: root.opaque ? 100 : root.window-level;
+                                suffix: "%";
+                                disabled: root.opaque;
+                                changed(v) => { root.action("window:" + v); }
+                            }
+                        }
+                        HorizontalLayout {
+                            Text { text: root.t.sidebar; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                            RangeSlider {
+                                low: 55;
+                                high: 100;
+                                value: root.opaque ? 100 : root.side-level;
+                                suffix: "%";
+                                disabled: root.opaque || root.linked-side;
+                                changed(v) => { root.action("side:" + v); }
+                            }
+                        }
+                        HorizontalLayout {
+                            Text { text: root.t.link-to-window; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                            ToggleSwitch {
+                                checked: root.linked-side;
+                                on-text: root.t.on;
+                                off-text: root.t.off;
+                                disabled: root.opaque;
+                                toggled => { root.action("linked-side"); }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            Text { text: root.t.card-density; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                            SegmentedControl {
+                                compact: true;
+                                items: [
+                                    { title: "+5%", id: "density:0", active: root.density-idx == 0, disabled: root.opaque, danger: false, tip: "" },
+                                    { title: "+10%", id: "density:1", active: root.density-idx == 1, disabled: root.opaque, danger: false, tip: "" },
+                                    { title: "+15%", id: "density:2", active: root.density-idx == 2, disabled: root.opaque, danger: false, tip: "" },
+                                    { title: "100%", id: "density:3", active: root.density-idx == 3, disabled: root.opaque, danger: false, tip: "" },
+                                ];
+                                selected(id) => { root.action(id); }
+                            }
+                        }
+                        HorizontalLayout {
+                            Text { text: root.t.surface-tint; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                            SegmentedControl {
+                                compact: true;
+                                items: [
+                                    { title: root.t.tint-neutral, id: "tint:0", active: root.tint-idx == 0, disabled: false, danger: false, tip: "" },
+                                    { title: root.t.tint-theme, id: "tint:1", active: root.tint-idx == 1, disabled: false, danger: false, tip: "" },
+                                    { title: root.t.tint-accent, id: "tint:2", active: root.tint-idx == 2, disabled: false, danger: false, tip: "" },
+                                ];
+                                selected(id) => { root.action(id); }
+                            }
+                        }
+                        HorizontalLayout {
+                            Text { text: root.t.blur-mode; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                            SegmentedControl {
+                                compact: true;
+                                items: [
+                                    { title: root.t.auto-word, id: "blur:0", active: root.blur-idx == 0, disabled: root.compositor-name == "", danger: false, tip: "" },
+                                    { title: root.t.on, id: "blur:1", active: root.blur-idx == 1, disabled: root.compositor-name == "", danger: false, tip: "" },
+                                    { title: root.t.off, id: "blur:2", active: root.blur-idx == 2, disabled: false, danger: false, tip: "" },
+                                ];
+                                selected(id) => { root.action(id); }
+                            }
+                        }
+                    }
+                }
+                if root.compact: VerticalLayout {
+                    spacing: 12px;
+                    HorizontalLayout {
+                        Text { text: root.t.window; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        RangeSlider {
+                            low: 60;
+                            high: 100;
+                            value: root.opaque ? 100 : root.window-level;
+                            suffix: "%";
+                            disabled: root.opaque;
+                            changed(v) => { root.action("window:" + v); }
+                        }
+                    }
+                    HorizontalLayout {
+                        Text { text: root.t.sidebar; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        RangeSlider {
+                            low: 55;
+                            high: 100;
+                            value: root.opaque ? 100 : root.side-level;
+                            suffix: "%";
+                            disabled: root.opaque || root.linked-side;
+                            changed(v) => { root.action("side:" + v); }
+                        }
+                    }
+                    HorizontalLayout {
+                        Text { text: root.t.link-to-window; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                        ToggleSwitch {
+                            checked: root.linked-side;
+                            on-text: root.t.on;
+                            off-text: root.t.off;
+                            disabled: root.opaque;
+                            toggled => { root.action("linked-side"); }
+                        }
+                    }
+                    HorizontalLayout {
+                        Text { text: root.t.card-density; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        SegmentedControl {
+                            compact: true;
+                            items: [
+                                { title: "+5%", id: "density:0", active: root.density-idx == 0, disabled: root.opaque, danger: false, tip: "" },
+                                { title: "+10%", id: "density:1", active: root.density-idx == 1, disabled: root.opaque, danger: false, tip: "" },
+                                { title: "+15%", id: "density:2", active: root.density-idx == 2, disabled: root.opaque, danger: false, tip: "" },
+                                { title: "100%", id: "density:3", active: root.density-idx == 3, disabled: root.opaque, danger: false, tip: "" },
+                            ];
+                            selected(id) => { root.action(id); }
+                        }
+                    }
+                    HorizontalLayout {
+                        Text { text: root.t.surface-tint; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        SegmentedControl {
+                            compact: true;
+                            items: [
+                                { title: root.t.tint-neutral, id: "tint:0", active: root.tint-idx == 0, disabled: false, danger: false, tip: "" },
+                                { title: root.t.tint-theme, id: "tint:1", active: root.tint-idx == 1, disabled: false, danger: false, tip: "" },
+                                { title: root.t.tint-accent, id: "tint:2", active: root.tint-idx == 2, disabled: false, danger: false, tip: "" },
+                            ];
+                            selected(id) => { root.action(id); }
+                        }
+                    }
+                    HorizontalLayout {
+                        Text { text: root.t.blur-mode; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        SegmentedControl {
+                            compact: true;
+                            items: [
+                                { title: root.t.auto-word, id: "blur:0", active: root.blur-idx == 0, disabled: root.compositor-name == "", danger: false, tip: "" },
+                                { title: root.t.on, id: "blur:1", active: root.blur-idx == 1, disabled: root.compositor-name == "", danger: false, tip: "" },
+                                { title: root.t.off, id: "blur:2", active: root.blur-idx == 2, disabled: false, danger: false, tip: "" },
+                            ];
+                            selected(id) => { root.action(id); }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    Text { text: root.t.compositor; font-size: 12px; color: Style.p.mut-fg; horizontal-stretch: 1; }
+                    Text { text: root.compositor-name == "" ? root.t.opaque : root.compositor-name; font-size: 12px; font-weight: 600; color: root.opaque ? Style.p.warn : Style.p.accent; }
+                }
+            }
+        }
+
+        // Rendering Acceleration Card
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                HorizontalLayout {
+                    Text { text: root.t.render-title; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    if root.active-renderer-label != "": Badge { text: root.active-renderer-label; tone: 1; }
+                }
+                HorizontalLayout {
+                    Text { text: root.t.render-title; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                    SegmentedControl {
+                        items: [
+                            { title: root.t.render-cpu, id: "renderer:0", active: root.renderer-mode == 0, disabled: false, danger: false, tip: "" },
+                            { title: root.t.render-igpu, id: "renderer:1", active: root.renderer-mode == 1, disabled: false, danger: false, tip: root.t.render-igpu-tip },
+                            { title: root.t.render-dgpu, id: "renderer:2", active: root.renderer-mode == 2, disabled: false, danger: false, tip: "" },
+                        ];
+                        selected(id) => { root.action(id); }
+                    }
+                }
+                HorizontalLayout {
+                    Text { text: root.t.render-battery-eco; font-size: 13px; color: Style.p.sub; vertical-alignment: center; horizontal-stretch: 1; }
+                    ToggleSwitch {
+                        checked: root.renderer-battery-eco;
+                        on-text: root.t.on;
+                        off-text: root.t.off;
+                        toggled => { root.action("renderer-battery"); }
+                    }
+                }
+                Text { text: root.t.render-battery-hint; font-size: 12px; color: Style.p.mut-fg; wrap: word-wrap; }
+            }
+        }
+    }
+
+    // Tab 2: Experimental (MUX + WMI Hotkeys)
+    if root.tab == 2: VerticalLayout {
+        spacing: 14px;
+
+        if root.mux-confirm-mode != "": Card {
+            dense: true;
+            highlighted: true;
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 10px;
+                Text { text: "MUX · " + root.mux-confirm-mode; font-size: 13px; font-weight: 600; color: Style.p.warn; horizontal-stretch: 1; vertical-alignment: center; }
+                ActionButton { text: root.t.apply; primary: true; compact: true; clicked => { root.action("confirm"); } }
+                ActionButton { text: root.t.back; compact: true; clicked => { root.action("cancel"); } }
+            }
+        }
+
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                HorizontalLayout {
+                    Text { text: "Display MUX"; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    if !root.mux-writable: Badge { text: "BIOS / EC"; tone: 3; }
+                    if root.mux-writable && root.mux-choices.length > 0: SegmentedControl {
+                        items: root.mux-choices;
+                        selected(id) => { root.action(id); }
+                    }
+                }
+            }
+        }
+
+        if root.hotkey-rows.length > 0: Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                Text { text: root.t.hotkeys-card; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+                for hk in root.hotkey-rows: HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: hk.label;
+                        font-size: 13px;
+                        color: Style.p.ink;
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    DropdownPicker {
+                        width: 260px;
+                        horizontal-stretch: 0;
+                        value: hk.val-ac;
+                        options: hk.opts-ac;
+                        disabled: !root.online;
+                        clicked => { root.action(hk.cmd-ac); }
+
+                    }
+                }
+            }
+        }
+    }
+}

@@ -151,7 +151,7 @@ impl NotificationMonitorParser {
         count
     }
 
-    /// Flushes a trailing header line if the stream ended right after a `member=Notify` header.
+    /// Clears buffered partial line and parser state (e.g., before respawning dbus-monitor).
     pub fn reset(&mut self) {
         self.pending.clear();
         self.dropping = false;

@@ -20,9 +20,8 @@
 #include "FluentToggle.hpp"
 #include "PreviewMode.hpp"
 #include "SystemMonitor.hpp"
+#include "UccdClient.hpp"
 
-#include <QDBusConnection>
-#include <QDBusConnectionInterface>
 #include <QHBoxLayout>
 #include <QMainWindow>
 #include <QStatusBar>
@@ -31,9 +30,11 @@
 namespace ucc
 {
 
-HardwareTab::HardwareTab( SystemMonitor *systemMonitor, QWidget *parent )
+HardwareTab::HardwareTab( SystemMonitor *systemMonitor, QWidget *parent, UccdClient *client )
   : QWidget( parent )
   , m_systemMonitor( systemMonitor )
+  , m_uccdClient( client )
+  , m_daemonConnected( client && client->isConnected() )
 {
   setupUI();
   connectSignals();
@@ -73,6 +74,10 @@ void HardwareTab::connectSignals()
   // Outbound: user changes -> daemon
   connect( m_displayBrightnessSlider, &QSlider::valueChanged,
            this, &HardwareTab::onDisplayBrightnessSliderChanged );
+  connect( m_displayBrightnessSlider, &QSlider::sliderReleased, this, [this]() {
+    if ( !m_pendingBrightnessTarget.has_value() )
+      onDisplayBrightnessUpdated();
+  } );
 
   connect( m_webcamCheckBox, &QCheckBox::toggled,
            this, &HardwareTab::onWebcamToggled );
@@ -91,39 +96,26 @@ void HardwareTab::connectSignals()
              this, &HardwareTab::onFnLockUpdated );
   }
 
-  m_serviceWatcher = new QDBusServiceWatcher(
-      QStringLiteral( "com.uniwill.uccd" ),
-      QDBusConnection::systemBus(),
-      QDBusServiceWatcher::WatchForRegistration
-        | QDBusServiceWatcher::WatchForUnregistration
-        | QDBusServiceWatcher::WatchForOwnerChange,
-      this );
-  connect( m_serviceWatcher, &QDBusServiceWatcher::serviceRegistered, this, [this]( const QString & ) {
-    m_daemonConnected = true;
-    refreshCapabilities();
-  } );
-  connect( m_serviceWatcher, &QDBusServiceWatcher::serviceUnregistered, this, [this]( const QString & ) {
+  if ( m_uccdClient )
+  {
+    connect( m_uccdClient, &UccdClient::connectionStatusChanged,
+             this, &HardwareTab::onConnectionStatusChanged );
+  }
+}
+
+void HardwareTab::onConnectionStatusChanged( bool connected )
+{
+  if ( !connected )
+  {
     handleDaemonDisconnected();
-  } );
-  connect( m_serviceWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
-           [this]( const QString &, const QString &oldOwner, const QString &newOwner ) {
-    if ( newOwner.isEmpty() )
-    {
-      handleDaemonDisconnected();
-    }
-    else if ( !oldOwner.isEmpty() && oldOwner != newOwner )
-    {
-      m_daemonConnected = true;
-      m_pendingBrightnessTarget.reset();
-      m_pendingWebcamTarget.reset();
-      m_pendingFnLockTarget.reset();
-      refreshCapabilities();
-    }
-  } );
-  if ( auto *busIface = QDBusConnection::systemBus().interface() )
-    m_daemonConnected = busIface->isServiceRegistered( QStringLiteral( "com.uniwill.uccd" ) ).value();
-  else
-    m_daemonConnected = false;
+    return;
+  }
+
+  m_daemonConnected = true;
+  m_pendingBrightnessTarget.reset();
+  m_pendingWebcamTarget.reset();
+  m_pendingFnLockTarget.reset();
+  refreshCapabilities();
 }
 
 void HardwareTab::initializeFromMonitor()
@@ -154,7 +146,7 @@ void HardwareTab::initializeFromMonitor()
 void HardwareTab::handleDaemonDisconnected()
 {
   m_daemonConnected = false;
-  ++m_capsGeneration;
+  m_capsOp.reset();
   m_webcamSWAvailable = false;
   m_fnLockSupported = false;
   m_pendingBrightnessTarget.reset();
@@ -172,13 +164,13 @@ void HardwareTab::refreshCapabilities()
 {
   if ( !m_daemonConnected )
     return;
-  const auto gen = ++m_capsGeneration;
+  const quint64 gen = m_capsOp.beginRead();
   readUccdBatch( this,
     { QStringLiteral( "WebcamSWAvailable" ),
       QStringLiteral( "GetFnLockSupported" ),
       QStringLiteral( "GetDisplayBrightness" ) },
     [this, gen]( const QVariantMap &caps ) {
-      if ( gen != m_capsGeneration || !m_daemonConnected )
+      if ( !m_capsOp.isCurrentRead( gen ) || !m_daemonConnected )
         return;
       m_webcamSWAvailable = caps.value( QStringLiteral( "WebcamSWAvailable" ), false ).toBool();
       m_fnLockSupported = caps.value( QStringLiteral( "GetFnLockSupported" ), false ).toBool();
@@ -286,7 +278,7 @@ void HardwareTab::onFnLockToggled( bool checked )
 
 void HardwareTab::onDisplayBrightnessUpdated()
 {
-  if ( not m_systemMonitor || m_displayBrightnessSlider->isSliderDown() )
+  if ( not m_systemMonitor )
     return;
 
   const int brightness = m_systemMonitor->displayBrightness();
@@ -298,6 +290,9 @@ void HardwareTab::onDisplayBrightnessUpdated()
       clearControlError();
     m_pendingBrightnessTarget.reset();
   }
+
+  if ( m_displayBrightnessSlider->isSliderDown() )
+    return;
 
   m_updatingFromMonitor = true;
   m_displayBrightnessSlider->setEnabled( m_daemonConnected && brightness >= 0 && !readOnlyPreview );

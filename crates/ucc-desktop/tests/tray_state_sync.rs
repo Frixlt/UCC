@@ -2,7 +2,7 @@
 use ksni::menu::MenuItem;
 use ksni::Tray;
 use tokio::sync::mpsc;
-use ucc_desktop::tray::{TrayAction, UccTray};
+use ucc_desktop::tray::{TrayAction, UccTray, NO_ACTIVE_PROFILE};
 
 #[test]
 fn queued_fan_command_is_not_displayed_as_an_applied_state() {
@@ -22,6 +22,63 @@ fn queued_fan_command_is_not_displayed_as_an_applied_state() {
     assert!(tray.menu().iter().any(
         |item| matches!(item, MenuItem::Standard(item) if item.label.starts_with("Fan: Auto"))
     ));
+}
+
+#[test]
+fn r6_1_transition_to_unapplied_clears_selection_and_never_falls_back_to_first_profile() {
+    let (sender, _receiver) = mpsc::unbounded_channel();
+    let profiles = vec!["Office".to_string(), "Gaming".to_string()];
+    let mut tray = UccTray::new(profiles.clone(), 1, sender);
+
+    assert!(tray.tool_tip().description.contains("Profile: Gaming"));
+    let initial_selected = tray
+        .menu()
+        .into_iter()
+        .find_map(|item| match item {
+            MenuItem::RadioGroup(rg) => Some(rg.selected),
+            _ => None,
+        })
+        .expect("RadioGroup present");
+    assert_eq!(initial_selected, 1);
+
+    // Transition from active index 1 -> unapplied (None + explicit label).
+    tray.set_active_profile(None, Some("Hardware Baseline (Unapplied)".to_string()));
+    let tooltip = tray.tool_tip();
+    assert!(
+        tooltip
+            .description
+            .contains("Profile: Hardware Baseline (Unapplied)"),
+        "expected unapplied label in tooltip, got: {}",
+        tooltip.description
+    );
+    assert!(
+        !tooltip.description.contains("Office"),
+        "tooltip must never fall back to profiles[0], got: {}",
+        tooltip.description
+    );
+    let radio = tray
+        .menu()
+        .into_iter()
+        .find_map(|item| match item {
+            MenuItem::RadioGroup(rg) => Some(rg),
+            _ => None,
+        })
+        .expect("RadioGroup present");
+    assert_eq!(radio.selected, NO_ACTIVE_PROFILE);
+    assert!(radio.selected >= radio.options.len());
+
+    // Transitioning back to an applied profile restores selection and tooltip.
+    tray.set_profiles(profiles, Some(1), Some("Gaming".to_string()));
+    let restored_selected = tray
+        .menu()
+        .into_iter()
+        .find_map(|item| match item {
+            MenuItem::RadioGroup(rg) => Some(rg.selected),
+            _ => None,
+        })
+        .expect("RadioGroup present");
+    assert_eq!(restored_selected, 1);
+    assert!(tray.tool_tip().description.contains("Profile: Gaming"));
 }
 
 #[tokio::test]
@@ -71,7 +128,7 @@ async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
     impl HungUccd {
         #[zbus(name = "GetDefaultProfilesJSON")]
         async fn get_default_profiles_json(&self) -> String {
-            self.entered.notify_waiters();
+            self.entered.notify_one();
             tokio::time::sleep(Duration::from_secs(30)).await;
             "[]".to_string()
         }
@@ -94,9 +151,12 @@ async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
         .unwrap();
 
     let notified = call_entered.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
     let mut tray_proc = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
         .env("DBUS_SESSION_BUS_ADDRESS", &dbus.address)
         .env("UCCD_DBUS_SERVICE", svc)
+        .env("UCCD_DBUS_SESSION", "1")
         .env("UCC_DBUS_TIMEOUT_MS", "5000")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

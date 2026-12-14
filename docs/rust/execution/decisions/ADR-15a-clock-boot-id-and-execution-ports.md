@@ -177,7 +177,7 @@ pub enum CasOutcome {
 | **Tier-1** | `Phase 0a-Clock` (`v1.1.0-pre.1`) | `uccd`, `ucc-hardware`, `ucc-dbus`, `ucc-lighting` | **89** state-влияющих точек + **7** `Mock*` |
 | **Tier-2** | `Phase 3A` (`v1.1.6`) | `ucc-session-agent` (28) + `ucc-desktop` (5) | **33** точки |
 
-- Команда **`xtask arch-check`** включает правило **`CLOCK_HYGIENE`**: **0** прямых вызовов `Instant::now` вне реализации `RealClock` в `ucc-core`, `ucc-hardware`, `uccd/src/backend/**`, `uccd/src/orchestrator.rs`, `ucc-dbus`, `ucc-lighting` (и автоматически распространяется на `ucc-contracts` и `ucc-daemon-core` после их создания в `M16.0`).
+- Команда **`xtask arch-check`** включает правило **`CLOCK_HYGIENE`**: **0** прямых вызовов `Instant::now` вне реализации `RealClock` в `ucc-core`, `ucc-hardware`, `crates/uccd/src/backend/**`, `crates/uccd/src/orchestrator.rs`, `ucc-dbus`, `ucc-lighting` (и автоматически распространяется на `ucc-contracts` и `ucc-daemon-core` после их создания в `M16.0`).
 - Вызовы `Instant::now` в unit/integration тестах (`#[cfg(test)]`) допускаются только там, где тест не проверяет детерминизм `Clock`, но новые тесты контроллеров обязаны использовать контролируемый `Clock`.
 
 ## Последствия

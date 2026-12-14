@@ -16,13 +16,17 @@ use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 #[cfg(unix)]
 use std::sync::OnceLock;
 
 /// Canonical `/dev/uwcc` character device path.
 pub const UWCC_DEVICE_PATH: &str = "/dev/uwcc";
+
+/// Mandatory Unix `open(2)` flags for `/dev/uwcc` (`O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`).
+#[cfg(unix)]
+pub const UWCC_DEVICE_OPEN_FLAGS: i32 = libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 /// Ioctl type magic byte (`'U'`, `0x55`) matching `UWCC_IOCTL_MAGIC` in `uapi/uwcc.h`.
 pub const UWCC_MAGIC: u8 = b'U';
@@ -49,7 +53,10 @@ pub const UWCC_FLAG_HAS_PWBT: u32 = 1 << 5;
 pub const UWCC_FLAG_HAS_PWDB: u32 = 1 << 6;
 pub const UWCC_FLAG_HAS_MUX: u32 = 1 << 7;
 pub const UWCC_FLAG_GPU_POWER_EIGHTH_WATTS: u32 = 1 << 8;
+/// Legacy write-only (`_IOW`) dead-man capability bit (pre-C03 kernel modules).
 pub const UWCC_FLAG_HAS_DEADMAN: u32 = 1 << 9;
+/// C03 read/write (`_IOWR`) kernel-issued monotonic token dead-man capability bit.
+pub const UWCC_FLAG_HAS_DEADMAN_TOKEN: u32 = 1 << 10;
 
 /// Heartbeat flags and timeout bounds for `UWCC_IOC_HEARTBEAT` (`0x09`).
 pub const UWCC_HB_CLAIM: u32 = 1 << 0;
@@ -172,64 +179,66 @@ const _: () = assert!(std::mem::size_of::<UwccWmiEvent>() == 16);
 const _: () = assert!(std::mem::size_of::<UwccGpuPower>() == 8);
 const _: () = assert!(std::mem::size_of::<UwccMuxState>() == 8);
 const _: () = assert!(std::mem::size_of::<UwccHeartbeat>() == 24);
-const _: () = assert!(std::mem::align_of::<UwccHeartbeat>() == 8);
+const _: () = assert!(std::mem::align_of::<UwccHeartbeat>() == std::mem::align_of::<u64>());
 
 #[cfg(unix)]
 pub const UWCC_IOC_GET_INFO: u64 = nix::request_code_read!(
     UWCC_MAGIC,
     UWCC_NR_GET_INFO,
     std::mem::size_of::<UwccInfo>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_EC_READ: u64 = nix::request_code_readwrite!(
     UWCC_MAGIC,
     UWCC_NR_EC_READ,
     std::mem::size_of::<UwccEcReg>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_EC_WRITE: u64 = nix::request_code_write!(
     UWCC_MAGIC,
     UWCC_NR_EC_WRITE,
     std::mem::size_of::<UwccEcReg>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_SMRW: u64 =
-    nix::request_code_readwrite!(UWCC_MAGIC, UWCC_NR_SMRW, std::mem::size_of::<UwccSmrw>()) as u64;
+    nix::request_code_readwrite!(UWCC_MAGIC, UWCC_NR_SMRW, std::mem::size_of::<UwccSmrw>()) as u32
+        as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_PWUP: u64 =
-    nix::request_code_write!(UWCC_MAGIC, UWCC_NR_PWUP, std::mem::size_of::<UwccPwup>()) as u64;
+    nix::request_code_write!(UWCC_MAGIC, UWCC_NR_PWUP, std::mem::size_of::<UwccPwup>()) as u32
+        as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_GPU_POWER: u64 = nix::request_code_write!(
     UWCC_MAGIC,
     UWCC_NR_GPU_POWER,
     std::mem::size_of::<UwccGpuPower>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_MUX_GET: u64 = nix::request_code_read!(
     UWCC_MAGIC,
     UWCC_NR_MUX_GET,
     std::mem::size_of::<UwccMuxState>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_MUX_SET: u64 = nix::request_code_write!(
     UWCC_MAGIC,
     UWCC_NR_MUX_SET,
     std::mem::size_of::<UwccMuxState>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
-pub const UWCC_IOC_HEARTBEAT: u64 = nix::request_code_write!(
+pub const UWCC_IOC_HEARTBEAT: u64 = nix::request_code_readwrite!(
     UWCC_MAGIC,
     UWCC_NR_HEARTBEAT,
     std::mem::size_of::<UwccHeartbeat>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(not(unix))]
 const fn linux_ioc(dir: u32, ty: u8, nr: u8, size: usize) -> u64 {
@@ -294,7 +303,7 @@ pub const UWCC_IOC_MUX_SET: u64 = linux_ioc(
 
 #[cfg(not(unix))]
 pub const UWCC_IOC_HEARTBEAT: u64 = linux_ioc(
-    1,
+    3,
     UWCC_MAGIC,
     UWCC_NR_HEARTBEAT,
     std::mem::size_of::<UwccHeartbeat>(),
@@ -337,29 +346,34 @@ pub trait UwccTransport: Send + Sync {
         Err(PlatformError::Unsupported("Display MUX unsupported"))
     }
 
-    /// Dispatches a raw `UWCC_IOC_HEARTBEAT` ioctl (`0x09`).
-    fn heartbeat(&self, _req: UwccHeartbeat) -> Result<(), PlatformError> {
+    /// Dispatches a raw `UWCC_IOC_HEARTBEAT` ioctl (`0x09`, `_IOWR`).
+    ///
+    /// On `UWCC_HB_CLAIM`, caller passes `owner_generation == 0` and the kernel
+    /// returns the issued monotonic lease token in the returned [`UwccHeartbeat`].
+    fn heartbeat(&self, _req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
         Err(PlatformError::Unsupported(
             "Dead-man heartbeat ioctl unsupported",
         ))
     }
 
-    /// Returns `true` when the kernel driver advertises `UWCC_FLAG_HAS_DEADMAN`
-    /// for the current UAPI version. Fails closed (`false`) if `get_info` fails.
+    /// Returns `true` when the kernel driver advertises C03 kernel-issued token support
+    /// (`UWCC_FLAG_HAS_DEADMAN_TOKEN`) for the current UAPI version. Fails closed (`false`)
+    /// if `get_info` fails or the loaded module only advertises the legacy `_IOW` bit.
     fn has_deadman(&self) -> bool {
         self.get_info().is_ok_and(|info| {
-            info.api_version == UWCC_API_VERSION && (info.flags & UWCC_FLAG_HAS_DEADMAN) != 0
+            info.api_version == UWCC_API_VERSION && (info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0
         })
     }
 
-    /// Claims fan dead-man ownership (`UWCC_HB_CLAIM`, `seq = 0`) on `/dev/uwcc`.
+    /// Claims fan dead-man ownership (`UWCC_HB_CLAIM`, `seq = 0`, `owner_generation = 0`)
+    /// on `/dev/uwcc` and returns the kernel-issued monotonic lease token (`>= 1`).
     ///
-    /// Fails closed with [`PlatformError::Unsupported`] when `UWCC_FLAG_HAS_DEADMAN`
+    /// Fails closed with [`PlatformError::Unsupported`] when `UWCC_FLAG_HAS_DEADMAN_TOKEN`
     /// is absent or the kernel returns `ENOTTY`.
-    fn claim_fan_owner(&self, owner_generation: u64, timeout_ms: u32) -> Result<(), PlatformError> {
+    fn claim_fan_owner(&self, timeout_ms: u32) -> Result<u64, PlatformError> {
         if !self.has_deadman() {
             return Err(PlatformError::Unsupported(
-                "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN; fail-closed",
+                "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN_TOKEN (C03); upgrade/reload uwcc-rs DKMS (fail-closed)",
             ));
         }
         if timeout_ms != 0 && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&timeout_ms) {
@@ -367,17 +381,24 @@ pub trait UwccTransport: Send + Sync {
                 "Dead-man heartbeat timeout_ms must be 0 (default 15000) or 5000..=30000",
             ));
         }
-        self.heartbeat(UwccHeartbeat {
+        let resp = self.heartbeat(UwccHeartbeat {
             seq: 0,
-            owner_generation,
+            owner_generation: 0,
             timeout_ms,
             flags: UWCC_HB_CLAIM,
-        })
+        })?;
+        if resp.owner_generation == 0 || resp.owner_generation == u64::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "Kernel /dev/uwcc returned invalid dead-man lease token on CLAIM",
+            ));
+        }
+        Ok(resp.owner_generation)
     }
 
-    /// Sends a periodic dead-man watchdog heartbeat (`flags = 0`) for an active fan owner.
+    /// Sends a periodic dead-man watchdog heartbeat (`flags = 0`) for an active fan owner
+    /// using the kernel-issued `owner_generation` lease token.
     ///
-    /// Fails closed with [`PlatformError::Unsupported`] when `UWCC_FLAG_HAS_DEADMAN`
+    /// Fails closed with [`PlatformError::Unsupported`] when `UWCC_FLAG_HAS_DEADMAN_TOKEN`
     /// is absent or the kernel returns `ENOTTY`.
     fn send_fan_heartbeat(
         &self,
@@ -387,7 +408,17 @@ pub trait UwccTransport: Send + Sync {
     ) -> Result<(), PlatformError> {
         if !self.has_deadman() {
             return Err(PlatformError::Unsupported(
-                "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN; fail-closed",
+                "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN_TOKEN (C03); upgrade/reload uwcc-rs DKMS (fail-closed)",
+            ));
+        }
+        if owner_generation == 0 || owner_generation == u64::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token",
+            ));
+        }
+        if seq == u64::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "Dead-man heartbeat seq must be < u64::MAX",
             ));
         }
         if timeout_ms != 0 && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&timeout_ms) {
@@ -400,7 +431,8 @@ pub trait UwccTransport: Send + Sync {
             owner_generation,
             timeout_ms,
             flags: 0,
-        })
+        })?;
+        Ok(())
     }
 
     /// Non-blocking poll for the next queued WMI event.
@@ -429,7 +461,7 @@ impl UwccDevice {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(UWCC_DEVICE_OPEN_FLAGS)
             .open(&path_buf)
             .map_err(|source| {
                 PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {
@@ -437,6 +469,24 @@ impl UwccDevice {
                     source,
                 })
             })?;
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let meta = file.metadata().map_err(|source| {
+                PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {
+                    path: path_buf.clone(),
+                    source,
+                })
+            })?;
+            if !meta.file_type().is_char_device() {
+                return Err(PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {
+                    path: path_buf,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "device path is not a character device",
+                    ),
+                }));
+            }
+        }
         Ok(Self {
             cached_info: OnceLock::new(),
             file,
@@ -456,7 +506,16 @@ impl UwccDevice {
 
     /// Checks whether `/dev/uwcc` exists on the filesystem.
     pub fn default_device_exists() -> bool {
-        Path::new(UWCC_DEVICE_PATH).exists()
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            std::fs::symlink_metadata(UWCC_DEVICE_PATH)
+                .is_ok_and(|m| m.file_type().is_char_device())
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 }
 
@@ -586,7 +645,7 @@ impl UwccTransport for UwccDevice {
         Ok(())
     }
 
-    fn heartbeat(&self, mut req: UwccHeartbeat) -> Result<(), PlatformError> {
+    fn heartbeat(&self, mut req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
         if req.timeout_ms != 0
             && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&req.timeout_ms)
         {
@@ -594,9 +653,9 @@ impl UwccTransport for UwccDevice {
                 "Dead-man heartbeat timeout_ms must be 0 (default 15000) or 5000..=30000",
             ));
         }
-        // SAFETY: `UWCC_IOC_HEARTBEAT` expects a valid `*mut UwccHeartbeat` per `uapi/uwcc.h`.
+        // SAFETY: `UWCC_IOC_HEARTBEAT` (`_IOWR`) expects a valid `*mut UwccHeartbeat` per `uapi/uwcc.h`.
         match unsafe { self.ioctl_ptr(UWCC_IOC_HEARTBEAT, &mut req) } {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(req),
             Err(PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 ref source, ..
             })) if source.raw_os_error() == Some(libc::ENOTTY) => Err(PlatformError::Unsupported(
@@ -686,7 +745,7 @@ impl UwccTransport for UwccDevice {
         Err(PlatformError::Unavailable)
     }
 
-    fn heartbeat(&self, _req: UwccHeartbeat) -> Result<(), PlatformError> {
+    fn heartbeat(&self, _req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
         Err(PlatformError::Unavailable)
     }
 
@@ -712,6 +771,7 @@ pub struct MockUwccTransport {
     available: AtomicBool,
     fail_writes: AtomicBool,
     fail_heartbeat_enotty: AtomicBool,
+    deadman_generation: AtomicU64,
     info: Mutex<UwccInfo>,
     regs: Mutex<BTreeMap<u16, u8>>,
     smrw_table: Mutex<BTreeMap<u16, [u8; UWCC_SMRW_MAX_LEN]>>,
@@ -733,6 +793,7 @@ impl MockUwccTransport {
             available: AtomicBool::new(true),
             fail_writes: AtomicBool::new(false),
             fail_heartbeat_enotty: AtomicBool::new(false),
+            deadman_generation: AtomicU64::new(0),
             info: Mutex::new(UwccInfo {
                 api_version: UWCC_API_VERSION,
                 project_id: super::CHASSIS_PROJECT_0X1A,
@@ -746,7 +807,7 @@ impl MockUwccTransport {
                     | UWCC_FLAG_HAS_PWDB
                     | UWCC_FLAG_HAS_MUX
                     | UWCC_FLAG_GPU_POWER_EIGHTH_WATTS
-                    | UWCC_FLAG_HAS_DEADMAN,
+                    | UWCC_FLAG_HAS_DEADMAN_TOKEN,
             }),
             regs: Mutex::new(BTreeMap::new()),
             smrw_table: Mutex::new(BTreeMap::new()),
@@ -984,13 +1045,18 @@ impl UwccTransport for MockUwccTransport {
         Ok(())
     }
 
-    fn heartbeat(&self, req: UwccHeartbeat) -> Result<(), PlatformError> {
+    fn heartbeat(&self, mut req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
         if !self.is_available() || self.fail_writes.load(Ordering::SeqCst) {
             return Err(PlatformError::Unavailable);
         }
         if self.fail_heartbeat_enotty.load(Ordering::SeqCst) {
             return Err(PlatformError::Unsupported(
                 "Kernel /dev/uwcc driver does not support UWCC_IOC_HEARTBEAT (ENOTTY); fail-closed",
+            ));
+        }
+        if (req.flags & !UWCC_HB_CLAIM) != 0 {
+            return Err(PlatformError::InvalidArgument(
+                "Unknown UWCC_IOC_HEARTBEAT flags",
             ));
         }
         if req.timeout_ms != 0
@@ -1000,11 +1066,34 @@ impl UwccTransport for MockUwccTransport {
                 "Dead-man heartbeat timeout_ms must be 0 (default 15000) or 5000..=30000",
             ));
         }
+        if (req.flags & UWCC_HB_CLAIM) != 0 {
+            if req.owner_generation != 0 || req.seq == u64::MAX {
+                return Err(PlatformError::InvalidArgument(
+                    "C03 CLAIM requires owner_generation == 0 and seq != u64::MAX",
+                ));
+            }
+            let issued = self
+                .deadman_generation
+                .fetch_add(1, Ordering::AcqRel)
+                .checked_add(1)
+                .filter(|&g| g < u64::MAX)
+                .ok_or(PlatformError::InvalidArgument(
+                    "Dead-man kernel lease token exhausted",
+                ))?;
+            req.owner_generation = issued;
+        } else if req.owner_generation == 0
+            || req.owner_generation == u64::MAX
+            || req.seq == u64::MAX
+        {
+            return Err(PlatformError::InvalidArgument(
+                "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token and seq < u64::MAX",
+            ));
+        }
         self.journal
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(UwccTransportWrite::Heartbeat(req));
-        Ok(())
+        Ok(req)
     }
 
     fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
@@ -1047,6 +1136,22 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn open_unchecked_for_test(path: impl AsRef<Path>) -> UwccDevice {
+        let path_buf = path.as_ref().to_path_buf();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(UWCC_DEVICE_OPEN_FLAGS)
+            .open(&path_buf)
+            .expect("open test file");
+        UwccDevice {
+            cached_info: OnceLock::new(),
+            file,
+            path: path_buf,
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn poll_event_rejects_partial_read_and_decodes_full_event() {
         use std::io::Write;
@@ -1058,7 +1163,7 @@ mod tests {
             .write_all(&[1, 2, 3, 4])
             .expect("write partial");
         partial_file.flush().expect("flush");
-        let dev = UwccDevice::open(partial_file.path()).expect("open partial file");
+        let dev = open_unchecked_for_test(partial_file.path());
         let err = dev
             .poll_event()
             .expect_err("partial read must return error instead of Ok(None)");
@@ -1069,7 +1174,7 @@ mod tests {
 
         // 2. Empty file (EOF, 0 bytes) returns Ok(None)
         let empty_file = NamedTempFile::new().expect("empty file");
-        let empty_dev = UwccDevice::open(empty_file.path()).expect("open empty file");
+        let empty_dev = open_unchecked_for_test(empty_file.path());
         assert_eq!(empty_dev.poll_event().expect("eof poll"), None);
 
         // 3. Full 16-byte UwccWmiEvent decodes cleanly
@@ -1087,7 +1192,7 @@ mod tests {
         };
         full_file.write_all(raw_bytes).expect("write event");
         full_file.flush().expect("flush");
-        let full_dev = UwccDevice::open(full_file.path()).expect("open full file");
+        let full_dev = open_unchecked_for_test(full_file.path());
         assert_eq!(full_dev.poll_event().expect("full poll"), Some(expected));
     }
 }

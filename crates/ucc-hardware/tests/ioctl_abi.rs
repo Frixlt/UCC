@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#[cfg(target_pointer_width = "64")]
 use ucc_hardware::requests::*;
 
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn test_ioctl_request_codes_match_driver_abi() {
     // General
@@ -74,6 +76,7 @@ fn test_ioctl_request_codes_match_driver_abi() {
     assert_eq!(W_UW_PERF_PROF, 0x4008f018, "W_UW_PERF_PROF mismatch");
 }
 
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn test_pointer_size_encoding() {
     // Verify that all read/write ioctls encode 8 bytes (pointer size on 64-bit Linux)
@@ -108,7 +111,7 @@ fn test_version_buffer_len_and_utf8_conversion() {
     assert_eq!(s, "1.2.3.4.5.6.7.8.9.0");
 }
 
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[test]
 fn cpp_header_ioctl_abi_matches_rust_byte_for_byte() {
     use std::path::PathBuf;
@@ -184,19 +187,10 @@ fn cpp_header_ioctl_abi_matches_rust_byte_for_byte() {
     }
     cpp.push_str("  return 0;\n}\n");
 
-    let tag = format!("ucc_ioctl_abi_{}", std::process::id());
-    let src_path = std::env::temp_dir().join(format!("{tag}.cpp"));
-    let bin_path = std::env::temp_dir().join(&tag);
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("ucc_ioctl_abi.cpp");
+    let bin_path = tmp.path().join("ucc_ioctl_abi");
     std::fs::write(&src_path, &cpp).unwrap();
-
-    struct Cleanup(PathBuf, PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-            let _ = std::fs::remove_file(&self.1);
-        }
-    }
-    let _cleanup = Cleanup(src_path.clone(), bin_path.clone());
 
     let compile = Command::new("c++")
         .arg("-std=c++17")

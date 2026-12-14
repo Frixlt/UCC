@@ -15,6 +15,7 @@
 #ifdef UCC_HAVE_KSTATUSNOTIFIERITEM
 #include <KStatusNotifierItem>
 #endif
+#include <QDBusError>
 #include <QDBusMessage>
 #include <QDBusConnection>
 #include <QDBusPendingCallWatcher>
@@ -23,6 +24,14 @@
 namespace ucc {
 namespace {
 QColor modeColor(const QString &mode) {return mode=="ac" ? QColor("#00e676") : mode=="type_c" ? QColor("#00b0ff") : mode=="bat" ? QColor("#ffea00") : QColor("#aaaaaa");}
+bool isDbusServiceAbsent(const QDBusError &error) {
+  const auto name=error.name();
+  return name==QLatin1String("org.freedesktop.DBus.Error.ServiceUnknown")
+      || name==QLatin1String("org.freedesktop.DBus.Error.NameHasNoOwner")
+      || error.type()==QDBusError::ServiceUnknown
+      || error.type()==QDBusError::Disconnected
+      || error.type()==QDBusError::NoServer;
+}
 }
 DesktopTray::DesktopTray(UccdClient *client,SessionPaths paths,QObject *parent)
  :QObject(parent),m_client(client),m_paths(std::move(paths)),m_monitor(true,m_paths),m_icon(this),m_menu(new QMenu),m_gpuMenu(new QMenu("dGPU",m_menu)) {
@@ -45,7 +54,7 @@ DesktopTray::DesktopTray(UccdClient *client,SessionPaths paths,QObject *parent)
     });
   });
   m_menu->addSeparator();auto *quit=m_menu->addAction("Quit tray");connect(quit,&QAction::triggered,qApp,&QCoreApplication::quit);
-  connect(m_menu,&QMenu::aboutToShow,this,[this]{m_menuVisible=true;updatePolling();m_monitor.refreshProcesses();loadPolicy();});
+  connect(m_menu,&QMenu::aboutToShow,this,[this]{const bool wasActive=m_monitor.isActive();m_menuVisible=true;updatePolling();if(wasActive || !m_monitor.isActive()) m_monitor.refreshProcesses();loadPolicy();});
   connect(m_menu,&QMenu::aboutToHide,this,[this]{m_menuVisible=false;updatePolling();});
   connect(&m_monitor,&DesktopMonitor::updated,this,&DesktopTray::setSnapshot);
   connect(m_client,&UccdClient::powerPolicyChanged,this,&DesktopTray::setPolicy);
@@ -120,9 +129,9 @@ void DesktopTray::showProcesses() {
 }
 void DesktopTray::openControlCenter() {
 #ifdef UCC_READ_ONLY_PREVIEW
-  constexpr auto service="com.uniwill.UccGuiPreview";constexpr auto path="/com/uniwill/UccGuiPreview";
+  static constexpr auto service="com.uniwill.UccGuiPreview";static constexpr auto path="/com/uniwill/UccGuiPreview";
 #else
-  constexpr auto service="com.uniwill.UccGui";constexpr auto path="/com/uniwill/UccGui";
+  static constexpr auto service="com.uniwill.UccGui";static constexpr auto path="/com/uniwill/UccGui";
 #endif
   auto token=takeActivationToken();
 #ifdef UCC_HAVE_KSTATUSNOTIFIERITEM
@@ -131,21 +140,77 @@ void DesktopTray::openControlCenter() {
     if(!nativeToken.isEmpty() && nativeToken!=m_usedNativeToken) {token=nativeToken;m_usedNativeToken=nativeToken;}
   }
 #endif
-  auto call=QDBusMessage::createMethodCall(service,path,"com.uniwill.UccGui",token.isEmpty() ? "Activate" : "ActivateWithToken");
-  if(!token.isEmpty()) call.setArguments({token});
-  auto *watcher=new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(call,3000),this);
-  connect(watcher,&QDBusPendingCallWatcher::finished,this,[this,watcher,token] {
-    const QDBusPendingReply<> reply=*watcher;watcher->deleteLater();
-    if(reply.isError()) {
-      QString guiProgram=QCoreApplication::applicationDirPath()+"/ucc-gui";
-      if(!QFileInfo(guiProgram).isExecutable()) guiProgram=QStandardPaths::findExecutable("ucc-gui");
-      QProcess process;process.setProgram(guiProgram.isEmpty() ? QStringLiteral("ucc-gui") : guiProgram);process.setArguments({"--show"});
-      auto environment=QProcessEnvironment::systemEnvironment();
-      if(!token.isEmpty()) environment.insert("XDG_ACTIVATION_TOKEN",token);
-      process.setProcessEnvironment(environment);
-      if(!process.startDetached()) showMessage("UCC","Could not launch Control Center");
+  auto launchFallback=[this,token]() {
+    auto isExecutableFile=[](const QString &candidate) {
+      if(candidate.isEmpty()) return false;
+      const QFileInfo info(candidate);
+      return info.isFile() && info.isExecutable();
+    };
+    QString guiProgram;
+#ifdef UCC_READ_ONLY_PREVIEW
+    const QString explicitBin=qEnvironmentVariable("UCC_GUI_PREVIEW_BIN");
+    if(isExecutableFile(explicitBin)) guiProgram=explicitBin;
+    if(guiProgram.isEmpty()) {
+      const QString sibling=QCoreApplication::applicationDirPath()+QStringLiteral("/ucc-gui-preview");
+      if(isExecutableFile(sibling)) guiProgram=sibling;
     }
-  });
+    if(guiProgram.isEmpty()) guiProgram=QStandardPaths::findExecutable(QStringLiteral("ucc-gui-preview"));
+    if(guiProgram.isEmpty()) {showMessage("UCC","Could not launch Control Center");return;}
+#else
+    const QString explicitBin=qEnvironmentVariable("UCC_GUI_BIN");
+    if(isExecutableFile(explicitBin)) guiProgram=explicitBin;
+    if(guiProgram.isEmpty()) {
+      const QString sibling=QCoreApplication::applicationDirPath()+QStringLiteral("/ucc-gui");
+      if(isExecutableFile(sibling)) guiProgram=sibling;
+    }
+    if(guiProgram.isEmpty()) guiProgram=QStandardPaths::findExecutable(QStringLiteral("ucc-gui"));
+    if(guiProgram.isEmpty()) guiProgram=QStringLiteral("ucc-gui");
+#endif
+    QProcess process;process.setProgram(guiProgram);process.setArguments({QStringLiteral("--show")});
+    auto environment=QProcessEnvironment::systemEnvironment();
+#ifdef UCC_READ_ONLY_PREVIEW
+    environment.insert(QStringLiteral("UCC_READ_ONLY_PREVIEW"),QStringLiteral("1"));
+#endif
+    environment.remove(QStringLiteral("DESKTOP_STARTUP_ID"));
+    if(!token.isEmpty()) environment.insert(QStringLiteral("XDG_ACTIVATION_TOKEN"),token);
+    else environment.remove(QStringLiteral("XDG_ACTIVATION_TOKEN"));
+    process.setProcessEnvironment(environment);
+    if(!process.startDetached()) showMessage("UCC","Could not launch Control Center");
+  };
+
+  auto bus=QDBusConnection::sessionBus();
+  if(!bus.isConnected()) {launchFallback();return;}
+
+  auto invokeFallbackActivate=[this,bus,launchFallback]() {
+    auto fallbackCall=QDBusMessage::createMethodCall(service,path,QStringLiteral("com.uniwill.UccGui"),QStringLiteral("Activate"));
+    auto *fallbackWatcher=new QDBusPendingCallWatcher(bus.asyncCall(fallbackCall,3000),this);
+    auto onFallbackFinished=[this,fallbackWatcher,launchFallback]() {
+      const QDBusPendingReply<> reply=*fallbackWatcher;fallbackWatcher->deleteLater();
+      if(!reply.isError()) return;
+      if(isDbusServiceAbsent(reply.error())) launchFallback();
+      else showMessage("UCC","Could not activate Control Center");
+    };
+    if(fallbackWatcher->isFinished()) onFallbackFinished();
+    else connect(fallbackWatcher,&QDBusPendingCallWatcher::finished,this,std::move(onFallbackFinished),Qt::SingleShotConnection);
+  };
+
+  const bool useToken=!token.isEmpty();
+  auto call=QDBusMessage::createMethodCall(service,path,QStringLiteral("com.uniwill.UccGui"),useToken ? QStringLiteral("ActivateWithToken") : QStringLiteral("Activate"));
+  if(useToken) call.setArguments({token});
+  auto *watcher=new QDBusPendingCallWatcher(bus.asyncCall(call,3000),this);
+  auto onFinished=[this,watcher,useToken,invokeFallbackActivate,launchFallback]() {
+    const QDBusPendingReply<> reply=*watcher;watcher->deleteLater();
+    if(!reply.isError()) return;
+    const QDBusError error=reply.error();
+    if(useToken && error.name()==QLatin1String("org.freedesktop.DBus.Error.UnknownMethod")) {
+      invokeFallbackActivate();
+      return;
+    }
+    if(isDbusServiceAbsent(error)) {launchFallback();return;}
+    showMessage("UCC","Could not activate Control Center");
+  };
+  if(watcher->isFinished()) onFinished();
+  else connect(watcher,&QDBusPendingCallWatcher::finished,this,std::move(onFinished),Qt::SingleShotConnection);
 }
 QIcon DesktopTray::statusIcon(const QJsonObject &policy,const QJsonObject &snapshot,const QString &profile) {
   QPixmap pixmap(64,64);pixmap.fill(Qt::transparent);QPainter painter(&pixmap);painter.setRenderHint(QPainter::Antialiasing);
@@ -161,11 +226,19 @@ QIcon DesktopTray::statusIcon(const QJsonObject &policy,const QJsonObject &snaps
   return QIcon(pixmap);
 }
 void DesktopTray::updateIcon() {
-  const auto icon=statusIcon(m_policy,m_snapshot,m_profile);
+  const auto batteries=m_snapshot["batteries"].toArray();
+  const auto batState=batteries.isEmpty() ? QString() : batteries[0].toObject()["status"].toString();
+  const auto iconKey=m_policy["manual_mode"].toString("auto")+'\n'+m_policy["current_mode"].toString()+'\n'+m_profile+'\n'+batState;
   const auto tooltip=QString("UCC · %1\n%2\n%3\ndGPU: %4").arg(m_policy["current_mode"].toString("unknown"),m_profile,batterySummary(m_snapshot),m_snapshot["gpuState"].toString("unknown"));
+  const bool iconChanged=(iconKey!=m_lastIconKey);
+  const bool tipChanged=(tooltip!=m_lastTooltip);
+  if(!iconChanged && !tipChanged) return;
+  m_lastIconKey=iconKey;m_lastTooltip=tooltip;
+  const QIcon icon=iconChanged ? statusIcon(m_policy,m_snapshot,m_profile) : QIcon();
 #ifdef UCC_HAVE_KSTATUSNOTIFIERITEM
-  if(m_nativeIcon) {m_nativeIcon->setIconByPixmap(icon);m_nativeIcon->setToolTip("ucc-gui","ucc-rusted",tooltip);return;}
+  if(m_nativeIcon) {if(iconChanged) m_nativeIcon->setIconByPixmap(icon);if(tipChanged) m_nativeIcon->setToolTip("ucc-gui","ucc-rusted",tooltip);return;}
 #endif
-  m_icon.setIcon(icon);m_icon.setToolTip(tooltip);
+  if(iconChanged) m_icon.setIcon(icon);
+  if(tipChanged) m_icon.setToolTip(tooltip);
 }
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(target_os = "linux")]
 use std::process::Command;
 use std::{
     fs,
@@ -49,9 +50,35 @@ fn add_gpu(root: &Path, bdf: &str, status: &str) {
     fs::write(device.join("power/runtime_status"), status).unwrap();
 }
 
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    fn set(pairs: &[(&'static str, std::ffi::OsString)]) -> Self {
+        let mut saved = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            saved.push((*k, std::env::var_os(k)));
+            std::env::set_var(k, v);
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, prev) in self.saved.iter().rev() {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
 #[test]
 fn another_active_gpu_does_not_allow_probing_suspended_target() {
-    let _guard = NVML_AUDIT_MUTEX.lock().unwrap();
+    let _guard = NVML_AUDIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_mock_nvml(lib_dir.path());
     let dir = tempfile::tempdir().unwrap();
@@ -67,15 +94,15 @@ fn another_active_gpu_does_not_allow_probing_suspended_target() {
 
 #[test]
 fn transient_device_enumeration_failure_recovers() {
-    let _guard = NVML_AUDIT_MUTEX.lock().unwrap();
+    let _guard = NVML_AUDIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_mock_nvml(lib_dir.path());
     let dir = tempfile::tempdir().unwrap();
     add_gpu(dir.path(), "0000:02:00.0", "active");
-    std::env::set_var("UCC_AUDIT_FAIL_FIRST_NVML_COUNT", "1");
+    let _env = EnvGuard::set(&[("UCC_AUDIT_FAIL_FIRST_NVML_COUNT", "1".into())]);
     let wrapper =
         unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) };
-    std::env::remove_var("UCC_AUDIT_FAIL_FIRST_NVML_COUNT");
+    drop(_env);
     let wrapper = wrapper.unwrap();
     assert_eq!(
         wrapper.get_telemetry(0).map(|t| t.temperature_c).unwrap(),

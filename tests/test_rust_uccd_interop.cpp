@@ -109,6 +109,51 @@ public:
     return true;
   }
 };
+
+std::optional<int> evalFanCurveSpeed(const QJsonArray &points, int tempC)
+{
+  if (points.isEmpty()) {
+    return std::nullopt;
+  }
+  struct Pt {
+    int temp;
+    int speed;
+  };
+  QVector<Pt> parsed;
+  parsed.reserve(points.size());
+  for (const auto &v : points) {
+    const QJsonObject obj = v.toObject();
+    if (!obj.contains(QStringLiteral("temp")) || !obj.contains(QStringLiteral("speed"))) {
+      return std::nullopt;
+    }
+    parsed.push_back(Pt{obj.value(QStringLiteral("temp")).toInt(),
+                        obj.value(QStringLiteral("speed")).toInt()});
+  }
+  if (tempC <= parsed.first().temp) {
+    return parsed.first().speed;
+  }
+  if (tempC >= parsed.last().temp) {
+    return parsed.last().speed;
+  }
+  for (qsizetype i = 1; i < parsed.size(); ++i) {
+    const Pt &prev = parsed.at(i - 1);
+    const Pt &entry = parsed.at(i);
+    if (entry.temp == tempC) {
+      return entry.speed;
+    }
+    if (tempC > prev.temp && tempC < entry.temp) {
+      const qint64 tempDiff = static_cast<qint64>(entry.temp) - static_cast<qint64>(prev.temp);
+      if (tempDiff == 0 || prev.speed == entry.speed) {
+        return prev.speed;
+      }
+      const qint64 dt = static_cast<qint64>(tempC) - static_cast<qint64>(prev.temp);
+      const qint64 ds = static_cast<qint64>(entry.speed) - static_cast<qint64>(prev.speed);
+      const qint64 totalNum = static_cast<qint64>(prev.speed) * tempDiff + dt * ds;
+      return static_cast<int>((totalNum * 2 + tempDiff) / (2 * tempDiff));
+    }
+  }
+  return parsed.last().speed;
+}
 } // namespace
 
 class TestRustUccdInterop : public QObject
@@ -500,17 +545,61 @@ private slots:
   void testFanRealRpmAndNoFabrication()
   {
     {
-      ucc::UccdClient liveClient;
-      QVERIFY(liveClient.isConnected());
-      const auto cpuSpeed = liveClient.getFanSpeedPercent();
-      QVERIFY2(cpuSpeed.has_value() && (*cpuSpeed == 40 || *cpuSpeed == 43),
-               "CPU fan speed must reflect mock initial (40%) or active curve (43%)");
-      const auto gpuSpeed = liveClient.getGpuFanSpeedPercent();
+      auto client = std::make_unique<ucc::UccdClient>();
+      QVERIFY(client->isConnected());
+      auto activeRaw = client->getActiveProfileJSON();
+      QVERIFY(activeRaw.has_value());
+      auto activeObj = QJsonDocument::fromJson(QByteArray::fromStdString(*activeRaw)).object();
+      const QString pinnedProfileId = QStringLiteral("High Performance [Built-in]");
+      if (activeObj.value(QStringLiteral("id")).toString() != pinnedProfileId) {
+        QVERIFY(client->setActiveProfile(pinnedProfileId.toStdString()));
+        // Restart the interop daemon so FanControlLogic::smoothed_speed initializes cleanly on the
+        // pinned profile without 1-tick EMA carry-over from prior tests.
+        client.reset();
+        QVERIFY(startDaemon());
+        client = std::make_unique<ucc::UccdClient>();
+        QTRY_VERIFY_WITH_TIMEOUT(client->isConnected(), 5000);
+        activeRaw = client->getActiveProfileJSON();
+        QVERIFY(activeRaw.has_value());
+        activeObj = QJsonDocument::fromJson(QByteArray::fromStdString(*activeRaw)).object();
+      }
+      QCOMPARE(activeObj.value(QStringLiteral("id")).toString(), pinnedProfileId);
+
+      const QJsonObject fanObj = activeObj.value(QStringLiteral("fan")).toObject();
+      QJsonArray tableCpu = fanObj.value(QStringLiteral("tableCPU")).toArray();
+      if (tableCpu.isEmpty()) {
+        const QString fanProfileId = fanObj.value(QStringLiteral("fanProfile")).toString();
+        if (!fanProfileId.isEmpty()) {
+          const auto fpRaw = client->getFanProfile(fanProfileId.toStdString());
+          QVERIFY(fpRaw.has_value());
+          const QJsonObject fpObj = QJsonDocument::fromJson(QByteArray::fromStdString(*fpRaw)).object();
+          tableCpu = fpObj.value(QStringLiteral("tableCPU")).toArray();
+        }
+      }
+      QVERIFY2(!tableCpu.isEmpty(), "Active profile must resolve a non-empty CPU fan curve");
+
+      const auto cpuTemp = client->getCpuTemperature();
+      QVERIFY2(cpuTemp.has_value() && *cpuTemp > 0, "Live mock CPU temperature must be available");
+
+      const auto expectedCurveSpeed = evalFanCurveSpeed(tableCpu, *cpuTemp);
+      QVERIFY(expectedCurveSpeed.has_value());
+      const int expectedCpuSpeed = (*expectedCurveSpeed > 0 && *expectedCurveSpeed < 20) ? 20 : *expectedCurveSpeed;
+
+      const auto cpuSpeed = client->getFanSpeedPercent();
+      QVERIFY2(cpuSpeed.has_value(), "CPU fan speed must be available");
+      QVERIFY2(*cpuSpeed == expectedCpuSpeed,
+               qPrintable(QStringLiteral("CPU fan speed %1% != curve-expected %2% at %3 C (profile=%4)")
+                              .arg(*cpuSpeed)
+                              .arg(expectedCpuSpeed)
+                              .arg(*cpuTemp)
+                              .arg(activeObj.value(QStringLiteral("id")).toString())));
+
+      const auto gpuSpeed = client->getGpuFanSpeedPercent();
       QVERIFY2(gpuSpeed.has_value() && *gpuSpeed >= 20 && *gpuSpeed <= 100,
                "GPU fan speed must reflect a valid mock or active curve duty");
-      QVERIFY2(!liveClient.getFanSpeedRPM().has_value(),
+      QVERIFY2(!client->getFanSpeedRPM().has_value(),
                "Absent CPU realRpm must return std::nullopt, never speed * 60");
-      QVERIFY2(!liveClient.getGpuFanSpeedRPM().has_value(),
+      QVERIFY2(!client->getGpuFanSpeedRPM().has_value(),
                "Absent GPU realRpm must return std::nullopt, never speed * 60");
     }
 

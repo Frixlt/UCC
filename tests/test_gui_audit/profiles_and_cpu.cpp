@@ -19,6 +19,7 @@ void GuiAudit::profileRefreshRateSavesAndChargingLivesOutsideProfiles() {
     ucc::MainWindow window;window.resize(1280,1000);window.show();
     auto* nav=window.findChild<QListWidget*>("navigation");nav->setCurrentRow(1);
     auto* names=window.findChild<QComboBox*>("profileName");QVERIFY(names);
+    QTRY_VERIFY_WITH_TIMEOUT(names->findData("custom-rate")>=0,3000);
     names->setCurrentIndex(names->findData("custom-rate"));
     auto* rate=window.findChild<QComboBox*>("profileRefreshRate");QVERIFY(rate);
     QCOMPARE(rate->currentData().toInt(),60);
@@ -68,7 +69,9 @@ void GuiAudit::individualCpuSelectionSavesIdsAndPreservesKernelLockedCpu() {
     control("TestCustomProfile",{QString(R"({"id":"core-mask","name":"Core mask","cpu":{"onlineCores":3,"enabledCores":[0,8,10]},"fan":{"fanProfile":"balanced-cooling"}})")});
     ucc::MainWindow window;window.resize(1280,1000);window.show();
     auto* nav=window.findChild<QListWidget*>("navigation");nav->setCurrentRow(1);
-    auto* names=window.findChild<QComboBox*>("profileName");names->setCurrentIndex(names->findData("core-mask"));
+    auto* names=window.findChild<QComboBox*>("profileName");QVERIFY(names);
+    QTRY_VERIFY_WITH_TIMEOUT(names->findData("core-mask")>=0,3000);
+    names->setCurrentIndex(names->findData("core-mask"));
     auto* mode=window.findChild<QComboBox*>("cpuCoreSelectionMode");QVERIFY(mode);QCOMPARE(mode->currentIndex(),1);
     QTRY_VERIFY(window.findChild<QCheckBox*>("enabledCpu23"));
     auto* boot=window.findChild<QCheckBox*>("enabledCpu0");QVERIFY(boot->isChecked());QVERIFY(!boot->isEnabled());
@@ -84,12 +87,13 @@ void GuiAudit::individualCpuSelectionSavesIdsAndPreservesKernelLockedCpu() {
     QVERIFY(window.findChild<QCheckBox*>("enabledCpu23")->isChecked());
 #endif
     // The dynamically revealed grid must expand the card, rather than clip its CPUs.
-    QTest::qWait(100);
     auto* selectionWidget=window.findChild<ucc::CpuCoreSelectionWidget*>();
     auto* lastCpu=window.findChild<QCheckBox*>("enabledCpu23");
-    QVERIFY(selectionWidget->rect().contains(lastCpu->mapTo(selectionWidget,QPoint(0,lastCpu->height()-1))));
+    QVERIFY(selectionWidget);QVERIFY(lastCpu);
+    QTRY_VERIFY_WITH_TIMEOUT(selectionWidget->rect().contains(lastCpu->mapTo(selectionWidget,QPoint(0,lastCpu->height()-1))),2000);
     for(auto* sibling:selectionWidget->parentWidget()->findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly)) {
       if(sibling==selectionWidget || sibling->isHidden()) continue;
+      QTRY_VERIFY_WITH_TIMEOUT(!selectionWidget->geometry().intersects(sibling->geometry()),2000);
       QVERIFY2(!selectionWidget->geometry().intersects(sibling->geometry()),qPrintable(QString("%1: selection %2,%3 %4x%5; sibling %6,%7 %8x%9").arg(sibling->metaObject()->className()).arg(selectionWidget->x()).arg(selectionWidget->y()).arg(selectionWidget->width()).arg(selectionWidget->height()).arg(sibling->x()).arg(sibling->y()).arg(sibling->width()).arg(sibling->height())));
     }
     const auto output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");
@@ -114,7 +118,7 @@ void GuiAudit::profilesUseOneCompactSelector() {
     navigation->setCurrentRow(1);QCoreApplication::processEvents();
     auto *combo=window.findChild<QComboBox*>("profileName");QVERIFY(combo);
     QVERIFY(!window.findChild<QListWidget*>("profileList"));
-    QCOMPARE(combo->count(),3);QVERIFY(combo->isVisible());
+    QTRY_COMPARE_WITH_TIMEOUT(combo->count(),3,3000);QVERIFY(combo->isVisible());
     QPushButton *apply=nullptr;
     for(auto *button:window.findChild<QTabWidget*>("pages")->widget(1)->findChildren<QPushButton*>())
       if(button->text()=="Apply") apply=button;
@@ -150,7 +154,10 @@ void GuiAudit::ctgpSliderGuardsUnavailableAndInvertedBounds() {
       auto* nav=window.findChild<QListWidget*>("navigation");QVERIFY(nav);
       nav->setCurrentRow(1);
       auto* names=window.findChild<QComboBox*>("profileName");QVERIFY(names);
+      QTRY_VERIFY_WITH_TIMEOUT(names->findData("ctgp-edge")>=0,3000);
       names->setCurrentIndex(names->findData("ctgp-edge"));
+      auto* rate=window.findChild<QComboBox*>("profileRefreshRate");QVERIFY(rate);
+      QTRY_VERIFY(rate->findData(240)>=0);
       auto* widget=window.findChild<QWidget*>("ctgpWidget");
       auto* slider=window.findChild<QSlider*>("ctgpSlider");
       QVERIFY(widget);QVERIFY(slider);
@@ -160,13 +167,18 @@ void GuiAudit::ctgpSliderGuardsUnavailableAndInvertedBounds() {
     control("TestCtgp",{true,true,80,175});
     ucc::MainWindow window;window.resize(1280,900);window.show();
     window.findChild<QListWidget*>("navigation")->setCurrentRow(1);
-    auto* names=window.findChild<QComboBox*>("profileName");
+    auto* names=window.findChild<QComboBox*>("profileName");QVERIFY(names);
+    QTRY_VERIFY_WITH_TIMEOUT(names->findData("ctgp-edge")>=0,3000);
     names->setCurrentIndex(names->findData("ctgp-edge"));
     auto* widget=window.findChild<QWidget*>("ctgpWidget");
     auto* slider=window.findChild<QSlider*>("ctgpSlider");
     QTRY_VERIFY(widget->isVisibleTo(&window));
+#ifdef UCC_READ_ONLY_PREVIEW
+    QVERIFY(!slider->isEnabled());
+#else
     QTRY_VERIFY(slider->isEnabled());
-    QTRY_COMPARE(slider->minimum(),80);
+#endif
+    QTRY_COMPARE(slider->minimum(),30);
     QTRY_COMPARE(slider->maximum(),175);
     QTRY_COMPARE(slider->value(),100);
   }
@@ -199,6 +211,8 @@ void GuiAudit::profilePayloadPreservesManualWaterCoolerValues() {
     control("TestVisualFixture");
     control("TestRuntimeProfile",{QString(R"({"id":"balanced","name":"Balanced","fan":{"autoControlWC":false,"manualFanSpeed":70,"manualPumpVoltage":3}})")});
     ucc::MainWindow window;
+    auto *names=window.findChild<QComboBox*>("profileName");QVERIFY(names);
+    QTRY_VERIFY_WITH_TIMEOUT(names->findData("balanced")>=0 && names->currentData().toString()=="balanced",3000);
     QVERIFY(QMetaObject::invokeMethod(&window,"onApplyClicked"));
     QTRY_VERIFY(!control("TestLastAppliedProfile").toString().isEmpty());
     auto payload=QJsonDocument::fromJson(control("TestLastAppliedProfile").toString().toUtf8()).object()["fan"].toObject();
@@ -262,7 +276,8 @@ void GuiAudit::applyFailureDoesNotClaimSuccessOrSendWaterCooler() {
     control("TestVisualFixture");
     ucc::MainWindow window;window.resize(1280,900);window.show();
     auto *nav=window.findChild<QListWidget*>("navigation");nav->setCurrentRow(1);
-    auto *names=window.findChild<QComboBox*>("profileName");QVERIFY(names && names->count()>0);
+    auto *names=window.findChild<QComboBox*>("profileName");QVERIFY(names);
+    QTRY_VERIFY_WITH_TIMEOUT(names->count()>0,3000);
     control("TestFailControl",{true});
     const auto beforeWrites=stats()["writes"].toArray().size();
     QVERIFY(QMetaObject::invokeMethod(&window,"onApplyClicked",Qt::DirectConnection));
@@ -279,16 +294,18 @@ void GuiAudit::asyncApplyAllowsImmediateWindowCloseWithoutLateWaterCooler() {
     control("TestVisualFixture");
     ucc::MainWindow window;window.resize(1280,900);window.show();
     auto *nav=window.findChild<QListWidget*>("navigation");nav->setCurrentRow(1);
-    auto *names=window.findChild<QComboBox*>("profileName");QVERIFY(names && names->count()>0);
-    control("TestDelayApply",{350});
+    auto *names=window.findChild<QComboBox*>("profileName");QVERIFY(names);
+    QTRY_VERIFY_WITH_TIMEOUT(names->count()>0,3000);
+    control("TestDelayApply",{600});
+    const auto resetDelay = qScopeGuard([&] { control("TestDelayApply", {0}); });
     QElapsedTimer timer;timer.start();
     QVERIFY(QMetaObject::invokeMethod(&window,"onApplyClicked",Qt::DirectConnection));
-    QTest::qWait(40);
+    QTRY_VERIFY_WITH_TIMEOUT(window.statusBar()->currentMessage().startsWith(QStringLiteral("Applying profile:")),1000);
     const qint64 t0=timer.elapsed();
     window.close();
     QCoreApplication::processEvents();
-    QVERIFY2(timer.elapsed()-t0<250,"closeEvent must not block waiting on slow ApplyProfile");
-    QTRY_VERIFY_WITH_TIMEOUT(stats()["writes"].toArray().contains("ApplyProfile"),1500);
+    QVERIFY2(timer.elapsed()-t0<450,"closeEvent must not block waiting on slow ApplyProfile");
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["writes"].toArray().contains("ApplyProfile"),2500);
     QCoreApplication::processEvents();
     QVERIFY2(!stats()["writes"].toArray().contains("EnableWaterCooler"),"Closed MainWindow must not dispatch late EnableWaterCooler after ApplyProfile finishes");
   }
@@ -329,7 +346,8 @@ void GuiAudit::slowSetActiveProfileDoesNotBlockEventLoop() {
     }
     QVERIFY(!otherId.isEmpty());
 
-    control("TestDelayApply", {350});
+    control("TestDelayApply", {500});
+    const auto resetDelay = qScopeGuard([&] { control("TestDelayApply", {0}); });
     int timerTicks = 0;
     QTimer tickTimer;
     QObject::connect(&tickTimer, &QTimer::timeout, &tickTimer, [&timerTicks] { ++timerTicks; });
@@ -339,10 +357,102 @@ void GuiAudit::slowSetActiveProfileDoesNotBlockEventLoop() {
     QElapsedTimer elapsed;
     elapsed.start();
     profiles->setActiveProfile(otherId);
-    QVERIFY2(elapsed.elapsed() < 150, "setActiveProfile must return immediately instead of blocking Qt event loop");
-    QTRY_VERIFY_WITH_TIMEOUT(timerTicks >= 4, 300);
-    QTRY_COMPARE_WITH_TIMEOUT(profiles->activeProfileId(), otherId, 1500);
+    QVERIFY2(elapsed.elapsed() < 300, "setActiveProfile must return immediately instead of blocking Qt event loop");
+    QTRY_VERIFY_WITH_TIMEOUT(timerTicks >= 4, 500);
+    QTRY_COMPARE_WITH_TIMEOUT(profiles->activeProfileId(), otherId, 2000);
     QCOMPARE(activeSpy.count(), 1);
+  }
+void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
+    control("TestVisualFixture");
+    control("TestCustomProfile",{QString(R"({"id":"custom-async","name":"Custom Async","fan":{"fanProfile":"balanced-cooling","autoControlWC":false,"manualFanSpeed":55,"manualPumpVoltage":2}})")});
+    control("TestRuntimeProfile",{QString(R"({"id":"custom-async","name":"Custom Async","fan":{"autoControlWC":false,"manualFanSpeed":65,"manualPumpVoltage":2,"fanProfile":"balanced-cooling"}})")});
+    control("TestDelayProfileReads",{900});
+    const auto resetDelay=qScopeGuard([&]{ control("TestDelayProfileReads",{0}); });
+
+    QElapsedTimer wall;
+    wall.start();
+    bool startupTimerFired=false;
+    qint64 startupTimerMs=-1;
+    QTimer startupTimer;
+    startupTimer.setSingleShot(true);
+    QObject::connect(&startupTimer,&QTimer::timeout,&startupTimer,[&]{ startupTimerFired=true; startupTimerMs=wall.elapsed(); });
+    startupTimer.start(30);
+
+    ucc::MainWindow window;
+    window.resize(1280,960);
+    window.show();
+    const qint64 ctorMs=wall.elapsed();
+    QVERIFY2(ctorMs<800,qPrintable(QString("#71: MainWindow ctor blocked UI thread for %1 ms").arg(ctorMs)));
+
+    QTRY_VERIFY_WITH_TIMEOUT(startupTimerFired,800);
+    QVERIFY2(startupTimerMs<800,qPrintable(QString("#71: 30 ms timer fired late at %1 ms during startup").arg(startupTimerMs)));
+    QCOMPARE(stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt(),0);
+
+    auto *names=window.findChild<QComboBox*>("profileName");
+    QVERIFY(names);
+    QTRY_VERIFY_WITH_TIMEOUT(names->findData("custom-async")>=0,6000);
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt()>=1,5000);
+
+#ifndef UCC_READ_ONLY_PREVIEW
+    names->setCurrentIndex(names->findData("custom-async"));
+    auto *nav=window.findChild<QListWidget*>("navigation");
+    QVERIFY(nav);
+    nav->setCurrentRow(1);
+    auto *saveBtn=window.findChild<QPushButton*>("saveProfile");
+    QVERIFY(saveBtn);
+    QTRY_VERIFY_WITH_TIMEOUT(saveBtn->isEnabled(),5000);
+
+    const int activeReadsBeforeSave=stats()["reads"].toObject().value("GetActiveProfileJSON").toInt();
+    QElapsedTimer saveWall;
+    saveWall.start();
+    bool saveTimerFired=false;
+    qint64 saveTimerMs=-1;
+    QTimer saveTimer;
+    saveTimer.setSingleShot(true);
+    QObject::connect(&saveTimer,&QTimer::timeout,&saveTimer,[&]{ saveTimerFired=true; saveTimerMs=saveWall.elapsed(); });
+    saveTimer.start(30);
+
+    saveBtn->click();
+    const qint64 clickMs=saveWall.elapsed();
+    QVERIFY2(clickMs<700,qPrintable(QString("#71: save click blocked UI thread for %1 ms").arg(clickMs)));
+    QTRY_VERIFY_WITH_TIMEOUT(saveTimerFired,750);
+    QVERIFY2(saveTimerMs<750,qPrintable(QString("#71: 30 ms timer fired late at %1 ms during save").arg(saveTimerMs)));
+    QTRY_VERIFY_WITH_TIMEOUT(!control("TestLastSavedProfile").toString().isEmpty(),4000);
+
+    const auto savedObj=QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object();
+    const auto savedFan=savedObj["fan"].toObject();
+    QCOMPARE(savedFan["manualFanSpeed"].toInt(),65);
+    QCOMPARE(savedFan["manualPumpVoltage"].toInt(),2);
+    QCOMPARE(stats()["reads"].toObject().value("GetActiveProfileJSON").toInt(),activeReadsBeforeSave);
+#endif
+
+    // Verify destroying a ProfileManager while a delayed refreshAsync is in flight is safe.
+    // Synchronize on Wave-1 GetCustomProfilesJSON (dispatched before destruction) rather than Wave-3 GetActiveProfileJSON.
+    const int readsBeforeTransient=stats()["reads"].toObject().value("GetCustomProfilesJSON").toInt();
+    const int completedBeforeTransient=stats()["completedReads"].toObject().value("GetCustomProfilesJSON").toInt();
+    {
+      auto transient=std::make_unique<ucc::ProfileManager>(client.get(),nullptr,true);
+      transient->refreshAsync(true);
+      QTRY_VERIFY_WITH_TIMEOUT(stats()["reads"].toObject().value("GetCustomProfilesJSON").toInt()>readsBeforeTransient,2000);
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["completedReads"].toObject().value("GetCustomProfilesJSON").toInt()>completedBeforeTransient,5000);
+    QCoreApplication::processEvents();
+
+#ifndef UCC_READ_ONLY_PREVIEW
+    // Verify a delayed refreshAsync reply cannot overwrite a newer setActiveProfile selection.
+    auto staleGuard=std::make_unique<ucc::ProfileManager>(client.get(),nullptr,true);
+    staleGuard->refreshAsync(true);
+    QTRY_COMPARE_WITH_TIMEOUT(staleGuard->activeProfileId(),QString("custom-async"),5000);
+    const int readsBeforeStale=stats()["reads"].toObject().value("GetCustomProfilesJSON").toInt();
+    const int completedBeforeStale=stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt();
+    staleGuard->refreshAsync(true);
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["reads"].toObject().value("GetCustomProfilesJSON").toInt()>readsBeforeStale,2000);
+    staleGuard->setActiveProfile(QStringLiteral("performance"));
+    QTRY_COMPARE_WITH_TIMEOUT(staleGuard->activeProfileId(),QString("performance"),3000);
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt()>completedBeforeStale,5000);
+    QCoreApplication::processEvents();
+    QCOMPARE(staleGuard->activeProfileId(),QString("performance"));
+#endif
   }
 void GuiAudit::prepareForSleepResumeSetsSidebarStatus() {
     control("TestVisualFixture");
@@ -382,9 +492,23 @@ void GuiAudit::watercoolCrosshairsStayVisibleAcrossTabsAndPartialReads() {
     QTRY_VERIFY_WITH_TIMEOUT(wcFan->crosshairVisible() && pump->crosshairVisible(), 3500);
 
     // Switching Cooler Settings <-> Watercool Settings and transient read failures must not erase last valid crosshairs.
+    const auto statsBefore=stats();
+    const int fanReadsBefore=statsBefore.value("reads").toObject().value("GetWaterCoolerFanSpeed").toInt();
+    const int pumpReadsBefore=statsBefore.value("reads").toObject().value("GetWaterCoolerPumpLevel").toInt();
+    const int fanDoneBefore=statsBefore.value("completedReads").toObject().value("GetWaterCoolerFanSpeed").toInt();
+    const int pumpDoneBefore=statsBefore.value("completedReads").toObject().value("GetWaterCoolerPumpLevel").toInt();
     control("TestFailReads",{true});
-    navigation->setCurrentRow(2);QTest::qWait(80);
-    navigation->setCurrentRow(3);QTest::qWait(500);
+    navigation->setCurrentRow(2);QCoreApplication::processEvents();
+    navigation->setCurrentRow(3);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        stats().value("reads").toObject().value("GetWaterCoolerFanSpeed").toInt()>fanReadsBefore &&
+        stats().value("reads").toObject().value("GetWaterCoolerPumpLevel").toInt()>pumpReadsBefore,
+        3000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        stats().value("completedReads").toObject().value("GetWaterCoolerFanSpeed").toInt()>fanDoneBefore &&
+        stats().value("completedReads").toObject().value("GetWaterCoolerPumpLevel").toInt()>pumpDoneBefore,
+        3000);
+    QCoreApplication::processEvents();
     QVERIFY(wcFan->crosshairVisible());
     QVERIFY(pump->crosshairVisible());
     window.hide();

@@ -73,6 +73,11 @@ class MonitorTest : public QObject {
       "com.uniwill.uccd","/com/uniwill/uccd","com.uniwill.uccd","GetTestGpuReads"));
     return reply.arguments().value(0).toInt();
   }
+  int brightnessWrites() {
+    const auto reply = QDBusConnection::systemBus().call(QDBusMessage::createMethodCall(
+      "com.uniwill.uccd","/com/uniwill/uccd","com.uniwill.uccd","GetTestBrightnessWrites"));
+    return reply.arguments().value(0).toInt();
+  }
 private slots:
   void initTestCase() {
     daemon.start(QCoreApplication::applicationFilePath(), {"--serve"});
@@ -88,7 +93,7 @@ private slots:
     heartbeat.start(10);
     QElapsedTimer elapsed; elapsed.start();
     monitor.setMonitoringActive(true);
-    QTest::qWait(2700);
+    QTRY_VERIFY_WITH_TIMEOUT(monitor.gpuTemp() == QString("52°C") && gpuReads() >= 1, 5000);
     QVERIFY2(gpuReads() <= 2,"One GPU snapshot per slow refresh, not one request per metric");
     QVERIFY2(beats >= elapsed.elapsed()/20,"Slow daemon replies must not block the UI event loop");
     QCOMPARE(monitor.gpuTemp(),QString("52°C"));
@@ -111,21 +116,21 @@ private slots:
     QVERIFY(elapsed.elapsed() < 100);
 #ifdef UCC_READ_ONLY_PREVIEW
     QTest::qWait(450);
-    const auto reply = QDBusConnection::systemBus().call(QDBusMessage::createMethodCall(
-      "com.uniwill.uccd","/com/uniwill/uccd","com.uniwill.uccd","GetTestBrightnessWrites"));
-    QCOMPARE(reply.arguments().value(0).toInt(),0);
+    QCOMPARE(brightnessWrites(),0);
     QVERIFY(beats > 20);
 #else
     QTRY_COMPARE_WITH_TIMEOUT(monitor.displayBrightness(),80,2000);
-    const auto reply = QDBusConnection::systemBus().call(QDBusMessage::createMethodCall(
-      "com.uniwill.uccd","/com/uniwill/uccd","com.uniwill.uccd","GetTestBrightnessWrites"));
-    QCOMPARE(reply.arguments().value(0).toInt(),2);
+    QTRY_COMPARE_WITH_TIMEOUT(brightnessWrites(),2,2000);
     QVERIFY(beats > 25);
+    QSignalSpy brightnessSpy(&monitor, &ucc::SystemMonitor::displayBrightnessChanged);
+    QVERIFY(brightnessSpy.isValid());
     monitor.setDisplayBrightness(13);
-    QTest::qWait(450);
+    QTRY_COMPARE_WITH_TIMEOUT(brightnessWrites(),3,2000);
+    QTRY_VERIFY_WITH_TIMEOUT(brightnessSpy.count() >= 1,2000);
     QCOMPARE(monitor.displayBrightness(),80);
     monitor.setDisplayBrightness(60);
     QTRY_COMPARE_WITH_TIMEOUT(monitor.displayBrightness(),60,1500);
+    QTRY_COMPARE_WITH_TIMEOUT(brightnessWrites(),4,1500);
 #endif
   }
   void synchronousBrightnessSetterHonorsDaemonFailure() {

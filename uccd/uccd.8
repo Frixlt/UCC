@@ -1,12 +1,14 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH UCCD 8 "2026-11-29" "ucc-rusted 1.0.0" "System Administration Manual"
+.TH UCCD 8 "2026-12-08" "ucc-rusted 1.2.0" "System Administration Manual"
 .SH NAME
 uccd \- Uniwill Control Center system control daemon
 .SH SYNOPSIS
 .B uccd
 .RB [ \-\-start ]
-.RB [ \-\-version ]
-.RB [ \-\-help ]
+.RB [ \-\-stop ]
+.RB [ \-\-debug ]
+.RB [ \-v | \-\-version ]
+.RB [ \-h | \-\-help ]
 .SH DESCRIPTION
 .B uccd
 is the privileged system daemon of
@@ -24,10 +26,16 @@ interface on the system D-Bus at object path
 Start the D-Bus service loop and apply hardware initialization, power-state
 profile selection, and periodic telemetry/fan control workers.
 .TP
-.B \-\-version
+.B \-\-stop
+Signal the running daemon recorded in the PID file to shut down cleanly.
+.TP
+.B \-\-debug
+Enable verbose debug logging.
+.TP
+.BR \-v ", " \-\-version
 Print the daemon version and exit.
 .TP
-.B \-\-help
+.BR \-h ", " \-\-help
 Display command-line usage information and exit.
 .SH SYSTEMD UNITS
 .TP
@@ -49,6 +57,16 @@ after wake-up to save and restore active hardware lighting and cooling state.
 .I /etc/ucc/settings
 Persistent configuration and custom profile store managed by
 .BR uccd .
+.TP
+.I /run/ucc/uccd.pid
+Runtime PID file for the active system daemon instance.
+.TP
+.I /run/ucc/sleep-state.json
+Transient hardware lighting and cooling snapshot saved across system sleep by
+.BR ucc-sleep .
+.TP
+.I /var/lib/ucc/tx_journal.json
+Durable profile transaction journal for crash-safe rollback and recovery.
 .TP
 .I /usr/share/dbus-1/system.d/com.uniwill.uccd.conf
 System D-Bus policy configuration for

@@ -188,6 +188,7 @@ fn t_desk01_disconnected_daemon_disables_controls_and_shows_service_unavailable(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_m97_activate_gui_dbus_prefers_activate_with_token_and_uses_preview_bus_name() {
+    let _env_lock = ENV_LOCK.lock().await;
     let daemon = PrivateDbusDaemon::spawn();
     let preview_calls = Arc::new(Mutex::new(Vec::new()));
     let legacy_calls = Arc::new(Mutex::new(Vec::new()));
@@ -245,6 +246,7 @@ async fn t_m97_activate_gui_dbus_prefers_activate_with_token_and_uses_preview_bu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_m1_5_activate_with_token_reaches_main_gui_service() {
+    let _env_lock = ENV_LOCK.lock().await;
     let daemon = PrivateDbusDaemon::spawn();
     let gui_calls = Arc::new(Mutex::new(Vec::new()));
 
@@ -291,6 +293,33 @@ async fn t_m9_8_tray_spawns_and_updates_without_status_notifier_watcher() {
         .expect("tray must stay alive even when StatusNotifierWatcher is absent");
     update_daemon_connected(&handle, false).await;
     update_active_profile(&handle, 1).await;
+    let (connected, selected_profile, tooltip_desc) = handle
+        .update(|tray| {
+            let selected = tray.menu().into_iter().find_map(|item| match item {
+                MenuItem::RadioGroup(rg) => Some(rg.selected),
+                _ => None,
+            });
+            (
+                tray.is_daemon_connected(),
+                selected,
+                tray.tool_tip().description,
+            )
+        })
+        .await
+        .expect("tray handle must remain alive during state inspection");
+    assert!(
+        !connected,
+        "update_daemon_connected(false) must mark tray daemon state as disconnected"
+    );
+    assert_eq!(
+        selected_profile,
+        Some(1),
+        "update_active_profile(1) must select profile index 1 in tray menu"
+    );
+    assert!(
+        tooltip_desc.contains("Service unavailable"),
+        "disconnected tray tooltip must report service unavailable, got: {tooltip_desc}"
+    );
     tokio::time::timeout(std::time::Duration::from_secs(2), handle.shutdown())
         .await
         .expect("tray shutdown should complete within timeout");

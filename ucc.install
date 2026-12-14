@@ -1,9 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # shellcheck shell=bash
 ## arg 1: new package version
 
 post_install() {
   ucc_restore_settings
   if [ -d /run/systemd/system ]; then
+    ucc_migrate_sleep_hook
     systemctl daemon-reload 2>/dev/null || true
     systemctl reload dbus.service 2>/dev/null || true
   fi
@@ -30,17 +32,7 @@ ucc_preserve_settings() {
 ucc_recover_pacsave_configs() {
   local package_root="${1:-}"
   local etc_dir="$package_root/etc/ucc"
-  local cfg target pacsave
-
-  for cfg in settings settings.json aquaris.json profiles.json; do
-    target="$etc_dir/$cfg"
-    pacsave="$target.pacsave"
-    if [ ! -e "$target" ] && [ ! -L "$target" ] && [ -f "$pacsave" ] && [ ! -L "$pacsave" ]; then
-      if install -d -m 0755 "$etc_dir" && install -m 0600 "$pacsave" "$target"; then
-        rm -f "$pacsave"
-      fi
-    fi
-  done
+  local target pacsave
 
   for pacsave in "$etc_dir"/*.pacsave; do
     if [ ! -f "$pacsave" ] || [ -L "$pacsave" ]; then
@@ -58,17 +50,27 @@ ucc_recover_pacsave_configs() {
 # shellcheck disable=SC2120
 ucc_restore_settings() {
   local package_root="${1:-}"
+  local cleanup_backup=1
   if [ ! -e "$package_root/etc/ucc/settings" ] && [ ! -L "$package_root/etc/ucc/settings" ] &&
       [ -f "$package_root/var/lib/ucc/package-upgrade/settings" ] &&
-      [ -f "$package_root/var/lib/ucc/package-upgrade/pending" ]; then
+      [ ! -L "$package_root/var/lib/ucc/package-upgrade/settings" ] &&
+      [ -f "$package_root/var/lib/ucc/package-upgrade/pending" ] &&
+      [ ! -L "$package_root/var/lib/ucc/package-upgrade/pending" ]; then
     if install -d -m 0755 "$package_root/etc/ucc" &&
         install -m 0600 "$package_root/var/lib/ucc/package-upgrade/settings" "$package_root/etc/ucc/settings"; then
       if [ -f "$package_root/etc/ucc/settings.pacsave" ] && [ ! -L "$package_root/etc/ucc/settings.pacsave" ]; then
         rm -f "$package_root/etc/ucc/settings.pacsave"
       fi
+    else
+      cleanup_backup=0
+      echo ":: Warning: failed to restore /etc/ucc/settings; keeping backup in /var/lib/ucc/package-upgrade." >&2
     fi
   fi
-  rm -f "$package_root/var/lib/ucc/package-upgrade/pending"
+  if [ "$cleanup_backup" -eq 1 ]; then
+    rm -f "$package_root/var/lib/ucc/package-upgrade/pending"
+    rm -f "$package_root/var/lib/ucc/package-upgrade/settings"
+    rmdir "$package_root/var/lib/ucc/package-upgrade" 2>/dev/null || true
+  fi
   ucc_recover_pacsave_configs "$package_root"
 }
 
@@ -79,7 +81,11 @@ pre_upgrade() {
 # Optional root prefix lets packaging tests inspect a staged unit tree.
 ucc_sleep_hook_state() {
   local sleep_state sleep_target root_prefix="${1:-}"
-  sleep_state=$(systemctl is-enabled uccd-sleep.service 2>/dev/null || true)
+  if [ -n "$root_prefix" ]; then
+    sleep_state=$(systemctl --root="$root_prefix" is-enabled uccd-sleep.service 2>/dev/null || true)
+  else
+    sleep_state=$(systemctl is-enabled uccd-sleep.service 2>/dev/null || true)
+  fi
   case "$sleep_state" in
     masked|masked-runtime)
       printf '%s\n' "masked"
@@ -121,27 +127,43 @@ ucc_sleep_hook_enabled() {
 
 # shellcheck disable=SC2120
 ucc_migrate_sleep_hook() {
+  local root_prefix="${1:-}"
   local state
-  state=$(ucc_sleep_hook_state "${1:-}")
+  local -a sc=(systemctl)
+  if [ -n "$root_prefix" ]; then
+    sc+=(--root="$root_prefix")
+  fi
+  state=$(ucc_sleep_hook_state "$root_prefix")
   case "$state" in
     enabled)
-      systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
-      systemctl enable --no-reload uccd-sleep.service 2>/dev/null || true
+      "${sc[@]}" disable --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+      "${sc[@]}" enable --no-reload uccd-sleep.service 2>/dev/null || true
       ;;
     enabled-runtime)
-      systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
-      systemctl enable --runtime --no-reload uccd-sleep.service 2>/dev/null || true
+      "${sc[@]}" disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+      "${sc[@]}" enable --runtime --no-reload uccd-sleep.service 2>/dev/null || true
       ;;
   esac
 }
 
 post_upgrade() {
+  local new_ver="${1:-}"
+  local old_ver="${2:-}"
   ucc_restore_settings
   if [ -d /run/systemd/system ]; then
     # Replace old suspend-target links while preserving disabled or runtime-only hooks.
     ucc_migrate_sleep_hook
     systemctl daemon-reload 2>/dev/null || true
     systemctl reload dbus.service 2>/dev/null || true
+    if systemctl is-active --quiet uccd.service 2>/dev/null; then
+      if [ -n "$old_ver" ] && [ -n "$new_ver" ] && [ "$old_ver" != "$new_ver" ]; then
+        echo ":: uccd.service is still running from ${old_ver} while ${new_ver} is now installed."
+      else
+        echo ":: uccd.service is still running the previous binary."
+      fi
+      echo ":: Run 'sudo systemctl restart uccd.service' and restart desktop clients when ready."
+      return 0
+    fi
   fi
 
   echo ":: Restart uccd and desktop clients when ready to use the upgraded version."
@@ -154,11 +176,14 @@ pre_remove() {
 
     echo ":: Disabling uccd services..."
     systemctl disable --no-reload uccd.service uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+    systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+    systemctl --global disable --no-reload ucc-desktop-tray.service ucc-session-agent.service 2>/dev/null || true
   fi
 }
 
 post_remove() {
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload 2>/dev/null || true
+    systemctl reload dbus.service 2>/dev/null || true
   fi
 }

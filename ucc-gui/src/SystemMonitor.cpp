@@ -44,7 +44,12 @@ SystemMonitor::SystemMonitor( UccdClient *client, QObject *parent )
     {
       qInfo() << "[SystemMonitor] uccd reconnected — refreshing metrics";
       ++m_monitorGeneration;
+      ++m_controlWriteGen;
       m_metricsPending = false;
+      m_brightnessPending = m_webcamPending = m_fnLockPending = false;
+      m_queuedBrightness = -1;
+      m_queuedWebcamEnabled.reset();
+      m_queuedFnLock.reset();
       m_controlsAge.invalidate();
       refreshAll();
       if ( m_monitoringActive )
@@ -106,7 +111,7 @@ void SystemMonitor::updateMetrics()
       !m_brightnessPending && brightnessRevision == m_brightnessRevision,
       !m_webcamPending && webcamRevision == m_webcamRevision,
       !m_fnLockPending && fnLockRevision == m_fnLockRevision);
-  }, this);
+  }, this, m_waterCoolerSupported);
 }
 
 void SystemMonitor::resetMetrics()
@@ -358,7 +363,7 @@ void SystemMonitor::applyMonitoringSnapshot( const QVariantMap &snapshot,
   }
   if (allowBrightnessUpdate) {
     if (const auto it = snapshot.constFind(QStringLiteral("GetDisplayBrightness")); it != snapshot.constEnd())
-      setInt(m_displayBrightness, it.value().toInt(), &SystemMonitor::displayBrightnessChanged);
+      setInt(m_displayBrightness, variantIntOr(it.value(), -1), &SystemMonitor::displayBrightnessChanged);
   }
   if (allowWebcamUpdate) {
     if (const auto it = snapshot.constFind(QStringLiteral("GetWebcamSWStatus")); it != snapshot.constEnd()) {

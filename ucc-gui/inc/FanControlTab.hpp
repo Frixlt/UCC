@@ -30,6 +30,7 @@
 #include "PumpCurveEditorWidget.hpp"
 #include "CommonTypes.hpp"
 #include "../../libucc-dbus/UccdClient.hpp"
+#include "AsyncOpSlot.hpp"
 #include "ProfileManager.hpp"
 
 namespace ucc
@@ -72,6 +73,9 @@ public:
   void setWaterCoolerEnabled( bool enabled );
   void sendWaterCoolerEnable( bool enabled );
   bool isWaterCoolerEnabled() const;
+  bool isWaterCoolerEnableBusy() const { return m_wcEnableOp.busy; }
+  bool lastAppliedWaterCoolerEnabled() const { return m_lastAppliedWcEnabled; }
+  static int dbusLedModeForState( RGBState state );
 
   /** Update water cooler manual control state based on auto control setting. */
   void setWaterCoolerAutoControl( bool autoControl );
@@ -92,6 +96,9 @@ public:
 
   /** Update button enable states. */
   void updateButtonStates( bool uccdConnected );
+  bool isRenameBusy() const { return m_renameOp.busy; }
+  void setMutationBusy( bool busy );
+  void resetAllAsyncOpsOnDisconnect();
 
   /** Set editor editability. */
   void setEditorsEditable( bool editable );
@@ -104,6 +111,7 @@ signals:
   void removeRequested();
   void fanProfileChanged( const QString &fanProfileId );
   void fanProfileRenamed( const QString &oldName, const QString &newName );
+  void renameBusyChanged( bool busy );
   void cpuPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
   void gpuPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
   void wcFanPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
@@ -154,6 +162,8 @@ private:
   PumpCurveEditorWidget *m_pumpCurveEditor = nullptr;
 
   // Water cooler hardware controls (moved from HardwareTab)
+  QTabWidget *m_subTabs = nullptr;
+  bool isWaterCoolerSubTabActive() const { return !m_subTabs || m_subTabs->currentIndex() == 1; }
   QTimer *m_waterCoolerPollTimer = nullptr;
   bool m_isWcConnected = false;
   QCheckBox *m_waterCoolerEnableCheckBox = nullptr;
@@ -167,24 +177,21 @@ private:
   int m_currentBlue = 0;
 
   bool m_autoControl = true;
-  bool m_waterCoolerReadPending = false;
-  quint64 m_waterCoolerReadGen = 0;
+  AsyncOpSlot m_waterCoolerReadOp;
   bool m_waterCoolerSupported = false;
   bool m_waterCoolerMode = false;
 
-  bool m_wcEnableBusy = false;
-  quint64 m_wcEnableGen = 0;
+  AsyncOpSlot m_wcEnableOp;
   bool m_lastAppliedWcEnabled = WATER_COOLER_INITIAL_STATE;
-  bool m_wcPumpBusy = false;
-  quint64 m_wcPumpGen = 0;
+  AsyncOpSlot m_wcPumpOp;
   int m_lastAppliedPumpIndex = 0;
-  bool m_wcFanBusy = false;
-  quint64 m_wcFanGen = 0;
+  AsyncOpSlot m_wcFanOp;
   int m_lastAppliedFanSpeed = 0;
-  bool m_wcLedBusy = false;
-  quint64 m_wcLedGen = 0;
+  AsyncOpSlot m_wcLedOp;
   bool m_lastAppliedLedEnabled = true;
   int m_lastAppliedLedModeIndex = 0;
+  AsyncOpSlot m_renameOp;
+  bool m_mutationBusy = false;
 };
 
 } // namespace ucc

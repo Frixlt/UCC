@@ -11,10 +11,12 @@
 #include <QDBusContext>
 #include <QDBusError>
 #include <QDBusMessage>
+#include <QDBusVirtualObject>
 #include <QMetaObject>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QThread>
 #include <QVariantMap>
@@ -55,11 +57,28 @@ public:
     m_fanTempTimestamp = timestamp;
   }
 
+  QString lastModeButtonCaller()
+  {
+    QMutexLocker lock( &m_mutex );
+    return m_lastModeButtonCaller;
+  }
+
 public slots:
   QString GetModeButtonAction()
   {
+    {
+      QMutexLocker lock( &m_mutex );
+      m_lastModeButtonCaller = message().service();
+    }
     ++modeButtonGetCalls;
     return QStringLiteral( "cycle_profiles" );
+  }
+
+  QString GetDelayedModeButtonAction()
+  {
+    // Exceeds the historical 1500 ms read timeout (F-42) while staying well under 12000 ms.
+    QThread::msleep( 1700 );
+    return QStringLiteral( "delayed_ok" );
   }
 
   QString GetHotkeyActionsJSON()
@@ -134,6 +153,7 @@ private:
   QString m_cpuPowerJson = QStringLiteral( "{\"powerDraw\":24.5}" );
   QVariant m_fanTempData = 52;
   qint64 m_fanTempTimestamp = 12345;
+  QString m_lastModeButtonCaller;
 };
 
 class MockUccdServer
@@ -142,13 +162,14 @@ public:
   MockUccdServer() = default;
   ~MockUccdServer() { stop(); }
 
-  bool start()
+  bool start( const QString &serviceName = ucc::kDbusServiceLatin1 )
   {
     if ( m_running )
       return true;
     if ( !QDBusConnection::systemBus().isConnected() )
       return false;
 
+    m_serviceName = serviceName;
     m_connName = QStringLiteral( "mock-uccd-server-%1" ).arg( ++s_counter );
     m_thread = std::make_unique< QThread >();
     m_thread->start();
@@ -167,7 +188,7 @@ public:
             ucc::kDbusPathLatin1,
             m_object,
             QDBusConnection::ExportAllSlots );
-          const bool svcOk = objOk && conn.registerService( ucc::kDbusServiceLatin1 );
+          const bool svcOk = objOk && conn.registerService( m_serviceName );
           if ( svcOk )
           {
             ok = true;
@@ -207,7 +228,7 @@ public:
         QDBusConnection conn( m_connName );
         if ( conn.isConnected() )
         {
-          conn.unregisterService( ucc::kDbusServiceLatin1 );
+          conn.unregisterService( m_serviceName );
           conn.unregisterObject( ucc::kDbusPathLatin1 );
         }
         delete m_object;
@@ -226,11 +247,39 @@ public:
 
 private:
   static inline int s_counter = 0;
+  QString m_serviceName;
   QString m_connName;
   std::unique_ptr< QThread > m_thread;
   MockUccdObject *m_object = nullptr;
   bool m_running = false;
 };
+
+#define REQUIRE_ISOLATED_SYSTEM_BUS()                                                                \
+  do                                                                                                 \
+  {                                                                                                  \
+    if ( !QDBusConnection::systemBus().isConnected() )                                               \
+    {                                                                                                \
+      const QString sysAddr = qEnvironmentVariable( "DBUS_SYSTEM_BUS_ADDRESS" );                     \
+      const QString requireEnv = qEnvironmentVariable( "UCC_REQUIRE_DBUS_TESTS" );                   \
+      const QString ciEnv = qEnvironmentVariable( "CI" ).trimmed();                                  \
+      const QString ghaEnv = qEnvironmentVariable( "GITHUB_ACTIONS" ).trimmed();                     \
+      const bool inCi = ( !ciEnv.isEmpty() && ciEnv != QLatin1String( "0" )                          \
+                          && ciEnv.compare( QLatin1String( "false" ), Qt::CaseInsensitive ) != 0 )   \
+                        || ( !ghaEnv.isEmpty() && ghaEnv != QLatin1String( "0" )                     \
+                             && ghaEnv.compare( QLatin1String( "false" ), Qt::CaseInsensitive ) != 0 ); \
+      if ( requireEnv == QLatin1String( "1" ) || !sysAddr.isEmpty() || inCi )                        \
+      {                                                                                              \
+        const QString err = QDBusConnection::systemBus().lastError().message();                      \
+        QFAIL( qPrintable(                                                                           \
+          QStringLiteral(                                                                            \
+            "Isolated D-Bus system bus connection failed (DBUS_SYSTEM_BUS_ADDRESS='%1', "            \
+            "UCC_REQUIRE_DBUS_TESTS='%2', CI='%3', GITHUB_ACTIONS='%4'): %5" )                       \
+            .arg( sysAddr, requireEnv, ciEnv, ghaEnv, err ) ) );                                     \
+      }                                                                                              \
+      QSKIP( "Isolated D-Bus daemon is not available (local skip; set CI=1 or "                      \
+             "UCC_REQUIRE_DBUS_TESTS=1 to fail)" );                                                  \
+    }                                                                                                \
+  } while ( false )
 
 class TestLibUccDbusAsync : public QObject
 {
@@ -316,8 +365,7 @@ private slots:
 
   void asyncReadNullConsumerReceivesRealReplyOnIsolatedBus()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -341,8 +389,7 @@ private slots:
 
   void asyncReadEmptyCallbackDispatchesWithoutThrowing()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -359,8 +406,7 @@ private slots:
 
   void asyncReadDestroyedConsumerDiscardsRealReply()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -376,14 +422,31 @@ private slots:
     }
 
     QTRY_COMPARE_WITH_TIMEOUT( server.object()->brightnessCalls.load(), 1, 3000 );
+
+    // Issue a second RPC on a live consumer over the same D-Bus connection so the
+    // event loop deterministically processes delivery of the first reply before checking `!called`.
+    QObject probeConsumer;
+    bool probeDone = false;
+    std::optional< QVariant > probeVal;
+    ucc::readUccdAsync(
+      &probeConsumer,
+      QStringLiteral( "GetDisplayBrightness" ),
+      {},
+      [&]( std::optional< QVariant > val ) {
+        probeDone = true;
+        probeVal = std::move( val );
+      } );
+    QTRY_VERIFY_WITH_TIMEOUT( probeDone, 3000 );
+    QCOMPARE( server.object()->brightnessCalls.load(), 2 );
+    QVERIFY( probeVal.has_value() );
+    QCOMPARE( probeVal->toInt(), 75 );
     QCoreApplication::processEvents();
     QVERIFY( !called );
   }
 
   void asyncBatchNullConsumerReturnsAllMockValues()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -405,8 +468,7 @@ private slots:
 
   void lazyConnectToDaemonEmitsConnectionStatusChanged()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     ucc::UccdClient client;
     QVERIFY( !client.isConnected() );
@@ -441,8 +503,7 @@ private slots:
 
   void callBoolAsyncEnforcesAllowEmptyReplyAndTypeChecking()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -505,8 +566,7 @@ private slots:
 
   void callStringAsyncValidatesTypeAndErrors()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -551,8 +611,7 @@ private slots:
 
   void numericParsersRejectNullAndNonNumericValues()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -584,6 +643,366 @@ private slots:
 
     server.object()->setFanTemp( QVariant( false ), 12345 );
     QCOMPARE( client.getCpuTemperature(), std::nullopt );
+  }
+
+  void delayedReadExceedingOldTimeoutSucceeds()
+  {
+    REQUIRE_ISOLATED_SYSTEM_BUS();
+
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    ucc::UccdClient client;
+    QVERIFY( client.isConnected() );
+
+    bool done = false;
+    std::optional< std::string > val;
+    QString err;
+    QVERIFY(
+      client.callStringAsync(
+        QStringLiteral( "GetDelayedModeButtonAction" ),
+        {},
+        nullptr,
+        [&]( const std::optional< std::string > &v, const QString &e ) {
+          done = true;
+          val = v;
+          err = e;
+        } ) != nullptr );
+
+    QTRY_VERIFY_WITH_TIMEOUT( done, 5000 );
+    QVERIFY2( err.isEmpty(), qPrintable( err ) );
+    QCOMPARE( val, std::optional< std::string >( "delayed_ok" ) );
+  }
+
+  void envServiceOverrideConnectsToCustomService()
+  {
+    REQUIRE_ISOLATED_SYSTEM_BUS();
+
+    const QByteArray prevService = qgetenv( "UCCD_DBUS_SERVICE" );
+    const QByteArray prevSession = qgetenv( "UCCD_DBUS_SESSION" );
+    const bool hadService = qEnvironmentVariableIsSet( "UCCD_DBUS_SERVICE" );
+    const bool hadSession = qEnvironmentVariableIsSet( "UCCD_DBUS_SESSION" );
+    const auto restoreEnv = qScopeGuard( [&]() {
+      if ( hadService )
+        qputenv( "UCCD_DBUS_SERVICE", prevService );
+      else
+        qunsetenv( "UCCD_DBUS_SERVICE" );
+      if ( hadSession )
+        qputenv( "UCCD_DBUS_SESSION", prevSession );
+      else
+        qunsetenv( "UCCD_DBUS_SESSION" );
+    } );
+
+    const QString customService = QStringLiteral( "org.test.uccd.custom_f42" );
+    MockUccdServer server;
+    QVERIFY( server.start( customService ) );
+
+    qputenv( "UCCD_DBUS_SERVICE", customService.toUtf8() );
+    qputenv( "UCCD_DBUS_SESSION", "0" );
+
+    ucc::UccdClient client;
+    QVERIFY( client.isConnected() );
+
+    bool done = false;
+    std::optional< std::string > val;
+    QString err;
+    QVERIFY(
+      client.getModeButtonActionAsync(
+        nullptr,
+        [&]( const std::optional< std::string > &v, const QString &e ) {
+          done = true;
+          val = v;
+          err = e;
+        } ) != nullptr );
+
+    QTRY_VERIFY_WITH_TIMEOUT( done, 3000 );
+    QVERIFY2( err.isEmpty(), qPrintable( err ) );
+    QCOMPARE( val, std::optional< std::string >( "cycle_profiles" ) );
+  }
+
+  void asyncReadDelayedReplyExceedingOldTimeoutSucceeds()
+  {
+    REQUIRE_ISOLATED_SYSTEM_BUS();
+
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    QObject consumer;
+    bool done = false;
+    std::optional< QVariant > val;
+    ucc::readUccdAsync(
+      &consumer,
+      QStringLiteral( "GetDelayedModeButtonAction" ),
+      {},
+      [&]( std::optional< QVariant > v ) {
+        done = true;
+        val = std::move( v );
+      } );
+
+    QTRY_VERIFY_WITH_TIMEOUT( done, 5000 );
+    QVERIFY( val.has_value() );
+    QCOMPARE( val->toString(), QStringLiteral( "delayed_ok" ) );
+  }
+
+  void asyncReadHonorsEnvServiceAndSessionOverrides()
+  {
+    REQUIRE_ISOLATED_SYSTEM_BUS();
+
+    const QByteArray prevService = qgetenv( "UCCD_DBUS_SERVICE" );
+    const QByteArray prevSession = qgetenv( "UCCD_DBUS_SESSION" );
+    const bool hadService = qEnvironmentVariableIsSet( "UCCD_DBUS_SERVICE" );
+    const bool hadSession = qEnvironmentVariableIsSet( "UCCD_DBUS_SESSION" );
+    const auto restoreEnv = qScopeGuard( [&]() {
+      if ( hadService )
+        qputenv( "UCCD_DBUS_SERVICE", prevService );
+      else
+        qunsetenv( "UCCD_DBUS_SERVICE" );
+      if ( hadSession )
+        qputenv( "UCCD_DBUS_SESSION", prevSession );
+      else
+        qunsetenv( "UCCD_DBUS_SESSION" );
+    } );
+
+    const QString customService = QStringLiteral( "org.test.uccd.custom_async_read" );
+    MockUccdServer server;
+    QVERIFY( server.start( customService ) );
+
+    qputenv( "UCCD_DBUS_SERVICE", customService.toUtf8() );
+    qputenv( "UCCD_DBUS_SESSION", "0" );
+
+    const ucc::ResolvedDbusTarget sysTarget = ucc::resolveDbusTarget();
+    QCOMPARE( sysTarget.serviceName, customService );
+    QVERIFY( !sysTarget.useSession );
+
+    QObject consumer;
+    bool sysDone = false;
+    std::optional< QVariant > sysVal;
+    ucc::readUccdAsync(
+      &consumer,
+      QStringLiteral( "GetModeButtonAction" ),
+      {},
+      [&]( std::optional< QVariant > v ) {
+        sysDone = true;
+        sysVal = std::move( v );
+      } );
+
+    QTRY_VERIFY_WITH_TIMEOUT( sysDone, 3000 );
+    QVERIFY( sysVal.has_value() );
+    QCOMPARE( sysVal->toString(), QStringLiteral( "cycle_profiles" ) );
+    QCOMPARE( server.object()->modeButtonGetCalls.load(), 1 );
+    const QString sysBaseService = QDBusConnection::systemBus().baseService();
+    QVERIFY( !sysBaseService.isEmpty() );
+    QCOMPARE( server.object()->lastModeButtonCaller(), sysBaseService );
+
+    // Switching UCCD_DBUS_SESSION=1 must resolve to the session bus and run readUccdAsync
+    // unconditionally (even when CTest aliases DBUS_SESSION_BUS_ADDRESS == DBUS_SYSTEM_BUS_ADDRESS).
+    qputenv( "UCCD_DBUS_SESSION", "1" );
+    const ucc::ResolvedDbusTarget sessTarget = ucc::resolveDbusTarget();
+    QCOMPARE( sessTarget.serviceName, customService );
+    QVERIFY( sessTarget.useSession );
+
+    bool sessDone = false;
+    std::optional< QVariant > sessVal = QVariant( QStringLiteral( "sentinel" ) );
+    ucc::readUccdAsync(
+      &consumer,
+      QStringLiteral( "GetModeButtonAction" ),
+      {},
+      [&]( std::optional< QVariant > v ) {
+        sessDone = true;
+        sessVal = std::move( v );
+      } );
+    QTRY_VERIFY_WITH_TIMEOUT( sessDone, 3000 );
+
+    const bool sharedSessionAndSystemBus =
+      !qEnvironmentVariable( "DBUS_SESSION_BUS_ADDRESS" ).isEmpty()
+      && qEnvironmentVariable( "DBUS_SESSION_BUS_ADDRESS" )
+           == qEnvironmentVariable( "DBUS_SYSTEM_BUS_ADDRESS" );
+    if ( sharedSessionAndSystemBus )
+    {
+      QVERIFY( sessVal.has_value() );
+      QCOMPARE( sessVal->toString(), QStringLiteral( "cycle_profiles" ) );
+      QCOMPARE( server.object()->modeButtonGetCalls.load(), 2 );
+      const QString sessBaseService = QDBusConnection::sessionBus().baseService();
+      QVERIFY( !sessBaseService.isEmpty() );
+      QVERIFY( sysBaseService != sessBaseService );
+      QCOMPARE( server.object()->lastModeButtonCaller(), sessBaseService );
+    }
+    else
+    {
+      QVERIFY( !sessVal.has_value() );
+      QCOMPARE( server.object()->modeButtonGetCalls.load(), 1 );
+      QCOMPARE( server.object()->lastModeButtonCaller(), sysBaseService );
+    }
+  }
+
+  void asyncCallsDoNotTriggerIntrospect()
+  {
+    REQUIRE_ISOLATED_SYSTEM_BUS();
+
+    class IntrospectSpyObject : public QDBusVirtualObject
+    {
+    public:
+      mutable std::atomic< int > introspectCalls{ 0 };
+      std::atomic< int > getCalls{ 0 };
+      std::atomic< int > setCalls{ 0 };
+
+      QString introspect( const QString & ) const override
+      {
+        ++introspectCalls;
+        return QStringLiteral(
+          "<interface name=\"com.uniwill.uccd\">"
+          "<method name=\"IsDeviceSupported\"><arg type=\"b\" direction=\"out\"/></method>"
+          "<method name=\"GetModeButtonAction\"><arg type=\"s\" direction=\"out\"/></method>"
+          "<method name=\"SetModeButtonAction\">"
+          "<arg type=\"s\" direction=\"in\"/>"
+          "<arg type=\"b\" direction=\"out\"/>"
+          "</method>"
+          "</interface>" );
+      }
+
+      bool handleMessage( const QDBusMessage &msg, const QDBusConnection &bus ) override
+      {
+        const QString member = msg.member();
+        if ( member == QLatin1String( "GetModeButtonAction" ) )
+        {
+          ++getCalls;
+          bus.send( msg.createReply( QStringLiteral( "cycle_profiles" ) ) );
+          return true;
+        }
+        if ( member == QLatin1String( "SetModeButtonAction" ) )
+        {
+          ++setCalls;
+          bus.send( msg.createReply( true ) );
+          return true;
+        }
+        if ( member == QLatin1String( "IsDeviceSupported" ) )
+        {
+          bus.send( msg.createReply( true ) );
+          return true;
+        }
+        return false;
+      }
+    };
+
+    const QByteArray prevService = qgetenv( "UCCD_DBUS_SERVICE" );
+    const QByteArray prevSession = qgetenv( "UCCD_DBUS_SESSION" );
+    const bool hadService = qEnvironmentVariableIsSet( "UCCD_DBUS_SERVICE" );
+    const bool hadSession = qEnvironmentVariableIsSet( "UCCD_DBUS_SESSION" );
+    const auto restoreEnv = qScopeGuard( [&]() {
+      if ( hadService )
+        qputenv( "UCCD_DBUS_SERVICE", prevService );
+      else
+        qunsetenv( "UCCD_DBUS_SERVICE" );
+      if ( hadSession )
+        qputenv( "UCCD_DBUS_SESSION", prevSession );
+      else
+        qunsetenv( "UCCD_DBUS_SESSION" );
+    } );
+
+    const QString spyService = QStringLiteral( "org.test.uccd.no_introspect_r7_4" );
+    const QString connName = QStringLiteral( "mock-uccd-nointrospect" );
+    auto thread = std::make_unique< QThread >();
+    thread->start();
+
+    IntrospectSpyObject *spyObj = nullptr;
+    bool started = false;
+    QObject *dispatcher = new QObject();
+    dispatcher->moveToThread( thread.get() );
+    QMetaObject::invokeMethod(
+      dispatcher,
+      [&]() {
+        auto conn = QDBusConnection::connectToBus( QDBusConnection::SystemBus, connName );
+        if ( conn.isConnected() )
+        {
+          spyObj = new IntrospectSpyObject();
+          const bool objOk = conn.registerVirtualObject( ucc::kDbusPathLatin1, spyObj );
+          const bool svcOk = objOk && conn.registerService( spyService );
+          if ( svcOk )
+          {
+            started = true;
+          }
+          else
+          {
+            conn.unregisterObject( ucc::kDbusPathLatin1 );
+            delete spyObj;
+            spyObj = nullptr;
+            QDBusConnection::disconnectFromBus( connName );
+          }
+        }
+        delete dispatcher;
+      },
+      Qt::BlockingQueuedConnection );
+
+    const auto stopSpy = qScopeGuard( [&]() {
+      if ( spyObj )
+      {
+        QMetaObject::invokeMethod(
+          spyObj,
+          [&]() {
+            QDBusConnection conn( connName );
+            if ( conn.isConnected() )
+            {
+              conn.unregisterService( spyService );
+              conn.unregisterObject( ucc::kDbusPathLatin1 );
+            }
+            delete spyObj;
+            spyObj = nullptr;
+          },
+          Qt::BlockingQueuedConnection );
+        QDBusConnection::disconnectFromBus( connName );
+      }
+      thread->quit();
+      thread->wait();
+    } );
+
+    QVERIFY( started );
+
+    qputenv( "UCCD_DBUS_SERVICE", spyService.toUtf8() );
+    qputenv( "UCCD_DBUS_SESSION", "0" );
+
+    // Constructing UccdClient (connectToDaemon) must NOT perform synchronous Introspect.
+    ucc::UccdClient client;
+    QVERIFY( client.isConnected() );
+    QCOMPARE( spyObj->introspectCalls.load(), 0 );
+
+    // Async string and bool calls must dispatch via QDBusMessage without QDBusInterface/Introspect.
+    bool getDone = false;
+    std::optional< std::string > getVal;
+    QString getErr;
+    QVERIFY(
+      client.getModeButtonActionAsync(
+        nullptr,
+        [&]( const std::optional< std::string > &v, const QString &e ) {
+          getDone = true;
+          getVal = v;
+          getErr = e;
+        } ) != nullptr );
+    QTRY_VERIFY_WITH_TIMEOUT( getDone, 3000 );
+    QVERIFY2( getErr.isEmpty(), qPrintable( getErr ) );
+    QCOMPARE( getVal, std::optional< std::string >( "cycle_profiles" ) );
+
+    bool setDone = false;
+    bool setOk = false;
+    QString setErr;
+    QVERIFY(
+      client.setModeButtonActionAsync(
+        "cycle_profiles",
+        nullptr,
+        [&]( bool ok, const QString &e ) {
+          setDone = true;
+          setOk = ok;
+          setErr = e;
+        } ) != nullptr );
+    QTRY_VERIFY_WITH_TIMEOUT( setDone, 3000 );
+    QVERIFY2( setErr.isEmpty(), qPrintable( setErr ) );
+    QVERIFY( setOk );
+
+    QCOMPARE( spyObj->getCalls.load(), 1 );
+    QCOMPARE( spyObj->setCalls.load(), 1 );
+    QCOMPARE( spyObj->introspectCalls.load(), 0 );
+
+    // Synchronous call still works by lazily creating QDBusInterface on demand.
+    QCOMPARE( client.isDeviceSupported(), std::optional< bool >( true ) );
   }
 };
 

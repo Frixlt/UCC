@@ -5,9 +5,9 @@ use crate::auth::{AuthAction, Authorizer, PolkitAuthorizer};
 use crate::backend::{DefaultUccdBackend, UccdBackend};
 use crate::clock::{default_clock, MonotonicClock};
 use crate::ipc::{
-    fan_points_require_manage_hardware, fan_profile_requires_manage_hardware,
-    is_valid_hotkey_action, is_valid_hotkey_id, is_valid_mode_button_action,
-    is_valid_pump_voltage_code, validate_and_classify_profile_json, FORBIDDEN_PUMP_VOLTAGE_CODE,
+    fan_points_require_manage_hardware, is_valid_hotkey_action, is_valid_hotkey_id,
+    is_valid_mode_button_action, is_valid_pump_voltage_code, validate_and_classify_profile_json,
+    FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,8 +16,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedValue;
 
-pub const MAX_DBUS_JSON_PAYLOAD_BYTES: usize = 256 * 1024;
-const MAX_DBUS_IDENTIFIER_BYTES: usize = 64;
+pub const MAX_DBUS_JSON_PAYLOAD_BYTES: usize = crate::MAX_JSON_PAYLOAD_BYTES;
+pub const MAX_DBUS_IDENTIFIER_BYTES: usize = crate::MAX_IDENTIFIER_BYTES;
 
 /// Subsystem lanes isolating D-Bus offload threads so a stall in one subsystem
 /// (e.g. Charging) never starves independent subsystems (`DEEP-02`).
@@ -31,6 +31,111 @@ pub enum OffloadLane {
     Cooler,
     Display,
     Misc,
+}
+
+/// Defense-in-depth privilege classification ensuring parity with legacy D-Bus/IPC gates.
+pub(crate) fn effective_required_privilege_with_base(
+    payload: &ucc_contracts::ActionPayload,
+    base: ucc_contracts::PrivilegeLevel,
+) -> ucc_contracts::PrivilegeLevel {
+    use ucc_contracts::{ActionPayload, CoreCommand, PrivilegeLevel};
+    if base >= PrivilegeLevel::ManageHardware {
+        return base;
+    }
+    match payload {
+        ActionPayload::Core(
+            CoreCommand::ApplyProfile { profile_json, .. }
+            | CoreCommand::AddCustomProfile { profile_json, .. }
+            | CoreCommand::SaveCustomProfile { profile_json, .. }
+            | CoreCommand::UpdateCustomProfile { profile_json, .. },
+        ) => match validate_and_classify_profile_json(profile_json) {
+            Ok((_, true)) | Err(_) => PrivilegeLevel::ManageHardware,
+            Ok((_, false)) => base,
+        },
+        _ => base,
+    }
+}
+
+/// Returns `true` if `req` acquires a `SessionBound` lease or registers a power request
+/// that must be tracked for disconnect revocation (`F-27`).
+#[must_use]
+pub fn acquires_session_bound(req: &ucc_contracts::ActionRequest) -> bool {
+    matches!(
+        &req.payload,
+        ucc_contracts::ActionPayload::Core(
+            ucc_contracts::CoreCommand::AcquireLease {
+                scope: ucc_contracts::LeaseScope::SessionBound,
+                ..
+            } | ucc_contracts::CoreCommand::RegisterPowerRequest { .. }
+        )
+    ) || req
+        .lease
+        .as_ref()
+        .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound)
+}
+
+/// Maps typed M16 `ActionPayload` to its isolated `OffloadLane` (`DEEP-02`).
+fn offload_lane_for_action(payload: &ucc_contracts::ActionPayload) -> OffloadLane {
+    use ucc_contracts::{ActionPayload, CoreCommand};
+    match payload {
+        ActionPayload::Core(
+            CoreCommand::SetActiveProfile { .. }
+            | CoreCommand::ApplyProfile { .. }
+            | CoreCommand::SetTempProfile { .. }
+            | CoreCommand::ClearTempProfile
+            | CoreCommand::AddCustomProfile { .. }
+            | CoreCommand::SaveCustomProfile { .. }
+            | CoreCommand::UpdateCustomProfile { .. }
+            | CoreCommand::DeleteCustomProfile { .. }
+            | CoreCommand::SetStateMap { .. }
+            | CoreCommand::SetBatchStateMap { .. },
+        ) => OffloadLane::Profile,
+        ActionPayload::Core(
+            CoreCommand::SetChargeThresholds { .. } | CoreCommand::SetChargeProfile { .. },
+        ) => OffloadLane::Charging,
+        ActionPayload::Core(
+            CoreCommand::SetKeyboardBacklightStates { .. }
+            | CoreCommand::SetLightbarSettings { .. },
+        ) => OffloadLane::Lighting,
+        ActionPayload::Core(
+            CoreCommand::SetManualPowerMode { .. }
+            | CoreCommand::SetNvidiaPowerOffset { .. }
+            | CoreCommand::SetPowerDeviceSettings { .. }
+            | CoreCommand::RegisterPowerRequest { .. }
+            | CoreCommand::UnregisterPowerRequest { .. }
+            | CoreCommand::SetMuxBootMode { .. }
+            | CoreCommand::ApplyFanProfiles { .. }
+            | CoreCommand::RevertFanProfiles,
+        ) => OffloadLane::PowerGpu,
+        ActionPayload::Core(
+            CoreCommand::SetWaterCoolerFanSpeed { .. }
+            | CoreCommand::SetWaterCoolerPumpVoltage { .. }
+            | CoreCommand::SetWaterCoolerAutoControl { .. }
+            | CoreCommand::EnableWaterCooler { .. },
+        ) => OffloadLane::Cooler,
+        ActionPayload::Core(
+            CoreCommand::SetDisplayBrightness { .. } | CoreCommand::SetWebcam { .. },
+        ) => OffloadLane::Display,
+        ActionPayload::Core(
+            CoreCommand::SetModeButtonAction { .. }
+            | CoreCommand::SetFnLockStatus { .. }
+            | CoreCommand::SetSensorDataCollectionStatus { .. }
+            | CoreCommand::AcquireLease { .. }
+            | CoreCommand::ReleaseLease { .. }
+            | CoreCommand::ManagePluginReserved { .. },
+        ) => OffloadLane::Misc,
+    }
+}
+
+/// Best-effort lookup of the caller's Unix UID from `org.freedesktop.DBus`.
+async fn resolve_caller_unix_uid(
+    conn: &zbus::Connection,
+    sender: Option<&str>,
+    deadline: Option<std::time::Instant>,
+    clock: &dyn MonotonicClock,
+) -> Option<u32> {
+    let sender = sender?;
+    crate::auth::resolve_and_cache_unix_user(conn, sender, deadline, clock).await
 }
 
 fn offload_queue_timeout() -> Duration {
@@ -91,12 +196,25 @@ async fn acquire_lane_permit(
     lane: OffloadLane,
     label: &'static str,
     live_check: Option<(&zbus::Connection, Option<&str>)>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<OwnedSemaphorePermit, String> {
+    if let Some(dl) = deadline {
+        if lanes.clock.now() >= dl {
+            return Err(format!("{label} offload lane {lane:?} busy after deadline"));
+        }
+    }
     if let Ok(permit) = lanes.semaphore(lane).try_acquire_owned() {
         return Ok(permit);
     }
     let wait_start = lanes.clock.now();
-    let timeout = offload_queue_timeout();
+    let base_timeout = offload_queue_timeout();
+    let timeout = match deadline {
+        Some(dl) => base_timeout.min(dl.saturating_duration_since(wait_start)),
+        None => base_timeout,
+    };
+    if timeout.is_zero() {
+        return Err(format!("{label} offload lane {lane:?} busy after 0ms"));
+    }
     let permit = match tokio::time::timeout(timeout, lanes.semaphore(lane).acquire_owned()).await {
         Ok(Ok(permit)) => permit,
         Ok(Err(_)) => {
@@ -108,13 +226,48 @@ async fn acquire_lane_permit(
             ));
         }
     };
-    if let Some((conn, Some(sender))) = live_check {
-        if lanes.clock.elapsed_since(wait_start) > Duration::from_millis(25)
-            && !sender_is_alive(conn, sender).await
-        {
-            return Err(format!(
-                "{label} caller {sender} disconnected before {lane:?} execution"
-            ));
+    if let Some(dl) = deadline {
+        let now = lanes.clock.now();
+        if now >= dl {
+            drop(permit);
+            return Err(format!("{label} offload lane {lane:?} busy after deadline"));
+        }
+        if let Some((conn, Some(sender))) = live_check {
+            if now.saturating_duration_since(wait_start) > Duration::from_millis(25) {
+                let alive_timeout = Duration::from_secs(4).min(dl.saturating_duration_since(now));
+                match sender_is_alive_with_timeout(conn, sender, alive_timeout).await {
+                    SenderLiveness::Alive => {}
+                    SenderLiveness::TimedOut => {
+                        return Err(format!("{label} offload lane {lane:?} busy after deadline"));
+                    }
+                    SenderLiveness::Disconnected => {
+                        if lanes.clock.now() >= dl {
+                            return Err(format!(
+                                "{label} offload lane {lane:?} busy after deadline"
+                            ));
+                        }
+                        return Err(format!(
+                            "{label} caller {sender} disconnected before {lane:?} execution"
+                        ));
+                    }
+                }
+            }
+        }
+    } else if let Some((conn, Some(sender))) = live_check {
+        if lanes.clock.elapsed_since(wait_start) > Duration::from_millis(25) {
+            match sender_is_alive_with_timeout(conn, sender, Duration::from_secs(4)).await {
+                SenderLiveness::Alive => {}
+                SenderLiveness::TimedOut => {
+                    return Err(format!(
+                        "{label} offload lane {lane:?} busy (liveness check timed out)"
+                    ));
+                }
+                SenderLiveness::Disconnected => {
+                    return Err(format!(
+                        "{label} caller {sender} disconnected before {lane:?} execution"
+                    ));
+                }
+            }
         }
     }
     Ok(permit)
@@ -153,26 +306,64 @@ fn sanitize_log_arg(s: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SenderLiveness {
+    Alive,
+    Disconnected,
+    TimedOut,
+}
+
 async fn sender_is_alive(conn: &zbus::Connection, sender: &str) -> bool {
+    matches!(
+        sender_is_alive_with_timeout(conn, sender, Duration::from_secs(4)).await,
+        SenderLiveness::Alive
+    )
+}
+
+async fn sender_is_alive_with_timeout(
+    conn: &zbus::Connection,
+    sender: &str,
+    timeout: Duration,
+) -> SenderLiveness {
     if sender.is_empty() {
-        return false;
+        return SenderLiveness::Disconnected;
     }
     if !sender.starts_with(':') {
-        return true;
+        return SenderLiveness::Alive;
     }
     let Ok(unique) = zbus::names::BusName::try_from(sender) else {
-        return false;
+        return SenderLiveness::Disconnected;
     };
-    matches!(
-        tokio::time::timeout(Duration::from_secs(4), async {
-            let Ok(proxy) = crate::auth::get_or_create_dbus_proxy(conn).await else {
-                return false;
-            };
-            matches!(proxy.name_has_owner(unique).await, Ok(true))
-        })
-        .await,
-        Ok(true)
-    )
+    match tokio::time::timeout(timeout, async {
+        let proxy = match crate::auth::get_or_create_dbus_proxy(conn).await {
+            Ok(p) => p,
+            Err(_) => {
+                crate::auth::invalidate_dbus_proxy(conn);
+                return SenderLiveness::TimedOut;
+            }
+        };
+        match proxy.name_has_owner(unique).await {
+            Ok(true) => SenderLiveness::Alive,
+            Ok(false) => SenderLiveness::Disconnected,
+            Err(e) => {
+                if matches!(e, zbus::fdo::Error::ZBus(ref ze) if !matches!(ze, zbus::Error::MethodError(..)))
+                {
+                    crate::auth::invalidate_dbus_proxy(conn);
+                }
+                SenderLiveness::TimedOut
+            }
+        }
+    })
+    .await
+    {
+        Ok(liveness) => liveness,
+        Err(_) => {
+            if timeout >= Duration::from_secs(4) {
+                crate::auth::invalidate_dbus_proxy(conn);
+            }
+            SenderLiveness::TimedOut
+        }
+    }
 }
 
 const MAX_OFFLOAD_WORKERS: usize = 48;
@@ -321,7 +512,7 @@ where
     G: FnOnce() -> R,
     R: Send + 'static,
 {
-    let permit = match acquire_lane_permit(lanes, lane, label, live_check).await {
+    let permit = match acquire_lane_permit(lanes, lane, label, live_check, None).await {
         Ok(permit) => permit,
         Err(reason) => {
             tracing::warn!("{reason}");
@@ -354,54 +545,43 @@ where
     }
 }
 
-async fn offload_result_impl<B, F>(
+async fn offload_try_impl<B, F, R>(
     backend: &Arc<B>,
     lanes: &OffloadLanes,
     lane: OffloadLane,
     label: &'static str,
     live_check: Option<(&zbus::Connection, Option<&str>)>,
+    deadline: Option<std::time::Instant>,
     f: F,
-) -> zbus::fdo::Result<()>
+) -> Result<R, String>
 where
-    B: UccdBackend,
-    F: FnOnce(&B) + Send + 'static,
+    B: UccdBackend + 'static,
+    F: FnOnce(&B) -> R + Send + 'static,
+    R: Send + 'static,
 {
-    let permit = match acquire_lane_permit(lanes, lane, label, live_check).await {
-        Ok(permit) => permit,
-        Err(reason) => {
-            tracing::warn!("{reason}");
-            return Err(zbus::fdo::Error::Failed(reason));
-        }
-    };
+    let permit = acquire_lane_permit(lanes, lane, label, live_check, deadline).await?;
     let backend = Arc::clone(backend);
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-    match lanes.pool.execute(Box::new(move || {
-        let _permit = permit;
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)))
-            .map_err(format_panic_payload);
-        let _ = tx.send(outcome);
-    })) {
-        Ok(()) => match rx.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(panic_msg)) => {
-                tracing::error!("{label} offload worker panicked: {panic_msg}");
-                Err(zbus::fdo::Error::Failed(format!(
-                    "{label} offload worker panicked: {panic_msg}"
-                )))
-            }
-            Err(_) => {
-                tracing::error!("{label} offload worker closed channel unexpectedly");
-                Err(zbus::fdo::Error::Failed(format!(
-                    "{label} offload worker terminated unexpectedly"
-                )))
-            }
-        },
-        Err(err) => {
-            tracing::error!("Failed to dispatch {label} offload job: {err}");
-            Err(zbus::fdo::Error::Failed(format!(
-                "Failed to dispatch {label} offload job: {err}"
-            )))
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    lanes
+        .pool
+        .execute(Box::new(move || {
+            let _permit = permit;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)));
+            let _ = tx.send(res);
+        }))
+        .map_err(|err| format!("{label} offload queue rejected ({lane:?}): {err}"))?;
+    match rx.await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(payload)) => {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            tracing::error!(label, ?lane, reason, "D-Bus offload worker panicked");
+            Err(format!("{label} offload worker panicked ({lane:?})"))
         }
+        Err(_) => Err(format!("{label} offload worker dropped channel ({lane:?})")),
     }
 }
 
@@ -417,7 +597,7 @@ where
     B: UccdBackend,
     F: FnOnce(&B) -> Result<(), String> + Send + 'static,
 {
-    let permit = match acquire_lane_permit(lanes, lane, label, live_check).await {
+    let permit = match acquire_lane_permit(lanes, lane, label, live_check, None).await {
         Ok(permit) => permit,
         Err(reason) => {
             tracing::warn!("{reason}");
@@ -467,6 +647,13 @@ pub struct UccdInterface<B: UccdBackend = DefaultUccdBackend> {
 impl<B: UccdBackend> UccdInterface<B> {
     pub fn new(backend: B) -> Self {
         Self::with_authorizer(backend, Arc::new(PolkitAuthorizer::new()))
+    }
+
+    /// Overrides the monotonic clock used by this interface's offload lanes and deadline checks
+    /// (allowing tests to share a single `MockClock` across transport and backend, `#56`).
+    pub fn with_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.lanes.clock = clock;
+        self
     }
 
     pub fn with_authorizer(backend: B, authorizer: Arc<dyn Authorizer>) -> Self {
@@ -547,22 +734,38 @@ impl<B: UccdBackend> UccdInterface<B> {
         .await
     }
 
-    async fn offload_result<F>(
+    async fn offload_try<F, R>(
         &self,
         lane: OffloadLane,
-        conn: &zbus::Connection,
-        sender: Option<&str>,
+        live_check: Option<(&zbus::Connection, Option<&str>)>,
         f: F,
-    ) -> zbus::fdo::Result<()>
+    ) -> Result<R, String>
     where
-        F: FnOnce(&B) + Send + 'static,
+        F: FnOnce(&B) -> R + Send + 'static,
+        R: Send + 'static,
     {
-        offload_result_impl(
+        self.offload_try_with_deadline(lane, live_check, None, f)
+            .await
+    }
+
+    async fn offload_try_with_deadline<F, R>(
+        &self,
+        lane: OffloadLane,
+        live_check: Option<(&zbus::Connection, Option<&str>)>,
+        deadline: Option<std::time::Instant>,
+        f: F,
+    ) -> Result<R, String>
+    where
+        F: FnOnce(&B) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        offload_try_impl(
             &self.backend,
             &self.lanes,
             lane,
             "UccdInterface",
-            Some((conn, sender)),
+            live_check,
+            deadline,
             f,
         )
         .await
@@ -592,7 +795,7 @@ impl<B: UccdBackend> UccdInterface<B> {
 
 impl Default for UccdInterface<DefaultUccdBackend> {
     fn default() -> Self {
-        Self::new(DefaultUccdBackend)
+        Self::new(DefaultUccdBackend::new())
     }
 }
 
@@ -606,6 +809,13 @@ pub struct UccdLegacyInterface<B: UccdBackend = DefaultUccdBackend> {
 impl<B: UccdBackend> UccdLegacyInterface<B> {
     pub fn new(backend: B) -> Self {
         Self::with_authorizer(backend, Arc::new(PolkitAuthorizer::new()))
+    }
+
+    /// Overrides the monotonic clock used by this interface's offload lanes and deadline checks
+    /// (allowing tests to share a single `MockClock` across transport and backend, `#56`).
+    pub fn with_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.lanes.clock = clock;
+        self
     }
 
     pub fn with_authorizer(backend: B, authorizer: Arc<dyn Authorizer>) -> Self {
@@ -683,22 +893,38 @@ impl<B: UccdBackend> UccdLegacyInterface<B> {
         .await
     }
 
-    async fn offload_result<F>(
+    async fn offload_try<F, R>(
         &self,
         lane: OffloadLane,
-        conn: &zbus::Connection,
-        sender: Option<&str>,
+        live_check: Option<(&zbus::Connection, Option<&str>)>,
         f: F,
-    ) -> zbus::fdo::Result<()>
+    ) -> Result<R, String>
     where
-        F: FnOnce(&B) + Send + 'static,
+        F: FnOnce(&B) -> R + Send + 'static,
+        R: Send + 'static,
     {
-        offload_result_impl(
+        self.offload_try_with_deadline(lane, live_check, None, f)
+            .await
+    }
+
+    async fn offload_try_with_deadline<F, R>(
+        &self,
+        lane: OffloadLane,
+        live_check: Option<(&zbus::Connection, Option<&str>)>,
+        deadline: Option<std::time::Instant>,
+        f: F,
+    ) -> Result<R, String>
+    where
+        F: FnOnce(&B) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        offload_try_impl(
             &self.backend,
             &self.lanes,
             lane,
             "UccdLegacyInterface",
-            Some((conn, sender)),
+            live_check,
+            deadline,
             f,
         )
         .await
@@ -728,7 +954,7 @@ impl<B: UccdBackend> UccdLegacyInterface<B> {
 
 impl Default for UccdLegacyInterface<DefaultUccdBackend> {
     fn default() -> Self {
-        Self::new(DefaultUccdBackend)
+        Self::new(DefaultUccdBackend::new())
     }
 }
 
@@ -781,7 +1007,7 @@ macro_rules! impl_uccd_methods {
                 status: &str,
             ) -> zbus::Result<()>;
 
-            // Methods (122)
+            // Methods (135)
             #[zbus(name = "GetDeviceName")]
             pub async fn get_device_name(
                 &self,
@@ -1021,7 +1247,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Display,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_webcam(enabled),
                 )
@@ -1101,7 +1327,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Display,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_display_brightness(brightness),
                 )
@@ -1138,7 +1364,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Display,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_display_refresh_rate(&display, refresh_rate),
                 )
@@ -1345,7 +1571,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_power_device_settings_json(&json),
                 )
@@ -1369,7 +1595,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     |b| b.scan_power_devices(),
                 )
@@ -1498,7 +1724,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Lighting,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_lightbar_settings_json(&json),
                 )
@@ -1523,9 +1749,34 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Lighting,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.trigger_lightbar_animation(force),
+                )
+                .await
+            }
+
+            #[zbus(name = "TriggerLightbarNotification")]
+            pub async fn trigger_lightbar_notification(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+                dnd_active: bool,
+            ) -> bool {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
+                    return false;
+                }
+                self.offload_or_checked(
+                    OffloadLane::Lighting,
+                    conn,
+                    sender,
+                    || false,
+                    move |b| b.trigger_lightbar_notification(dnd_active),
                 )
                 .await
             }
@@ -1552,7 +1803,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_manual_power_mode(&mode_val),
                 )
@@ -1595,7 +1846,7 @@ macro_rules! impl_uccd_methods {
                     .offload_or_checked(
                         OffloadLane::PowerGpu,
                         conn,
-                        header.sender().map(|s| s.as_str()),
+                        sender,
                         || false,
                         move |b| {
                             b.register_power_request_with_sender(
@@ -1607,13 +1858,14 @@ macro_rules! impl_uccd_methods {
                         },
                     )
                     .await;
-                if ok && !sender_is_alive(conn, &sender_owned).await {
-                    let sender_cleanup = sender_owned;
-                    let name_cleanup = name_owned;
-                    self.offload_or(OffloadLane::PowerGpu, || false, move |b| {
-                        b.unregister_power_request_with_sender(&sender_cleanup, &name_cleanup)
-                    })
-                    .await;
+                if ok
+                    && matches!(
+                        sender_is_alive_with_timeout(conn, &sender_owned, Duration::from_secs(4))
+                            .await,
+                        SenderLiveness::Disconnected
+                    )
+                {
+                    self.backend.revoke_disconnected_client_fast(&sender_owned);
                     return false;
                 }
                 ok
@@ -1642,7 +1894,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.unregister_power_request_with_sender(&sender_owned, &name),
                 )
@@ -1671,7 +1923,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_temp_profile(&profile_name),
                 )
@@ -1700,7 +1952,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_active_profile(&id),
                 )
@@ -1714,9 +1966,6 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                if !payload_within_limit("ApplyProfile", profile_json) {
-                    return false;
-                }
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
@@ -1740,7 +1989,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.apply_profile(&profile_json),
                 )
@@ -1804,7 +2053,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_fan_profile_cpu(&points_json),
                 )
@@ -1834,7 +2083,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_fan_profile_dgpu(&points_json),
                 )
@@ -1851,12 +2100,14 @@ macro_rules! impl_uccd_methods {
                 if !payload_within_limit("ApplyFanProfiles", fan_profiles_json) {
                     return false;
                 }
-                if let Err(reason) = crate::ipc::validate_fan_profile_pump_table(fan_profiles_json) {
+                let (pump_res, requires_manage_hw) =
+                    crate::ipc::validate_and_classify_fan_profile_json(fan_profiles_json);
+                if let Err(reason) = pump_res {
                     tracing::warn!(%reason, "Rejecting ApplyFanProfiles with invalid/forbidden pump curve");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                let action = if fan_profile_requires_manage_hardware(fan_profiles_json) {
+                let action = if requires_manage_hw {
                     AuthAction::ManageHardware
                 } else {
                     AuthAction::Control
@@ -1868,7 +2119,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.apply_fan_profiles(&fan_profiles_json),
                 )
@@ -1892,7 +2143,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     |b| b.revert_fan_profiles(),
                 )
@@ -1977,9 +2228,6 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                if !payload_within_limit("AddCustomProfile", profile_json) {
-                    return false;
-                }
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
@@ -2003,7 +2251,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.add_custom_profile(&profile_json),
                 )
@@ -2017,9 +2265,6 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                if !payload_within_limit("SaveCustomProfile", profile_json) {
-                    return false;
-                }
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
@@ -2043,7 +2288,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.save_custom_profile(&profile_json),
                 )
@@ -2072,7 +2317,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.delete_custom_profile(&profile_id),
                 )
@@ -2086,9 +2331,6 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                if !payload_within_limit("UpdateCustomProfile", profile_json) {
-                    return false;
-                }
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
@@ -2112,7 +2354,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.update_custom_profile(&profile_json),
                 )
@@ -2171,12 +2413,14 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                if let Err(reason) = crate::ipc::validate_fan_profile_pump_table(json) {
+                let (pump_res, requires_manage_hw) =
+                    crate::ipc::validate_and_classify_fan_profile_json(json);
+                if let Err(reason) = pump_res {
                     tracing::warn!(%reason, "Rejecting SetFanProfile with invalid/forbidden pump curve");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                let action = if fan_profile_requires_manage_hardware(json) {
+                let action = if requires_manage_hw {
                     AuthAction::ManageHardware
                 } else {
                     AuthAction::Control
@@ -2189,7 +2433,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_fan_profile(&name, &json),
                 )
@@ -2239,7 +2483,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_state_map(&state, &profile_id),
                 )
@@ -2268,7 +2512,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_batch_state_map(&state_map_json),
                 )
@@ -2368,7 +2612,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Lighting,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_keyboard_backlight_states_json(&keyboard_backlight_states_json),
                 )
@@ -2421,7 +2665,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Lighting,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.save_custom_keyboard_profile(&id, &name, &json),
                 )
@@ -2450,7 +2694,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Lighting,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.delete_custom_keyboard_profile(&id),
                 )
@@ -2489,12 +2733,14 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                if let Err(reason) = crate::ipc::validate_fan_profile_pump_table(json) {
+                let (pump_res, requires_manage_hw) =
+                    crate::ipc::validate_and_classify_fan_profile_json(json);
+                if let Err(reason) = pump_res {
                     tracing::warn!(%reason, "Rejecting SaveCustomFanProfile with invalid/forbidden pump curve");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                let action = if fan_profile_requires_manage_hardware(json) {
+                let action = if requires_manage_hw {
                     AuthAction::ManageHardware
                 } else {
                     AuthAction::Control
@@ -2508,7 +2754,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.save_custom_fan_profile(&id, &name, &json),
                 )
@@ -2537,7 +2783,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.delete_custom_fan_profile(&id),
                 )
@@ -2634,7 +2880,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Charging,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_charging_profile(&profile_descriptor),
                 )
@@ -2697,7 +2943,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Charging,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_charging_priority(&priority_descriptor),
                 )
@@ -2779,7 +3025,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 value: i32,
             ) -> bool {
-                if !(0..=100).contains(&value) {
+                if !crate::CHARGE_START_THRESHOLD_RANGE.contains(&value) {
                     tracing::debug!("Rejecting out-of-range charge start threshold {value} on D-Bus");
                     return false;
                 }
@@ -2794,7 +3040,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Charging,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_charge_start_threshold(value),
                 )
@@ -2808,7 +3054,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 value: i32,
             ) -> bool {
-                if !(0..=100).contains(&value) {
+                if !crate::CHARGE_END_THRESHOLD_RANGE.contains(&value) {
                     tracing::debug!("Rejecting out-of-range charge end threshold {value} on D-Bus");
                     return false;
                 }
@@ -2823,7 +3069,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Charging,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_charge_end_threshold(value),
                 )
@@ -2869,7 +3115,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Charging,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_charge_type(&type_val),
                 )
@@ -2930,7 +3176,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_fdo_result(
                     OffloadLane::Misc,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     move |b| b.set_fn_lock_status(status),
                 )
                 .await
@@ -2953,11 +3199,10 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                self.offload_result(OffloadLane::Misc, conn, sender, move |b| {
+                self.offload_fdo_result(OffloadLane::Misc, conn, sender, move |b| {
                     b.set_sensor_data_collection_status(status)
                 })
-                .await?;
-                Ok(())
+                .await
             }
 
             #[zbus(name = "GetSensorDataCollectionStatus")]
@@ -2994,11 +3239,10 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                self.offload_result(OffloadLane::PowerGpu, conn, sender, move |b| {
+                self.offload_fdo_result(OffloadLane::PowerGpu, conn, sender, move |b| {
                     b.set_dgpu_d0_metrics(status)
                 })
-                .await?;
-                Ok(())
+                .await
             }
 
             #[zbus(name = "GetNVIDIAPowerCTRLDefaultPowerLimit")]
@@ -3059,7 +3303,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 offset: i32,
             ) -> bool {
-                if !(-1000..=1000).contains(&offset) {
+                if !crate::NVIDIA_POWER_OFFSET_RANGE.contains(&offset) {
                     tracing::debug!("Rejecting out-of-range NVIDIA power offset {offset} on D-Bus");
                     return false;
                 }
@@ -3074,7 +3318,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_nvidia_power_offset(offset),
                 )
@@ -3236,7 +3480,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.enable_water_cooler(enable),
                 )
@@ -3285,7 +3529,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_water_cooler_fan_speed(duty_cycle_percent),
                 )
@@ -3324,7 +3568,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_water_cooler_pump_voltage(voltage),
                 )
@@ -3344,7 +3588,7 @@ macro_rules! impl_uccd_methods {
                 if !(0..=255).contains(&red)
                     || !(0..=255).contains(&green)
                     || !(0..=255).contains(&blue)
-                    || !(0..=10).contains(&mode_val)
+                    || !(0..=3).contains(&mode_val)
                 {
                     tracing::debug!(
                         "Rejecting out-of-range water cooler LED params ({red}, {green}, {blue}, {mode_val}) on D-Bus"
@@ -3362,7 +3606,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_water_cooler_led_color(red, green, blue, mode_val),
                 )
@@ -3386,7 +3630,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     |b| b.turn_off_water_cooler_led(),
                 )
@@ -3410,7 +3654,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     |b| b.turn_off_water_cooler_fan(),
                 )
@@ -3434,7 +3678,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     |b| b.turn_off_water_cooler_pump(),
                 )
@@ -3466,17 +3710,18 @@ macro_rules! impl_uccd_methods {
                 enabled: bool,
             ) -> bool {
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if enabled {
+                    AuthAction::Control
+                } else {
+                    AuthAction::ManageHardware
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_water_cooler_auto_control(enabled),
                 )
@@ -3559,6 +3804,11 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 seconds: i32,
             ) -> zbus::fdo::Result<()> {
+                if !(1..=86_400).contains(&seconds) {
+                    return Err(zbus::fdo::Error::InvalidArgs(format!(
+                        "monitor history horizon {seconds} out of range 1..=86400"
+                    )));
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -3569,16 +3819,10 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                if !(1..=86_400).contains(&seconds) {
-                    return Err(zbus::fdo::Error::InvalidArgs(format!(
-                        "monitor history horizon {seconds} out of range 1..=86400"
-                    )));
-                }
-                self.offload_result(OffloadLane::Misc, conn, sender, move |b| {
+                self.offload_fdo_result(OffloadLane::Misc, conn, sender, move |b| {
                     b.set_monitor_history_horizon(seconds)
                 })
-                .await?;
-                Ok(())
+                .await
             }
 
             #[zbus(name = "GetMonitorHistoryHorizon")]
@@ -3664,7 +3908,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Misc,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_mode_button_action(action),
                 )
@@ -3704,7 +3948,10 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                if !is_valid_hotkey_id(key) || !is_valid_hotkey_action(action) {
+                if !is_valid_hotkey_id(key)
+                    || !is_valid_hotkey_action(action)
+                    || (action == "firmware" && key != "mode_button")
+                {
                     tracing::debug!(
                         "Rejecting invalid hotkey mapping {:?} -> {:?} on D-Bus",
                         sanitize_log_arg(key),
@@ -3725,11 +3972,362 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Misc,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_hotkey_action(key, action),
                 )
                 .await
+            }
+
+            #[zbus(name = "GetCapabilitiesJSON")]
+            pub async fn get_capabilities_json(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> zbus::fdo::Result<String> {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return Err(zbus::fdo::Error::AccessDenied(
+                        "Polkit authorization denied for GetCapabilitiesJSON".to_string(),
+                    ));
+                }
+                self.offload_try(OffloadLane::Read, None, |b| b.get_capabilities_json())
+                    .await
+                    .map_err(zbus::fdo::Error::Failed)
+            }
+
+            #[zbus(name = "ExecuteActionJSON")]
+            pub async fn execute_action_json(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+                request_json: &str,
+            ) -> String {
+                let reject_json = |err: ucc_contracts::ActionError| {
+                    let dto = ucc_contracts::ExecuteActionResponseDto {
+                        contract_version: ucc_contracts::CONTRACT_VERSION,
+                        correlation_id: 0,
+                        outcome: ucc_contracts::ActionOutcome::Rejected(err),
+                    };
+                    serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+                };
+                // F-38: Enforce baseline Read authorization BEFORE returning detailed parse,
+                // payload-size, or deadline diagnostics (auth-before-parse parity with ipc.rs).
+                let ingress_now = self.lanes.clock.now();
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::AuthDenied,
+                        "Polkit authorization denied for ExecuteActionJSON",
+                    ));
+                }
+                if !payload_within_limit("ExecuteActionJSON", request_json) {
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::ValidationError,
+                        "requestJson exceeds 256 KiB payload limit",
+                    ));
+                }
+                let (parsed, base_required) =
+                    match ucc_contracts::ActionRequest::parse_pre_auth_and_privilege(request_json) {
+                        Ok(pair) => pair,
+                        Err(mut err) => {
+                            if err.message.len() > 256 {
+                                let mut cut = 256;
+                                while cut > 0 && !err.message.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                err.message.truncate(cut);
+                            }
+                            return reject_json(err);
+                        }
+                    };
+                let deadline = parsed.deadline_ms.and_then(|ms| {
+                    ingress_now.checked_add(std::time::Duration::from_millis(ms))
+                });
+                let required =
+                    effective_required_privilege_with_base(&parsed.payload, base_required);
+                let (auth_action, granted) = match required {
+                    ucc_contracts::PrivilegeLevel::Read => {
+                        (AuthAction::Read, ucc_contracts::PrivilegeLevel::Read)
+                    }
+                    ucc_contracts::PrivilegeLevel::Control => {
+                        (AuthAction::Control, ucc_contracts::PrivilegeLevel::Control)
+                    }
+                    ucc_contracts::PrivilegeLevel::ManageHardware => (
+                        AuthAction::ManageHardware,
+                        ucc_contracts::PrivilegeLevel::ManageHardware,
+                    ),
+                    ucc_contracts::PrivilegeLevel::ManagePlugins => {
+                        return reject_json(ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::UnsupportedInVersion,
+                            "ManagePlugins is unsupported in v1.2",
+                        ));
+                    }
+                };
+                if auth_action != AuthAction::Read {
+                    let auth_ok = if let Some(dl) = deadline {
+                        let now = self.lanes.clock.now();
+                        if now >= dl {
+                            let dto = ucc_contracts::ExecuteActionResponseDto {
+                                contract_version: ucc_contracts::CONTRACT_VERSION,
+                                correlation_id: 0,
+                                outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                            };
+                            return serde_json::to_string(&dto)
+                                .unwrap_or_else(|_| "{}".to_string());
+                        }
+                        let rem = dl.saturating_duration_since(now);
+                        match tokio::time::timeout(
+                            rem,
+                            self.authorizer.check_auth(conn, sender, auth_action),
+                        )
+                        .await
+                        {
+                            Ok(ok) => ok,
+                            Err(_) => {
+                                let dto = ucc_contracts::ExecuteActionResponseDto {
+                                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                                    correlation_id: 0,
+                                    outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                                };
+                                return serde_json::to_string(&dto)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                            }
+                        }
+                    } else {
+                        self.authorizer.check_auth(conn, sender, auth_action).await
+                    };
+                    if !auth_ok {
+                        return reject_json(ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::AuthDenied,
+                            "Polkit authorization denied for ExecuteActionJSON",
+                        ));
+                    }
+                }
+                if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
+                    let dto = ucc_contracts::ExecuteActionResponseDto {
+                        contract_version: ucc_contracts::CONTRACT_VERSION,
+                        correlation_id: 0,
+                        outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                    };
+                    return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                }
+                let Some(sender_str) = sender else {
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::AuthDenied,
+                        "Missing D-Bus sender identity for ExecuteActionJSON",
+                    ));
+                };
+                let Some(caller_uid) = resolve_caller_unix_uid(
+                    conn,
+                    Some(sender_str),
+                    deadline,
+                    self.lanes.clock.as_ref(),
+                )
+                .await
+                else {
+                    if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
+                        let dto = ucc_contracts::ExecuteActionResponseDto {
+                            contract_version: ucc_contracts::CONTRACT_VERSION,
+                            correlation_id: 0,
+                            outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                        };
+                        return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                    }
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::AuthDenied,
+                        "Failed to resolve D-Bus caller Unix UID for ExecuteActionJSON",
+                    ));
+                };
+                let acquires_session_bound = acquires_session_bound(&parsed);
+                if acquires_session_bound {
+                    let liveness_timeout = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(self.lanes.clock.now());
+                            if rem.is_zero() {
+                                let dto = ucc_contracts::ExecuteActionResponseDto {
+                                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                                    correlation_id: 0,
+                                    outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                                };
+                                return serde_json::to_string(&dto)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                            }
+                            Duration::from_secs(4).min(rem)
+                        }
+                        None => Duration::from_secs(4),
+                    };
+                    match sender_is_alive_with_timeout(conn, sender_str, liveness_timeout).await {
+                        SenderLiveness::Alive => {}
+                        SenderLiveness::Disconnected => {
+                            return reject_json(ucc_contracts::ActionError::non_retryable(
+                                ucc_contracts::ActionErrorCode::ValidationError,
+                                "D-Bus caller disconnected before SessionBound lease acquisition",
+                            ));
+                        }
+                        SenderLiveness::TimedOut => {
+                            if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
+                                let dto = ucc_contracts::ExecuteActionResponseDto {
+                                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                                    correlation_id: 0,
+                                    outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                                };
+                                return serde_json::to_string(&dto)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                            }
+                            return reject_json(ucc_contracts::ActionError::retryable(
+                                ucc_contracts::ActionErrorCode::QueueFull,
+                                "D-Bus caller liveness check timed out before SessionBound lease acquisition",
+                            ));
+                        }
+                    }
+                }
+                if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
+                    let dto = ucc_contracts::ExecuteActionResponseDto {
+                        contract_version: ucc_contracts::CONTRACT_VERSION,
+                        correlation_id: 0,
+                        outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                    };
+                    return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                }
+                let lane = offload_lane_for_action(&parsed.payload);
+                let req_owned = request_json.to_owned();
+                let caller = sender_str.to_owned();
+                let worker_clock = deadline.map(|_| std::sync::Arc::clone(&self.lanes.clock));
+                let out = match self
+                    .offload_try_with_deadline(lane, Some((conn, Some(sender_str))), deadline, move |b| {
+                        let remaining_budget = deadline.zip(worker_clock.as_ref()).map(|(dl, clk)| {
+                            dl.saturating_duration_since(clk.now())
+                        });
+                        if remaining_budget.is_some_and(|rem| rem.is_zero()) {
+                            let dto = ucc_contracts::ExecuteActionResponseDto {
+                                contract_version: ucc_contracts::CONTRACT_VERSION,
+                                correlation_id: 0,
+                                outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                            };
+                            return serde_json::to_string(&dto)
+                                .unwrap_or_else(|_| "{}".to_string());
+                        }
+                        b.execute_action_json_with_deadline(
+                            &req_owned,
+                            &caller,
+                            Some(caller_uid),
+                            granted,
+                            false,
+                            deadline,
+                            remaining_budget,
+                        )
+                    })
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(msg) if msg.contains("busy") => {
+                        if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
+                            let dto = ucc_contracts::ExecuteActionResponseDto {
+                                contract_version: ucc_contracts::CONTRACT_VERSION,
+                                correlation_id: 0,
+                                outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                            };
+                            return serde_json::to_string(&dto)
+                                .unwrap_or_else(|_| "{}".to_string());
+                        }
+                        return reject_json(ucc_contracts::ActionError::retryable(
+                            ucc_contracts::ActionErrorCode::QueueFull,
+                            "ExecuteActionJSON offload lane busy",
+                        ));
+                    }
+                    Err(msg) => {
+                        return reject_json(ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                            msg,
+                        ));
+                    }
+                };
+                if acquires_session_bound
+                    && matches!(
+                        sender_is_alive_with_timeout(conn, sender_str, Duration::from_secs(4))
+                            .await,
+                        SenderLiveness::Disconnected
+                    )
+                {
+                    self.backend.revoke_disconnected_client_fast(sender_str);
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::ValidationError,
+                        "D-Bus caller disconnected during SessionBound lease acquisition",
+                    ));
+                }
+                out
+            }
+
+            #[zbus(name = "GetActiveLeasesJSON")]
+            pub async fn get_active_leases_json(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> zbus::fdo::Result<String> {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return Err(zbus::fdo::Error::AccessDenied(
+                        "Polkit authorization denied for GetActiveLeasesJSON".to_string(),
+                    ));
+                }
+                let Some(sender_str) = sender else {
+                    return Err(zbus::fdo::Error::AccessDenied(
+                        "Missing D-Bus sender identity for GetActiveLeasesJSON".to_string(),
+                    ));
+                };
+                let Some(viewer_uid) = resolve_caller_unix_uid(
+                    conn,
+                    Some(sender_str),
+                    None,
+                    self.lanes.clock.as_ref(),
+                )
+                .await
+                else {
+                    return Err(zbus::fdo::Error::AccessDenied(
+                        "Failed to resolve D-Bus caller Unix UID for GetActiveLeasesJSON"
+                            .to_string(),
+                    ));
+                };
+                let viewer = sender_str.to_owned();
+                self.offload_try(OffloadLane::Read, None, move |b| {
+                    b.get_active_leases_json(&viewer, Some(viewer_uid))
+                })
+                .await
+                .map_err(zbus::fdo::Error::Failed)
+            }
+
+            #[zbus(name = "GetDiagnosticsJSON")]
+            pub async fn get_diagnostics_json(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> zbus::fdo::Result<String> {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return Err(zbus::fdo::Error::AccessDenied(
+                        "Polkit authorization denied for GetDiagnosticsJSON".to_string(),
+                    ));
+                }
+                self.offload_try(OffloadLane::Read, None, |b| b.get_diagnostics_json())
+                    .await
+                    .map_err(zbus::fdo::Error::Failed)
             }
         }
     };

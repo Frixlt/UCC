@@ -12,6 +12,7 @@
 
 use serde_json::json;
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -490,12 +491,17 @@ fn v2_p2_02_prepare_sleep_recovers_from_corrupted_safe_snapshot() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("ucc-sleep");
     std::fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let snap_path = dir.join("sleep-state.json");
     std::fs::write(&snap_path, b"{corrupt json!!!").unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&snap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
+    #[cfg(unix)]
     let uid = unsafe { nix::libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0;
     let store = SleepStateStore::new(&snap_path, uid);
     let ops = MockSleepOps {
         active: true,
@@ -511,11 +517,14 @@ fn v2_p2_02_prepare_sleep_recovers_from_corrupted_safe_snapshot() {
     assert!(loaded.cooler_enabled);
 
     // Unsafe permissions (0o644) must still be rejected.
-    std::fs::set_permissions(&snap_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(
-        prepare_sleep(&store, &ops).is_err(),
-        "V2-P2-02: unsafe permissions must still fail prepare_sleep"
-    );
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(&snap_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            prepare_sleep(&store, &ops).is_err(),
+            "V2-P2-02: unsafe permissions must still fail prepare_sleep"
+        );
+    }
 }
 
 #[test]
@@ -585,7 +594,13 @@ impl Sysfs for StrictCpufreqSysfs {
 
     fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
         if self.ebusy_paths.lock().unwrap().contains(path) {
+            #[cfg(unix)]
             return Err(std::io::Error::from_raw_os_error(nix::libc::EBUSY));
+            #[cfg(not(unix))]
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                "EBUSY",
+            ));
         }
         // Enforce kernel cpufreq invariant: scaling_min_freq <= scaling_max_freq.
         if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
@@ -597,7 +612,13 @@ impl Sysfs for StrictCpufreqSysfs {
                         .and_then(|v| v.trim().parse::<u32>().ok()),
                 ) {
                     if new_max < cur_min {
+                        #[cfg(unix)]
                         return Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL));
+                        #[cfg(not(unix))]
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "EINVAL",
+                        ));
                     }
                 }
             } else if fname == "scaling_min_freq" {
@@ -608,7 +629,13 @@ impl Sysfs for StrictCpufreqSysfs {
                         .and_then(|v| v.trim().parse::<u32>().ok()),
                 ) {
                     if new_min > cur_max {
+                        #[cfg(unix)]
                         return Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL));
+                        #[cfg(not(unix))]
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "EINVAL",
+                        ));
                     }
                 }
             }
@@ -725,5 +752,71 @@ fn v2_p2_07_restore_cpu_defaults_orders_min_before_max_and_tolerates_epp_ebusy()
             .as_deref(),
         Some("balance_performance"),
         "V2-P2-07: cpu1 EPP must still be restored even after cpu0 EPP returned EBUSY"
+    );
+}
+
+#[test]
+fn w4_lid_state_syncs_display_device_controller() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &sysfs);
+    let (backend, _) = build_backend(tmp.path(), sysfs);
+
+    // Initial state starts open in both LiveUccdBackend and DisplayDeviceController (StateStore).
+    assert!(!backend.is_lid_closed());
+    assert!(!backend.facade().state_store().load().observed.lid_closed);
+
+    // Startup hydration via `seed_initial_lid_state` synchronizes DisplayDeviceController even
+    // before `activate_hardware()` enables mutations.
+    backend.seed_initial_lid_state(true);
+    assert!(backend.is_lid_closed());
+    assert!(
+        backend.facade().state_store().load().observed.lid_closed,
+        "seed_initial_lid_state(true) must sync DisplayDeviceController observed.lid_closed"
+    );
+
+    backend.activate_hardware();
+    backend.seed_initial_lid_state(false);
+    assert!(!backend.is_lid_closed());
+    assert!(
+        !backend.facade().state_store().load().observed.lid_closed,
+        "seed_initial_lid_state(false) must sync DisplayDeviceController observed.lid_closed"
+    );
+
+    // Live lid transitions via `on_lid_state_changed(true/false)` must keep
+    // `backend.facade().display_controller()` synchronized with `backend.is_lid_closed()`.
+    assert!(backend.on_lid_state_changed(true));
+    assert!(backend.is_lid_closed());
+    assert!(
+        backend.facade().state_store().load().observed.lid_closed,
+        "on_lid_state_changed(true) must sync DisplayDeviceController observed.lid_closed"
+    );
+
+    // Duplicate `true` event is a no-op and preserves synchronized state.
+    let rev_before_noop = backend.facade().state_store().load().published_revision;
+    assert!(!backend.on_lid_state_changed(true));
+    assert!(backend.facade().state_store().load().observed.lid_closed);
+    assert_eq!(
+        backend.facade().state_store().load().published_revision,
+        rev_before_noop,
+        "unchanged lid state must remain a lock-free no-op in DisplayDeviceController"
+    );
+
+    // Reopening the lid clears observed.lid_closed in DisplayDeviceController.
+    assert!(backend.on_lid_state_changed(false));
+    assert!(!backend.is_lid_closed());
+    assert!(
+        !backend.facade().state_store().load().observed.lid_closed,
+        "on_lid_state_changed(false) must sync DisplayDeviceController observed.lid_closed"
+    );
+
+    // If DisplayDeviceController drifted out of sync, an idempotent `on_lid_state_changed` call
+    // still reconciles it back to `self.lid_closed`.
+    let _ = backend.facade().display_controller().set_lid_closed(true);
+    assert!(backend.facade().state_store().load().observed.lid_closed);
+    assert!(!backend.on_lid_state_changed(false));
+    assert!(
+        !backend.facade().state_store().load().observed.lid_closed,
+        "on_lid_state_changed(false) must heal any DisplayDeviceController drift"
     );
 }

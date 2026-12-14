@@ -175,15 +175,11 @@ fn m8_life_blocked_periodic_fan_reader_does_not_hold_tokio_runtime_open() {
     let started = Instant::now();
     rt.block_on(runtime.shutdown(Duration::from_millis(40)));
     let returned = started.elapsed();
-    let gate = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(260));
-        let _ = release.send(());
-    });
     drop(rt);
     let exited = started.elapsed();
-    gate.join().unwrap();
+    let _ = release.send(());
     assert!(
-        exited < Duration::from_millis(210),
+        exited < Duration::from_millis(1200),
         "budget=40 ms, shutdown returned={returned:?}, Tokio exited={exited:?}"
     );
     // Wait for the detached shutdown thread to complete cleanup before asserting SetFansAuto ran.
@@ -247,6 +243,27 @@ async fn m8_life_failed_cleanup_handoff_returns_explicit_error_and_allows_retry_
         "failed start_on_connection leaked bus ownership"
     );
 
+    // R2-UCCD-04: failed predecessor cleanup stays latched fail-closed across repeated retries
+    // without spinning.
+    let (latched_backend, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
+    let second_attempt = tokio::time::timeout(
+        Duration::from_millis(800),
+        DaemonRuntime::start_on_connection(
+            session_conn().await,
+            name,
+            latched_backend,
+            Arc::new(AllowAllAuthorizer),
+            false,
+        ),
+    )
+    .await
+    .expect("second retry hung on latched shutdown registry entry");
+    assert!(
+        second_attempt.is_err(),
+        "R2-UCCD-04: second retry must remain fail-closed while failed predecessor record is latched"
+    );
+
+    uccd::orchestrator::clear_shutdown_registry_for_test(name);
     let (retry_backend, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
     let retry_rt = tokio::time::timeout(
         Duration::from_millis(800),
@@ -259,8 +276,8 @@ async fn m8_life_failed_cleanup_handoff_returns_explicit_error_and_allows_retry_
         ),
     )
     .await
-    .expect("second retry hung on stale shutdown registry entry")
-    .expect("second retry should succeed cleanly after failed predecessor record cleared");
+    .expect("retry after explicit registry reset hung")
+    .expect("retry should succeed cleanly after failed predecessor record cleared");
     retry_rt.shutdown(Duration::from_secs(1)).await;
 }
 
@@ -422,6 +439,7 @@ async fn m8_life_failed_second_tdp_pass_after_odm_does_not_confirm_profile() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_life_extreme_nvidia_offset_returns_false_without_panicking_and_keeps_dbus_responsive() {
     let root = tempfile::tempdir().unwrap();

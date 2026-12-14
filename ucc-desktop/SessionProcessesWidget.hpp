@@ -26,6 +26,8 @@ private:
   DesktopMonitor *m_monitor;
   ProcessTerminator *m_job;
   bool m_ownsMonitor;
+  bool m_hasSampledProcesses=false,m_lastTruncated=false;
+  QJsonArray m_lastProcesses;
   QLabel *m_battery,*m_gpu,*m_status;
   QTableWidget *m_table;
   QPushButton *m_selected,*m_all,*m_refresh;

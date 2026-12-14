@@ -39,7 +39,7 @@ private:
   QPointer<QDialog> m_dialog;
   QPointer<SessionProcessesWidget> m_processWidget;
   QJsonObject m_snapshot,m_policy;
-  QString m_profile;
+  QString m_profile,m_lastIconKey,m_lastTooltip;
   bool m_menuVisible=false,m_dialogVisible=false,m_policyLoading=false,m_policyAgain=false;
   quint64 m_policyGeneration=0;
 };

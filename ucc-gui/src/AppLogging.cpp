@@ -38,25 +38,27 @@ void pruneFiles() {
   }
 }
 bool openFile() {
-  auto &s=state();s.file.close();s.writtenBytes=0;
+  auto &s=state();s.file.close();s.writtenBytes=0;s.path.clear();
   const QString dirPath = directory();
   if(!QDir().mkpath(dirPath)) {s.error="Cannot create the logs directory: "+dirPath;return false;}
   if(!QFile::setPermissions(dirPath, QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner)) {
     s.error="Cannot set permissions on the logs directory: "+dirPath;return false;
   }
-  s.path=dirPath+"/ucc-gui-"+QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+"-"+QString::number(QCoreApplication::applicationPid())+"-"+QString::number(++s.sequence)+".log";
-  const QByteArray encodedPath = QFile::encodeName(s.path);
+  const QString candidatePath = dirPath+"/ucc-gui-"+QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+"-"+QString::number(QCoreApplication::applicationPid())+"-"+QString::number(++s.sequence)+".log";
+  const QByteArray encodedPath = QFile::encodeName(candidatePath);
   const int fd = ::open(encodedPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-  if(fd < 0) {s.error=QString::fromLocal8Bit(std::strerror(errno));return false;}
-  s.file.setFileName(s.path);
+  if(fd < 0) {s.path.clear();s.error=QString::fromLocal8Bit(std::strerror(errno));return false;}
+  s.file.setFileName(candidatePath);
   if(!s.file.open(fd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)) {
+    s.path.clear();
     s.error=s.file.errorString();
     ::close(fd);
     return false;
   }
   const QString now = timestamp();
   const auto header=(now+" INFO UCC "+QString::fromUtf8(UCC_VERSION_FULL)+"; commit="+QString::fromUtf8(UCC_RELEASE)+"; Qt="+QString::fromLatin1(qVersion())+"; PID="+QString::number(QCoreApplication::applicationPid())+"\n"+now+" INFO File logging enabled: DEBUG, INFO, WARNING, CRITICAL, FATAL\n").toUtf8();
-  if(s.file.write(header)!=header.size() || !s.file.flush()) {s.error=s.file.errorString();s.file.close();s.writtenBytes=0;return false;}
+  if(s.file.write(header)!=header.size() || !s.file.flush()) {s.path.clear();s.error=s.file.errorString();s.file.close();s.writtenBytes=0;return false;}
+  s.path=candidatePath;
   s.writtenBytes=header.size();
   s.error.clear();pruneFiles();return true;
 }

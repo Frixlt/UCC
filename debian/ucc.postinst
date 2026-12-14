@@ -2,10 +2,113 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -e
 
-if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
+_ucc_keep_sleep_not_persistent=0
+_ucc_restore_sleep_runtime=0
+
+if [ "$1" = "configure" ]; then
+    # Migrate legacy uccd-pre-sleep.service wants symlinks to uccd-sleep.service on upgrade.
+    if [ -n "$2" ]; then
+        if command -v systemctl >/dev/null 2>&1; then
+            _ucc_sleep_state="$(systemctl is-enabled uccd-sleep.service 2>/dev/null || true)"
+            case "${_ucc_sleep_state}" in
+                masked|masked-runtime)
+                    if [ ! -L /etc/systemd/system/sleep.target.requires/uccd-sleep.service ]; then
+                        _ucc_keep_sleep_not_persistent=1
+                    fi
+                    ;;
+                enabled)
+                    systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+                    systemctl enable --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+                    ;;
+                enabled-runtime)
+                    _ucc_keep_sleep_not_persistent=1
+                    _ucc_restore_sleep_runtime=1
+                    if [ -d /run/systemd/system ]; then
+                        systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+                        systemctl enable --runtime --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+                    fi
+                    ;;
+                *)
+                    _ucc_sleep_mig=""
+                    for _ucc_t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
+                        if [ -L "/etc/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service" ]; then
+                            _ucc_sleep_mig="enabled"
+                            break
+                        fi
+                    done
+                    if [ -z "${_ucc_sleep_mig}" ] && [ -d /run/systemd/system ]; then
+                        for _ucc_t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
+                            if [ -L "/run/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service" ]; then
+                                _ucc_sleep_mig="enabled-runtime"
+                                break
+                            fi
+                        done
+                    fi
+                    case "${_ucc_sleep_mig}" in
+                        enabled)
+                            systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+                            systemctl enable --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+                            ;;
+                        enabled-runtime)
+                            _ucc_keep_sleep_not_persistent=1
+                            _ucc_restore_sleep_runtime=1
+                            if [ -d /run/systemd/system ]; then
+                                systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+                                systemctl enable --runtime --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+                            fi
+                            ;;
+                        *)
+                            if [ "${_ucc_sleep_state}" = "disabled" ]; then
+                                _ucc_keep_sleep_not_persistent=1
+                            fi
+                            ;;
+                    esac
+                    ;;
+            esac
+        else
+            _ucc_had_etc_wants=0
+            for _ucc_t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
+                if [ -L "/etc/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service" ]; then
+                    _ucc_had_etc_wants=1
+                    rm -f "/etc/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service"
+                fi
+                if [ -L "/etc/systemd/system/${_ucc_t}.target.wants/uccd-sleep.service" ]; then
+                    _ucc_had_etc_wants=1
+                    rm -f "/etc/systemd/system/${_ucc_t}.target.wants/uccd-sleep.service"
+                fi
+            done
+            if [ -L "/etc/systemd/system/sleep.target.requires/uccd-sleep.service" ]; then
+                _ucc_had_etc_wants=1
+            fi
+            if [ "${_ucc_had_etc_wants}" -eq 0 ]; then
+                _ucc_keep_sleep_not_persistent=1
+            fi
+        fi
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
+            deb-systemd-helper purge uccd-pre-sleep.service >/dev/null 2>&1 || true
+            deb-systemd-helper unmask uccd-pre-sleep.service >/dev/null 2>&1 || true
+        fi
+    fi
     # Reload D-Bus policy before dh_installsystemd starts uccd.service so
     # /usr/share/dbus-1/system.d/com.uniwill.uccd.conf is active immediately.
-    systemctl reload dbus.service >/dev/null 2>&1 || true
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl reload dbus.service >/dev/null 2>&1 || true
+    fi
 fi
 
 #DEBHELPER#
+
+if [ "$1" = "configure" ] && [ "${_ucc_keep_sleep_not_persistent}" -eq 1 ]; then
+    if command -v deb-systemd-helper >/dev/null 2>&1; then
+        deb-systemd-helper disable uccd-sleep.service >/dev/null 2>&1 || true
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+        if [ "${_ucc_restore_sleep_runtime}" -eq 1 ] && [ -d /run/systemd/system ]; then
+            systemctl enable --runtime --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+    fi
+fi

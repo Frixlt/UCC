@@ -929,3 +929,228 @@ fn tcc_asar_and_mechrevo_import_edge_cases() {
     };
     assert!(convert_offline_import(&empty_data, &multi_base_crlf, &caps, Some(25)).is_err());
 }
+
+#[test]
+fn ha11_merge_tcc_table_pump_accepts_finite_float_temp_and_rejects_non_finite() {
+    let valid_settings = json!({
+        "customFanProfiles": {
+            "pump-float": {
+                "id": "pump-float",
+                "json": {
+                    "tablePump": [
+                        { "temp": 35.4, "speed": 1 },
+                        { "temp": 55.6, "speed": 2 },
+                        { "temp": 75.0, "speed": 3 }
+                    ],
+                    "tableCPU": [
+                        { "temp": 40.4, "speed": 30 },
+                        { "temp": 70.6, "speed": 80 }
+                    ],
+                    "tableGPU": [
+                        { "temp": 45.5, "speed": 40 },
+                        { "temp": 80.2, "speed": 90 }
+                    ],
+                    "tableWaterCoolerFan": [
+                        { "temp": 30.5, "speed": 25 },
+                        { "temp": 60.5, "speed": 75 }
+                    ]
+                }
+            }
+        }
+    });
+    let (merged, _) = merge_tcc(&valid_settings, &json!({}), &json!([]), &BTreeMap::new())
+        .expect("finite float temperatures with integer speeds must be accepted");
+    assert!(merged["customFanProfiles"]["pump-float"].is_object());
+
+    // Rounding collision (40.2 -> 40, 40.4 -> 40) must violate strictly increasing temp check
+    let colliding_temp = json!({
+        "customFanProfiles": {
+            "pump-collision": {
+                "id": "pump-collision",
+                "json": {
+                    "tablePump": [
+                        { "temp": 40.2, "speed": 1 },
+                        { "temp": 40.4, "speed": 2 }
+                    ]
+                }
+            }
+        }
+    });
+    assert!(merge_tcc(&colliding_temp, &json!({}), &json!([]), &BTreeMap::new()).is_err());
+
+    // Non-finite / non-numeric / extreme float temps must be rejected
+    for bad_temp in [
+        json!("NaN"),
+        json!("Infinity"),
+        json!("-Infinity"),
+        json!("45.5"),
+        json!(true),
+        json!(null),
+        json!(1e20),
+    ] {
+        let invalid = json!({
+            "customFanProfiles": {
+                "pump-bad-temp": {
+                    "id": "pump-bad-temp",
+                    "json": {
+                        "tablePump": [
+                            { "temp": bad_temp, "speed": 1 }
+                        ]
+                    }
+                }
+            }
+        });
+        assert!(
+            merge_tcc(&invalid, &json!({}), &json!([]), &BTreeMap::new()).is_err(),
+            "non-finite or non-numeric tablePump temp must be rejected"
+        );
+    }
+
+    // Float speed in tablePump must still be rejected (speed stays strict integer)
+    let float_speed = json!({
+        "customFanProfiles": {
+            "pump-float-speed": {
+                "id": "pump-float-speed",
+                "json": {
+                    "tablePump": [
+                        { "temp": 40.5, "speed": 1.5 }
+                    ]
+                }
+            }
+        }
+    });
+    assert!(merge_tcc(&float_speed, &json!({}), &json!([]), &BTreeMap::new()).is_err());
+}
+
+#[test]
+fn r5_3_merge_tcc_validates_charging_thresholds_and_gpu_bounds() {
+    let points = vec![
+        TccFanPoint { temp: 0, speed: 0 },
+        TccFanPoint {
+            temp: 100,
+            speed: 100,
+        },
+    ];
+    let mut presets = BTreeMap::new();
+    presets.insert(
+        "Silent".to_string(),
+        TccFanPreset {
+            table_cpu: points.clone(),
+            table_gpu: points,
+        },
+    );
+
+    // Valid boundary values pass on global, TCC profile, and explicit profile
+    let valid_tcc_profile = json!({
+        "id": "tcc-ok",
+        "name": "TCC OK",
+        "fan": { "useControl": true, "fanProfile": "Silent" },
+        "chargeStartThreshold": 20,
+        "chargeEndThreshold": 100,
+        "nvidiaCTGPOffset": 100,
+        "nvidiaDynamicBoostW": 25
+    });
+    let valid_tcc_neg_ctgp = json!({
+        "id": "tcc-neg-ctgp",
+        "name": "TCC Negative cTGP",
+        "fan": { "useControl": true, "fanProfile": "Silent" },
+        "nvidiaPowerCTRLProfile": { "cTGPOffset": -25 }
+    });
+    let valid_explicit = json!({
+        "chargeStartThreshold": 95,
+        "chargeEndThreshold": 100,
+        "profiles": {
+            "explicit-ok": {
+                "id": "explicit-ok",
+                "name": "Explicit OK",
+                "charging": { "startThreshold": 20, "endThreshold": 80 },
+                "nvidiaCTGPOffset": -50,
+                "nvidiaDynamicBoostW": 0
+            }
+        }
+    });
+    let (merged, _) = merge_tcc(
+        &valid_explicit,
+        &json!({}),
+        &json!([valid_tcc_profile, valid_tcc_neg_ctgp]),
+        &presets,
+    )
+    .expect("valid boundary charging thresholds and GPU bounds must pass");
+    assert_eq!(merged["chargeStartThreshold"], json!(95));
+    assert_eq!(merged["profiles"]["tcc-ok"]["nvidiaCTGPOffset"], json!(100));
+    assert_eq!(
+        merged["profiles"]["tcc-ok"]["nvidiaDynamicBoostW"],
+        json!(25)
+    );
+    assert_eq!(
+        merged["profiles"]["tcc-neg-ctgp"]["nvidiaCTGPOffset"],
+        json!(-25)
+    );
+    assert_eq!(
+        merged["profiles"]["explicit-ok"]["nvidiaCTGPOffset"],
+        json!(-50)
+    );
+
+    // Invalid global charging thresholds (via tcc_settings or settings)
+    for bad_global in [
+        json!({ "chargeStartThreshold": 19, "chargeEndThreshold": 80 }),
+        json!({ "chargeStartThreshold": 96, "chargeEndThreshold": 100 }),
+        json!({ "chargeStartThreshold": 20, "chargeEndThreshold": 19 }),
+        json!({ "chargeStartThreshold": 20, "chargeEndThreshold": 101 }),
+        json!({ "chargeStartThreshold": 80, "chargeEndThreshold": 80 }),
+        json!({ "chargeStartThreshold": 85, "chargeEndThreshold": 75 }),
+    ] {
+        assert!(
+            merge_tcc(&bad_global, &json!({}), &json!([]), &presets).is_err(),
+            "merge_tcc must reject invalid global settings {bad_global}"
+        );
+        assert!(
+            merge_tcc(&json!({}), &bad_global, &json!([]), &presets).is_err(),
+            "merge_tcc must reject invalid tcc_settings {bad_global}"
+        );
+    }
+
+    // Invalid TCC profile charging thresholds and GPU bounds
+    for bad_fields in [
+        json!({ "chargeStartThreshold": 5, "chargeEndThreshold": 15 }),
+        json!({ "chargeStartThreshold": 98, "chargeEndThreshold": 100 }),
+        json!({ "chargeStartThreshold": 80, "chargeEndThreshold": 80 }),
+        json!({ "charging": { "startThreshold": 10, "endThreshold": 80 } }),
+        json!({ "nvidiaCTGPOffset": -51 }),
+        json!({ "nvidiaCTGPOffset": 101 }),
+        json!({ "nvidiaPowerCTRLProfile": { "cTGPOffset": -51 } }),
+        json!({ "nvidiaPowerCTRLProfile": { "cTGPOffset": 101 } }),
+        json!({ "nvidiaDynamicBoostW": -1 }),
+        json!({ "nvidiaDynamicBoostW": 26 }),
+    ] {
+        let mut prof = json!({
+            "id": "tcc-bad",
+            "name": "TCC Bad",
+            "fan": { "useControl": true, "fanProfile": "Silent" }
+        });
+        for (k, v) in bad_fields.as_object().unwrap() {
+            prof[k] = v.clone();
+        }
+        assert!(
+            merge_tcc(&json!({}), &json!({}), &json!([prof]), &presets).is_err(),
+            "merge_tcc must reject TCC profile with {bad_fields}"
+        );
+    }
+
+    // Invalid explicit profile charging thresholds and GPU bounds
+    for bad_explicit_prof in [
+        json!({ "id": "exp-bad", "chargeStartThreshold": 5, "chargeEndThreshold": 15 }),
+        json!({ "id": "exp-bad", "chargeStartThreshold": 98, "chargeEndThreshold": 100 }),
+        json!({ "id": "exp-bad", "charging": { "startThreshold": 90, "endThreshold": 80 } }),
+        json!({ "id": "exp-bad", "nvidiaCTGPOffset": -51 }),
+        json!({ "id": "exp-bad", "nvidiaCTGPOffset": 101 }),
+        json!({ "id": "exp-bad", "nvidiaDynamicBoostW": -1 }),
+        json!({ "id": "exp-bad", "nvidiaDynamicBoostW": 26 }),
+    ] {
+        let settings = json!({ "profiles": { "exp-bad": bad_explicit_prof } });
+        assert!(
+            merge_tcc(&settings, &json!({}), &json!([]), &presets).is_err(),
+            "merge_tcc must reject explicit profile {bad_explicit_prof}"
+        );
+    }
+}

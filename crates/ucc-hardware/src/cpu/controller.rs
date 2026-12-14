@@ -2,7 +2,7 @@
 use super::topology::parse_cpu_range_list;
 use crate::sysfs::{SysfsError, SysfsRoot};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -128,19 +128,21 @@ impl LogicalCpu {
     }
 
     fn read_path_u32(&self, path: &Path) -> Option<u32> {
-        self.read_path(path).ok()?.trim().parse::<u32>().ok()
+        self.sysfs
+            .read_with(path, |s| s.trim().parse::<u32>().ok())
+            .ok()
+            .flatten()
     }
 
     pub(crate) fn read_online_state(&self) -> (bool, Option<bool>) {
-        match self.read_path(&self.online_path) {
-            Ok(content) => {
-                let online = match content.trim() {
-                    "1" | "true" => Some(true),
-                    "0" | "false" => Some(false),
-                    _ => None,
-                };
-                (true, online)
-            }
+        match self
+            .sysfs
+            .read_with(&self.online_path, |content| match content.trim() {
+                "1" | "true" => Some(true),
+                "0" | "false" => Some(false),
+                _ => None,
+            }) {
+            Ok(online) => (true, online),
             Err(SysfsError::NotFound(_)) => (false, Some(true)),
             Err(_) => (true, None),
         }
@@ -221,9 +223,24 @@ impl LogicalCpu {
     }
 
     pub(crate) fn has_available_epp(&self, target: &str) -> bool {
-        self.read_path(&self.epp_available_path)
+        self.sysfs
+            .read_with(&self.epp_available_path, |content| {
+                content.split_whitespace().any(|p| p == target)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn check_epp(&self, expected: &str) -> Option<Result<(), String>> {
+        self.sysfs
+            .read_with(&self.epp_path, |s| {
+                let trimmed = s.trim();
+                if trimmed == expected {
+                    Ok(())
+                } else {
+                    Err(trimmed.to_string())
+                }
+            })
             .ok()
-            .is_some_and(|content| content.split_whitespace().any(|p| p == target))
     }
 
     pub fn read_energy_performance_preference(&self) -> Option<String> {
@@ -247,9 +264,24 @@ impl LogicalCpu {
     }
 
     pub(crate) fn has_available_governor(&self, target: &str) -> bool {
-        self.read_path(&self.available_governors_path)
+        self.sysfs
+            .read_with(&self.available_governors_path, |content| {
+                content.split_whitespace().any(|g| g == target)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn check_scaling_governor(&self, expected: &str) -> Option<Result<(), String>> {
+        self.sysfs
+            .read_with(&self.scaling_governor_path, |s| {
+                let trimmed = s.trim();
+                if trimmed == expected {
+                    Ok(())
+                } else {
+                    Err(trimmed.to_string())
+                }
+            })
             .ok()
-            .is_some_and(|content| content.split_whitespace().any(|g| g == target))
     }
 
     pub fn read_scaling_governor(&self) -> Option<String> {
@@ -330,6 +362,9 @@ pub struct CpuController {
     pub root_path: PathBuf,
     pub cores: Vec<LogicalCpu>,
     sysfs: Arc<SysfsRoot>,
+    no_turbo_path: PathBuf,
+    hwp_dynamic_boost_path: PathBuf,
+    boost_path: PathBuf,
 }
 
 impl Default for CpuController {
@@ -342,10 +377,23 @@ impl CpuController {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root_path = root.into();
         let sysfs = make_sysfs_root(&root_path);
+        let rel_or_abs = |rel: &str| {
+            if sysfs.root_path() == Path::new("/") {
+                root_path.join(rel)
+            } else {
+                PathBuf::from(rel)
+            }
+        };
+        let no_turbo_path = rel_or_abs("intel_pstate/no_turbo");
+        let hwp_dynamic_boost_path = rel_or_abs("intel_pstate/hwp_dynamic_boost");
+        let boost_path = rel_or_abs("cpufreq/boost");
         let mut controller = Self {
             root_path,
             cores: Vec::new(),
             sysfs,
+            no_turbo_path,
+            hwp_dynamic_boost_path,
+            boost_path,
         };
         controller.refresh_available_cores();
         controller
@@ -356,14 +404,6 @@ impl CpuController {
             self.sysfs.read_string(self.root_path.join(rel))
         } else {
             self.sysfs.read_string(rel)
-        }
-    }
-
-    fn write_rel(&self, rel: &str, data: &str) -> Result<(), SysfsError> {
-        if self.sysfs.root_path() == Path::new("/") {
-            self.sysfs.write_string(self.root_path.join(rel), data)
-        } else {
-            self.sysfs.write_string(rel, data)
         }
     }
 
@@ -678,10 +718,21 @@ impl CpuController {
         &self,
         set_max_frequency: Option<i64>,
     ) -> Result<(), std::io::Error> {
-        let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
+        let mut snapshots = HashMap::with_capacity(self.cores.len());
+        self.set_governor_scaling_max_frequency_cached(set_max_frequency, false, &mut snapshots)
+    }
+
+    pub(crate) fn set_governor_scaling_max_frequency_cached(
+        &self,
+        set_max_frequency: Option<i64>,
+        force_no_turbo: bool,
+        snapshots: &mut HashMap<(u32, bool), CoreFreqSnapshot>,
+    ) -> Result<(), std::io::Error> {
+        let no_turbo_node = self.read_intel_pstate_no_turbo();
+        let no_turbo = force_no_turbo || no_turbo_node.unwrap_or(false);
         let mut driver_probed = false;
         let mut acpi_fallback = false;
-        let mut first_online: Option<&LogicalCpu> = None;
+        let mut first_online_index: Option<u32> = None;
         let mut eligible_cores = 0usize;
         let mut applied: Vec<(&LogicalCpu, Option<u32>)> = Vec::new();
 
@@ -690,8 +741,8 @@ impl CpuController {
                 continue;
             }
 
-            if first_online.is_none() {
-                first_online = Some(core);
+            if first_online_index.is_none() {
+                first_online_index = Some(core.core_index);
             }
 
             if !driver_probed {
@@ -703,9 +754,11 @@ impl CpuController {
 
             let prev = core.read_scaling_max_freq();
             let scaling_min = core.read_scaling_min_freq();
-            let snapshot = CoreFreqSnapshot::read(core, no_turbo);
+            let snapshot = snapshots
+                .entry((core.core_index, no_turbo))
+                .or_insert_with(|| CoreFreqSnapshot::read(core, no_turbo));
             if let Some(effective) = self.compute_effective_max_freq_cached(
-                &snapshot,
+                snapshot,
                 set_max_frequency,
                 acpi_fallback,
                 scaling_min,
@@ -734,21 +787,42 @@ impl CpuController {
             ));
         }
 
-        // Handle boost for acpi-cpufreq
-        if acpi_fallback {
-            if let Some(first_core) = first_online {
-                let max_frequency = first_core.read_cpuinfo_max_freq().unwrap_or(0);
-                let available_frequencies = first_core.read_scaling_available_frequencies();
-                let maximum_available = available_frequencies
-                    .as_ref()
-                    .and_then(|v| v.iter().copied().max())
-                    .unwrap_or(max_frequency);
-
-                let enable_boost = match set_max_frequency {
-                    None => true,
-                    Some(req) => req > maximum_available as i64,
-                };
-                let _ = self.write_boost(enable_boost);
+        // Handle global cpufreq/boost when intel_pstate/no_turbo is absent
+        // (covers acpi-cpufreq, amd-pstate, amd-pstate-epp, cppc_cpufreq, etc.).
+        if no_turbo_node.is_none() && self.has_boost() {
+            let enable_boost = if no_turbo {
+                false
+            } else if acpi_fallback {
+                if let Some(snap) =
+                    first_online_index.and_then(|idx| snapshots.get(&(idx, no_turbo)))
+                {
+                    let max_frequency = snap.cpuinfo_max.unwrap_or(0);
+                    let maximum_available = snap
+                        .available_freqs
+                        .as_ref()
+                        .and_then(|v| v.iter().copied().max())
+                        .unwrap_or(max_frequency);
+                    match set_max_frequency {
+                        None => true,
+                        Some(req) => req > maximum_available as i64,
+                    }
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+            if self.read_boost() != Some(enable_boost) {
+                if let Err(err) = self.write_boost(enable_boost) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        for (prev_core, prev_val) in applied.into_iter().rev() {
+                            if let Some(val) = prev_val {
+                                let _ = prev_core.write_scaling_max_freq(val);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
             }
         }
         Ok(())
@@ -759,7 +833,17 @@ impl CpuController {
         &self,
         set_min_frequency: Option<i64>,
     ) -> Result<(), std::io::Error> {
-        let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
+        let mut snapshots = HashMap::with_capacity(self.cores.len());
+        self.set_governor_scaling_min_frequency_cached(set_min_frequency, false, &mut snapshots)
+    }
+
+    pub(crate) fn set_governor_scaling_min_frequency_cached(
+        &self,
+        set_min_frequency: Option<i64>,
+        force_no_turbo: bool,
+        snapshots: &mut HashMap<(u32, bool), CoreFreqSnapshot>,
+    ) -> Result<(), std::io::Error> {
+        let no_turbo = force_no_turbo || self.read_intel_pstate_no_turbo().unwrap_or(false);
         let mut eligible_cores = 0usize;
         let mut applied: Vec<(&LogicalCpu, Option<u32>)> = Vec::new();
         for core in &self.cores {
@@ -769,9 +853,11 @@ impl CpuController {
 
             let prev = core.read_scaling_min_freq();
             let scaling_max = core.read_scaling_max_freq();
-            let snapshot = CoreFreqSnapshot::read(core, no_turbo);
+            let snapshot = snapshots
+                .entry((core.core_index, no_turbo))
+                .or_insert_with(|| CoreFreqSnapshot::read(core, no_turbo));
             if let Some(effective) = self.compute_effective_min_freq_cached(
-                &snapshot,
+                snapshot,
                 set_min_frequency,
                 prev,
                 scaling_max,
@@ -806,11 +892,15 @@ impl CpuController {
     pub fn set_governor(&self, governor: Option<&str>) -> Result<(), std::io::Error> {
         let Some(gov) = governor else { return Ok(()) };
         let mut applied: Vec<(&LogicalCpu, Option<String>)> = Vec::new();
+        let mut any_online = false;
+        let mut any_supported = false;
         for core in &self.cores {
             if !core.read_online().unwrap_or(false) {
                 continue;
             }
+            any_online = true;
             if core.has_available_governor(gov) {
+                any_supported = true;
                 let prev = core.read_scaling_governor();
                 if prev.as_deref() == Some(gov) {
                     continue;
@@ -825,6 +915,12 @@ impl CpuController {
                 }
                 applied.push((core, prev));
             }
+        }
+        if any_online && !any_supported {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("CPU governor '{gov}' is not supported by any online core"),
+            ));
         }
         Ok(())
     }
@@ -862,42 +958,59 @@ impl CpuController {
     }
 
     pub fn read_intel_pstate_no_turbo(&self) -> Option<bool> {
-        let content = self.read_rel("intel_pstate/no_turbo").ok()?;
-        match content.trim() {
-            "1" | "true" => Some(true),
-            "0" | "false" => Some(false),
-            _ => None,
-        }
+        self.sysfs
+            .read_with(&self.no_turbo_path, |content| match content.trim() {
+                "1" | "true" => Some(true),
+                "0" | "false" => Some(false),
+                _ => None,
+            })
+            .ok()
+            .flatten()
     }
 
     pub fn write_intel_pstate_no_turbo(&self, val: bool) -> Result<(), std::io::Error> {
-        self.write_rel("intel_pstate/no_turbo", if val { "1" } else { "0" })
+        self.sysfs
+            .write_string(&self.no_turbo_path, if val { "1" } else { "0" })
             .map_err(std::io::Error::from)
     }
 
     pub fn read_intel_hwp_dynamic_boost(&self) -> Option<bool> {
-        let content = self.read_rel("intel_pstate/hwp_dynamic_boost").ok()?;
-        match content.trim() {
-            "1" | "true" => Some(true),
-            "0" | "false" => Some(false),
-            _ => None,
-        }
+        self.sysfs
+            .read_with(&self.hwp_dynamic_boost_path, |content| {
+                match content.trim() {
+                    "1" | "true" => Some(true),
+                    "0" | "false" => Some(false),
+                    _ => None,
+                }
+            })
+            .ok()
+            .flatten()
     }
 
     pub fn write_intel_hwp_dynamic_boost(&self, val: bool) -> Result<(), std::io::Error> {
-        self.write_rel(
-            "intel_pstate/hwp_dynamic_boost",
-            if val { "1" } else { "0" },
-        )
-        .map_err(std::io::Error::from)
+        self.sysfs
+            .write_string(&self.hwp_dynamic_boost_path, if val { "1" } else { "0" })
+            .map_err(std::io::Error::from)
     }
 
     pub fn has_boost(&self) -> bool {
-        !matches!(self.read_rel("cpufreq/boost"), Err(SysfsError::NotFound(_)))
+        !matches!(
+            self.sysfs.read_with(&self.boost_path, |_| ()),
+            Err(SysfsError::NotFound(_))
+        )
+    }
+
+    pub fn read_boost(&self) -> Option<bool> {
+        self.sysfs
+            .read_with(&self.boost_path, |content| {
+                matches!(content.trim(), "1" | "true")
+            })
+            .ok()
     }
 
     pub fn write_boost(&self, val: bool) -> Result<(), std::io::Error> {
-        self.write_rel("cpufreq/boost", if val { "1" } else { "0" })
+        self.sysfs
+            .write_string(&self.boost_path, if val { "1" } else { "0" })
             .map_err(std::io::Error::from)
     }
 }

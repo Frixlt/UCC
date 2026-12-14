@@ -1,0 +1,315 @@
+name: Formal Methods, Mutation, Sanitizers & Assurance
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    # Nightly at 03:00 UTC
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  tla-model-check:
+    name: TLA+ TLC model check (arbiter & lifecycle)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Java runtime and download tla2tools.jar
+        run: |
+          set -euo pipefail
+          if ! command -v java >/dev/null 2>&1; then
+            sudo apt-get update -o Acquire::Retries=5
+            sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 default-jre-headless curl
+          fi
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o /tmp/tla2tools.jar \
+            "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
+          echo "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b  /tmp/tla2tools.jar" | sha256sum -c -
+          test -s /tmp/tla2tools.jar
+
+      - name: Run TLC on ucc_core_arbiter_lifecycle.tla
+        run: |
+          set -euo pipefail
+          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+            -workers auto \
+            -config docs/architecture/proofs/ucc_core_arbiter_lifecycle.cfg \
+            docs/architecture/proofs/ucc_core_arbiter_lifecycle.tla
+
+  cargo-mutants:
+    name: Mutation testing (cargo-mutants)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install D-Bus runtime
+        run: |
+          if ! command -v dbus-run-session >/dev/null 2>&1; then
+            sudo apt-get update -o Acquire::Retries=5
+            sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 dbus
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.1"
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-mutants@27.1.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: cargo-mutants-1.99.1
+          workspaces: |
+            . -> target
+            tools -> tools/target
+
+      - name: Run cargo-mutants on ucc-core and ucc-daemon-core
+        run: |
+          set -euo pipefail
+          dbus-run-session -- cargo mutants \
+            --cargo-arg=--locked \
+            --package ucc-core \
+            --package ucc-daemon-core \
+            --timeout 120 \
+            --output mutants-core.out
+
+      - name: Run cargo-mutants on ucc-safety-contract and ucc-sim-verify
+        run: |
+          set -euo pipefail
+          cargo mutants \
+            --cargo-arg=--locked \
+            --manifest-path tools/Cargo.toml \
+            --package ucc-safety-contract \
+            --package ucc-sim-verify \
+            --timeout 120 \
+            --output mutants-tools.out
+
+      - name: Upload cargo-mutants reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cargo-mutants-reports
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            mutants-core.out
+            mutants-tools.out
+
+  sanitizers:
+    name: C++ ASan/UBSan & Rust nightly ASan smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      XDG_RUNTIME_DIR: /tmp/ucc-ci-sanitizers
+      QT_QPA_PLATFORM: offscreen
+      ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install C++ / Qt6 build dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=5
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            qt6-base-dev \
+            qt6-base-dev-tools \
+            qt6-charts-dev \
+            libgl1-mesa-dev \
+            libxcb1-dev \
+            dbus python3 fonts-dejavu-core
+
+      - name: Build & run C++ tests under -fsanitize=address,undefined
+        run: |
+          set -euo pipefail
+          install -d -m 0700 "$XDG_RUNTIME_DIR"
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DBUILD_GUI=ON \
+            -DBUILD_TESTS=ON
+          cmake --build build-asan --parallel "$(nproc)" --target test_app_logging test_gui_instance test_gui_regressions
+          ctest --test-dir build-asan --no-tests=error -R "^(test_app_logging|test_gui_instance|test_gui_regressions)$" --output-on-failure
+
+      - name: Install Rust nightly toolchain for ASan smoke
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: nightly-2026-10-13
+          components: rust-src
+
+      - name: Run Rust nightly -Zsanitizer=address smoke tests
+        env:
+          RUSTUP_TOOLCHAIN: nightly-2026-10-13
+          RUSTFLAGS: "-Zsanitizer=address"
+        run: |
+          set -euo pipefail
+          cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
+            -p ucc-core -p ucc-contracts -p ucc-daemon-core \
+            --lib --locked --no-fail-fast
+
+  perf-benchmarks:
+    name: Core HA perf benchmarks & tools benchmarks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.1"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: perf-benchmarks-1.99.1
+          workspaces: |
+            . -> target
+            tools -> tools/target
+
+      - name: Run ucc-daemon-core HA perf benchmark
+        run: |
+          set -euo pipefail
+          cargo test --release -p ucc-daemon-core --test ha_perf_bench --locked -- --ignored --nocapture
+
+      - name: Run simulation tools benchmarks
+        run: |
+          set -euo pipefail
+          cargo bench --manifest-path tools/Cargo.toml --locked
+
+  driver-in-vm-check:
+    name: Driver-in-VM Python unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Run driver-in-vm Python test suite and CLI sanity check
+        run: |
+          set -euo pipefail
+          if [ -f tests/test_driver_in_vm.py ]; then
+            PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest tests/test_driver_in_vm.py -v
+          else
+            PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest tools/driver-in-vm/test_driver_in_vm.py -v
+          fi
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/driver-in-vm/run_driver_in_vm.py --help >/dev/null
+          printf '{"check":"driver-in-vm-unit","status":"SCENARIO_TESTED","mode":"python_unit_and_cli","reason":null}\n' > driver-in-vm-unit-status.json
+
+      - name: Record failed driver-in-vm unit status
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f driver-in-vm-unit-status.json ]; then
+            printf '{"check":"driver-in-vm-unit","status":"FAILED","mode":"python_unit_and_cli","reason":"step_failed"}\n' > driver-in-vm-unit-status.json
+          fi
+
+      - name: Upload driver-in-vm unit assurance status
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: driver-in-vm-unit-status
+          if-no-files-found: error
+          retention-days: 7
+          path: driver-in-vm-unit-status.json
+
+  driver-in-vm-qemu:
+    name: Driver-in-VM QEMU/KVM guest harness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Run QEMU/KVM driver-in-vm harness (fail-closed if KVM unavailable)
+        env:
+          UCC_DRIVER_VM_KVER: ${{ vars.UCC_DRIVER_VM_KVER }}
+        run: |
+          set -euo pipefail
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "::error::/dev/kvm is unavailable on this runner; refusing false-green pass for QEMU/KVM guest harness."
+            printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"qemu_kvm_guest","reason":"kvm_unavailable"}\n' > driver-in-vm-status.json
+            exit 1
+          fi
+          KVER="${UCC_DRIVER_VM_KVER:-$(uname -r)}"
+          kcfg=""
+          for c in "/usr/lib/modules/${KVER}/build/.config" "/lib/modules/${KVER}/build/.config" "/boot/config-${KVER}"; do
+            if [ -r "$c" ]; then
+              kcfg="$c"
+              break
+            fi
+          done
+          if [ -z "$kcfg" ] || ! grep -qx 'CONFIG_RUST=y' "$kcfg"; then
+            echo "::error::Target kernel ${KVER} lacks CONFIG_RUST=y required to build kernel/uwcc-rs; refusing false-green pass."
+            printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"qemu_kvm_guest","reason":"kernel_config_rust_unavailable"}\n' > driver-in-vm-status.json
+            exit 1
+          fi
+          if [ ! -r "/usr/lib/modules/${KVER}/vmlinuz" ] && [ ! -r "/boot/vmlinuz-${KVER}" ]; then
+            echo "::error::Guest kernel image vmlinuz for ${KVER} is not readable on this runner; refusing false-green pass."
+            printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"qemu_kvm_guest","reason":"vmlinuz_unreadable"}\n' > driver-in-vm-status.json
+            exit 1
+          fi
+          missing_pkgs=()
+          command -v qemu-system-x86_64 >/dev/null 2>&1 || missing_pkgs+=(qemu-system-x86)
+          command -v busybox >/dev/null 2>&1 || missing_pkgs+=(busybox-static)
+          command -v iasl >/dev/null 2>&1 || missing_pkgs+=(acpica-tools)
+          command -v zstd >/dev/null 2>&1 || missing_pkgs+=(zstd)
+          command -v cpio >/dev/null 2>&1 || missing_pkgs+=(cpio)
+          command -v modprobe >/dev/null 2>&1 || missing_pkgs+=(kmod)
+          [ -d "/usr/lib/modules/${KVER}/build" ] || [ -d "/lib/modules/${KVER}/build" ] || missing_pkgs+=("linux-headers-${KVER}")
+          if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+            sudo apt-get -o Acquire::Retries=5 update
+            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends "${missing_pkgs[@]}"
+          fi
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/driver-in-vm/run_driver_in_vm.py --kver "$KVER" --report-out driver-in-vm-report.json
+          printf '{"check":"driver-in-vm","status":"SCENARIO_TESTED","mode":"qemu_kvm_guest","reason":null}\n' > driver-in-vm-status.json
+
+      - name: Record failed driver-in-vm assurance status
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f driver-in-vm-status.json ]; then
+            printf '{"check":"driver-in-vm","status":"FAILED","mode":"qemu_kvm_guest","reason":"step_failed"}\n' > driver-in-vm-status.json
+          fi
+
+      - name: Upload driver-in-vm assurance status
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: driver-in-vm-assurance-status
+          if-no-files-found: error
+          retention-days: 7
+          path: driver-in-vm-status.json
+
+      - name: Upload driver-in-vm guest report
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: driver-in-vm-guest-report
+          if-no-files-found: error
+          retention-days: 7
+          path: driver-in-vm-report.json

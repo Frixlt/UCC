@@ -94,6 +94,12 @@ impl DriverAlertState {
         }
         None
     }
+
+    pub fn on_notification_closed(&mut self, id: u32) {
+        if id != 0 && self.active_id == id {
+            self.active_id = 0;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

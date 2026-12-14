@@ -55,7 +55,11 @@ fn clap_value_parser_ranges_reject_out_of_bounds_values() {
     assert!(Cli::try_parse_from(["ucc-cli", "cooler", "fan", "-1"]).is_err());
     assert!(Cli::try_parse_from(["ucc-cli", "cooler", "fan", "101"]).is_err());
 
-    assert!(Cli::try_parse_from(["ucc-cli", "charging", "set-thresholds", "0", "100"]).is_ok());
+    assert!(Cli::try_parse_from(["ucc-cli", "charging", "set-thresholds", "20", "100"]).is_ok());
+    assert!(Cli::try_parse_from(["ucc-cli", "charging", "set-thresholds", "0", "100"]).is_err());
+    assert!(Cli::try_parse_from(["ucc-cli", "charging", "set-thresholds", "19", "80"]).is_err());
+    assert!(Cli::try_parse_from(["ucc-cli", "charging", "set-thresholds", "96", "100"]).is_err());
+    assert!(Cli::try_parse_from(["ucc-cli", "charging", "set-thresholds", "20", "19"]).is_err());
     assert!(Cli::try_parse_from(["ucc-cli", "charging", "set-thresholds", "-1", "80"]).is_err());
     assert!(Cli::try_parse_from(["ucc-cli", "charging", "set-thresholds", "40", "101"]).is_err());
 

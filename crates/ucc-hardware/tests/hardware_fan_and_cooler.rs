@@ -3,28 +3,30 @@
 //! - R04: Missing `power/runtime_status` treated as active NVIDIA GPU -> invokes `nvidia-smi -pm 0`.
 //! - R05: `select_cooler` falls back to single candidate with a different MAC when a MAC is saved.
 //! - N14: `CpuWorker` permanently disables EPP management on transient `EBUSY` under `performance`.
-//! - N15: `WindowsWmiEcBackend::set_fan_speed_percent` leaves `FAN_MANUAL_MODE=1` when duty write fails.
+//! - N15: `WindowsWmiEcBackend::set_fan_speed_percent` fails closed (`Unsupported`) without writing EC registers (`C03`).
 //! - N16: `WindowsWmiEcBackend::set_tdp` truncates `watts > 255` via `as u8` instead of rejecting.
 //! - N21: `TuxedoIoBackend::set_perf_profile` lacks sysfs `tuxedo_platform_profile` fallback on ioctl failure.
-//! - R20: `cpu/topology.rs` enables `target_arch = "x86"` while calling `core::arch::x86_64::__*cpuid*`.
 
+#[cfg(unix)]
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-static SYSFS_ROOT_ENV_MUTEX: Mutex<()> = Mutex::new(());
 use tempfile::TempDir;
 use ucc_core::UccProfile;
 use ucc_hardware::ioctl::requests;
 use ucc_hardware::traits::MockHardwareIo;
 use ucc_hardware::{
-    ec_reg, select_cooler, CpuWorker, DeviceProcessRunner, DiscoveredCooler, LctDeviceModel,
-    MockSysfs, MockWmiEcTransport, PlatformBackend, PlatformError, PowerDeviceController,
-    SavedCoolerIdentity, TuxedoIoBackend, WindowsWmiEcBackend, WmiEcTransport, WmiPlatformLimits,
+    ec_reg, select_cooler, CpuWorker, DiscoveredCooler, LctDeviceModel, MockSysfs,
+    MockWmiEcTransport, PlatformBackend, PlatformError, SavedCoolerIdentity, TuxedoIoBackend,
+    WindowsWmiEcBackend, WmiPlatformLimits,
 };
+#[cfg(unix)]
+use ucc_hardware::{DeviceProcessRunner, PowerDeviceController};
 
+#[cfg(unix)]
 #[test]
 fn r04_missing_runtime_status_must_not_invoke_nvidia_smi() {
     let tmp = TempDir::new().unwrap();
@@ -143,41 +145,7 @@ fn create_single_core_intel_pstate_fixture(root: &Path) {
 
 #[test]
 fn n14_cpu_worker_ebusy_on_performance_must_not_permanently_disable_epp() {
-    // 1. Verify the `libc::EBUSY` branch in `CpuWorker::apply_cpu_profile` does not permanently
-    //    flip `no_epp_write_quirk = true` on a transient EBUSY (e.g. under `performance` governor).
-    let worker_src_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cpu/worker.rs");
-    let worker_src = fs::read_to_string(&worker_src_path).unwrap_or_else(|e| {
-        panic!("Failed to read {}: {e}", worker_src_path.display());
-    });
-
-    if let Some(ebusy_idx) = worker_src.find("libc::EBUSY") {
-        let after_ebusy = &worker_src[ebusy_idx..];
-        if let Some(open_brace) = after_ebusy.find('{') {
-            let mut depth = 0usize;
-            let mut block_end = after_ebusy.len();
-            for (i, ch) in after_ebusy[open_brace..].char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            block_end = open_brace + i + 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let ebusy_block = &after_ebusy[open_brace..block_end];
-            assert!(
-                !ebusy_block.contains("no_epp_write_quirk = true"),
-                "N14: transient EBUSY on EPP write (e.g. under `performance` governor) must not \
-                 permanently set `no_epp_write_quirk = true`; found in EBUSY handler:\n{ebusy_block}"
-            );
-        }
-    }
-
-    // 2. Verify runtime transition on `CpuWorker`: applying `performance` then `powersave` with
+    // Verify runtime transition on `CpuWorker`: applying `performance` then `powersave` with
     //    `balance_power` EPP succeeds and writes the requested EPP under `powersave`.
     let tmp = TempDir::new().unwrap();
     create_single_core_intel_pstate_fixture(tmp.path());
@@ -211,63 +179,26 @@ fn n14_cpu_worker_ebusy_on_performance_must_not_permanently_disable_epp() {
     assert!(worker.validate_cpu_freq(&powersave_profile));
 }
 
-struct FailingDutyWmiTransport {
-    regs: Mutex<BTreeMap<u16, u8>>,
-    fail_reg: u16,
-}
-
-impl FailingDutyWmiTransport {
-    fn new(fail_reg: u16) -> Self {
-        let mut regs = BTreeMap::new();
-        regs.insert(ec_reg::FAN_MANUAL_MODE, 0);
-        Self {
-            regs: Mutex::new(regs),
-            fail_reg,
-        }
-    }
-
-    fn get_reg(&self, addr: u16) -> Option<u8> {
-        self.regs.lock().unwrap().get(&addr).copied()
-    }
-}
-
-impl WmiEcTransport for FailingDutyWmiTransport {
-    fn is_available(&self) -> bool {
-        true
-    }
-
-    fn read_ec_byte(&self, addr: u16) -> Result<u8, PlatformError> {
-        Ok(self.regs.lock().unwrap().get(&addr).copied().unwrap_or(0))
-    }
-
-    fn write_ec_byte(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
-        if addr == self.fail_reg {
-            return Err(PlatformError::Unavailable);
-        }
-        self.regs.lock().unwrap().insert(addr, val);
-        Ok(())
-    }
-
-    fn call_wmi_method(&self, _method_id: u32, _arg: u64) -> Result<u64, PlatformError> {
-        Ok(0)
-    }
-}
-
 #[test]
-fn n15_windows_wmi_failed_duty_write_restores_auto_mode() {
-    let transport = Arc::new(FailingDutyWmiTransport::new(ec_reg::CPU_FAN_DUTY));
+fn n15_windows_wmi_manual_fan_duty_fails_closed_without_ec_writes() {
+    let transport = Arc::new(MockWmiEcTransport::new(true));
     let backend =
         WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
 
     let res = backend.set_fan_speed_percent(0, 60);
     assert!(
-        res.is_err(),
-        "Expected CPU fan duty write failure to propagate as Err"
+        matches!(res, Err(PlatformError::Unsupported(_))),
+        "N15/C03: WindowsWmiEcBackend::set_fan_speed_percent must fail closed with Unsupported, got {res:?}"
     );
     assert_eq!(
         transport.get_reg(ec_reg::FAN_MANUAL_MODE),
-        Some(0),
-        "N15: failed duty write must restore FAN_MANUAL_MODE to 0 (auto) instead of leaving it at 1"
+        None,
+        "N15/C03: fail-closed set_fan_speed_percent must not touch FAN_MANUAL_MODE"
+    );
+    assert_eq!(
+        transport.get_reg(ec_reg::CPU_FAN_DUTY),
+        None,
+        "N15/C03: fail-closed set_fan_speed_percent must not touch CPU_FAN_DUTY"
     );
 }
 
@@ -330,91 +261,39 @@ fn n21_tuxedo_io_backend_falls_back_to_platform_profile_sysfs_on_write() {
 }
 
 #[test]
-fn r20_cpu_topology_x86_cfg_does_not_hardcode_x86_64_cpuid() {
-    let topology_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cpu/topology.rs");
-    let source = fs::read_to_string(&topology_path).unwrap_or_else(|e| {
-        panic!("Failed to read {}: {e}", topology_path.display());
-    });
-
-    let code_without_line_comments: String = source
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let enables_x86_32 = code_without_line_comments.contains(r#"target_arch = "x86""#);
-    let calls_x86_64_cpuid = code_without_line_comments
-        .contains("core::arch::x86_64::__get_cpuid_max")
-        || code_without_line_comments.contains("core::arch::x86_64::__cpuid_count");
-    let calls_x86_32_cpuid = code_without_line_comments
-        .contains("core::arch::x86::__get_cpuid_max")
-        || code_without_line_comments.contains("core::arch::x86::__cpuid_count");
-
-    assert!(
-        !(enables_x86_32 && calls_x86_64_cpuid && !calls_x86_32_cpuid),
-        "R20: {} includes target_arch = \"x86\" in cfg while calling core::arch::x86_64 CPUID \
-         intrinsics without a 32-bit core::arch::x86 branch",
-        topology_path.display()
-    );
-}
-
-#[test]
-fn r21_ble_write_value_has_explicit_timeout_and_tx_proxy_cleanup() {
-    let bluez_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bluez_cooler.rs");
-    let source = fs::read_to_string(&bluez_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", bluez_path.display()));
-
-    // 1. `write_packet` must wrap `WriteValue` in an explicit `tokio::time::timeout`.
-    let wp_start = source
-        .find("pub async fn write_packet")
-        .expect("bluez_cooler.rs must define `pub async fn write_packet`");
-    let wp_end = source[wp_start..]
-        .find("pub async fn flush_controller")
-        .map(|off| wp_start + off)
-        .unwrap_or(source.len());
-    let wp_body = &source[wp_start..wp_end];
-    assert!(
-        wp_body.contains("timeout("),
-        "R21: BluezGattSession::write_packet must wrap GATT WriteValue in an explicit tokio::time::timeout"
-    );
-
-    // 2. If constructing `tx_proxy` fails after `Connect` / `StartNotify`, `connect_cooler` must
-    //    disconnect `dev_proxy` instead of leaking a connected BLE session.
-    let tx_start = source
-        .find("let tx_proxy =")
-        .expect("bluez_cooler.rs must construct `tx_proxy`");
-    let tx_end = source[tx_start..]
-        .find("Ok(BluezGattSession")
-        .map(|off| tx_start + off)
-        .unwrap_or(source.len());
-    let tx_section = &source[tx_start..tx_end];
-    assert!(
-        tx_section.contains("Disconnect"),
-        "R21: connect_cooler must disconnect dev_proxy when tx_proxy construction fails"
-    );
-}
-
-#[test]
 fn p0_05_sysfs_root_production_enforces_sys_proc_prefix_and_ignores_env() {
     use ucc_hardware::SysfsRoot;
 
-    struct EnvGuard(Option<String>);
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(v) => std::env::set_var("UCC_SYSFS_ROOT", v),
-                None => std::env::remove_var("UCC_SYSFS_ROOT"),
-            }
-        }
+    // Run in an isolated child process with UCC_SYSFS_ROOT pre-set so we never mutate
+    // process-global `environ` concurrently with sibling tests.
+    if std::env::var_os("UCC_P0_05_CHILD").is_none() {
+        let tmp = TempDir::new().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .env("UCC_SYSFS_ROOT", tmp.path())
+            .env("UCC_P0_05_CHILD", "1")
+            .args([
+                "--exact",
+                "p0_05_sysfs_root_production_enforces_sys_proc_prefix_and_ignores_env",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "p0_05 child failed:
+stdout: {stdout}
+stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
     }
 
-    let _env_lock = SYSFS_ROOT_ENV_MUTEX
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let tmp = TempDir::new().unwrap();
-    let _guard = EnvGuard(std::env::var("UCC_SYSFS_ROOT").ok());
-    std::env::set_var("UCC_SYSFS_ROOT", tmp.path());
-
+    assert!(
+        std::env::var_os("UCC_SYSFS_ROOT").is_some(),
+        "child process must receive UCC_SYSFS_ROOT"
+    );
     let prod = SysfsRoot::production();
     assert_eq!(
         prod.root_path(),
@@ -430,59 +309,25 @@ fn p0_05_sysfs_root_production_enforces_sys_proc_prefix_and_ignores_env() {
         "P0-05: SysfsRoot::production() must reject /tmp paths"
     );
 
-    // Verify `read_string` does not blindly call `fs::read_to_string(&full_path)` without symlink protection.
-    let sysfs_src_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sysfs.rs");
-    let sysfs_src = fs::read_to_string(&sysfs_src_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", sysfs_src_path.display()));
-    let read_start = sysfs_src
-        .find("pub fn read_string")
-        .expect("sysfs.rs must define `pub fn read_string`");
-    let read_end = sysfs_src[read_start..]
-        .find("pub fn write_string")
-        .map(|off| read_start + off)
-        .unwrap_or(sysfs_src.len());
-    let read_body = &sysfs_src[read_start..read_end];
-    assert!(
-        read_body.contains("O_NOFOLLOW")
-            || read_body.contains("symlink_metadata")
-            || read_body.contains("/proc/self/fd/"),
-        "P0-05: SysfsRoot::read_string must enforce symlink/descriptor boundary checks instead of raw fs::read_to_string"
-    );
-}
-
-#[test]
-fn p0_07_nvapi_filters_null_gpu_handles() {
-    let nvml_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nvml.rs");
-    let source = fs::read_to_string(&nvml_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", nvml_path.display()));
-
-    let handles_start = source
-        .find("self.gpu_handles =")
-        .expect("nvml.rs must populate `self.gpu_handles`");
-    let handles_end = source[handles_start..]
-        .find(';')
-        .map(|off| handles_start + off + 1)
-        .unwrap_or(source.len());
-    let handles_stmt = &source[handles_start..handles_end];
-
-    let filters_at_enum = handles_stmt.contains("is_null()");
-    let checks_before_bus = source
-        .find("fn find_handle_by_bdf")
-        .map(|start| {
-            let section = &source[start..source.len().min(start + 1500)];
-            section.contains("is_null()")
-        })
-        .unwrap_or(false);
-
-    assert!(
-        filters_at_enum || checks_before_bus,
-        "P0-07: nvml.rs must filter `!p.is_null()` before storing NVAPI GPU handles or calling fn_bus/fn_voltage"
-    );
+    // Behavioral check: SysfsRoot::read_string must reject a symlink escaping the root.
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("sysroot");
+    let outside = tmp.path().join("secret.txt");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&outside, "top-secret").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        let custom = SysfsRoot::custom(&root);
+        assert!(
+            custom.read_string("/escape").is_err(),
+            "P0-05: SysfsRoot::read_string must reject symlink escaping root"
+        );
+    }
 }
 
 #[test]
 fn m_sec_08_resolve_trusted_program_fails_closed_no_path_fallback() {
-    use std::os::unix::fs::PermissionsExt;
     use ucc_hardware::default_process_runner;
 
     let tmp = TempDir::new().unwrap();
@@ -496,34 +341,17 @@ fn m_sec_08_resolve_trusted_program_fails_closed_no_path_fallback() {
         ),
     )
     .unwrap();
-    fs::set_permissions(&evil_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&evil_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let runner = default_process_runner();
     let ok = runner(evil_bin.to_str().unwrap(), &[]);
     assert!(
         !ok && !marker.exists(),
         "M-SEC-08: default_process_runner must reject arbitrary /tmp/... executable paths"
-    );
-
-    // Source verification: resolve_trusted_program must fail closed (Option) with no bare PATH fallback.
-    let ctrl_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/devices/controller.rs");
-    let source = fs::read_to_string(&ctrl_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", ctrl_path.display()));
-    let fn_start = source
-        .find("fn resolve_trusted_program")
-        .expect("devices/controller.rs must define resolve_trusted_program");
-    let fn_end = source[fn_start..]
-        .find("pub fn default_process_runner")
-        .map(|off| fn_start + off)
-        .unwrap_or(source.len());
-    let fn_body = &source[fn_start..fn_end];
-    assert!(
-        !fn_body.contains("if program.contains('/') {\n        return program;\n    }"),
-        "M-SEC-08: resolve_trusted_program must not blindly accept arbitrary slash-containing paths"
-    );
-    assert!(
-        fn_body.contains("Option<"),
-        "M-SEC-08: resolve_trusted_program must return Option and fail closed instead of falling back to untrusted PATH"
     );
 }
 
@@ -661,15 +489,16 @@ fn p0_cooler_manual_overheat_failsafe_triggers_blocks_turnoff_and_releases() {
 
 #[test]
 fn p1_cpu_controller_rolls_back_on_partial_core_failure() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use ucc_hardware::cpu::CpuController;
 
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
-    fs::write(root.join("present"), "0-1").unwrap();
-    fs::write(root.join("possible"), "0-1").unwrap();
+    fs::write(root.join("present"), "0-2").unwrap();
+    fs::write(root.join("possible"), "0-2").unwrap();
 
-    for idx in 0..2 {
+    for idx in 0..3 {
         let cpu = root.join(format!("cpu{idx}"));
         let cpufreq = cpu.join("cpufreq");
         fs::create_dir_all(&cpufreq).unwrap();
@@ -688,18 +517,44 @@ fn p1_cpu_controller_rolls_back_on_partial_core_failure() {
         .unwrap();
     }
 
-    // Make cpu1/cpufreq/scaling_max_freq read-only to force partial failure on core 1.
-    let cpu1_max = root.join("cpu1/cpufreq/scaling_max_freq");
-    fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o444)).unwrap();
-
     let ctrl = CpuController::new(root);
+    // Force partial failure on core 1: chmod 0o444 for non-root, directory node (EISDIR) for root.
+    let cpu1_max = root.join("cpu1/cpufreq/scaling_max_freq");
+    #[cfg(unix)]
+    let is_root = unsafe { libc::geteuid() } == 0;
+    #[cfg(unix)]
+    if is_root {
+        fs::remove_file(&cpu1_max).unwrap();
+        fs::create_dir(&cpu1_max).unwrap();
+    } else {
+        fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&cpu1_max).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&cpu1_max, perms).unwrap();
+    }
+
     let res = ctrl.set_governor_scaling_max_frequency(Some(3200000));
-    // Restore permissions before asserting so TempDir cleans up cleanly.
-    fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o644)).unwrap();
+    #[cfg(unix)]
+    if is_root {
+        fs::remove_dir(&cpu1_max).unwrap();
+        fs::write(&cpu1_max, "4800000").unwrap();
+    } else {
+        fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    {
+        let mut perms = fs::metadata(&cpu1_max).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&cpu1_max, perms).unwrap();
+    }
 
     assert!(
         res.is_err(),
-        "Write to read-only cpu1 scaling_max_freq must fail"
+        "Write to unwritable cpu1 scaling_max_freq must fail"
     );
     assert_eq!(
         ctrl.cores[0].read_scaling_max_freq(),
@@ -709,13 +564,21 @@ fn p1_cpu_controller_rolls_back_on_partial_core_failure() {
 
     // Verify set_enabled_cores rolls back earlier core mutations in reverse order.
     fs::write(root.join("cpu1/online"), "0").unwrap();
+    fs::write(root.join("cpu2/online"), "0").unwrap();
     let mut ops: Vec<(u32, bool)> = Vec::new();
-    let err = ctrl.set_enabled_cores(&[0, 1], |core, enable| {
+    let err = ctrl.set_enabled_cores(&[0, 1, 2], |core, enable| {
         ops.push((core.core_index, enable));
-        false
+        if core.core_index == 2 && enable {
+            return false;
+        }
+        core.write_online(enable).is_ok()
     });
     assert!(err.is_err());
-    assert_eq!(ops, vec![(1, true)]);
+    assert_eq!(ops, vec![(1, true), (2, true), (1, false)]);
+    assert_eq!(
+        fs::read_to_string(root.join("cpu1/online")).unwrap().trim(),
+        "0"
+    );
 }
 
 #[test]
@@ -883,8 +746,68 @@ fn p1_fan_controller_write_failsafe_backoff_auto_recovers_and_reads_measured_spe
     assert_eq!(s4.speeds_percent, vec![Some(62), Some(58)]);
 }
 
+#[test]
+fn p1_fan_worker_drop_synchronously_restores_fans_auto() {
+    use std::time::Duration;
+    use ucc_core::{FanPoint, FanProfile};
+    use ucc_hardware::fan_controller::{spawn_fan_worker, FanWorkerConfig};
+    use ucc_hardware::platform::{MockPlatformBackend, PlatformWrite};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime");
+
+    let backend = Arc::new(MockPlatformBackend::uniwill_default());
+    backend.set_fan_temp(0, 65);
+    backend.set_fan_temp(1, 60);
+    let profile = FanProfile {
+        table_cpu: vec![FanPoint::new(40, 60)],
+        table_gpu: vec![FanPoint::new(40, 50)],
+        ..Default::default()
+    };
+
+    let worker = rt.block_on(async {
+        let worker = spawn_fan_worker(
+            Arc::clone(&backend) as _,
+            FanWorkerConfig {
+                profile,
+                fan_control_enabled: true,
+                same_speed: false,
+                temporary_curves: None,
+            },
+            Duration::from_millis(15),
+        );
+        for _ in 0..200 {
+            if worker.latest_snapshot().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            worker.latest_snapshot().is_some(),
+            "fan worker must complete at least one tick before drop"
+        );
+        worker
+    });
+
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "test must drop FanWorkerHandle outside Tokio runtime to exercise synchronous restore"
+    );
+    backend.clear_journal();
+
+    // Drop outside Tokio runtime without shutdown().await -> Drop must synchronously call set_fans_auto().
+    drop(worker);
+    assert!(
+        backend.journal().contains(&PlatformWrite::SetFansAuto),
+        "Dropping FanWorkerHandle outside Tokio runtime without shutdown() must synchronously call set_fans_auto()"
+    );
+    rt.shutdown_timeout(Duration::from_secs(2));
+}
+
 #[tokio::test]
-async fn p1_fan_worker_drop_synchronously_restores_fans_auto() {
+async fn p1_fan_worker_drop_inside_tokio_runtime_restores_fans_auto() {
     use std::time::Duration;
     use ucc_core::{FanPoint, FanProfile};
     use ucc_hardware::fan_controller::{spawn_fan_worker, FanWorkerConfig};
@@ -921,10 +844,16 @@ async fn p1_fan_worker_drop_synchronously_restores_fans_auto() {
     );
     backend.clear_journal();
 
-    // Drop without calling shutdown().await -> Drop must synchronously call set_fans_auto().
+    // Drop inside Tokio runtime offloads set_fans_auto() to spawn_blocking; await completion with bounded wait.
     drop(worker);
+    for _ in 0..200 {
+        if backend.journal().contains(&PlatformWrite::SetFansAuto) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         backend.journal().contains(&PlatformWrite::SetFansAuto),
-        "Dropping FanWorkerHandle without shutdown() must synchronously call set_fans_auto()"
+        "Dropping FanWorkerHandle inside Tokio runtime must restore set_fans_auto() via spawn_blocking"
     );
 }

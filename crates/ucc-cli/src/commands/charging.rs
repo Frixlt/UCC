@@ -2,6 +2,7 @@
 //! Charging command implementation.
 
 use crate::cli::ChargingAction;
+use crate::client::pick_primary_rpc_error;
 use crate::client::{
     emit_rpc_error, format_access_denied_error, is_access_denied, is_transport_error,
     with_write_rpc_timeout, CliClient,
@@ -197,28 +198,98 @@ pub async fn run_charging(
                 client.read_rpc(client.proxy().get_charge_end_available_thresholds()),
             );
 
-            let profiles_avail_raw = profiles_res.map_err(|err| {
-                emit_rpc_error(&err, "Could not retrieve charging profiles", json_mode)
-            })?;
+            let profiles_avail_raw = match profiles_res {
+                Ok(raw) => raw,
+                Err(err) => {
+                    let mut errs: Vec<&zbus::Error> = vec![&err];
+                    if let Err(ref e) = priorities_res {
+                        errs.push(e);
+                    }
+                    if let Err(ref e) = end_avail_res {
+                        errs.push(e);
+                    }
+                    let primary = pick_primary_rpc_error(&errs).unwrap_or(&err);
+                    return Err(emit_rpc_error(
+                        primary,
+                        "Could not retrieve charging profiles",
+                        json_mode,
+                    ));
+                }
+            };
             let profiles_val =
                 parse_daemon_json_mode(&profiles_avail_raw, "charging profiles", json_mode)?;
+            if !profiles_val.is_array() {
+                return Err(err_json(
+                    "Invalid charging profiles JSON from daemon: expected JSON array",
+                    json_mode,
+                    1,
+                ));
+            }
+
+            let mut partial_errs: Vec<&zbus::Error> = Vec::new();
+            for res in [&priorities_res, &end_avail_res] {
+                if let Err(e) = res {
+                    if is_access_denied(e) || is_transport_error(e) {
+                        partial_errs.push(e);
+                    }
+                }
+            }
+            if let Some(primary) = pick_primary_rpc_error(&partial_errs) {
+                return Err(emit_rpc_error(
+                    primary,
+                    "Could not retrieve charging capabilities",
+                    json_mode,
+                ));
+            }
 
             let priorities_val = match priorities_res {
-                Ok(raw) => parse_daemon_json_mode(&raw, "charging priorities", json_mode)?,
+                Ok(raw) => {
+                    let val = parse_daemon_json_mode(&raw, "charging priorities", json_mode)?;
+                    if !val.is_array() {
+                        return Err(err_json(
+                            "Invalid charging priorities JSON from daemon: expected JSON array",
+                            json_mode,
+                            1,
+                        ));
+                    }
+                    val
+                }
                 Err(_) => Value::Array(Vec::new()),
             };
 
             let end_avail_val = match end_avail_res {
                 Ok(raw) => {
-                    serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| Value::Array(Vec::new()))
+                    let val = parse_daemon_json_mode(&raw, "charging thresholds", json_mode)?;
+                    if !val.is_array() {
+                        return Err(err_json(
+                            "Invalid charging thresholds JSON from daemon: expected JSON array",
+                            json_mode,
+                            1,
+                        ));
+                    }
+                    val
                 }
                 Err(_) => Value::Array(Vec::new()),
             };
 
+            let has_end_thresholds = end_avail_val.as_array().is_some_and(|a| !a.is_empty());
             let has_hw = profiles_val.as_array().is_some_and(|a| !a.is_empty())
                 || priorities_val.as_array().is_some_and(|a| !a.is_empty())
-                || end_avail_val.as_array().is_some_and(|a| !a.is_empty());
-            let ch = client.get_charging_metrics_if_available(has_hw).await;
+                || has_end_thresholds;
+            let (ch, ch_errs) = client
+                .try_get_charging_metrics_with_thresholds(has_hw, has_end_thresholds)
+                .await;
+            let fatal_ch_errs: Vec<&zbus::Error> = ch_errs
+                .iter()
+                .filter(|e| is_access_denied(e) || is_transport_error(e))
+                .collect();
+            if let Some(primary) = pick_primary_rpc_error(&fatal_ch_errs) {
+                return Err(emit_rpc_error(
+                    primary,
+                    "Could not retrieve charging status",
+                    json_mode,
+                ));
+            }
 
             if json_mode {
                 let out = json!({
@@ -281,10 +352,17 @@ pub async fn run_charging(
         }
         ChargingAction::SetThresholds { start, end } => {
             client.ensure_writable(json_mode)?;
-            if *start < 0 || *end < 1 || *start > 100 || *end > 100 || *start >= *end {
+            if !ucc_dbus::CHARGE_START_THRESHOLD_RANGE.contains(start)
+                || !ucc_dbus::CHARGE_END_THRESHOLD_RANGE.contains(end)
+                || *start >= *end
+            {
                 return Err(err_json(
                     &format!(
-                        "start threshold ({start}) must be >= 0 and strictly less than end threshold ({end} <= 100)"
+                        "invalid charging thresholds ({start}, {end}): expected start ({}..={}) and end ({}..={}) with start < end",
+                        ucc_dbus::CHARGE_START_THRESHOLD_RANGE.start(),
+                        ucc_dbus::CHARGE_START_THRESHOLD_RANGE.end(),
+                        ucc_dbus::CHARGE_END_THRESHOLD_RANGE.start(),
+                        ucc_dbus::CHARGE_END_THRESHOLD_RANGE.end(),
                     ),
                     json_mode,
                     1,

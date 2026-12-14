@@ -32,13 +32,13 @@ ProcessTerminator::ProcessTerminator(SessionPaths paths,QObject *parent):QObject
     finish();
   });
 }
-ProcessTerminator::~ProcessTerminator() {for(auto &target:m_targets) {target->notifier.reset();if(target->fd>=0) close(target->fd);}}
+void ProcessTerminator::clearTargets() {for(auto &target:m_targets) {if(target->notifier) {target->notifier->setEnabled(false);target->notifier->disconnect(this);target->notifier->setParent(this);target->notifier.release()->deleteLater();} if(target->fd>=0) {close(target->fd);target->fd=-1;}} m_targets.clear();}
+ProcessTerminator::~ProcessTerminator() {clearTargets();}
 bool ProcessTerminator::start(const QJsonArray &selected) {
   if(m_running || selected.isEmpty()) return false;
   if(getuid()==0) {QTimer::singleShot(0,this,[this]{emit finished("Run process management as your desktop user");});return false;}
   if(readOnlyPreview) {QTimer::singleShot(0,this,[this]{emit finished("Process termination is disabled in read-only preview");});return false;}
-  for(auto &target:m_targets) {target->notifier.reset();if(target->fd>=0) close(target->fd);}
-  m_targets.clear();m_errors.clear();m_terminated=0;m_killed=0;m_running=true;m_starting=true;
+  clearTargets();m_errors.clear();m_terminated=0;m_killed=0;m_running=true;m_starting=true;
   QSet<qint64> seen;
   for(const auto &value:selected) {
     const auto token=value.toObject();const auto pid=token["pid"].toInteger();if(seen.contains(pid)) continue;seen.insert(pid);
@@ -53,7 +53,7 @@ bool ProcessTerminator::start(const QJsonArray &selected) {
     target->notifier=std::make_unique<QSocketNotifier>(fd,QSocketNotifier::Read);
     auto *item=target.get();connect(target->notifier.get(),&QSocketNotifier::activated,this,[this,item]{exited(item);});
     m_targets.push_back(std::move(target));
-    if(!sendSignal(fd,SIGTERM)) {m_errors<<QString("PID %1: %2").arg(pid).arg(QString::fromLocal8Bit(strerror(errno)));item->done=true;item->notifier->setEnabled(false);}
+    if(!sendSignal(fd,SIGTERM)) {if(errno==ESRCH) exited(item);else {m_errors<<QString("PID %1: %2").arg(pid).arg(QString::fromLocal8Bit(strerror(errno)));item->done=true;item->notifier->setEnabled(false);}}
   }
   m_starting=false;m_escalation.start();QTimer::singleShot(0,this,&ProcessTerminator::finishIfReady);return true;
 }
@@ -61,12 +61,12 @@ void ProcessTerminator::exited(Target *target) {
   if(target->done) return;
   target->done=true;target->notifier->setEnabled(false);
   if(target->killed) ++m_killed;else ++m_terminated;
-  if(!m_starting) finishIfReady();
+  if(!m_starting) QTimer::singleShot(0,this,&ProcessTerminator::finishIfReady);
 }
 void ProcessTerminator::finishIfReady() {if(m_running && !m_starting && std::all_of(m_targets.begin(),m_targets.end(),[](const auto &t){return t->done;})) finish();}
 void ProcessTerminator::finish() {
   if(!m_running) return;
-  m_running=false;m_escalation.stop();m_deadline.stop();
+  m_running=false;m_escalation.stop();m_deadline.stop();clearTargets();
   QString text=QString("Exited: %1 · Forced: %2").arg(m_terminated).arg(m_killed);
   if(!m_errors.isEmpty()) text+="\n"+m_errors.join("\n");
   emit finished(text);

@@ -8,7 +8,6 @@
 //!   `spawn_refresh_action` uses `rpc_timeout_duration()` (default 12s).
 
 use serde_json::json;
-use std::fs;
 use std::path::Path;
 use ucc_session_agent::refresh_advisor::hyprland_configuration;
 use ucc_session_agent::{valid_kde_mode_id, valid_output_name, RefreshAdvisor, RefreshBackend};
@@ -100,52 +99,100 @@ fn v2_p2_14_invalid_earlier_outputs_do_not_abort_scanning_subsequent_outputs() {
     assert!((plan.target_hz - 144.0).abs() < 0.01);
 }
 
-#[test]
-fn v2_p2_15_notifications_and_refresh_action_dbus_calls_are_time_bounded() {
-    let notif_src =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/notifications.rs"))
-            .expect("read src/notifications.rs");
-    let send_start = notif_src
-        .find("pub async fn send_notify")
-        .expect("send_notify must exist");
-    let close_start = notif_src
-        .find("pub async fn close_notify")
-        .expect("close_notify must exist");
-    let send_body = &notif_src[send_start..close_start];
-    let close_body = &notif_src[close_start..notif_src.len().min(close_start + 600)];
+struct StalledNotifications;
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl StalledNotifications {
+    #[allow(clippy::too_many_arguments)]
+    async fn notify(
+        &self,
+        _app_name: &str,
+        _replaces_id: u32,
+        _app_icon: &str,
+        _summary: &str,
+        _body: &str,
+        _actions: Vec<String>,
+        _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        _expire_timeout: i32,
+    ) -> u32 {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        1
+    }
+
+    async fn close_notification(&self, _id: u32) {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn v2_p2_15_notifications_dbus_calls_are_behaviorally_time_bounded() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command as StdCommand, Stdio};
+    use std::time::{Duration, Instant};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut dbus = StdCommand::new("dbus-daemon")
+        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn private dbus-daemon");
+    let mut bus_addr = String::new();
+    BufReader::new(dbus.stdout.take().unwrap())
+        .read_line(&mut bus_addr)
+        .unwrap();
+    let bus_addr = bus_addr.trim().to_string();
+    let _dbus_guard = ChildGuard(dbus);
+
+    let addr: zbus::Address = bus_addr.parse().expect("valid dbus address");
+    let _server = zbus::connection::Builder::address(addr.clone())
+        .expect("server builder")
+        .name("org.freedesktop.Notifications")
+        .expect("claim Notifications name")
+        .serve_at("/org/freedesktop/Notifications", StalledNotifications)
+        .expect("serve StalledNotifications")
+        .build()
+        .await
+        .expect("build stalled Notifications server");
+
+    let client = zbus::connection::Builder::address(addr)
+        .expect("client builder")
+        .build()
+        .await
+        .expect("build client connection");
+    let proxy = ucc_session_agent::notifications::NotificationsProxy::new(&client)
+        .await
+        .expect("build NotificationsProxy");
+
+    let start = Instant::now();
+    let (notify_res, ()) = tokio::join!(
+        ucc_session_agent::notifications::send_notify(
+            Some(&proxy),
+            None,
+            "dialog-information",
+            "Title",
+            "Body",
+            &[],
+            3000,
+        ),
+        ucc_session_agent::notifications::close_notify(Some(&proxy), None, 42),
+    );
+    let elapsed = start.elapsed();
 
     assert!(
-        send_body.contains("tokio::time::timeout(") && send_body.contains("Duration::from_secs(3)"),
-        "V2-P2-15: send_notify must wrap proxy.notify in tokio::time::timeout(Duration::from_secs(3), ...)"
+        notify_res.is_none(),
+        "V2-P2-15: stalled send_notify must time out and return None"
     );
     assert!(
-        close_body.contains("tokio::time::timeout(") && close_body.contains("Duration::from_secs(3)"),
-        "V2-P2-15: close_notify must wrap proxy.close_notification in tokio::time::timeout(Duration::from_secs(3), ...)"
-    );
-
-    let main_src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
-        .expect("read src/main.rs");
-    let spawn_start = main_src
-        .find("fn spawn_refresh_action")
-        .expect("spawn_refresh_action must exist");
-    let spawn_body = &main_src[spawn_start..main_src.len().min(spawn_start + 1800)];
-    assert!(
-        spawn_body.contains("rpc_timeout_duration()")
-            && spawn_body.contains("tokio::time::timeout(rpc_timeout, proxy.get_active_profile_json())"),
-        "V2-P2-15: spawn_refresh_action must time-bound get_active_profile_json with rpc_timeout_duration()"
-    );
-    assert!(
-        spawn_body.contains("tokio::time::timeout(rpc_timeout, proxy.get_power_policy_json())"),
-        "V2-P2-15: spawn_refresh_action must time-bound get_power_policy_json with rpc_timeout_duration()"
-    );
-
-    let timeout_start = main_src
-        .find("fn rpc_timeout_duration()")
-        .expect("rpc_timeout_duration must exist");
-    let timeout_body = &main_src[timeout_start..main_src.len().min(timeout_start + 300)];
-    assert!(
-        timeout_body.contains("Duration::from_secs(12)"),
-        "rpc_timeout_duration must default to 12s"
+        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(10),
+        "V2-P2-15: stalled send_notify/close_notify must time out around 3s, got {elapsed:?}"
     );
 }
 

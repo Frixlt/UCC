@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 ucc-core = { workspace = true }
+ucc-contracts = { workspace = true }
+ucc-daemon-core = { workspace = true }
 ucc-config = { workspace = true }
 ucc-hardware = { workspace = true }
 ucc-lighting = { workspace = true }
@@ -20,7 +22,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true }
 zbus = { workspace = true }
-nix = { workspace = true, features = ["user"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user", "poll", "event"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

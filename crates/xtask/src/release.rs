@@ -1,450 +1,429 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-
-//! Release helpers for `xtask release`, including PKGBUILD `sha256sums` automation.
-
-use crate::sha256_reader;
-use std::fs;
+//! Version checking and release bumping across the 10 repository manifests.
+use crate::arch_check::VERSIONED_MANIFEST_REL_PATHS as MANIFESTS;
+use std::fs::File;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-
-/// Source of the release tarball SHA-256 digest written into `PKGBUILD`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReleaseChecksumSource {
-    /// Compute SHA-256 directly from a local release tarball file.
-    Tarball(PathBuf),
-    /// Use a pre-computed 64-character hex SHA-256 digest.
-    Digest(String),
-}
-
-/// Parsed CLI arguments for `cargo xtask release`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReleaseArgs {
-    pub version: String,
-    pub dry_run: bool,
-    pub checksum: Option<ReleaseChecksumSource>,
-}
-
-/// Parses `cargo xtask release <X.Y.Z[-pre]> [--dry-run] [--tarball <path> | --sha256 <hex>]`.
-pub fn parse_release_args(args: &[String]) -> Result<ReleaseArgs, String> {
-    let usage = concat!(
-        "Usage: cargo xtask release <X.Y.Z[-prerelease]> ",
-        "[--dry-run] [--tarball <path> | --sha256 <hex>]"
-    );
-    let mut version: Option<String> = None;
-    let mut dry_run = false;
-    let mut tarball: Option<PathBuf> = None;
-    let mut sha256: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--dry-run" => {
-                dry_run = true;
-            }
-            "--tarball" => {
-                i += 1;
-                let path = args
-                    .get(i)
-                    .ok_or_else(|| format!("--tarball requires a file path\n{usage}"))?;
-                if path.is_empty() {
-                    return Err(format!("--tarball path must not be empty\n{usage}"));
-                }
-                tarball = Some(PathBuf::from(path));
-            }
-            "--sha256" => {
-                i += 1;
-                let digest = args.get(i).ok_or_else(|| {
-                    format!("--sha256 requires a 64-character hex digest\n{usage}")
-                })?;
-                sha256 = Some(validate_sha256_hex(digest)?);
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown release flag: {other}\n{usage}"));
-            }
-            other => {
-                if version.is_some() {
-                    return Err(format!(
-                        "Unexpected extra release argument: {other}\n{usage}"
-                    ));
-                }
-                version = Some(other.to_string());
-            }
+use std::process::{Command, Stdio};
+pub fn run_release_cli(root: &Path, args: &[String]) -> Result<String, String> {
+    let (kv, bs, p) = crate::parse_kv(args, "--tarball --sha256", "--dry-run")?;
+    if kv.len() > 1 {
+        return Err("Cannot specify both --tarball and --sha256".into());
+    }
+    let ver = p
+        .first()
+        .filter(|_| p.len() == 1)
+        .ok_or("Usage: release <X.Y.Z[-pre]>")?;
+    let sha = if let Some(&t) = kv.get("--tarball") {
+        let mut f = File::open(t).map_err(|e| format!("{t}: {e}"))?;
+        let m = f.metadata().map_err(|e| format!("{t}: {e}"))?;
+        if !m.is_file() || m.len() == 0 {
+            return Err(format!("'{t}' must be non-empty regular file"));
         }
-        i += 1;
-    }
-
-    if tarball.is_some() && sha256.is_some() {
-        return Err(format!(
-            "Specify at most one of --tarball or --sha256\n{usage}"
-        ));
-    }
-
-    let version = version.ok_or_else(|| usage.to_string())?;
-    let checksum = match (tarball, sha256) {
-        (Some(path), None) => Some(ReleaseChecksumSource::Tarball(path)),
-        (None, Some(digest)) => Some(ReleaseChecksumSource::Digest(digest)),
-        (None, None) => None,
-        (Some(_), Some(_)) => unreachable!(),
+        Some(crate::sha256_reader(&mut f).map_err(|e| format!("{t}: {e}"))?)
+    } else {
+        kv.get("--sha256")
+            .map(|d| validate_sha256_hex(d))
+            .transpose()?
     };
-
-    Ok(ReleaseArgs {
-        version,
-        dry_run,
-        checksum,
-    })
+    let dry = bs.contains("--dry-run");
+    let (ch, u) = execute_release(root, ver, dry, sha.as_deref())?;
+    Ok(format!(
+        "Release {ver} (dry_run={dry}): {} files, sha={u}",
+        ch.len()
+    ))
 }
-
-/// Validates and normalizes a 64-character hexadecimal SHA-256 digest to lowercase.
 pub fn validate_sha256_hex(digest: &str) -> Result<String, String> {
-    let trimmed = digest.trim();
-    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!(
-            "Invalid SHA-256 digest '{digest}': expected exactly 64 hexadecimal characters"
-        ));
-    }
-    Ok(trimmed.to_ascii_lowercase())
+    let t = digest.trim();
+    (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| t.to_ascii_lowercase())
+        .ok_or_else(|| format!("Invalid SHA-256 '{digest}'"))
 }
-
-/// Computes the lowercase SHA-256 hex digest of a regular, non-empty file.
-pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
-    let file = fs::File::open(path)
-        .map_err(|e| format!("Cannot access release tarball '{}': {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Cannot access release tarball '{}': {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "Release tarball path '{}' is not a regular file",
-            path.display()
-        ));
+pub fn validate_bash_syntax(content: &str) -> Result<(), String> {
+    let mut cmd = Command::new("bash");
+    cmd.arg("-n")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("`bash -n`: {e}")),
+    };
+    if let Some(mut w) = child.stdin.take() {
+        let _ = w.write_all(content.as_bytes());
     }
-    if meta.len() == 0 {
-        return Err(format!(
-            "Release tarball '{}' is empty (0 bytes)",
-            path.display()
-        ));
-    }
-    let (bytes_read, digest) = sha256_reader(file)
-        .map_err(|e| format!("Cannot read release tarball '{}': {e}", path.display()))?;
-    if bytes_read == 0 {
-        return Err(format!(
-            "Release tarball '{}' is empty (0 bytes)",
-            path.display()
-        ));
-    }
-    Ok(digest)
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("`bash -n`: {e}"))?;
+    out.status
+        .success()
+        .then_some(())
+        .ok_or_else(|| String::from_utf8_lossy(&out.stderr).trim().into())
 }
-
-/// Resolves a [`ReleaseChecksumSource`] into a validated lowercase 64-character SHA-256 hex digest.
-pub fn resolve_release_sha256(source: &ReleaseChecksumSource) -> Result<String, String> {
-    match source {
-        ReleaseChecksumSource::Tarball(path) => compute_file_sha256(path),
-        ReleaseChecksumSource::Digest(digest) => validate_sha256_hex(digest),
-    }
-}
-
-/// Rewrites the release tarball SHA-256 checksum in a `PKGBUILD` with `sha256`.
-///
-/// Supports both:
-/// - `_release_sha256='...'` (preserving `sha256sums=("${UCC_TARBALL_SHA256:-$_release_sha256}")`),
-/// - direct non-empty `sha256sums=('...')` declarations (e.g. `'SKIP'`, placeholders, or old hashes).
-///
-/// Empty `sha256sums=()` declarations (used for local `UCC_SOURCE_DIR` builds) and all other
-/// lines, comments, indentation, and trailing newline conventions are preserved verbatim.
 pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, String> {
-    let normalized = validate_sha256_hex(sha256)?;
-    let trailing_nl = content.ends_with('\n');
-    let mut lines: Vec<String> = content.lines().map(ToString::to_string).collect();
-
-    // First, check for the `_release_sha256=...` variable pattern used with `UCC_TARBALL_SHA256`.
-    let mut release_var_count = 0usize;
-    for line in &mut lines {
-        let indent_len = line.len() - line.trim_start().len();
-        let indent = &line[..indent_len];
-        let trimmed = line[indent_len..].trim_end();
-        if trimmed.starts_with("_release_sha256=") {
-            *line = format!("{indent}_release_sha256='{normalized}'");
-            release_var_count += 1;
+    let sha = validate_sha256_hex(sha256)?;
+    let mut ls: Vec<String> = content.lines().map(str::to_string).collect();
+    let ok = set_pfx(&mut ls, "_release_sha256=", &format!("'{sha}'"))
+        || set_pfx(&mut ls, "sha256sums=(", &format!("'{sha}')"));
+    ok.then(|| join_lines(&ls, content))
+        .ok_or_else(|| "No sha256 in PKGBUILD".into())
+}
+pub fn validate_semver(ver: &str) -> Result<(), String> {
+    let (core, pre) = ver
+        .split_once('-')
+        .map_or((ver, None), |(c, p)| (c, Some(p)));
+    let num = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && !(s.len() > 1 && s.starts_with('0'))
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    let ok_core = !ver.starts_with('v') && parts.len() == 3 && parts.iter().all(|p| num(p));
+    let ok_pre = pre.is_none_or(|p| {
+        !p.is_empty()
+            && p.split('.').all(|s| {
+                !s.is_empty()
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && (!s.bytes().all(|b| b.is_ascii_digit()) || num(s))
+            })
+    });
+    (ok_core && ok_pre)
+        .then_some(())
+        .ok_or_else(|| format!("Invalid SemVer '{ver}'"))
+}
+#[rustfmt::skip]
+fn join_lines(ls: &[String], orig: &str) -> String { format!("{}{}", ls.join("\n"), if orig.ends_with('\n') { "\n" } else { "" }) }
+#[rustfmt::skip]
+fn arch_ver(v: &str) -> String { v.split_once('-').map_or_else(|| v.into(), |(b, p)| format!("{b}{}", p.replace(['-', '.'], ""))) }
+#[rustfmt::skip]
+fn quoted(s: &str) -> Option<&str> { s.split_once('"')?.1.split_once('"').map(|(v, _)| v) }
+#[rustfmt::skip]
+fn get_pfx<'a>(t: &'a str, p: &str) -> Option<&'a str> { t.lines().find_map(|l| l.strip_prefix(p)).map(str::trim) }
+#[rustfmt::skip]
+fn set_pfx(ls: &mut [String], p: &str, v: &str) -> bool { ls.iter_mut().find(|l| l.starts_with(p)).map(|l| *l = format!("{p}{v}")).is_some() }
+fn set_q(ls: &mut [String], pred: impl Fn(&str) -> bool, v: &str) -> bool {
+    let Some(l) = ls.iter_mut().find(|l| pred(l)) else {
+        return false;
+    };
+    let Some((h, (_, t))) = l
+        .split_once('"')
+        .and_then(|(h, r)| Some((h, r.split_once('"')?)))
+    else {
+        return false;
+    };
+    *l = format!("{h}\"{v}\"{t}");
+    true
+}
+fn read_manifest(rel: &str, text: &str) -> Result<String, String> {
+    let e = |m: &str| format!("{rel}: {m}");
+    match rel {
+        "Cargo.toml" | "tools/Cargo.toml" => {
+            let doc: toml_edit::DocumentMut = text.parse().map_err(|x| e(&format!("{x}")))?;
+            doc.get("workspace")
+                .and_then(|w| w.get("package"))
+                .and_then(|p| p.get("version"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| e("missing version"))
         }
-    }
-    if release_var_count == 1 {
-        let mut out = lines.join("\n");
-        if trailing_nl {
-            out.push('\n');
-        }
-        return Ok(out);
-    }
-    if release_var_count > 1 {
-        return Err(format!(
-            "Found {release_var_count} _release_sha256= entries in PKGBUILD; expected at most 1"
-        ));
-    }
-
-    // Fallback: update the single non-empty `sha256sums=(...)` entry directly.
-    let mut replaced_count = 0usize;
-    for line in &mut lines {
-        let indent_len = line.len() - line.trim_start().len();
-        let indent = &line[..indent_len];
-        let trimmed = line[indent_len..].trim_end();
-
-        let Some(rest) = trimmed.strip_prefix("sha256sums=(") else {
-            continue;
-        };
-        let Some(inner) = rest.strip_suffix(')') else {
-            continue;
-        };
-
-        let inner_trimmed = inner.trim();
-        if inner_trimmed.is_empty() {
-            // Preserve local-source `sha256sums=()` branch untouched.
-            continue;
-        }
-
-        let mut tokens = inner_trimmed.split_whitespace();
-        let _first = tokens.next();
-        let remaining: Vec<&str> = tokens.collect();
-        if remaining.is_empty() {
-            *line = format!("{indent}sha256sums=('{normalized}')");
-        } else {
-            *line = format!(
-                "{indent}sha256sums=('{normalized}' {})",
-                remaining.join(" ")
-            );
-        }
-        replaced_count += 1;
-    }
-
-    match replaced_count {
-        0 => Err(
-            "Could not find _release_sha256= or a non-empty sha256sums=(...) entry in PKGBUILD"
-                .to_string(),
-        ),
-        1 => {
-            let mut out = lines.join("\n");
-            if trailing_nl {
-                out.push('\n');
+        "CMakeLists.txt" => {
+            let (mut in_p, mut base, mut pre) = (false, None, "");
+            for l in text.lines().map(str::trim) {
+                in_p |= l.starts_with("project(") && l.contains("ucc");
+                if in_p {
+                    base = l
+                        .strip_prefix("VERSION ")
+                        .and_then(|r| r.split_whitespace().next())
+                        .or(base);
+                    in_p = !l.contains(')');
+                }
+                if l.starts_with("set(") && l.contains("UCC_PRERELEASE") && !l.contains("${") {
+                    pre = quoted(l).unwrap_or("");
+                }
             }
-            Ok(out)
+            let b = base.ok_or_else(|| e("missing VERSION"))?;
+            Ok(if pre.is_empty() {
+                b.into()
+            } else {
+                format!("{b}-{pre}")
+            })
         }
-        n => Err(format!(
-            "Found {n} non-empty sha256sums=(...) entries in PKGBUILD; expected exactly 1"
-        )),
+        "libucc-dbus/CMakeLists.txt" => text
+            .lines()
+            .filter(|l| l.contains("_ucc_dbus_ver"))
+            .filter_map(quoted)
+            .find(|x| !x.starts_with('$'))
+            .map(str::to_string)
+            .ok_or_else(|| e("no ver")),
+        "PKGBUILD" | "kernel/uwcc-rs/packaging/arch/PKGBUILD" => {
+            validate_bash_syntax(text).map_err(|m| e(&m))?;
+            let k = if rel == "PKGBUILD" {
+                "_distver="
+            } else {
+                "_dkms_ver="
+            };
+            let pv = get_pfx(text, "pkgver=").ok_or_else(|| e("missing pkgver"))?;
+            let dv = get_pfx(text, k)
+                .ok_or_else(|| e("missing distver"))?
+                .trim_matches(['\'', '"']);
+            (pv == arch_ver(dv))
+                .then(|| dv.into())
+                .ok_or_else(|| e("pkgver mismatch"))
+        }
+        "ucc.spec" => {
+            let dv = get_pfx(text, "%global dist_version ").ok_or_else(|| e("no dist_version"))?;
+            let rv = get_pfx(text, "Version:").ok_or_else(|| e("no Version"))?;
+            (rv == dv.replace('-', "~"))
+                .then(|| dv.into())
+                .ok_or_else(|| e("Version mismatch"))
+        }
+        "package.nix" => text
+            .lines()
+            .find(|l| l.contains("version ? \""))
+            .and_then(quoted)
+            .map(str::to_string)
+            .ok_or_else(|| e("missing version")),
+        "debian/changelog" => {
+            let l = text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .ok_or_else(|| e("empty"))?;
+            let v = l.strip_prefix("ucc (1:").and_then(|r| r.split_once(')'));
+            Ok(v.ok_or_else(|| e("bad header"))?.0.replace('~', "-"))
+        }
+        "kernel/uwcc-rs/dkms.conf" => get_pfx(text, "PACKAGE_VERSION=")
+            .map(|s| s.trim_matches('"').into())
+            .ok_or_else(|| e("missing PACKAGE_VERSION")),
+        _ => Err(e("unknown manifest")),
     }
 }
-
-/// Updates the release tarball SHA-256 checksum in the `PKGBUILD` file at `pkgbuild_path`.
-///
-/// Returns `Ok(true)` if the file content changed (or would change under `dry_run`), and
-/// `Ok(false)` if the checksum already matched `sha256`.
-pub fn update_pkgbuild_sha256(
-    pkgbuild_path: &Path,
-    sha256: &str,
-    dry_run: bool,
-) -> Result<bool, String> {
-    let original = fs::read_to_string(pkgbuild_path)
-        .map_err(|e| format!("Cannot read '{}': {e}", pkgbuild_path.display()))?;
-    let rewritten = rewrite_pkgbuild_sha256(&original, sha256)?;
-    let changed = rewritten != original;
-    if !dry_run && changed {
-        fs::write(pkgbuild_path, rewritten)
-            .map_err(|e| format!("Cannot write '{}': {e}", pkgbuild_path.display()))?;
+fn rewrite_manifest(rel: &str, text: &str, ver: &str) -> Result<String, String> {
+    let e = |m: &str| format!("{rel}: {m}");
+    let (base, pre) = ver.split_once('-').map_or((ver, ""), |(b, p)| (b, p));
+    let mut ls: Vec<String> = text.lines().map(str::to_string).collect();
+    let ok = match rel {
+        "Cargo.toml" | "tools/Cargo.toml" => {
+            let doc: toml_edit::DocumentMut = text.parse().map_err(|x| e(&format!("{x}")))?;
+            doc.get("workspace")
+                .and_then(|w| w.get("package"))
+                .and_then(|p| p.get("version"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| e("no ver"))?;
+            let (mut in_wp, mut hit) = (false, false);
+            for l in &mut ls {
+                let t = l.trim();
+                if t.starts_with('[') {
+                    in_wp = t == "[workspace.package]";
+                } else if in_wp && t.starts_with("version") && t.contains('=') {
+                    (*l, hit) = (format!("version = \"{ver}\""), true);
+                    break;
+                }
+            }
+            hit
+        }
+        "CMakeLists.txt" => {
+            let (mut in_p, mut hv) = (false, false);
+            for l in &mut ls {
+                let t = l.trim();
+                in_p |= t.starts_with("project(") && t.contains("ucc");
+                if in_p && t.starts_with("VERSION ") {
+                    let ind = &l[..l.len() - l.trim_start().len()];
+                    (*l, hv) = (format!("{ind}VERSION {base}"), true);
+                }
+                in_p &= !l.contains(')');
+            }
+            let p = |l: &str| {
+                let t = l.trim_start();
+                t.starts_with("set(") && t.contains("UCC_PRERELEASE") && !t.contains("${")
+            };
+            hv && set_q(&mut ls, p, pre)
+        }
+        "libucc-dbus/CMakeLists.txt" => set_q(
+            &mut ls,
+            |l| l.contains("_ucc_dbus_ver") && !l.contains("${"),
+            base,
+        ),
+        "PKGBUILD" | "kernel/uwcc-rs/packaging/arch/PKGBUILD" => {
+            let k = if rel == "PKGBUILD" {
+                "_distver="
+            } else {
+                "_dkms_ver="
+            };
+            set_pfx(&mut ls, "pkgrel=", "1");
+            set_pfx(&mut ls, "pkgver=", &arch_ver(ver)) && set_pfx(&mut ls, k, ver)
+        }
+        "ucc.spec" => {
+            set_pfx(&mut ls, "Release:", "        1%{?dist}");
+            let rv = format!("        {}", ver.replace('-', "~"));
+            set_pfx(&mut ls, "%global dist_version ", ver) && set_pfx(&mut ls, "Version:", &rv)
+        }
+        "package.nix" => set_q(&mut ls, |l| l.contains("version ? \""), ver),
+        "debian/changelog" => ls
+            .iter_mut()
+            .find_map(|l| {
+                let tail = l.starts_with("ucc (1:").then(|| l.split_once(')'))??.1;
+                *l = format!("ucc (1:{}){tail}", ver.replace('-', "~"));
+                Some(())
+            })
+            .is_some(),
+        "kernel/uwcc-rs/dkms.conf" => set_pfx(&mut ls, "PACKAGE_VERSION=", &format!("\"{ver}\"")),
+        _ => return Err(e("unknown manifest")),
+    };
+    let out = ok
+        .then(|| join_lines(&ls, text))
+        .ok_or_else(|| e("version field not found"))?;
+    if rel.ends_with("PKGBUILD") {
+        validate_bash_syntax(&out).map_err(|m| e(&m))?;
     }
-    Ok(changed)
+    Ok(out)
+}
+pub fn read_versions_in_root(root: &Path) -> Result<Vec<(String, String)>, String> {
+    MANIFESTS
+        .iter()
+        .map(|&rel| {
+            let s = crate::read_regular_to_string_nofollow(&root.join(rel))
+                .map_err(|e| format!("{rel}: {e}"))?;
+            Ok((rel.into(), read_manifest(rel, &s)?))
+        })
+        .collect()
+}
+pub fn check_versions_in_root(root: &Path) -> Result<Vec<(String, String)>, String> {
+    let versions = read_versions_in_root(root)?;
+    for (rel, v) in &versions {
+        validate_semver(v).map_err(|e| format!("{rel}: {e}"))?;
+    }
+    let exp = versions[0].1.clone();
+    let base = exp.split_once('-').map_or(exp.as_str(), |(b, _)| b);
+    let bad: Vec<_> = versions
+        .iter()
+        .filter(|(r, v)| v != &exp && !(r == "libucc-dbus/CMakeLists.txt" && v == base))
+        .map(|(r, v)| format!("{r}={v}"))
+        .collect();
+    bad.is_empty()
+        .then_some(versions)
+        .ok_or_else(|| format!("Version mismatch ({exp}): {}", bad.join(", ")))
+}
+pub fn execute_release(
+    root: &Path,
+    version: &str,
+    dry_run: bool,
+    resolved_sha: Option<&str>,
+) -> Result<(Vec<PathBuf>, bool), String> {
+    validate_semver(version)?;
+    let sha = resolved_sha.map(validate_sha256_hex).transpose()?;
+    let (mut planned, mut sha_updated) = (Vec::new(), false);
+    for &rel in MANIFESTS {
+        let path = root.join(rel);
+        let orig =
+            crate::read_regular_to_string_nofollow(&path).map_err(|e| format!("{rel}: {e}"))?;
+        let mut next = rewrite_manifest(rel, &orig, version)?;
+        let vc = next != orig;
+        if let Some(ref d) = sha {
+            if rel.ends_with("PKGBUILD") {
+                let s = rewrite_pkgbuild_sha256(&next, d)?;
+                validate_bash_syntax(&s).map_err(|m| format!("{rel}: {m}"))?;
+                (sha_updated, next) = (sha_updated || s != next, s);
+            }
+        }
+        if next != orig {
+            planned.push((path, next, vc));
+        }
+    }
+    if !dry_run {
+        for (p, body, _) in &planned {
+            crate::atomic_write_bytes(p, body.as_bytes(), None).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok((
+        planned.into_iter().filter(|x| x.2).map(|x| x.0).collect(),
+        sha_updated,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sha256_hex;
+    use std::fs;
 
-    const SAMPLE_HASH_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const SAMPLE_HASH_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-
-    const SAMPLE_PKGBUILD_VAR: &str = "\
-# ucc-rusted release; no private settings or kernel driver bundled.
-pkgname=ucc-rusted
-pkgver=1.0.0
-pkgrel=1
-_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'
-if [[ -n ${UCC_SOURCE_DIR:-} ]]; then
-  source=()
-  sha256sums=()
-else
-  source=(\"$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz\")
-  sha256sums=(\"${UCC_TARBALL_SHA256:-$_release_sha256}\")
-fi
-prepare() {
-  true
-}
-";
-
-    const SAMPLE_PKGBUILD_SKIP: &str = "\
-# ucc-rusted release; no private settings or kernel driver bundled.
-pkgname=ucc-rusted
-pkgver=1.0.0
-pkgrel=1
-if [[ -n ${UCC_SOURCE_DIR:-} ]]; then
-  source=()
-  sha256sums=()
-else
-  source=(\"$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz\")
-  sha256sums=('SKIP')
-fi
-prepare() {
-  true
-}
-";
+    const SHA_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
-    fn rewrite_pkgbuild_updates_release_sha256_var_and_preserves_env_override() {
-        let updated = rewrite_pkgbuild_sha256(SAMPLE_PKGBUILD_VAR, SAMPLE_HASH_A).unwrap();
-        assert!(updated.contains(&format!("_release_sha256='{SAMPLE_HASH_A}'\n")));
-        assert!(updated.contains("  sha256sums=(\"${UCC_TARBALL_SHA256:-$_release_sha256}\")\n"));
-        assert!(updated.contains("  sha256sums=()\n"));
-        assert!(updated.starts_with("# ucc-rusted release;"));
-        assert!(updated.ends_with("prepare() {\n  true\n}\n"));
-
-        // Updating an already-populated hash with an uppercase digest normalizes it.
-        let upper = SAMPLE_HASH_B.to_ascii_uppercase();
-        let updated2 = rewrite_pkgbuild_sha256(&updated, &upper).unwrap();
-        assert!(updated2.contains(&format!("_release_sha256='{SAMPLE_HASH_B}'\n")));
-        assert!(!updated2.contains(SAMPLE_HASH_A));
+    fn semver_sha256_and_bash_validation() {
+        assert!(validate_semver("1.2.0").is_ok());
+        assert!(validate_semver("1.2.0-rc.1").is_ok());
+        assert!(validate_semver("v1.2.0").is_err());
+        assert!(validate_semver("01.2.0").is_err());
+        assert!(validate_semver("1.2.0-rc.01").is_err());
+        assert_eq!(validate_sha256_hex(&SHA_A.to_uppercase()).unwrap(), SHA_A);
+        assert!(validate_sha256_hex("not-hex").is_err());
+        assert!(validate_bash_syntax("pkgver=1.2.0\n").is_ok());
+        if Command::new("bash").arg("--version").output().is_ok() {
+            assert!(validate_bash_syntax("if true; then\n").is_err());
+        }
     }
 
     #[test]
-    fn rewrite_pkgbuild_replaces_skip_and_preserves_local_branch_and_other_lines() {
-        let updated = rewrite_pkgbuild_sha256(SAMPLE_PKGBUILD_SKIP, SAMPLE_HASH_A).unwrap();
-        assert!(updated.contains("  sha256sums=()\n"));
-        assert!(updated.contains(&format!("  sha256sums=('{SAMPLE_HASH_A}')\n")));
-        assert!(!updated.contains("'SKIP'"));
-        assert!(updated.starts_with("# ucc-rusted release;"));
-        assert!(updated.ends_with("prepare() {\n  true\n}\n"));
-    }
-
-    #[test]
-    fn rewrite_pkgbuild_replaces_existing_hash_and_normalizes_uppercase() {
-        let with_old = rewrite_pkgbuild_sha256(SAMPLE_PKGBUILD_SKIP, SAMPLE_HASH_A).unwrap();
-        let upper = SAMPLE_HASH_B.to_ascii_uppercase();
-        let updated = rewrite_pkgbuild_sha256(&with_old, &upper).unwrap();
-        assert!(updated.contains(&format!("  sha256sums=('{SAMPLE_HASH_B}')\n")));
-        assert!(!updated.contains(SAMPLE_HASH_A));
-        assert!(updated.contains("  sha256sums=()\n"));
-    }
-
-    #[test]
-    fn rewrite_pkgbuild_replaces_double_quoted_placeholder_and_preserves_extra_entries() {
-        let extra = "a".repeat(64);
-        let input = format!("pkgname=ucc-rusted\nsha256sums=(\"REPLACE_WITH_SHA256\" '{extra}')\n");
-        let updated = rewrite_pkgbuild_sha256(&input, SAMPLE_HASH_A).unwrap();
-        assert_eq!(
-            updated,
-            format!("pkgname=ucc-rusted\nsha256sums=('{SAMPLE_HASH_A}' '{extra}')\n")
-        );
-    }
-
-    #[test]
-    fn rewrite_pkgbuild_rejects_invalid_digest_and_missing_or_duplicate_entries() {
-        assert!(rewrite_pkgbuild_sha256(SAMPLE_PKGBUILD_VAR, "SKIP").is_err());
-        assert!(rewrite_pkgbuild_sha256(SAMPLE_PKGBUILD_VAR, "deadbeef").is_err());
-        assert!(rewrite_pkgbuild_sha256(SAMPLE_PKGBUILD_VAR, &"g".repeat(64)).is_err());
-
-        let only_empty = "pkgname=ucc-rusted\nsha256sums=()\n";
-        assert!(rewrite_pkgbuild_sha256(only_empty, SAMPLE_HASH_A).is_err());
-
-        let duplicate_sums = "sha256sums=('SKIP')\nsha256sums=('SKIP')\n";
-        assert!(rewrite_pkgbuild_sha256(duplicate_sums, SAMPLE_HASH_A).is_err());
-
-        let duplicate_vars = "_release_sha256='0'\n_release_sha256='1'\n";
-        assert!(rewrite_pkgbuild_sha256(duplicate_vars, SAMPLE_HASH_A).is_err());
-    }
-
-    #[test]
-    fn update_pkgbuild_from_tarball_respects_dry_run_and_is_idempotent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let pkgbuild = tmp.path().join("PKGBUILD");
-        let tarball = tmp.path().join("ucc-rusted-1.0.0.tar.gz");
-        fs::write(&pkgbuild, SAMPLE_PKGBUILD_VAR).unwrap();
-        fs::write(&tarball, b"release-tarball-payload").unwrap();
-
-        let expected = compute_file_sha256(&tarball).unwrap();
-        assert_eq!(expected, sha256_hex(b"release-tarball-payload"));
-
-        // Dry run reports change without modifying the file.
-        assert!(update_pkgbuild_sha256(&pkgbuild, &expected, true).unwrap());
-        assert_eq!(fs::read_to_string(&pkgbuild).unwrap(), SAMPLE_PKGBUILD_VAR);
-
-        // Real run updates PKGBUILD.
-        assert!(update_pkgbuild_sha256(&pkgbuild, &expected, false).unwrap());
-        let after = fs::read_to_string(&pkgbuild).unwrap();
-        assert!(after.contains(&format!("_release_sha256='{expected}'\n")));
-
-        // Second run is a no-op (idempotent).
-        assert!(!update_pkgbuild_sha256(&pkgbuild, &expected, false).unwrap());
-    }
-
-    #[test]
-    fn compute_file_sha256_rejects_missing_and_empty_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(compute_file_sha256(&tmp.path().join("missing.tar.gz")).is_err());
-
-        let empty = tmp.path().join("empty.tar.gz");
-        fs::write(&empty, b"").unwrap();
-        assert!(compute_file_sha256(&empty).is_err());
-    }
-
-    #[test]
-    fn parse_release_args_handles_flags_and_rejects_conflicts() {
-        let parsed = parse_release_args(&[
-            "1.0.0".to_string(),
-            "--dry-run".to_string(),
-            "--tarball".to_string(),
-            "dist/ucc-1.0.0.tar.gz".to_string(),
-        ])
+    fn check_and_bump_all_ten_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        for d in [
+            "tools",
+            "libucc-dbus",
+            "kernel/uwcc-rs/packaging/arch",
+            "debian",
+        ] {
+            fs::create_dir_all(r.join(d)).unwrap();
+        }
+        fs::write(
+            r.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"1.2.0\"\n",
+        )
         .unwrap();
-        assert_eq!(parsed.version, "1.0.0");
-        assert!(parsed.dry_run);
-        assert_eq!(
-            parsed.checksum,
-            Some(ReleaseChecksumSource::Tarball(PathBuf::from(
-                "dist/ucc-1.0.0.tar.gz"
-            )))
-        );
-
-        let with_digest = parse_release_args(&[
-            "1.0.0".to_string(),
-            "--sha256".to_string(),
-            SAMPLE_HASH_A.to_ascii_uppercase(),
-        ])
+        fs::write(
+            r.join("tools/Cargo.toml"),
+            "[workspace.package]\nversion = \"1.2.0\"\n",
+        )
         .unwrap();
-        assert_eq!(
-            with_digest.checksum,
-            Some(ReleaseChecksumSource::Digest(SAMPLE_HASH_A.to_string()))
-        );
-
-        // Mutually exclusive flags are rejected.
-        assert!(parse_release_args(&[
-            "1.0.0".to_string(),
-            "--tarball".to_string(),
-            "a.tar.gz".to_string(),
-            "--sha256".to_string(),
-            SAMPLE_HASH_A.to_string(),
-        ])
-        .is_err());
-
-        // Invalid digest is rejected.
-        assert!(parse_release_args(&[
-            "1.0.0".to_string(),
-            "--sha256".to_string(),
-            "not-a-hash".to_string(),
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn rewrite_pkgbuild_works_on_live_repo_pkgbuild() {
-        let pkgbuild_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../PKGBUILD");
-        let content = fs::read_to_string(&pkgbuild_path).unwrap();
-        let updated = rewrite_pkgbuild_sha256(&content, SAMPLE_HASH_A).unwrap();
-        assert_ne!(updated, content);
-        assert!(updated.contains(&format!("_release_sha256='{SAMPLE_HASH_A}'")));
+        fs::write(
+            r.join("CMakeLists.txt"),
+            "project( ucc\n  VERSION 1.2.0\n)\nset( UCC_PRERELEASE \"\" )\n",
+        )
+        .unwrap();
+        fs::write(
+            r.join("libucc-dbus/CMakeLists.txt"),
+            "set( _ucc_dbus_ver \"${CMAKE_PROJECT_VERSION}\" )\nset( _ucc_dbus_ver \"1.2.0\" )\n",
+        )
+        .unwrap();
+        fs::write(r.join("PKGBUILD"), "pkgver=1.2.0\n_distver=1.2.0\npkgrel=2\n_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n").unwrap();
+        fs::write(r.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"), "pkgver=1.2.0\n_dkms_ver=1.2.0\npkgrel=2\n_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n").unwrap();
+        fs::write(
+            r.join("ucc.spec"),
+            "%global dist_version 1.2.0\nVersion:        1.2.0\nRelease:        2%{?dist}\n",
+        )
+        .unwrap();
+        fs::write(r.join("package.nix"), "{\n  version ? \"1.2.0\",\n}:\n").unwrap();
+        fs::write(
+            r.join("debian/changelog"),
+            "ucc (1:1.2.0) unstable; urgency=medium\n",
+        )
+        .unwrap();
+        fs::write(
+            r.join("kernel/uwcc-rs/dkms.conf"),
+            "PACKAGE_VERSION=\"1.2.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(check_versions_in_root(r).unwrap().len(), 10);
+        let (changed, sha_updated) = execute_release(r, "1.3.0", false, Some(SHA_A)).unwrap();
+        assert_eq!(changed.len(), 10);
+        assert!(sha_updated);
+        assert!(check_versions_in_root(r)
+            .unwrap()
+            .iter()
+            .all(|(_, v)| v == "1.3.0"));
+        assert!(fs::read_to_string(r.join("PKGBUILD"))
+            .unwrap()
+            .contains(SHA_A));
     }
 }

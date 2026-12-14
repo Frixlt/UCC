@@ -254,17 +254,15 @@ mod linux_uinput_abi {
 
     #[repr(C)]
     pub struct InputEvent {
-        pub tv_sec: libc::time_t,
-        pub tv_usec: libc::suseconds_t,
+        pub tv_sec: libc::c_ulong,
+        pub tv_usec: libc::c_ulong,
         pub type_: u16,
         pub code: u16,
         pub value: i32,
     }
 
-    const _: () = assert!(
-        std::mem::size_of::<InputEvent>()
-            == std::mem::size_of::<libc::time_t>() + std::mem::size_of::<libc::suseconds_t>() + 8
-    );
+    const _: () =
+        assert!(std::mem::size_of::<InputEvent>() == std::mem::size_of::<libc::c_ulong>() * 2 + 8);
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(std::mem::size_of::<InputEvent>() == 24);
 
@@ -297,10 +295,28 @@ impl LinuxUinputEmitter {
             .open(&path_buf)
             .map_err(|source| {
                 PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {
-                    path: path_buf,
+                    path: path_buf.clone(),
                     source,
                 })
             })?;
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let meta = file.metadata().map_err(|source| {
+                PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {
+                    path: path_buf.clone(),
+                    source,
+                })
+            })?;
+            if !meta.file_type().is_char_device() {
+                return Err(PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {
+                    path: path_buf,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "device path is not a character device",
+                    ),
+                }));
+            }
+        }
 
         let fd = file.as_raw_fd();
         let ioctl_int = |req: u64, val: libc::c_int| -> Result<(), PlatformError> {

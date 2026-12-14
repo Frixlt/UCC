@@ -13,8 +13,9 @@ const xml = `<node><interface name="com.uniwill.uccd">
   <method name="SetWaterCoolerFanSpeed"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
 </interface></node>`;
 function check(value, message) { if (!value) throw new Error(message); }
+let replyDelayMs = 300;
 function later(fn) {
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => { fn(); return GLib.SOURCE_REMOVE; });
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, replyDelayMs, () => { fn(); return GLib.SOURCE_REMOVE; });
 }
 let gpuReads = 0;
 let fanWrites = [];
@@ -52,6 +53,7 @@ async function run() {
     check(write?.then, 'Sending a command must return a promise without blocking');
     check(await write, 'Command must finish successfully');
     check(beats - before >= 10, 'Event loop must keep running during a slow command');
+    replyDelayMs = 30;
     const metrics = await Promise.all([client.getGpuTemperature(), client.getGpuFrequency(), client.getGpuPower()]);
     check(metrics[0] === 52 && metrics[1] === 1200 && metrics[2] === 45, 'GPU fields must use the same source reply');
     check(gpuReads === 1, 'One refresh must share the in-flight GPU read');
@@ -71,9 +73,18 @@ async function run() {
     check(!fanWrites.includes(50), 'A queued write must not reach hardware after unloading');
     print('PASS: slow reads, slow commands and cancellation leave the event loop responsive');
 }
+let watchdog = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 15, () => {
+    watchdog = 0;
+    printerr('FAIL: test_gnome_async timed out after 15 seconds');
+    failed = true;
+    loop.quit();
+    return GLib.SOURCE_REMOVE;
+});
 const owner = Gio.bus_own_name_on_connection(bus, 'com.uniwill.uccd', Gio.BusNameOwnerFlags.NONE,
-    () => run().catch(error => { printerr(error.message + '\n' + error.stack); failed = true; }).finally(() => loop.quit()), null);
+    () => run().catch(error => { printerr(error.message + '\n' + error.stack); failed = true; }).finally(() => loop.quit()),
+    () => { printerr('FAIL: lost or failed to acquire D-Bus name com.uniwill.uccd'); failed = true; loop.quit(); });
 loop.run();
+if (watchdog) GLib.source_remove(watchdog);
 client?.destroy();
 GLib.source_remove(heartbeat);
 Gio.bus_unown_name(owner);

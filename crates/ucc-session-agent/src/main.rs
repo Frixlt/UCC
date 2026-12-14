@@ -3,16 +3,15 @@
 //! Session background agent relaying notifications to lightbar, monitoring driver health,
 //! alerting on power transitions, and handling lid/refresh events.
 
-mod notifications;
+use ucc_session_agent::notifications;
 
 use notifications::{
     close_notify, drm_root_from_env, format_refresh_prompt, internal_monitors_from_config,
-    next_optional_status, parse_policy_source, parse_policy_source_value, parse_requested_hz,
-    query_compositor_config, run_commands, send_notify, LoginManagerProxy, NotificationsProxy,
-    UPowerProxy,
+    next_optional_status, notifications_inhibited, parse_policy_source, parse_policy_source_value,
+    parse_requested_hz, query_compositor_config, run_commands, send_notify, LoginManagerProxy,
+    NotificationsProxy, UPowerProxy,
 };
 use serde_json::Value;
-use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -84,7 +83,6 @@ fn use_session_bus_for_lid(flag: Option<&str>) -> bool {
     flag.and_then(parse_env_bool_value).unwrap_or(false)
 }
 
-#[cfg(unix)]
 fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::fd::OwnedFd> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -179,7 +177,61 @@ fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::
     Ok(dir_fd)
 }
 
-#[cfg(unix)]
+fn open_verified_existing_private_dir(
+    dir: &Path,
+    euid: nix::libc::uid_t,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    if !dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("lock directory {} is not an absolute path", dir.display()),
+        ));
+    }
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "lock directory path contains interior NUL byte",
+        )
+    })?;
+    // SAFETY: `c_dir` is a valid NUL-terminated path; returned fd is checked for >= 0.
+    let raw_fd = unsafe {
+        nix::libc::open(
+            c_dir.as_ptr(),
+            nix::libc::O_RDONLY
+                | nix::libc::O_DIRECTORY
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: nix::libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is open and `st` is a valid writable `stat` buffer.
+    if unsafe { nix::libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & nix::libc::S_IFMT) != nix::libc::S_IFDIR
+        || st.st_uid != euid
+        || (st.st_mode & 0o022) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "lock directory {} failed private directory ownership/permission verification",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(dir_fd)
+}
+
 fn open_lock_file_at(dir_fd: &std::os::fd::OwnedFd) -> io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     const LOCK_NAME: &[u8] = b"ucc-session-agent.lock\0";
@@ -208,42 +260,27 @@ fn acquire_single_instance_lock_in(
     xdg_runtime_dir: Option<&Path>,
     fallback_root: &Path,
 ) -> io::Result<Option<std::fs::File>> {
-    #[cfg(unix)]
-    let euid = unsafe { nix::libc::geteuid() };
-    #[cfg(not(unix))]
-    let euid = 0u32;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let (lock_path, file) = match xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
-        Some(dir) => {
+    let euid = unsafe { nix::libc::geteuid() };
+
+    let (lock_path, file) = match xdg_runtime_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(|dir| {
+            open_verified_existing_private_dir(dir, euid)
+                .ok()
+                .map(|fd| (dir, fd))
+        }) {
+        Some((dir, dir_fd)) => {
             let path = dir.join("ucc-session-agent.lock");
-            let mut opts = OpenOptions::new();
-            opts.create(true).write(true).truncate(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600)
-                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-            }
-            let f = opts.open(&path)?;
+            let f = open_lock_file_at(&dir_fd)?;
             (path, f)
         }
         None => {
             let private_dir = fallback_root.join(format!("ucc-session-agent-{euid}"));
             let path = private_dir.join("ucc-session-agent.lock");
-            #[cfg(unix)]
-            let f = {
-                let dir_fd = open_verified_private_lock_dir(&private_dir, euid)?;
-                open_lock_file_at(&dir_fd)?
-            };
-            #[cfg(not(unix))]
-            let f = {
-                std::fs::create_dir_all(&private_dir)?;
-                OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(&path)?
-            };
+            let dir_fd = open_verified_private_lock_dir(&private_dir, euid)?;
+            let f = open_lock_file_at(&dir_fd)?;
             (path, f)
         }
     };
@@ -254,22 +291,18 @@ fn acquire_single_instance_lock_in(
             format!("lock path {} is not a regular file", lock_path.display()),
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.uid() != euid {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "lock file {} is owned by uid {}, expected {}",
-                    lock_path.display(),
-                    meta.uid(),
-                    euid
-                ),
-            ));
-        }
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "lock file {} is owned by uid {}, expected {}",
+                lock_path.display(),
+                meta.uid(),
+                euid
+            ),
+        ));
     }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     let rc = unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
     if rc == 0 {
         Ok(Some(file))
@@ -325,13 +358,37 @@ async fn connect_uccd(
     Ok((conn, proxy))
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LightbarNotifyConfig {
     managed: bool,
     silent_mode: bool,
     ac_enabled: bool,
     bat_enabled: bool,
     type_c_enabled: bool,
+    lid_logo_notify_enabled: bool,
+    lid_logo_silent_mode: bool,
+    lid_logo_respect_dnd: bool,
+    lid_logo_ac_enabled: bool,
+    lid_logo_bat_enabled: bool,
+    lid_logo_type_c_enabled: bool,
+}
+
+impl Default for LightbarNotifyConfig {
+    fn default() -> Self {
+        Self {
+            managed: false,
+            silent_mode: false,
+            ac_enabled: false,
+            bat_enabled: false,
+            type_c_enabled: false,
+            lid_logo_notify_enabled: false,
+            lid_logo_silent_mode: false,
+            lid_logo_respect_dnd: true,
+            lid_logo_ac_enabled: false,
+            lid_logo_bat_enabled: false,
+            lid_logo_type_c_enabled: false,
+        }
+    }
 }
 
 impl LightbarNotifyConfig {
@@ -351,60 +408,103 @@ impl LightbarNotifyConfig {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
         };
+        let logo = settings.get("lid_logo");
+        let lid_logo_notify_enabled = logo
+            .and_then(|l| l.get("notify_enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let lid_logo_silent_mode = logo
+            .and_then(|l| l.get("silent_mode"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let lid_logo_respect_dnd = logo
+            .and_then(|l| l.get("respect_dnd"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let logo_base_enabled = logo
+            .and_then(|l| l.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let logo_ps = logo.and_then(|l| l.get("power_settings"));
+        let logo_mode_enabled = |mode: &str| {
+            logo_ps
+                .and_then(|p| p.get(mode))
+                .and_then(|m| m.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(logo_base_enabled)
+        };
         Self {
             managed,
             silent_mode,
             ac_enabled: mode_enabled("ac"),
             bat_enabled: mode_enabled("bat"),
             type_c_enabled: mode_enabled("type_c"),
+            lid_logo_notify_enabled,
+            lid_logo_silent_mode,
+            lid_logo_respect_dnd,
+            lid_logo_ac_enabled: logo_mode_enabled("ac"),
+            lid_logo_bat_enabled: logo_mode_enabled("bat"),
+            lid_logo_type_c_enabled: logo_mode_enabled("type_c"),
         }
     }
 
-    fn from_json(raw: &str) -> Option<Self> {
-        let val = serde_json::from_str::<Value>(raw).ok()?;
-        Some(Self::from_value(&val))
+    fn front_enabled_for_mode(&self, mode: &str) -> bool {
+        self.managed
+            && !self.silent_mode
+            && match mode {
+                "ac" => self.ac_enabled,
+                "bat" => self.bat_enabled,
+                "type_c" => self.type_c_enabled,
+                _ => false,
+            }
     }
 
     fn enabled_for_mode(&self, mode: &str) -> bool {
-        if !self.managed || self.silent_mode {
-            return false;
-        }
-        match mode {
-            "ac" => self.ac_enabled,
-            "bat" => self.bat_enabled,
-            "type_c" => self.type_c_enabled,
-            _ => false,
+        self.enabled_for_mode_with_dnd(mode, false)
+    }
+
+    fn enabled_for_mode_with_dnd(&self, mode: &str, inhibited: bool) -> bool {
+        let front_active = self.front_enabled_for_mode(mode);
+        let logo_active = self.lid_logo_notify_enabled
+            && !self.lid_logo_silent_mode
+            && match mode {
+                "ac" => self.lid_logo_ac_enabled,
+                "bat" => self.lid_logo_bat_enabled,
+                "type_c" => self.lid_logo_type_c_enabled,
+                _ => false,
+            };
+        if inhibited {
+            // `TriggerLightbarNotification(dnd_active)` carries the DND state to `uccd` so the
+            // front lightbar stays suppressed while an opted-out `lid_logo` (`respect_dnd == false`)
+            // can still flash independently (#78).
+            logo_active && !self.lid_logo_respect_dnd
+        } else {
+            front_active || logo_active
         }
     }
 }
 
 fn parse_policy_mode_value(val: &Value) -> String {
     val.get("current_mode")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            val.get("effective_source")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            val.get("real_power_source")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("")
         .to_string()
 }
 
+#[cfg(test)]
 fn lightbar_notify_enabled(settings: &Value, policy: &Value) -> bool {
-    let managed = settings
-        .get("managed")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let silent = settings
-        .get("silent_mode")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let mode = policy
-        .get("current_mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let enabled = settings
-        .get("power_settings")
-        .and_then(|ps| ps.get(mode))
-        .and_then(|m| m.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    managed && !silent && enabled
+    LightbarNotifyConfig::from_value(settings).enabled_for_mode(&parse_policy_mode_value(policy))
 }
 
 enum CompositorEvent {
@@ -458,9 +558,15 @@ impl SessionState {
         if self.backend == RefreshBackend::Unsupported {
             return;
         }
-        if self.refresh_task.is_some() {
+        if self.refresh_task.as_ref().is_some_and(|h| !h.is_finished()) {
             self.refresh_queued = true;
             return;
+        }
+        if self.refresh_task.is_some() {
+            tracing::warn!(
+                "Previous refresh check task finished unexpectedly; clearing stale handle"
+            );
+            self.refresh_task = None;
         }
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
         let generation = self.refresh_gen;
@@ -522,6 +628,11 @@ impl SessionState {
                 .await;
             return;
         };
+        if RefreshAdvisor::apply_command_candidates(self.backend, &plan).is_empty() {
+            self.invalidate_pending_refresh(notif, shutdown_rx, true)
+                .await;
+            return;
+        }
         let key = (plan.output.clone(), plan.target_mode.clone());
         if self.last_notified_refresh.as_ref() == Some(&key) {
             return;
@@ -583,6 +694,12 @@ impl SessionState {
                 warn!("Aborting refresh apply: power policy re-query failed or timed out");
                 return;
             };
+            if parse_non_empty_json_object(&prof_raw).is_none()
+                || parse_non_empty_json_object(&policy_raw).is_none()
+            {
+                warn!("Aborting refresh apply: uccd returned empty/unreadable profile or power policy JSON");
+                return;
+            }
             let requested_hz = parse_requested_hz(&prof_raw);
             let policy_source = parse_policy_source(&policy_raw);
 
@@ -646,58 +763,123 @@ impl SessionState {
     }
 }
 
-fn rpc_timeout_duration() -> Duration {
-    if let Ok(raw) = std::env::var("UCC_DBUS_TIMEOUT_MS") {
+const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
+const MAX_HEALTH_POLL_MS: u64 = 3_600_000;
+
+fn parse_rpc_timeout_duration(raw: Option<&str>) -> Duration {
+    if let Some(raw) = raw {
         if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.max(50));
+            return Duration::from_millis(ms.clamp(50, MAX_RPC_TIMEOUT_MS));
         }
     }
     Duration::from_secs(12)
 }
 
+fn rpc_timeout_duration() -> Duration {
+    static CACHED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        parse_rpc_timeout_duration(std::env::var("UCC_DBUS_TIMEOUT_MS").ok().as_deref())
+    })
+}
+
 fn parse_write_rpc_timeout_duration(raw: Option<&str>) -> Duration {
     if let Some(raw) = raw {
         if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.max(50));
+            return Duration::from_millis(ms.clamp(50, MAX_RPC_TIMEOUT_MS));
         }
     }
     Duration::from_secs(45)
 }
 
+fn parse_health_poll_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms >= 50)
+        .map(|ms| ms.min(MAX_HEALTH_POLL_MS))
+        .unwrap_or(10_000)
+}
+
 fn write_rpc_timeout_duration() -> Duration {
-    parse_write_rpc_timeout_duration(std::env::var("UCC_DBUS_WRITE_TIMEOUT_MS").ok().as_deref())
+    static CACHED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        parse_write_rpc_timeout_duration(std::env::var("UCC_DBUS_WRITE_TIMEOUT_MS").ok().as_deref())
+    })
 }
 
 fn install_shutdown_watch() -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = watch::channel(false);
-    // Register SIGTERM handler synchronously before spawning the background task
-    // and before acquiring the single-instance lock.
-    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    {
-        Ok(s) => Some(s),
-        Err(err) => {
-            warn!("Failed to install SIGTERM handler: {err}");
-            None
-        }
+    #[cfg(unix)]
+    let (mut sigint, mut sigterm, mut sighup) = {
+        // Register SIGINT/SIGTERM/SIGHUP handlers synchronously before spawning the background task
+        // and before acquiring the single-instance lock.
+        let sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!("Failed to install SIGINT handler: {err}");
+                None
+            }
+        };
+        let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!("Failed to install SIGTERM handler: {err}");
+                None
+            }
+        };
+        let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!("Failed to install SIGHUP handler: {err}");
+                None
+            }
+        };
+        (sigint, sigterm, sighup)
     };
     let task = tokio::spawn(async move {
-        tokio::select! {
-            res = tokio::signal::ctrl_c() => {
-                if let Err(err) = res {
-                    warn!("SIGINT listener failed: {err}");
-                } else {
-                    info!("Shutting down ucc-session-agent (SIGINT)");
-                }
-            }
-            _ = async {
-                match sigterm.as_mut() {
+        #[cfg(unix)]
+        {
+            let sigint_fut = async {
+                match sigint.as_mut() {
                     Some(s) => {
                         s.recv().await;
+                        info!("Shutting down ucc-session-agent (SIGINT)");
                     }
                     None => std::future::pending::<()>().await,
                 }
-            } => {
-                info!("Shutting down ucc-session-agent (SIGTERM)");
+            };
+            let sigterm_fut = async {
+                match sigterm.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                        info!("Shutting down ucc-session-agent (SIGTERM)");
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let sighup_fut = async {
+                match sighup.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                        info!("Shutting down ucc-session-agent (SIGHUP)");
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = sigint_fut => {}
+                _ = sigterm_fut => {}
+                _ = sighup_fut => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => info!("Shutting down ucc-session-agent (SIGINT)"),
+                Err(err) => {
+                    warn!("SIGINT listener failed: {err}");
+                    std::future::pending::<()>().await;
+                }
             }
         }
         tx.send_replace(true);
@@ -705,11 +887,46 @@ fn install_shutdown_watch() -> (watch::Receiver<bool>, tokio::task::JoinHandle<(
     (rx, task)
 }
 
+#[derive(Debug)]
+enum RpcCallError<E> {
+    Timeout,
+    Call(E),
+}
+
+impl RpcCallError<zbus::Error> {
+    fn is_access_denied(&self) -> bool {
+        match self {
+            Self::Call(zbus::Error::MethodError(name, _, _)) => {
+                let s = name.as_str();
+                s == "org.freedesktop.DBus.Error.AccessDenied"
+                    || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
+                    || s.ends_with(".AccessDenied")
+            }
+            Self::Call(zbus::Error::FDO(err)) => {
+                matches!(err.as_ref(), zbus::fdo::Error::AccessDenied(_))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_unknown_method(&self) -> bool {
+        match self {
+            Self::Call(zbus::Error::MethodError(name, _, _)) => {
+                name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+            }
+            Self::Call(zbus::Error::FDO(err)) => {
+                matches!(err.as_ref(), zbus::fdo::Error::UnknownMethod(_))
+            }
+            _ => false,
+        }
+    }
+}
+
 async fn run_rpc_with_timeout_or_shutdown<F, T, E>(
     shutdown_rx: &watch::Receiver<bool>,
     timeout: Duration,
     fut: F,
-) -> Option<Result<T, ()>>
+) -> Option<Result<T, RpcCallError<E>>>
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
@@ -722,7 +939,8 @@ where
         _ = stop_rx.wait_for(|&stop| stop) => None,
         res = tokio::time::timeout(timeout, fut) => match res {
             Ok(Ok(v)) => Some(Ok(v)),
-            _ => Some(Err(())),
+            Ok(Err(e)) => Some(Err(RpcCallError::Call(e))),
+            Err(_) => Some(Err(RpcCallError::Timeout)),
         }
     }
 }
@@ -730,7 +948,7 @@ where
 async fn run_rpc_or_shutdown<F, T, E>(
     shutdown_rx: &watch::Receiver<bool>,
     fut: F,
-) -> Option<Result<T, ()>>
+) -> Option<Result<T, RpcCallError<E>>>
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
@@ -773,12 +991,19 @@ async fn resolve_bus_name_owner(
     {
         None => return None,
         Some(Ok(p)) => p,
-        Some(Err(())) => return Some(Err(())),
+        Some(Err(_)) => return Some(Err(())),
     };
     match run_rpc_or_shutdown(shutdown_rx, dbus_proxy.get_name_owner(dest)).await {
         None => None,
         Some(Ok(owner)) => Some(Ok(owner.as_str().to_string())),
-        Some(Err(())) => Some(Err(())),
+        Some(Err(_)) => Some(Err(())),
+    }
+}
+
+fn parse_non_empty_json_object(raw: &str) -> Option<Value> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) if !map.is_empty() => Some(Value::Object(map)),
+        _ => None,
     }
 }
 
@@ -811,7 +1036,7 @@ async fn hydrate_uccd_state(
         None => return None,
         Some(Ok(policy_raw)) => {
             result.any_ok = true;
-            if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+            if let Some(policy_val) = parse_non_empty_json_object(&policy_raw) {
                 result.policy_ok = true;
                 state.policy_mode = Some(parse_policy_mode_value(&policy_val));
                 if power_alert.on_policy_value(&policy_val) {
@@ -824,68 +1049,91 @@ async fn hydrate_uccd_state(
                     state.policy_source.push_str(new_source);
                     result.refresh_invalidated = true;
                 }
-            } else {
-                state.policy_mode = None;
-                if state.policy_source != "ac" {
-                    state.policy_source.clear();
-                    state.policy_source.push_str("ac");
-                    result.refresh_invalidated = true;
-                }
             }
         }
-        Some(Err(())) => {}
+        Some(Err(_)) => {}
     }
     match dev_settings_res {
         None => return None,
         Some(Ok(dev_settings_raw)) => {
             result.any_ok = true;
-            result.dev_settings_ok = true;
-            lid_handler.device_settings_changed(&dev_settings_raw);
+            if parse_non_empty_json_object(&dev_settings_raw).is_some() {
+                result.dev_settings_ok = true;
+                lid_handler.device_settings_changed(&dev_settings_raw);
+            }
         }
-        Some(Err(())) => {}
+        Some(Err(_)) => {}
     }
     match prof_res {
         None => return None,
         Some(Ok(prof_raw)) => {
             result.any_ok = true;
-            result.profile_ok = true;
-            let new_hz = parse_requested_hz(&prof_raw);
-            if new_hz != state.requested_hz {
-                state.requested_hz = new_hz;
-                result.refresh_invalidated = true;
+            if parse_non_empty_json_object(&prof_raw).is_some() {
+                result.profile_ok = true;
+                let new_hz = parse_requested_hz(&prof_raw);
+                if new_hz != state.requested_hz {
+                    state.requested_hz = new_hz;
+                    result.refresh_invalidated = true;
+                }
             }
         }
-        Some(Err(())) => {}
+        Some(Err(_)) => {}
     }
     match lightbar_res {
         None => return None,
         Some(Ok(lightbar_raw)) => {
             result.any_ok = true;
-            if let Some(cfg) = LightbarNotifyConfig::from_json(&lightbar_raw) {
+            if let Some(val) = parse_non_empty_json_object(&lightbar_raw) {
                 result.lightbar_ok = true;
-                state.lightbar_notify = Some(cfg);
-            } else {
-                state.lightbar_notify = None;
+                state.lightbar_notify = Some(LightbarNotifyConfig::from_value(&val));
             }
         }
-        Some(Err(())) => {}
+        Some(Err(_)) => {}
     }
     Some(result)
+}
+
+fn write_stderr_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+fn write_stdout_line(line: &str) -> i32 {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(err) = writeln!(stdout, "{line}") {
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            write_stderr_line(&format!(
+                "ucc-session-agent: failed writing to stdout: {err}"
+            ));
+            return 1;
+        }
+    }
+    0
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("ucc-session-agent {}", env!("CARGO_PKG_VERSION"));
+        let code = write_stdout_line(&format!("ucc-session-agent {}", env!("CARGO_PKG_VERSION")));
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("UCC desktop notification relay and KDE/Hyprland display-refresh suggestions. No notification content is retained.");
+        let code = write_stdout_line("UCC desktop notification relay and KDE/Hyprland display-refresh suggestions. No notification content is retained.");
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
     if ucc_config::is_read_only_preview() {
-        println!("Session relay disabled in read-only preview.");
+        let code = write_stdout_line("Session relay disabled in read-only preview.");
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
 
@@ -902,7 +1150,9 @@ async fn main() {
             return;
         }
         Err(err) => {
-            eprintln!("Error: failed to acquire single-instance lock: {err}");
+            write_stderr_line(&format!(
+                "Error: failed to acquire single-instance lock: {err}"
+            ));
             shutdown_task.abort();
             std::process::exit(1);
         }
@@ -919,7 +1169,7 @@ async fn main() {
             return;
         }
         Some(Ok(c)) => Some(c),
-        Some(Err(())) => None,
+        Some(Err(_)) => None,
     };
     let own_bus_name = session_conn
         .as_ref()
@@ -936,7 +1186,7 @@ async fn main() {
                 return;
             }
             Some(Ok(c)) => Some(c),
-            Some(Err(())) => None,
+            Some(Err(_)) => None,
         }
     };
 
@@ -986,7 +1236,7 @@ async fn main() {
                         parser.set_own_bus_name(c.unique_name().map(|n| n.as_str().to_string()));
                         session_conn = Some(c);
                     }
-                    Some(Err(())) => {}
+                    Some(Err(_)) => {}
                 }
             }
             let mut connected = false;
@@ -1010,17 +1260,17 @@ async fn main() {
                         let a_stream = match action_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         let c_stream = match closed_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         if a_stream.is_some() && c_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -1040,14 +1290,16 @@ async fn main() {
                                     notif_connected_at = Some(Instant::now());
                                     connected = true;
                                 }
-                                Some(Err(())) => {}
+                                Some(Err(_)) => {}
                             }
                         } else {
                             drop_conn = true;
                         }
                     }
-                    Some(Err(())) => {
-                        drop_conn = true;
+                    Some(Err(err)) => {
+                        if !err.is_access_denied() {
+                            drop_conn = true;
+                        }
                     }
                 }
             }
@@ -1130,7 +1382,7 @@ async fn main() {
                                 );
                                 session_conn = Some(c);
                             }
-                            Some(Err(())) => {}
+                            Some(Err(_)) => {}
                         }
                     }
                     lid_conn = session_conn.clone();
@@ -1140,10 +1392,20 @@ async fn main() {
                         Some(Ok(c)) => {
                             lid_conn = Some(c);
                         }
-                        Some(Err(())) => {}
+                        Some(Err(_)) => {}
                     }
                 }
             }
+        }};
+    }
+
+    macro_rules! deactivate_upower {
+        () => {{
+            upower_proxy = None;
+            upower_lid_stream = None;
+            upower_owner_stream = None;
+            upower_owner = None;
+            upower_reconnect_at = None;
         }};
     }
 
@@ -1164,17 +1426,17 @@ async fn main() {
                         let l_stream = match lid_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         let s_stream = match slp_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         if l_stream.is_some() && s_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -1198,7 +1460,12 @@ async fn main() {
                                                 state.schedule_lid_check(closed, &comp_tx);
                                             }
                                         }
-                                        Some(Err(())) => {}
+                                        Some(Err(err)) => {
+                                            tracing::debug!(
+                                                ?err,
+                                                "login1 initial LidClosed query failed"
+                                            );
+                                        }
                                     }
                                     login_proxy = Some(lp);
                                     lid_closed_stream = l_stream;
@@ -1206,16 +1473,26 @@ async fn main() {
                                     login_owner_stream = o_stream;
                                     login_owner = Some(owner_name);
                                     login_connected_at = Some(Instant::now());
+                                    if login1_active {
+                                        deactivate_upower!();
+                                    }
                                     connected = true;
                                 }
-                                Some(Err(())) => {}
+                                Some(Err(err)) => {
+                                    tracing::warn!(
+                                        ?err,
+                                        "login1 get_name_owner failed during connect"
+                                    );
+                                }
                             }
                         } else {
                             drop_conn = true;
                         }
                     }
-                    Some(Err(())) => {
-                        drop_conn = true;
+                    Some(Err(err)) => {
+                        if !err.is_access_denied() {
+                            drop_conn = true;
+                        }
                     }
                 }
             }
@@ -1258,6 +1535,9 @@ async fn main() {
                     parser.set_own_bus_name(None);
                 }
             }
+            if upower_proxy.is_none() && upower_reconnect_at.is_none() {
+                upower_reconnect_at = Some(tokio::time::Instant::now());
+            }
             let delay = login_backoff.next_delay();
             login_reconnect_at = Some(tokio::time::Instant::now() + delay);
         }};
@@ -1282,12 +1562,12 @@ async fn main() {
                         let l_stream = match lid_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         if l_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -1313,7 +1593,12 @@ async fn main() {
                                                     state.schedule_lid_check(closed, &comp_tx);
                                                 }
                                             }
-                                            Some(Err(())) => {}
+                                            Some(Err(err)) => {
+                                                tracing::debug!(
+                                                    ?err,
+                                                    "UPower initial LidIsClosed query failed"
+                                                );
+                                            }
                                         }
                                     }
                                     upower_proxy = Some(up);
@@ -1323,14 +1608,21 @@ async fn main() {
                                     upower_connected_at = Some(Instant::now());
                                     connected = true;
                                 }
-                                Some(Err(())) => {}
+                                Some(Err(err)) => {
+                                    tracing::warn!(
+                                        ?err,
+                                        "UPower get_name_owner failed during connect"
+                                    );
+                                }
                             }
                         } else {
                             drop_conn = true;
                         }
                     }
-                    Some(Err(())) => {
-                        drop_conn = true;
+                    Some(Err(err)) => {
+                        if !err.is_access_denied() {
+                            drop_conn = true;
+                        }
                     }
                 }
             }
@@ -1383,10 +1675,12 @@ async fn main() {
         shutdown_task.abort();
         return;
     });
-    connect_upower!({
-        shutdown_task.abort();
-        return;
-    });
+    if !login1_active {
+        connect_upower!({
+            shutdown_task.abort();
+            return;
+        });
+    }
 
     let uccd_use_session = resolve_uccd_dbus_target(
         std::env::var("UCCD_DBUS_SERVICE").ok().as_deref(),
@@ -1437,7 +1731,7 @@ async fn main() {
             let p_stream = match p_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(())) => {
+                Some(Err(_)) => {
                     warn!("Failed or timed out subscribing to ProfileChanged");
                     sub_ok = false;
                     None
@@ -1446,7 +1740,7 @@ async fn main() {
             let pol_stream = match pol_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(())) => {
+                Some(Err(_)) => {
                     warn!("Failed or timed out subscribing to PowerPolicyChanged");
                     sub_ok = false;
                     None
@@ -1455,7 +1749,7 @@ async fn main() {
             let dev_stream = match dev_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(())) => {
+                Some(Err(_)) => {
                     warn!("Failed or timed out subscribing to PowerDeviceStatusChanged");
                     sub_ok = false;
                     None
@@ -1464,7 +1758,7 @@ async fn main() {
             let lb_stream = match lb_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(())) => {
+                Some(Err(_)) => {
                     warn!("Failed or timed out subscribing to LightbarSettingsChanged");
                     sub_ok = false;
                     None
@@ -1473,7 +1767,7 @@ async fn main() {
             let own_stream = match own_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(())) => {
+                Some(Err(_)) => {
                     warn!("Failed or timed out subscribing to uccd owner changes");
                     sub_ok = false;
                     None
@@ -1498,7 +1792,7 @@ async fn main() {
                         own_stream,
                         Some(owner),
                     )),
-                    Some(Err(())) => {
+                    Some(Err(_)) => {
                         warn!("Failed or timed out resolving uccd D-Bus owner");
                         Err(false)
                     }
@@ -1588,7 +1882,7 @@ async fn main() {
                 }
             }
         }
-        Some(Err(())) => {
+        Some(Err(_)) => {
             drop_shared_uccd_conn!();
             let delay = uccd_backoff.next_delay();
             warn!(
@@ -1603,11 +1897,7 @@ async fn main() {
         state.schedule_refresh_check(&comp_tx);
     }
 
-    let health_poll_ms = std::env::var("UCC_HEALTH_POLL_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&ms| ms >= 50)
-        .unwrap_or(10_000);
+    let health_poll_ms = parse_health_poll_ms(std::env::var("UCC_HEALTH_POLL_MS").ok().as_deref());
     let mut health_tick = tokio::time::interval(Duration::from_millis(health_poll_ms));
     health_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut state_tick = tokio::time::interval_at(
@@ -1615,6 +1905,15 @@ async fn main() {
         Duration::from_secs(5),
     );
     state_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    macro_rules! mark_state_dirty {
+        ($flag:ident) => {{
+            let was_dirty = policy_dirty || profile_dirty || dev_settings_dirty || lightbar_dirty;
+            $flag = true;
+            if !was_dirty {
+                state_tick.reset();
+            }
+        }};
+    }
     let mut power_notice_deadline: Option<tokio::time::Instant> = None;
 
     let spawn_monitor = || {
@@ -1802,7 +2101,7 @@ async fn main() {
                             }
                         }
                     }
-                    Some(Err(())) => {
+                    Some(Err(_)) => {
                         drop_shared_uccd_conn!();
                         let delay = uccd_backoff.next_delay();
                         uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
@@ -1835,7 +2134,7 @@ async fn main() {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
                     None => std::future::pending().await,
                 }
-            } => {
+            }, if !login1_active => {
                 upower_reconnect_at = None;
                 connect_upower!(break);
             }
@@ -1985,7 +2284,11 @@ async fn main() {
                         consecutive_rpc_errors = 0;
                         r
                     }
-                    Some(Err(())) => {
+                    Some(Err(err)) => {
+                        if err.is_access_denied() {
+                            tracing::debug!("Driver health poll denied by authorization policy; keeping connection");
+                            continue;
+                        }
                         consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
                         if consecutive_rpc_errors >= 2 {
                             disconnect_uccd!("consecutive uccd RPC failures on health poll", true);
@@ -2003,6 +2306,12 @@ async fn main() {
                         })
                     }
                 };
+                if val.as_object().is_some_and(|m| m.is_empty()) {
+                    tracing::debug!(
+                        "Driver health poll returned empty object (Polkit denied or busy); skipping alert evaluation"
+                    );
+                    continue;
+                }
                 let (gen, action) = driver_alert.evaluate(&val);
                 match action {
                     DriverAlertAction::Notify(msg) => {
@@ -2052,7 +2361,7 @@ async fn main() {
                 if let Ok(args) = sig.args() {
                     let policy_raw = args.json;
                     let mut source_changed = false;
-                    if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+                    if let Some(policy_val) = parse_non_empty_json_object(&policy_raw) {
                         policy_dirty = false;
                         state.policy_mode = Some(parse_policy_mode_value(&policy_val));
                         if power_alert.on_policy_value(&policy_val) {
@@ -2075,20 +2384,14 @@ async fn main() {
                         }
                     } else {
                         state.policy_mode = None;
-                        policy_dirty = true;
-                        state_tick.reset();
-                        if state.policy_source != "ac" {
-                            state
-                                .invalidate_pending_refresh(
-                                    notif_proxy.as_ref(),
-                                    Some(&shutdown_rx),
-                                    true,
-                                )
-                                .await;
-                            state.policy_source.clear();
-                            state.policy_source.push_str("ac");
-                            source_changed = true;
-                        }
+                        mark_state_dirty!(policy_dirty);
+                        state
+                            .invalidate_pending_refresh(
+                                notif_proxy.as_ref(),
+                                Some(&shutdown_rx),
+                                true,
+                            )
+                            .await;
                     }
                     if source_changed {
                         state.schedule_refresh_check(&comp_tx);
@@ -2153,7 +2456,7 @@ async fn main() {
                     match res {
                         Ok(policy_raw) => {
                             any_ok = true;
-                            if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+                            if let Some(policy_val) = parse_non_empty_json_object(&policy_raw) {
                                 policy_dirty = false;
                                 state.policy_mode = Some(parse_policy_mode_value(&policy_val));
                                 if power_alert.on_policy_value(&policy_val) {
@@ -2175,9 +2478,20 @@ async fn main() {
                                     state.policy_source.push_str(new_source);
                                     state.schedule_refresh_check(&comp_tx);
                                 }
-                            } else {
-                                state.policy_mode = None;
-                                if state.policy_source != "ac" {
+                            }
+                        }
+                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
+                    }
+                }
+                if let Some(Some(res)) = profile_res {
+                    match res {
+                        Ok(prof_raw) => {
+                            any_ok = true;
+                            if parse_non_empty_json_object(&prof_raw).is_some() {
+                                profile_dirty = false;
+                                let new_hz = parse_requested_hz(&prof_raw);
+                                if new_hz != state.requested_hz {
+                                    state.requested_hz = new_hz;
                                     state
                                         .invalidate_pending_refresh(
                                             notif_proxy.as_ref(),
@@ -2185,58 +2499,35 @@ async fn main() {
                                             true,
                                         )
                                         .await;
-                                    state.policy_source.clear();
-                                    state.policy_source.push_str("ac");
-                                    state.schedule_refresh_check(&comp_tx);
                                 }
+                                state.schedule_refresh_check(&comp_tx);
                             }
                         }
-                        Err(()) => any_err = true,
-                    }
-                }
-                if let Some(Some(res)) = profile_res {
-                    match res {
-                        Ok(prof_raw) => {
-                            any_ok = true;
-                            profile_dirty = false;
-                            let new_hz = parse_requested_hz(&prof_raw);
-                            if new_hz != state.requested_hz {
-                                state.requested_hz = new_hz;
-                                state
-                                    .invalidate_pending_refresh(
-                                        notif_proxy.as_ref(),
-                                        Some(&shutdown_rx),
-                                        true,
-                                    )
-                                    .await;
-                            }
-                            state.schedule_refresh_check(&comp_tx);
-                        }
-                        Err(()) => any_err = true,
+                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
                     }
                 }
                 if let Some(Some(res)) = dev_res {
                     match res {
                         Ok(settings_raw) => {
                             any_ok = true;
-                            dev_settings_dirty = false;
-                            lid_handler.device_settings_changed(&settings_raw);
+                            if parse_non_empty_json_object(&settings_raw).is_some() {
+                                dev_settings_dirty = false;
+                                lid_handler.device_settings_changed(&settings_raw);
+                            }
                         }
-                        Err(()) => any_err = true,
+                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
                     }
                 }
                 if let Some(Some(res)) = lb_res {
                     match res {
                         Ok(lb_raw) => {
                             any_ok = true;
-                            if let Some(cfg) = LightbarNotifyConfig::from_json(&lb_raw) {
+                            if let Some(val) = parse_non_empty_json_object(&lb_raw) {
                                 lightbar_dirty = false;
-                                state.lightbar_notify = Some(cfg);
-                            } else {
-                                state.lightbar_notify = None;
+                                state.lightbar_notify = Some(LightbarNotifyConfig::from_value(&val));
                             }
                         }
-                        Err(()) => any_err = true,
+                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
                     }
                 }
 
@@ -2287,14 +2578,13 @@ async fn main() {
                 };
                 match run_rpc_or_shutdown(&shutdown_rx, proxy.get_active_profile_json()).await {
                     None => break,
-                    Some(Ok(prof_raw)) => {
+                    Some(Ok(prof_raw)) if parse_non_empty_json_object(&prof_raw).is_some() => {
                         profile_dirty = false;
                         state.requested_hz = parse_requested_hz(&prof_raw);
                         state.schedule_refresh_check(&comp_tx);
                     }
-                    Some(Err(())) => {
-                        profile_dirty = true;
-                        state_tick.reset();
+                    Some(Ok(_)) | Some(Err(_)) => {
+                        mark_state_dirty!(profile_dirty);
                     }
                 }
             }
@@ -2308,13 +2598,12 @@ async fn main() {
                 };
                 match run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_device_settings_json()).await {
                     None => break,
-                    Some(Ok(settings_raw)) => {
+                    Some(Ok(settings_raw)) if parse_non_empty_json_object(&settings_raw).is_some() => {
                         dev_settings_dirty = false;
                         lid_handler.device_settings_changed(&settings_raw);
                     }
-                    Some(Err(())) => {
-                        dev_settings_dirty = true;
-                        state_tick.reset();
+                    Some(Ok(_)) | Some(Err(_)) => {
+                        mark_state_dirty!(dev_settings_dirty);
                     }
                 }
             }
@@ -2324,13 +2613,12 @@ async fn main() {
                     continue;
                 };
                 if let Ok(args) = sig.args() {
-                    if let Some(cfg) = LightbarNotifyConfig::from_json(&args.json) {
-                        state.lightbar_notify = Some(cfg);
+                    if let Some(val) = parse_non_empty_json_object(&args.json) {
+                        state.lightbar_notify = Some(LightbarNotifyConfig::from_value(&val));
                         lightbar_dirty = false;
                     } else {
                         state.lightbar_notify = None;
-                        lightbar_dirty = true;
-                        state_tick.reset();
+                        mark_state_dirty!(lightbar_dirty);
                     }
                 }
             }
@@ -2360,6 +2648,7 @@ async fn main() {
                     if state.pending_refresh.as_ref().is_some_and(|(id, _)| *id == args.id) {
                         state.pending_refresh = None;
                     }
+                    driver_alert.on_notification_closed(args.id);
                 }
             }
             sig_opt = next_optional_status(&mut sleep_stream) => {
@@ -2388,11 +2677,20 @@ async fn main() {
                 match run_rpc_or_shutdown(&shutdown_rx, prop.get()).await {
                     None => break,
                     Some(Ok(closed)) => {
-                        login1_active = true;
-                        lid_seeded = true;
-                        state.schedule_lid_check(closed, &comp_tx);
+                        if !login1_active {
+                            login1_active = true;
+                            deactivate_upower!();
+                        }
+                        if !lid_seeded {
+                            let _ = lid_handler.on_lid_state_changed(closed, &[]);
+                            lid_seeded = true;
+                        } else {
+                            state.schedule_lid_check(closed, &comp_tx);
+                        }
                     }
-                    Some(Err(())) => {}
+                    Some(Err(err)) => {
+                        tracing::debug!(?err, "login1 LidClosed property stream read failed");
+                    }
                 }
             }
             prop_opt = next_optional_status(&mut upower_lid_stream) => {
@@ -2404,10 +2702,16 @@ async fn main() {
                     match run_rpc_or_shutdown(&shutdown_rx, prop.get()).await {
                         None => break,
                         Some(Ok(closed)) => {
-                            lid_seeded = true;
-                            state.schedule_lid_check(closed, &comp_tx);
+                            if !lid_seeded {
+                                let _ = lid_handler.on_lid_state_changed(closed, &[]);
+                                lid_seeded = true;
+                            } else {
+                                state.schedule_lid_check(closed, &comp_tx);
+                            }
                         }
-                        Some(Err(())) => {}
+                        Some(Err(err)) => {
+                            tracing::debug!(?err, "UPower LidIsClosed property stream read failed");
+                        }
                     }
                 }
             }
@@ -2463,14 +2767,16 @@ async fn main() {
                             let Some((_, ref proxy)) = uccd_conn else {
                                 continue;
                             };
-                            let cached_decision =
+                            let cached_ctx =
                                 match (state.lightbar_notify, state.policy_mode.as_deref()) {
-                                    (Some(cfg), Some(mode)) => Some(cfg.enabled_for_mode(mode)),
+                                    (Some(cfg), Some(mode)) => {
+                                        if !cfg.enabled_for_mode(mode) {
+                                            continue;
+                                        }
+                                        Some((cfg, mode.to_string()))
+                                    }
                                     _ => None,
                                 };
-                            if cached_decision == Some(false) {
-                                continue;
-                            }
                             if lightbar_task
                                 .as_ref()
                                 .is_some_and(|handle| !handle.is_finished())
@@ -2481,24 +2787,54 @@ async fn main() {
                                 continue;
                             }
                             let lightbar_proxy = proxy.clone();
+                            let lightbar_notif_proxy = notif_proxy.clone();
                             let lightbar_shutdown = shutdown_rx.clone();
-                            if cached_decision == Some(true) {
+                            if let Some((cfg, mode)) = cached_ctx {
                                 lightbar_task = Some(tokio::spawn(async move {
-                                    if matches!(
-                                        run_rpc_with_timeout_or_shutdown(
-                                            &lightbar_shutdown,
-                                            write_rpc_timeout_duration(),
-                                            lightbar_proxy.trigger_lightbar_animation(false),
-                                        )
-                                        .await,
-                                        Some(Err(()))
-                                    ) {
-                                        warn!("Failed or timed out triggering lightbar notification animation");
+                                    let inhibited = notifications_inhibited(
+                                        lightbar_notif_proxy.as_ref(),
+                                        Some(&lightbar_shutdown),
+                                    )
+                                    .await;
+                                    if !cfg.enabled_for_mode_with_dnd(&mode, inhibited) {
+                                        tracing::debug!(
+                                            "Skipping lightbar notification animation while desktop notifications are inhibited"
+                                        );
+                                        return;
+                                    }
+                                    match run_rpc_with_timeout_or_shutdown(
+                                        &lightbar_shutdown,
+                                        write_rpc_timeout_duration(),
+                                        lightbar_proxy.trigger_lightbar_notification(inhibited),
+                                    )
+                                    .await
+                                    {
+                                        Some(Err(ref err))
+                                            if err.is_unknown_method()
+                                                && (!inhibited
+                                                    || !cfg.front_enabled_for_mode(&mode)) =>
+                                        {
+                                            if matches!(
+                                                run_rpc_with_timeout_or_shutdown(
+                                                    &lightbar_shutdown,
+                                                    write_rpc_timeout_duration(),
+                                                    lightbar_proxy.trigger_lightbar_animation(false),
+                                                )
+                                                .await,
+                                                Some(Err(_))
+                                            ) {
+                                                warn!("Failed or timed out triggering legacy lightbar notification animation");
+                                            }
+                                        }
+                                        Some(Err(_)) => {
+                                            warn!("Failed or timed out triggering lightbar notification animation");
+                                        }
+                                        _ => {}
                                     }
                                 }));
                             } else {
                                 lightbar_task = Some(tokio::spawn(async move {
-                                    let (settings_res, policy_res) = tokio::join!(
+                                    let (settings_res, policy_res, inhibited) = tokio::join!(
                                         run_rpc_or_shutdown(
                                             &lightbar_shutdown,
                                             lightbar_proxy.get_lightbar_settings_json(),
@@ -2507,33 +2843,63 @@ async fn main() {
                                             &lightbar_shutdown,
                                             lightbar_proxy.get_power_policy_json(),
                                         ),
+                                        notifications_inhibited(
+                                            lightbar_notif_proxy.as_ref(),
+                                            Some(&lightbar_shutdown),
+                                        ),
                                     );
                                     let settings = match settings_res {
                                         None => return,
                                         Some(Ok(s)) => {
                                             serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
                                         }
-                                        Some(Err(())) => Value::Null,
+                                        Some(Err(_)) => Value::Null,
                                     };
                                     let policy = match policy_res {
                                         None => return,
                                         Some(Ok(s)) => {
                                             serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
                                         }
-                                        Some(Err(())) => Value::Null,
+                                        Some(Err(_)) => Value::Null,
                                     };
-                                    if lightbar_notify_enabled(&settings, &policy)
-                                        && matches!(
-                                            run_rpc_with_timeout_or_shutdown(
-                                                &lightbar_shutdown,
-                                                write_rpc_timeout_duration(),
-                                                lightbar_proxy.trigger_lightbar_animation(false),
-                                            )
-                                            .await,
-                                            Some(Err(()))
-                                        )
+                                    let cfg = LightbarNotifyConfig::from_value(&settings);
+                                    let mode = parse_policy_mode_value(&policy);
+                                    if !cfg.enabled_for_mode_with_dnd(&mode, inhibited) {
+                                        if inhibited {
+                                            tracing::debug!(
+                                                "Skipping lightbar notification animation while desktop notifications are inhibited"
+                                            );
+                                        }
+                                        return;
+                                    }
+                                    match run_rpc_with_timeout_or_shutdown(
+                                        &lightbar_shutdown,
+                                        write_rpc_timeout_duration(),
+                                        lightbar_proxy.trigger_lightbar_notification(inhibited),
+                                    )
+                                    .await
                                     {
-                                        warn!("Failed or timed out triggering lightbar notification animation");
+                                        Some(Err(ref err))
+                                            if err.is_unknown_method()
+                                                && (!inhibited
+                                                    || !cfg.front_enabled_for_mode(&mode)) =>
+                                        {
+                                            if matches!(
+                                                run_rpc_with_timeout_or_shutdown(
+                                                    &lightbar_shutdown,
+                                                    write_rpc_timeout_duration(),
+                                                    lightbar_proxy.trigger_lightbar_animation(false),
+                                                )
+                                                .await,
+                                                Some(Err(_))
+                                            ) {
+                                                warn!("Failed or timed out triggering legacy lightbar notification animation");
+                                            }
+                                        }
+                                        Some(Err(_)) => {
+                                            warn!("Failed or timed out triggering lightbar notification animation");
+                                        }
+                                        _ => {}
                                     }
                                 }));
                             }
@@ -2587,12 +2953,16 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_single_instance_lock_in, parse_env_bool_value, parse_write_rpc_timeout_duration,
+        acquire_single_instance_lock_in, lightbar_notify_enabled, parse_env_bool_value,
+        parse_non_empty_json_object, parse_policy_mode_value, parse_write_rpc_timeout_duration,
         resolve_uccd_dbus_target, use_session_bus_for_lid, ExponentialBackoff,
+        LightbarNotifyConfig, RpcCallError,
     };
+    use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     use ucc_dbus::DBUS_SERVICE;
+    use zbus::names::OwnedErrorName;
 
     #[test]
     fn single_instance_lock_uses_private_0700_dir_and_distinguishes_contention_vs_error() {
@@ -2717,5 +3087,392 @@ mod tests {
             parse_write_rpc_timeout_duration(Some("10")),
             Duration::from_millis(50)
         );
+    }
+
+    #[test]
+    fn lightbar_notify_config_respects_managed_silent_and_power_modes() {
+        let settings = json!({
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true },
+                "bat": { "enabled": false },
+                "type_c": { "enabled": true }
+            }
+        });
+        let cfg = LightbarNotifyConfig::from_value(&settings);
+        assert!(cfg.enabled_for_mode("ac"));
+        assert!(!cfg.enabled_for_mode("bat"));
+        assert!(cfg.enabled_for_mode("type_c"));
+        assert!(!cfg.enabled_for_mode("unknown"));
+        assert!(!cfg.enabled_for_mode(""));
+
+        let silent = json!({
+            "managed": true,
+            "silent_mode": true,
+            "power_settings": {
+                "ac": { "enabled": true },
+                "bat": { "enabled": true },
+                "type_c": { "enabled": true }
+            }
+        });
+        let silent_cfg = LightbarNotifyConfig::from_value(&silent);
+        assert!(!silent_cfg.enabled_for_mode("ac"));
+        assert!(!silent_cfg.enabled_for_mode("bat"));
+        assert!(!silent_cfg.enabled_for_mode("type_c"));
+
+        let unmanaged = json!({
+            "managed": false,
+            "silent_mode": false,
+            "power_settings": { "ac": { "enabled": true } }
+        });
+        assert!(!LightbarNotifyConfig::from_value(&unmanaged).enabled_for_mode("ac"));
+
+        assert_eq!(
+            LightbarNotifyConfig::from_value(&json!({})),
+            LightbarNotifyConfig::default()
+        );
+    }
+
+    #[test]
+    fn parse_policy_mode_value_falls_back_through_effective_and_real_power_source() {
+        assert_eq!(
+            parse_policy_mode_value(&json!({
+                "current_mode": "type_c",
+                "effective_source": "ac",
+                "real_power_source": "bat"
+            })),
+            "type_c"
+        );
+        assert_eq!(
+            parse_policy_mode_value(&json!({
+                "effective_source": "bat",
+                "real_power_source": "ac"
+            })),
+            "bat"
+        );
+        assert_eq!(
+            parse_policy_mode_value(&json!({
+                "current_mode": null,
+                "effective_source": "",
+                "real_power_source": "ac"
+            })),
+            "ac"
+        );
+        assert_eq!(parse_policy_mode_value(&json!({})), "");
+    }
+
+    #[test]
+    fn lightbar_notify_enabled_uses_policy_mode_fallback_and_config() {
+        let settings = json!({
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true },
+                "bat": { "enabled": false },
+                "type_c": { "enabled": true }
+            }
+        });
+        assert!(lightbar_notify_enabled(
+            &settings,
+            &json!({ "current_mode": "ac" })
+        ));
+        assert!(!lightbar_notify_enabled(
+            &settings,
+            &json!({ "current_mode": "bat" })
+        ));
+        assert!(lightbar_notify_enabled(
+            &settings,
+            &json!({ "effective_source": "type_c" })
+        ));
+        assert!(lightbar_notify_enabled(
+            &settings,
+            &json!({ "real_power_source": "ac" })
+        ));
+        assert!(!lightbar_notify_enabled(
+            &json!({
+                "managed": true,
+                "silent_mode": true,
+                "power_settings": { "ac": { "enabled": true } }
+            }),
+            &json!({ "current_mode": "ac" })
+        ));
+        assert!(!lightbar_notify_enabled(&settings, &json!({})));
+    }
+
+    #[test]
+    fn issue_75_lightbar_notify_config_routes_logo_only_front_only_and_both() {
+        let logo_only = json!({
+            "managed": false,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": false },
+                "bat": { "enabled": false },
+                "type_c": { "enabled": false }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "silent_mode": false
+            }
+        });
+        assert!(lightbar_notify_enabled(
+            &logo_only,
+            &json!({ "current_mode": "ac" })
+        ));
+        assert!(lightbar_notify_enabled(
+            &logo_only,
+            &json!({ "current_mode": "bat" })
+        ));
+        assert!(!lightbar_notify_enabled(&logo_only, &json!({})));
+
+        let logo_silent = json!({
+            "managed": false,
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "silent_mode": true
+            }
+        });
+        assert!(!lightbar_notify_enabled(
+            &logo_silent,
+            &json!({ "current_mode": "ac" })
+        ));
+
+        let both = json!({
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true },
+                "bat": { "enabled": false },
+                "type_c": { "enabled": false }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "silent_mode": false,
+                "power_settings": {
+                    "ac": { "enabled": false },
+                    "bat": { "enabled": true }
+                }
+            }
+        });
+        // On AC: front enabled even though logo ac override is false.
+        assert!(lightbar_notify_enabled(
+            &both,
+            &json!({ "current_mode": "ac" })
+        ));
+        // On BAT: logo enabled even though front bat is false.
+        assert!(lightbar_notify_enabled(
+            &both,
+            &json!({ "current_mode": "bat" })
+        ));
+    }
+
+    #[test]
+    fn parse_non_empty_json_object_accepts_only_non_empty_objects() {
+        assert_eq!(
+            parse_non_empty_json_object(r#"{"current_mode":"ac"}"#),
+            Some(json!({ "current_mode": "ac" }))
+        );
+        assert!(parse_non_empty_json_object("{}").is_none());
+        assert!(parse_non_empty_json_object("  { }  ").is_none());
+        assert!(parse_non_empty_json_object("").is_none());
+        assert!(parse_non_empty_json_object("{malformed").is_none());
+        assert!(parse_non_empty_json_object("[]").is_none());
+        assert!(parse_non_empty_json_object("null").is_none());
+        assert!(parse_non_empty_json_object("42").is_none());
+        assert!(parse_non_empty_json_object(r#""text""#).is_none());
+    }
+
+    #[test]
+    fn rpc_call_error_is_access_denied_classifies_dbus_polkit_and_fdo_errors() {
+        let dummy_msg = zbus::Message::method_call("/com/uniwill/uccd", "GetPowerPolicyJSON")
+            .unwrap()
+            .build(&())
+            .unwrap();
+
+        for name in [
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.PolicyKit1.Error.NotAuthorized",
+            "com.uniwill.uccd.Error.AccessDenied",
+        ] {
+            let err = RpcCallError::Call(zbus::Error::MethodError(
+                OwnedErrorName::try_from(name).unwrap(),
+                Some("denied".to_string()),
+                dummy_msg.clone(),
+            ));
+            assert!(err.is_access_denied(), "expected access denied for {name}");
+        }
+
+        let fdo_denied = RpcCallError::Call(zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::AccessDenied("Polkit denied".to_string()),
+        )));
+        assert!(fdo_denied.is_access_denied());
+
+        assert!(!RpcCallError::<zbus::Error>::Timeout.is_access_denied());
+        assert!(
+            !RpcCallError::Call(zbus::Error::Failure("transient".to_string())).is_access_denied()
+        );
+        let svc_unknown = RpcCallError::Call(zbus::Error::MethodError(
+            OwnedErrorName::try_from("org.freedesktop.DBus.Error.ServiceUnknown").unwrap(),
+            None,
+            dummy_msg,
+        ));
+        assert!(!svc_unknown.is_access_denied());
+        let fdo_failed = RpcCallError::Call(zbus::Error::FDO(Box::new(zbus::fdo::Error::Failed(
+            "generic".to_string(),
+        ))));
+        assert!(!fdo_failed.is_access_denied());
+    }
+
+    #[test]
+    fn issue78_dnd_allows_opted_out_lid_logo_even_when_front_lightbar_is_enabled() {
+        let both_opt_out = LightbarNotifyConfig::from_value(&json!({
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "silent_mode": false,
+                "respect_dnd": false
+            }
+        }));
+        assert!(both_opt_out.enabled_for_mode_with_dnd("ac", false));
+        assert!(
+            both_opt_out.enabled_for_mode_with_dnd("ac", true),
+            "#78: DND must still forward notification when lid_logo.respect_dnd=false even if front lightbar is enabled"
+        );
+
+        let both_respect_dnd = LightbarNotifyConfig::from_value(&json!({
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "silent_mode": false,
+                "respect_dnd": true
+            }
+        }));
+        assert!(both_respect_dnd.enabled_for_mode_with_dnd("ac", false));
+        assert!(
+            !both_respect_dnd.enabled_for_mode_with_dnd("ac", true),
+            "#78: DND must suppress both zones when lid_logo.respect_dnd=true"
+        );
+    }
+
+    #[test]
+    fn untrusted_xdg_runtime_dir_falls_back_to_private_lock_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let shared_xdg = base.path().join("shared_xdg");
+        std::fs::create_dir(&shared_xdg).unwrap();
+        std::fs::set_permissions(&shared_xdg, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let fallback_root = base.path().join("fallback");
+        std::fs::create_dir(&fallback_root).unwrap();
+
+        let lock = acquire_single_instance_lock_in(Some(&shared_xdg), &fallback_root)
+            .expect("must fall back cleanly on world-writable XDG_RUNTIME_DIR");
+        assert!(lock.is_some());
+        assert!(
+            !shared_xdg.join("ucc-session-agent.lock").exists(),
+            "must not create lock file inside world-writable XDG_RUNTIME_DIR"
+        );
+        let euid = unsafe { nix::libc::geteuid() };
+        assert!(
+            fallback_root
+                .join(format!("ucc-session-agent-{euid}"))
+                .join("ucc-session-agent.lock")
+                .exists(),
+            "lock file must be created in verified private per-UID fallback dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_02_empty_apply_candidates_invalidates_pending_refresh_without_notifying() {
+        use crate::{RefreshAdvisor, RefreshBackend, SessionState};
+
+        let drm_dir = tempfile::tempdir().unwrap();
+        let cfg = json!({
+            "outputs": [{
+                "name": "eDP-1",
+                "connected": true,
+                "enabled": true,
+                "currentModeId": "1",
+                "modes": [
+                    { "id": "1", "size": { "width": 2560, "height": 1600 }, "refreshRate": 165.0 },
+                    { "id": "2", "size": { "width": 2560, "height": 1600 }, "refreshRate": 60.0 }
+                ]
+            }]
+        });
+
+        let expected_plan = RefreshAdvisor::plan(&cfg, "bat", drm_dir.path(), 60)
+            .expect("config must produce a refresh plan");
+        assert!(
+            RefreshAdvisor::apply_command_candidates(RefreshBackend::Unsupported, &expected_plan)
+                .is_empty(),
+            "Unsupported backend must produce no apply command candidates"
+        );
+
+        let mut state = SessionState {
+            backend: RefreshBackend::Unsupported,
+            drm_root: drm_dir.path().to_path_buf(),
+            policy_source: "bat".to_string(),
+            policy_mode: Some("bat".to_string()),
+            lightbar_notify: None,
+            requested_hz: 60,
+            pending_refresh: Some((42, expected_plan.clone())),
+            last_notified_refresh: Some((
+                expected_plan.output.clone(),
+                expected_plan.target_mode.clone(),
+            )),
+            refresh_task: None,
+            refresh_gen: 0,
+            refresh_queued: false,
+            lid_task: None,
+            lid_gen: 0,
+            lid_cmd_task: None,
+        };
+
+        state
+            .apply_compositor_config_for_refresh(Some(cfg), None, None)
+            .await;
+
+        assert!(
+            state.pending_refresh.is_none(),
+            "pending_refresh must be invalidated when no apply candidates exist"
+        );
+        assert!(
+            state.last_notified_refresh.is_none(),
+            "last_notified_refresh must be cleared when no apply candidates exist"
+        );
+    }
+
+    #[test]
+    fn env_timeouts_and_health_poll_are_clamped_to_upper_bounds() {
+        assert_eq!(
+            crate::parse_rpc_timeout_duration(Some(&u64::MAX.to_string())),
+            Duration::from_millis(crate::MAX_RPC_TIMEOUT_MS)
+        );
+        assert_eq!(
+            crate::parse_rpc_timeout_duration(Some("1")),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            parse_write_rpc_timeout_duration(Some(&u64::MAX.to_string())),
+            Duration::from_millis(crate::MAX_RPC_TIMEOUT_MS)
+        );
+        assert_eq!(
+            crate::parse_health_poll_ms(Some(&u64::MAX.to_string())),
+            crate::MAX_HEALTH_POLL_MS
+        );
+        assert_eq!(crate::parse_health_poll_ms(Some("10")), 10_000);
     }
 }

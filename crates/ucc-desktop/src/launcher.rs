@@ -16,8 +16,16 @@ fn is_executable_file(path: &Path) -> bool {
 fn find_binary_named(env_var: &str, name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os(env_var) {
         let p = PathBuf::from(explicit);
-        if is_executable_file(&p) {
-            return Some(p);
+        if !p.as_os_str().is_empty() {
+            if !p.is_absolute() {
+                tracing::warn!(
+                    env_var,
+                    path = %p.display(),
+                    "Ignoring non-absolute explicit binary override path"
+                );
+                return None;
+            }
+            return is_executable_file(&p).then_some(p);
         }
     }
 
@@ -102,6 +110,7 @@ fn spawn_gui_binary_tokio(
     handle: &tokio::runtime::Handle,
     bin: &Path,
     activation_token: Option<&str>,
+    preview: bool,
 ) -> std::io::Result<()> {
     let _guard = handle.enter();
     let mut cmd = TokioCommand::new(bin);
@@ -111,6 +120,9 @@ fn spawn_gui_binary_tokio(
         .stderr(Stdio::null())
         .process_group(0)
         .env_remove("DESKTOP_STARTUP_ID");
+    if preview {
+        cmd.env("UCC_READ_ONLY_PREVIEW", "1");
+    }
     if let Some(token) = activation_token.filter(|t| !t.trim().is_empty()) {
         cmd.env("XDG_ACTIVATION_TOKEN", token);
     } else {
@@ -127,7 +139,7 @@ fn spawn_gui_binary_tokio(
 
 fn spawn_gui_binary(bin: &Path, activation_token: Option<&str>) -> std::io::Result<()> {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        return spawn_gui_binary_tokio(&handle, bin, activation_token);
+        return spawn_gui_binary_tokio(&handle, bin, activation_token, false);
     }
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("--show")
@@ -247,7 +259,7 @@ pub async fn activate_or_launch_gui(
                 "Preview ucc-gui instance not running and no preview binary available",
             )
         })?;
-        spawn_gui_binary_tokio(&handle, &bin, activation_token)
+        spawn_gui_binary_tokio(&handle, &bin, activation_token, true)
     } else {
         let bin = find_gui_binary().ok_or_else(|| {
             std::io::Error::new(
@@ -255,7 +267,7 @@ pub async fn activate_or_launch_gui(
                 "ucc-gui executable not found in UCC_GUI_BIN, sibling directory, or PATH",
             )
         })?;
-        spawn_gui_binary_tokio(&handle, &bin, activation_token)
+        spawn_gui_binary_tokio(&handle, &bin, activation_token, false)
     }
 }
 
@@ -269,7 +281,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::ENV_LOCK;
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct TempDirGuard {
@@ -434,6 +446,25 @@ mod tests {
         assert!(not_found.is_none());
     }
 
+    #[test]
+    fn find_binary_named_rejects_relative_explicit_env_override() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let tmp = TempDirGuard::new("ucc-env-abs");
+        let abs_bin = tmp.path().join("ucc-test-env-bin");
+        std::fs::write(&abs_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&abs_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _path = EnvGuard::set("PATH", "");
+        let _rel_override = EnvGuard::set("UCC_TEST_ENV_BIN", "./ucc-test-env-bin");
+        assert!(find_binary_named("UCC_TEST_ENV_BIN", "ucc-test-env-bin", &[]).is_none());
+
+        let _abs_override = EnvGuard::set("UCC_TEST_ENV_BIN", &abs_bin);
+        assert_eq!(
+            find_binary_named("UCC_TEST_ENV_BIN", "ucc-test-env-bin", &[]),
+            Some(abs_bin)
+        );
+    }
+
     #[tokio::test]
     async fn preview_activation_never_falls_back_to_production_gui() {
         let _lock = ENV_LOCK.lock().await;
@@ -483,7 +514,7 @@ mod tests {
         let _tok_guard = EnvGuard::set("XDG_ACTIVATION_TOKEN", "stale-parent-tok");
 
         let handle = tokio::runtime::Handle::current();
-        spawn_gui_binary_tokio(&handle, &fake_bin, Some("tok-123")).unwrap();
+        spawn_gui_binary_tokio(&handle, &fake_bin, Some("tok-123"), false).unwrap();
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while !marker.exists() && tokio::time::Instant::now() < deadline {
@@ -512,7 +543,7 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&marker);
-        spawn_gui_binary_tokio(&handle, &fake_bin, None).unwrap();
+        spawn_gui_binary_tokio(&handle, &fake_bin, None, false).unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while !marker.exists() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -597,5 +628,12 @@ mod tests {
             .expect_err("non-ServiceUnknown D-Bus error must return Err instead of spawning");
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn explicit_nonexistent_gui_bin_fails_closed_without_system_fallback() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let _bin_guard = EnvGuard::set("UCC_GUI_BIN", "/nonexistent/ucc-gui-test-override");
+        assert_eq!(find_gui_binary(), None);
     }
 }

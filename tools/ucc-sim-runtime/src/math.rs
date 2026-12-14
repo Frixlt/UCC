@@ -27,23 +27,88 @@ pub fn canonicalize_f64(x: f64) -> f64 {
     }
 }
 
-/// Serde serializer helper that canonicalizes an `f64` (`-0.0 -> +0.0`) before encoding.
+/// Serde serializer helper that canonicalizes an `f64` (`-0.0 -> +0.0`) and encodes
+/// non-finite values (`NaN`, `+Inf`, `-Inf`) as distinct canonical strings so JSON
+/// round-tripping and SHA-256 snapshot digests never collide or fail.
 pub fn serialize_canonical_f64<S>(x: &f64, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
-    serializer.serialize_f64(canonicalize_f64(*x))
+    let v = canonicalize_f64(*x);
+    if v.is_nan() {
+        serializer.serialize_str("NaN")
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            serializer.serialize_str("Infinity")
+        } else {
+            serializer.serialize_str("-Infinity")
+        }
+    } else {
+        serializer.serialize_f64(v)
+    }
 }
 
-/// Serde serializer helper that canonicalizes finite `Option<f64>` and encodes non-finite as `null`.
+/// Paired serde deserializer for [`serialize_canonical_f64`].
+pub fn deserialize_canonical_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CanonicalF64Visitor;
+    impl<'de> serde::de::Visitor<'de> for CanonicalF64Visitor {
+        type Value = f64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a finite f64 or canonical string NaN/Infinity/-Infinity")
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<f64, E> {
+            Ok(canonicalize_f64(v))
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<f64, E> {
+            Ok(canonicalize_f64(v as f64))
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<f64, E> {
+            Ok(canonicalize_f64(v as f64))
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<f64, E> {
+            match v {
+                "NaN" => Ok(canonicalize_f64(f64::NAN)),
+                "Infinity" => Ok(f64::INFINITY),
+                "-Infinity" => Ok(f64::NEG_INFINITY),
+                _ => Err(E::custom(format!("unexpected non-finite f64 token: {v}"))),
+            }
+        }
+    }
+    deserializer.deserialize_any(CanonicalF64Visitor)
+}
+
+/// Transparent wrapper providing canonical `f64` serde (`-0.0 -> +0.0`, `NaN`/`Infinity`/`-Infinity`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CanonicalF64(
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
+    pub f64,
+);
+
+/// Serde serializer helper that canonicalizes `Option<f64>` without collapsing `Some(NaN/±Inf)` into `null`.
 pub fn serialize_canonical_opt_f64<S>(x: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
     match x {
-        Some(v) if v.is_finite() => serializer.serialize_some(&canonicalize_f64(*v)),
-        _ => serializer.serialize_none(),
+        Some(v) => serializer.serialize_some(&CanonicalF64(*v)),
+        None => serializer.serialize_none(),
     }
+}
+
+/// Paired serde deserializer for [`serialize_canonical_opt_f64`].
+pub fn deserialize_canonical_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<CanonicalF64>::deserialize(deserializer)?;
+    Ok(opt.map(|c| c.0))
 }
 
 /// Exact multiplication by `2^k` using IEEE-754 exponent bit construction.
@@ -176,9 +241,24 @@ pub fn det_pow(base: f64, exp: f64) -> f64 {
         return if exp > 0.0 { 0.0 } else { f64::INFINITY };
     }
     if base < 0.0 {
-        // Only integer exponents are real-valued for negative bases.
+        if exp.is_infinite() {
+            if base == -1.0 {
+                return 1.0;
+            }
+            let gt_one = base.abs() > 1.0;
+            return if gt_one == exp.is_sign_positive() {
+                f64::INFINITY
+            } else {
+                0.0
+            };
+        }
+        // Only integer exponents are real-valued for finite negative bases;
+        // for -Inf base with non-integer finite exponent, IEEE-754 defines +Inf (exp>0) or 0.0 (exp<0).
         let truncated = exp.trunc();
-        if (exp - truncated).abs() > 0.0 || !exp.is_finite() {
+        if (exp - truncated).abs() > 0.0 {
+            if base == f64::NEG_INFINITY {
+                return if exp > 0.0 { f64::INFINITY } else { 0.0 };
+            }
             return canonicalize_f64(f64::NAN);
         }
         let mag = det_exp(exp * det_ln(-base));
@@ -353,18 +433,18 @@ impl Sha256Hasher {
     pub fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
 
+        let avail = 64 - self.buf_len;
+        if data.len() < avail {
+            self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+            self.buf_len += data.len();
+            return;
+        }
+
         if self.buf_len > 0 {
-            let need = 64 - self.buf_len;
-            if data.len() < need {
-                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
-                self.buf_len += data.len();
-                return;
-            }
-            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
-            let block = self.buf;
-            sha256_compress(&mut self.state, &block);
+            self.buf[self.buf_len..64].copy_from_slice(&data[..avail]);
+            sha256_compress(&mut self.state, &self.buf);
             self.buf_len = 0;
-            data = &data[need..];
+            data = &data[avail..];
         }
 
         let (chunks, rem) = data.as_chunks::<64>();
@@ -385,15 +465,13 @@ impl Sha256Hasher {
 
         if self.buf_len > 56 {
             self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            sha256_compress(&mut self.state, &block);
+            sha256_compress(&mut self.state, &self.buf);
             self.buf.fill(0);
         } else {
             self.buf[self.buf_len..56].fill(0);
         }
         self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
-        let final_block = self.buf;
-        sha256_compress(&mut self.state, &final_block);
+        sha256_compress(&mut self.state, &self.buf);
 
         let mut out = [0u8; 32];
         for (i, word) in self.state.iter().enumerate() {
@@ -404,9 +482,16 @@ impl Sha256Hasher {
 }
 
 impl io::Write for Sha256Hasher {
+    #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.update(buf);
         Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.update(buf);
+        Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -443,6 +528,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Serializable deterministic SplitMix64 PRNG keyed by `(seed, stream_label)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DetRng {
     pub state: u64,
     pub calls: u64,

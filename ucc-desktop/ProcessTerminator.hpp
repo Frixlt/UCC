@@ -20,6 +20,7 @@ private:
   struct Target {int fd=-1;qint64 pid=0;QString name;bool done=false,killed=false;std::unique_ptr<QSocketNotifier> notifier;};
   void exited(Target *target);
   void finishIfReady();
+  void clearTargets();
   void finish();
   SessionReader m_reader;
   QTimer m_escalation,m_deadline;

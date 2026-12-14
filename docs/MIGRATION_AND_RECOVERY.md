@@ -2,7 +2,7 @@
 
 [Сборка и упаковка](BUILDING.md) · [Проверки и тестирование](TESTING.md)
 
-Документ описывает подготовку резервных копий перед обновлением, переход с `frixit-control-center` / C++ UCC и TUXEDO Control Center (TCC) на `ucc-rusted` (`v1.0.0-rc1`, ветка `hardening/v1.0-ga`, коммит `d21f5fa`), механизмы атомарной записи и восстановления повреждённой конфигурации, аварийный сброс оборудования и полный откат к прежнему пакету.
+Документ описывает подготовку резервных копий перед обновлением, переход с `frixit-control-center` / C++ UCC и TUXEDO Control Center (TCC) на `ucc-rusted` (`v1.2.0`), механизмы атомарной записи и восстановления повреждённой конфигурации, аварийный сброс оборудования и полный откат к прежнему пакету.
 
 ## 1. Предмиграционный чек-лист резервного копирования
 
@@ -113,7 +113,7 @@ cargo xtask import-offline \
 - разбор `UccSettings::from_json` и доменную валидацию каждого профиля (`profiles`);
 - валидность секций `powerDevices` (`PowerDeviceController::validate`) и `lightbar` (`LightbarSettings::normalize_json`);
 - соответствие `keyboardBacklightStates` и `customKeyboardProfiles.*.json.states` аппаратным возможностям (`zones` в `1..=1024`, `maxBrightness > 0`, опциональный массив уникальных неотрицательных `ledIds` длины `zones`, каналы RGB `0..=255`);
-- диапазоны кривых вентиляторов `tableCPU`, `tableGPU`, `tablePump`, `tableWaterCoolerFan` (`temp` в `0..=150`, `speed` в `0..=100`);
+- диапазоны и монотонность (`temp > prev_temp`, `speed >= prev_speed`) кривых вентиляторов и помпы `tableCPU`, `tableGPU`, `tableWaterCoolerFan` (`temp` в `-20..=150`, `speed` в `0..=100`) и `tablePump` (`temp` в `-20..=150`, `speed` в `0..=3`);
 - ссылки `selectedKeyboardProfile` на существующие ключи `customKeyboardProfiles` (кроме встроенных `__*`);
 - наличие и корректность всех трёх записей `stateMap`: `power_ac`, `power_type_c`, `power_bat`.
 
@@ -279,7 +279,9 @@ cat /proc/acpi/wakeup
 ```bash
 # 1. Остановить службы и пользовательские клиенты
 sudo systemctl stop uccd-sleep.service uccd.service
-pkill -x ucc-gui ucc-desktop-tray ucc-session-agent 2>/dev/null || true
+systemctl --user stop ucc-desktop-tray.service ucc-session-agent.service 2>/dev/null || true
+pkill -x ucc-gui 2>/dev/null || true
+pkill -f '/usr/bin/(ucc-desktop-tray|ucc-session-agent)' 2>/dev/null || true
 
 # 2. Вернуть вентиляторы в авто-режим и очистить снимок сна
 sudo /usr/lib/ucc/ucc-hardware --fan-auto || true

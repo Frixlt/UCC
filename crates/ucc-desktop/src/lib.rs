@@ -5,6 +5,9 @@ pub mod pidfd;
 pub mod telemetry;
 pub mod tray;
 
+#[cfg(test)]
+pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub use launcher::{
     activate_gui_dbus, activate_gui_dbus_on, activate_or_launch_gui, find_gui_binary, launch_gui,
     GUI_DBUS_INTERFACE, GUI_DBUS_PATH, GUI_DBUS_PREVIEW_PATH, GUI_DBUS_PREVIEW_SERVICE,

@@ -17,22 +17,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::math::{canonicalize_f64, det_exp, serialize_canonical_f64};
+use crate::math::canonicalize_f64;
 use crate::solver::{BackwardEulerSolver, SolverError};
 
-/// Reserved `ResourceKey::Custom` slot used to embed `AdversarialPlantEnvelope`
-/// inside `WorldSnapshot::hardware_state.resources` for bit-exact `C09` checkpoint/restore.
+/// Legacy schema v1 reserved `ResourceKey::Custom` slot formerly used to embed
+/// `AdversarialPlantEnvelope` inside `WorldSnapshot::hardware_state.resources` (rejected in v2).
 pub const PLANT_SNAPSHOT_RESOURCE_KEY: &str = "__plant_envelope_state";
-
-fn serialize_canonical_opt_f64<S>(v: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match v {
-        Some(x) => serializer.serialize_some(&canonicalize_f64(*x)),
-        None => serializer.serialize_none(),
-    }
-}
 
 fn serialize_canonical_opt_f64_pair<S>(
     v: &Option<(f64, f64)>,
@@ -42,9 +32,22 @@ where
     S: serde::Serializer,
 {
     match v {
-        Some((a, b)) => serializer.serialize_some(&(canonicalize_f64(*a), canonicalize_f64(*b))),
+        Some((a, b)) => serializer
+            .serialize_some(&(crate::math::CanonicalF64(*a), crate::math::CanonicalF64(*b))),
         None => serializer.serialize_none(),
     }
+}
+
+fn deserialize_canonical_opt_f64_pair<'de, D>(
+    deserializer: D,
+) -> Result<Option<(f64, f64)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<(crate::math::CanonicalF64, crate::math::CanonicalF64)>::deserialize(
+        deserializer,
+    )?;
+    Ok(opt.map(|(a, b)| (a.0, b.0)))
 }
 
 /// Thermal node identifier for critical margin reporting.
@@ -57,24 +60,37 @@ pub enum ThermalNode {
 
 /// Parametric adversarial environment / hardware degradation profiles (`G-PLANT`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum AdversarialProfile {
     /// Nominal cooling and ambient environment.
     Nominal,
     /// Elevated ambient intake temperature (e.g., 40–45 °C worst-case room/chassis).
     WorstCaseAmbient {
-        #[serde(serialize_with = "serialize_canonical_f64")]
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
         ambient_temp_c: f64,
     },
     /// Dust-clogged heatsink fins increasing sink-to-ambient thermal resistance by `resistance_multiplier` (> 1.0).
     DustCloggedHeatsink {
-        #[serde(serialize_with = "serialize_canonical_f64")]
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
         resistance_multiplier: f64,
     },
     /// Sudden simultaneous CPU + dGPU power step load.
     SuddenLoadStep {
-        #[serde(serialize_with = "serialize_canonical_f64")]
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
         cpu_power_w: f64,
-        #[serde(serialize_with = "serialize_canonical_f64")]
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
         gpu_power_w: f64,
     },
     /// Fan physically stuck at 0% duty regardless of commanded PWM.
@@ -129,11 +145,29 @@ pub enum ActuatorChange {
     /// Commanded liquid-cooler pump duty percentage (`0..=100`).
     PumpDutyPct(u8),
     /// Instantaneous CPU package power dissipation in Watts.
-    CpuPowerW(#[serde(serialize_with = "serialize_canonical_f64")] f64),
+    CpuPowerW(
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
+        f64,
+    ),
     /// Instantaneous dGPU package power dissipation in Watts.
-    GpuPowerW(#[serde(serialize_with = "serialize_canonical_f64")] f64),
+    GpuPowerW(
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
+        f64,
+    ),
     /// Ambient intake temperature in °C.
-    AmbientTempC(#[serde(serialize_with = "serialize_canonical_f64")] f64),
+    AmbientTempC(
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
+        f64,
+    ),
     /// Activate an adversarial profile at this timestamp.
     ApplyProfile(AdversarialProfile),
     /// Clear all adversarial overrides back to nominal plant parameters.
@@ -157,6 +191,7 @@ impl ActuatorChange {
 /// Timestamped actuator event emitted by an EC/controller step for multi-rate
 /// integration splitting (`C08` / `ADR-15b`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimestampedActuatorEvent {
     pub boot_ns: u64,
     pub change: ActuatorChange,
@@ -164,30 +199,55 @@ pub struct TimestampedActuatorEvent {
 
 /// Physical RC parameters of the coupled two-node (CPU + dGPU) + shared heatsink plant.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThermalPlantParams {
     /// CPU die thermal capacitance (J/K).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub c_cpu_j_per_k: f64,
     /// dGPU die thermal capacitance (J/K).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub c_gpu_j_per_k: f64,
     /// Shared heatpipe/heatsink thermal capacitance (J/K).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub c_sink_j_per_k: f64,
     /// CPU die to shared heatsink thermal resistance (K/W).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub r_cpu_to_sink_k_per_w: f64,
     /// dGPU die to shared heatsink thermal resistance (K/W).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub r_gpu_to_sink_k_per_w: f64,
     /// Base heatsink-to-ambient thermal resistance at 0% fan/pump (K/W).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub r_sink_to_amb_base_k_per_w: f64,
     /// Maximum convective conductance multiplier from air fans at 100% duty.
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub fan_cooling_gain: f64,
     /// Additional convective conductance multiplier from active liquid-cooler pump at 100% duty.
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub pump_cooling_gain: f64,
 }
 
@@ -223,7 +283,7 @@ impl ThermalPlantParams {
         }
     }
 
-    fn validate(&self) -> Result<(), SolverError> {
+    pub(crate) fn validate(&self) -> Result<(), SolverError> {
         let positive_fields = [
             ("c_cpu_j_per_k", self.c_cpu_j_per_k),
             ("c_gpu_j_per_k", self.c_gpu_j_per_k),
@@ -261,16 +321,32 @@ impl ThermalPlantParams {
 
 /// Output summary of a single or multi-rate thermal plant advancement.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlantStepOutput {
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub cpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub gpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub heatsink_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub peak_cpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub peak_gpu_temp_c: f64,
     pub substeps_executed: u64,
 }
@@ -278,16 +354,32 @@ pub struct PlantStepOutput {
 /// Evaluation of the Contract `C03` safety margin inequality:
 /// `T_deadman + latency_to_safe + uncertainty < thermal_margin`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThermalMarginReport {
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub deadman_timeout_s: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub latency_to_safe_s: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub uncertainty_s: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub required_budget_s: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub thermal_margin_s: f64,
     pub critical_node: Option<ThermalNode>,
     pub satisfied: bool,
@@ -295,30 +387,60 @@ pub struct ThermalMarginReport {
 
 /// Coupled 2-node (CPU + dGPU) + shared heatsink adversarial thermal plant envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdversarialPlantEnvelope {
     pub params: ThermalPlantParams,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub cpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub gpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub heatsink_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub ambient_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub cpu_power_w: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub gpu_power_w: f64,
     pub fan_duty_pct: u8,
     pub pump_duty_pct: u8,
     pub fan_stuck_zero: bool,
     pub pump_failed: bool,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub dust_resistance_multiplier: f64,
     pub active_profiles: BTreeMap<String, AdversarialProfile>,
-    #[serde(default, serialize_with = "serialize_canonical_opt_f64")]
+    #[serde(
+        default,
+        serialize_with = "crate::math::serialize_canonical_opt_f64",
+        deserialize_with = "crate::math::deserialize_canonical_opt_f64"
+    )]
     pub nominal_ambient_temp_c: Option<f64>,
-    #[serde(default, serialize_with = "serialize_canonical_opt_f64_pair")]
+    #[serde(
+        default,
+        serialize_with = "serialize_canonical_opt_f64_pair",
+        deserialize_with = "deserialize_canonical_opt_f64_pair"
+    )]
     pub nominal_power_w: Option<(f64, f64)>,
     pub last_boot_ns: u64,
     pub total_substeps: u64,
@@ -457,14 +579,34 @@ impl AdversarialPlantEnvelope {
             }
             ActuatorChange::CpuPowerW(w) => {
                 self.cpu_power_w = w;
-                if let Some((ref mut nom_cpu, _)) = self.nominal_power_w {
+                if let Some((ref mut nom_cpu, nom_gpu)) = self.nominal_power_w {
                     *nom_cpu = w;
+                    if self.gpu_power_w.to_bits() == nom_gpu.to_bits() {
+                        self.nominal_power_w = None;
+                        self.active_profiles.remove("sudden_load_step");
+                    } else if let Some(AdversarialProfile::SuddenLoadStep { cpu_power_w, .. }) =
+                        self.active_profiles.get_mut("sudden_load_step")
+                    {
+                        *cpu_power_w = w;
+                    }
+                } else {
+                    self.active_profiles.remove("sudden_load_step");
                 }
             }
             ActuatorChange::GpuPowerW(w) => {
                 self.gpu_power_w = w;
-                if let Some((_, ref mut nom_gpu)) = self.nominal_power_w {
+                if let Some((nom_cpu, ref mut nom_gpu)) = self.nominal_power_w {
                     *nom_gpu = w;
+                    if self.cpu_power_w.to_bits() == nom_cpu.to_bits() {
+                        self.nominal_power_w = None;
+                        self.active_profiles.remove("sudden_load_step");
+                    } else if let Some(AdversarialProfile::SuddenLoadStep { gpu_power_w, .. }) =
+                        self.active_profiles.get_mut("sudden_load_step")
+                    {
+                        *gpu_power_w = w;
+                    }
+                } else {
+                    self.active_profiles.remove("sudden_load_step");
                 }
             }
             ActuatorChange::AmbientTempC(t) => {
@@ -514,10 +656,10 @@ impl AdversarialPlantEnvelope {
                 residual: None,
             });
         }
-        let fan_frac = f64::from(self.effective_fan_duty_pct()) / 100.0;
-        let pump_frac = f64::from(self.effective_pump_duty_pct()) / 100.0;
-        let fan_boost = self.params.fan_cooling_gain * (1.0 - det_exp(-2.0 * fan_frac));
-        let pump_boost = self.params.pump_cooling_gain * (1.0 - det_exp(-2.0 * pump_frac));
+        let fan_exp = crate::solver::fan_cooling_exp(self.effective_fan_duty_pct());
+        let pump_exp = crate::solver::fan_cooling_exp(self.effective_pump_duty_pct());
+        let fan_boost = self.params.fan_cooling_gain * (1.0 - fan_exp);
+        let pump_boost = self.params.pump_cooling_gain * (1.0 - pump_exp);
         let total_boost = 1.0 + fan_boost + pump_boost;
         let r_eff = (self.params.r_sink_to_amb_base_k_per_w * self.dust_resistance_multiplier)
             / total_boost;
@@ -533,6 +675,14 @@ impl AdversarialPlantEnvelope {
 
     /// Fail-closed validation of solver parameters, plant temperatures/powers, and sink resistance.
     pub fn validate_state(&self, solver: &BackwardEulerSolver) -> Result<(), SolverError> {
+        let _ = self.validate_state_and_sink_resistance(solver)?;
+        Ok(())
+    }
+
+    fn validate_state_and_sink_resistance(
+        &self,
+        solver: &BackwardEulerSolver,
+    ) -> Result<f64, SolverError> {
         if !solver.abs_tol.is_finite()
             || solver.abs_tol <= 0.0
             || !solver.rel_tol.is_finite()
@@ -615,55 +765,39 @@ impl AdversarialPlantEnvelope {
                 _ => {}
             }
         }
-        let _ = self.effective_sink_resistance()?;
-        Ok(())
+        self.effective_sink_resistance()
     }
 
-    /// Advances the coupled 3-node thermal network (CPU, dGPU, shared heatsink) by `dt_s`
-    /// using an implicit Backward Euler step verified against `solver` tolerances.
-    pub fn step_dt(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn step_3node_precomputed(
+        p: ThermalPlantParams,
+        cpu_power_w: f64,
+        gpu_power_w: f64,
+        ambient_temp_c: f64,
+        g_cs: f64,
+        g_gs: f64,
+        g_sa: f64,
+        cpu_temp_c: f64,
+        gpu_temp_c: f64,
+        heatsink_temp_c: f64,
         solver: &BackwardEulerSolver,
         dt_s: f64,
-    ) -> Result<PlantStepOutput, SolverError> {
-        if !dt_s.is_finite() || dt_s <= 0.0 {
-            return Err(SolverError::SolverNonConvergence {
-                reason: format!("non-finite or non-positive dt_s={dt_s}"),
-                iter: 0,
-                residual: None,
-            });
-        }
-        self.validate_state(solver)?;
-
-        let r_sink_amb = self.effective_sink_resistance()?;
-        let p = self.params;
-
-        // Conductances (W/K)
-        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
-        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
-        let g_sa = 1.0 / r_sink_amb;
-
+    ) -> Result<(f64, f64, f64), SolverError> {
         // Implicit Backward Euler for:
         //   T_c' = (P_c - g_cs * (T_c - T_s)) / C_c
         //   T_g' = (P_g - g_gs * (T_g - T_s)) / C_g
         //   T_s' = (g_cs * (T_c - T_s) + g_gs * (T_g - T_s) - g_sa * (T_s - T_a)) / C_s
-        //
-        // Rearranging yields a 3x3 strictly diagonally dominant linear system:
-        //   a_cc * T_c - a_cs * T_s = b_c
-        //   a_gg * T_g - a_gs * T_s = b_g
-        //   -a_sc * T_c - a_sg * T_g + a_ss * T_s = b_s
         let a_cc = 1.0 + dt_s * (g_cs / p.c_cpu_j_per_k);
         let a_cs = dt_s * (g_cs / p.c_cpu_j_per_k);
-        let b_c = self.cpu_temp_c + dt_s * (self.cpu_power_w / p.c_cpu_j_per_k);
+        let b_c = cpu_temp_c + dt_s * (cpu_power_w / p.c_cpu_j_per_k);
 
         let a_gg = 1.0 + dt_s * (g_gs / p.c_gpu_j_per_k);
         let a_gs = dt_s * (g_gs / p.c_gpu_j_per_k);
-        let b_g = self.gpu_temp_c + dt_s * (self.gpu_power_w / p.c_gpu_j_per_k);
+        let b_g = gpu_temp_c + dt_s * (gpu_power_w / p.c_gpu_j_per_k);
 
         let a_sc = dt_s * (g_cs / p.c_sink_j_per_k);
         let a_sg = dt_s * (g_gs / p.c_sink_j_per_k);
-        let a_ss = 1.0 + dt_s * ((g_cs + g_gs + g_sa) / p.c_sink_j_per_k);
-        let b_s = self.heatsink_temp_c + dt_s * (g_sa * self.ambient_temp_c / p.c_sink_j_per_k);
+        let b_s = heatsink_temp_c + dt_s * (g_sa * ambient_temp_c / p.c_sink_j_per_k);
 
         if !a_cc.is_finite() || a_cc.abs() < 1e-18 || !a_gg.is_finite() || a_gg.abs() < 1e-18 {
             return Err(SolverError::SolverNonConvergence {
@@ -673,9 +807,9 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        // Exact Schur-complement elimination of T_c and T_g into T_s (no pivoting ambiguity,
-        // bit-exact across x86_64/aarch64 without FMA).
-        let schur_s = a_ss - a_sc * (a_cs / a_cc) - a_sg * (a_gs / a_gg);
+        // Subtraction-free Schur complement (using a_cc - a_cs == 1.0 and a_gg - a_gs == 1.0)
+        // to eliminate catastrophic cancellation on stiff die-to-sink couplings.
+        let schur_s = 1.0 + dt_s * (g_sa / p.c_sink_j_per_k) + (a_sc / a_cc) + (a_sg / a_gg);
         if !schur_s.is_finite() || schur_s.abs() < 1e-18 {
             return Err(SolverError::SolverNonConvergence {
                 reason: "singular heatsink Schur complement".to_owned(),
@@ -701,33 +835,40 @@ impl AdversarialPlantEnvelope {
                 });
             }
 
-            let fc = (self.cpu_power_w - g_cs * (t_c - t_s)) / p.c_cpu_j_per_k;
-            let fg = (self.gpu_power_w - g_gs * (t_g - t_s)) / p.c_gpu_j_per_k;
-            let fs = (g_cs * (t_c - t_s) + g_gs * (t_g - t_s) - g_sa * (t_s - self.ambient_temp_c))
+            let fc = (cpu_power_w - g_cs * (t_c - t_s)) / p.c_cpu_j_per_k;
+            let fg = (gpu_power_w - g_gs * (t_g - t_s)) / p.c_gpu_j_per_k;
+            let fs = (g_cs * (t_c - t_s) + g_gs * (t_g - t_s) - g_sa * (t_s - ambient_temp_c))
                 / p.c_sink_j_per_k;
 
-            let rc = t_c - self.cpu_temp_c - dt_s * fc;
-            let rg = t_g - self.gpu_temp_c - dt_s * fg;
-            let rs = t_s - self.heatsink_temp_c - dt_s * fs;
+            let rc = t_c - cpu_temp_c - dt_s * fc;
+            let rg = t_g - gpu_temp_c - dt_s * fg;
+            let rs = t_s - heatsink_temp_c - dt_s * fs;
 
-            let max_res = rc.abs().max(rg.abs()).max(rs.abs());
-            if !max_res.is_finite() {
+            if !rc.is_finite() || !rg.is_finite() || !rs.is_finite() {
                 return Err(SolverError::SolverNonConvergence {
                     reason: "non-finite Backward Euler residual".to_owned(),
                     iter,
                     residual: None,
                 });
             }
+            let max_res = rc.abs().max(rg.abs()).max(rs.abs());
             last_res = max_res;
 
             let scale = t_c
                 .abs()
                 .max(t_g.abs())
                 .max(t_s.abs())
-                .max(self.cpu_temp_c.abs())
-                .max(self.gpu_temp_c.abs())
-                .max(self.heatsink_temp_c.abs());
+                .max(cpu_temp_c.abs())
+                .max(gpu_temp_c.abs())
+                .max(heatsink_temp_c.abs());
             let tol = solver.abs_tol + solver.rel_tol * scale;
+            if !tol.is_finite() {
+                return Err(SolverError::SolverNonConvergence {
+                    reason: "non-finite thermal tolerance overflow".to_owned(),
+                    iter,
+                    residual: max_res.is_finite().then_some(max_res),
+                });
+            }
             if max_res <= tol {
                 converged = true;
                 break;
@@ -759,19 +900,72 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        self.cpu_temp_c = canonicalize_f64(t_c);
-        self.gpu_temp_c = canonicalize_f64(t_g);
-        self.heatsink_temp_c = canonicalize_f64(t_s);
+        Ok((
+            canonicalize_f64(t_c),
+            canonicalize_f64(t_g),
+            canonicalize_f64(t_s),
+        ))
+    }
+
+    /// Advances the coupled 3-node thermal network (CPU, dGPU, shared heatsink) by `dt_s`
+    /// using an implicit Backward Euler step verified against `solver` tolerances.
+    fn step_dt_validated(
+        &mut self,
+        solver: &BackwardEulerSolver,
+        dt_s: f64,
+        r_sink_amb: f64,
+    ) -> Result<PlantStepOutput, SolverError> {
+        let p = self.params;
+        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
+        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
+        let g_sa = 1.0 / r_sink_amb;
+
+        let (t_c, t_g, t_s) = Self::step_3node_precomputed(
+            p,
+            self.cpu_power_w,
+            self.gpu_power_w,
+            self.ambient_temp_c,
+            g_cs,
+            g_gs,
+            g_sa,
+            self.cpu_temp_c,
+            self.gpu_temp_c,
+            self.heatsink_temp_c,
+            solver,
+            dt_s,
+        )?;
+
+        let prev_cpu = canonicalize_f64(self.cpu_temp_c);
+        let prev_gpu = canonicalize_f64(self.gpu_temp_c);
+        self.cpu_temp_c = t_c;
+        self.gpu_temp_c = t_g;
+        self.heatsink_temp_c = t_s;
         self.total_substeps = self.total_substeps.saturating_add(1);
 
         Ok(PlantStepOutput {
             cpu_temp_c: self.cpu_temp_c,
             gpu_temp_c: self.gpu_temp_c,
             heatsink_temp_c: self.heatsink_temp_c,
-            peak_cpu_temp_c: self.cpu_temp_c,
-            peak_gpu_temp_c: self.gpu_temp_c,
+            peak_cpu_temp_c: prev_cpu.max(self.cpu_temp_c),
+            peak_gpu_temp_c: prev_gpu.max(self.gpu_temp_c),
             substeps_executed: 1,
         })
+    }
+
+    pub fn step_dt(
+        &mut self,
+        solver: &BackwardEulerSolver,
+        dt_s: f64,
+    ) -> Result<PlantStepOutput, SolverError> {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return Err(SolverError::SolverNonConvergence {
+                reason: format!("non-finite or non-positive dt_s={dt_s}"),
+                iter: 0,
+                residual: None,
+            });
+        }
+        let r_sink_amb = self.validate_state_and_sink_resistance(solver)?;
+        self.step_dt_validated(solver, dt_s, r_sink_amb)
     }
 
     /// Multi-rate integration splitting over `[start_boot_ns, end_boot_ns]` by
@@ -807,10 +1001,37 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        // Group events in canonical BootClock order (BTreeMap preserves timestamp order and
-        // Vec preserves insertion order for same-timestamp events).
-        let mut grouped: BTreeMap<u64, Vec<&ActuatorChange>> = BTreeMap::new();
-        for ev in events {
+        if events.is_empty() {
+            let mut peak_cpu = canonicalize_f64(self.cpu_temp_c);
+            let mut peak_gpu = canonicalize_f64(self.gpu_temp_c);
+            let substeps_executed = if end_boot_ns > start_boot_ns {
+                let dt_s = ((end_boot_ns - start_boot_ns) as f64) * 1e-9;
+                let out = self.step_dt(solver, dt_s)?;
+                if out.cpu_temp_c > peak_cpu {
+                    peak_cpu = out.cpu_temp_c;
+                }
+                if out.gpu_temp_c > peak_gpu {
+                    peak_gpu = out.gpu_temp_c;
+                }
+                out.substeps_executed
+            } else {
+                self.validate_state(solver)?;
+                0
+            };
+            self.last_boot_ns = end_boot_ns;
+            return Ok(PlantStepOutput {
+                cpu_temp_c: canonicalize_f64(self.cpu_temp_c),
+                gpu_temp_c: canonicalize_f64(self.gpu_temp_c),
+                heatsink_temp_c: canonicalize_f64(self.heatsink_temp_c),
+                peak_cpu_temp_c: canonicalize_f64(peak_cpu),
+                peak_gpu_temp_c: canonicalize_f64(peak_gpu),
+                substeps_executed,
+            });
+        }
+
+        let mut is_sorted = true;
+        let mut prev_ns = start_boot_ns;
+        for (idx, ev) in events.iter().enumerate() {
             if ev.boot_ns < start_boot_ns || ev.boot_ns > end_boot_ns {
                 return Err(SolverError::SolverNonConvergence {
                     reason: format!(
@@ -821,38 +1042,62 @@ impl AdversarialPlantEnvelope {
                     residual: None,
                 });
             }
-            grouped.entry(ev.boot_ns).or_default().push(&ev.change);
+            if idx > 0 && ev.boot_ns < prev_ns {
+                is_sorted = false;
+            }
+            prev_ns = ev.boot_ns;
         }
 
         let mut next = self.clone();
-        next.validate_state(solver)?;
+        let mut r_sink_amb = next.validate_state_and_sink_resistance(solver)?;
 
         let mut cursor = start_boot_ns;
         let mut substeps_executed = 0u64;
         let mut peak_cpu = canonicalize_f64(next.cpu_temp_c);
         let mut peak_gpu = canonicalize_f64(next.gpu_temp_c);
 
-        for (ev_ns, changes) in grouped {
-            if ev_ns > cursor {
-                let dt_s = ((ev_ns - cursor) as f64) * 1e-9;
-                let out = next.step_dt(solver, dt_s)?;
-                substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
-                if out.cpu_temp_c > peak_cpu {
-                    peak_cpu = out.cpu_temp_c;
+        if is_sorted {
+            for ev in events {
+                if ev.boot_ns > cursor {
+                    let dt_s = ((ev.boot_ns - cursor) as f64) * 1e-9;
+                    let out = next.step_dt_validated(solver, dt_s, r_sink_amb)?;
+                    substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
+                    if out.cpu_temp_c > peak_cpu {
+                        peak_cpu = out.cpu_temp_c;
+                    }
+                    if out.gpu_temp_c > peak_gpu {
+                        peak_gpu = out.gpu_temp_c;
+                    }
+                    cursor = ev.boot_ns;
                 }
-                if out.gpu_temp_c > peak_gpu {
-                    peak_gpu = out.gpu_temp_c;
-                }
-                cursor = ev_ns;
+                next.apply_change(&ev.change);
+                r_sink_amb = next.validate_state_and_sink_resistance(solver)?;
             }
-            for ch in changes {
-                next.apply_change(ch);
+        } else {
+            let mut order: Vec<usize> = (0..events.len()).collect();
+            order.sort_by_key(|&i| events[i].boot_ns);
+            for idx in order {
+                let ev = &events[idx];
+                if ev.boot_ns > cursor {
+                    let dt_s = ((ev.boot_ns - cursor) as f64) * 1e-9;
+                    let out = next.step_dt_validated(solver, dt_s, r_sink_amb)?;
+                    substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
+                    if out.cpu_temp_c > peak_cpu {
+                        peak_cpu = out.cpu_temp_c;
+                    }
+                    if out.gpu_temp_c > peak_gpu {
+                        peak_gpu = out.gpu_temp_c;
+                    }
+                    cursor = ev.boot_ns;
+                }
+                next.apply_change(&ev.change);
+                r_sink_amb = next.validate_state_and_sink_resistance(solver)?;
             }
         }
 
         if end_boot_ns > cursor {
             let dt_s = ((end_boot_ns - cursor) as f64) * 1e-9;
-            let out = next.step_dt(solver, dt_s)?;
+            let out = next.step_dt_validated(solver, dt_s, r_sink_amb)?;
             substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
             if out.cpu_temp_c > peak_cpu {
                 peak_cpu = out.cpu_temp_c;
@@ -861,8 +1106,6 @@ impl AdversarialPlantEnvelope {
                 peak_gpu = out.gpu_temp_c;
             }
         }
-
-        next.validate_state(solver)?;
         next.last_boot_ns = end_boot_ns;
         *self = next;
 
@@ -874,6 +1117,69 @@ impl AdversarialPlantEnvelope {
             peak_gpu_temp_c: canonicalize_f64(peak_gpu),
             substeps_executed,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_rk4_3node_precomputed(
+        p: ThermalPlantParams,
+        cpu_power_w: f64,
+        gpu_power_w: f64,
+        ambient_temp_c: f64,
+        g_cs: f64,
+        g_gs: f64,
+        g_sa: f64,
+        cpu_temp_c: f64,
+        gpu_temp_c: f64,
+        heatsink_temp_c: f64,
+        dt_s: f64,
+    ) -> Result<(f64, f64, f64), SolverError> {
+        let inv_cc = 1.0 / p.c_cpu_j_per_k;
+        let inv_cg = 1.0 / p.c_gpu_j_per_k;
+        let inv_cs = 1.0 / p.c_sink_j_per_k;
+        let deriv = |tc: f64, tg: f64, ts: f64| -> (f64, f64, f64) {
+            let q_cs = g_cs * (tc - ts);
+            let q_gs = g_gs * (tg - ts);
+            let q_sa = g_sa * (ts - ambient_temp_c);
+            (
+                (cpu_power_w - q_cs) * inv_cc,
+                (gpu_power_w - q_gs) * inv_cg,
+                (q_cs + q_gs - q_sa) * inv_cs,
+            )
+        };
+
+        let k1 = deriv(cpu_temp_c, gpu_temp_c, heatsink_temp_c);
+        let half_dt = 0.5 * dt_s;
+        let k2 = deriv(
+            cpu_temp_c + half_dt * k1.0,
+            gpu_temp_c + half_dt * k1.1,
+            heatsink_temp_c + half_dt * k1.2,
+        );
+        let k3 = deriv(
+            cpu_temp_c + half_dt * k2.0,
+            gpu_temp_c + half_dt * k2.1,
+            heatsink_temp_c + half_dt * k2.2,
+        );
+        let k4 = deriv(
+            cpu_temp_c + dt_s * k3.0,
+            gpu_temp_c + dt_s * k3.1,
+            heatsink_temp_c + dt_s * k3.2,
+        );
+        let scale = dt_s / 6.0;
+        let t_c = cpu_temp_c + scale * (k1.0 + 2.0 * k2.0 + 2.0 * k3.0 + k4.0);
+        let t_g = gpu_temp_c + scale * (k1.1 + 2.0 * k2.1 + 2.0 * k3.1 + k4.1);
+        let t_s = heatsink_temp_c + scale * (k1.2 + 2.0 * k2.2 + 2.0 * k3.2 + k4.2);
+        if !t_c.is_finite() || !t_g.is_finite() || !t_s.is_finite() {
+            return Err(SolverError::SolverNonConvergence {
+                reason: "non-finite RK4 thermal margin state".to_owned(),
+                iter: 0,
+                residual: None,
+            });
+        }
+        Ok((
+            canonicalize_f64(t_c),
+            canonicalize_f64(t_g),
+            canonicalize_f64(t_s),
+        ))
     }
 
     /// Computes `thermal_margin` (seconds until either CPU reaches `critical_cpu_c` or
@@ -912,7 +1218,7 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        self.validate_state(solver)?;
+        let r_sink_amb = self.validate_state_and_sink_resistance(solver)?;
 
         let required_budget_s =
             canonicalize_f64(deadman_timeout_s + latency_to_safe_s + uncertainty_s);
@@ -947,9 +1253,23 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        let min_tau = (self.params.r_cpu_to_sink_k_per_w * self.params.c_cpu_j_per_k)
-            .min(self.params.r_gpu_to_sink_k_per_w * self.params.c_gpu_j_per_k);
-        let eff_step_s = step_s.min((0.1 * min_tau).max(1e-3));
+        let p = self.params;
+        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
+        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
+        let g_sa = 1.0 / r_sink_amb;
+        let min_tau = (p.r_cpu_to_sink_k_per_w * p.c_cpu_j_per_k)
+            .min(p.r_gpu_to_sink_k_per_w * p.c_gpu_j_per_k)
+            .min(p.c_sink_j_per_k / (g_cs + g_gs + g_sa));
+        if !min_tau.is_finite() || min_tau <= 0.0 {
+            return Err(SolverError::SolverNonConvergence {
+                reason: format!(
+                    "non-positive or non-finite thermal time constant (min_tau={min_tau})"
+                ),
+                iter: 0,
+                residual: None,
+            });
+        }
+        let eff_step_s = step_s.min(0.05 * min_tau);
         let needed_steps = (max_horizon_s / eff_step_s).ceil();
         if !needed_steps.is_finite() || needed_steps > 1_000_000.0 {
             return Err(SolverError::SolverNonConvergence {
@@ -962,44 +1282,286 @@ impl AdversarialPlantEnvelope {
         }
         let max_steps = needed_steps as u64;
 
-        let mut probe = self.clone();
+        // Exact infinity-norm ||A||_inf of the 3-node Metzler thermal Jacobian.
+        let a_inf = (2.0 * g_cs / p.c_cpu_j_per_k)
+            .max(2.0 * g_gs / p.c_gpu_j_per_k)
+            .max((2.0 * g_cs + 2.0 * g_gs + g_sa) / p.c_sink_j_per_k);
+        if !a_inf.is_finite() || a_inf <= 0.0 {
+            return Err(SolverError::SolverNonConvergence {
+                reason: format!("non-positive or non-finite thermal Jacobian norm (a_inf={a_inf})"),
+                iter: 0,
+                residual: None,
+            });
+        }
+
+        // Rigorous 1-step RK4 local truncation + floating-point rounding error bound (R5-P1-1):
+        // For linear autonomous T' = A T + b with h * ||A||_inf <= 0.1 < 6,
+        // ||e^{hA} - sum_{k=0}^4 (hA)^k/k!|| * ||T(0)-T_eq|| <= (h*||A||_inf)^4 * h * ||T'(0)||_inf / 100.
+        let local_rk4_err = |c0: f64, g0: f64, s0: f64, h: f64| -> Result<f64, SolverError> {
+            let d1_c = (self.cpu_power_w - g_cs * (c0 - s0)) / p.c_cpu_j_per_k;
+            let d1_g = (self.gpu_power_w - g_gs * (g0 - s0)) / p.c_gpu_j_per_k;
+            let d1_s = (g_cs * (c0 - s0) + g_gs * (g0 - s0) - g_sa * (s0 - self.ambient_temp_c))
+                / p.c_sink_j_per_k;
+            let d1_inf = d1_c.abs().max(d1_g.abs()).max(d1_s.abs());
+            let q = h * a_inf;
+            let scale = 1.0_f64
+                .max(c0.abs())
+                .max(g0.abs())
+                .max(s0.abs())
+                .max(self.ambient_temp_c.abs())
+                .max(h * d1_inf);
+            let err = (q * q * q * q) * h * d1_inf / 60.0 + 1e-11 * scale;
+            if !err.is_finite() {
+                return Err(SolverError::SolverNonConvergence {
+                    reason: "non-finite RK4 local error bound".to_owned(),
+                    iter: 0,
+                    residual: None,
+                });
+            }
+            Ok(err)
+        };
+
+        // Rigorous continuous-interval upper bound over [0, h] accounting for BOTH endpoint
+        // global error bounds (err0, err1) and Peano curvature ||T''_exact(0)||_inf <= ||T''_hat(0)||_inf + ||A||_inf^2 * err0.
+        let interval_upper = |c0: f64,
+                              g0: f64,
+                              s0: f64,
+                              err0: f64,
+                              c1: f64,
+                              g1: f64,
+                              err1: f64,
+                              h: f64|
+         -> Result<(f64, f64), SolverError> {
+            let d1_c = (self.cpu_power_w - g_cs * (c0 - s0)) / p.c_cpu_j_per_k;
+            let d1_g = (self.gpu_power_w - g_gs * (g0 - s0)) / p.c_gpu_j_per_k;
+            let d1_s = (g_cs * (c0 - s0) + g_gs * (g0 - s0) - g_sa * (s0 - self.ambient_temp_c))
+                / p.c_sink_j_per_k;
+
+            let d2_c = -g_cs * (d1_c - d1_s) / p.c_cpu_j_per_k;
+            let d2_g = -g_gs * (d1_g - d1_s) / p.c_gpu_j_per_k;
+            let d2_s =
+                (g_cs * (d1_c - d1_s) + g_gs * (d1_g - d1_s) - g_sa * d1_s) / p.c_sink_j_per_k;
+            let d2_inf = d2_c.abs().max(d2_g.abs()).max(d2_s.abs()) + a_inf * a_inf * err0;
+
+            let peano_pad = 0.125 * h * h * d2_inf;
+            let cu = (c0 + err0).max(c1 + err1) + peano_pad;
+            let gu = (g0 + err0).max(g1 + err1) + peano_pad;
+            if !cu.is_finite() || !gu.is_finite() {
+                return Err(SolverError::SolverNonConvergence {
+                    reason: "non-finite thermal interval upper bound".to_owned(),
+                    iter: 0,
+                    residual: None,
+                });
+            }
+            Ok((cu, gu))
+        };
+
+        let mut probe_cpu = self.cpu_temp_c;
+        let mut probe_gpu = self.gpu_temp_c;
+        let mut probe_sink = self.heatsink_temp_c;
+        let mut global_err_c = 0.0_f64;
         let mut elapsed_s = 0.0_f64;
         let mut critical_node = None;
+        let mut total_subdiv_nodes: usize = 0;
+        const MAX_TOTAL_SUBDIV_NODES: usize = 32_768;
+
+        struct SubInterval {
+            t0: f64,
+            h: f64,
+            c0: f64,
+            g0: f64,
+            s0: f64,
+            err0: f64,
+            c1: f64,
+            g1: f64,
+            err1: f64,
+            depth: u8,
+        }
+        let mut stack: Vec<SubInterval> = Vec::new();
 
         for step_idx in 0..max_steps {
-            let prev_cpu = probe.cpu_temp_c;
-            let prev_gpu = probe.gpu_temp_c;
+            let prev_cpu = probe_cpu;
+            let prev_gpu = probe_gpu;
+            let prev_sink = probe_sink;
+            let prev_err = global_err_c;
             let next_elapsed = (((step_idx + 1) as f64) * eff_step_s).min(max_horizon_s);
             let dt = next_elapsed - elapsed_s;
             if dt <= 0.0 {
                 break;
             }
-            let out = probe.step_dt(solver, dt)?;
+            let (next_cpu, next_gpu, next_sink) = Self::step_rk4_3node_precomputed(
+                p,
+                self.cpu_power_w,
+                self.gpu_power_w,
+                self.ambient_temp_c,
+                g_cs,
+                g_gs,
+                g_sa,
+                probe_cpu,
+                probe_gpu,
+                probe_sink,
+                dt,
+            )?;
+            let step_err = local_rk4_err(prev_cpu, prev_gpu, prev_sink, dt)?;
+            let next_err = prev_err + step_err;
 
-            let cpu_hit = out.cpu_temp_c >= critical_cpu_c;
-            let gpu_hit = out.gpu_temp_c >= critical_gpu_c;
-            if cpu_hit || gpu_hit {
-                let cpu_frac = if cpu_hit && out.cpu_temp_c > prev_cpu {
-                    ((critical_cpu_c - prev_cpu) / (out.cpu_temp_c - prev_cpu)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let gpu_frac = if gpu_hit && out.gpu_temp_c > prev_gpu {
-                    ((critical_gpu_c - prev_gpu) / (out.gpu_temp_c - prev_gpu)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let (frac, node) = match (cpu_hit, gpu_hit) {
-                    (true, true) if cpu_frac <= gpu_frac => (cpu_frac, ThermalNode::Cpu),
-                    (true, true) => (gpu_frac, ThermalNode::Gpu),
-                    (true, false) => (cpu_frac, ThermalNode::Cpu),
-                    (false, true) => (gpu_frac, ThermalNode::Gpu),
-                    (false, false) => unreachable!(),
-                };
-                elapsed_s = canonicalize_f64(elapsed_s + dt * frac);
-                critical_node = Some(node);
-                break;
+            let (step_cpu_upper, step_gpu_upper) = interval_upper(
+                prev_cpu, prev_gpu, prev_sink, prev_err, next_cpu, next_gpu, next_err, dt,
+            )?;
+
+            if step_cpu_upper >= critical_cpu_c || step_gpu_upper >= critical_gpu_c {
+                // Iterative left-first branch-and-bound over [0, dt] with recomputed right
+                // endpoints and tracked global error bounds (R5-P1-1, R5-P1-2).
+                const MAX_SUBDIV_DEPTH: u8 = 28;
+                const MIN_SUBDIV_DT_S: f64 = 1e-7;
+
+                stack.clear();
+                if stack.capacity() == 0 {
+                    stack.reserve(32);
+                }
+                stack.push(SubInterval {
+                    t0: 0.0,
+                    h: dt,
+                    c0: prev_cpu,
+                    g0: prev_gpu,
+                    s0: prev_sink,
+                    err0: prev_err,
+                    c1: next_cpu,
+                    g1: next_gpu,
+                    err1: next_err,
+                    depth: 0,
+                });
+
+                let mut found: Option<(f64, ThermalNode)> = None;
+
+                while let Some(seg) = stack.pop() {
+                    total_subdiv_nodes += 1;
+                    let c0_hit = seg.c0 + seg.err0 >= critical_cpu_c;
+                    let g0_hit = seg.g0 + seg.err0 >= critical_gpu_c;
+                    if c0_hit || g0_hit {
+                        let node = if c0_hit {
+                            ThermalNode::Cpu
+                        } else {
+                            ThermalNode::Gpu
+                        };
+                        found = Some((seg.t0, node));
+                        break;
+                    }
+
+                    let (cu, gu) = interval_upper(
+                        seg.c0, seg.g0, seg.s0, seg.err0, seg.c1, seg.g1, seg.err1, seg.h,
+                    )?;
+                    let cpu_may_hit = cu >= critical_cpu_c;
+                    let gpu_may_hit = gu >= critical_gpu_c;
+                    if !cpu_may_hit && !gpu_may_hit {
+                        continue;
+                    }
+
+                    if seg.h <= MIN_SUBDIV_DT_S
+                        || seg.depth >= MAX_SUBDIV_DEPTH
+                        || total_subdiv_nodes >= MAX_TOTAL_SUBDIV_NODES
+                    {
+                        // Fail closed at the left endpoint of the unresolved straddling interval.
+                        let node = match (cpu_may_hit, gpu_may_hit) {
+                            (false, true) => ThermalNode::Gpu,
+                            (true, false) => ThermalNode::Cpu,
+                            (true, true) => {
+                                let cpu_excess = cu - critical_cpu_c;
+                                let gpu_excess = gu - critical_gpu_c;
+                                if gpu_excess > cpu_excess {
+                                    ThermalNode::Gpu
+                                } else {
+                                    ThermalNode::Cpu
+                                }
+                            }
+                            (false, false) => unreachable!(),
+                        };
+                        found = Some((seg.t0, node));
+                        break;
+                    }
+
+                    let half = 0.5 * seg.h;
+                    let right_h = seg.h - half;
+                    let (mc, mg, ms) = Self::step_rk4_3node_precomputed(
+                        p,
+                        self.cpu_power_w,
+                        self.gpu_power_w,
+                        self.ambient_temp_c,
+                        g_cs,
+                        g_gs,
+                        g_sa,
+                        seg.c0,
+                        seg.g0,
+                        seg.s0,
+                        half,
+                    )?;
+                    let err_mid = seg.err0 + local_rk4_err(seg.c0, seg.g0, seg.s0, half)?;
+                    // Recompute right endpoint from midpoint at halved step so its error bound
+                    // shrinks rigorously instead of inheriting coarse outer-step error (R5-P1-2).
+                    let (rc, rg, _rs) = Self::step_rk4_3node_precomputed(
+                        p,
+                        self.cpu_power_w,
+                        self.gpu_power_w,
+                        self.ambient_temp_c,
+                        g_cs,
+                        g_gs,
+                        g_sa,
+                        mc,
+                        mg,
+                        ms,
+                        right_h,
+                    )?;
+                    let err_right = err_mid + local_rk4_err(mc, mg, ms, right_h)?;
+
+                    // Push right half first so left half is popped and explored first.
+                    stack.push(SubInterval {
+                        t0: seg.t0 + half,
+                        h: right_h,
+                        c0: mc,
+                        g0: mg,
+                        s0: ms,
+                        err0: err_mid,
+                        c1: rc,
+                        g1: rg,
+                        err1: err_right,
+                        depth: seg.depth + 1,
+                    });
+                    stack.push(SubInterval {
+                        t0: seg.t0,
+                        h: half,
+                        c0: seg.c0,
+                        g0: seg.g0,
+                        s0: seg.s0,
+                        err0: seg.err0,
+                        c1: mc,
+                        g1: mg,
+                        err1: err_mid,
+                        depth: seg.depth + 1,
+                    });
+                }
+
+                if let Some((local_t_lo, hit_node)) = found {
+                    // Because `interval_upper` already includes the accumulated global RK4 error
+                    // bound `err0`/`err1` and curvature pad, `elapsed_s + local_t_lo` is a
+                    // rigorous lower bound on the true earliest crossing time even at flat peaks.
+                    let t_lo = elapsed_s + local_t_lo;
+                    if !t_lo.is_finite() {
+                        return Err(SolverError::SolverNonConvergence {
+                            reason: "non-finite thermal margin elapsed_s".to_owned(),
+                            iter: 0,
+                            residual: None,
+                        });
+                    }
+                    elapsed_s = canonicalize_f64((t_lo - 1e-6_f64.max(t_lo * 1e-12)).max(0.0));
+                    critical_node = Some(hit_node);
+                    break;
+                }
             }
+
+            probe_cpu = next_cpu;
+            probe_gpu = next_gpu;
+            probe_sink = next_sink;
+            global_err_c = next_err;
 
             elapsed_s = canonicalize_f64(next_elapsed);
             if elapsed_s >= max_horizon_s {
@@ -1270,5 +1832,370 @@ mod tests {
 
         plant.dust_resistance_multiplier = 0.5;
         assert!(plant.effective_sink_resistance().is_err());
+    }
+
+    #[test]
+    fn f47_thermal_margin_is_strictly_conservative_vs_fine_rk4_reference() {
+        let solver = BackwardEulerSolver::default();
+        let mut plant = AdversarialPlantEnvelope {
+            cpu_temp_c: 78.0,
+            gpu_temp_c: 72.0,
+            heatsink_temp_c: 65.0,
+            ..Default::default()
+        };
+        plant.apply_profile(AdversarialProfile::WorstCaseAmbient {
+            ambient_temp_c: 42.0,
+        });
+        plant.apply_profile(AdversarialProfile::FanStuckZero);
+        plant.apply_profile(AdversarialProfile::SuddenLoadStep {
+            cpu_power_w: 145.0,
+            gpu_power_w: 150.0,
+        });
+
+        let critical_cpu_c = 105.0;
+        let critical_gpu_c = 95.0;
+
+        // Compute fine-grid independent RK4 reference crossing time with dt = 1e-4 s.
+        let p = plant.params;
+        let r_sa = plant.effective_sink_resistance().unwrap();
+        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
+        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
+        let g_sa = 1.0 / r_sa;
+        let dt_ref = 1e-4_f64;
+        let mut tc = plant.cpu_temp_c;
+        let mut tg = plant.gpu_temp_c;
+        let mut ts = plant.heatsink_temp_c;
+        let mut t_ref = 0.0_f64;
+        let mut ref_crossing_s = None;
+        for step in 0..600_000u64 {
+            let (ntc, ntg, nts) = AdversarialPlantEnvelope::step_rk4_3node_precomputed(
+                p,
+                plant.cpu_power_w,
+                plant.gpu_power_w,
+                plant.ambient_temp_c,
+                g_cs,
+                g_gs,
+                g_sa,
+                tc,
+                tg,
+                ts,
+                dt_ref,
+            )
+            .unwrap();
+            let next_t = ((step + 1) as f64) * dt_ref;
+            let cpu_hit = ntc >= critical_cpu_c;
+            let gpu_hit = ntg >= critical_gpu_c;
+            if cpu_hit || gpu_hit {
+                let cpu_frac = if cpu_hit && ntc > tc {
+                    ((critical_cpu_c - tc) / (ntc - tc)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let gpu_frac = if gpu_hit && ntg > tg {
+                    ((critical_gpu_c - tg) / (ntg - tg)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let frac = match (cpu_hit, gpu_hit) {
+                    (true, true) => cpu_frac.min(gpu_frac),
+                    (true, false) => cpu_frac,
+                    (false, true) => gpu_frac,
+                    (false, false) => unreachable!(),
+                };
+                ref_crossing_s = Some(t_ref + frac * dt_ref);
+                break;
+            }
+            tc = ntc;
+            tg = ntg;
+            ts = nts;
+            t_ref = next_t;
+        }
+        let reference_rk4_crossing_time_s =
+            ref_crossing_s.expect("reference RK4 must cross critical threshold");
+
+        for step_s in [0.25_f64, 0.1_f64, 0.05_f64] {
+            let reported = plant
+                .evaluate_thermal_margin(
+                    &solver,
+                    15.0,
+                    1.5,
+                    2.0,
+                    critical_cpu_c,
+                    critical_gpu_c,
+                    step_s,
+                    60.0,
+                )
+                .unwrap();
+            assert!(reported.critical_node.is_some());
+            assert!(
+                reported.thermal_margin_s <= reference_rk4_crossing_time_s,
+                "step_s={step_s}: reported margin ({}) exceeded fine RK4 reference ({reference_rk4_crossing_time_s})",
+                reported.thermal_margin_s
+            );
+            assert!(
+                reference_rk4_crossing_time_s - reported.thermal_margin_s < 1e-3,
+                "step_s={step_s}: reported margin ({}) too far below reference ({reference_rk4_crossing_time_s})",
+                reported.thermal_margin_s
+            );
+        }
+    }
+
+    #[test]
+    fn ucc17_non_monotonic_inter_step_cpu_excursion_detected_at_coarse_step() {
+        // Exact UCC-17 reproducer: default RC params, CPU/GPU/sink = 99/25/99.5 C,
+        // ambient = 25 C, zero power and zero cooling, limit = 99.003 C.
+        // At dt = 0.27 s, both endpoints sit below 99.003 C, while the true continuous
+        // trajectory crosses 99.003 C around t ~= 0.03885856 s before cooling back down.
+        let solver = BackwardEulerSolver::default();
+        let mut plant = AdversarialPlantEnvelope::new(ThermalPlantParams::default(), 25.0);
+        plant.cpu_temp_c = 99.0;
+        plant.gpu_temp_c = 25.0;
+        plant.heatsink_temp_c = 99.5;
+        plant.cpu_power_w = 0.0;
+        plant.gpu_power_w = 0.0;
+        plant.fan_duty_pct = 0;
+        plant.pump_duty_pct = 0;
+
+        let fine = plant
+            .evaluate_thermal_margin(&solver, 0.05, 0.0, 0.0, 99.003, 100.0, 0.001, 0.27)
+            .unwrap();
+        assert_eq!(fine.critical_node, Some(ThermalNode::Cpu));
+        assert!(!fine.satisfied);
+        assert!(
+            fine.thermal_margin_s > 0.035 && fine.thermal_margin_s <= 0.040,
+            "fine reference crossing expected near 0.03885856 s, got {}",
+            fine.thermal_margin_s
+        );
+
+        for coarse_step in [0.5_f64, 0.27_f64, 0.1_f64, 0.05_f64] {
+            let coarse = plant
+                .evaluate_thermal_margin(&solver, 0.05, 0.0, 0.0, 99.003, 100.0, coarse_step, 0.27)
+                .unwrap();
+            assert_eq!(
+                coarse.critical_node,
+                Some(ThermalNode::Cpu),
+                "UCC-17: coarse step {coarse_step}s missed inter-step CPU excursion"
+            );
+            assert!(
+                !coarse.satisfied,
+                "UCC-17: coarse step {coarse_step}s must not return optimistic satisfied=true"
+            );
+            assert!(
+                coarse.thermal_margin_s <= fine.thermal_margin_s + 1e-4,
+                "UCC-17: coarse step {coarse_step}s margin ({}) exceeded fine reference ({})",
+                coarse.thermal_margin_s,
+                fine.thermal_margin_s
+            );
+        }
+
+        // Safely above the transient peak (~99.005 C): must still report satisfied=true.
+        let safe = plant
+            .evaluate_thermal_margin(&solver, 0.05, 0.0, 0.0, 99.5, 100.0, 0.27, 0.27)
+            .unwrap();
+        assert_eq!(safe.critical_node, None);
+        assert!(safe.satisfied);
+    }
+
+    #[test]
+    fn ucc17_non_monotonic_inter_step_gpu_excursion_detected_at_coarse_step() {
+        let solver = BackwardEulerSolver::default();
+        let mut plant = AdversarialPlantEnvelope::new(ThermalPlantParams::default(), 25.0);
+        plant.cpu_temp_c = 25.0;
+        plant.gpu_temp_c = 99.0;
+        plant.heatsink_temp_c = 99.5;
+        plant.cpu_power_w = 0.0;
+        plant.gpu_power_w = 0.0;
+        plant.fan_duty_pct = 0;
+        plant.pump_duty_pct = 0;
+
+        let coarse = plant
+            .evaluate_thermal_margin(&solver, 0.05, 0.0, 0.0, 100.0, 99.003, 0.27, 0.27)
+            .unwrap();
+        assert_eq!(coarse.critical_node, Some(ThermalNode::Gpu));
+        assert!(!coarse.satisfied);
+        assert!(coarse.thermal_margin_s < 0.05);
+    }
+
+    #[test]
+    fn round1_r5_p1_1_flat_peak_global_rk4_error_never_false_safe() {
+        let plant = AdversarialPlantEnvelope {
+            cpu_temp_c: 25.0,
+            gpu_temp_c: 200.0,
+            heatsink_temp_c: 25.0,
+            ambient_temp_c: 25.0,
+            cpu_power_w: 0.0,
+            gpu_power_w: 0.0,
+            fan_duty_pct: 50,
+            ..Default::default()
+        };
+        let solver = BackwardEulerSolver::default();
+
+        // Find high-res peak CPU temperature (~65.966 C around t ~ 23.52 s) with fine step.
+        let fine = plant
+            .evaluate_thermal_margin(&solver, 1.0, 0.1, 0.05, 1000.0, 1000.0, 0.01, 60.0)
+            .expect("fine horizon");
+        assert!(fine.critical_node.is_none());
+
+        // Compute exact reference peak CPU temp via fine RK4 (dt = 0.01s).
+        let p = plant.params;
+        let r_sa = plant
+            .validate_state_and_sink_resistance(&solver)
+            .expect("r_sa");
+        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
+        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
+        let g_sa = 1.0 / r_sa;
+        let (mut rc, mut rg, mut rs) = (plant.cpu_temp_c, plant.gpu_temp_c, plant.heatsink_temp_c);
+        let mut peak_cpu = rc;
+        for _ in 0..6000 {
+            (rc, rg, rs) = AdversarialPlantEnvelope::step_rk4_3node_precomputed(
+                p,
+                0.0,
+                0.0,
+                plant.ambient_temp_c,
+                g_cs,
+                g_gs,
+                g_sa,
+                rc,
+                rg,
+                rs,
+                0.01,
+            )
+            .expect("fine rk4 step");
+            if rc > peak_cpu {
+                peak_cpu = rc;
+            }
+        }
+        // Threshold slightly below the flat peak: must detect crossing (never return 60.0s / None).
+        let crit = peak_cpu - 1e-7;
+        let report = plant
+            .evaluate_thermal_margin(&solver, 1.0, 0.1, 0.05, crit, 1000.0, 0.27, 60.0)
+            .expect("margin evaluation");
+        assert_eq!(
+            report.critical_node,
+            Some(ThermalNode::Cpu),
+            "flat-peak threshold below true peak must trigger crossing, got {report:?}"
+        );
+        assert!(
+            report.thermal_margin_s < 60.0,
+            "margin must be strictly below horizon, got {}",
+            report.thermal_margin_s
+        );
+    }
+
+    #[test]
+    fn round1_r5_p1_2_right_subinterval_recomputed_endpoint_never_false_safe() {
+        let plant = AdversarialPlantEnvelope {
+            cpu_temp_c: 25.0,
+            gpu_temp_c: 25.0,
+            heatsink_temp_c: 25.0,
+            ambient_temp_c: 42.0,
+            cpu_power_w: 150.0,
+            gpu_power_w: 0.0,
+            ..Default::default()
+        };
+        let solver = BackwardEulerSolver::default();
+        let report = plant
+            .evaluate_thermal_margin(
+                &solver,
+                0.05,
+                0.01,
+                0.01,
+                27.196395820225,
+                1000.0,
+                0.27,
+                0.27,
+            )
+            .expect("step 0 margin");
+        assert_eq!(
+            report.critical_node,
+            Some(ThermalNode::Cpu),
+            "right-half crossing near step-0 endpoint must not be missed, got {report:?}"
+        );
+    }
+
+    #[test]
+    fn round2_r5_p2_1_extreme_power_step_ratio_rounding_floor_never_false_safe() {
+        let params = ThermalPlantParams {
+            c_cpu_j_per_k: 1.0,
+            c_gpu_j_per_k: 1.0,
+            c_sink_j_per_k: 1.0,
+            r_cpu_to_sink_k_per_w: 1e10,
+            r_gpu_to_sink_k_per_w: 1e10,
+            r_sink_to_amb_base_k_per_w: 1e10,
+            fan_cooling_gain: 0.0,
+            pump_cooling_gain: 0.0,
+        };
+        let plant = AdversarialPlantEnvelope {
+            params,
+            cpu_temp_c: 25.0,
+            gpu_temp_c: 25.0,
+            heatsink_temp_c: 25.0,
+            ambient_temp_c: 25.0,
+            cpu_power_w: 1e20,
+            gpu_power_w: 0.0,
+            ..Default::default()
+        };
+        let solver = BackwardEulerSolver::default();
+        let report = plant
+            .evaluate_thermal_margin(
+                &solver,
+                0.0,
+                0.0,
+                0.0,
+                100_000_000_000_024.99,
+                1e18,
+                1e-6,
+                1e-6,
+            )
+            .expect("extreme power step margin evaluation must succeed");
+        assert_eq!(
+            report.critical_node,
+            Some(ThermalNode::Cpu),
+            "post-step magnitude h*d1_inf in rounding floor must prevent false-safe: {report:?}"
+        );
+        assert!(report.thermal_margin_s <= 1e-6);
+    }
+
+    #[test]
+    fn sudden_load_step_single_and_dual_channel_overrides() {
+        let mut plant = AdversarialPlantEnvelope::default();
+        let orig_cpu = plant.cpu_power_w;
+        let orig_gpu = plant.gpu_power_w;
+        plant.apply_change(&ActuatorChange::ApplyProfile(
+            AdversarialProfile::SuddenLoadStep {
+                cpu_power_w: 95.0,
+                gpu_power_w: 110.0,
+            },
+        ));
+        assert!(plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, Some((orig_cpu, orig_gpu)));
+
+        // Overriding only CPU keeps sudden_load_step active for GPU.
+        plant.apply_change(&ActuatorChange::CpuPowerW(45.0));
+        assert!(plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, Some((45.0, orig_gpu)));
+        assert_eq!(plant.cpu_power_w, 45.0);
+        assert_eq!(plant.gpu_power_w, 110.0);
+
+        // Resetting restores GPU to orig_gpu while preserving overridden CPU power.
+        plant.reset_profiles();
+        assert!(!plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, None);
+        assert_eq!(plant.cpu_power_w, 45.0);
+        assert_eq!(plant.gpu_power_w, orig_gpu);
+
+        // Overriding both channels clears both nominal_power_w and sudden_load_step.
+        plant.apply_change(&ActuatorChange::ApplyProfile(
+            AdversarialProfile::SuddenLoadStep {
+                cpu_power_w: 95.0,
+                gpu_power_w: 110.0,
+            },
+        ));
+        plant.apply_change(&ActuatorChange::CpuPowerW(50.0));
+        plant.apply_change(&ActuatorChange::GpuPowerW(60.0));
+        assert!(!plant.active_profiles.contains_key("sudden_load_step"));
+        assert_eq!(plant.nominal_power_w, None);
+        assert_eq!(plant.cpu_power_w, 50.0);
+        assert_eq!(plant.gpu_power_w, 60.0);
     }
 }

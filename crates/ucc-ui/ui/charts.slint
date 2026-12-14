@@ -1,0 +1,846 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { ChartBounds, ChartSample, Choice, TimeSeriesItem, ChartCardData, CurveKnot, TipRow, Style } from "theme.slint";
+import { ActionButton, Card, CurvePromptAnchor, SegmentedControl } from "widgets.slint";
+
+export component Sparkline inherits Rectangle {
+    in property <string> fill-path;
+    in property <string> line-path;
+    in property <color> line-color: Style.p.accent;
+
+    background: transparent;
+    if root.fill-path != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 140;
+        viewbox-height: 48;
+        fill: root.line-color.with-alpha(0.18);
+        stroke: transparent;
+        commands: root.fill-path;
+    }
+    if root.line-path != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 140;
+        viewbox-height: 48;
+        fill: transparent;
+        stroke: root.line-color;
+        stroke-width: 2px;
+        stroke-line-join: round;
+        commands: root.line-path;
+    }
+}
+
+// Use the visible scroll viewport, even when a chart is wider than the window
+// or only part of its plot is visible. The pointer remains over the TouchArea.
+component ChartTip inherits Rectangle {
+    in property <ChartBounds> bounds;
+    in property <Point> origin;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <length> tip-width;
+    in property <length> plot-width;
+    in property <length> plot-height;
+
+    property <length> gap: 12px;
+    property <length> left-edge: bounds.left - origin.x;
+    property <length> right-edge: min(plot-width, bounds.right - origin.x);
+    property <length> top-edge: max(0px, bounds.top - origin.y);
+    property <length> bottom-edge: min(plot-height, bounds.bottom - origin.y);
+    width: min(tip-width, max(0px, right-edge - left-edge));
+    x: clamp(anchor-x + gap + self.width <= right-edge ? anchor-x + gap : anchor-x - gap - self.width,
+        left-edge, right-edge - self.width);
+    property <length> preferred-y: anchor-y + gap + self.height <= bottom-edge
+        ? anchor-y + gap : anchor-y - gap - self.height;
+    y: bottom-edge - top-edge >= self.height
+        ? clamp(preferred-y, top-edge, bottom-edge - self.height)
+        : clamp(preferred-y, bounds.top - origin.y, bounds.bottom - origin.y - self.height);
+    border-radius: 7px;
+    background: Style.p.solid.with-alpha(1.0);
+    border-width: 1px;
+    border-color: Style.p.strong;
+}
+
+export component TimeSeriesChart inherits Card {
+    in property <ChartBounds> bounds;
+    in property <ChartCardData> chart;
+    in property <string> link-label: "";
+    in property <bool> tall: false;
+    in property <bool> mini: false;
+    in property <bool> narrow: false;
+    in property <[Choice]> group-choices;
+    in property <string> thread-avg-label: "";
+    in property <string> thread-hint: "";
+    in property <string> more-below-text: "below";
+    callback link-clicked();
+    callback action(string);
+
+    dense: true;
+
+    property <bool> hovering: plot-area.has-hover;
+    property <int> cursor-ms: round(root.hover-frac * root.chart.duration-ms);
+    property <int> columns: max(1, min(root.chart.series.length, root.mini ? 2 : 3));
+    property <float> hover-frac: clamp(plot-area.mouse-x / max(1px, plot-area.width), 0, 1);
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: root.chart.title;
+                font-size: 15px;
+                font-weight: 600;
+                color: Style.p.ink;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            if root.link-label != "": ActionButton {
+                text: root.link-label;
+                flat: true;
+                compact: true;
+                icon-right: true;
+                icon-d: "M5 12h14m-6-6 6 6-6 6";
+                clicked => { root.link-clicked(); }
+            }
+            if root.group-choices.length > 0: SegmentedControl {
+                compact: true;
+                items: root.group-choices;
+                selected(id) => { root.action(id); }
+            }
+        }
+
+        if root.group-choices.length > 0: HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: root.thread-avg-label;
+                font-size: 13px;
+                font-weight: 600;
+                color: Style.p.accent;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.thread-hint;
+                font-size: 12px;
+                color: Style.p.mut-fg;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        if root.group-choices.length == 0: VerticalLayout {
+            spacing: 6px;
+            for r in Math.ceil(root.chart.series.length / root.columns): HorizontalLayout {
+                spacing: 8px;
+                for c in root.columns: Rectangle {
+                    height: root.narrow && root.tall ? 32px : 18px;
+                    horizontal-stretch: 1;
+                    property <int> idx: r * root.columns + c;
+                    if idx < root.chart.series.length: HorizontalLayout {
+                        property <TimeSeriesItem> item: root.chart.series[idx];
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: root.narrow ? 6px : 14px;
+                                height: 3px;
+                                border-radius: 1.5px;
+                                background: Style.series-color(item.color-kind);
+                            }
+                        }
+                        Text {
+                            text: item.label + (root.narrow && root.tall ? "\n" : " ") + item.value + (root.tall ? " / " + round(item.scale-max) : "");
+                            font-size: root.narrow ? 11px : 12px;
+                            font-weight: 600;
+                            color: Style.series-color(item.color-kind);
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            // Left Y-axis ticks
+            VerticalLayout {
+                width: 36px;
+                height: root.mini ? 112px : (root.tall || root.group-choices.length > 0) ? 184px : 132px;
+                alignment: space-between;
+                Text { text: root.chart.y2; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                Text { text: root.chart.y1; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                Text { text: root.chart.y0; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+            }
+
+            plot-box := Rectangle {
+                height: root.mini ? 112px : (root.tall || root.group-choices.length > 0) ? 184px : 132px;
+                horizontal-stretch: 1;
+                background: transparent;
+
+                // Grid lines
+                for i in 3: Rectangle {
+                    y: (parent.height - 1px) * i / 2;
+                    width: 100%;
+                    height: 1px;
+                    background: Style.p.line.with-alpha(0.65);
+                }
+                for i in 5: Rectangle {
+                    x: (parent.width - 1px) * i / 4;
+                    width: 1px;
+                    height: 100%;
+                    background: Style.p.line.with-alpha(0.5);
+                }
+
+                // D3cold sleep bands
+                for band in root.chart.bands: Rectangle {
+                    x: band.x * parent.width;
+                    width: band.w * parent.width;
+                    height: 100%;
+                    background: Style.p.gpu.with-alpha(0.11);
+                    if band.w > 0.14: Text {
+                        text: "D3cold";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Style.p.gpu;
+                        horizontal-alignment: center;
+                        y: 6px;
+                    }
+                }
+
+                // SVG series lines
+                for s in root.chart.series: Path {
+                    width: 100%;
+                    height: 100%;
+                    fit: fill;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 800;
+                    viewbox-height: 140;
+                    fill: transparent;
+                    commands: s.path;
+                    stroke: Style.series-color(s.color-kind);
+                    stroke-width: s.dashed ? 1.8px : 2.1px;
+                    stroke-line-join: round;
+                }
+
+                if root.hovering: Rectangle {
+                    x: clamp(root.hover-frac * parent.width, 0px, parent.width - 1px);
+                    y: 0px;
+                    width: 1px;
+                    height: 100%;
+                    background: Style.p.strong;
+                }
+
+                for s in root.chart.series: Rectangle {
+                    property <ChartSample> point: root.hovering ? Style.sample-at(s.samples, root.cursor-ms) : {offset-ms: 0, value: -1};
+                    visible: root.hovering && point.value >= 0;
+                    width: 8px;
+                    height: 8px;
+                    x: parent.width * point.offset-ms / max(1, root.chart.duration-ms) - 4px;
+                    y: parent.height * (138 - 134 * point.value / max(1, s.scale-max)) / 140 - 4px;
+                    border-radius: 4px;
+                    border-color: Style.p.solid;
+                    border-width: 1.5px;
+                    background: Style.series-color(s.color-kind);
+                }
+
+                if root.hovering && root.chart.series.length > 0 && root.chart.series.length <= 8: ChartTip {
+                    bounds: root.bounds;
+                    origin: plot-box.absolute-position;
+                    anchor-x: plot-area.mouse-x;
+                    anchor-y: plot-area.mouse-y;
+                    plot-width: plot-box.width;
+                    plot-height: plot-box.height;
+                    tip-width: 184px;
+                    height: 32px + root.chart.series.length * 16px;
+                    VerticalLayout {
+                        padding: 7px;
+                        spacing: 2px;
+                        Text {
+                            text: Style.clock-at(root.chart.start-ms + root.cursor-ms);
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: Style.p.ink;
+                        }
+                        for s in root.chart.series: HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: s.label;
+                                font-size: 11px;
+                                color: Style.series-color(s.color-kind);
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            Text {
+                                property <ChartSample> point: Style.sample-at(s.samples, root.cursor-ms);
+                                text: point.value < 0 ? "—" : round(point.value) + s.unit;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Style.p.ink;
+                            }
+                        }
+                    }
+                }
+
+                if root.hovering && root.chart.series.length > 8: ChartTip {
+                    property <[TipRow]> rows: Style.tip-rows(root.chart.series, root.cursor-ms, root.more-below-text);
+                    bounds: root.bounds;
+                    origin: plot-box.absolute-position;
+                    anchor-x: plot-area.mouse-x;
+                    anchor-y: plot-area.mouse-y;
+                    plot-width: plot-box.width;
+                    plot-height: plot-box.height;
+                    tip-width: 184px;
+                    height: 32px + self.rows.length * 16px;
+                    VerticalLayout {
+                        padding: 7px;
+                        spacing: 2px;
+                        Text {
+                            text: Style.clock-at(root.chart.start-ms + root.cursor-ms);
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: Style.p.ink;
+                        }
+                        for row in parent.rows: HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: row.label;
+                                font-size: 11px;
+                                color: row.color-kind < 0 ? Style.p.mut-fg : Style.series-color(row.color-kind);
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            if row.value != "": Text {
+                                text: row.value;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Style.p.ink;
+                            }
+                        }
+                    }
+                }
+
+                plot-area := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: crosshair;
+                }
+            }
+        }
+
+        // Interior labels are centred on the grid, with edge labels kept inside.
+        Rectangle {
+            height: 15px;
+            for i in 5: Text {
+                text: [root.chart.x0, root.chart.x1, root.chart.x2, root.chart.x3, root.chart.x4][i];
+                width: 52px;
+                x: 42px + (parent.width - 42px) * i / 4 - (i == 0 ? 0px : i == 4 ? self.width : self.width / 2);
+                horizontal-alignment: i == 0 ? left : i == 4 ? right : center;
+                font-size: 11px;
+                color: Style.p.mut-fg;
+            }
+        }
+    }
+}
+
+export component CurveEditorCard inherits Card {
+    in property <ChartBounds> bounds;
+    in property <string> header-left;
+    in property <string> header-right;
+    in property <bool> pump-mode: false;
+    in property <bool> water-channel: false;
+    in property <bool> readonly: false;
+    in property <string> curve-path;
+    in property <string> trail-path;
+    in property <[CurveKnot]> trail;
+    in property <int> actual-pct: -1;
+    in property <string> forecast-path;
+    in property <float> target-temp: -1;
+    in property <float> target-pct: -1;
+    in property <string> actual-label;
+    in property <string> target-label;
+    in property <string> selected-point-label;
+    in property <bool> has-selected: false;
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    in property <string> undo-label: "Undo";
+    in property <string> redo-label: "Redo";
+    in property <string> hint-text;
+    in property <[Choice]> pump-choices;
+    in property <[CurveKnot]> knots;
+    in property <int> pending-kind: 0;
+    in property <float> pending-x: 0;
+    in property <float> pending-y: 0;
+    in property <int> pending-idx: -1;
+    in property <int> fans-min-speed: 20;
+    in property <bool> fans-off-available: true;
+    in property <int> sensor-temp: -1;
+    in property <bool> ctrl-held: false;
+    callback plot(int, bool, float, float);
+    callback action(string);
+
+    dense: true;
+
+    private property <float> pending-norm-x: root.pending-kind == 1
+        ? root.pending-x
+        : (root.pending-kind == 2 && root.pending-idx >= 0 && root.pending-idx < root.knots.length)
+            ? root.knots[root.pending-idx].x : 0;
+    private property <float> pending-norm-y: root.pending-kind == 1
+        ? root.pending-y
+        : (root.pending-kind == 2 && root.pending-idx >= 0 && root.pending-idx < root.knots.length)
+            ? root.knots[root.pending-idx].y : 0;
+    private property <length> pending-anchor-x: plot-box.absolute-position.x
+        + clamp(root.pending-norm-x * plot-box.width, 11.5px, max(11.5px, plot-box.width - 11.5px));
+    private property <length> pending-anchor-y: plot-box.absolute-position.y
+        + clamp(root.pending-norm-y * plot-box.height, 11.5px, max(11.5px, plot-box.height - 11.5px));
+    function sync-prompt-anchor() {
+        if root.pending-kind != 0 {
+            CurvePromptAnchor.x = root.pending-anchor-x;
+            CurvePromptAnchor.y = root.pending-anchor-y;
+            CurvePromptAnchor.live = true;
+        } else {
+            CurvePromptAnchor.live = false;
+        }
+    }
+    changed pending-kind => { root.sync-prompt-anchor(); }
+    changed pending-anchor-x => { root.sync-prompt-anchor(); }
+    changed pending-anchor-y => { root.sync-prompt-anchor(); }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: root.header-left;
+                font-size: 14px;
+                font-weight: 600;
+                color: Style.p.accent;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            if root.actual-label != "": Text {
+                text: root.actual-label;
+                font-size: 12px;
+                font-weight: 600;
+                color: Style.p.gpu;
+                vertical-alignment: center;
+            }
+            if root.target-label != "": Text {
+                text: root.target-label;
+                font-size: 12px;
+                font-weight: 600;
+                color: Style.p.warn;
+                vertical-alignment: center;
+            }
+            if root.width >= 858px: Text {
+                text: root.header-right;
+                font-size: 12px;
+                font-weight: 600;
+                color: Style.p.sub;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.width < 858px: Text {
+            text: root.header-right;
+            font-size: 12px;
+            color: Style.p.sub;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            // Y axis ticks
+            VerticalLayout {
+                width: 40px;
+                height: root.pump-mode || root.width < 720px ? 250px : 300px;
+                alignment: space-between;
+                if root.pump-mode: Text { text: "11 V"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if root.pump-mode: Text { text: "8 V"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if root.pump-mode: Text { text: "7 V"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if root.pump-mode: Text { text: "Off"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+
+                if !root.pump-mode: Text { text: "100%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if !root.pump-mode: Text { text: "75%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if !root.pump-mode: Text { text: "50%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if !root.pump-mode: Text { text: "25%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if !root.pump-mode: Text { text: "0%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+            }
+
+            plot-box := Rectangle {
+                height: root.pump-mode || root.width < 720px ? 250px : 300px;
+                horizontal-stretch: 1;
+                background: transparent;
+
+                // Gridlines
+                for i in (root.pump-mode ? 4 : 5): Rectangle {
+                    y: (parent.height - 1px) * i / (root.pump-mode ? 3 : 4);
+                    width: 100%;
+                    height: 1px;
+                    background: Style.p.line.with-alpha(0.65);
+                }
+                for i in 17: Rectangle {
+                    x: (parent.width - 1px) * i / 16;
+                    width: 1px;
+                    height: 100%;
+                    background: Style.p.line.with-alpha(0.5);
+                }
+
+                // SAFE-HW-003 forbidden floor zone (80°C..90°C below 80%, >=90°C below 100%) & air deadband 0..fansMinSpeed
+                if !root.pump-mode && !root.water-channel: Rectangle {
+                    x: parent.width * 0.75;
+                    y: parent.height * (138 - 1.34 * 80) / 140;
+                    width: parent.width * 0.125;
+                    height: parent.height - self.y;
+                    background: Style.p.bad.with-alpha(0.11);
+                    border-width: 1px;
+                    border-color: Style.p.bad.with-alpha(0.45);
+                }
+                if !root.pump-mode && !root.water-channel: Rectangle {
+                    x: parent.width * 0.875;
+                    y: parent.height * 4 / 140;
+                    width: parent.width * 0.125;
+                    height: parent.height - self.y;
+                    background: Style.p.bad.with-alpha(0.11);
+                    border-width: 1px;
+                    border-color: Style.p.bad.with-alpha(0.45);
+                }
+                if !root.pump-mode && !root.water-channel && root.fans-min-speed > 0: Rectangle {
+                    x: 0px;
+                    y: parent.height * (138 - 1.34 * root.fans-min-speed) / 140;
+                    width: parent.width * 0.75;
+                    height: parent.height * 1.34 * root.fans-min-speed / 140;
+                    background: Style.p.bad.with-alpha(0.08);
+                    border-width: 1px;
+                    border-color: Style.p.bad.with-alpha(0.35);
+                }
+
+                property <length> actual-y: self.height * (138 - 1.34 * root.actual-pct) / 140;
+                property <length> target-y: self.height * (138 - 1.34 * root.target-pct) / 140;
+                property <length> live-x: clamp((root.sensor-temp - 20) / 80, 0, 1) * self.width;
+                if root.actual-pct >= 0: Rectangle {
+                    y: plot-box.actual-y - 1px;
+                    height: 2px;
+                    width: parent.width;
+                    for i in floor(self.width / 7px): Rectangle {
+                        x: i * 7px; width: 4px; height: 1.5px;
+                        background: Style.p.cursor;
+                    }
+                }
+                if root.trail-path != "": Path {
+                    width: 100%;
+                    height: 100%;
+                    fit: fill;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 800;
+                    viewbox-height: 140;
+                    fill: transparent;
+                    commands: root.trail-path;
+                    stroke: Style.p.gpu;
+                    stroke-width: 2.3px;
+                    stroke-line-join: round;
+                }
+                for pt[i] in root.trail: Rectangle {
+                    x: pt.x * parent.width - 3.5px;
+                    y: pt.y * parent.height - 3.5px;
+                    width: 7px; height: 7px; border-radius: 3.5px;
+                    background: Style.p.gpu.with-alpha(0.3 + 0.7 * (i + 1) / max(1,root.trail.length));
+                }
+
+                // Curve SVG path
+                Path {
+                    width: 100%;
+                    height: 100%;
+                    fit: fill;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 800;
+                    viewbox-height: 140;
+                    fill: transparent;
+                    commands: root.curve-path;
+                    stroke: Style.p.accent;
+                    stroke-width: 2.4px;
+                    stroke-line-join: round;
+                }
+
+                // Interactive circular handles
+                for k[i] in root.knots: Rectangle {
+                    property <bool> doomed: root.pending-kind == 2 && i == root.pending-idx;
+                    x: clamp(k.x * parent.width - self.width / 2, 0px, parent.width - self.width);
+                    y: clamp(k.y * parent.height - self.height / 2, 0px, parent.height - self.height);
+                    width: self.doomed || k.selected ? 15px : 11px;
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: self.doomed ? Style.p.bad : k.selected ? Style.p.accent : Style.p.solid;
+                    border-width: 2px;
+                    border-color: self.doomed ? Style.p.ink : k.selected ? Style.p.warn : Style.p.accent;
+                }
+                if root.pending-kind == 1: Rectangle {
+                    x: clamp(root.pending-x * parent.width - self.width / 2, 0px, parent.width - self.width);
+                    y: clamp(root.pending-y * parent.height - self.height / 2, 0px, parent.height - self.height);
+                    width: 23px;
+                    height: 23px;
+                    border-radius: 11.5px;
+                    background: Style.p.accent.with-alpha(0.26);
+                    Rectangle {
+                        x: 4px;
+                        y: 4px;
+                        width: 15px;
+                        height: 15px;
+                        border-radius: 7.5px;
+                        background: Style.p.accent;
+                        border-width: 2px;
+                        border-color: Style.p.ink;
+                    }
+                }
+
+                if root.sensor-temp >= 20 && root.sensor-temp <= 100: Rectangle {
+                    x: plot-box.live-x - 1px;
+                    width: 2px;
+                    height: 100%;
+                    for i in floor(self.height / 7px): Rectangle {
+                        y: i * 7px; width: 1.5px; height: 4px;
+                        background: Style.p.cursor;
+                    }
+                    if root.actual-pct >= 0: Rectangle {
+                        x: -3px; y: plot-box.actual-y - 4px;
+                        width: 8px; height: 8px; border-radius: 4px;
+                        background: Style.p.gpu;
+                    }
+                }
+                if root.forecast-path != "": Path {
+                    width: 100%; height: 100%;
+                    fit: fill;
+                    viewbox-width: 800; viewbox-height: 140;
+                    commands: root.forecast-path;
+                    fill: transparent;
+                    stroke: Style.p.warn;
+                    stroke-width: 2.4px;
+                }
+                if root.target-temp >= 20 && root.target-temp <= 100 && root.target-pct >= 0: Rectangle {
+                    x: parent.width * (root.target-temp - 20) / 80 - 5px;
+                    y: plot-box.target-y - 5px;
+                    width: 10px; height: 10px; border-radius: 5px;
+                    border-width: 2px; border-color: Style.p.warn;
+                    background: Style.p.solid;
+                }
+                if drag.has-hover && root.pending-kind == 0: Rectangle {
+                    x: min(parent.width - 1px, drag.frac * parent.width);
+                    width: 1px;
+                    height: 100%;
+                    background: Style.p.strong;
+                }
+                if drag.has-hover && root.pending-kind == 0: ChartTip {
+                    bounds: root.bounds;
+                    origin: plot-box.absolute-position;
+                    anchor-x: drag.mouse-x;
+                    anchor-y: drag.mouse-y;
+                    plot-width: plot-box.width;
+                    plot-height: plot-box.height;
+                    tip-width: root.pump-mode ? 126px : 164px;
+                    height: 28px;
+                    Text {
+                        text: Style.curve-readout(root.knots, root.pump-mode, root.water-channel,
+                            root.fans-min-speed, root.fans-off-available, drag.frac);
+                        font-size: 12px;
+                        color: Style.p.ink;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                key-scope := FocusScope {
+                    x: clamp(drag.mouse-x, 0px, max(0px, parent.width - 1px));
+                    y: clamp(drag.mouse-y, 0px, max(0px, parent.height - 1px));
+                    width: 1px;
+                    height: 1px;
+                    key-pressed(event) => {
+                        if event.modifiers.control && (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
+                            root.action(event.modifiers.shift ? "curve-redo" : "curve-undo");
+                            return accept;
+                        }
+                        if event.modifiers.control && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н") {
+                            root.action("curve-redo");
+                            return accept;
+                        }
+                        if event.text == Key.LeftArrow {
+                            root.action("point:prev");
+                            return accept;
+                        }
+                        if event.text == Key.RightArrow {
+                            root.action("point:next");
+                            return accept;
+                        }
+                        if event.text == Key.UpArrow && !root.readonly && !root.pump-mode {
+                            root.action("point:inc");
+                            return accept;
+                        }
+                        if event.text == Key.DownArrow && !root.readonly && !root.pump-mode {
+                            root.action("point:dec");
+                            return accept;
+                        }
+                        reject
+                    }
+                }
+                drag := TouchArea {
+                    property <float> frac: clamp(self.mouse-x / max(1px, self.width), 0, 1);
+                    property <int> hit: Style.curve-hit(root.knots, root.pump-mode, self.frac,
+                        self.mouse-y / max(1px,self.height), self.width / 1px, self.height / 1px);
+                    property <bool> line-hit: !root.readonly && self.hit == 0
+                        && Style.curve-line-hit(root.knots, root.pump-mode,
+                            !root.pump-mode && !root.water-channel && root.fans-min-speed > 0,
+                            self.frac, self.mouse-y / max(1px, self.height),
+                            self.width / 1px, self.height / 1px);
+                    property <int> grabbed: 0;
+                    property <int> target: root.readonly ? 0 : self.pressed ? self.grabbed : self.hit;
+                    mouse-cursor: self.target > 0 ? ns-resize : self.target < 0 ? ew-resize : (!self.pressed && self.line-hit) ? pointer : crosshair;
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left && !root.readonly {
+                            self.grabbed = self.hit;
+                            if self.grabbed != 0 {
+                                key-scope.focus();
+                                root.action("curve-begin");
+                                // Selecting a knot must not change its value.
+                                root.plot(abs(self.grabbed) - 1, self.grabbed < 0,
+                                    root.knots[abs(self.grabbed) - 1].x,
+                                    (138 - 140 * root.knots[abs(self.grabbed) - 1].y) / 134);
+                            } else if self.line-hit {
+                                root.action("curve-add-prompt:" + self.frac + ":"
+                                    + (plot-box.absolute-position.x / 1px) + ":"
+                                    + (plot-box.absolute-position.y / 1px) + ":"
+                                    + (plot-box.width / 1px) + ":"
+                                    + (plot-box.height / 1px));
+                            } else {
+                                key-scope.focus();
+                            }
+                        } else if e.kind == PointerEventKind.down && e.button == PointerEventButton.right && !root.readonly {
+                            if self.hit > 0 {
+                                root.action("curve-del-prompt:" + (self.hit - 1) + ":"
+                                    + ((plot-box.absolute-position.x + root.knots[self.hit - 1].x * plot-box.width) / 1px) + ":"
+                                    + ((plot-box.absolute-position.y + root.knots[self.hit - 1].y * plot-box.height) / 1px));
+                            }
+                        } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                            if self.grabbed != 0 { root.action("curve-end"); }
+                            self.grabbed = 0;
+                        }
+                    }
+                    moved => {
+                        if self.pressed && self.target != 0 {
+                            root.plot(abs(self.target) - 1, self.target < 0, self.frac,
+                                clamp((138 - 140 * self.mouse-y / max(1px, self.height)) / 134, 0, 1));
+                        }
+                    }
+                    scroll-event(e) => {
+                        if !root.readonly && !root.pump-mode && e.delta-y != 0px && (self.hit > 0 || root.has-selected) {
+                            root.action("curve-wheel:" + (self.hit > 0 ? self.hit - 1 : -1)
+                                + ":" + (e.delta-y > 0px ? 1 : -1)
+                                + ":" + (root.ctrl-held ? 1 : 0));
+                            return accept;
+                        }
+                        reject
+                    }
+                }
+            }
+        }
+
+        // Exact proportional X axis ticks
+        Rectangle {
+            height: 16px;
+            background: transparent;
+            for tick[ti] in ["20°", "30°", "40°", "50°", "60°", "70°", "80°", "90°", "100°"]: Text {
+                x: clamp(48px + (parent.width - 48px) * ti / 8 - self.width / 2, 48px, parent.width - self.width);
+                text: tick;
+                font-size: 11px;
+                color: Style.p.mut-fg;
+            }
+        }
+
+        // Embedded curve point & undo/redo controls
+        Rectangle { height: 1px; background: Style.p.line; }
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.selected-point-label;
+                font-size: 13px;
+                font-weight: 600;
+                color: Style.p.ink;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            ActionButton { text: "←"; compact: true; clicked => { root.action("point:prev"); } }
+            ActionButton { text: "→"; compact: true; clicked => { root.action("point:next"); } }
+            if !root.pump-mode: ActionButton { text: "−"; compact: true; disabled: root.readonly || !root.has-selected; clicked => { root.action("point:dec"); } }
+            if !root.pump-mode: ActionButton { text: "+"; compact: true; disabled: root.readonly || !root.has-selected; clicked => { root.action("point:inc"); } }
+            if root.pump-mode && root.pump-choices.length > 0: SegmentedControl {
+                compact: true;
+                items: root.pump-choices;
+                selected(id) => { root.action(id); }
+            }
+            ActionButton { text: "↶"; compact: true; disabled: !root.can-undo || root.readonly; clicked => { root.action("curve-undo"); } }
+            ActionButton { text: "↷"; compact: true; disabled: !root.can-redo || root.readonly; clicked => { root.action("curve-redo"); } }
+        }
+        if root.hint-text != "": Text {
+            text: root.hint-text;
+            font-size: 11px;
+            color: Style.p.mut-fg;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component MiniCurvePreview inherits Rectangle {
+    in property <string> path-cpu;
+    in property <string> path-gpu;
+    in property <string> path-wc;
+
+    height: 56px;
+    background: transparent;
+
+    if root.path-wc != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: -5;
+        viewbox-width: 160;
+        viewbox-height: 110;
+        fill: transparent;
+        stroke: Style.p.warn;
+        stroke-width: 1.6px;
+        commands: root.path-wc;
+    }
+    if root.path-gpu != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: -5;
+        viewbox-width: 160;
+        viewbox-height: 110;
+        fill: transparent;
+        stroke: Style.p.gpu;
+        stroke-width: 1.7px;
+        commands: root.path-gpu;
+    }
+    if root.path-cpu != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: -5;
+        viewbox-width: 160;
+        viewbox-height: 110;
+        fill: transparent;
+        stroke: Style.p.accent;
+        stroke-width: 1.8px;
+        commands: root.path-cpu;
+    }
+}

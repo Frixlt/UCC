@@ -1,5 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /*
- * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * Regression tests for UCC-Revorked v1.0.0 GUI features:
  * - SystemMonitor parsing of live EC CPU limits (pl1W, pl2W, pl4W, tccLimitC, pmscMode)
@@ -15,12 +15,17 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QDBusPendingCallWatcher>
+#include <QDBusServiceWatcher>
 #include <QSignalSpy>
+#include <QSlider>
 #include <QVariantMap>
 #include <QWidget>
 
+#include "AsyncOpSlot.hpp"
 #include "DashboardTab.hpp"
 #include "FluentTheme.hpp"
+#include "HardwareTab.hpp"
 #include "ProfileManager.hpp"
 #include "SystemMonitor.hpp"
 #include "UccdClient.hpp"
@@ -280,8 +285,8 @@ private slots:
     ucc::ProfileManager profileManager( &client );
     ucc::DashboardTab dashboard( &monitor, &profileManager, true );
 
-    QCOMPARE( dashboard.m_waterCoolerEnableGen, quint64( 0 ) );
-    QCOMPARE( dashboard.m_waterCoolerReadGen, quint64( 0 ) );
+    QCOMPARE( dashboard.m_waterCoolerEnableOp.gen, quint64( 0 ) );
+    QCOMPARE( dashboard.m_waterCoolerReadOp.gen, quint64( 0 ) );
 
     // Detach disconnected client so updateWaterCoolerStatus() exercises async polling
     // and generation-split transitions on the isolated offscreen bus.
@@ -293,8 +298,8 @@ private slots:
     // without advancing enableGen so an in-flight startup IsWaterCoolerEnabled reply is not discarded.
     QVERIFY( dashboard.m_waterCoolerEnableCheckBox != nullptr );
     QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
-    const quint64 enableGenAfterShow = dashboard.m_waterCoolerEnableGen;
-    const quint64 readGenAfterShow = dashboard.m_waterCoolerReadGen;
+    const quint64 enableGenAfterShow = dashboard.m_waterCoolerEnableOp.gen;
+    const quint64 readGenAfterShow = dashboard.m_waterCoolerReadOp.gen;
     QCOMPARE( enableGenAfterShow, quint64( 0 ) );
     QVERIFY( readGenAfterShow >= quint64( 1 ) );
     QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
@@ -302,35 +307,35 @@ private slots:
     // Enabling invalidates stale IsWaterCoolerEnabled reads (m_waterCoolerEnableGen) and starts a status poll.
     dashboard.setWaterCoolerEnabled( true );
     QVERIFY( dashboard.m_waterCoolerEnableCheckBox->isChecked() );
-    QVERIFY( dashboard.m_waterCoolerReadPending );
-    QCOMPARE( dashboard.m_waterCoolerEnableGen, enableGenAfterShow + quint64( 1 ) );
-    QCOMPARE( dashboard.m_waterCoolerReadGen, readGenAfterShow );
+    QVERIFY( dashboard.m_waterCoolerReadOp.busy );
+    QCOMPARE( dashboard.m_waterCoolerEnableOp.gen, enableGenAfterShow + quint64( 1 ) );
+    QCOMPARE( dashboard.m_waterCoolerReadOp.gen, readGenAfterShow + quint64( 1 ) );
 
-    // Disconnect invalidates both in-flight status polls (m_waterCoolerReadGen) and enable reads (m_waterCoolerEnableGen).
+    // Disconnect invalidates both in-flight status polls (m_waterCoolerReadOp) and enable reads (m_waterCoolerEnableOp).
     dashboard.onConnectionStatusChanged( false );
-    QVERIFY( !dashboard.m_waterCoolerReadPending );
-    QCOMPARE( dashboard.m_waterCoolerReadGen, readGenAfterShow + quint64( 1 ) );
-    QCOMPARE( dashboard.m_waterCoolerEnableGen, enableGenAfterShow + quint64( 2 ) );
+    QVERIFY( !dashboard.m_waterCoolerReadOp.busy );
+    QCOMPARE( dashboard.m_waterCoolerReadOp.gen, readGenAfterShow + quint64( 2 ) );
+    QCOMPARE( dashboard.m_waterCoolerEnableOp.gen, enableGenAfterShow + quint64( 2 ) );
 
     // Start a fresh poll while enabled, then immediately disable before the queued poll replies run.
     // Stale poll responses must be discarded and must not clobber the newer disabled state.
-    const quint64 pollGenBeforeDisable = dashboard.m_waterCoolerReadGen;
-    const quint64 enableGenBeforeDisable = dashboard.m_waterCoolerEnableGen;
+    const quint64 pollGenBeforeDisable = dashboard.m_waterCoolerReadOp.gen;
+    const quint64 enableGenBeforeDisable = dashboard.m_waterCoolerEnableOp.gen;
     dashboard.setWaterCoolerEnabled( true );
-    QVERIFY( dashboard.m_waterCoolerReadPending );
+    QVERIFY( dashboard.m_waterCoolerReadOp.busy );
 
     dashboard.setWaterCoolerEnabled( false );
     QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
-    QVERIFY( !dashboard.m_waterCoolerReadPending );
-    QCOMPARE( dashboard.m_waterCoolerReadGen, pollGenBeforeDisable + quint64( 1 ) );
-    QVERIFY( dashboard.m_waterCoolerEnableGen > enableGenBeforeDisable );
+    QVERIFY( !dashboard.m_waterCoolerReadOp.busy );
+    QCOMPARE( dashboard.m_waterCoolerReadOp.gen, pollGenBeforeDisable + quint64( 2 ) );
+    QVERIFY( dashboard.m_waterCoolerEnableOp.gen > enableGenBeforeDisable );
     QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
 
-    // Drain queued D-Bus batch callbacks from the superseded poll.
-    QTest::qWait( 50 );
+    // Drain queued D-Bus batch callbacks from the superseded poll deterministically.
+    QTRY_COMPARE_WITH_TIMEOUT( dashboard.findChildren< QDBusPendingCallWatcher * >().size(), 0, 3000 );
     QCoreApplication::processEvents();
     QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
-    QVERIFY( !dashboard.m_waterCoolerReadPending );
+    QVERIFY( !dashboard.m_waterCoolerReadOp.busy );
     QVERIFY( !dashboard.m_waterCoolerConnected );
     QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
   }
@@ -399,13 +404,18 @@ private slots:
     QCOMPARE( profileManager.activeProfileId(), QStringLiteral( "profile-b" ) );
     QVERIFY( !profileManager.activeAutoControlWC().has_value() );
 
-    // Switching profiles via power state mapping must also reset activeAutoControlWC.
+    // Power state change must not overwrite activeProfileId from stateMap (daemon
+    // may be on an unapplied or temporary profile); active profile updates come from
+    // daemon profileChanged / GetActiveProfileJSON and reset activeAutoControlWC.
     profileManager.m_stateMap.insert( QStringLiteral( "power_bat" ), QStringLiteral( "profile-bat" ) );
     profileManager.m_activeAutoControlWC = false;
     QVERIFY( profileManager.activeAutoControlWC().has_value() );
     QCOMPARE( *profileManager.activeAutoControlWC(), false );
 
     emit client.powerStateChanged( QStringLiteral( "power_bat" ) );
+    QCOMPARE( profileManager.activeProfileId(), QStringLiteral( "profile-b" ) );
+
+    emit client.profileChanged( QStringLiteral( "profile-bat" ), QString(), QString() );
     QCOMPARE( profileManager.activeProfileId(), QStringLiteral( "profile-bat" ) );
     QVERIFY( !profileManager.activeAutoControlWC().has_value() );
 
@@ -421,6 +431,77 @@ private slots:
     QVERIFY( profileManager.activeAutoControlWC().has_value() );
     profileManager.refresh( false );
     QVERIFY( !profileManager.activeAutoControlWC().has_value() );
+  }
+
+  // F-39: AsyncOpSlot::invalidateReads() discards in-flight read replies after a push signal
+  // without disturbing write generation or busy state.
+  void testAsyncOpSlotInvalidateReadsDiscardsStaleRead()
+  {
+    ucc::AsyncOpSlot slot;
+    const quint64 readGen1 = slot.beginRead();
+    QVERIFY( slot.isCurrentRead( readGen1 ) );
+    QCOMPARE( slot.gen, quint64( 0 ) );
+    QVERIFY( !slot.busy );
+
+    // Push signal arrives -> invalidateReads() invalidates delayed readGen1.
+    slot.invalidateReads();
+    QVERIFY( !slot.isCurrentRead( readGen1 ) );
+    QCOMPARE( slot.gen, quint64( 0 ) );
+    QVERIFY( !slot.busy );
+
+    // A subsequent read succeeds, and invalidateReads() while a write is busy preserves write state.
+    const quint64 writeGen = slot.begin();
+    QVERIFY( slot.busy );
+    QVERIFY( slot.isCurrent( writeGen ) );
+    const quint64 readGen2 = slot.beginRead();
+    QVERIFY( slot.isCurrentRead( readGen2 ) );
+    slot.invalidateReads();
+    QVERIFY( !slot.isCurrentRead( readGen2 ) );
+    QVERIFY( slot.busy );
+    QVERIFY( slot.isCurrent( writeGen ) );
+    slot.finish( writeGen );
+    QVERIFY( !slot.busy );
+  }
+
+  // F-40: DashboardTab ignores IsWaterCoolerEnabled readbacks while WC enable toggle is busy.
+  void testDashboardTabIgnoresWcReadbackWhileBusy()
+  {
+    ucc::UccdClient client;
+    ucc::SystemMonitor monitor( &client );
+    ucc::ProfileManager profileManager( &client );
+    ucc::DashboardTab dashboard( &monitor, &profileManager, true );
+
+    const quint64 inFlightRead = dashboard.m_waterCoolerEnableOp.beginRead();
+    QVERIFY( dashboard.m_waterCoolerEnableOp.isCurrentRead( inFlightRead ) );
+
+    dashboard.setWaterCoolerEnableBusy( true );
+    QVERIFY( dashboard.m_wcEnableBusy );
+    QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isEnabled() );
+    QVERIFY( !dashboard.m_waterCoolerEnableOp.isCurrentRead( inFlightRead ) );
+
+    dashboard.setWaterCoolerEnableBusy( false );
+    QVERIFY( !dashboard.m_wcEnableBusy );
+  }
+
+  // F-41: HardwareTab subscribes to UccdClient::connectionStatusChanged instead of a private QDBusServiceWatcher.
+  void testHardwareTabFollowsUccdClientConnectionStatus()
+  {
+    ucc::UccdClient client;
+    ucc::SystemMonitor monitor( &client );
+    ucc::HardwareTab hwTab( &monitor, nullptr, &client );
+
+    QVERIFY2( hwTab.findChildren< QDBusServiceWatcher * >().isEmpty(),
+              "HardwareTab must not create a private QDBusServiceWatcher" );
+    QCOMPARE( hwTab.isDaemonConnected(), client.isConnected() );
+
+    emit client.connectionStatusChanged( true );
+    QVERIFY( hwTab.isDaemonConnected() );
+
+    emit client.connectionStatusChanged( false );
+    QVERIFY( !hwTab.isDaemonConnected() );
+    auto *slider = hwTab.findChild< QSlider * >( QStringLiteral( "displayBrightnessSlider" ) );
+    QVERIFY( slider != nullptr );
+    QVERIFY( !slider->isEnabled() );
   }
 };
 

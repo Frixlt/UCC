@@ -371,10 +371,10 @@ fn prop_asymmetric_ewma_temperature_and_speed_smoothing() {
         ];
         let profile = make_profile(step_curve.clone(), step_curve);
 
-        // Rising: 60C -> 80C yields filtered=70C (<85C, >=68C) -> curve=s_high
+        // Rising: 60C -> 78C yields filtered=69C (<80C SAFE-HW-003 critical, >=68C) -> curve=s_high
         let mut up_logic = FanControlLogic::new(profile.clone(), FanLogicType::Cpu);
         assert_eq!(up_logic.report_temperature(60), s_low);
-        let up_speed = up_logic.report_temperature(80);
+        let up_speed = up_logic.report_temperature(78);
         let expected_up =
             (f64::from(s_low) + FanControlLogic::SPEED_ALPHA_UP * f64::from(s_delta)).round() as u8;
         assert_eq!(
@@ -516,8 +516,8 @@ fn prop_critical_temperature_overrides_and_hw_limits() {
         vec![FanPoint::new(0, 0), FanPoint::new(150, 0)],
     );
     for (temp, expected_min, expected_exact) in [
-        (84, 0u8, Some(0u8)),
-        (85, 80, Some(80)),
+        (79, 0u8, Some(0u8)),
+        (80, 80, Some(80)),
         (89, 80, Some(80)),
         (90, 100, Some(100)),
         (150, 100, Some(100)),

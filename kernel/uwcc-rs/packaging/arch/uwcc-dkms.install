@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 _reload_udev() {
 	if [ -d /run/systemd/system ] && command -v udevadm >/dev/null 2>&1; then
-		udevadm control --reload-rules || true
-		udevadm trigger --subsystem-match=misc --sysname-match=uwcc || true
-		udevadm trigger --subsystem-match=hidraw || true
+		udevadm control --reload-rules 2>/dev/null || true
+		udevadm trigger --subsystem-match=misc --sysname-match=uwcc 2>/dev/null || true
+		for h in /sys/class/hidraw/hidraw*; do
+			[ -e "$h" ] || continue
+			if grep -qi 'HID_ID=.*:0000048D:' "$h/device/uevent" 2>/dev/null; then
+				udevadm trigger --action=change --subsystem-match=hidraw --sysname-match="$(basename "$h")" 2>/dev/null || true
+			fi
+		done
 	fi
 }
 
@@ -13,6 +18,9 @@ post_install() {
 
 post_upgrade() {
 	_reload_udev
+	if [ -d /sys/module/uwcc_rs ]; then
+		echo ":: uwcc_rs is currently loaded; reboot (or stop uccd.service and reload uwcc_rs) to activate the upgraded module."
+	fi
 }
 
 post_remove() {

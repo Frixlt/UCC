@@ -305,7 +305,7 @@ pub struct MockDeterministicClock {
 
 impl Default for MockDeterministicClock {
     fn default() -> Self {
-        Self::new([0u8; 16], 0, 0, 0)
+        Self::new([1u8; 16], 0, 0, 0)
     }
 }
 

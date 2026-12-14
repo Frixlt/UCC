@@ -52,6 +52,21 @@ public:
 };
 } // namespace
 
+class ObservingGuiProxy : public QObject {
+  Q_OBJECT
+  Q_CLASSINFO("D-Bus Interface", "com.uniwill.UccGui")
+  ucc::GuiInstance &m_target;
+public:
+  explicit ObservingGuiProxy(ucc::GuiInstance &target, QObject *parent = nullptr)
+      : QObject(parent), m_target(target) {}
+public slots:
+  void Activate() { m_target.Activate(); }
+  void ActivateWithToken(const QString &token) {
+    QTextStream(stdout) << "TOKEN=" << token << '\n' << Qt::flush;
+    m_target.ActivateWithToken(token);
+  }
+};
+
 class InstanceTest : public QObject {
   Q_OBJECT
   QProcess primary;
@@ -66,10 +81,22 @@ private slots:
     QVERIFY(primary.readAllStandardOutput().contains("READY"));
   }
   void launchTokenIsForwardedToTheExistingWindow() {
-    QProcess second;auto env=QProcessEnvironment::systemEnvironment();env.insert("XDG_ACTIVATION_TOKEN","unit-test-token");second.setProcessEnvironment(env);
-    launch(second);QVERIFY(second.waitForStarted());QVERIFY(second.waitForFinished(4000));QCOMPARE(second.exitCode(),0);
+    QProcess second;
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("XDG_ACTIVATION_TOKEN"), QStringLiteral("unit-test-token"));
+    second.setProcessEnvironment(env);
+    launch(second);
+    QVERIFY(second.waitForStarted());
+    QVERIFY(second.waitForFinished(4000));
+    QCOMPARE(second.exitCode(), 0);
     QVERIFY(second.readAllStandardOutput().contains("FORWARDED"));
-    QVERIFY(primary.waitForReadyRead());QVERIFY(primary.readAllStandardOutput().contains("RESTORED"));
+    QByteArray primaryOut;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (primaryOut += primary.readAllStandardOutput(),
+         primaryOut.contains("TOKEN=unit-test-token\n") && primaryOut.contains("RESTORED")),
+        4000);
+    QVERIFY2(primaryOut.contains("TOKEN=unit-test-token\n"), primaryOut.constData());
+    QVERIFY2(primaryOut.contains("RESTORED"), primaryOut.constData());
   }
   void repeatedLaunchRestoresTheExistingWindow() {
     QProcess second;
@@ -233,6 +260,12 @@ int main(int argc,char **argv) {
     QWidget window;
     instance.setWindow(&window);
     window.showMinimized();
+    ObservingGuiProxy proxy(instance);
+    auto bus = QDBusConnection::sessionBus();
+    bus.unregisterObject(QString::fromLatin1(kGuiPath));
+    if (!bus.registerObject(QString::fromLatin1(kGuiPath), &proxy, QDBusConnection::ExportAllSlots)) {
+      return 3;
+    }
     QTextStream(stdout)<<"READY\n"<<Qt::flush;
     QTimer observed;
     QObject::connect(&observed,&QTimer::timeout,&window,[&] {

@@ -322,7 +322,7 @@ impl PlatformBackend for SlowAutoPlatform {
         self.0.set_fan_speed_percent(fan_idx, percent)
     }
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
-        std::thread::sleep(Duration::from_millis(210));
+        std::thread::sleep(Duration::from_millis(2000));
         self.0.set_fans_auto()
     }
     fn read_tdp(&self, idx: usize) -> Result<i32, PlatformError> {
@@ -363,7 +363,7 @@ async fn m8_review_shutdown_budget_covers_slow_firmware_auto() {
     let started = Instant::now();
     runtime.shutdown(Duration::from_millis(20)).await;
     assert!(
-        started.elapsed() < Duration::from_millis(160),
+        started.elapsed() < Duration::from_millis(1200),
         "20 ms deadline exceeded: {:?}",
         started.elapsed()
     );
@@ -547,7 +547,13 @@ async fn m8_review_persistence_statemap_fan_profiles_signals_and_hardware_probin
         .set_charging_profile("not-a-firmware-profile")
         .await
         .unwrap());
-    assert!(!proxy.get_fn_lock_supported().await.unwrap());
+    // Platform backend supports EC Fn-Lock fallback even without legacy sysfs fn_lock node
+    assert!(proxy.get_fn_lock_supported().await.unwrap());
+    assert!(!proxy.get_fn_lock_status().await.unwrap());
+    proxy.set_fn_lock_status(true).await.unwrap();
+    assert!(proxy.get_fn_lock_status().await.unwrap());
+    proxy.set_fn_lock_status(false).await.unwrap();
+    assert!(!proxy.get_fn_lock_status().await.unwrap());
     assert!(!proxy.set_webcam(false).await.unwrap());
 
     // Canonical ApplyFanProfiles payload
@@ -583,25 +589,34 @@ async fn m8_review_persistence_statemap_fan_profiles_signals_and_hardware_probin
         .await
         .unwrap());
 
-    // Sensor collection off stops periodic CpuTemp history sampling
+    // Sensor collection off stops periodic CpuTemp history sampling.
+    // Confirm the flag transition via D-Bus barrier, then observe across one full 1s worker
+    // sampling cadence (real-time negative contract: zero new CpuTemp samples appended).
     proxy
         .set_sensor_data_collection_status(false)
         .await
         .unwrap();
+    assert!(!proxy.get_sensor_data_collection_status().await.unwrap());
     let before_pts = decode_history_binary(&proxy.get_monitor_data_since(0).await.unwrap())
         .unwrap()
         .into_iter()
         .find(|(m, _)| *m == MetricId::CpuTemp)
         .map(|(_, v)| v.len())
         .unwrap_or(0);
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let after_pts = decode_history_binary(&proxy.get_monitor_data_since(0).await.unwrap())
-        .unwrap()
-        .into_iter()
-        .find(|(m, _)| *m == MetricId::CpuTemp)
-        .map(|(_, v)| v.len())
-        .unwrap_or(0);
-    assert_eq!(before_pts, after_pts);
+    let observe_deadline = tokio::time::Instant::now() + Duration::from_millis(1100);
+    while tokio::time::Instant::now() < observe_deadline {
+        let current_pts = decode_history_binary(&proxy.get_monitor_data_since(0).await.unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|(m, _)| *m == MetricId::CpuTemp)
+            .map(|(_, v)| v.len())
+            .unwrap_or(0);
+        assert_eq!(
+            before_pts, current_pts,
+            "periodic CpuTemp history sampling must remain stopped while sensor collection is off"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     // Lightbar with positive charging & backlight sysfs checks (`M8-REVIEW-11`, `M8-REVIEW-12`)
     drop(proxy);

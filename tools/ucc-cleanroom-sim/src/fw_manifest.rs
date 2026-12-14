@@ -23,6 +23,7 @@ pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum JSON nesting depth (`P1-11`).
 pub const MAX_JSON_DEPTH: usize = 16;
+pub const MAX_SSDT_COUNT: usize = 64;
 
 /// Single firmware artifact entry inside `UCC_LOCAL_FW_MANIFEST`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,10 +205,11 @@ impl LocalFwManifest {
                 path: canonical_manifest,
             });
         }
-        let file = fs::File::open(&canonical_manifest).map_err(|e| ManifestError::IoError {
-            path: manifest_path.to_path_buf(),
-            message: e.to_string(),
-        })?;
+        let file =
+            open_nofollow_nonblock(&canonical_manifest).map_err(|e| ManifestError::IoError {
+                path: manifest_path.to_path_buf(),
+                message: e.to_string(),
+            })?;
         let meta = file.metadata().map_err(|e| ManifestError::IoError {
             path: canonical_manifest.clone(),
             message: e.to_string(),
@@ -280,6 +282,12 @@ impl LocalFwManifest {
     }
 
     fn validate_format(&self) -> Result<(), ManifestError> {
+        if self.ssdts.len() > MAX_SSDT_COUNT {
+            return Err(ManifestError::ParseError(format!(
+                "ssdts count {} exceeds safety cap {MAX_SSDT_COUNT}",
+                self.ssdts.len()
+            )));
+        }
         validate_sha256_format("ec_rom", &self.ec_rom.sha256)?;
         validate_sha256_format("dsdt_aml", &self.dsdt_aml.sha256)?;
         validate_sha256_format("dsdt_dsl", &self.dsdt_dsl.sha256)?;
@@ -397,10 +405,11 @@ fn validate_artifact(
             path: artifact.path.clone(),
         });
     }
-    let mut file = fs::File::open(&canonical_artifact).map_err(|e| ManifestError::IoError {
-        path: artifact.path.clone(),
-        message: e.to_string(),
-    })?;
+    let mut file =
+        open_nofollow_nonblock(&canonical_artifact).map_err(|e| ManifestError::IoError {
+            path: artifact.path.clone(),
+            message: e.to_string(),
+        })?;
     let meta = file.metadata().map_err(|e| ManifestError::IoError {
         path: artifact.path.clone(),
         message: e.to_string(),
@@ -455,7 +464,7 @@ pub fn sha256_file(path: &Path) -> Result<String, ManifestError> {
             path: path.to_path_buf(),
         });
     }
-    let mut file = fs::File::open(path).map_err(|e| ManifestError::IoError {
+    let mut file = open_nofollow_nonblock(path).map_err(|e| ManifestError::IoError {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
@@ -482,15 +491,116 @@ pub fn sha256_file(path: &Path) -> Result<String, ManifestError> {
     sha256_reader(&mut file, path)
 }
 
+#[cfg(unix)]
+const fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100 | 0x0004
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0x20000 | 0x0800
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000 | 0x0800
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    {
+        0x20000 | 0x0080
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x20000 | 0x4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        )
+    )))]
+    {
+        0
+    }
+}
+
+fn open_nofollow_nonblock(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_nofollow_nonblock_flags());
+    }
+    opts.open(path)
+}
+
 fn sha256_reader(reader: &mut impl Read, path: &Path) -> Result<String, ManifestError> {
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; 64 * 1024];
     let mut total_read = 0u64;
     loop {
-        let n = reader.read(&mut buf).map_err(|e| ManifestError::IoError {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(ManifestError::IoError {
+                    path: path.to_path_buf(),
+                    message: e.to_string(),
+                });
+            }
+        };
         if n == 0 {
             break;
         }
@@ -558,12 +668,11 @@ impl Sha256 {
                 self.buf_len = 0;
             }
         }
-        while input.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&input[..64]);
-            self.compress(&block);
-            input = &input[64..];
+        let (blocks, remainder) = input.as_chunks::<64>();
+        for block in blocks {
+            self.compress(block);
         }
+        input = remainder;
         if !input.is_empty() {
             self.buf[..input.len()].copy_from_slice(input);
             self.buf_len = input.len();
@@ -669,6 +778,11 @@ fn parse_toml_like_manifest(input: &str) -> Result<LocalFwManifest, ManifestErro
             if name != "ssdts" {
                 return Err(ManifestError::ParseError(format!(
                     "line {line_no}: unknown array table '[[{name}]]'"
+                )));
+            }
+            if ssdts.len() >= MAX_SSDT_COUNT {
+                return Err(ManifestError::ParseError(format!(
+                    "ssdts count exceeds safety cap {MAX_SSDT_COUNT}"
                 )));
             }
             ssdts.push(BTreeMap::new());
@@ -816,11 +930,11 @@ fn parse_quoted_string(raw: &str, line_no: usize) -> Result<String, ManifestErro
 
 fn artifact_from_map(
     mut map: BTreeMap<String, String>,
-    field: &'static str,
+    _field: &'static str,
 ) -> Result<FirmwareArtifact, ManifestError> {
     let path = map
         .remove("path")
-        .ok_or(ManifestError::MissingField(field))?;
+        .ok_or(ManifestError::MissingField("path"))?;
     let sha256 = map
         .remove("sha256")
         .ok_or(ManifestError::MissingField("sha256"))?;
@@ -1056,6 +1170,12 @@ fn parse_json_manifest(input: &str) -> Result<LocalFwManifest, ManifestError> {
     let ssdts = match obj.remove("ssdts") {
         None => Vec::new(),
         Some(JsonValue::Array(items)) => {
+            if items.len() > MAX_SSDT_COUNT {
+                return Err(ManifestError::ParseError(format!(
+                    "ssdts count {} exceeds safety cap {MAX_SSDT_COUNT}",
+                    items.len()
+                )));
+            }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 out.push(extract_json_artifact(item, "ssdts")?);
@@ -1094,11 +1214,21 @@ fn extract_json_artifact(
     };
     let path = match map.remove("path") {
         Some(JsonValue::String(s)) => s,
-        _ => return Err(ManifestError::MissingField(field)),
+        Some(_) => {
+            return Err(ManifestError::ParseError(format!(
+                "field '{field}.path' must be a JSON string"
+            )))
+        }
+        None => return Err(ManifestError::MissingField("path")),
     };
     let sha256 = match map.remove("sha256") {
         Some(JsonValue::String(s)) => s,
-        _ => return Err(ManifestError::MissingField("sha256")),
+        Some(_) => {
+            return Err(ManifestError::ParseError(format!(
+                "field '{field}.sha256' must be a JSON string"
+            )))
+        }
+        None => return Err(ManifestError::MissingField("sha256")),
     };
     if let Some((unknown, _)) = map.into_iter().next() {
         return Err(ManifestError::ParseError(format!(

@@ -4,7 +4,7 @@
 //! Target kernel: Linux 7.3+ with `CONFIG_RUST=y`.
 //!
 //! Architecture:
-//! - Driver state, strict EC/SMRW/PWUP validation (`validation.rs`),
+//! - Driver state, strict EC/SMRW/PWUP/GPU-power/MUX validation (`validation.rs`),
 //!   64-entry monotonic WMI event ring buffer (`ring_buffer.rs`), and
 //!   ioctl/WMI dispatch entry points live in Rust.
 //! - Minimal C FFI (`acpi_shim.c`) wraps Linux 7.3 ACPI (`INOU0000`),
@@ -20,7 +20,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_ulong;
 use core::marker::PhantomData;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel::prelude::*;
 
@@ -123,7 +123,14 @@ extern "C" {
     fn uwcc_misc_register() -> i32;
     fn uwcc_misc_deregister();
     fn uwcc_acpi_ec_read(addr: u16, out_val: *mut u8) -> i32;
-    fn uwcc_acpi_ec_rmw(addr: u16, write_mask: u8, force_clear_mask: u8, val: u8) -> i32;
+    fn uwcc_acpi_ec_rmw(
+        owner_ctx: *const core::ffi::c_void,
+        expected_gen: u64,
+        addr: u16,
+        write_mask: u8,
+        force_clear_mask: u8,
+        val: u8,
+    ) -> i32;
     fn uwcc_acpi_smrw(offset: u16, len: u16, out_buf: *mut u8) -> i32;
     fn uwcc_acpi_pwup(enable: u32, level: u32) -> i32;
     fn uwcc_acpi_gpu_power(op: u32, value: u32) -> i32;
@@ -165,7 +172,9 @@ struct InfoCell(UnsafeCell<UwccInfo>);
 // registered and read-only thereafter (synchronized via `UWCC_READY`).
 unsafe impl Sync for InfoCell {}
 
+static WMI_READY: AtomicBool = AtomicBool::new(false);
 static UWCC_READY: AtomicBool = AtomicBool::new(false);
+static WMI_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 static DRIVER_STATE: StateCell = StateCell(UnsafeCell::new(DriverState::new()));
 static DRIVER_INFO: InfoCell = InfoCell(UnsafeCell::new(UwccInfo {
     api_version: UWCC_API_VERSION,
@@ -230,10 +239,11 @@ pub extern "C" fn uwcc_rs_on_wmi_event(code: u32, payload: u32) {
     };
 
     let pushed = with_state(|s| {
-        if !UWCC_READY.load(Ordering::Acquire) {
+        if !WMI_READY.load(Ordering::Acquire) {
             return false;
         }
         let _ = s.ring.push(event);
+        WMI_WRITE_SEQ.store(s.ring.write_seq(), Ordering::Release);
         true
     });
 
@@ -249,13 +259,13 @@ pub extern "C" fn uwcc_rs_on_wmi_event(code: u32, payload: u32) {
 /// replay stale historical events already in the ring buffer.
 #[no_mangle]
 pub extern "C" fn uwcc_rs_wmi_open_cursor() -> u64 {
-    with_state(|s| s.ring.write_seq())
+    WMI_WRITE_SEQ.load(Ordering::Acquire)
 }
 
 /// Peeks the next unread WMI event for a reader at `read_seq` without mutating the ring.
 ///
 /// Returns `1` if an event was copied into `out_event`, `0` if the ring is empty and
-/// the driver is ready, or `-1` if the ring is empty and the driver is shutting down.
+/// the driver is ready, `-1` if the ring is empty and shutting down, or `-EINVAL` (`-22`) on null pointers.
 ///
 /// # Safety
 ///
@@ -269,6 +279,12 @@ pub unsafe extern "C" fn uwcc_rs_wmi_peek(
     out_skipped: *mut u64,
 ) -> i32 {
     if out_event.is_null() || out_next_seq.is_null() {
+        return ERRNO_EINVAL;
+    }
+
+    let cur_write_seq = WMI_WRITE_SEQ.load(Ordering::Acquire);
+    let behind = cur_write_seq.wrapping_sub(read_seq);
+    if (behind == 0 || behind > (1u64 << 63)) && UWCC_READY.load(Ordering::Acquire) {
         return 0;
     }
 
@@ -294,29 +310,35 @@ pub unsafe extern "C" fn uwcc_rs_wmi_peek(
     }
 }
 
-/// Evaluates `/dev/uwcc` poll readiness at `read_seq` under a single lock acquisition.
+/// Returns `true` if unread WMI events exist after `read_seq` (lock-free via `WMI_WRITE_SEQ`).
+#[inline]
+fn wmi_has_unread_at(read_seq: u64) -> bool {
+    let behind = WMI_WRITE_SEQ.load(Ordering::Acquire).wrapping_sub(read_seq);
+    behind > 0 && behind <= (1u64 << 63)
+}
+
+/// Evaluates `/dev/uwcc` poll readiness at `read_seq` lock-free via `WMI_WRITE_SEQ`.
 ///
 /// Returns `1` if unread data is available, `-1` if empty and shutting down, or `0` otherwise.
 #[no_mangle]
 pub extern "C" fn uwcc_rs_wmi_poll_state(read_seq: u64) -> i32 {
-    with_state(|s| {
-        if s.ring.has_data_at(read_seq) {
+    if wmi_has_unread_at(read_seq) {
+        1
+    } else if !UWCC_READY.load(Ordering::Acquire) {
+        if wmi_has_unread_at(read_seq) {
             1
-        } else if !UWCC_READY.load(Ordering::Acquire) {
-            -1
         } else {
-            0
+            -1
         }
-    })
+    } else {
+        0
+    }
 }
 
 /// Waitqueue predicate for blocking `read()` on `/dev/uwcc` at per-fd cursor `read_seq`.
 #[no_mangle]
 pub extern "C" fn uwcc_rs_wmi_has_data_or_shutdown_at(read_seq: u64) -> bool {
-    if !UWCC_READY.load(Ordering::Acquire) {
-        return true;
-    }
-    with_state(|s| !UWCC_READY.load(Ordering::Acquire) || s.ring.has_data_at(read_seq))
+    !UWCC_READY.load(Ordering::Acquire) || wmi_has_unread_at(read_seq)
 }
 
 /// Handles `UWCC_IOC_GET_INFO` lock-free (read-only after init).
@@ -381,6 +403,8 @@ pub unsafe extern "C" fn uwcc_rs_ioctl_ec_read(reg: *mut UwccEcReg) -> i32 {
 /// `reg` must be either null or a valid, readable pointer to `UwccEcReg`.
 #[no_mangle]
 pub unsafe extern "C" fn uwcc_rs_ioctl_ec_write(
+    owner_ctx: *const core::ffi::c_void,
+    expected_gen: u64,
     reg: *const UwccEcReg,
     writable: bool,
     sys_admin: bool,
@@ -404,7 +428,16 @@ pub unsafe extern "C" fn uwcc_rs_ioctl_ec_write(
     let write_mask = ec_write_mask(req.addr);
     let force_clear_mask = ec_write_clear_mask(req.addr);
     // SAFETY: Address, permissions, and RMW bitmask policy were validated above.
-    unsafe { uwcc_acpi_ec_rmw(req.addr, write_mask, force_clear_mask, req.val) }
+    unsafe {
+        uwcc_acpi_ec_rmw(
+            owner_ctx,
+            expected_gen,
+            req.addr,
+            write_mask,
+            force_clear_mask,
+            req.val,
+        )
+    }
 }
 
 /// Validates bounds and dispatches `UWCC_IOC_SMRW`.
@@ -558,7 +591,8 @@ impl kernel::Module for UwccModule {
         // Neither hwmon nor /dev/uwcc is exposed yet.
         with_state(|s| {
             s.ring.clear();
-            UWCC_READY.store(true, Ordering::Release);
+            WMI_WRITE_SEQ.store(s.ring.write_seq(), Ordering::Release);
+            WMI_READY.store(true, Ordering::Release);
         });
 
         let mut caps = UwccAcpiCaps::default();
@@ -566,7 +600,7 @@ impl kernel::Module for UwccModule {
         let ret = unsafe { uwcc_acpi_init(&mut caps) };
         if let Err(err) = c_ret_to_result(ret) {
             with_state(|_s| {
-                UWCC_READY.store(false, Ordering::Release);
+                WMI_READY.store(false, Ordering::Release);
             });
             return Err(err);
         }
@@ -596,6 +630,7 @@ impl kernel::Module for UwccModule {
         let misc_ret = unsafe { uwcc_misc_register() };
         if let Err(err) = c_ret_to_result(misc_ret) {
             with_state(|_s| {
+                WMI_READY.store(false, Ordering::Release);
                 UWCC_READY.store(false, Ordering::Release);
             });
             // SAFETY: Wake blocked readers, then unregister hwmon and tear down WMI/ACPI handles.
@@ -621,6 +656,7 @@ impl kernel::Module for UwccModule {
 impl Drop for UwccModule {
     fn drop(&mut self) {
         with_state(|_s| {
+            WMI_READY.store(false, Ordering::Release);
             UWCC_READY.store(false, Ordering::Release);
         });
         // SAFETY: Wake blocked /dev/uwcc readers, then deregister /dev/uwcc,

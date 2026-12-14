@@ -6,8 +6,9 @@ Security fixes are provided for the latest stable release series on `main`:
 
 | Version | Supported |
 | :--- | :--- |
-| `1.0.x` | Yes |
-| `1.0.0-rc*` | Upgrade to `1.0.0` |
+| `1.2.x` | Yes |
+| `1.1.x` | Upgrade to `1.2.x` |
+| `1.0.x` | Upgrade to `1.2.x` |
 | `< 1.0.0` (`0.3.0` legacy C++) | No |
 
 ## Reporting a Vulnerability

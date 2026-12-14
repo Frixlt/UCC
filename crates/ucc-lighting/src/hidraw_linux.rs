@@ -27,13 +27,17 @@ pub const DEFAULT_DEV_ROOT: &str = "/dev";
 /// Maximum HID feature report payload length representable by Linux 14-bit `_IOC_SIZEBITS`.
 pub const HIDRAW_MAX_FEATURE_REPORT_LEN: usize = 0x3FFF;
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const MAX_IOCTL_EINTR_RETRIES: usize = 8;
 
 const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
 const IOC_RDWR: u32 = IOC_WRITE | IOC_READ;
 const HIDRAW_IOC_MAGIC: u32 = b'H' as u32;
+#[cfg(target_os = "linux")]
+const HIDRAW_NR_GRDESCSIZE: u32 = 0x01;
+#[cfg(target_os = "linux")]
+const HIDRAW_NR_GRDESC: u32 = 0x02;
 #[cfg(target_os = "linux")]
 const HIDRAW_NR_GRAWINFO: u32 = 0x03;
 const HIDRAW_NR_SFEATURE: u32 = 0x06;
@@ -47,6 +51,25 @@ struct HidrawDevinfo {
     vendor: i16,
     product: i16,
 }
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct HidrawReportDescriptor {
+    size: u32,
+    value: [u8; 4096],
+}
+
+#[cfg(target_os = "linux")]
+const HIDIOCGRDESCSIZE: u32 = (IOC_READ << 30)
+    | ((std::mem::size_of::<i32>() as u32) << 16)
+    | (HIDRAW_IOC_MAGIC << 8)
+    | HIDRAW_NR_GRDESCSIZE;
+
+#[cfg(target_os = "linux")]
+const HIDIOCGRDESC: u32 = (IOC_READ << 30)
+    | ((std::mem::size_of::<HidrawReportDescriptor>() as u32) << 16)
+    | (HIDRAW_IOC_MAGIC << 8)
+    | HIDRAW_NR_GRDESC;
 
 #[cfg(target_os = "linux")]
 const HIDIOCGRAWINFO: u32 = (IOC_READ << 30)
@@ -68,6 +91,61 @@ pub const fn hidiocgfeature_request(len: usize) -> Option<u32> {
         return None;
     }
     Some((IOC_RDWR << 30) | ((len as u32) << 16) | (HIDRAW_IOC_MAGIC << 8) | HIDRAW_NR_GFEATURE)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn validate_hidiocsfeature_result(ret: i32, payload_len: usize) -> Result<(), LightingError> {
+    if ret < 0 {
+        return Err(LightingError::Io(std::io::Error::last_os_error()));
+    }
+    if (ret as usize) < payload_len {
+        return Err(LightingError::Io(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            format!("HIDIOCSFEATURE short write: wrote {ret} of {payload_len} payload bytes"),
+        )));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn write_hidraw_output_report<W: std::io::Write>(
+    writer: &mut W,
+    slice: &[u8],
+    payload_len: usize,
+) -> Result<(), LightingError> {
+    let mut attempt = 0usize;
+    loop {
+        match writer.write(slice) {
+            Ok(written) => {
+                if written < payload_len {
+                    return Err(LightingError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        format!(
+                            "hidraw output report short write: wrote {written} of {payload_len} payload bytes"
+                        ),
+                    )));
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                let is_eintr = err.kind() == std::io::ErrorKind::Interrupted || {
+                    #[cfg(unix)]
+                    {
+                        err.raw_os_error() == Some(libc::EINTR)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        false
+                    }
+                };
+                if is_eintr && attempt < MAX_IOCTL_EINTR_RETRIES {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(LightingError::Io(err));
+            }
+        }
+    }
 }
 
 /// Parses `(vendor_id, product_id)` from a Linux HID sysfs `device/uevent` file.
@@ -308,6 +386,9 @@ fn hidraw_numeric_index(name: &str) -> u32 {
 }
 
 /// Real Linux `/dev/hidraw*` implementation of [`HidDeviceTransport`].
+#[cfg(target_os = "linux")]
+type KnownHidIdentityMap = BTreeMap<String, (u16, u16, Option<u16>)>;
+
 #[derive(Debug, Clone)]
 pub struct HidrawDeviceTransport {
     sysfs_hidraw_root: PathBuf,
@@ -315,7 +396,7 @@ pub struct HidrawDeviceTransport {
     #[cfg(target_os = "linux")]
     open_files: HandleSlotCache<fs::File>,
     #[cfg(target_os = "linux")]
-    known_ids: Arc<Mutex<BTreeMap<String, (u16, u16)>>>,
+    known_ids: Arc<Mutex<KnownHidIdentityMap>>,
 }
 
 impl Default for HidrawDeviceTransport {
@@ -324,7 +405,7 @@ impl Default for HidrawDeviceTransport {
             sysfs_hidraw_root: PathBuf::from(DEFAULT_SYSFS_HIDRAW_ROOT),
             dev_root: PathBuf::from(DEFAULT_DEV_ROOT),
             #[cfg(target_os = "linux")]
-            open_files: HandleSlotCache::new(),
+            open_files: HandleSlotCache::default(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -343,7 +424,7 @@ impl HidrawDeviceTransport {
             sysfs_hidraw_root: sysfs_hidraw_root.into(),
             dev_root: PathBuf::from(DEFAULT_DEV_ROOT),
             #[cfg(target_os = "linux")]
-            open_files: HandleSlotCache::new(),
+            open_files: HandleSlotCache::default(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -355,7 +436,7 @@ impl HidrawDeviceTransport {
             sysfs_hidraw_root: sysfs_hidraw_root.into(),
             dev_root: dev_root.into(),
             #[cfg(target_os = "linux")]
-            open_files: HandleSlotCache::new(),
+            open_files: HandleSlotCache::default(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -378,13 +459,6 @@ impl HidrawDeviceTransport {
                 }
             }
         }
-        if self.dev_root == Path::new(DEFAULT_DEV_ROOT) {
-            if let Some(name) = path.strip_prefix("/dev/") {
-                if is_valid_hidraw_name(name) {
-                    return Some(name);
-                }
-            }
-        }
         None
     }
 
@@ -399,10 +473,32 @@ impl HidrawDeviceTransport {
         })?;
         let target = self.dev_root.join(name);
 
+        if let Ok(pre_meta) = fs::symlink_metadata(&target) {
+            if !pre_meta.file_type().is_char_device() {
+                return Err(LightingError::InvalidConfig(format!(
+                    "Refusing ioctl on non-character device: {}",
+                    target.display()
+                )));
+            }
+        }
+
+        let expected_id = self
+            .known_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .copied();
+        let Some((expected_vid, expected_pid, expected_usage_page)) = expected_id else {
+            return Err(LightingError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("HID device path not enumerated: {path}"),
+            )));
+        };
+
         let mut opts = OpenOptions::new();
         opts.read(true)
             .write(true)
-            .custom_flags(libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         let file = opts.open(&target).map_err(LightingError::Io)?;
         let meta = file.metadata().map_err(LightingError::Io)?;
         if !meta.file_type().is_char_device() {
@@ -439,27 +535,6 @@ impl HidrawDeviceTransport {
         };
         let actual_vid = info.vendor as u16;
         let actual_pid = info.product as u16;
-        let expected_id = self
-            .known_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .copied()
-            .or_else(|| {
-                let uevent_path = self.sysfs_hidraw_root.join(name).join("device/uevent");
-                read_sysfs_attr_string_bounded(
-                    &uevent_path,
-                    &self.sysfs_hidraw_root,
-                    MAX_SYSFS_UEVENT_BYTES,
-                )
-                .and_then(|u| parse_hid_id_from_uevent(&u))
-            });
-        let Some((expected_vid, expected_pid)) = expected_id else {
-            return Err(LightingError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Unable to verify expected HID VID/PID for {path}"),
-            )));
-        };
         if actual_vid != expected_vid || actual_pid != expected_pid {
             return Err(LightingError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -467,6 +542,75 @@ impl HidrawDeviceTransport {
                     "HID device mismatch on {path}: expected {expected_vid:04X}:{expected_pid:04X}, got {actual_vid:04X}:{actual_pid:04X}"
                 ),
             )));
+        }
+        if let Some(exp_up) = expected_usage_page {
+            let mut desc_size: i32 = 0;
+            let mut sz_attempt = 0usize;
+            loop {
+                // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor.
+                let ret = unsafe {
+                    libc::ioctl(
+                        file.as_raw_fd(),
+                        HIDIOCGRDESCSIZE as libc::Ioctl,
+                        &mut desc_size as *mut i32,
+                    )
+                };
+                if ret >= 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if (err.kind() == std::io::ErrorKind::Interrupted
+                    || err.raw_os_error() == Some(libc::EINTR))
+                    && sz_attempt < MAX_IOCTL_EINTR_RETRIES
+                {
+                    sz_attempt += 1;
+                    continue;
+                }
+                return Err(LightingError::Io(err));
+            }
+            if desc_size <= 0 || (desc_size as usize) > 4096 {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("HID report descriptor size out of range on {path}: {desc_size}"),
+                )));
+            }
+            let mut rdesc = HidrawReportDescriptor {
+                size: desc_size as u32,
+                value: [0u8; 4096],
+            };
+            let mut rd_attempt = 0usize;
+            loop {
+                // SAFETY: `file` is a validated `/dev/hidraw*` char device and `rdesc.size <= 4096`.
+                let ret = unsafe {
+                    libc::ioctl(
+                        file.as_raw_fd(),
+                        HIDIOCGRDESC as libc::Ioctl,
+                        &mut rdesc as *mut HidrawReportDescriptor,
+                    )
+                };
+                if ret >= 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if (err.kind() == std::io::ErrorKind::Interrupted
+                    || err.raw_os_error() == Some(libc::EINTR))
+                    && rd_attempt < MAX_IOCTL_EINTR_RETRIES
+                {
+                    rd_attempt += 1;
+                    continue;
+                }
+                return Err(LightingError::Io(err));
+            }
+            let len = (rdesc.size as usize).min(4096);
+            let actual_up = parse_hid_report_descriptor_usage_page(&rdesc.value[..len]);
+            if actual_up != Some(exp_up) {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "HID usage page mismatch on {path}: expected 0x{exp_up:04X}, got {actual_up:?}"
+                    ),
+                )));
+            }
         }
         Ok(file)
     }
@@ -476,10 +620,13 @@ impl HidrawDeviceTransport {
     where
         F: FnMut(&mut fs::File) -> Result<T, LightingError>,
     {
+        let name = self.hidraw_name_from_path(path).ok_or_else(|| {
+            LightingError::InvalidConfig(format!("Invalid hidraw device path: {path}"))
+        })?;
         // Evict stale handle on any I/O failure and let `UniwillHidTransport` perform the single
         // top-level retry (prevents 2x2 double-retry amplification across layers).
         self.open_files
-            .with_handle(path, || self.open_hidraw_file(path), op)
+            .with_handle(name, || self.open_hidraw_file(path), op)
     }
 }
 
@@ -494,10 +641,13 @@ impl HidDeviceTransport for HidrawDeviceTransport {
             Ok(iter) => iter,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 #[cfg(target_os = "linux")]
-                self.known_ids
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
+                {
+                    self.known_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    self.open_files.clear();
+                }
                 return Ok(Vec::new());
             }
             Err(err) => return Err(LightingError::Io(err)),
@@ -534,7 +684,10 @@ impl HidDeviceTransport for HidrawDeviceTransport {
             };
             let dev_path = self.dev_root.join(&name).to_string_lossy().into_owned();
             #[cfg(target_os = "linux")]
-            discovered_ids.insert(name, (vendor_id, product_id));
+            {
+                let usage_page = self.device_usage_page(&dev_path);
+                discovered_ids.insert(name, (vendor_id, product_id, usage_page));
+            }
             devices.push(HidDeviceInfo {
                 vendor_id,
                 product_id,
@@ -544,6 +697,8 @@ impl HidDeviceTransport for HidrawDeviceTransport {
         #[cfg(target_os = "linux")]
         {
             *self.known_ids.lock().unwrap_or_else(|e| e.into_inner()) = discovered_ids;
+            // Re-evict any handle opened concurrently against stale pre-enumeration `known_ids`.
+            self.open_files.clear();
         }
         Ok(devices)
     }
@@ -591,6 +746,7 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 // `req` is `HIDIOCSFEATURE(total_len)`, and `ptr` points to `total_len` valid bytes.
                 let ret = unsafe { libc::ioctl(file.as_raw_fd(), req as libc::Ioctl, ptr) };
                 if ret >= 0 {
+                    validate_hidiocsfeature_result(ret, report.len())?;
                     break;
                 }
                 let err = std::io::Error::last_os_error();
@@ -615,8 +771,6 @@ impl HidDeviceTransport for HidrawDeviceTransport {
 
     #[cfg(target_os = "linux")]
     fn send_output_report(&self, path: &str, report: &[u8]) -> Result<(), LightingError> {
-        use std::io::Write;
-
         if report.is_empty() || report.len() > 64 {
             return Err(LightingError::InvalidConfig(format!(
                 "Invalid HID output report length: {}",
@@ -630,7 +784,7 @@ impl HidDeviceTransport for HidrawDeviceTransport {
         buf[1..=report.len()].copy_from_slice(report);
         let slice = &buf[..=report.len()];
         self.with_hidraw_file(path, |file| {
-            file.write_all(slice).map_err(LightingError::Io)
+            write_hidraw_output_report(file, slice, report.len())
         })
     }
 
@@ -648,19 +802,24 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 "Invalid HID feature report length: 0".to_string(),
             ));
         }
-        // Linux `usbhid_get_raw_report()` does not skip `buf[0]` or decrement `count` for
-        // unnumbered reports (Report ID `0x00`): it transfers `len` bytes directly into `buf[0..]`.
-        let req = hidiocgfeature_request(len).ok_or_else(|| {
+        // Linux `usbhid_get_raw_report()` expects `buf[0]` to hold the Report ID (`0x00` for
+        // unnumbered reports), increments `buf++` / decrements `count--`, transfers `len` payload
+        // bytes into `buf[1..]`, and returns `payload_len + 1`.
+        let total_len = len.checked_add(1).ok_or_else(|| {
+            LightingError::InvalidConfig(format!("Invalid HID feature report length: {len}"))
+        })?;
+        let req = hidiocgfeature_request(total_len).ok_or_else(|| {
             LightingError::InvalidConfig(format!("Invalid HID feature report length: {len}"))
         })?;
         self.with_hidraw_file(path, |file| {
-            let mut buf = vec![0u8; len];
+            let mut buf = vec![0u8; total_len];
             let mut attempt = 0usize;
             let ret = loop {
                 buf.fill(0);
                 buf[0] = 0x00;
                 // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor,
-                // `req` is `HIDIOCGFEATURE(len)`, and `buf` is a valid mutable byte buffer of `len` bytes.
+                // `req` is `HIDIOCGFEATURE(total_len)`, and `buf` is a valid mutable byte buffer
+                // of `total_len` bytes.
                 let ret =
                     unsafe { libc::ioctl(file.as_raw_fd(), req as libc::Ioctl, buf.as_mut_ptr()) };
                 if ret >= 0 {
@@ -676,15 +835,14 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 }
                 return Err(LightingError::Io(err));
             };
-            if ret == 0 {
+            let received = (ret as usize).min(total_len);
+            if received <= 1 {
                 return Err(LightingError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "empty HID feature report",
                 )));
             }
-            let received = (ret as usize).min(len);
-            buf.truncate(received);
-            Ok(buf)
+            Ok(buf[1..received].to_vec())
         })
     }
 
@@ -717,33 +875,237 @@ impl HidDeviceTransport for HidrawDeviceTransport {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn validate_hidiocsfeature_result_checks_short_writes() {
+        let payload_len = 8;
+
+        match validate_hidiocsfeature_result(0, payload_len) {
+            Err(LightingError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::WriteZero),
+            other => panic!("expected WriteZero for ret == 0, got {other:?}"),
+        }
+
+        match validate_hidiocsfeature_result(4, payload_len) {
+            Err(LightingError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::WriteZero),
+            other => panic!("expected WriteZero for 0 < ret < payload_len, got {other:?}"),
+        }
+
+        assert!(validate_hidiocsfeature_result(payload_len as i32, payload_len).is_ok());
+        assert!(validate_hidiocsfeature_result((payload_len + 1) as i32, payload_len).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn read_sysfs_attr_bounded_rejects_symlinks_and_oversized_files() {
-        let base = std::env::temp_dir().join(format!(
-            "ucc_lighting_sysfs_attr_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
 
         let target = base.join("target");
         fs::write(&target, "0001").unwrap();
         let link = base.join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(read_sysfs_attr_bounded(&link, &base, MAX_SYSFS_SHORT_ATTR_BYTES).is_none());
+        assert!(read_sysfs_attr_bounded(&link, base, MAX_SYSFS_SHORT_ATTR_BYTES).is_none());
 
         let big = base.join("big");
         fs::write(&big, vec![b'a'; MAX_SYSFS_SHORT_ATTR_BYTES + 1]).unwrap();
-        assert!(read_sysfs_attr_bounded(&big, &base, MAX_SYSFS_SHORT_ATTR_BYTES).is_none());
+        assert!(read_sysfs_attr_bounded(&big, base, MAX_SYSFS_SHORT_ATTR_BYTES).is_none());
 
         assert_eq!(
-            read_sysfs_attr_string_bounded(&target, &base, MAX_SYSFS_SHORT_ATTR_BYTES).as_deref(),
+            read_sysfs_attr_string_bounded(&target, base, MAX_SYSFS_SHORT_ATTR_BYTES).as_deref(),
             Some("0001")
         );
-        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_hidraw_output_report_retries_eintr_and_rejects_short_writes() {
+        use std::io::Write;
+
+        struct ScriptedWriter {
+            outcomes: std::collections::VecDeque<std::io::Result<usize>>,
+            calls: usize,
+        }
+
+        impl Write for ScriptedWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                self.outcomes
+                    .pop_front()
+                    .expect("unexpected extra write() call")
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let payload_len = 64usize;
+        let slice = [0u8; 65];
+
+        // 1. Retries EINTR up to MAX_IOCTL_EINTR_RETRIES times, then succeeds on written == payload_len.
+        let mut outcomes = std::collections::VecDeque::new();
+        for _ in 0..MAX_IOCTL_EINTR_RETRIES {
+            outcomes.push_back(Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "EINTR",
+            )));
+        }
+        outcomes.push_back(Ok(payload_len));
+        let mut writer = ScriptedWriter { outcomes, calls: 0 };
+        assert!(write_hidraw_output_report(&mut writer, &slice, payload_len).is_ok());
+        assert_eq!(writer.calls, MAX_IOCTL_EINTR_RETRIES + 1);
+
+        // 2. Exceeding MAX_IOCTL_EINTR_RETRIES fails with Interrupted.
+        let mut outcomes = std::collections::VecDeque::new();
+        for _ in 0..=MAX_IOCTL_EINTR_RETRIES {
+            outcomes.push_back(Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "EINTR",
+            )));
+        }
+        let mut writer = ScriptedWriter { outcomes, calls: 0 };
+        match write_hidraw_output_report(&mut writer, &slice, payload_len) {
+            Err(LightingError::Io(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+            }
+            other => panic!("expected Interrupted error, got {other:?}"),
+        }
+        assert_eq!(writer.calls, MAX_IOCTL_EINTR_RETRIES + 1);
+
+        // 3. Short write fails immediately with WriteZero in a single write() call (never splits report).
+        for short_len in [0usize, 32, payload_len - 1] {
+            let mut writer = ScriptedWriter {
+                outcomes: std::collections::VecDeque::from([Ok(short_len)]),
+                calls: 0,
+            };
+            match write_hidraw_output_report(&mut writer, &slice, payload_len) {
+                Err(LightingError::Io(err)) => {
+                    assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+                }
+                other => panic!("expected WriteZero for short_len={short_len}, got {other:?}"),
+            }
+            assert_eq!(
+                writer.calls, 1,
+                "short write must fail immediately without issuing a second fragmented write()"
+            );
+        }
+
+        // 4. Full slice write (payload_len + 1) also succeeds in a single call.
+        let mut writer = ScriptedWriter {
+            outcomes: std::collections::VecDeque::from([Ok(payload_len + 1)]),
+            calls: 0,
+        };
+        assert!(write_hidraw_output_report(&mut writer, &slice, payload_len).is_ok());
+        assert_eq!(writer.calls, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_hidraw_file_rejects_unenumerated_device_before_open_even_with_sysfs_uevent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let sysfs_root = tmp.path().join("sysfs");
+        let dev_root = tmp.path().join("dev");
+        let uevent_dir = sysfs_root.join("hidraw0").join("device");
+        fs::create_dir_all(&uevent_dir).expect("create sysfs uevent dir");
+        fs::create_dir_all(&dev_root).expect("create dev root");
+        fs::write(uevent_dir.join("uevent"), "HID_ID=0003:0000048D:0000600B\n")
+            .expect("write uevent");
+
+        let transport = HidrawDeviceTransport::with_roots(&sysfs_root, &dev_root);
+        let target_path = dev_root.join("hidraw0").to_string_lossy().into_owned();
+
+        // Without enumerate_devices(), even though sysfs uevent is present, open_hidraw_file
+        // must fail closed on known_ids with Io(NotFound) before attempting open().
+        match transport.open_hidraw_file(&target_path) {
+            Err(LightingError::Io(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+                assert!(
+                    err.to_string().contains("not enumerated"),
+                    "expected fail-closed known_ids error, got: {err}"
+                );
+            }
+            other => panic!("expected Io(NotFound) for unenumerated hidraw0, got {other:?}"),
+        }
+
+        // Make dev_root inaccessible (0o000): if open() were reached (non-root), it would fail
+        // with PermissionDenied rather than NotFound.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&dev_root, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 dev_root");
+            let res = transport.open_hidraw_file(&target_path);
+            fs::set_permissions(&dev_root, fs::Permissions::from_mode(0o700))
+                .expect("restore dev_root permissions");
+            match res {
+                Err(LightingError::Io(err)) => {
+                    assert_eq!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound,
+                        "expected NotFound before open(), not PermissionDenied: {err}"
+                    );
+                }
+                other => panic!("expected Io(NotFound) before open(), got {other:?}"),
+            }
+        }
+
+        // Regular (non-character) file at target still returns InvalidConfig.
+        fs::write(dev_root.join("hidraw0"), b"regular").expect("write regular file");
+        assert!(matches!(
+            transport.open_hidraw_file(&target_path),
+            Err(LightingError::InvalidConfig(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_hidraw_file_validates_and_normalizes_cache_key_before_slot_lookup() {
+        use std::os::unix::io::AsRawFd;
+
+        // 1. Invalid paths must be rejected before touching open_files, preserving all 16 slots.
+        let transport = HidrawDeviceTransport::new();
+        for idx in 0..16 {
+            let dummy = fs::File::open("/dev/null").expect("open /dev/null");
+            transport
+                .open_files
+                .seed_handle(&format!("hidraw{idx}"), dummy);
+        }
+        let expected_keys = transport.open_files.keys();
+        assert_eq!(expected_keys.len(), 16);
+
+        for invalid in ["/dev/../etc/passwd", "/tmp/hidraw99", "/dev/hidrawabc"] {
+            assert!(matches!(
+                transport.with_hidraw_file(invalid, |_file| Ok(())),
+                Err(LightingError::InvalidConfig(_))
+            ));
+        }
+        assert_eq!(
+            transport.open_files.keys(),
+            expected_keys,
+            "invalid paths must not evict or pollute handle cache slots"
+        );
+
+        // 2. Equivalent paths (/dev/hidraw0 and /dev//hidraw0) must share one normalized key.
+        let norm_transport = HidrawDeviceTransport::new();
+        let seeded = fs::File::open("/dev/null").expect("open /dev/null");
+        let expected_fd = seeded.as_raw_fd();
+        norm_transport.open_files.seed_handle("hidraw0", seeded);
+
+        let fd_canonical = norm_transport
+            .with_hidraw_file("/dev/hidraw0", |file| Ok(file.as_raw_fd()))
+            .expect("canonical path must hit normalized slot");
+        let fd_double_slash = norm_transport
+            .with_hidraw_file("/dev//hidraw0", |file| Ok(file.as_raw_fd()))
+            .expect("double-slash path must hit the same normalized slot");
+
+        assert_eq!(fd_canonical, expected_fd);
+        assert_eq!(fd_double_slash, expected_fd);
+        assert_eq!(
+            norm_transport.open_files.keys(),
+            vec!["hidraw0".to_string()],
+            "equivalent paths must share a single normalized cache key"
+        );
     }
 }

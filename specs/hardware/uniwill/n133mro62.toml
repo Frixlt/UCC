@@ -83,7 +83,7 @@ start = 0x0751
 end = 0x0751
 manual_fan = true
 evidence = "E6"
-description = "Manual fan mode and performance control (UFME/BOOST/HIGH/TBME)"
+description = "Manual fan boost (BIT(6), dead-man gated per F-14) and performance control (BIT(7,5,4) UFME/HIGH/TBME)"
 
 [[ec_write_range]]
 start = 0x0752
@@ -115,10 +115,17 @@ description = "Upstream Uniwill TDP limits (PL1/PL2/PL4)"
 
 [[ec_write_range]]
 start = 0x0786
+end = 0x0786
+manual_fan = false
+evidence = "E5"
+description = "TCC/fan default (0x0786)"
+
+[[ec_write_range]]
+start = 0x0787
 end = 0x0787
 manual_fan = true
 evidence = "E5"
-description = "TCC/fan default (0x0786) and FAN_SWITCH_SPEED (0x0787)"
+description = "FAN_SWITCH_SPEED (0x0787)"
 
 [[ec_write_range]]
 start = 0x078C
@@ -350,7 +357,13 @@ notes = "ONLY BIT(5) AC-replug shadow of CUME"
 addr = 0x0751
 clear_mask = 0xF0
 evidence = "E6"
-notes = "Clearing all writable control bits 0xF0 restores EC auto fan control safely"
+notes = "Clearing all writable control bits 0xF0 is a full safe auto-fan reset; F-14 dead-man restore clears only BIT(6) (0x40) to preserve non-boost performance-profile bits"
+
+[[safe_fan_auto_rule]]
+addr = 0x0786
+clear_mask = 0xFF
+evidence = "E5"
+notes = "Resetting TCC offset 0x0786 to 0x00 is always safe without an active dead-man lease"
 
 [[safe_fan_auto_rule]]
 addr = 0x07C6

@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#[cfg(unix)]
 use serde_json::json;
-use std::{fs, os::unix::fs::symlink, sync::Arc};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+#[cfg(unix)]
+use std::sync::Arc;
 use ucc_core::UccProfile;
-use ucc_hardware::{CpuController, CpuWorker, PowerDeviceController};
+#[cfg(unix)]
+use ucc_hardware::PowerDeviceController;
+use ucc_hardware::{CpuController, CpuWorker};
 
+#[cfg(unix)]
 #[test]
 fn whitelisted_device_path_cannot_write_via_external_symlink() {
     let dir = tempfile::tempdir().unwrap();

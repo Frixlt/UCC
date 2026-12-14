@@ -271,3 +271,166 @@ fn legacy_settings_manager_backup_recovery_extensions() {
         assert!(matches!(err, ConfigError::ParseError));
     }
 }
+
+#[test]
+fn r2_1_rejects_malformed_charge_thresholds_and_falls_back_to_bak() {
+    let dir = tempdir().expect("create tempdir");
+    let primary = dir.path().join("settings.json");
+    let bak = dir.path().join("settings.json.bak");
+    let mgr = SettingsManager::new(&primary);
+
+    // String, fractional, and i32-overflowing chargeStartThreshold/chargeEndThreshold
+    // must be rejected (return None) rather than silently coerced to None.
+    for bad_json in [
+        r#"{"chargeStartThreshold": "80"}"#,
+        r#"{"chargeStartThreshold": 80.5}"#,
+        r#"{"chargeStartThreshold": 999999999999999}"#,
+        r#"{"chargeEndThreshold": "80"}"#,
+        r#"{"chargeEndThreshold": 80.5}"#,
+        r#"{"chargeEndThreshold": 999999999999999}"#,
+    ] {
+        assert!(
+            mgr.parse_settings_json(bad_json).is_none(),
+            "parse_settings_json must return None for malformed threshold: {bad_json}"
+        );
+    }
+
+    // Explicit null remains valid (absent threshold)
+    let null_parsed = mgr
+        .parse_settings_json(r#"{"chargeStartThreshold": null, "chargeEndThreshold": null}"#)
+        .expect("explicit null thresholds should parse");
+    assert_eq!(null_parsed.charge_start_threshold, None);
+    assert_eq!(null_parsed.charge_end_threshold, None);
+
+    // Malformed primary falls back to healthy .bak in read_settings
+    fs::write(
+        &primary,
+        r#"{"chargeStartThreshold": "80", "chargeEndThreshold": 90}"#,
+    )
+    .expect("write malformed primary");
+    fs::write(
+        &bak,
+        r#"{"chargeStartThreshold": 45, "chargeEndThreshold": 85}"#,
+    )
+    .expect("write healthy bak");
+
+    let recovered = mgr
+        .read_settings()
+        .expect("read_settings must fall back to .bak on malformed charge threshold");
+    assert_eq!(recovered.charge_start_threshold, Some(45));
+    assert_eq!(recovered.charge_end_threshold, Some(85));
+}
+
+#[test]
+fn r2_1_rejects_forbidden_pump_safety_in_profiles_and_custom_fan_profiles() {
+    let dir = tempdir().expect("create tempdir");
+    let primary = dir.path().join("settings.json");
+    let bak = dir.path().join("settings.json.bak");
+    let mgr = SettingsManager::new(&primary);
+
+    let bad_payloads = [
+        // manualPumpVoltage == 1 (V12) in profiles
+        r#"{"profiles":{"p1":{"id":"p1","name":"P1","fan":{"manualPumpVoltage":1}}}}"#,
+        // tablePump speed > 3 (speed == 4) in profiles
+        r#"{"profiles":{"p1":{"id":"p1","name":"P1","fan":{"tablePump":[{"temp":50,"speed":4}]}}}}"#,
+        // pump alias speed > 3 in profiles
+        r#"{"profiles":{"p1":{"id":"p1","name":"P1","fan":{"pump":[{"temp":50,"speed":4}]}}}}"#,
+        // manualPumpVoltage == 1 in customFanProfiles
+        r#"{"customFanProfiles":{"f1":{"manualPumpVoltage":1}}}"#,
+        // tablePump speed == 4 in customFanProfiles
+        r#"{"customFanProfiles":{"f1":{"tablePump":[{"temp":50,"speed":4}]}}}"#,
+        // tablePump speed == 4 inside nested stringified json in customFanProfiles
+        r#"{"customFanProfiles":{"f1":{"id":"f1","json":"{\"tablePump\":[{\"temp\":50,\"speed\":4}]}"}}}"#,
+    ];
+
+    for bad_json in bad_payloads {
+        assert!(
+            mgr.parse_settings_json(bad_json).is_none(),
+            "parse_settings_json must reject forbidden pump safety payload: {bad_json}"
+        );
+    }
+
+    // Valid pump safety payloads remain accepted
+    let valid_json = r#"{
+        "profiles": {
+            "p1": {
+                "id": "p1",
+                "name": "P1",
+                "fan": {
+                    "manualPumpVoltage": -1,
+                    "tablePump": [{"temp": 40, "speed": 1}, {"temp": 70, "speed": 3}]
+                }
+            }
+        },
+        "customFanProfiles": {
+            "f1": {
+                "manualPumpVoltage": 2,
+                "tablePump": [{"temp": 50, "speed": 2}]
+            }
+        }
+    }"#;
+    assert!(
+        mgr.parse_settings_json(valid_json).is_some(),
+        "valid pump safety payload must be accepted"
+    );
+
+    // Invalid primary with forbidden pump voltage falls back to healthy .bak
+    fs::write(
+        &primary,
+        r#"{"profiles":{"p1":{"id":"p1","name":"Bad","fan":{"manualPumpVoltage":1}}}}"#,
+    )
+    .expect("write unsafe primary");
+    fs::write(
+        &bak,
+        r#"{"keyboardLayout":"safe-from-bak","profiles":{"p1":{"id":"p1","name":"Safe","fan":{"manualPumpVoltage":2}}}}"#,
+    )
+    .expect("write safe bak");
+
+    let recovered = mgr
+        .read_settings()
+        .expect("read_settings must fall back to .bak on unsafe pump profile");
+    assert_eq!(recovered.keyboard_layout, "safe-from-bak");
+
+    // settings_to_json and write_settings must reject unsafe profiles & custom_fan_profiles
+    let mut bad_prof_v12 = TccSettings::default();
+    bad_prof_v12.profiles.insert(
+        "p1".to_string(),
+        r#"{"id":"p1","name":"P1","fan":{"manualPumpVoltage":1}}"#.to_string(),
+    );
+    assert!(matches!(
+        mgr.settings_to_json(&bad_prof_v12),
+        Err(ConfigError::Validation(_))
+    ));
+    assert!(matches!(
+        mgr.write_settings(&bad_prof_v12),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let mut bad_prof_speed = TccSettings::default();
+    bad_prof_speed.profiles.insert(
+        "p1".to_string(),
+        r#"{"id":"p1","name":"P1","fan":{"tablePump":[{"temp":50,"speed":4}]}}"#.to_string(),
+    );
+    assert!(matches!(
+        mgr.settings_to_json(&bad_prof_speed),
+        Err(ConfigError::Validation(_))
+    ));
+    assert!(matches!(
+        mgr.write_settings(&bad_prof_speed),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let mut bad_fan_prof = TccSettings::default();
+    bad_fan_prof.custom_fan_profiles.insert(
+        "f1".to_string(),
+        r#"{"tablePump":[{"temp":50,"speed":4}]}"#.to_string(),
+    );
+    assert!(matches!(
+        mgr.settings_to_json(&bad_fan_prof),
+        Err(ConfigError::Validation(_))
+    ));
+    assert!(matches!(
+        mgr.write_settings(&bad_fan_prof),
+        Err(ConfigError::Validation(_))
+    ));
+}

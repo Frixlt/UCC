@@ -72,7 +72,7 @@ pub enum WriteState {
     Compensated,
     /// Timeout, lost reply, or shutdown wait expiry during compensation itself.
     CompensationUnknown,
-    /// Technical write/readback failure during compensation (retryable).
+    /// Terminal technical write/readback failure during compensation (new compensation attempt required).
     CompensationFailed,
     /// External/thermal EC override (`live != target && live != baseline`; non-retryable).
     CompensationConflict,
