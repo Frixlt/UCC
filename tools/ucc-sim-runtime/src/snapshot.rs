@@ -120,10 +120,61 @@ impl WorldSnapshot {
     }
 
     /// Fallibly computes the raw 32-byte FIPS-180-4 SHA-256 digest directly via streaming
-    /// `serde_json::to_writer` without allocating an intermediate JSON `Vec<u8>`.
+    /// `serde_json::to_writer` through a zero-allocation stack buffer.
     pub fn try_digest_sha256(&self) -> Result<[u8; 32], serde_json::Error> {
+        struct StackBufferedSha256<'a> {
+            hasher: &'a mut Sha256Hasher,
+            buf: [u8; 1024],
+            len: usize,
+        }
+        impl StackBufferedSha256<'_> {
+            #[inline(never)]
+            fn flush_buf(&mut self) {
+                if self.len > 0 {
+                    self.hasher.update(&self.buf[..self.len]);
+                    self.len = 0;
+                }
+            }
+        }
+        impl std::io::Write for StackBufferedSha256<'_> {
+            #[inline]
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.write_all(data)?;
+                Ok(data.len())
+            }
+            #[inline(always)]
+            fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+                let avail = self.buf.len() - self.len;
+                if data.len() <= avail {
+                    self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+                    self.len += data.len();
+                    return Ok(());
+                }
+                self.flush_buf();
+                if data.len() >= self.buf.len() {
+                    self.hasher.update(data);
+                } else {
+                    self.buf[..data.len()].copy_from_slice(data);
+                    self.len = data.len();
+                }
+                Ok(())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flush_buf();
+                Ok(())
+            }
+        }
+
         let mut hasher = Sha256Hasher::new();
-        serde_json::to_writer(&mut hasher, self)?;
+        {
+            let mut buffered = StackBufferedSha256 {
+                hasher: &mut hasher,
+                buf: [0u8; 1024],
+                len: 0,
+            };
+            serde_json::to_writer(&mut buffered, self)?;
+            buffered.flush_buf();
+        }
         Ok(hasher.finalize())
     }
 

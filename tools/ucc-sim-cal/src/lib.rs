@@ -1049,6 +1049,8 @@ fn calibrate_thermal_plant_validated(
             .ok_or_else(|| {
                 CalibrationError::SolverFailure("training metrics unavailable".to_owned())
             })?;
+    let has_fan = train.iter().any(|s| s.fan_duty_pct > 0);
+    let has_pump = train.iter().any(|s| s.pump_duty_pct > 0);
     let mut step_frac = 0.20f64;
     let mut iterations = 0usize;
 
@@ -1056,6 +1058,9 @@ fn calibrate_thermal_plant_validated(
         iterations = iter + 1;
         let mut improved = false;
         for i in 0..8 {
+            if (i == 6 && !has_fan) || (i == 7 && !has_pump) {
+                continue;
+            }
             let span = max_arr[i] - min_arr[i];
             let delta = (cur[i].abs().max(span * 0.05) * step_frac).min(span);
             for dir in [-1.0f64, 1.0f64] {

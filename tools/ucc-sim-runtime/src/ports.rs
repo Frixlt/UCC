@@ -97,8 +97,22 @@ impl<'de> Deserialize<'de> for ResourceKey {
     where
         D: serde::Deserializer<'de>,
     {
-        let label = String::deserialize(deserializer)?;
-        Self::from_canonical_label(&label).map_err(serde::de::Error::custom)
+        struct ResourceKeyVisitor;
+        impl serde::de::Visitor<'_> for ResourceKeyVisitor {
+            type Value = ResourceKey;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a canonical ResourceKey string")
+            }
+
+            fn visit_str<E>(self, label: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                ResourceKey::from_canonical_label(label).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(ResourceKeyVisitor)
     }
 }
 

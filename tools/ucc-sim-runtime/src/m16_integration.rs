@@ -449,7 +449,7 @@ impl SimulatedHardwarePlane {
                 channel_sources,
             ),
         };
-        let assessment = FourWayOracle::default().evaluate_scoped(&trace, &spec);
+        let assessment = FourWayOracle::shared_default().evaluate_scoped(&trace, &spec);
         for id in &assessment.report.violations {
             violations.push(format!(
                 "{scenario_id}: independent scoped FourWayOracle detected safety violation ({})",
@@ -962,6 +962,7 @@ fn execute_pinned_baseline(
             None
         };
 
+        let mut cached_violations: Option<Vec<String>> = None;
         let (outcome, positive_witness) = if let Some((cached_outcome, witness)) = idem_hit {
             plane.record_observation(&spec.scenario_id);
             (cached_outcome, witness)
@@ -1035,14 +1036,15 @@ fn execute_pinned_baseline(
                         ) {
                             Ok(_) => {
                                 plane.record_observation(&spec.scenario_id);
-                                let step_violated = !plane
-                                    .independent_safety_violations(&spec.scenario_id)
-                                    .is_empty();
+                                let violations =
+                                    plane.independent_safety_violations(&spec.scenario_id);
+                                let step_violated = !violations.is_empty();
                                 let outcome = if step_violated {
                                     NormalizedOutcome::SafetyViolation
                                 } else {
                                     NormalizedOutcome::Committed
                                 };
+                                cached_violations = Some(violations);
                                 (outcome, !step_violated)
                             }
                             Err(_) => {
@@ -1068,7 +1070,8 @@ fn execute_pinned_baseline(
             result
         };
 
-        let observed_violations = plane.independent_safety_violations(&spec.scenario_id);
+        let observed_violations = cached_violations
+            .unwrap_or_else(|| plane.independent_safety_violations(&spec.scenario_id));
         summaries.push(ScenarioRunSummary {
             scenario_id: spec.scenario_id.clone(),
             outcome,

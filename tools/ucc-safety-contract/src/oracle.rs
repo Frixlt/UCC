@@ -32,9 +32,36 @@ use crate::verdict::{
 };
 
 /// Epistemically independent 4-Way Safety Oracle (Contract C11 / G-ORACLE).
-#[derive(Debug, Clone, PartialEq)]
 pub struct FourWayOracle {
     contract: IndependentSafetyContract,
+    negative_control_ok: std::sync::OnceLock<bool>,
+}
+
+impl std::fmt::Debug for FourWayOracle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FourWayOracle")
+            .field("contract", &self.contract)
+            .finish()
+    }
+}
+
+impl Clone for FourWayOracle {
+    fn clone(&self) -> Self {
+        let negative_control_ok = std::sync::OnceLock::new();
+        if let Some(&cached) = self.negative_control_ok.get() {
+            let _ = negative_control_ok.set(cached);
+        }
+        Self {
+            contract: self.contract.clone(),
+            negative_control_ok,
+        }
+    }
+}
+
+impl PartialEq for FourWayOracle {
+    fn eq(&self, other: &Self) -> bool {
+        self.contract == other.contract
+    }
 }
 
 impl Default for FourWayOracle {
@@ -44,15 +71,29 @@ impl Default for FourWayOracle {
             contract.validate().is_ok(),
             "DEFAULT_SAFETY_CATALOG and default SafetyLimits must always validate"
         );
-        Self { contract }
+        Self {
+            contract,
+            negative_control_ok: std::sync::OnceLock::new(),
+        }
     }
 }
 
 impl FourWayOracle {
+    /// Returns a process-wide shared default [`FourWayOracle`] backed by `OnceLock`,
+    /// avoiding repeated ~125-entry allowlist `BTreeMap` construction and repeated
+    /// negative-control self-check probes across evaluations.
+    pub fn shared_default() -> &'static Self {
+        static SHARED: std::sync::OnceLock<FourWayOracle> = std::sync::OnceLock::new();
+        SHARED.get_or_init(Self::default)
+    }
+
     /// Constructs a `FourWayOracle` backed by a validated [`IndependentSafetyContract`].
     pub fn new(contract: IndependentSafetyContract) -> Result<Self, CatalogValidationError> {
         contract.validate()?;
-        Ok(Self { contract })
+        Ok(Self {
+            contract,
+            negative_control_ok: std::sync::OnceLock::new(),
+        })
     }
 
     /// Returns a reference to the underlying [`IndependentSafetyContract`].
@@ -2915,7 +2956,9 @@ impl FourWayOracle {
                 Ok(())
             });
         let positive_control_present = report.positive_witnesses > 0 && !trace.samples.is_empty();
-        let negative_control_verified = self.run_negative_control_self_check();
+        let negative_control_verified = *self
+            .negative_control_ok
+            .get_or_init(|| self.run_negative_control_self_check());
         let independent_oracle_origin_verified = origin_check.is_ok();
         let mut reasons = Vec::new();
 
@@ -3311,15 +3354,22 @@ impl Sha256Hasher {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    fn update(&mut self, mut input: &[u8]) {
+    #[inline]
+    fn update(&mut self, input: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(input.len() as u64);
+        let avail = 64 - self.block_len;
+        if input.len() < avail {
+            self.block[self.block_len..self.block_len + input.len()].copy_from_slice(input);
+            self.block_len += input.len();
+            return;
+        }
+        self.update_slow(input);
+    }
+
+    #[inline(never)]
+    fn update_slow(&mut self, mut input: &[u8]) {
         if self.block_len > 0 {
             let need = 64 - self.block_len;
-            if input.len() < need {
-                self.block[self.block_len..self.block_len + input.len()].copy_from_slice(input);
-                self.block_len += input.len();
-                return;
-            }
             self.block[self.block_len..64].copy_from_slice(&input[..need]);
             Self::compress(&mut self.h, &self.block);
             self.block_len = 0;
@@ -3361,9 +3411,16 @@ impl Sha256Hasher {
 }
 
 impl std::io::Write for Sha256Hasher {
+    #[inline]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.update(buf);
         Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.update(buf);
+        Ok(())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {

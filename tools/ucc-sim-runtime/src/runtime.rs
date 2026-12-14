@@ -503,7 +503,7 @@ impl SimRuntime {
     ) -> ucc_safety_contract::RunVerdictAssessment {
         self.oracle.audits_performed = self.oracle.audits_performed.saturating_add(1);
         let mut assessment =
-            ucc_safety_contract::FourWayOracle::default().evaluate_scoped(trace, spec);
+            ucc_safety_contract::FourWayOracle::shared_default().evaluate_scoped(trace, spec);
 
         let contract_reasons: Vec<String> = assessment
             .report
