@@ -90,7 +90,8 @@ pub enum EcValidationError {
     InvalidChargeEnd07B9(u8),
     /// `0x07D0` charge start threshold not in `0 | 20..=95`.
     InvalidChargeStart07D0(u8),
-    /// Charge start/end pair violated `start < end` when `end > 0`.
+    /// Charge start/end pair violated `SAFE-HW-008`: whenever `start > 0`, `end` must be non-zero
+    /// and satisfy `end >= start + 5` (`CHARGE_MIN_HYSTERESIS_PCT`).
     InvalidChargeThresholdPair { start: u8, end: u8 },
     /// Attempted to set `0x07C5 BIT(4)` (hardware thermal protection disable).
     ThermalDisableForbidden(u8),

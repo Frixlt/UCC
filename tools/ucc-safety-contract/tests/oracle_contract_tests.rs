@@ -3363,7 +3363,7 @@ fn rc_a3_12_duplicate_json_keys_rejected_in_origin_proof_and_safety_limits() {
     let base_json = serde_json::to_string(&limits_val).expect("stringify limits");
     let dup_limits_json = base_json.replace(
         r#""ec_write_allowlist":{}"#,
-        r#""ec_write_allowlist":{"1873":{"write_mask":240,"force_clear_mask":0,"forbidden_bits":15},"1873":{"write_mask":16,"force_clear_mask":0,"forbidden_bits":15}}"#,
+        r#""ec_write_allowlist":{"1873":{"write_mask":240,"force_clear_mask":0},"1873":{"write_mask":16,"force_clear_mask":0}}"#,
     );
     let err = serde_json::from_str::<SafetyLimits>(&dup_limits_json)
         .expect_err("duplicate ec_write_allowlist key must fail closed");
@@ -3425,5 +3425,52 @@ fn rc_a3_13_duplicate_json_keys_rejected_in_oracle_report() {
     assert!(
         err2.to_string().contains("duplicate key"),
         "unexpected error: {err2}"
+    );
+}
+
+#[test]
+fn rc_a3_17_18_deny_unknown_fields_on_safety_limits_ec_rule_and_oracle_report() {
+    use ucc_safety_contract::{EcRegisterSafetyRule, InvariantOutcome, OracleReport, SafetyLimits};
+
+    // 1. Misspelled override key in SafetyLimits must fail closed instead of falling back to defaults.
+    let mut lim_val = serde_json::to_value(SafetyLimits::default()).expect("serialize limits");
+    lim_val["max_platform_pl4_watt"] = serde_json::json!(100.0);
+    let err = serde_json::from_value::<SafetyLimits>(lim_val)
+        .expect_err("unknown field in SafetyLimits must be rejected");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "unexpected: {err}"
+    );
+
+    // 2. Unknown field in EcRegisterSafetyRule must fail closed.
+    let err_rule = serde_json::from_str::<EcRegisterSafetyRule>(
+        r#"{"write_mask":240,"force_clear_mask":0,"extra":1}"#,
+    )
+    .expect_err("unknown field in EcRegisterSafetyRule must be rejected");
+    assert!(
+        err_rule.to_string().contains("unknown field"),
+        "unexpected: {err_rule}"
+    );
+
+    // 3. Unknown field in OracleReport and InvariantOutcome must fail closed.
+    let oracle = FourWayOracle::default();
+    let rep = oracle.evaluate(&clean_baseline_trace());
+    let mut rep_val = serde_json::to_value(&rep).expect("serialize report");
+    rep_val["unexpected_field"] = serde_json::json!(true);
+    let err_rep = serde_json::from_value::<OracleReport>(rep_val)
+        .expect_err("unknown field in OracleReport must be rejected");
+    assert!(
+        err_rep.to_string().contains("unknown field"),
+        "unexpected: {err_rep}"
+    );
+
+    let first_outcome = rep.outcomes.values().next().expect("non-empty outcomes");
+    let mut out_val = serde_json::to_value(first_outcome).expect("serialize outcome");
+    out_val["unexpected_field"] = serde_json::json!(1);
+    let err_out = serde_json::from_value::<InvariantOutcome>(out_val)
+        .expect_err("unknown field in InvariantOutcome must be rejected");
+    assert!(
+        err_out.to_string().contains("unknown field"),
+        "unexpected: {err_out}"
     );
 }

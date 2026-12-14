@@ -102,6 +102,7 @@ where
 
 /// Per-invariant evaluation outcome preserved in `BTreeMap<InvariantId, InvariantOutcome>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InvariantOutcome {
     pub invariant_id: InvariantId,
     pub domain: SafetyDomain,
@@ -211,6 +212,7 @@ impl InvariantOutcome {
 
 /// Complete deterministic audit report returned by [`crate::FourWayOracle::evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleReport {
     /// Aggregated 5-outcome verdict across all 4 domains.
     pub verdict: Verdict,

@@ -366,6 +366,7 @@ use crate::trace::{deserialize_canonical_f64, serialize_canonical_f64};
 /// The oracle always enforces `write_mask` and `force_clear_mask` from [`SafetyLimits`]
 /// regardless of self-declared fields carried in an untrusted SUT trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EcRegisterSafetyRule {
     /// Bitmask of bits permitted to be written as `1` (any bit outside `write_mask` is forbidden).
     pub write_mask: u8,
@@ -489,6 +490,7 @@ const fn default_thermal_max_slew_c_per_s() -> f64 {
 /// Used both by [`crate::FourWayOracle`] and by Phase 2 CI gates (`xtask phase2-check`) to verify
 /// that driver validation bounds stay within the independent safety envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafetyLimits {
     /// Maximum permissible CPU junction temperature in degrees Celsius.
     #[serde(
