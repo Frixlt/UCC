@@ -272,6 +272,7 @@ catalog! {
     Apply: "Apply", "Применить";
     Back: "Back", "Назад";
     Invalid: "Check the values and limits", "Проверьте значения и ограничения";
+    CurveEndpointProtected: "Curve endpoints cannot be deleted", "Крайние точки кривой удалить нельзя";
     Busy: "Request pending", "Запрос выполняется";
     Failed: "Request failed", "Ошибка запроса";
     Done: "Completed", "Готово";
@@ -328,6 +329,11 @@ catalog! {
     RenderBatteryEco: "Prefer iGPU / CPU on battery", "На батарее предпочитать iGPU / CPU";
     RenderBatteryHint: "Avoids waking the discrete GPU for UI rendering while running on battery power.", "Не задействует дискретную видеокарту для отрисовки интерфейса при работе от батареи.";
     RenderRestartHint: "Active renderer: {0}. Changing renderer takes effect after restart.", "Активный рендерер: {0}. Смена рендерера вступит в силу после перезапуска.";
+    RenderRestartNeeded: "UI restart required to apply renderer change", "Требуется перезапуск UI для смены рендерера";
+    RenderRestartBanner: "Restart UI to switch renderer ({0} → {1})", "Требуется перезапуск UI для смены рендерера ({0} → {1})";
+    RenderBatteryRestartBanner: "On battery with dGPU renderer — restart UI to switch to {0}", "Питание от батареи при рендерере dGPU — перезапустите UI для перехода на {0}";
+    RestartUi: "Restart UI", "Перезапустить UI";
+    Later: "Later", "Позже";
     PkgSearchHint: "Package or license", "Пакет или лицензия";
     SourceCode: "Source code", "Исходный код";
     Window: "Window opacity", "Непрозрачность окна";

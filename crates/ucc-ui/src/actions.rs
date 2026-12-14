@@ -166,8 +166,22 @@ impl Vm {
                     self.pref.theme_auto = true;
                 }
             }
-            "renderer" => self.pref.renderer_mode = num()?.min(2) as i32,
-            "renderer-battery" => self.pref.renderer_battery_eco = !self.pref.renderer_battery_eco,
+            "renderer" => {
+                self.pref.renderer_mode = num()?.min(2) as i32;
+                self.renderer_restart_dismissed = false;
+                if self.pending_renderer_restart().is_some() {
+                    self.message = Some(RenderRestartNeeded);
+                }
+            }
+            "renderer-battery" => {
+                self.pref.renderer_battery_eco = !self.pref.renderer_battery_eco;
+                self.renderer_restart_dismissed = false;
+                if self.pending_renderer_restart().is_some() {
+                    self.message = Some(RenderRestartNeeded);
+                }
+            }
+            "dismiss-renderer-restart" => self.renderer_restart_dismissed = true,
+            "restart-ui" => {}
             "opaque" => {
                 self.pref.opaque = !flag;
                 self.pref.blur_mode = if self.pref.opaque { 2 } else { 0 };
@@ -853,6 +867,20 @@ impl Vm {
                 let anchor_x = parts.next()?.parse::<f32>().ok()?;
                 let anchor_y = parts.next()?.parse::<f32>().ok()?;
                 if !self.prompt_delete_curve_point(point_idx, anchor_x, anchor_y) {
+                    if self.online
+                        && matches!(self.route, Route(2, 0 | 2))
+                        && self.draft.fans.is_some()
+                    {
+                        let points = self.points();
+                        let protected = if self.channel == 3 {
+                            points.len() <= 1
+                        } else {
+                            points.len() <= 2 || point_idx == 0 || point_idx + 1 >= points.len()
+                        };
+                        if protected && point_idx < points.len() {
+                            self.message = Some(CurveEndpointProtected);
+                        }
+                    }
                     return None;
                 }
             }
@@ -1178,9 +1206,18 @@ impl Vm {
             "stop" => self.confirmation = Some(cmd.into()),
             "mux" => {
                 let mux = self.get("GetMuxStateJSON");
+                if mux["bootMode"].as_str() == Some(arg) {
+                    if self
+                        .confirmation
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("mux:"))
+                    {
+                        self.confirmation = None;
+                    }
+                    return Some(());
+                }
                 if mux["writable"] != true
                     || !array(&mux["supportedModes"]).iter().any(|m| m == arg)
-                    || mux["bootMode"].as_str() == Some(arg)
                 {
                     if self
                         .confirmation

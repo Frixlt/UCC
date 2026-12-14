@@ -297,7 +297,9 @@ pub struct Vm {
     pub new_profile_base: String,
     pub new_fan_base: String,
     pub system_dark: bool,
+    pub has_igpu: bool,
     pub active_renderer: &'static str,
+    pub renderer_restart_dismissed: bool,
     pub about_doc_open: String,
     pub about_pkg_query: String,
 }
@@ -364,10 +366,37 @@ impl Vm {
             new_profile_base: String::new(),
             new_fan_base: "Balanced".into(),
             system_dark: true,
+            has_igpu: false,
             active_renderer: "CPU",
+            renderer_restart_dismissed: false,
             about_doc_open: String::new(),
             about_pkg_query: String::new(),
         }
+    }
+
+    pub fn desired_renderer(&self) -> &'static str {
+        crate::settings::resolve_renderer(
+            self.pref.renderer_mode,
+            self.pref.renderer_battery_eco,
+            self.power == PowerSource::Battery,
+            self.has_igpu,
+            cfg!(feature = "gpu-femtovg"),
+        )
+        .1
+    }
+
+    pub fn pending_renderer_restart(&self) -> Option<(&'static str, bool)> {
+        if self.renderer_restart_dismissed {
+            return None;
+        }
+        let target = self.desired_renderer();
+        if target == self.active_renderer {
+            return None;
+        }
+        let battery_eco = self.active_renderer == "dGPU"
+            && self.power == PowerSource::Battery
+            && self.pref.renderer_battery_eco;
+        Some((target, battery_eco))
     }
 
     pub fn hw_power_limits(&self) -> [u32; 3] {
@@ -645,6 +674,7 @@ impl Vm {
         if !self.online {
             self.curve_prompt = None;
         }
+        let prev_power = self.power;
         self.power = match u
             .data
             .get("GetPowerPolicyJSON")
@@ -659,6 +689,13 @@ impl Vm {
             },
             _ => PowerSource::Unknown,
         };
+        if prev_power != PowerSource::Battery
+            && self.power == PowerSource::Battery
+            && self.active_renderer == "dGPU"
+            && self.pref.renderer_battery_eco
+        {
+            self.renderer_restart_dismissed = false;
+        }
         if !u.connected {
             self.data.clear();
             self.fan_history = Default::default();

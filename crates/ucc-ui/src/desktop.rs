@@ -328,6 +328,41 @@ impl Desktop {
             return;
         }
         let mut vm = self.vm.borrow_mut();
+        if cmd == "restart-ui" {
+            if let Err(err) = vm.pref.save() {
+                vm.failure = err.to_string().chars().take(100).collect();
+                vm.message = Some(Message::Failed);
+                drop(vm);
+                self.paint(ui);
+                return;
+            }
+            let spawn_res = std::env::current_exe().and_then(|exe| {
+                let mut child = std::process::Command::new(exe);
+                child.args(std::env::args_os().skip(1));
+                for key in [
+                    "DRI_PRIME",
+                    "__NV_PRIME_RENDER_OFFLOAD",
+                    "__GLX_VENDOR_LIBRARY_NAME",
+                    "__EGL_VENDOR_LIBRARY_FILENAMES",
+                ] {
+                    child.env_remove(key);
+                }
+                child.spawn()
+            });
+            match spawn_res {
+                Ok(_) => {
+                    drop(vm);
+                    let _ = slint::quit_event_loop();
+                }
+                Err(err) => {
+                    vm.failure = err.to_string().chars().take(100).collect();
+                    vm.message = Some(Message::Failed);
+                    drop(vm);
+                    self.paint(ui);
+                }
+            }
+            return;
+        }
         let old = vm.route;
         let search = vm.search.is_some();
         let local_removal = (cmd == "confirm"
@@ -522,6 +557,7 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
         })?;
     let mut vm_init = Vm::new(preferences);
     vm_init.system_dark = system_dark;
+    vm_init.has_igpu = has_igpu;
     vm_init.active_renderer = active_renderer;
     let controller = Rc::new(Desktop {
         vm: RefCell::new(vm_init),

@@ -1448,11 +1448,14 @@ fn curve_endpoints_cannot_be_deleted_on_fan_curves() -> Result<()> {
     // Neither the leftmost nor the rightmost endpoint can be prompted or deleted.
     assert!(!v.prompt_delete_curve_point(0, 100.0, 480.0));
     assert!(v.curve_prompt.is_none());
+    assert!(v.command("curve-del-prompt:0:100:480").is_none());
+    assert_eq!(v.message, Some(ucc_i18n::Message::CurveEndpointProtected));
     assert!(!v.prompt_delete_curve_point(last, 850.0, 220.0));
     assert!(v.curve_prompt.is_none());
     assert!(v
         .command(&format!("curve-del-prompt:{last}:850:220"))
         .is_none());
+    assert_eq!(v.message, Some(ucc_i18n::Message::CurveEndpointProtected));
     assert!(v.curve_prompt.is_none());
 
     // Defense in depth: even a forged Delete prompt for index 0 or last is rejected on confirm.
@@ -1487,15 +1490,17 @@ fn mux_same_boot_mode_does_not_prompt_or_confirm() {
     let mut v = vm(6, 2);
     assert_eq!(v.get("GetMuxStateJSON")["bootMode"], "mshybrid");
 
-    // Clicking the already active bootMode must not open confirmation.
+    // Clicking the already active bootMode must not open confirmation or show an error toast.
     assert!(v.command("mux:mshybrid").is_none());
     assert_eq!(v.confirmation, None);
+    assert_eq!(v.message, None);
 
     // Choosing a different supported mode opens confirmation; clicking the current mode cancels it.
     assert!(v.command("mux:dgpu_only").is_none());
     assert_eq!(v.confirmation.as_deref(), Some("mux:dgpu_only"));
     assert!(v.command("mux:mshybrid").is_none());
     assert_eq!(v.confirmation, None);
+    assert_eq!(v.message, None);
 
     // Even if a same-mode confirmation existed, confirm refuses to emit SetMuxBootMode.
     v.confirmation = Some("mux:mshybrid".into());
@@ -1507,4 +1512,57 @@ fn mux_same_boot_mode_does_not_prompt_or_confirm() {
         v.command("confirm"),
         Some(Call::Text("SetMuxBootMode", "mode", ref mode)) if mode == "dgpu_only"
     ));
+}
+
+#[test]
+fn renderer_change_and_dgpu_battery_trigger_restart_prompt() {
+    let mut v = vm(6, 0);
+    v.has_igpu = true;
+    v.active_renderer = "iGPU";
+    v.pref.renderer_mode = 1;
+    v.pref.renderer_battery_eco = true;
+    assert_eq!(v.pending_renderer_restart(), None);
+
+    // Switching renderer mode to dGPU triggers toast + banner, returning to iGPU clears it.
+    v.command("renderer:2");
+    assert_eq!(v.message, Some(ucc_i18n::Message::RenderRestartNeeded));
+    assert_eq!(v.pending_renderer_restart(), Some(("dGPU", false)));
+    v.command("renderer:1");
+    assert_eq!(v.message, None);
+    assert_eq!(v.pending_renderer_restart(), None);
+
+    // Running on dGPU and switching from AC to Battery resurfaces the battery eco restart banner
+    // even if dismissed earlier, and switching back to AC hides it automatically.
+    v.active_renderer = "dGPU";
+    v.pref.renderer_mode = 2;
+    v.power = PowerSource::Ac;
+    assert_eq!(v.pending_renderer_restart(), None);
+
+    v.command("renderer-battery");
+    assert!(!v.pref.renderer_battery_eco);
+    v.command("renderer-battery");
+    assert!(v.pref.renderer_battery_eco);
+    v.command("dismiss-renderer-restart");
+
+    let mut bat = crate::ipc::Data::new();
+    bat.insert("GetPowerPolicyJSON", json!({"real_power_source": "bat"}));
+    v.apply(Update {
+        connected: true,
+        data: bat,
+        version: v.draft.revision,
+        ..Default::default()
+    });
+    assert_eq!(v.power, PowerSource::Battery);
+    assert_eq!(v.pending_renderer_restart(), Some(("iGPU", true)));
+
+    let mut ac = crate::ipc::Data::new();
+    ac.insert("GetPowerPolicyJSON", json!({"real_power_source": "ac"}));
+    v.apply(Update {
+        connected: true,
+        data: ac,
+        version: v.draft.revision,
+        ..Default::default()
+    });
+    assert_eq!(v.power, PowerSource::Ac);
+    assert_eq!(v.pending_renderer_restart(), None);
 }

@@ -1096,6 +1096,23 @@ pub(crate) fn update_pending(ui: &Shell, v: &Vm) {
             secondary_id: Default::default(),
         });
     }
+    if let Some((target, battery_eco)) = v.pending_renderer_restart() {
+        let text = if battery_eco {
+            t(RenderBatteryRestartBanner).replace("{0}", target)
+        } else {
+            t(RenderRestartBanner)
+                .replace("{0}", v.active_renderer)
+                .replace("{1}", target)
+        };
+        banners.push(BannerItem {
+            level: if battery_eco { 1 } else { 2 },
+            text: text.into(),
+            action_label: t(RestartUi).into(),
+            action_id: "restart-ui".into(),
+            secondary_label: t(Later).into(),
+            secondary_id: "dismiss-renderer-restart".into(),
+        });
+    }
     let pending_vec = crate::changes::pending(v);
     ui.set_changes_open(v.changes_open && !pending_vec.is_empty());
     set_model(
