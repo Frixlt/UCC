@@ -62,12 +62,41 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
     };
     let arbiter = Arc::new(HardwareArbiter::new(lim));
     let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    struct BarrierGuard(Option<Arc<Barrier>>);
+    impl BarrierGuard {
+        fn release(mut self) {
+            if let Some(b) = self.0.take() {
+                b.wait();
+            }
+        }
+    }
+    impl Drop for BarrierGuard {
+        fn drop(&mut self) {
+            if let Some(b) = self.0.take() {
+                b.wait();
+            }
+        }
+    }
+
     let lc = LifecycleCoordinator::new(
         Arc::clone(&arbiter),
         Arc::clone(&store),
-        Duration::from_secs(2),
+        Duration::from_millis(250),
     );
     lc.mark_running(false).expect("mark running");
+
+    // Pre-spawn shutdown_thr onto a start barrier so OS thread creation latency
+    // never eats into the 250 ms P0 budget while `hold_thr` holds the Ec worker.
+    let port = Arc::new(RecordingP0Port {
+        steps: Mutex::new(Vec::new()),
+    });
+    let start_shutdown = Arc::new(Barrier::new(2));
+    let port_c = Arc::clone(&port);
+    let start_c = Arc::clone(&start_shutdown);
+    let shutdown_thr = std::thread::spawn(move || {
+        start_c.wait();
+        lc.shutdown(port_c)
+    });
 
     // Hold the Ec worker on a barrier so we can saturate q.p0 to p0_limit == 2.
     let entered = Arc::new(Barrier::new(2));
@@ -89,6 +118,7 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
         )
     });
     entered.wait();
+    let release_guard = BarrierGuard(Some(Arc::clone(&release)));
 
     // Saturate Ec P0 lane with 2 older-epoch P0 tasks.
     let mut old_p0_threads = Vec::new();
@@ -114,13 +144,9 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
         std::thread::yield_now();
     }
 
-    // Trigger mandatory shutdown in another thread while q.p0 is 100% saturated,
+    // Trigger pre-spawned mandatory shutdown while q.p0 is 100% saturated,
     // then release the blocking P2 task so shutdown's new-epoch P0 triad executes.
-    let port = Arc::new(RecordingP0Port {
-        steps: Mutex::new(Vec::new()),
-    });
-    let port_c = Arc::clone(&port);
-    let shutdown_thr = std::thread::spawn(move || lc.shutdown(port_c));
+    start_shutdown.wait();
 
     // Wait until shutdown has BOTH fenced AND evicted stale P0s to enqueue its new-epoch P0
     // while `hold_thr` is STILL holding the Ec worker (proves `prune_stale_p0` prevents QueueFull!).
@@ -139,7 +165,7 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
         ucc_contracts::OwnershipState::Claimed(_)
     ) && arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety)
         == 1;
-    release.wait();
+    release_guard.release();
     assert!(
         fenced_and_pruned,
         "shutdown must fence and prune stale P0s before worker is released"

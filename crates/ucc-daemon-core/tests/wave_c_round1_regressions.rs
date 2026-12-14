@@ -210,15 +210,29 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     // 3. Concurrent suspend() + shutdown() executes P0 triad once (3 calls, not 6).
     let arb3 = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     let ss3 = Arc::new(StateStore::default());
-    let lc3 = Arc::new(LifecycleCoordinator::new(arb3, ss3, Duration::from_secs(2)));
+    let lc3 = Arc::new(LifecycleCoordinator::new(
+        arb3,
+        ss3,
+        Duration::from_millis(250),
+    ));
     lc3.mark_running(false).expect("running");
     let entered = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
+    let start_shut = Arc::new(Barrier::new(2));
     let hw3 = Arc::new(CountingP0Hw {
         calls: AtomicUsize::new(0),
         panic_pwup: false,
         enter_barrier: Some(Arc::clone(&entered)),
         release_barrier: Some(Arc::clone(&release)),
+    });
+    // Pre-spawn t_shut before suspend() enters the 250 ms P0 window so OS thread
+    // creation latency cannot trigger a spurious P0 timeout under 2 vCPU load.
+    let lc3_s = Arc::clone(&lc3);
+    let hw3_s = Arc::clone(&hw3);
+    let start_s = Arc::clone(&start_shut);
+    let t_shut = std::thread::spawn(move || {
+        start_s.wait();
+        lc3_s.shutdown(hw3_s)
     });
     let lc3_t = Arc::clone(&lc3);
     let hw3_t = Arc::clone(&hw3);
@@ -226,9 +240,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     // Guarantee suspend() is mid-triad inside set_pwup before shutdown() enters!
     entered.wait();
     let mut release_guard = BarrierGuard::new(Arc::clone(&release));
-    let lc3_s = Arc::clone(&lc3);
-    let hw3_s = Arc::clone(&hw3);
-    let t_shut = std::thread::spawn(move || lc3_s.shutdown(hw3_s));
+    start_shut.wait();
     // Wait until shutdown() transitions phase to ShuttingDown (bounded 2s), then release suspend's triad.
     let shut_deadline = Instant::now() + Duration::from_secs(2);
     while !matches!(

@@ -1969,3 +1969,139 @@ fn rc018_transient_retry_preserves_active_state_for_black_writes_and_lid_logo_of
         "write_lightbar_color(BLACK) retry must still emit 0x08 apply to turn off active zones"
     );
 }
+
+/// RC-022 regression: when the front lightbar is active without an explicit
+/// `write_lightbar_brightness` call (`cached_brightness == None`), a non-same-device
+/// retry (USB path change causing `state.invalidate()`) followed by attempt-2 failure
+/// must not cut the shared `0x0748` EC power rail in `write_lid_logo_color` (`048D:7000`)
+/// or `write_lid_logo(true, ...)` (`048D:7001`).
+#[test]
+fn rc022_failed_retry_after_path_change_preserves_ec_rail_while_front_active() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct PathSwitchFailHid {
+        inner: Arc<MockHidTransport>,
+        switched_path: String,
+        product_id: u16,
+        fail_remaining: AtomicUsize,
+        switched: AtomicBool,
+    }
+    impl HidDeviceTransport for PathSwitchFailHid {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            if self.switched.load(Ordering::Acquire) {
+                Ok(vec![HidDeviceInfo {
+                    vendor_id: ITE_VENDOR_ID,
+                    product_id: self.product_id,
+                    path: self.switched_path.clone(),
+                }])
+            } else {
+                self.inner.enumerate_devices()
+            }
+        }
+        fn send_feature_report(&self, path: &str, data: &[u8]) -> Result<(), LightingError> {
+            let rem = self.fail_remaining.load(Ordering::Acquire);
+            if rem > 0 && data.first() != Some(&0xA2) {
+                self.fail_remaining.fetch_sub(1, Ordering::AcqRel);
+                self.switched.store(true, Ordering::Release);
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "USB re-enumeration failure",
+                )));
+            }
+            self.inner.send_feature_report(path, data)
+        }
+        fn get_feature_report(&self, path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+            self.inner.get_feature_report(path, len)
+        }
+    }
+
+    // 1. 048D:7000: write_lid_logo_color rollback after path-change invalidation
+    {
+        let inner = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+            path: "/dev/hidraw7000_rc022_a".to_string(),
+        }]));
+        for p in ["/dev/hidraw7000_rc022_a", "/dev/hidraw7000_rc022_b"] {
+            inner.set_feature_response(p, 0xA2, vec![0xA2, 0x04, 0, 0, 0, 0, 0, 0]);
+        }
+        let hid = Arc::new(PathSwitchFailHid {
+            inner: Arc::clone(&inner),
+            switched_path: "/dev/hidraw7000_rc022_b".to_string(),
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+            fail_remaining: AtomicUsize::new(0),
+            switched: AtomicBool::new(false),
+        });
+        let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let ec_hook = Arc::clone(&ec_events);
+        let transport = UniwillHidTransport::new(Arc::clone(&hid) as _)
+            .with_ec_lightbar_power_hook(Arc::new(move |on| {
+                ec_hook.lock().unwrap_or_else(|e| e.into_inner()).push(on);
+                Ok(())
+            }));
+
+        transport
+            .write_lightbar_color(RgbColor::new(0, 200, 255))
+            .expect("front lightbar on");
+        ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        // Fail both attempt 1 (triggering path switch + state.invalidate()) and attempt 2.
+        hid.fail_remaining.store(2, Ordering::Release);
+        let err = transport.write_lid_logo_color(RgbColor::WHITE);
+        assert!(
+            err.is_err(),
+            "write_lid_logo_color must fail when both attempts error"
+        );
+        assert!(
+            !ec_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&false),
+            "048D:7000 rollback after path-change invalidation must not cut EC rail while front lightbar is active"
+        );
+    }
+
+    // 2. 048D:7001: write_lid_logo(true, ...) rollback after path-change invalidation
+    {
+        let inner = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+            path: "/dev/hidraw7001_rc022_a".to_string(),
+        }]));
+        let hid = Arc::new(PathSwitchFailHid {
+            inner: Arc::clone(&inner),
+            switched_path: "/dev/hidraw7001_rc022_b".to_string(),
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+            fail_remaining: AtomicUsize::new(0),
+            switched: AtomicBool::new(false),
+        });
+        let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let ec_hook = Arc::clone(&ec_events);
+        let transport = UniwillHidTransport::new(Arc::clone(&hid) as _)
+            .with_ec_lightbar_power_hook(Arc::new(move |on| {
+                ec_hook.lock().unwrap_or_else(|e| e.into_inner()).push(on);
+                Ok(())
+            }))
+            .with_ec_lid_logo_hook(Arc::new(|_, _, _| Ok(())));
+
+        transport
+            .write_lightbar_color(RgbColor::new(255, 64, 0))
+            .expect("front lightbar on");
+        ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        // Fail both attempt 1 (triggering path switch + state.invalidate()) and attempt 2.
+        hid.fail_remaining.store(2, Ordering::Release);
+        let err = transport.write_lid_logo(true, RgbColor::WHITE, 200);
+        assert!(
+            err.is_err(),
+            "write_lid_logo must fail when both attempts error"
+        );
+        assert!(
+            !ec_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&false),
+            "048D:7001 rollback after path-change invalidation must not cut EC rail while front lightbar is active"
+        );
+    }
+}

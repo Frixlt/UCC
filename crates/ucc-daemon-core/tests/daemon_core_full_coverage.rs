@@ -495,20 +495,47 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
 
     // Case D: concurrent shutdown waiters + idempotent shutdown after Stopped
     {
+        struct BarrierGuard(Option<Arc<Barrier>>);
+        impl BarrierGuard {
+            fn release(mut self) {
+                if let Some(b) = self.0.take() {
+                    b.wait();
+                }
+            }
+        }
+        impl Drop for BarrierGuard {
+            fn drop(&mut self) {
+                if let Some(b) = self.0.take() {
+                    b.wait();
+                }
+            }
+        }
+
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
         let store = Arc::new(StateStore::new(StateSnapshot::default()));
         let coord = Arc::new(LifecycleCoordinator::new(
             Arc::clone(&arbiter),
             Arc::clone(&store),
-            Duration::from_secs(2),
+            Duration::from_millis(250),
         ));
         coord.mark_running(false).expect("Running");
 
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
+        let start_t2 = Arc::new(Barrier::new(2));
         let port = Arc::new(ConfigurableP0Port {
             gate: Some((Arc::clone(&entered), Arc::clone(&release))),
             ..Default::default()
+        });
+
+        // Pre-spawn t2 before entering the 250 ms P0 window so OS thread creation
+        // latency cannot trigger a spurious P0 timeout under 2 vCPU contention.
+        let c2 = Arc::clone(&coord);
+        let p2 = Arc::clone(&port);
+        let s2 = Arc::clone(&start_t2);
+        let t2 = std::thread::spawn(move || {
+            s2.wait();
+            c2.shutdown(p2)
         });
 
         let c1 = Arc::clone(&coord);
@@ -517,11 +544,10 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
 
         // Wait until t1 is inside set_pwup (phase == ShuttingDown)
         entered.wait();
+        let release_guard = BarrierGuard(Some(Arc::clone(&release)));
         assert_eq!(coord.phase(), LifecycleState::ShuttingDown);
 
-        let c2 = Arc::clone(&coord);
-        let p2 = Arc::clone(&port);
-        let t2 = std::thread::spawn(move || c2.shutdown(p2));
+        start_t2.wait();
 
         // Wait deterministically until t2 enters the ShuttingDown wait loop, then release t1
         let wait_t2 = std::time::Instant::now();
@@ -532,7 +558,7 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
             );
             std::thread::yield_now();
         }
-        release.wait();
+        release_guard.release();
 
         let rep1 = t1.join().expect("t1");
         let rep2 = t2.join().expect("t2");
