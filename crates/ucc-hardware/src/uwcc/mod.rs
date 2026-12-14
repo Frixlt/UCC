@@ -771,6 +771,11 @@ impl UwccBackend {
             return Ok(lease.owner_generation);
         }
         let issued_gen = self.claim_fan_owner_with_retry()?;
+        if issued_gen == 0 || issued_gen == u64::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "kernel returned invalid dead-man owner_generation",
+            ));
+        }
         lease.claimed = true;
         lease.owner_generation = issued_gen;
         lease.next_seq = 1;
@@ -1312,6 +1317,11 @@ impl UwccBackend {
                     } else {
                         match self.claim_fan_owner_with_retry() {
                             Ok(issued_gen) => {
+                                if issued_gen == 0 || issued_gen == u64::MAX {
+                                    return Err(PlatformError::InvalidArgument(
+                                        "kernel returned invalid dead-man owner_generation",
+                                    ));
+                                }
                                 lease.claimed = true;
                                 lease.owner_generation = issued_gen;
                                 lease.next_seq = 1;
@@ -3156,6 +3166,16 @@ impl PlatformBackend for UwccBackend {
                 "ThermalCycleProof owner_generation mismatch (transferred/revoked)",
             ));
         }
+        if proof.cycle_seq() == u64::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "ThermalCycleProof cycle_seq saturated at u64::MAX",
+            ));
+        }
+        if lease.last_proof_cycle_seq == u64::MAX {
+            lease.claimed = false;
+            self.deadman_claimed.store(false, Ordering::Release);
+            return Err(PlatformError::Unavailable);
+        }
         if proof.cycle_seq() <= lease.last_proof_cycle_seq {
             return Err(PlatformError::InvalidArgument(
                 "ThermalCycleProof cycle_seq already consumed or stale",
@@ -3900,14 +3920,84 @@ mod tests {
             uwcc_ec_reg::FAN_CTRL_CAPS,
             uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
         );
-        let ramfan_backend = UwccBackend::new(ramfan_transport as _, None, None);
+        let ramfan_backend = UwccBackend::new(Arc::clone(&ramfan_transport) as _, None, None);
         assert_eq!(ramfan_backend.capabilities().device.fans_min_speed, 0);
         assert!(ramfan_backend.capabilities().device.fans_off_available);
+
+        // 0% and 10% fan speed writes on 0x1A + RamFan 1.5 encode cpu_off and duty=20.
+        ramfan_backend.set_fan_speed_percent(0, 0).unwrap();
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_UP_BASE),
+            Some(115)
+        );
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_UP_BASE + 1),
+            Some(115)
+        );
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_DUTY_BASE),
+            Some(0)
+        );
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_DUTY_BASE + 1),
+            Some(200)
+        );
+        ramfan_backend.set_fan_speed_percent(0, 10).unwrap();
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_DUTY_BASE),
+            Some(0)
+        );
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_DUTY_BASE + 1),
+            Some(20)
+        );
 
         let legacy_transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
         legacy_transport.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, 0x00);
         let legacy_backend = UwccBackend::new(legacy_transport as _, None, None);
         assert_eq!(legacy_backend.capabilities().device.fans_min_speed, 20);
         assert!(legacy_backend.capabilities().device.fans_off_available);
+
+        // Non-0x1A chassis with 0x078E BIT(6) set must still keep legacy 20% floor.
+        let non_0x1a_info = UwccInfo {
+            api_version: UWCC_API_VERSION,
+            project_id: 0x12,
+            flags: UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN_TOKEN,
+            ..UwccInfo::default()
+        };
+        let non_0x1a_transport = Arc::new(MockUwccTransport::new());
+        non_0x1a_transport.set_info(non_0x1a_info);
+        non_0x1a_transport.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        let non_0x1a_backend = UwccBackend::new(non_0x1a_transport as _, None, None);
+        assert_eq!(non_0x1a_backend.capabilities().device.fans_min_speed, 20);
+
+        // ThermalCycleProof must reject cycle_seq == u64::MAX and owner_generation == u64::MAX.
+        assert!(crate::platform::ThermalCycleProof::issue_verified(
+            crate::platform::ThermalCycleEvidence {
+                owner_generation: 1,
+                cycle_seq: u64::MAX,
+                sample_age_ms: 0,
+                max_sample_age_ms: 3000,
+                policy: crate::platform::ThermalPolicyVerdict::Normal,
+                actuator_readback_verified: true,
+                sensor_fresh: true,
+            }
+        )
+        .is_none());
+        assert!(crate::platform::ThermalCycleProof::issue_verified(
+            crate::platform::ThermalCycleEvidence {
+                owner_generation: u64::MAX,
+                cycle_seq: 1,
+                sample_age_ms: 0,
+                max_sample_age_ms: 3000,
+                policy: crate::platform::ThermalPolicyVerdict::Normal,
+                actuator_readback_verified: true,
+                sensor_fresh: true,
+            }
+        )
+        .is_none());
     }
 }

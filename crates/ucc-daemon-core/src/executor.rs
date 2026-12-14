@@ -165,6 +165,31 @@ impl ActionExecutor {
             .unresolved_count()
     }
 
+    /// Returns the number of callers currently blocked on `dispatch_cv` waiting for an
+    /// in-flight CAS or non-CAS mutation to finish.
+    pub fn dispatch_waiter_count(&self) -> usize {
+        self.dispatch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiters
+    }
+
+    /// Returns the number of non-CAS mutations currently admitted past `dispatch_lock`.
+    pub fn active_non_cas_count(&self) -> usize {
+        self.dispatch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_non_cas
+    }
+
+    /// Returns the number of callers currently waiting on an in-flight idempotency key.
+    pub fn idempotency_waiter_count(&self) -> usize {
+        self.idempotency
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiter_count()
+    }
+
     /// Explicitly reconciles and unpins a previously unresolved idempotency entry (`F-08`, `R5-6`).
     pub fn reconcile_unresolved_idempotency(&self, principal: &str, key: &str) -> bool {
         let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());

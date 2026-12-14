@@ -1362,7 +1362,14 @@ fn executor_idempotency_in_flight_conflicts_deadlines_waiters_and_sidecar_exhaus
             Some(now_ns + 5_000_000_000),
         )
     });
-    std::thread::sleep(Duration::from_millis(20));
+    let wait_w = std::time::Instant::now();
+    while exec.idempotency_waiter_count() < 1 {
+        assert!(
+            wait_w.elapsed() < Duration::from_secs(5),
+            "timed out waiting for th_waiter to block on idempotency_cv"
+        );
+        std::thread::yield_now();
+    }
     release.wait();
 
     let res_a = th_a.join().unwrap();
@@ -1437,7 +1444,14 @@ fn executor_idempotency_in_flight_conflicts_deadlines_waiters_and_sidecar_exhaus
             Some(now_ns + 5_000_000_000),
         )
     });
-    std::thread::sleep(Duration::from_millis(20));
+    let wait_g = std::time::Instant::now();
+    while exec.idempotency_waiter_count() < 1 {
+        assert!(
+            wait_g.elapsed() < Duration::from_secs(5),
+            "timed out waiting for th_g to block on idempotency_cv"
+        );
+        std::thread::yield_now();
+    }
     // Clear gate so Thread G does not block once woken by IdemGuard::drop.
     *port.gate.lock().unwrap() = None;
     release2.wait();

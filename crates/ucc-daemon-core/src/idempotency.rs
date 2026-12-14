@@ -111,6 +111,10 @@ impl IdempotencyCache {
         self.waiters > 0
     }
 
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.waiters
+    }
+
     #[inline]
     pub(crate) fn unresolved_count(&self) -> usize {
         self.pinned_global

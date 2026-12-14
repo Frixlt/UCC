@@ -180,15 +180,8 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
 /// HA+-05 Deterministic Process-Crash & Filesystem Torn-Tail Fault-Injection Matrix on `TxJournal`.
 #[test]
 fn ha_plus_05_tx_journal_crash_consistency_fault_injection_matrix() {
-    let dir = std::env::temp_dir().join(format!(
-        "ucc_ha_plus_05_crash_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let dir = tmp_dir.path();
 
     let mk = |op: u64, state: WriteState| JournalEntry {
         op_id: OpId(op),
@@ -282,7 +275,7 @@ fn ha_plus_05_tx_journal_crash_consistency_fault_injection_matrix() {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(tmp_dir);
 }
 
 /// HA+-06 Long-Running Stability & Resource Exhaustion Soak Test (measures VmRSS & Threads

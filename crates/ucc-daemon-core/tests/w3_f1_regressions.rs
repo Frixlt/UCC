@@ -308,15 +308,8 @@ fn w3_01b_cross_thread_port_unknown_outcome_and_durability_transition_detected()
 // ===========================================================================
 #[test]
 fn w3_03_compact_locked_rejects_output_exceeding_max_journal_bytes_without_corrupting_journal() {
-    let dir = std::env::temp_dir().join(format!(
-        "ucc_w3_03_compact_limit_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let dir = tmp_dir.path();
     let journal_path = dir.join("tx.jsonl");
     let journal = TxJournal::new_with_boot_id(&journal_path, [0x33; 16]);
 
@@ -387,7 +380,7 @@ fn w3_03_compact_locked_rejects_output_exceeding_max_journal_bytes_without_corru
     );
 
     // Temp file must be cleaned up and original journal must remain intact and replayable.
-    let entries_in_dir: Vec<_> = fs::read_dir(&dir)
+    let entries_in_dir: Vec<_> = fs::read_dir(dir)
         .expect("read_dir")
         .map(|e| e.expect("dir entry").file_name())
         .collect();
@@ -405,7 +398,7 @@ fn w3_03_compact_locked_rejects_output_exceeding_max_journal_bytes_without_corru
         .expect("original journal must remain readable after failed compaction");
     assert_eq!(replay.unresolved_tx_ids, vec![1]);
 
-    let _ = fs::remove_dir_all(&dir);
+    drop(tmp_dir);
 }
 
 // ===========================================================================

@@ -779,7 +779,7 @@ impl BluezCoolerClient {
 
         let dev_guard = cleanup_guard
             .disarm_and_take_lock()
-            .expect("cleanup_guard always owns device_lock until disarmed");
+            .ok_or(CoolerError::NotConnected)?;
         Ok((
             BluezGattSession {
                 dev_proxy,

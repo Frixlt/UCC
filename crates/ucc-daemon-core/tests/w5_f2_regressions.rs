@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::json;
 use ucc_contracts::{
@@ -569,12 +569,8 @@ fn w5_15_unresolved_resources_gate_clearing_durability_unknown_and_mode_reapply_
         }
     }
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("ucc_w5_15_{}_{}", std::process::id(), nanos));
-    std::fs::create_dir_all(&dir).expect("mkdir");
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let dir = tmp_dir.path();
     let journal_path = dir.join("tx_journal.jsonl");
 
     // Seed journal with an unresolved transaction touching BOTH res_a and res_b.
@@ -665,5 +661,5 @@ fn w5_15_unresolved_resources_gate_clearing_durability_unknown_and_mode_reapply_
     assert!(!store.load().applied.mode_reapply_pending);
     assert_eq!(store.load().transition_status, TransitionStatus::Converged);
 
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(tmp_dir);
 }

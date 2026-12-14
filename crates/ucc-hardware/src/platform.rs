@@ -406,7 +406,9 @@ impl ThermalCycleProof {
     #[must_use]
     pub const fn issue_verified(ev: ThermalCycleEvidence) -> Option<Self> {
         if ev.owner_generation == 0
+            || ev.owner_generation == u64::MAX
             || ev.cycle_seq == 0
+            || ev.cycle_seq == u64::MAX
             || !ev.sensor_fresh
             || !ev.actuator_readback_verified
             || ev.max_sample_age_ms == 0

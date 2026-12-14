@@ -1064,7 +1064,14 @@ fn executor_dispatch_leases_and_helpers_coverage() {
                 None,
             ))
         });
-        std::thread::sleep(Duration::from_millis(25));
+        let wait_start = std::time::Instant::now();
+        while exec.active_non_cas_count() < 4 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for w1..w3 to pass dispatch admission"
+            );
+            std::thread::yield_now();
+        }
 
         state.commit_transition(|st| {
             st.applied.durability_unknown = true;
@@ -1141,7 +1148,14 @@ fn executor_dispatch_leases_and_helpers_coverage() {
                 None,
             ))
         });
-        std::thread::sleep(Duration::from_millis(25));
+        let wait_start = std::time::Instant::now();
+        while exec.active_non_cas_count() < 4 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for w4..w6 to pass dispatch admission"
+            );
+            std::thread::yield_now();
+        }
 
         state.commit_transition(|st| {
             st.observed.lifecycle = LifecycleState::Suspended;

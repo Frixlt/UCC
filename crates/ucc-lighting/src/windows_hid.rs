@@ -808,11 +808,11 @@ mod win_hid_ffi {
         fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
         fn GetOverlappedResult(
             file: Handle,
-            overlapped: *const Overlapped,
+            overlapped: *mut Overlapped,
             number_of_bytes_transferred: *mut u32,
             wait: Bool,
         ) -> Bool;
-        fn CancelIoEx(file: Handle, overlapped: *const Overlapped) -> Bool;
+        fn CancelIoEx(file: Handle, overlapped: *mut Overlapped) -> Bool;
         fn CloseHandle(object: Handle) -> Bool;
     }
 
@@ -1184,13 +1184,14 @@ mod win_hid_ffi {
                     offset_high: 0,
                     h_event: event.as_raw(),
                 };
+                let overlapped_ptr = ptr::addr_of_mut!(overlapped);
                 let ok = unsafe {
                     WriteFile(
                         handle.as_raw(),
                         report.as_ptr().cast::<c_void>(),
                         len,
                         ptr::null_mut(),
-                        &mut overlapped,
+                        overlapped_ptr,
                     )
                 };
                 if ok == 0 {
@@ -1214,11 +1215,11 @@ mod win_hid_ffi {
                         // Cancel pending IRP and wait for completion before `overlapped` and
                         // `report` leave scope so the kernel cannot write to freed stack memory.
                         unsafe {
-                            let _ = CancelIoEx(handle.as_raw(), &overlapped);
+                            let _ = CancelIoEx(handle.as_raw(), overlapped_ptr);
                             let mut cancelled_bytes: u32 = 0;
                             let _ = GetOverlappedResult(
                                 handle.as_raw(),
-                                &overlapped,
+                                overlapped_ptr,
                                 &mut cancelled_bytes,
                                 1,
                             );
@@ -1227,8 +1228,9 @@ mod win_hid_ffi {
                     }
                 }
                 let mut written: u32 = 0;
-                let done =
-                    unsafe { GetOverlappedResult(handle.as_raw(), &overlapped, &mut written, 0) };
+                let done = unsafe {
+                    GetOverlappedResult(handle.as_raw(), overlapped_ptr, &mut written, 0)
+                };
                 if done == 0 {
                     return Err(LightingError::Io(std::io::Error::last_os_error()));
                 }

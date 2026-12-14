@@ -580,16 +580,8 @@ fn w7_01_stale_rev_reconcile_failure_keeps_resource_unresolved_until_reapplied()
         }
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "ucc_w7_01_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
-    let journal_path = tmp_dir.join("tx.journal");
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let journal_path = tmp_dir.path().join("tx.journal");
     let store = running_store();
     let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::new(TxJournal::new(&journal_path)));
 
@@ -660,7 +652,7 @@ fn w7_01_stale_rev_reconcile_failure_keeps_resource_unresolved_until_reapplied()
         final_rep.unresolved_tx_ids
     );
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    drop(tmp_dir);
 }
 
 // ===========================================================================
@@ -1525,7 +1517,14 @@ fn w11_01_post_lock_gates_block_read_only_preview_on_sibling_handlers() {
             None,
         ))
     });
-    std::thread::sleep(Duration::from_millis(30));
+    let wait_start = std::time::Instant::now();
+    while exec.active_non_cas_count() < 2 {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "timed out waiting for Thread 2 to pass dispatch admission"
+        );
+        std::thread::yield_now();
+    }
 
     // Flip ReadOnlyPreview while Thread 2 is queued on profile_io_lock.
     exec.set_read_only_preview(true);

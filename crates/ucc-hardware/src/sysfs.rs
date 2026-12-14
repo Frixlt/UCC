@@ -123,7 +123,7 @@ impl SysfsWriteJournal {
             list.pop_front();
         }
         list.push_back(SysfsJournalEntry {
-            timestamp: SystemTime::now(),
+            timestamp: crate::traits::RealClock::system_time_now(),
             path: path.into(),
             payload: payload.into(),
             success,

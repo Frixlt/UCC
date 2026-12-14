@@ -168,55 +168,53 @@ fn exists_rejects_symlinks_and_accepts_regular_files_and_dirs() {
 }
 
 #[test]
-fn production_exists_allows_kernel_sysfs_symlinks_and_rejects_escapes() {
+fn production_exists_rejects_escapes_and_custom_root_enforces_containment() {
     let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let sysfs = SysfsRoot::production();
+    let prod = SysfsRoot::production();
 
-    // Find a real kernel symlink inside /sys (e.g. /sys/class/net/lo or any /sys/class/*/*).
-    let mut candidate_symlink = None;
-    if fs::symlink_metadata("/sys/class/net/lo")
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        candidate_symlink = Some(std::path::PathBuf::from("/sys/class/net/lo"));
-    } else if let Ok(classes) = fs::read_dir("/sys/class") {
-        'outer: for class_entry in classes.flatten() {
-            if let Ok(entries) = fs::read_dir(class_entry.path()) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if fs::symlink_metadata(&p)
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false)
-                    {
-                        candidate_symlink = Some(p);
-                        break 'outer;
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(link) = candidate_symlink {
+    // Production SysfsRoot must deterministically reject paths outside /sys and /proc
+    // without depending on host /sys or /proc topology.
+    for outside in [
+        "/etc/passwd",
+        "/etc",
+        "/tmp",
+        "/sys/../etc/passwd",
+        "/proc/../etc/passwd",
+    ] {
         assert!(
-            sysfs.exists(&link),
-            "production SysfsRoot::exists must return true for kernel sysfs symlink {}",
-            link.display()
+            !prod.exists(outside),
+            "production SysfsRoot::exists must reject path outside /sys and /proc: {outside}"
         );
     }
 
+    // Deterministic TempDir fixture verifying containment of valid files vs. symlink escapes.
+    let dir = tempfile::tempdir().unwrap();
+    let sys_net = dir.path().join("sys/class/net");
+    fs::create_dir_all(&sys_net).unwrap();
+    let real_file = sys_net.join("operstate");
+    fs::write(&real_file, "up\n").unwrap();
+    let internal_link = sys_net.join("lo");
+    std::os::unix::fs::symlink(&real_file, &internal_link).unwrap();
+    let escape_link = sys_net.join("escape");
+    std::os::unix::fs::symlink("/etc/passwd", &escape_link).unwrap();
+
+    let custom = SysfsRoot::custom(dir.path());
     assert!(
-        !sysfs.exists("/etc/passwd"),
-        "production SysfsRoot::exists must reject paths outside /sys and /proc"
+        custom.exists("/sys/class/net/operstate"),
+        "custom SysfsRoot::exists must allow regular file inside root"
     );
-    if fs::read_link("/proc/self/cwd")
-        .map(|t| !t.starts_with("/sys") && !t.starts_with("/proc"))
-        .unwrap_or(false)
-    {
-        assert!(
-            !sysfs.exists("/proc/self/cwd"),
-            "production SysfsRoot::exists must reject /proc symlinks resolving outside /sys and /proc"
-        );
-    }
+    assert!(
+        !custom.exists("/sys/class/net/lo"),
+        "custom SysfsRoot::exists must reject symlinks in custom root"
+    );
+    assert!(
+        !custom.exists("/sys/class/net/escape"),
+        "custom SysfsRoot::exists must reject escape symlinks pointing outside root"
+    );
+    assert!(
+        !custom.exists("/sys/class/net/../../../../etc/passwd"),
+        "custom SysfsRoot::exists must reject '..' traversal escapes"
+    );
 }
 
 #[test]

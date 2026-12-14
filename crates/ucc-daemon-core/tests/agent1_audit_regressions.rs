@@ -667,8 +667,17 @@ fn ucc_10_p2_does_not_starve_under_continuous_p1_flood_while_p0_preempts() {
             .expect("P2");
     }));
 
-    // Wait briefly so all 8 P1s and the P2 are queued before releasing holder.
-    std::thread::sleep(Duration::from_millis(40));
+    // Wait deterministically until all 8 P1s and the P2 are queued before enqueuing P0.
+    let poll_start = std::time::Instant::now();
+    while arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx) < 8
+        || arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P2Interactive) < 1
+    {
+        assert!(
+            poll_start.elapsed() < Duration::from_secs(5),
+            "timed out waiting for 8 P1 and 1 P2 tasks to enqueue"
+        );
+        std::thread::yield_now();
+    }
 
     // Also enqueue a P0 task: P0 must strictly preempt both P1 and P2.
     let arb_p0 = Arc::clone(&arbiter);
@@ -686,7 +695,14 @@ fn ucc_10_p2_does_not_starve_under_continuous_p1_flood_while_p0_preempts() {
             )
             .expect("P0");
     }));
-    std::thread::sleep(Duration::from_millis(20));
+    let p0_poll_start = std::time::Instant::now();
+    while arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) < 1 {
+        assert!(
+            p0_poll_start.elapsed() < Duration::from_secs(5),
+            "timed out waiting for P0 task to enqueue"
+        );
+        std::thread::yield_now();
+    }
 
     gate_release.wait();
     holder.join().expect("holder join");
@@ -734,15 +750,8 @@ fn r2_f3_idempotency_persist_failure_notifies_stream_with_unknown_revision() {
         }
     }
 
-    let tmp_root = std::env::temp_dir().join(format!(
-        "ucc-r2-f3-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let sidecar_dir = tmp_root.join("sidecar");
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let sidecar_dir = tmp_dir.path().join("sidecar");
     std::fs::create_dir_all(&sidecar_dir).expect("create sidecar dir");
     let sidecar_path = sidecar_dir.join("idempotency.json");
 
@@ -800,7 +809,7 @@ fn r2_f3_idempotency_persist_failure_notifies_stream_with_unknown_revision() {
     );
 
     arbiter.shutdown_workers();
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(tmp_dir);
 }
 
 // ============================================================================

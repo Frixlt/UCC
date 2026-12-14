@@ -463,12 +463,34 @@ impl FanController {
                         .thermal_cycle_seq
                         .max(backend.deadman_last_proof_cycle_seq());
                     if let Some(next_seq) = base_seq.checked_add(1) {
+                        let effective_policy =
+                            if matches!(policy, crate::platform::ThermalPolicyVerdict::Normal) {
+                                let mut derived = crate::platform::ThermalPolicyVerdict::Normal;
+                                for (temp_opt, logic) in temps_c.iter().zip(self.fan_logics.iter())
+                                {
+                                    if let Some(t) = *temp_opt {
+                                        let sp = logic.safety_policy();
+                                        if t >= sp.emergency_temp_c {
+                                            derived =
+                                                crate::platform::ThermalPolicyVerdict::Emergency;
+                                            break;
+                                        }
+                                        if t >= sp.critical_temp_c {
+                                            derived =
+                                                crate::platform::ThermalPolicyVerdict::Warning;
+                                        }
+                                    }
+                                }
+                                derived
+                            } else {
+                                policy
+                            };
                         let evidence = crate::platform::ThermalCycleEvidence {
                             owner_generation: owner_gen,
                             cycle_seq: next_seq,
                             sample_age_ms,
                             max_sample_age_ms,
-                            policy,
+                            policy: effective_policy,
                             actuator_readback_verified,
                             sensor_fresh,
                         };
