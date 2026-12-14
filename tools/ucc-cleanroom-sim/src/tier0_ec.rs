@@ -158,11 +158,33 @@ impl Default for RamFanChannelTable {
 
 impl RamFanChannelTable {
     /// Returns `true` when this table uses the shifted-by-1 Uniwill RamFan 1.5 hardware layout
-    /// (`down_temp_c[0] == 0xFF`, `up_temp_c[0..m]` paired with `down_temp_c[1..=m]`, `m <= 15`).
+    /// (`up_temp_c[0..m]` paired with `down_temp_c[1..=m]`, `m <= 15`, `up_temp_c[15] == 0xFF`).
+    ///
+    /// Also detects shifted hardware tables when `down_temp_c[0]` is left untouched (e.g. EC
+    /// default `36 °C`), because production `write_fan_table` skips writing `DownT[0]`.
     #[inline]
     #[must_use]
     const fn is_shifted_hardware_layout(&self) -> bool {
-        self.down_temp_c[0] == 0xFF
+        if self.down_temp_c[0] == 0xFF {
+            return true;
+        }
+        if self.up_temp_c[RAMFAN_TABLE_POINTS - 1] != 0xFF {
+            return false;
+        }
+        if self.up_temp_c[0] == 0xFF && self.down_temp_c[1] == 0xFF {
+            return true;
+        }
+        let mut i = 0;
+        while i + 1 < RAMFAN_TABLE_POINTS {
+            if self.up_temp_c[i] != 0xFF
+                && self.up_temp_c[i + 1] == 0xFF
+                && self.down_temp_c[i + 1] != 0xFF
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Validates duty bounds (`0..=200`), non-all-zero curve, hysteresis (`down < up`) on active
@@ -217,7 +239,7 @@ impl RamFanChannelTable {
                         down_temp_c: down,
                     });
                 }
-                if down >= up {
+                if down > up || (down == up && !(i == 0 && up == 0)) {
                     return Err(EcModelError::InvalidRamFanHysteresis {
                         step: i + 1,
                         up_temp_c: up,
@@ -1450,6 +1472,72 @@ mod tests {
                 raw_duty: 20,
                 min_duty: 60,
                 ..
+            })
+        ));
+    }
+
+    #[test]
+    fn tier0_rc_a3_09_shifted_ramfan_untouched_down0_and_zero_c_floor() {
+        // 1. 4-point shifted curve with untouched EC default down_temp_c[0] = 36.
+        let shifted_4 = RamFanChannelTable {
+            up_temp_c: [
+                40, 60, 80, 90, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF,
+            ],
+            down_temp_c: [
+                36, 36, 56, 76, 86, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF,
+            ],
+            duty_raw: [
+                0, 40, 100, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160,
+            ],
+        };
+        assert!(shifted_4.validate().is_ok());
+        assert_eq!(shifted_4.evaluate(80, 0), (2, 100));
+        assert_eq!(shifted_4.evaluate(86, 3), (2, 100));
+
+        // 2. 1-point shifted curve with untouched down_temp_c[0] = 36.
+        let shifted_1 = RamFanChannelTable {
+            up_temp_c: [
+                50, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF,
+            ],
+            down_temp_c: [
+                36, 46, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF,
+            ],
+            duty_raw: [120; RAMFAN_TABLE_POINTS],
+        };
+        assert!(shifted_1.validate().is_ok());
+        assert_eq!(shifted_1.evaluate(90, 0), (0, 120));
+
+        // 3. 16-point shifted curve (m = 15 transitions, up[15] = 0xFF, down[15] != 0xFF)
+        //    with untouched down_temp_c[0] = 36 and 0 C floor point (up[0] = 0, down[1] = 0).
+        let mut shifted_16 = RamFanChannelTable {
+            up_temp_c: [0xFF; RAMFAN_TABLE_POINTS],
+            down_temp_c: [0xFF; RAMFAN_TABLE_POINTS],
+            duty_raw: [0; RAMFAN_TABLE_POINTS],
+        };
+        shifted_16.down_temp_c[0] = 36;
+        for i in 0..15 {
+            let up = if i == 0 { 0 } else { (i as u8) * 6 + 10 };
+            shifted_16.up_temp_c[i] = up;
+            shifted_16.down_temp_c[i + 1] = up.saturating_sub(4);
+            shifted_16.duty_raw[i] = ((i as u8) + 1) * 12;
+        }
+        shifted_16.duty_raw[15] = 180;
+        assert!(shifted_16.validate().is_ok());
+        assert_eq!(shifted_16.evaluate(95, 0), (14, 180));
+
+        // 4. Invalid 0 C floor with down[1] > 0 must still fail closed.
+        let mut bad_zero_floor = shifted_16;
+        bad_zero_floor.down_temp_c[1] = 1;
+        assert!(matches!(
+            bad_zero_floor.validate(),
+            Err(EcModelError::InvalidRamFanHysteresis {
+                step: 1,
+                up_temp_c: 0,
+                down_temp_c: 1,
             })
         ));
     }

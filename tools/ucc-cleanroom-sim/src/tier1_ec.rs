@@ -1936,4 +1936,71 @@ mod tests {
         assert_eq!(t0.observe(), t1.observe());
         assert!(!t1.observe().charging.limit_reached);
     }
+
+    #[test]
+    fn tier1_rc_a3_09_write_fan_table_skipping_down0_latches_and_steps_cleanly() {
+        let mut ec = Tier1EcModel::new();
+        // Default EC XRAM seeds DownT[0] (0x0F10 / 0x0F40) = 36 C.
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_CPU_DOWN_BASE), 36);
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_GPU_DOWN_BASE), 36);
+
+        // Simulate production `write_fan_table` writing an `encode_fan_table` shifted curve
+        // (including a 0 C floor point) while intentionally skipping DownT[0] (index 0).
+        let up: [u8; 16] = [
+            0, 50, 70, 80, 90, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        let down: [u8; 16] = [
+            0xFF, 0, 46, 66, 76, 86, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        let duty: [u8; 16] = [
+            20, 40, 80, 120, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170,
+        ];
+
+        for (up_base, down_base, duty_base) in [
+            (
+                ec_reg::RAMFAN_CPU_UP_BASE,
+                ec_reg::RAMFAN_CPU_DOWN_BASE,
+                ec_reg::RAMFAN_CPU_DUTY_BASE,
+            ),
+            (
+                ec_reg::RAMFAN_GPU_UP_BASE,
+                ec_reg::RAMFAN_GPU_DOWN_BASE,
+                ec_reg::RAMFAN_GPU_DUTY_BASE,
+            ),
+        ] {
+            for i in 0u16..16 {
+                ec.write_host_reg(up_base + i, up[usize::from(i)], 1_000)
+                    .unwrap();
+                if i > 0 {
+                    ec.write_host_reg(down_base + i, down[usize::from(i)], 1_000)
+                        .unwrap();
+                }
+                ec.write_host_reg(duty_base + i, duty[usize::from(i)], 1_000)
+                    .unwrap();
+            }
+        }
+
+        // DownT[0] remains untouched at 36 C.
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_CPU_DOWN_BASE), 36);
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_GPU_DOWN_BASE), 36);
+
+        // Enable split CPU/GPU tables (`0x07C5 BIT(7)`) as `apply_curve_with_ec_lock` does.
+        ec.write_host_reg(ec_reg::OEM_BYTE5, ec_bits::SPLIT_TABLES_BIT, 1_500)
+            .unwrap();
+
+        // Latching 0x07C6 BIT(2) must succeed and evaluate the shifted curve cleanly.
+        ec.write_host_reg(ec_reg::AP_OEM_6, ec_bits::RAMFAN_LATCH_BIT, 2_000)
+            .expect("shifted RamFan 1.5 curve with untouched DownT[0] must latch");
+        assert_eq!(ec.observe().fan_mode, EcFanControlMode::RamFan15);
+
+        ec.step_thermal(3_000, 80, 90).unwrap();
+        assert_eq!(ec.observe().cpu_fan_duty_raw, 120);
+        assert_eq!(ec.observe().gpu_fan_duty_raw, 170);
+
+        // Hysteresis drop check: GPU stays at step 4 (170) at 87 C, drops to step 3 (120) at 86 C.
+        ec.step_thermal(4_000, 80, 87).unwrap();
+        assert_eq!(ec.observe().gpu_fan_duty_raw, 170);
+        ec.step_thermal(5_000, 80, 86).unwrap();
+        assert_eq!(ec.observe().gpu_fan_duty_raw, 120);
+    }
 }
