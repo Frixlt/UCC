@@ -349,7 +349,7 @@ pub(crate) fn curve_line_hit(
     let temp = (20.0 + 80.0 * x.clamp(0.0, 1.0)).round() as i32;
     if knots
         .iter()
-        .any(|k| k.x > 0.0 && (20.0 + 80.0 * k.x).round() as i32 == temp)
+        .any(|k| (20.0 + 80.0 * k.x).round() as i32 == temp)
     {
         return false;
     }

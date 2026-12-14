@@ -359,6 +359,7 @@ export component PeripheralsPage inherits VerticalLayout {
                         InputBox {
                             width: 112px;
                             value: root.current-hex;
+                            disabled: !root.online;
                             edited(s) => { root.edit("rgb-hex", s); }
                         }
                         ActionButton {
@@ -431,7 +432,7 @@ export component PeripheralsPage inherits VerticalLayout {
                         spacing: 8px;
                         alignment: end;
                         ActionButton { text: root.t.discard; disabled: !root.dirty; clicked => { root.action("discard"); } }
-                        ActionButton { text: root.t.apply; primary: true; disabled: !root.online; clicked => { root.action("lights"); } }
+                        ActionButton { text: root.t.apply; primary: true; disabled: !root.online || (root.tab == 0 && root.selected-count == 0); clicked => { root.action("lights"); } }
                     }
                 }
             }

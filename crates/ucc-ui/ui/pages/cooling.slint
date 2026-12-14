@@ -431,6 +431,7 @@ export component CoolingPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.pump-word; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         SegmentedControl {
+                            disabled: !root.online;
                             items: root.wc-pump-choices;
                             selected(id) => { root.action(id); }
                         }

@@ -73,6 +73,10 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
                 || it
                     .as_array_of_tables()
                     .is_some_and(|a| a.iter().any(|t| t.contains_key("path")))
+                || it.as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|v| v.as_inline_table().is_some_and(|t| t.contains_key("path")))
+                })
         });
         if bad {
             out.push(format!("{MAN}: target `path` in `{k}`"));
@@ -105,21 +109,14 @@ fn parse_contract_files(
     Ok(parsed)
 }
 struct IsolationV<'a>(&'a str, &'a mut Vec<String>);
+#[rustfmt::skip]
 impl<'ast> Visit<'ast> for IsolationV<'_> {
     skip_cfg_test_visits!();
     fn visit_ident(&mut self, id: &'ast syn::Ident) {
         let raw = id.to_string();
         let s = unraw_ident(&raw);
-        let bad = s == "FirmwareDisassembly"
-            || FORBIDDEN_SAFETY_CONTRACT_DEPS
-                .iter()
-                .any(|f| s.eq_ignore_ascii_case(f));
-        if bad {
-            self.1.push(format!(
-                "{}:{}: forbidden `{s}`",
-                self.0,
-                id.span().start().line
-            ));
+        if s == "FirmwareDisassembly" || FORBIDDEN_SAFETY_CONTRACT_DEPS.iter().any(|f| s.eq_ignore_ascii_case(f)) {
+            self.1.push(format!("{}:{}: forbidden `{s}`", self.0, id.span().start().line));
         }
     }
     fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
@@ -136,21 +133,13 @@ impl<'ast> Visit<'ast> for IsolationV<'_> {
             }
         }
         if has_std_fs(&u.tree, false) {
-            self.1.push(format!(
-                "{}:{}: forbidden `std::fs`",
-                self.0,
-                u.span().start().line
-            ));
+            self.1.push(format!("{}:{}: forbidden `std::fs`", self.0, u.span().start().line));
         }
         visit::visit_item_use(self, u);
     }
     fn visit_path(&mut self, p: &'ast syn::Path) {
         if path_segs(p).windows(2).any(|w| w == ["std", "fs"]) {
-            self.1.push(format!(
-                "{}:{}: forbidden `std::fs`",
-                self.0,
-                p.span().start().line
-            ));
+            self.1.push(format!("{}:{}: forbidden `std::fs`", self.0, p.span().start().line));
         }
         visit::visit_path(self, p);
     }
@@ -160,6 +149,33 @@ impl<'ast> Visit<'ast> for IsolationV<'_> {
             if FORBIDDEN_MACROS.contains(&unraw_ident(&n)) {
                 let ln = last.ident.span().start().line;
                 self.1.push(format!("{}:{ln}: forbidden `{n}!`", self.0));
+            }
+        }
+        visit::visit_macro(self, m);
+        self.walk_tokens(m.tokens.clone());
+    }
+}
+#[rustfmt::skip]
+impl IsolationV<'_> {
+    fn walk_tokens(&mut self, ts: proc_macro2::TokenStream) {
+        use proc_macro2::TokenTree as T;
+        let toks: Vec<_> = ts.into_iter().collect();
+        for (i, tt) in toks.iter().enumerate() {
+            match tt {
+                T::Group(g) => self.walk_tokens(g.stream()),
+                T::Ident(id) => {
+                    self.visit_ident(id);
+                    let (raw, ln) = (id.to_string(), id.span().start().line);
+                    let s = unraw_ident(&raw);
+                    if FORBIDDEN_MACROS.contains(&s) && matches!(toks.get(i + 1), Some(T::Punct(p)) if p.as_char() == '!') {
+                        self.1.push(format!("{}:{ln}: forbidden `{raw}!`", self.0));
+                    }
+                    if s == "std" && matches!((toks.get(i + 1), toks.get(i + 2), toks.get(i + 3)),
+                        (Some(T::Punct(a)), Some(T::Punct(b)), Some(T::Ident(n))) if a.as_char() == ':' && b.as_char() == ':' && n == "fs") {
+                        self.1.push(format!("{}:{ln}: forbidden `std::fs`", self.0));
+                    }
+                }
+                _ => {}
             }
         }
     }

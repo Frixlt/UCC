@@ -550,9 +550,9 @@ export component ProfilesPage inherits VerticalLayout {
 
             HorizontalLayout {
                 spacing: 8px;
-                ActionButton { text: root.t.all; compact: true; clicked => { root.action("core:all"); } }
-                ActionButton { text: "P-cores"; compact: true; clicked => { root.action("core:P"); } }
-                ActionButton { text: "E-cores"; compact: true; clicked => { root.action("core:E"); } }
+                ActionButton { text: root.t.all; compact: true; disabled: !root.online; clicked => { root.action("core:all"); } }
+                ActionButton { text: "P-cores"; compact: true; disabled: !root.online; clicked => { root.action("core:P"); } }
+                ActionButton { text: "E-cores"; compact: true; disabled: !root.online; clicked => { root.action("core:E"); } }
                 Rectangle { horizontal-stretch: 1; }
                 ActionButton { text: root.t.discard; compact: true; disabled: !root.dirty; clicked => { root.action("discard"); } }
                 ActionButton { text: root.t.save; primary: true; compact: true; disabled: !root.dirty || !root.online; clicked => { root.action("save-profile"); } }
@@ -739,11 +739,11 @@ export component ProfilesPage inherits VerticalLayout {
                     spacing: 8px;
                     HorizontalLayout {
                         Text { text: "RAPL Thermal PID"; font-size: 18px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
-                        Badge { text: "WIP"; tone: 3; }
+                        Badge { text: root.t.extensions-20; tone: 3; }
                     }
-                    Text { text: "WIP · " + root.t.coming-v2; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+                    Text { text: root.t.extensions-20 + " · " + root.t.coming-v2; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
                     Rectangle { height: 1px; background: Style.p.line; }
-                    Text { text: "WIP · RAPL · v2.0 · " + root.t.coming-hint; font-size: 12px; color: Style.p.mut-fg; }
+                    Text { text: root.t.extensions-20 + " · RAPL · v2.0 · " + root.t.coming-hint; font-size: 12px; color: Style.p.mut-fg; }
                 }
             }
         }

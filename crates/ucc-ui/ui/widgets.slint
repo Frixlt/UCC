@@ -91,6 +91,7 @@ export component ActionButton inherits Rectangle {
 export component SegmentedControl inherits Rectangle {
     in property <[Choice]> items;
     in property <bool> compact: false;
+    in property <bool> disabled: false;
     callback selected(string);
 
     horizontal-stretch: 0;
@@ -106,19 +107,20 @@ export component SegmentedControl inherits Rectangle {
         for item in root.items: seg-chip := Rectangle {
             min-height: root.compact ? 26px : 28px;
             border-radius: 6px;
-            background: item.active ? (seg-area.has-hover && !item.disabled ? Style.p.accent-hover : Style.p.accent)
-                : seg-area.has-hover && !item.disabled ? Style.p.card
+            private property <bool> chip-disabled: root.disabled || item.disabled;
+            background: item.active ? (seg-area.has-hover && !self.chip-disabled ? Style.p.accent-hover : Style.p.accent)
+                : seg-area.has-hover && !self.chip-disabled ? Style.p.card
                 : transparent;
-            border-width: item.active && item.disabled ? 1px : 0px;
+            border-width: item.active && self.chip-disabled ? 1px : 0px;
             border-color: Style.p.accent;
 
             accessible-role: button;
             accessible-label: item.title;
             accessible-checkable: true;
             accessible-checked: item.active;
-            accessible-enabled: !item.disabled;
+            accessible-enabled: !self.chip-disabled;
             accessible-action-default => {
-                if !item.disabled { root.selected(item.id); }
+                if !self.chip-disabled { root.selected(item.id); }
             }
 
             HorizontalLayout {
@@ -133,7 +135,7 @@ export component SegmentedControl inherits Rectangle {
                     font-weight: item.active ? 600 : 500;
                     vertical-alignment: center;
                     horizontal-alignment: center;
-                    color: item.disabled ? Style.p.mut-fg
+                    color: seg-chip.chip-disabled ? Style.p.mut-fg
                         : item.active ? Style.p.on
                         : seg-area.has-hover ? Style.p.accent
                         : Style.p.sub;
@@ -165,7 +167,7 @@ export component SegmentedControl inherits Rectangle {
             }
 
             seg-area := TouchArea {
-                enabled: !item.disabled;
+                enabled: !seg-chip.chip-disabled;
                 mouse-cursor: pointer;
                 clicked => { root.selected(item.id); }
             }
@@ -421,6 +423,7 @@ export component DropdownPicker inherits Rectangle {
         area := TouchArea {
             mouse-cursor: pointer;
             enabled: !root.disabled;
+            changed has-hover => { root.hovered(self.has-hover); }
             clicked => { control.focus(); root.open-list(); }
         }
     }

@@ -76,11 +76,7 @@ pub fn check_uccd_facade_struct(rel_path: &str, source: &str) -> Option<Vec<Stri
 }
 struct WiringV(bool, [usize; 4]);
 impl<'ast> Visit<'ast> for WiringV {
-    fn visit_item(&mut self, i: &'ast syn::Item) {
-        if !ac::item_is_cfg_test(i) {
-            visit::visit_item(self, i);
-        }
-    }
+    crate::arch_check::rust_ast::skip_cfg_test_visits!();
     fn visit_path(&mut self, p: &'ast syn::Path) {
         let s = path_segs(p);
         self.1[0] += usize::from(s.windows(2).any(|w| w == ["ProfileTxEngine", "execute"]));
@@ -234,9 +230,13 @@ pub fn run_phase3_check(repo_root: &Path) -> Value {
     let mut n3 = 0;
     for p in &u_files {
         let rel = ac::to_repo_rel(repo_root, p);
-        let s = crate::read_regular_to_string_nofollow(p).ok();
-        if let Some(fv) = s.and_then(|s| check_uccd_facade_struct(&rel, &s)) {
-            (n3, _) = (n3 + 1, v3.extend(fv));
+        match crate::read_regular_to_string_nofollow(p) {
+            Ok(s) => {
+                if let Some(fv) = check_uccd_facade_struct(&rel, &s) {
+                    (n3, _) = (n3 + 1, v3.extend(fv));
+                }
+            }
+            Err(e) => v3.push(format!("{rel}: {e}")),
         }
     }
     if n3 == 0 {

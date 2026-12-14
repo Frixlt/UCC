@@ -46,15 +46,9 @@ fn meta_is_test(meta: &Meta) -> bool {
     }
 }
 pub(crate) fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
-    let is_cfg = |m: &Meta| {
-        matches!(m, Meta::List(l) if is_ident(&l.path, "cfg")
-            && syn::parse2::<Meta>(l.tokens.clone()).is_ok_and(|x| meta_is_test(&x)))
-    };
     attrs.iter().any(|a| {
-        is_cfg(&a.meta)
-            || matches!(&a.meta, Meta::List(l) if is_ident(&l.path, "cfg_attr")
-                && l.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-                    .is_ok_and(|p| p.iter().skip(1).any(is_cfg)))
+        matches!(&a.meta, Meta::List(l) if is_ident(&l.path, "cfg")
+            && syn::parse2::<Meta>(l.tokens.clone()).is_ok_and(|x| meta_is_test(&x)))
     })
 }
 #[rustfmt::skip]
@@ -82,14 +76,14 @@ pub(crate) fn stmt_is_cfg_test(s: &Stmt) -> bool {
 #[rustfmt::skip]
 macro_rules! skip_cfg_test_visits {
     (no_item) => {
-        fn visit_impl_item(&mut self, i: &'ast syn::ImplItem) { if !super::rust_ast::impl_item_is_cfg_test(i) { syn::visit::visit_impl_item(self, i); } }
-        fn visit_trait_item(&mut self, i: &'ast syn::TraitItem) { if !super::rust_ast::trait_item_is_cfg_test(i) { syn::visit::visit_trait_item(self, i); } }
-        fn visit_arm(&mut self, a: &'ast syn::Arm) { if !super::rust_ast::has_cfg_test_attr(&a.attrs) { syn::visit::visit_arm(self, a); } }
-        fn visit_stmt(&mut self, s: &'ast syn::Stmt) { if !super::rust_ast::stmt_is_cfg_test(s) { syn::visit::visit_stmt(self, s); } }
+        fn visit_impl_item(&mut self, i: &'ast syn::ImplItem) { if !crate::arch_check::rust_ast::impl_item_is_cfg_test(i) { syn::visit::visit_impl_item(self, i); } }
+        fn visit_trait_item(&mut self, i: &'ast syn::TraitItem) { if !crate::arch_check::rust_ast::trait_item_is_cfg_test(i) { syn::visit::visit_trait_item(self, i); } }
+        fn visit_arm(&mut self, a: &'ast syn::Arm) { if !crate::arch_check::rust_ast::has_cfg_test_attr(&a.attrs) { syn::visit::visit_arm(self, a); } }
+        fn visit_stmt(&mut self, s: &'ast syn::Stmt) { if !crate::arch_check::rust_ast::stmt_is_cfg_test(s) { syn::visit::visit_stmt(self, s); } }
     };
     () => {
-        fn visit_item(&mut self, i: &'ast syn::Item) { if !super::rust_ast::item_is_cfg_test(i) { syn::visit::visit_item(self, i); } }
-        skip_cfg_test_visits!(no_item);
+        fn visit_item(&mut self, i: &'ast syn::Item) { if !crate::arch_check::rust_ast::item_is_cfg_test(i) { syn::visit::visit_item(self, i); } }
+        crate::arch_check::rust_ast::skip_cfg_test_visits!(no_item);
     };
 }
 pub(crate) use skip_cfg_test_visits;

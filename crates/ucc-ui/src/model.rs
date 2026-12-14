@@ -194,6 +194,10 @@ impl Draft {
                     .insert("brightness".into(), json!(level));
                 p.keyboard.keyboard_profile_data = data.to_string();
             }
+        } else {
+            p.keyboard.keyboard_profile_data.clear();
+            p.keyboard.keyboard_profile_id.clear();
+            p.selected_keyboard_profile = None;
         }
         p.odm_power_limits.clear();
         for i in 0..3 {
@@ -774,14 +778,19 @@ impl Vm {
                         if hub == 2 {
                             self.draft.original_fans = self.draft.fans.clone();
                         }
-                        if let Some(profile) = u.saved_profile.take() {
-                            self.draft.load_profile(profile);
+                        let preserve_profile_draft =
+                            hub == 1 && self.route.0 != 1 && self.draft.dirty.contains(&1);
+                        if !preserve_profile_draft {
+                            if let Some(profile) = u.saved_profile.take() {
+                                self.draft.load_profile(profile);
+                            }
                         }
                         if let Some(key) = u.light_form.take() {
                             self.draft.fields.remove(&format!("rgb{key}"));
                             self.draft.fields.remove(&format!("level{key}"));
                         }
                         if hub != 0
+                            && !preserve_profile_draft
                             && (hub != 4
                                 || !self
                                     .draft
@@ -840,6 +849,7 @@ impl Vm {
                     }
                     if n == "ApplyFanProfiles" {
                         self.fan_boost_pending = None;
+                        self.data.insert("HasTemporaryFanCurves", Value::Bool(true));
                     } else if n == "RevertFanProfiles" {
                         self.fan_boost = false;
                         self.fan_boost_pending = None;
@@ -877,8 +887,9 @@ impl Vm {
                 chart_changed = self.merge_history(rows, sleeping(&u.data));
             }
         }
+        let temp_curves_cleared = u.data.get("HasTemporaryFanCurves") == Some(&Value::Bool(false));
         self.data.append(&mut u.data);
-        if self.data.get("HasTemporaryFanCurves") == Some(&Value::Bool(false)) {
+        if temp_curves_cleared {
             self.fan_boost = false;
         }
         if let Some(item) = u.removed {

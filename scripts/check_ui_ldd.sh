@@ -150,7 +150,7 @@ check_forbidden_ci() {
 check_forbidden "statically linked" '(^|[[:space:]])statically linked([[:space:]]|$)'
 check_forbidden "not a dynamic executable" '(^|[[:space:]])not a dynamic executable([[:space:]]|$)'
 check_forbidden "not found" '(^|[[:space:]])not found([[:space:]]|$)'
-check_forbidden_ci "forbidden GPU/Qt6 library" 'libGL|libEGL|libvulkan|libnvidia-ml|libQt6'
+check_forbidden_ci "forbidden GPU/Qt6 library" '(^|[[:space:]/])(libGL(\.so|X|ES|U|dispatch|vnd|api)|libEGL(\.so|[_.-])|libvulkan|libnvidia-ml|libQt6)'
 
 if [ "$violations" -gt 0 ]; then
   echo "ERROR: $violations ldd invariant violation(s) found for $target_label" >&2

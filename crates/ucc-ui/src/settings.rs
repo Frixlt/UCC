@@ -190,6 +190,17 @@ impl Preferences {
                     return None;
                 }
                 let file = fs::OpenOptions::new().read(true).open(&p).ok()?;
+                let fd_meta = file.metadata().ok()?;
+                if !fd_meta.file_type().is_file() {
+                    return None;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+                        return None;
+                    }
+                }
                 let mut buf = Vec::new();
                 file.take(64 * 1024).read_to_end(&mut buf).ok()?;
                 serde_json::from_slice::<Self>(&buf).ok()

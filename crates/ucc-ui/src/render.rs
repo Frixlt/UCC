@@ -372,7 +372,7 @@ pub fn export(dir: &Path) -> Result<()> {
         ("curves", 2, 1),
         ("pump", 2, 2),
         ("power", 3, 0),
-        ("processes", 3, 1),
+        ("processes", 3, 2),
         ("keyboard", 4, 0),
         ("changes", 4, 0),
         ("lightbar", 4, 1),

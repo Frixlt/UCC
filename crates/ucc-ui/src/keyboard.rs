@@ -151,6 +151,24 @@ pub fn current(v: &Vm) -> (String, String) {
     )
 }
 
+pub fn clamp_rgb(v: &Vm, [r, g, b]: [u8; 3]) -> [u8; 3] {
+    if v.route.1 != 0 {
+        return [r, g, b];
+    }
+    let caps = v.get("GetKeyboardBacklightCapabilitiesJSON");
+    let cap = |k: &str| {
+        caps[k]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(255)
+    };
+    [
+        r.min(cap("maxRed")),
+        g.min(cap("maxGreen")),
+        b.min(cap("maxBlue")),
+    ]
+}
+
 pub fn parse_rgb(s: &str) -> Option<[u8; 3]> {
     let s = s.trim();
     let s = s.strip_prefix('#').unwrap_or(s);

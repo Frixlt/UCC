@@ -199,8 +199,6 @@ pub fn labels(lang: Language) -> Labels {
         daemon_driver: t(DaemonDriver),
         leases: t(Leases),
         no_leases: t(NoLeases),
-        charging_profile_desc: Default::default(),
-        charging_priority_desc: Default::default(),
         more_below: t(MoreBelow),
         color_wheel_title: t(ColorWheelTitle),
         save_color: t(SaveColor),

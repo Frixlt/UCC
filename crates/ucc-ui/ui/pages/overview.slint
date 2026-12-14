@@ -413,6 +413,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                     ActionButton { text: root.t.configure; flat: true; compact: true; icon-right: true; icon-d: Icons.arrow; clicked => { root.action("jump:3:0"); } }
                 }
                 if root.charge-limit-choices.length > 0: SegmentedControl {
+                    disabled: !root.online;
                     items: root.charge-limit-choices;
                     selected(id) => { root.action(id); }
                 }

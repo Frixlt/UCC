@@ -197,7 +197,15 @@ pub fn reconcile(v: &mut Vm) {
         let (rgb, level) = keyboard::baseline(v, v.route.1, v.selected);
         for (prefix, old) in [("rgb", rgb), ("level", level)] {
             let name = format!("{prefix}{key}");
-            if !old.is_empty() && v.draft.fields.get(&name) == Some(&old) {
+            let matches_old = match (prefix, v.draft.fields.get(&name)) {
+                ("rgb", Some(cur)) => {
+                    keyboard::parse_rgb(cur).is_some()
+                        && keyboard::parse_rgb(cur) == keyboard::parse_rgb(&old)
+                }
+                (_, Some(cur)) => cur == &old,
+                _ => false,
+            };
+            if !old.is_empty() && matches_old {
                 v.draft.fields.remove(&name);
             }
         }

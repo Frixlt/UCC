@@ -4,7 +4,7 @@ mod baseline;
 mod clock_hygiene;
 mod manifests;
 mod phase2;
-mod rust_ast;
+pub(crate) mod rust_ast;
 mod safety_contract;
 pub use baseline::{run_baseline_check, validate_perf_baseline_schema};
 pub use clock_hygiene::check_clock_hygiene;

@@ -1636,15 +1636,29 @@ fn changes_cooling_reports_added_and_deleted_knots() {
     let frac = (52.0 - 20.0) / 80.0;
     assert!(v.prompt_add_curve_point(frac, 100.0, 200.0, 800.0, 300.0));
     assert!(v.confirm_curve_point());
-    assert!(crate::changes::pending(&v).iter().any(|item| item.hub == 2));
+    let added = crate::changes::pending(&v)
+        .into_iter()
+        .find(|item| item.hub == 2)
+        .expect("hub 2 pending change for added knot");
+    assert!(
+        added.detail.contains("52 °C") && added.detail.contains("— →"),
+        "unexpected added knot detail: {}",
+        added.detail
+    );
 
-    // Delete that interior knot and verify changes::pending still reflects delta cleanly
+    // Delete that interior knot and verify changes::pending reflects deletion delta cleanly
     let mut v2 = vm(2, 0);
     assert!(v2.prompt_delete_curve_point(2, 200.0, 200.0));
     assert!(v2.confirm_curve_point());
-    assert!(crate::changes::pending(&v2)
-        .iter()
-        .any(|item| item.hub == 2));
+    let deleted = crate::changes::pending(&v2)
+        .into_iter()
+        .find(|item| item.hub == 2)
+        .expect("hub 2 pending change for deleted knot");
+    assert!(
+        deleted.detail.contains("→ —"),
+        "unexpected deleted knot detail: {}",
+        deleted.detail
+    );
 }
 
 #[test]

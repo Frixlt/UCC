@@ -483,7 +483,7 @@ export component SettingsPage inherits VerticalLayout {
                 padding: 14px;
                 spacing: 10px;
                 Text { text: "MUX · " + root.mux-confirm-mode; font-size: 13px; font-weight: 600; color: Style.p.warn; horizontal-stretch: 1; vertical-alignment: center; }
-                ActionButton { text: root.t.apply; primary: true; compact: true; clicked => { root.action("confirm"); } }
+                ActionButton { text: root.t.apply; primary: true; compact: true; disabled: !root.online; clicked => { root.action("confirm"); } }
                 ActionButton { text: root.t.back; compact: true; clicked => { root.action("cancel"); } }
             }
         }
@@ -497,6 +497,7 @@ export component SettingsPage inherits VerticalLayout {
                     Text { text: root.t.display-mux; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                     if !root.mux-writable: Badge { text: "BIOS / EC"; tone: 3; }
                     if root.mux-writable && root.mux-choices.length > 0: SegmentedControl {
+                        disabled: !root.online;
                         items: root.mux-choices;
                         selected(id) => { root.action(id); }
                     }

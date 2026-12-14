@@ -664,11 +664,11 @@ export component CurveEditorCard inherits Card {
                     width: 1px;
                     height: 1px;
                     key-pressed(event) => {
-                        if event.modifiers.control && (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
+                        if !root.readonly && event.modifiers.control && (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
                             root.action(event.modifiers.shift ? "curve-redo" : "curve-undo");
                             return accept;
                         }
-                        if event.modifiers.control && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н") {
+                        if !root.readonly && event.modifiers.control && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н") {
                             root.action("curve-redo");
                             return accept;
                         }
@@ -782,6 +782,7 @@ export component CurveEditorCard inherits Card {
             if !root.pump-mode: ActionButton { text: "+"; compact: true; disabled: root.readonly || !root.has-selected; clicked => { root.action("point:inc"); } }
             if root.pump-mode && root.pump-choices.length > 0: SegmentedControl {
                 compact: true;
+                disabled: root.readonly;
                 items: root.pump-choices;
                 selected(id) => { root.action(id); }
             }

@@ -728,19 +728,21 @@ impl Vm {
             }
             "core" => self.select_cores(arg)?,
             "choose-fan" => {
-                let fans: Vec<_> = self
+                let entries: Vec<Value> = self
                     .fan_catalog()
-                    .filter_map(|f| f["name"].as_str().map(String::from))
+                    .filter(|f| f["name"].as_str().is_some())
+                    .cloned()
                     .collect();
-                if fans.is_empty() {
+                if entries.is_empty() {
                     return None;
                 }
-                let p = self.draft.profile.as_mut()?;
-                let i = fans
+                let cur = self.draft.profile.as_ref()?.fan.fan_profile.clone();
+                let i = entries
                     .iter()
-                    .position(|s| *s == p.fan.fan_profile)
-                    .map_or(0, |i| (i + 1) % fans.len());
-                p.fan.fan_profile = fans[i].clone();
+                    .position(|f| self.fan_same(f, &cur))
+                    .map_or(0, |i| (i + 1) % entries.len());
+                let next = entries[i]["name"].as_str()?.to_string();
+                self.draft.profile.as_mut()?.fan.fan_profile = next;
                 self.draft.mark(1);
             }
             "state" => {
@@ -1299,11 +1301,11 @@ impl Vm {
             "keys-clear" => self.draft.zones.clear(),
             "keys-all" => self.draft.zones = (0..keyboard::count(self)).collect(),
             "swatch" => {
-                keyboard::parse_rgb(arg)?;
+                let [r, g, b] = keyboard::clamp_rgb(self, keyboard::parse_rgb(arg)?);
                 let suffix = keyboard::suffix(self);
                 self.draft
                     .fields
-                    .insert(format!("rgb{suffix}"), arg.to_ascii_uppercase());
+                    .insert(format!("rgb{suffix}"), format!("#{r:02X}{g:02X}{b:02X}"));
                 self.draft.mark(4);
             }
             "rgb-slider" => {
@@ -1318,10 +1320,10 @@ impl Vm {
                     "b" => rgb[2] = val,
                     _ => return None,
                 }
-                self.draft.fields.insert(
-                    format!("rgb{suffix}"),
-                    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
-                );
+                let [r, g, b] = keyboard::clamp_rgb(self, rgb);
+                self.draft
+                    .fields
+                    .insert(format!("rgb{suffix}"), format!("#{r:02X}{g:02X}{b:02X}"));
                 self.draft.mark(4);
             }
             "brightness-slider" => {
@@ -1341,7 +1343,7 @@ impl Vm {
                     keyboard::parse_rgb(&keyboard::current(self).0).unwrap_or([102, 238, 209]);
                 let (_, _, cur_v) = crate::color_wheel::rgb_to_hsv(cur[0], cur[1], cur[2]);
                 let v = if cur_v < 0.15 { 1.0 } else { cur_v };
-                let [r, g, b] = crate::color_wheel::pick_at(nx, ny, v)?;
+                let [r, g, b] = keyboard::clamp_rgb(self, crate::color_wheel::pick_at(nx, ny, v)?);
                 self.picker_hue = crate::color_wheel::rgb_to_hsv(r, g, b).0;
                 let suffix = keyboard::suffix(self);
                 self.draft
@@ -1358,7 +1360,10 @@ impl Vm {
                         self.picker_hue = h;
                     }
                 }
-                let [r, g, b] = crate::color_wheel::pick_sv(nx, ny, self.picker_hue)?;
+                let [r, g, b] = keyboard::clamp_rgb(
+                    self,
+                    crate::color_wheel::pick_sv(nx, ny, self.picker_hue)?,
+                );
                 let suffix = keyboard::suffix(self);
                 self.draft
                     .fields
@@ -1372,7 +1377,8 @@ impl Vm {
                 let (_, s, v) = crate::color_wheel::rgb_to_hsv(cur[0], cur[1], cur[2]);
                 let sat = if s < 0.02 { 1.0 } else { s };
                 let val = if v < 0.02 { 1.0 } else { v };
-                let (hue, [r, g, b]) = crate::color_wheel::pick_hue(nx, sat, val)?;
+                let (hue, raw_rgb) = crate::color_wheel::pick_hue(nx, sat, val)?;
+                let [r, g, b] = keyboard::clamp_rgb(self, raw_rgb);
                 self.picker_hue = hue;
                 let suffix = keyboard::suffix(self);
                 self.draft

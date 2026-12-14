@@ -75,6 +75,7 @@ export component PowerPage inherits VerticalLayout {
                 Text { text: root.t.power-mode; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
                 SegmentedControl {
                     compact: true;
+                    disabled: !root.online;
                     items: root.mode-choices;
                     selected(id) => { root.action(id); }
                 }
@@ -120,6 +121,7 @@ export component PowerPage inherits VerticalLayout {
                         }
                         if root.charge-to-choices.length > 0: SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charge-to-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -129,6 +131,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charge-to; font-size: 13px; color: Style.p.sub; }
                         SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charge-to-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -148,6 +151,7 @@ export component PowerPage inherits VerticalLayout {
                         }
                         if root.charge-from-choices.length > 0: SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charge-from-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -157,6 +161,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charge-from; font-size: 13px; color: Style.p.sub; }
                         SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charge-from-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -173,6 +178,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charging-profile; font-size: 13px; color: Style.p.sub; }
                         SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charging-profile-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -189,6 +195,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charging-priority; font-size: 13px; color: Style.p.sub; }
                         SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charging-priority-choices;
                             selected(id) => { root.action(id); }
                         }

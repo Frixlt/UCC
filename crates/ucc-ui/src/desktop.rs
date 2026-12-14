@@ -153,6 +153,9 @@ impl Desktop {
                 self.refresh.set(true)
             }
             if write.is_some() {
+                if let Some(prev) = vm.fan_boost_pending.take() {
+                    vm.fan_boost = prev;
+                }
                 vm.message = Some(Message::Busy)
             }
             return;
@@ -496,16 +499,21 @@ fn detect_on_battery_sync() -> bool {
                     continue;
                 }
             }
-            if let Ok(online) = std::fs::read_to_string(path.join("online")) {
-                match online.trim() {
-                    "1" => return false,
-                    "0" => offline_mains = true,
-                    _ => {}
+            let psy_type = std::fs::read_to_string(path.join("type")).unwrap_or_default();
+            let psy_type = psy_type.trim();
+            if psy_type.eq_ignore_ascii_case("mains") || psy_type.eq_ignore_ascii_case("usb") {
+                if let Ok(online) = std::fs::read_to_string(path.join("online")) {
+                    match online.trim() {
+                        "1" => return false,
+                        "0" if psy_type.eq_ignore_ascii_case("mains") => offline_mains = true,
+                        _ => {}
+                    }
                 }
-            }
-            if let Ok(status) = std::fs::read_to_string(path.join("status")) {
-                if status.trim().eq_ignore_ascii_case("discharging") {
-                    discharging = true;
+            } else if psy_type.eq_ignore_ascii_case("battery") {
+                if let Ok(status) = std::fs::read_to_string(path.join("status")) {
+                    if status.trim().eq_ignore_ascii_case("discharging") {
+                        discharging = true;
+                    }
                 }
             }
         }
@@ -529,7 +537,16 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
         && has_gpu_backend
         && preferences.renderer_mode == 2
         && preferences.renderer_battery_eco
-        && detect_on_battery_sync();
+        && {
+            #[cfg(windows)]
+            {
+                live.backup_power().unwrap_or(false)
+            }
+            #[cfg(not(windows))]
+            {
+                detect_on_battery_sync()
+            }
+        };
     let (chosen_renderer, active_label) = resolve_renderer(
         preferences.renderer_mode,
         preferences.renderer_battery_eco,
@@ -654,7 +671,7 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
         let mut vm = c.vm.borrow_mut();
         vm.edit(&k, s.to_string());
         crate::view::update_pending(&ui, &vm);
-        ui.set_dirty(!vm.draft.dirty.is_empty());
+        ui.set_dirty(crate::view::is_hub_dirty(&vm));
         drop(vm);
         if k == "search" {
             c.paint(&ui);

@@ -593,9 +593,10 @@ export component Shell inherits Window {
     changed anim-active => { Picker.motion = root.anim-active; }
     changed height => { Picker.open = false; Picker.viewport = root.height; }
     changed width => { Picker.open = false; }
-    changed hub => { Picker.open = false; }
-    changed tab => { Picker.open = false; }
-    changed search => { Picker.open = false; }
+    changed hub => { Picker.open = false; root.tip-text = ""; }
+    changed tab => { Picker.open = false; root.tip-text = ""; }
+    changed search => { Picker.open = false; root.tip-text = ""; }
+    changed rail => { root.tip-text = ""; }
 
     property <length> side-w: root.rail ? 70px : 218px;
 
