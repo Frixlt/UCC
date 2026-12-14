@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use crate::{
+    effects::{Frame, Rgb, Scene, PRESETS},
+    keyboard,
+};
+use ucc_ui::{FxPreset, LightPanel};
+
+fn color([r, g, b]: Rgb) -> Color {
+    Color::from_rgb_u8(r, g, b)
+}
+pub(super) fn links(ui: &Shell, v: &Vm, p: &ucc_core::UccProfile) {
+    let mut rows = vec![choice(
+        v.t(Off),
+        "link-light:",
+        keyboard::linked(p).is_empty(),
+    )];
+    rows.extend(keyboard::saved(v).map(|r| {
+        choice(
+            string(&r["name"]),
+            format!("link-light:{}", string(&r["id"])),
+            r["id"] == keyboard::linked(p),
+        )
+    }));
+    ui.set_link_name(keyboard::link_name(v, p).into());
+    set_model(ui.get_link_options(), |m| ui.set_link_options(m), rows);
+}
+pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
+    let tab = v.route.1;
+    let frame = Frame::new(v);
+    let s = &frame.scene;
+    let mut current = SharedString::default();
+    let catalog = Scene::catalog(tab)
+        .iter()
+        .map(|(code, name)| {
+            let title = format!("0x{code:02X} · {name}");
+            if s.code == *code {
+                current = title.clone().into()
+            }
+            choice(title, format!("fx:{code}"), s.code == *code)
+        })
+        .collect();
+    let mut saved_name = v.t(FxSaved).into();
+    let mut saved_id = SharedString::default();
+    let saved = keyboard::saved(v)
+        .map(|r| {
+            let id = string(&r["id"]);
+            let active = v.draft.key_id == id;
+            if active {
+                saved_name = string(&r["name"]).into();
+                saved_id = id.clone().into();
+            }
+            choice(string(&r["name"]), format!("led-load:{id}"), active)
+        })
+        .collect();
+    ui.set_fx(LightPanel {
+        presets: list(
+            PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, (name, tones))| FxPreset {
+                    name: (*name).into(),
+                    tones: list(tones.map(color).to_vec()),
+                    active: v.draft.key_id == format!("preset:{i}"),
+                })
+                .collect(),
+        ),
+        catalog: list(catalog),
+        current,
+        code: i32::from(s.code),
+        speed: s.speed as i32,
+        dir: s.dir as i32,
+        colors: list(s.slots.map(color).to_vec()),
+        cycle: s.cycle,
+        slot: s.focus.map_or(-1, |i| i as i32),
+        saved: list(saved),
+        saved_name,
+        saved_id,
+        name: v.draft.value("led-name").into(),
+        staged: v.draft.keymap.is_some(),
+        picker: v.draft.dropper,
+        hint: if tab == 0 && s.reactive() {
+            v.t(FxTap)
+        } else {
+            ""
+        }
+        .into(),
+        preview: if tab == 0 {
+            s.code != 51
+        } else {
+            !matches!(s.code, 1 | 255)
+        },
+        notice: v.t(if tab == 0 { FxPreview } else { FxBarPreview }).into(),
+    });
+    view.frame = Some(frame);
+    view.advance_light(ui)
+}
+impl View {
+    pub fn advance_light(&self, ui: &Shell) {
+        let Some(f) = &self.frame else { return };
+        if f.scene.code == 51 {
+            return;
+        }
+        let t = f.scene.time();
+        let colors = if f.tab == 0 {
+            ui.get_tiles()
+                .iter()
+                .map(|k| color(f.sample(&k.title, k.x + k.w / 2., k.y + k.h / 2., t)))
+                .collect()
+        } else {
+            (0..48)
+                .map(|i| color(f.sample("", i as f32 / 47., 0.5, t)))
+                .collect()
+        };
+        ui.set_fx_frame(list(colors));
+    }
+}

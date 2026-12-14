@@ -495,7 +495,7 @@ fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
             if token.chars().all(|c| c.is_ascii_alphanumeric())
                 && [
                     "Get", "Set", "Is", "Scan", "Uccd", "Has", "Enable", "Apply", "Revert",
-                    "Update", "Save",
+                    "Update", "Save", "Turn",
                 ]
                 .iter()
                 .any(|p| token.starts_with(p))
@@ -914,7 +914,7 @@ fn cooling_catalog_hides_ids_and_deletes_only_custom_entries() -> Result<()> {
         .is_some_and(|r| r.id == "fan-quiet" && r.builtin));
     assert!(v.command("confirm").is_none());
     assert_eq!(v.visible_builtins().count(), 1);
-    assert_eq!(v.fan_base().ok_or("missing base")?["id"], "fan-balanced");
+    assert_eq!(v.fan_base().ok_or("missing base")?["id"], "fan-quiet");
     assert_eq!(v.fan_catalog().count(), 2);
     assert!(v.command("undo-removal").is_none());
     assert_eq!(v.visible_builtins().count(), 2);
@@ -1750,7 +1750,10 @@ fn dashboard_migrates_order_visibility_and_undoes_reset() -> Result<()> {
     v.pref.home_order = vec![3, 2, 1, 0, 4, 5, 6];
     v.pref.home_modules = vec![true, false, true, true, false, false, false];
     v.pref.normalize_home();
-    assert_eq!(v.pref.home_order, [3, 2, 9, 1, 7, 8, 0, 4, 5, 6, 10]);
+    assert_eq!(
+        v.pref.home_order,
+        [3, 2, 9, 1, 7, 8, 0, 4, 5, 6, 10, 11, 12, 13, 14]
+    );
     assert!(v.pref.home_modules[9]);
     assert!(!v.pref.home_modules[7] && !v.pref.home_modules[8]);
     v.command("home-toggle:7");
@@ -1771,6 +1774,241 @@ fn dashboard_migrates_order_visibility_and_undoes_reset() -> Result<()> {
         json!({"home_order":[2,0,1,3],"home_modules":[true,false,true,false]}),
     )?;
     old.normalize_home();
-    assert_eq!(old.home_order, [0, 1, 7, 8, 2, 9, 5, 3, 4, 6, 10]);
+    assert_eq!(
+        old.home_order,
+        [0, 1, 7, 8, 2, 9, 5, 3, 4, 6, 10, 11, 12, 13, 14]
+    );
+    Ok(())
+}
+
+#[test]
+fn effect_gallery_is_local_and_animates_every_dynamic_mode() {
+    use crate::effects::{Frame, Scene};
+    for tab in 0..3 {
+        let mut v = vm(4, tab);
+        let catalog = Scene::catalog(tab);
+        assert_eq!(catalog.len(), if tab == 0 { 27 } else { 7 });
+        for &(code, name) in catalog {
+            assert!(v.command(&format!("fx:{code}")).is_none());
+            let f = Frame::new(&v);
+            assert_eq!(f.scene.code, code);
+            if f.scene.animated() {
+                assert!(keyboard::write(&v).is_none());
+                let changes = (0..=20).any(|x| {
+                    let x = x as f32 / 20.;
+                    let first = f.sample("W", x, 0.5, 0.);
+                    (1..=15).any(|k| f.sample("W", x, 0.5, k as f32 / 10.) != first)
+                });
+                assert!(changes, "{tab} {name}");
+            }
+        }
+        assert!(v.draft.dirty.is_empty());
+    }
+}
+
+#[test]
+fn keyboard_layers_do_not_overwrite_unselected_keys_and_reject_bad_payloads() -> Result<()> {
+    let mut v = vm(4, 0);
+    for cmd in [
+        "led-preset:3",
+        "led-group:0",
+        "swatch:#ABCDEF",
+        "led-fill",
+        "led-group:3",
+        "swatch:#FF0000",
+        "led-fill",
+    ] {
+        assert!(v.command(cmd).is_none());
+    }
+    let Some(Call::Text("SetKeyboardBacklightStatesJSON", _, payload)) = v.command("lights") else {
+        return Err("no frame".into());
+    };
+    let data: Value = serde_json::from_str(&payload)?;
+    assert_eq!(data[66]["red"], 171);
+    assert_eq!(data[14]["red"], 255);
+    assert_eq!(data[105]["red"], 58);
+    v.edit("led-name", "Game".into());
+    let Some(Call::SaveKeys(_, name, saved)) = v.command("led-save") else {
+        return Err("no preset".into());
+    };
+    assert_eq!(name, "Game");
+    assert_eq!(saved, payload);
+    v.command("discard-light:0-0");
+    assert!(v.draft.keymap.is_none() && !v.draft.dirty.contains(&4));
+    v.data.insert(
+        "GetCustomKeyboardProfilesJSON",
+        json!([{"id":"bad","name":"wrong size","json":[data[0]]}]),
+    );
+    assert!(v.command("led-load:bad").is_none());
+    assert!(keyboard::write(&v).is_none());
+    Ok(())
+}
+
+#[test]
+fn saved_lighting_links_and_protected_removal() -> Result<()> {
+    let mut v = vm(4, 0);
+    let rows = v.get("GetKeyboardBacklightStatesJSON").clone();
+    v.data.insert(
+        "GetCustomKeyboardProfilesJSON",
+        json!([{"id":"lamp","name":"Mint","json":{"states":rows}}]),
+    );
+    v.command("led-load:lamp");
+    let Some(Call::Text(_, _, data)) = keyboard::write(&v) else {
+        return Err("no apply".into());
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&data)?["keyboardProfileId"],
+        "lamp"
+    );
+    v.command("led-delete:lamp");
+    assert!(v.confirm_removal.is_some());
+    assert!(matches!(
+        v.command("confirm"),
+        Some(Call::Catalog { restore: false, .. })
+    ));
+    v.change(Route(1, 0));
+    v.command("link-light:lamp");
+    assert!(v.draft.dirty.contains(&1));
+    let Some(Call::Profile {
+        json, keys: None, ..
+    }) = v.command("save-profile")
+    else {
+        return Err("link save".into());
+    };
+    assert_eq!(
+        ucc_dbus::validate_profile_json(&json)?
+            .selected_keyboard_profile
+            .as_deref(),
+        Some("lamp")
+    );
+    v.change(Route(4, 0));
+    v.command("led-delete:lamp");
+    assert!(v.confirm_removal.is_none());
+    assert_eq!(v.message, Some(ucc_i18n::Message::LightInUse));
+    Ok(())
+}
+
+#[test]
+fn all_templates_preview_without_activation_and_create_valid_drafts() -> Result<()> {
+    for i in 0..6 {
+        let mut v = vm(1, 0);
+        let active = v.get("GetActiveProfileJSON").clone();
+        assert!(v.command(&format!("template:{i}")).is_none());
+        assert!(v.compare_open && v.draft.dirty.is_empty());
+        assert!(v.command("template-use").is_none());
+        assert_eq!(v.get("GetActiveProfileJSON"), &active);
+        let Some(Call::Profile {
+            json,
+            method: "SaveCustomProfile",
+            ..
+        }) = v.command("save-profile")
+        else {
+            return Err("no draft".into());
+        };
+        assert_eq!(
+            ucc_dbus::validate_profile_json(&json)?.name,
+            crate::effects::PRESETS[i].0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn previews_are_isolated_and_shortcuts_route_to_selection() {
+    let mut v = vm(5, 0);
+    let original = v.data.clone();
+    for n in 0..17 {
+        assert!(v.command(&format!("lab:{n}")).is_none());
+        assert_eq!(v.lab.page, n);
+        assert!(v.command("lab-run").is_none());
+        assert!(!v.lab.result.is_empty());
+    }
+    v.command("lab:3");
+    v.command("lab-run");
+    assert!(v.lab.pending);
+    v.command("lab-cancel");
+    assert!(!v.lab.pending);
+    v.command("lab:5");
+    v.command("lab-set:override:1");
+    v.command("lab-run");
+    assert!(v.lab.result.contains("аренды"));
+    assert_eq!(original, v.data);
+    assert!(v.draft.dirty.is_empty());
+    v.command("search");
+    v.command("search-group:3");
+    v.command("first");
+    assert_eq!(v.route, Route(2, 0));
+    assert!(!v.lab.open);
+    v.command("search");
+    v.command("search-group:0");
+    v.command("search-step:down");
+    v.command("first");
+    assert_eq!(v.route, Route(1, 0));
+}
+
+#[test]
+fn cooling_sync_undo_and_hidden_template_inheritance() -> Result<()> {
+    let mut v = vm(2, 1);
+    v.command("fan-preview:Quiet");
+    assert_eq!(v.route, Route(2, 1));
+    v.pref.hidden_builtin_fan_profiles.push("Quiet".into());
+    v.command("set-fan-base:Quiet");
+    assert_eq!(v.fan_base().ok_or("no template")?["name"], "Quiet");
+    v.change(Route(2, 0));
+    let mut profile = ucc_core::FanProfile::new("x", "curve");
+    profile.table_cpu = vec![
+        ucc_core::FanPoint::new(30, 40),
+        ucc_core::FanPoint::new(90, 100),
+    ];
+    profile.table_gpu = vec![
+        ucc_core::FanPoint::new(30, 30),
+        ucc_core::FanPoint::new(90, 100),
+    ];
+    v.draft.fans = Some(profile.clone());
+    v.draft.original_fans = Some(profile.clone());
+    v.command("sync-fans");
+    assert!(v
+        .draft
+        .fans
+        .as_ref()
+        .is_some_and(|p| p.table_cpu == p.table_gpu));
+    assert!(v.undo_curve());
+    assert_eq!(v.draft.fans, Some(profile));
+    Ok(())
+}
+
+#[test]
+fn dgpu_voltage_series_and_water_cooler_led_wire_paths() -> Result<()> {
+    let mut v = Vm::new(Preferences::default());
+    let now = 2_000_000;
+    v.change(Route(0, 1));
+    let mut u = Update {
+        connected: true,
+        ..Default::default()
+    };
+    u.data
+        .insert("GetMonitorDataSince", json!([{"t": now, "9": 925}]));
+    assert!(v.apply(u));
+    assert_eq!(v.history.back().and_then(|r| r["9"].as_i64()), Some(925));
+    assert_eq!(view::metric_unit(9), " mV");
+    assert_eq!(view::metric_scale(9), 1500.0);
+
+    let mut wc = vm(2, 2);
+    assert!(wc.command("wc-led-mode:2").is_none());
+    assert!(wc.command("wc-led-r:200").is_none());
+    let apply_call = wc
+        .command("wc-led-apply")
+        .ok_or("missing wc-led-apply call")?;
+    assert!(matches!(apply_call, Call::WcLed(200, 225, 186, 2)));
+    assert!(apply_call.checked(&mut Mock::default()).is_ok());
+    let off_call = wc.command("wc-led-off").ok_or("missing wc-led-off call")?;
+    assert!(matches!(off_call, Call::Read("TurnOffWaterCoolerLED")));
+    assert!(off_call.checked(&mut Mock::default()).is_ok());
+    assert!(Call::WcLed(256, 0, 0, 0)
+        .checked(&mut Mock::default())
+        .is_err());
+    assert!(Call::WcLed(0, 0, 0, 4)
+        .checked(&mut Mock::default())
+        .is_err());
     Ok(())
 }

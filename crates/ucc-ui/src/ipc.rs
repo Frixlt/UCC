@@ -25,6 +25,7 @@ pub enum Call {
     Pair(&'static str, String, String),
     SaveFan(String, String, String),
     SaveKeys(String, String, String),
+    WcLed(i32, i32, i32, i32),
     // A profile may refer to a new, private keyboard preset. Never edit a shared preset.
     Profile {
         method: &'static str,
@@ -50,6 +51,7 @@ impl Call {
             Self::Fan(_) => "GetFanProfile",
             Self::SaveFan(..) => "SaveCustomFanProfile",
             Self::SaveKeys(..) => "SaveCustomKeyboardProfile",
+            Self::WcLed(..) => "SetWaterCoolerLEDColor",
             Self::Profile { method, .. } => method,
             Self::Session(_) => "session",
             Self::Terminate(..) => "terminate",
@@ -70,6 +72,7 @@ impl Call {
             Self::SaveKeys(id, name, data) | Self::SaveFan(id, name, data) => {
                 json!({"id":id,"name":name,"json":data})
             }
+            Self::WcLed(r, g, b, m) => json!({"red": r, "green": g, "blue": b, "mode": m}),
             Self::Session(_) | Self::Terminate(..) | Self::Catalog { .. } => Value::Null,
         }
     }
@@ -82,6 +85,15 @@ impl Call {
         }
         if let Self::Int("SetWaterCoolerPumpVoltage", _, v) = self {
             ucc_core::SafePumpVoltage::from_discrete_code(*v).map_err(|e| e.to_string())?;
+        }
+        if let Self::WcLed(r, g, b, m) = self {
+            if !(0..=255).contains(r)
+                || !(0..=255).contains(g)
+                || !(0..=255).contains(b)
+                || !(0..=3).contains(m)
+            {
+                return Err("WC LED out of range".into());
+            }
         }
         let request = ucc_dbus::IpcRequest {
             id: 1,
@@ -282,6 +294,8 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetChargingPrioritiesAvailable",
             ]),
             4 => gets.extend([
+                "GetProfilesJSON",
+                "GetCustomKeyboardProfilesJSON",
                 "GetSystemInfoJSON",
                 "GetKeyboardBacklightCapabilitiesJSON",
                 "GetKeyboardBacklightStatesJSON",
@@ -503,7 +517,8 @@ impl Live {
                     | "GetCTGPAdjustmentSupported"
                     | "GetNVIDIAPowerCTRLAvailable"
                     | "ScanPowerDevices"
-                    | "RevertFanProfiles",
+                    | "RevertFanProfiles"
+                    | "TurnOffWaterCoolerLED",
                 ) => invoke!(bool, ()),
                 Call::Read("GetFanDataCPU" | "GetFanDataGPU1" | "GetFanDataGPU2") => {
                     let fields: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
@@ -533,6 +548,7 @@ impl Live {
                 Call::Switch(_, _, v) => invoke!(bool, (v,)),
                 Call::Pair(_, a, b) => invoke!(bool, (a, b)),
                 Call::SaveFan(a, b, c) | Call::SaveKeys(a, b, c) => invoke!(bool, (a, b, c)),
+                Call::WcLed(r, g, b, m) => invoke!(bool, (*r, *g, *b, *m)),
                 Call::History(since) => {
                     let bytes: Vec<u8> = p.call(n, &(since,))?;
                     if bytes.len() > MAX {

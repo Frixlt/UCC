@@ -107,6 +107,10 @@ pub struct Draft {
     pub fans: Option<FanProfile>,
     pub policy: Option<Value>,
     pub zones: BTreeSet<usize>,
+    pub keymap: Option<Vec<Value>>,
+    pub key_id: String,
+    pub dropper: bool,
+    pub scenes: [crate::effects::Scene; 3],
     pub dirty: BTreeSet<usize>,
     pub revision: u64,
 }
@@ -243,6 +247,7 @@ pub struct CurvePointPrompt {
 
 pub struct Vm {
     pub pref: Preferences,
+    pub lab: crate::view::lab::Lab,
     pub route: Route,
     pub previous_route: Route,
     pub last_tab: [usize; HUBS.len()],
@@ -290,6 +295,8 @@ pub struct Vm {
     pub pending: bool,
     pub queued_water_speed: Option<i32>,
     pub pending_water_speed: Option<i32>,
+    pub wc_led_rgb: [u8; 3],
+    pub wc_led_mode: usize,
     pub color_wheel_open: bool,
     pub picker_hue: f32,
     pub curve_drag: Option<FanProfile>,
@@ -300,7 +307,14 @@ pub struct Vm {
     pub changes_open: bool,
     pub new_profile_open: bool,
     pub new_profile_base: String,
+    pub template: Option<usize>,
+    pub comparison: String,
+    pub compare_open: bool,
     pub new_fan_base: String,
+    pub fan_preview: String,
+    pub fan_other: String,
+    pub linked_fans: bool,
+    pub search_index: usize,
     pub system_dark: bool,
     pub has_igpu: bool,
     pub active_renderer: &'static str,
@@ -322,7 +336,12 @@ impl Vm {
             last_tab: [0; HUBS.len()],
             controls: BTreeMap::new(),
             data: Data::new(),
-            draft: Draft::default(),
+            lab: Default::default(),
+            draft: {
+                let mut d = Draft::default();
+                d.scenes[0].code = 51;
+                d
+            },
             online: false,
             power: PowerSource::Unknown,
             search: None,
@@ -364,6 +383,8 @@ impl Vm {
             pending: false,
             queued_water_speed: None,
             pending_water_speed: None,
+            wc_led_rgb: [74, 225, 186],
+            wc_led_mode: 0,
             color_wheel_open: false,
             picker_hue: 168.0,
             curve_drag: None,
@@ -374,7 +395,14 @@ impl Vm {
             changes_open: false,
             new_profile_open: false,
             new_profile_base: String::new(),
+            template: None,
+            comparison: String::new(),
+            compare_open: false,
             new_fan_base: "Balanced".into(),
+            fan_preview: String::new(),
+            fan_other: String::new(),
+            linked_fans: false,
+            search_index: 0,
             system_dark: true,
             has_igpu: false,
             active_renderer: "CPU",
@@ -496,11 +524,16 @@ impl Vm {
             .chain(array(self.get("GetCustomFanProfilesJSON")))
     }
 
+    pub fn fan_templates(&self) -> impl Iterator<Item = &Value> {
+        array(self.get("GetFanProfileNames"))
+            .iter()
+            .chain(array(self.get("GetCustomFanProfilesJSON")))
+    }
     pub fn fan_base(&self) -> Option<&Value> {
-        self.fan_catalog()
+        self.fan_templates()
             .find(|f| f["name"] == self.new_fan_base || f["id"] == self.new_fan_base)
-            .or_else(|| self.visible_builtins().find(|f| f["id"] == "fan-balanced"))
-            .or_else(|| self.fan_catalog().next())
+            .or_else(|| self.fan_templates().find(|f| f["id"] == "fan-balanced"))
+            .or_else(|| self.fan_templates().next())
     }
 
     pub fn fan_entry(&self, key: &str) -> Option<&Value> {
@@ -541,6 +574,9 @@ impl Vm {
             self.previous_route = self.route;
         }
         if self.route != r {
+            if self.lab.open {
+                self.lab.switch(crate::view::lab::page_for(r))
+            }
             self.queued_water_speed = None;
             self.curve_drag = None;
             self.curve_selected = None;
@@ -571,7 +607,10 @@ impl Vm {
     pub fn edit(&mut self, key: &str, v: String) {
         let revision = self.draft.revision;
         match key {
-            "search" => self.search = Some(v),
+            "search" => {
+                self.search_index = 0;
+                self.search = Some(v)
+            }
             "profile-search" => self.profile_search = v,
             "lang-filter" => self.lang_filter = v,
             "about-pkg-query" => self.about_pkg_query = v,
@@ -582,7 +621,10 @@ impl Vm {
             }
             _ => {
                 self.draft.fields.insert(key.into(), v);
-                if !matches!(key, "path" | "qt" | "new-profile-name" | "fan-name") {
+                if !matches!(
+                    key,
+                    "path" | "qt" | "new-profile-name" | "fan-name" | "led-name"
+                ) {
                     self.draft.mark(self.route.0)
                 }
             }
@@ -810,17 +852,24 @@ impl Vm {
                         if let Some(profile) = u.saved_profile.take() {
                             self.draft.load_profile(profile);
                         }
+                        if n == "SaveCustomKeyboardProfile" {
+                            self.draft.fields.remove("led-name");
+                        }
                         if let Some(key) = u.light_form.take() {
+                            if key == "0-0" {
+                                crate::keyboard::reset(self)
+                            }
                             self.draft.fields.remove(&format!("rgb{key}"));
                             self.draft.fields.remove(&format!("level{key}"));
                         }
                         if hub != 0
                             && (hub != 4
-                                || !self
-                                    .draft
-                                    .fields
-                                    .keys()
-                                    .any(|k| k.starts_with("rgb") || k.starts_with("level")))
+                                || self.draft.keymap.is_none()
+                                    && !self
+                                        .draft
+                                        .fields
+                                        .keys()
+                                        .any(|k| k.starts_with("rgb") || k.starts_with("level")))
                         {
                             self.draft.dirty.remove(&hub);
                         }
@@ -927,7 +976,7 @@ impl Vm {
     }
 
     pub fn clear_lighting(&mut self) {
-        self.draft.zones.clear();
+        crate::keyboard::reset(self);
         self.draft
             .fields
             .retain(|k, _| !k.starts_with("rgb") && !k.starts_with("level"));
@@ -979,16 +1028,18 @@ impl Vm {
             }
             4 => {
                 let key = crate::keyboard::suffix(self);
+                self.draft.scenes[self.route.1] = Default::default();
                 if self.route.1 == 0 {
-                    self.draft.zones.clear();
+                    crate::keyboard::reset(self);
                 }
                 self.draft.fields.remove(&format!("rgb{key}"));
                 self.draft.fields.remove(&format!("level{key}"));
-                if self
-                    .draft
-                    .fields
-                    .keys()
-                    .any(|k| k.starts_with("rgb") || k.starts_with("level"))
+                if self.draft.keymap.is_some()
+                    || self
+                        .draft
+                        .fields
+                        .keys()
+                        .any(|k| k.starts_with("rgb") || k.starts_with("level"))
                 {
                     self.draft.dirty.insert(4);
                 }
@@ -1210,7 +1261,24 @@ impl Vm {
         }
     }
 
-    fn commit_curve(&mut self, next: FanProfile) {
+    pub fn sync_curves(&mut self) -> Option<()> {
+        if self.channel > 1 {
+            return None;
+        }
+        self.linked_fans = !self.linked_fans;
+        if self.linked_fans {
+            self.commit_curve(self.draft.fans.clone()?);
+        }
+        Some(())
+    }
+    fn commit_curve(&mut self, mut next: FanProfile) {
+        if self.linked_fans {
+            match self.channel {
+                0 => next.table_gpu.clone_from(&next.table_cpu),
+                1 => next.table_cpu.clone_from(&next.table_gpu),
+                _ => {}
+            }
+        }
         if self.draft.fans.as_ref() == Some(&next) {
             return;
         }

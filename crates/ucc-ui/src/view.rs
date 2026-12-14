@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+pub mod catalog;
 mod dashboard;
+pub mod lab;
+mod lighting;
 pub(crate) mod metrics;
 use crate::{
     about_docs, color_wheel, device_policy,
@@ -122,7 +125,13 @@ pub fn results(v: &Vm) -> Vec<(Route, M)> {
                 (1, Sidebar),
                 (1, Motion),
             ]),
-            1 => targets.extend([(0, Screenshot), (0, KeysLevel), (0, Ranges)]),
+            1 => targets.extend([
+                (0, Screenshot),
+                (0, KeysLevel),
+                (0, Ranges),
+                (0, CompareProfiles),
+            ]),
+            4 => targets.extend([(0, LightingProfiles), (0, Effect)]),
             2 => targets.push((2, Pump)),
             3 => targets.extend([(0, ChargeFrom), (0, ChargeTo)]),
             9 => targets.extend([(0, NvidiaProcesses), (0, GpuLimits), (0, DisplayMux)]),
@@ -131,7 +140,9 @@ pub fn results(v: &Vm) -> Vec<(Route, M)> {
         for (tab, m) in targets {
             let group_ok = match v.search_group {
                 1 => matches!(hub, 6 | 3 | 9),
-                2 => hub == 1 || hub == 2,
+                2 => hub == 1,
+                3 => hub == 2,
+                4 => hub == 5,
                 _ => true,
             };
             if group_ok
@@ -145,7 +156,10 @@ pub fn results(v: &Vm) -> Vec<(Route, M)> {
             }
         }
     }
-    if v.search_group != 1 && "rapl pid".contains(&query) && !query.is_empty() {
+    if matches!(v.search_group, 0 | 2 | 4)
+        && "rapl pid".contains(&query)
+        && (!query.is_empty() || v.search_group == 4)
+    {
         out.push((Route(1, 3), Experimental))
     }
     out
@@ -521,18 +535,19 @@ fn fmt_hms(ms: i64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-fn metric_unit(id: usize) -> &'static str {
+pub(crate) fn metric_unit(id: usize) -> &'static str {
     match id {
         0 | 4 => " °C",
         1 | 5 | 10 | 11..=256 => "%",
         2 | 6 => " W",
         3 | 7 | 8 => " MHz",
+        9 => " mV",
         _ => "",
     }
 }
 
 // Unified mode uses a separate reference range for each physical unit.
-fn metric_scale(id: usize) -> f64 {
+pub(crate) fn metric_scale(id: usize) -> f64 {
     match id {
         0 => 105.,
         1 | 5 => 100.,
@@ -541,6 +556,7 @@ fn metric_scale(id: usize) -> f64 {
         4 => 105.,
         7 => 3200.,
         8 => 12000.,
+        9 => 1500.,
         _ => 100.,
     }
 }
@@ -791,6 +807,7 @@ pub struct View {
     tokens: Value,
     pub backend: &'static str,
     wave: threads::Wave,
+    frame: Option<crate::effects::Frame>,
     wheel_cache: Option<(u8, slint::Image)>,
     hue_cache: Option<slint::Image>,
     sv_cache: Option<(u16, slint::Image)>,
@@ -803,6 +820,7 @@ impl View {
             tokens: style::tokens()?,
             backend,
             wave: threads::Wave::default(),
+            frame: None,
             wheel_cache: None,
             hue_cache: None,
             sv_cache: None,
@@ -924,6 +942,7 @@ impl View {
         }
         set_model(ui.get_tabs(), |m| ui.set_tabs(m), tabs);
 
+        v.lab.draw(ui, v.pref.english);
         update_pending(ui, v);
         if let Some(item) = &v.confirm_removal {
             let (prompt, action) = if item.builtin {
@@ -1024,14 +1043,24 @@ impl View {
         // Page-specific models
         ui.set_hero(
             v.search.is_none()
-                && v.route == Route(0, 0)
-                && v.online
-                && active["id"].is_string()
-                && v.pref.home_modules.first() == Some(&true),
+                && (v.route == Route(1, 0)
+                    || v.route == Route(0, 0)
+                        && v.online
+                        && active["id"].is_string()
+                        && v.pref.home_modules.first() == Some(&true)),
         );
 
         if ui.get_hero() {
-            if let Some(frame) = self.wave.update(active, wave_colors, ui.get_anim_active()) {
+            let preview = if v.route == Route(1, 0) {
+                catalog::subject(v).and_then(|p| serde_json::to_value(p).ok())
+            } else {
+                None
+            };
+            if let Some(frame) = self.wave.update(
+                preview.as_ref().unwrap_or(active),
+                wave_colors,
+                ui.get_anim_active(),
+            ) {
                 ui.set_threads(frame);
             }
         } else {
@@ -1050,7 +1079,7 @@ impl View {
                     title: t(*m).into(),
                     location: t(HUBS[r.0]).into(),
                     cmd: format!("result:{i}").into(),
-                    active: i == 0,
+                    active: i == v.search_index,
                 })
                 .collect();
             set_model(ui.get_search_hits(), |m| ui.set_search_hits(m), hit_rows);
@@ -1178,7 +1207,9 @@ fn update_overview(ui: &Shell, v: &Vm) {
         .iter()
         .filter(|p| {
             let id = p["id"].as_str().unwrap_or("");
-            v.pref.pinned_profiles.is_empty() || v.pref.pinned_profiles.iter().any(|x| x == id)
+            !v.pref.hidden_builtin_profiles.iter().any(|x| x == id)
+                && ((v.pref.pinned_profiles.is_empty() && !v.pref.home_modules[11])
+                    || v.pref.pinned_profiles.iter().any(|x| x == id))
         })
         .take(3)
         .map(|p| {
@@ -1390,6 +1421,7 @@ fn update_overview(ui: &Shell, v: &Vm) {
             (6, "6", "dGPU W", 1, 1, true),
             (7, "7", "dGPU MHz", 1, 1, true),
             (8, "8", "VRAM MHz", 1, 2, true),
+            (9, "9", "dGPU mV", 1, 2, true),
         ];
         if v.monitor_mode == 1 {
             for (id, _, _, _, color, _) in &mut series_defs {
@@ -1401,7 +1433,7 @@ fn update_overview(ui: &Shell, v: &Vm) {
                     4 => 1,
                     5 => 6,
                     6 => 7,
-                    7 => 8,
+                    7 | 9 => 8,
                     _ => 2,
                 };
             }
@@ -1519,6 +1551,7 @@ fn update_overview(ui: &Shell, v: &Vm) {
                 (format!("{} · %", t(Fans)), vec![1, 5], 100.0),
                 ("Power · W".to_string(), vec![2, 6], 200.0),
                 ("Clock · MHz".to_string(), vec![3, 7, 8], 6000.0),
+                ("Voltage · mV".to_string(), vec![9], 1500.0),
                 (format!("{} · %", t(LoadWord)), vec![10], 100.0),
             ];
             for (gtitle, gids, scale) in groups_spec {
@@ -1613,6 +1646,7 @@ fn update_overview(ui: &Shell, v: &Vm) {
 }
 
 fn update_profiles(ui: &Shell, v: &Vm) {
+    catalog::update(v, ui);
     let t = |m| v.t(m);
     let active = v.get("GetActiveProfileJSON");
     let active_id = active["id"].as_str().unwrap_or("");
@@ -1622,7 +1656,7 @@ fn update_profiles(ui: &Shell, v: &Vm) {
         .filter_map(|p| p["id"].as_str())
         .collect();
 
-    let visible_profiles: Vec<&Value> = all_profiles
+    let mut visible_profiles: Vec<&Value> = all_profiles
         .iter()
         .filter(|p| {
             let id = p["id"].as_str().unwrap_or("");
@@ -1630,6 +1664,7 @@ fn update_profiles(ui: &Shell, v: &Vm) {
         })
         .collect();
 
+    visible_profiles.sort_by_key(|r| custom_ids.contains(&r["id"].as_str().unwrap_or_default()));
     let q = v.profile_search.trim().to_lowercase();
     let list_items: Vec<ProfileListItem> = visible_profiles
         .iter()
@@ -1657,7 +1692,7 @@ fn update_profiles(ui: &Shell, v: &Vm) {
                 active: is_active,
                 selected: is_selected,
                 pinned: is_pinned,
-                builtin: false,
+                builtin: !is_custom,
             }
         })
         .collect();
@@ -1681,7 +1716,7 @@ fn update_profiles(ui: &Shell, v: &Vm) {
     } else {
         v.new_profile_base.as_str()
     };
-    let base_choices: Vec<Choice> = all_profiles
+    let mut base_choices: Vec<Choice> = all_profiles
         .iter()
         .filter_map(|p| {
             let id = p["id"].as_str()?;
@@ -1693,11 +1728,19 @@ fn update_profiles(ui: &Shell, v: &Vm) {
             ))
         })
         .collect();
-    let base_name = all_profiles
-        .iter()
-        .find(|p| p["id"].as_str() == Some(base_id))
-        .map(|p| string(&p["name"]))
-        .unwrap_or_else(|| "Default".into());
+    base_choices.extend(
+        crate::effects::PRESETS
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _))| {
+                choice(
+                    format!("{} · {n}", t(Builtin)),
+                    format!("set-profile-base:kit:{i}"),
+                    base_id == format!("kit:{i}"),
+                )
+            }),
+    );
+    let base_name = catalog::source(v, base_id).map_or_else(|| t(Automatic).into(), |p| p.name);
     ui.set_profile_new_open(v.new_profile_open);
     ui.set_profile_new_name(v.draft.value("new-profile-name").into());
     ui.set_profile_base_name(base_name.into());
@@ -1710,6 +1753,7 @@ fn update_profiles(ui: &Shell, v: &Vm) {
     ui.set_profile_has_hidden_builtins(!v.pref.hidden_builtin_profiles.is_empty());
 
     if let Some(p) = &v.draft.profile {
+        lighting::links(ui, v, p);
         ui.set_edit_id(p.id.clone().into());
         ui.set_edit_name(v.draft.value("name").into());
         ui.set_edit_builtin(false);
@@ -2062,7 +2106,7 @@ fn update_cooling(ui: &Shell, v: &Vm) {
     );
     let fan_base = v.fan_base().and_then(|f| f["name"].as_str()).unwrap_or("—");
     let fan_base_choices: Vec<Choice> = v
-        .fan_catalog()
+        .fan_templates()
         .filter_map(|f| {
             let name = f["name"].as_str()?;
             Some(choice(
@@ -2181,6 +2225,20 @@ fn update_cooling(ui: &Shell, v: &Vm) {
             path_wc: preview("tableWaterCoolerFan"),
         });
     }
+    ui.set_fan_sync(v.linked_fans);
+    let at = |id: &str| presets.iter().position(|f| f.id == id);
+    let current = at(&v.fan_preview);
+    ui.set_fan_preview(current.map_or(-1, |i| i as i32));
+    let other = at(&v.fan_other)
+        .or_else(|| presets.iter().position(|f| f.selected))
+        .unwrap_or_default();
+    ui.set_fan_other(other as i32);
+    let compare = presets
+        .iter()
+        .enumerate()
+        .map(|(i, f)| choice(f.name.clone(), format!("fan-other:{}", f.id), i == other))
+        .collect();
+    set_model(ui.get_fan_compare(), |m| ui.set_fan_compare(m), compare);
     set_model(ui.get_cool_presets(), |m| ui.set_cool_presets(m), presets);
 
     // BLE Status & Controls
@@ -2200,6 +2258,20 @@ fn update_cooling(ui: &Shell, v: &Vm) {
                     .unwrap_or(50)
                     .clamp(0, 100) as i32
             }),
+    );
+    let [wr, wg, wb] = v.wc_led_rgb;
+    ui.set_wc_led_color(Color::from_rgb_u8(wr, wg, wb));
+    ui.set_wc_led_r(i32::from(wr));
+    ui.set_wc_led_g(i32::from(wg));
+    ui.set_wc_led_b(i32::from(wb));
+    set_model(
+        ui.get_wc_led_mode_choices(),
+        |m| ui.set_wc_led_mode_choices(m),
+        choices(
+            &["Static", "Breathe", "Colorful", "BreatheColor"],
+            "wc-led-mode",
+            v.wc_led_mode,
+        ),
     );
 
     let levels = [t(Off), "7 V", "8 V", "11 V"];
@@ -2425,6 +2497,23 @@ fn update_power(ui: &Shell, v: &Vm) {
 
     let bat = &v.get("session")["batteries"][0];
     ui.set_power_source_summary(ui.get_power());
+    let mut details = vec![];
+    if let Some(w) = bat["powerWatts"].as_f64() {
+        details.push(format!("{w:.1} W"))
+    }
+    if let Some(mv) = bat["voltageMv"].as_u64() {
+        details.push(format!("{mv} mV"))
+    }
+    if let Some(wear) = bat["wearPercent"].as_f64() {
+        details.push(format!("{} {wear:.1}%", t(BatteryWear)))
+    }
+    if let Some(count) = bat["cycles"].as_u64() {
+        details.push(format!("{} {count}", t(BatteryCycles)))
+    }
+    if let Some(m) = bat["remainingMinutes"].as_u64() {
+        details.push(format!("{} {}:{:02}", t(BatteryTime), m / 60, m % 60))
+    }
+    ui.set_battery_details(details.join("  ·  ").into());
     ui.set_battery_pct(scaled_unit(&bat["capacity"], "%").into());
     ui.set_battery_state(localize_battery_status(
         v,
@@ -2689,6 +2778,7 @@ fn update_peripherals(view: &mut View, ui: &Shell, v: &Vm) {
         );
     }
 
+    lighting::update(view, ui, v);
     let (hex, level_str) = crate::keyboard::current(v);
     let rgb = crate::keyboard::parse_rgb(&hex).unwrap_or([102, 238, 209]);
     let level = level_str.parse::<i32>().unwrap_or(100);

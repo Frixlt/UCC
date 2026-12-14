@@ -54,6 +54,10 @@ pub struct BatterySample {
     pub capacity: Option<f64>,
     pub status: String,
     pub power_watts: Option<f64>,
+    pub voltage_mv: Option<u32>,
+    pub wear_percent: Option<f64>,
+    pub cycles: Option<u32>,
+    pub remaining_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,19 +349,30 @@ impl SessionReader {
                     Self::read_number_into(&path_buf, &mut text_buf).map(|w| w.abs() / 1e6);
                 path_buf.pop();
 
+                let mut read = |key: &str| {
+                    path_buf.push(key);
+                    let n =
+                        Self::read_number_into(&path_buf, &mut text_buf).filter(|x| x.is_finite());
+                    path_buf.pop();
+                    n
+                };
+                let volts = read("voltage_now").filter(|v| *v > 0.);
+                let voltage_mv = volts.map(|v| (v / 1000.).round() as u32);
                 if watts.is_none() {
-                    path_buf.push("current_now");
-                    let amps = Self::read_number_into(&path_buf, &mut text_buf);
-                    path_buf.pop();
-
-                    path_buf.push("voltage_now");
-                    let volts = Self::read_number_into(&path_buf, &mut text_buf);
-                    path_buf.pop();
-
-                    if let (Some(amps), Some(volts)) = (amps, volts) {
-                        watts = Some((amps.abs() * volts.abs()) / 1e12);
-                    }
+                    watts = read("current_now")
+                        .zip(volts)
+                        .map(|(amps, v)| amps.abs() * v / 1e12);
                 }
+                let cycles = read("cycle_count")
+                    .filter(|n| *n >= 0. && *n < u32::MAX as f64)
+                    .map(|n| n as u32);
+                let full = read("energy_full").filter(|f| *f > 0.);
+                let wear_percent = full
+                    .zip(read("energy_full_design"))
+                    .or_else(|| read("charge_full").zip(read("charge_full_design")))
+                    .filter(|(f, d)| *d > 0. && *f > 0.)
+                    .map(|(f, d)| ((1. - f / d) * 100.).clamp(0., 100.));
+                let energy = read("energy_now").filter(|e| *e >= 0.);
                 watts = watts.filter(|w| w.is_finite());
 
                 path_buf.push("status");
@@ -369,7 +384,19 @@ impl SessionReader {
                 };
                 path_buf.pop();
 
+                let remaining_minutes = energy
+                    .and_then(|e| match status.as_str() {
+                        "Discharging" => Some(e),
+                        "Charging" => full.map(|max| (max - e).max(0.)),
+                        _ => None,
+                    })
+                    .zip(watts.filter(|w| *w > 0.1))
+                    .map(|(e, w)| (e * 60. / 1e6 / w).round() as u32);
                 batteries.push(BatterySample {
+                    voltage_mv,
+                    wear_percent,
+                    cycles,
+                    remaining_minutes,
                     name,
                     capacity,
                     status,
@@ -582,6 +609,14 @@ mod tests {
         fs::write(supplies.join("BAT0/capacity"), "85\n").unwrap();
         fs::write(supplies.join("BAT0/status"), "Discharging\n").unwrap();
         fs::write(supplies.join("BAT0/power_now"), "12500000\n").unwrap();
+        for (attr, value) in [
+            ("energy_full", "80000000"),
+            ("energy_now", "50000000"),
+            ("energy_full_design", "100000000"),
+            ("cycle_count", "105"),
+        ] {
+            fs::write(supplies.join("BAT0").join(attr), value).unwrap();
+        }
 
         fs::write(supplies.join("BAT1/type"), "Battery\n").unwrap();
         fs::write(supplies.join("BAT1/capacity"), "90\n").unwrap();
@@ -608,6 +643,11 @@ mod tests {
         assert_eq!(snap.batteries.len(), 2);
         assert_eq!(snap.batteries[0].name, "BAT0");
         assert_eq!(snap.batteries[0].power_watts, Some(12.5));
+        assert_eq!(snap.batteries[0].cycles, Some(105));
+        assert_eq!(snap.batteries[0].remaining_minutes, Some(240));
+        assert_eq!(snap.batteries[0].wear_percent.map(f64::round), Some(20.));
+        assert_eq!(snap.batteries[1].voltage_mv, Some(11500));
+        assert_eq!(snap.batteries[1].wear_percent, None);
         assert_eq!(snap.batteries[1].name, "BAT1");
         assert!((snap.batteries[1].power_watts.unwrap() - 23.0).abs() < 0.01);
         assert_eq!(snap.gpu_state, "suspended");

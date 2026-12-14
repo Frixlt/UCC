@@ -59,6 +59,11 @@ impl Vm {
     }
 
     pub fn command(&mut self, cmd: &str) -> Option<Call> {
+        if cmd == "lab" || cmd.starts_with("lab:") || cmd.starts_with("lab-") {
+            let (op, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
+            self.lab.command(op, arg, self.route, self.pref.english);
+            return None;
+        }
         self.curve_drag = None;
         if self.confirm_removal.is_some() && !matches!(cmd, "cancel" | "confirm") {
             self.confirm_removal = None;
@@ -99,6 +104,7 @@ impl Vm {
         match k {
             "overview-gpu" if self.route == Route(0, 0) => self.show_igpu = !self.show_igpu,
             "search" => {
+                self.search_index = 0;
                 if self.search.is_some() {
                     self.search = None
                 } else {
@@ -108,11 +114,18 @@ impl Vm {
                 return Some(());
             }
             "search-group" => {
-                self.search_group = num()?.min(2);
+                self.search_index = 0;
+                self.search_group = num()?.min(4);
                 return Some(());
             }
+            "search-step" if self.search.is_some() => {
+                let len = view::results(self).len().max(1);
+                self.search_index =
+                    (self.search_index + if arg == "up" { len - 1 } else { 1 }) % len;
+            }
             "result" | "first" => {
-                let (dest, m) = *view::results(self).get(num().unwrap_or_default())?;
+                let (dest, m) = *view::results(self).get(num().unwrap_or(self.search_index))?;
+                self.lab.open = false;
                 self.change(dest);
                 self.highlight = m == Lang;
                 return Some(());
@@ -453,6 +466,35 @@ impl Vm {
                     self.draft.mark(1)
                 }
                 self.draft.load_profile(p);
+                self.template = None;
+            }
+            "template" => {
+                let i = num()?;
+                view::catalog::template(self, i)?;
+                self.template = Some(i);
+                self.compare_open = true;
+            }
+            "template-close" => {
+                self.template = None;
+                self.compare_open = false;
+            }
+            "template-use" => {
+                if self.draft.dirty.contains(&1) {
+                    self.message = Some(Protect);
+                    return None;
+                }
+                let mut p = view::catalog::template(self, self.template?)?;
+                p.id = fresh_id();
+                self.draft.load_profile(p);
+                self.draft.mark(1);
+                self.template = None;
+                self.compare_open = false;
+            }
+            "compare-toggle" => self.compare_open = !self.compare_open,
+            "compare" => {
+                view::catalog::source(self, arg)?;
+                self.comparison = arg.into();
+                self.compare_open = true;
             }
             "new-profile-toggle" => {
                 self.new_profile_open = !self.new_profile_open;
@@ -486,11 +528,7 @@ impl Vm {
             }
             "set-profile-base" => {
                 self.new_profile_base = arg.to_string();
-                let base_name = array(self.get("GetProfilesJSON"))
-                    .iter()
-                    .find(|p| p["id"] == arg)
-                    .and_then(|p| p["name"].as_str())
-                    .unwrap_or(arg);
+                let base_name = view::catalog::source(self, arg)?.name;
                 self.draft
                     .fields
                     .insert("new-profile-name".into(), format!("{base_name} +"));
@@ -509,11 +547,8 @@ impl Vm {
                 } else {
                     self.new_profile_base.clone()
                 };
-                let mut p: ucc_core::UccProfile = array(self.get("GetProfilesJSON"))
-                    .iter()
-                    .find(|p| p["id"] == base_id)
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .or_else(|| self.draft.build_profile())?;
+                let mut p = view::catalog::source(self, &base_id)?;
+                self.template = None;
                 p.id = fresh_id();
                 let custom_name = self.draft.value("new-profile-name").trim();
                 if !custom_name.is_empty() {
@@ -813,7 +848,17 @@ impl Vm {
                 let next_id = profiles[pos]["id"].as_str()?.to_string();
                 *call = Some(Call::Pair("SetStateMap", arg.into(), next_id));
             }
+            "fan-preview" | "fan-other" => {
+                self.fan_catalog().find(|f| f["id"] == arg)?;
+                if k == "fan-preview" {
+                    self.fan_preview = arg.into()
+                } else {
+                    self.fan_other = arg.into()
+                }
+            }
+            "sync-fans" => self.sync_curves()?,
             "fan" => {
+                self.linked_fans = false;
                 if self.draft.dirty.contains(&2) {
                     self.message = Some(Protect);
                     return None;
@@ -1026,13 +1071,14 @@ impl Vm {
                 self.draft.fields.remove(&format!("rgb{arg}"));
                 self.draft.fields.remove(&format!("level{arg}"));
                 if tab == 0 {
-                    self.draft.zones.clear();
+                    keyboard::reset(self);
                 }
-                if !self
-                    .draft
-                    .fields
-                    .keys()
-                    .any(|k| k.starts_with("rgb") || k.starts_with("level"))
+                if self.draft.keymap.is_none()
+                    && !self
+                        .draft
+                        .fields
+                        .keys()
+                        .any(|k| k.starts_with("rgb") || k.starts_with("level"))
                 {
                     self.draft.dirty.remove(&4);
                 }
@@ -1101,6 +1147,32 @@ impl Vm {
                 }
                 self.queued_water_speed = Some(num().filter(|n| *n <= 100)? as i32);
                 *call = self.take_water_request();
+            }
+            "wc-led-mode" => self.wc_led_mode = num()?.min(3),
+            "wc-led-r" | "wc-led-g" | "wc-led-b" => {
+                let channel = match k {
+                    "wc-led-r" => 0,
+                    "wc-led-g" => 1,
+                    _ => 2,
+                };
+                self.wc_led_rgb[channel] = num()?.min(255) as u8;
+            }
+            "wc-led-apply" => {
+                if !self.online || self.get("GetWaterCoolerSupported") != true {
+                    return None;
+                }
+                *call = Some(Call::WcLed(
+                    i32::from(self.wc_led_rgb[0]),
+                    i32::from(self.wc_led_rgb[1]),
+                    i32::from(self.wc_led_rgb[2]),
+                    self.wc_led_mode as i32,
+                ));
+            }
+            "wc-led-off" => {
+                if !self.online || self.get("GetWaterCoolerSupported") != true {
+                    return None;
+                }
+                *call = Some(Call::Read("TurnOffWaterCoolerLED"));
             }
             "mode" => {
                 let mode = arg.parse::<ucc_core::ManualPowerMode>().ok()?;
@@ -1336,15 +1408,11 @@ impl Vm {
             }
             "layout" => self.pref.iso = flag,
             "bar" => self.selected = num()?.min(2),
-            "key" => {
-                let i = num()?;
-                if i >= keyboard::count(self) {
-                    return None;
-                }
-                if !self.draft.zones.insert(i) {
-                    self.draft.zones.remove(&i);
-                }
+            op if hub == 4 && (op.starts_with("fx") || op.starts_with("led-")) => {
+                keyboard::controls(self, op, arg, call)?
             }
+            "link-light" if hub == 1 => keyboard::assign(self, arg)?,
+            "key" => keyboard::press(self, num()?)?,
             "keys-clear" => self.draft.zones.clear(),
             "keys-all" => self.draft.zones = (0..keyboard::count(self)).collect(),
             "swatch" => {

@@ -10,6 +10,7 @@ use ucc_i18n::Message::{Busy, Done, Protect};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Removal {
     pub fan: bool,
+    pub keyboard: bool,
     pub builtin: bool,
     pub id: String,
     pub name: String,
@@ -39,6 +40,7 @@ impl Removal {
         };
         Some(Self {
             fan,
+            keyboard: false,
             builtin,
             id: id.into(),
             name: entry["name"].as_str()?.into(),
@@ -46,7 +48,52 @@ impl Removal {
         })
     }
 
+    fn keyboard(v: &Vm, id: &str) -> Option<Self> {
+        let row = crate::keyboard::saved(v).find(|r| r["id"] == id)?;
+        let item = Self {
+            fan: false,
+            keyboard: true,
+            builtin: false,
+            id: id.into(),
+            name: row["name"].as_str()?.into(),
+            entry: row.clone(),
+        };
+        let draft = v
+            .draft
+            .profile
+            .as_ref()
+            .map(crate::keyboard::linked)
+            .unwrap_or_default();
+        (v.online
+            && !id.is_empty()
+            && !item.refers(draft)
+            && !item.used(v.get("GetProfilesJSON"))
+            && !item.used(&serde_json::json!([v.get("GetActiveProfileJSON")])))
+        .then_some(item)
+    }
+    fn refers(&self, s: &str) -> bool {
+        !s.is_empty() && (s == self.id || s.eq_ignore_ascii_case(&self.name))
+    }
+    fn used(&self, rows: &Value) -> bool {
+        rows.as_array().is_none_or(|profiles| {
+            profiles.iter().any(|p| {
+                [
+                    &p["selectedKeyboardProfile"],
+                    &p["keyboard"]["keyboardProfileId"],
+                ]
+                .iter()
+                .any(|val| val.as_str().is_some_and(|s| self.refers(s)))
+            })
+        })
+    }
     pub fn method(&self, restore: bool) -> &'static str {
+        if self.keyboard {
+            return if restore {
+                "SaveCustomKeyboardProfile"
+            } else {
+                "DeleteCustomKeyboardProfile"
+            };
+        }
         match (self.fan, restore) {
             (true, false) => "DeleteCustomFanProfile",
             (false, false) => "DeleteCustomProfile",
@@ -60,7 +107,9 @@ impl Removal {
         if self.builtin {
             return Err("builtin".into());
         }
-        let read = if self.fan {
+        let read = if self.keyboard {
+            "GetCustomKeyboardProfilesJSON"
+        } else if self.fan {
             "GetCustomFanProfilesJSON"
         } else {
             "GetCustomProfilesJSON"
@@ -74,12 +123,31 @@ impl Removal {
         if current != (!restore).then_some(&self.entry) {
             return Err(read.into());
         }
+        if self.keyboard
+            && !restore
+            && (self.used(&Call::Read("GetProfilesJSON").checked(client)?)
+                || self.used(&serde_json::json!([
+                    Call::Read("GetActiveProfileJSON").checked(client)?
+                ])))
+        {
+            return Err("Keyboard profile in use".into());
+        }
         let method = self.method(restore);
         let req = if !restore {
             Call::Text(
                 method,
-                if self.fan { "id" } else { "profileId" },
+                if self.fan || self.keyboard {
+                    "id"
+                } else {
+                    "profileId"
+                },
                 self.id.clone(),
+            )
+        } else if self.keyboard {
+            Call::SaveKeys(
+                self.id.clone(),
+                self.name.clone(),
+                self.entry["json"].to_string(),
             )
         } else if self.fan {
             let payload = &self.entry["json"];
@@ -99,6 +167,13 @@ impl Removal {
 }
 
 impl Vm {
+    pub fn ask_keyboard_removal(&mut self, id: &str) -> Option<()> {
+        self.confirm_removal = Removal::keyboard(self, id);
+        if self.confirm_removal.is_none() {
+            self.message = Some(ucc_i18n::Message::LightInUse);
+        }
+        Some(())
+    }
     pub fn ask_removal(&mut self, fan: bool, id: &str) -> Option<()> {
         let item = Removal::lookup(self, fan, id)?;
         let editing = if fan {
@@ -129,7 +204,15 @@ impl Vm {
             self.message = Some(Busy);
             return None;
         }
-        if !restore && Removal::lookup(self, item.fan, &item.id).as_ref() != Some(item) {
+        if !restore
+            && (if item.keyboard {
+                Removal::keyboard(self, &item.id)
+            } else {
+                Removal::lookup(self, item.fan, &item.id)
+            })
+            .as_ref()
+                != Some(item)
+        {
             self.confirm_removal = None;
             return None;
         }
@@ -160,6 +243,7 @@ impl Vm {
 
     pub fn after_removal(&mut self, item: Removal) {
         if !item.fan
+            && !item.keyboard
             && !self.draft.dirty.contains(&1)
             && self.draft.profile.as_ref().is_some_and(|p| p.id == item.id)
         {

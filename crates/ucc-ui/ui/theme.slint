@@ -314,6 +314,14 @@ export struct SearchHit {
     active: bool,
 }
 
+export struct DeltaRow {label:string,left:string,right:string,different:bool}
+export struct Comparison {kits:[Choice],options:[Choice],kit:bool,expanded:bool,title:string,other:string,rows:[DeltaRow],limits:[int],curve:string,other-curve:string}
+export struct FxPreset {name:string,tones:[color],active:bool}
+export struct LightPanel {
+ presets:[FxPreset], catalog:[Choice], current:string, code:int, speed:int, dir:int,
+ colors:[color], cycle:bool, slot:int, saved:[Choice], saved-name:string, saved-id:string,
+ name:string, staged:bool, picker:bool, hint:string, preview:bool, notice:string,
+}
 export struct Labels {
     hubs: [string],
     summary: string,
@@ -396,6 +404,8 @@ export struct Labels {
     private-l2: string,
     shared-l2: string,
     on-source-change: string,
+    edit-curve-word: string,
+    compare: string,
     compare-assigned: string,
     now-word: string,
     assigned-to: string,
@@ -506,6 +516,16 @@ export struct Labels {
     color-wheel-title: string,
     save-color: string,
     saved-colors: string,
+    lighting-profiles: string,
+    freeze-fx: string,
+    fx-paint: string,
+    fx-pick: string,
+    fx-test: string,
+    fx-copy: string,
+    fx-palette: string,
+    fx-single: string,
+    fx-saved: string,
+    fx-built: string,
     backlight-preview: string,
     undo-word: string,
     redo-word: string,
@@ -659,4 +679,13 @@ export component CoolantIcon inherits Rectangle {
         tint: Style.p.accent;
         stroke-w: 1.7px;
     }
+}
+
+export struct LabRow {
+ title: string, id: string, low: int, high: int, unit: string, value: int, options: [Choice], label: string,
+}
+export struct LabData {
+ open: bool, page: int, launch: string, title: string, notice: string, pages: [Choice], rows: [LabRow],
+ summary: string, run: string, result: string, history: [string], pending: bool, serial: int, duration: int,
+ walk: int, pressure: int, rgb: color,
 }

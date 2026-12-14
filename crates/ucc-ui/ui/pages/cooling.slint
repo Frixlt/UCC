@@ -30,6 +30,10 @@ export component CoolingPage inherits VerticalLayout {
     in property <bool> dirty;
 
     // Presets & toolbar
+    in property <bool> fan-sync;
+    in property <int> fan-preview: -1;
+    in property <int> fan-other;
+    in property <[Choice]> fan-compare;
     in property <string> current-fan-name;
     in property <string> new-fan-name;
     in property <string> fan-base-name;
@@ -74,6 +78,11 @@ export component CoolingPage inherits VerticalLayout {
     in property <int> wc-manual-level;
     in property <[Choice]> wc-pump-choices;
     in property <int> wc-fan-val;
+    in property <color> wc-led-color;
+    in property <int> wc-led-r;
+    in property <int> wc-led-g;
+    in property <int> wc-led-b;
+    in property <[Choice]> wc-led-mode-choices;
 
     callback action(string);
     callback edit(string, string);
@@ -135,6 +144,7 @@ export component CoolingPage inherits VerticalLayout {
                 selected(id) => { root.action(id); }
             }
             Rectangle { horizontal-stretch: 1; }
+            if root.channel < 2: ActionButton { text: "CPU ⇌ GPU"; chosen: root.fan-sync; compact: true; clicked => { root.action("sync-fans"); } }
             Badge { text: "SAFE-HW-003 · ≥80°C → 80% · ≥90°C → 100%"; tone: 2; }
         }
 
@@ -232,6 +242,27 @@ export component CoolingPage inherits VerticalLayout {
             }
         }
 
+        if root.fan-preview >= 0 && root.fan-preview < root.presets.length: Card {
+            dense: true;
+            VerticalLayout {
+                padding: 14px; spacing: 10px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.presets[root.fan-preview].name; color: Style.p.accent; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    Text { text: root.t.compare; color: Style.p.sub; vertical-alignment: center; font-size: 12px; }
+                    DropdownPicker { width: 166px; options: root.fan-compare; value: root.presets[root.fan-other].name; compact: true; }
+                    ActionButton { text: root.t.edit-curve-word; compact: true; primary: true; clicked => { root.action("fan:" + root.presets[root.fan-preview].id); } }
+                }
+                Rectangle {
+                    height: 100px;
+                    for i in 2: MiniCurvePreview {
+                        height: 100px; width: 100%; opacity: i == 0 ? 0.35 : 1;
+                        property <int> idx: i == 0 ? root.fan-other : root.fan-preview;
+                        path-cpu: root.presets[idx].path-cpu; path-gpu: root.presets[idx].path-gpu; path-wc: root.presets[idx].path-wc;
+                    }
+                }
+            }
+        }
         // 3-column grid of preset tiles
         for r in Math.ceil(root.presets.length / 3): HorizontalLayout {
             spacing: 12px;
@@ -283,7 +314,7 @@ export component CoolingPage inherits VerticalLayout {
                     }
                     p-area := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.action("fan:" + root.presets[idx].id); }
+                        clicked => { root.action("fan-preview:" + root.presets[idx].id); }
                     }
                     del-btn := Rectangle {
                         x: parent.width - 34px;
@@ -437,6 +468,68 @@ export component CoolingPage inherits VerticalLayout {
                             suffix: "%";
                             disabled: !root.online;
                             changed(v) => { root.action("water-pct:" + v); }
+                        }
+                    }
+                }
+            }
+
+            Card {
+                dense: true;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 5px;
+                            background: root.wc-led-color;
+                            border-width: 1px;
+                            border-color: Style.p.strong;
+                        }
+                        Text { text: root.t.backlight; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        ActionButton {
+                            text: root.t.off;
+                            compact: true;
+                            disabled: !root.online;
+                            clicked => { root.action("wc-led-off"); }
+                        }
+                        ActionButton {
+                            text: root.t.apply;
+                            primary: true;
+                            compact: true;
+                            disabled: !root.online;
+                            clicked => { root.action("wc-led-apply"); }
+                        }
+                    }
+                    SegmentedControl {
+                        compact: true;
+                        items: root.wc-led-mode-choices;
+                        selected(id) => { root.action(id); }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        RangeSlider {
+                            horizontal-stretch: 1;
+                            low: 0; high: 255; value: root.wc-led-r;
+                            label: "R";
+                            disabled: !root.online;
+                            changed(v) => { root.action("wc-led-r:" + v); }
+                        }
+                        RangeSlider {
+                            horizontal-stretch: 1;
+                            low: 0; high: 255; value: root.wc-led-g;
+                            label: "G";
+                            disabled: !root.online;
+                            changed(v) => { root.action("wc-led-g:" + v); }
+                        }
+                        RangeSlider {
+                            horizontal-stretch: 1;
+                            low: 0; high: 255; value: root.wc-led-b;
+                            label: "B";
+                            disabled: !root.online;
+                            changed(v) => { root.action("wc-led-b:" + v); }
                         }
                     }
                 }

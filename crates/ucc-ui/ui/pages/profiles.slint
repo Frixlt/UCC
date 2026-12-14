@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import {
-    Choice,
+    Choice, Comparison,
     CoreClusterData,
     CoreSingleData,
     Icon,
@@ -23,6 +23,9 @@ import {
 
 export component ProfilesPage inherits VerticalLayout {
     in property <Labels> t;
+    in property <Comparison> comparison;
+    in property <image> threads;
+    in property <int> phase;
     in property <int> tab;
     in property <bool> online;
     in property <bool> dirty;
@@ -42,6 +45,8 @@ export component ProfilesPage inherits VerticalLayout {
     in property <[Choice]> fan-preset-choices;
     in property <bool> auto-wc;
     in property <int> display-val;
+    in property <[Choice]> link-options;
+    in property <string> link-name;
     in property <bool> kb-brightness-on;
     in property <int> kb-brightness-val;
     in property <int> kb-brightness-max;
@@ -109,8 +114,57 @@ export component ProfilesPage inherits VerticalLayout {
 
     spacing: 14px;
 
+    if root.tab == 0: Card {
+        dense: true;
+        VerticalLayout {
+            padding: 12px; spacing: 9px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.t.fx-built; color: Style.p.sub; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+                ActionButton { text: root.t.compare; chosen: root.comparison.expanded; compact: true; clicked => { root.action(root.comparison.kit ? "template-close" : "compare-toggle"); } }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                for k in root.comparison.kits: ActionButton { text: k.title; compact: true; chosen: k.active; horizontal-stretch: 1; clicked => { root.action(k.id); } }
+            }
+            if root.comparison.expanded: VerticalLayout {
+                spacing: 7px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text { text: root.comparison.title; color: Style.p.accent; font-size: 16px; font-weight: 600; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                    if root.comparison.kit: ActionButton { compact: true; primary: true; text: root.t.new-profile; disabled: root.dirty; clicked => { root.action("template-use"); } }
+                    DropdownPicker { width: 215px; value: root.comparison.other; options: root.comparison.options; }
+                    ActionButton { compact: true; text: "×"; clicked => { root.action("template-close"); } }
+                }
+                HorizontalLayout {
+                    spacing: 14px;
+                    Rectangle {
+                        width: 160px; height: 65px;
+                        for line[i] in [root.comparison.curve,root.comparison.other-curve]: Path {
+                            width: 160px; height: 62px; fit: fill; viewbox-width: 160; viewbox-height: 100;
+                            commands: line; stroke: i == 0 ? Style.p.accent : Style.p.info; stroke-width: 2px;
+                        }
+                    }
+                    Image { horizontal-stretch: 1; height: 62px; source: root.threads; source-clip-x: root.phase; source-clip-width: 720; source-clip-height: 136; image-fit: fill; }
+                }
+                for row[i] in root.comparison.rows: Rectangle {
+                    height: 21px; border-radius: 4px; background: row.different ? Style.p.accent.with-alpha(0.055) : transparent;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        for field[j] in [row.label,row.left,row.right]: Rectangle {
+                            width: (root.width - 30px) / 3;
+                            horizontal-stretch: 1;
+                            if i < 3 && j == 1: Rectangle { width: parent.width * clamp(root.comparison.limits[i] / 420,0,1); background: Style.p.accent.with-alpha(0.12); }
+                            Text { text: field == "" ? root.t.auto-word : field; font-size: 12px; vertical-alignment: center; overflow: elide; color: j == 0 ? Style.p.sub : !row.different ? Style.p.ink : j == 1 ? Style.p.accent : Style.p.info; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Tab 0: Catalog (fixed readable catalog width + flexible editor)
-    if root.tab == 0: HorizontalLayout {
+    if root.tab == 0 && !root.comparison.kit: HorizontalLayout {
         spacing: 12px;
         alignment: stretch;
 
@@ -358,6 +412,12 @@ export component ProfilesPage inherits VerticalLayout {
                         }
                     }
 
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: root.t.lighting-profiles; color: Style.p.ink; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+                        DropdownPicker { value: root.link-name; options: root.link-options; width: 195px; disabled: !root.online; }
+                        ActionButton { text: "→"; compact: true; clicked => { root.action("jump:4:0"); } }
+                    }
                     HorizontalLayout {
                         Text { text: root.t.set-kb-on-activate; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
                         ToggleSwitch {

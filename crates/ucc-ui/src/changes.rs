@@ -41,6 +41,14 @@ fn profile(v: &Vm) -> Vec<String> {
     ] {
         delta(&mut out, label, before.value(key), d.value(key));
     }
+    if keyboard::linked(base) != keyboard::linked(p) {
+        delta(
+            &mut out,
+            v.t(Backlight),
+            &keyboard::link_name(v, base),
+            &keyboard::link_name(v, p),
+        );
+    }
     let budget =
         |watts: Option<u8>| watts.map_or_else(|| v.t(Automatic).to_string(), |w| format!("{w} W"));
     delta(
@@ -198,15 +206,19 @@ pub fn reconcile(v: &mut Vm) {
         let (rgb, level) = keyboard::baseline(v, v.route.1, v.selected);
         for (prefix, old) in [("rgb", rgb), ("level", level)] {
             let name = format!("{prefix}{key}");
-            if !old.is_empty() && v.draft.fields.get(&name) == Some(&old) {
+            if !(v.route.1 == 0 && v.draft.keymap.is_some())
+                && !old.is_empty()
+                && v.draft.fields.get(&name) == Some(&old)
+            {
                 v.draft.fields.remove(&name);
             }
         }
-        if !v
-            .draft
-            .fields
-            .keys()
-            .any(|k| k.starts_with("rgb") || k.starts_with("level"))
+        if v.draft.keymap.is_none()
+            && !v
+                .draft
+                .fields
+                .keys()
+                .any(|k| k.starts_with("rgb") || k.starts_with("level"))
         {
             v.draft.dirty.remove(&4);
         }
@@ -221,7 +233,7 @@ pub fn pending(v: &Vm) -> Vec<PendingChangeItem> {
                 let key = format!("{tab}-{mode}");
                 let rgb = v.draft.fields.get(&format!("rgb{key}"));
                 let level = v.draft.fields.get(&format!("level{key}"));
-                if rgb.is_none() && level.is_none() {
+                if rgb.is_none() && level.is_none() && !(tab == 0 && v.draft.keymap.is_some()) {
                     continue;
                 }
                 let mut out = vec![];
@@ -230,7 +242,11 @@ pub fn pending(v: &Vm) -> Vec<PendingChangeItem> {
                     out.push(format!(
                         "{} {} / {}",
                         v.t(Selected),
-                        v.draft.zones.len(),
+                        if v.draft.keymap.is_some() {
+                            keyboard::count(v)
+                        } else {
+                            v.draft.zones.len()
+                        },
                         keyboard::count(v)
                     ));
                 } else if tab == 1 {

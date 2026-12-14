@@ -127,7 +127,7 @@ impl Client for Mock {
                 | "IsWaterCoolerAutoControlEnabled" => json!(true),
                 "GetWaterCoolerPumpLevel" => json!(2),
                 "GetWaterCoolerFanSpeed" => json!(45),
-                "GetCustomProfilesJSON" | "GetCustomFanProfilesJSON" => json!([]),
+                "GetCustomKeyboardProfilesJSON" | "GetCustomProfilesJSON" | "GetCustomFanProfilesJSON" => json!([]),
                 "GetFanProfileNames" => json!(["Silent", "Quiet", "Balanced", "Cool", "Freezy"]
                     .map(|n| json!({"id":n,"name":n}))),
                 "ODMPowerLimitsJSON" => json!([{"max":210},{"max":210},{"max":420}]),
@@ -195,6 +195,7 @@ impl Client for Mock {
                     json!({"writable":true,"supportedModes":["mshybrid","dgpu_only","igpu_only"],"bootMode":"mshybrid"})
                 }
                 "GetHotkeyActionsJSON" => json!({"fn_f2":"default","fan_boost":"firmware"}),
+                "TurnOffWaterCoolerLED" => json!(true),
                 "UccdVersion" => json!("1.2.0 · DEMO"),
                 _ => Value::Null,
             },
@@ -242,6 +243,7 @@ impl Client for Mock {
                     });
                     if !(56..80).contains(&i) {
                         v["4"] = json!(46. + (x / 7.).cos() * 3. + (x * 2.7).sin() * 2.);
+                        v["9"] = json!(735. + (x / 9.).cos() * 40.);
                     }
                     for core in 0..24usize {
                         let base = if core < 8 { 38.0 } else { 22.0 };
@@ -378,6 +380,7 @@ pub fn export(dir: &Path) -> Result<()> {
         ("fan", 2, 0),
         ("fan-compact", 2, 0),
         ("curves", 2, 1),
+        ("comparison", 2, 1),
         ("pump", 2, 2),
         ("power", 3, 0),
         ("devices", 3, 1),
@@ -385,6 +388,14 @@ pub fn export(dir: &Path) -> Result<()> {
         ("gpu-compact", 9, 0),
         ("gpu-sleep", 9, 0),
         ("keyboard", 4, 0),
+        ("lab17", 5, 0),
+        ("lab18", 5, 1),
+        ("lab19", 5, 2),
+        ("lab-compact", 5, 1),
+        ("osd", 0, 0),
+        ("effects", 4, 0),
+        ("fx-compact", 4, 0),
+        ("templates", 1, 0),
         ("changes", 4, 0),
         ("lightbar", 4, 1),
         ("logo", 4, 2),
@@ -409,6 +420,33 @@ pub fn export(dir: &Path) -> Result<()> {
     ] {
         s.vm = Vm::new(Preferences::default());
         sample(&mut s.vm, Route(hub, tab));
+        if name.starts_with("lab") {
+            s.vm.command("lab");
+            s.vm.command("lab-run");
+        }
+        if name == "pen" {
+            s.vm.command("lab:4");
+        }
+        if name == "osd" {
+            s.vm.command("lab:16");
+            s.vm.command("lab-run");
+        }
+        if name == "comparison" {
+            s.vm.command("fan-preview:Freezy");
+            s.vm.command("fan-other:Quiet");
+        }
+        if name == "templates" {
+            s.vm.command("template:3");
+        }
+        if name == "effects" || name == "fx-compact" {
+            s.vm.command("fx:165");
+        }
+        if name == "keyboard" {
+            s.vm.command("led-preset:3");
+        }
+        if name == "lightbar" || name == "logo" {
+            s.vm.command("fx:3");
+        }
         if name == "igpu" {
             s.vm.command("overview-gpu");
         }
@@ -522,7 +560,13 @@ pub fn export(dir: &Path) -> Result<()> {
         }
         if matches!(
             name,
-            "compact" | "narrow" | "fan-compact" | "summary-compact" | "gpu-compact"
+            "compact"
+                | "narrow"
+                | "fan-compact"
+                | "summary-compact"
+                | "gpu-compact"
+                | "fx-compact"
+                | "lab-compact"
         ) {
             s.pixels.resize(860 * 600, Pixel::default());
             s.window.set_size(PhysicalSize::new(860, 600));
@@ -793,7 +837,8 @@ fn dirty_strip() -> Result<()> {
     s.vm.command("confirm");
     s.view.update(&s.ui, &s.vm)?;
     assert!(s.ui.get_can_undo_removal());
-    assert_eq!(s.ui.get_fan_base_choices().row_count(), 4);
+    assert_eq!(s.ui.get_fan_base_choices().row_count(), 5);
+    assert_eq!(s.ui.get_cool_presets().row_count(), 4);
 
     // A missing speed must never be shown as the forecast value.
     sample(&mut s.vm, Route(2, 0));
@@ -807,13 +852,13 @@ fn dirty_strip() -> Result<()> {
     // Low anchor in a short window: the list must open above it.
     sample(&mut s.vm, Route(1, 0));
     s.vm.pro = true;
-    s.window.set_size(PhysicalSize::new(1200, 580));
+    s.window.set_size(PhysicalSize::new(1200, 680));
     s.view.update(&s.ui, &s.vm)?;
     s.ui.invoke_top();
     s.draw();
     s.draw();
-    s.click(1100., 465.);
-    s.click(1100., 427.);
+    s.click(1100., 568.);
+    s.click(1100., 530.);
     assert_eq!(clicked.borrow().as_str(), "set-fan:Freezy");
     curve_prompt_scroll_and_anchor(&mut s)?;
     Ok(())
@@ -1000,12 +1045,12 @@ fn chart_interaction(s: &mut Studio, clicked: &std::cell::RefCell<String>) -> Re
     s.draw();
     assert!(hover.borrow().contains(&readouts[1]));
     for (x, y, expected, count) in [
-        (310., 334., "monitor-series:0", 5),
+        (310., 334., "monitor-series:0", 6),
         (380., 176., "monitor-mode:1", 1),
-        (381., 683., "monitor-none", 0),
-        (290., 683., "monitor-all", 1),
+        (381., 715., "monitor-none", 0),
+        (290., 715., "monitor-all", 1),
         (456., 176., "monitor-mode:2", 1),
-        (309., 176., "monitor-mode:0", 5),
+        (309., 176., "monitor-mode:0", 6),
     ] {
         clicked.borrow_mut().clear();
         let position = LogicalPosition::new(x, y);
@@ -1026,6 +1071,13 @@ fn chart_interaction(s: &mut Studio, clicked: &std::cell::RefCell<String>) -> Re
             let first = charts.row_data(0).ok_or("missing chart")?;
             assert_eq!(first.series.row_count(), 1);
             assert_eq!(first.series.row_data(0).ok_or("missing GPU")?.id, 4);
+        }
+        if expected == "monitor-mode:0" {
+            let voltage = charts.row_data(4).ok_or("missing voltage chart")?;
+            let series = voltage.series.row_data(0).ok_or("missing dGPU mV series")?;
+            assert_eq!(series.id, 9);
+            assert_eq!(series.unit.as_str(), " mV");
+            assert!(!series.path.is_empty());
         }
     }
     sample(&mut s.vm, Route(2, 2));

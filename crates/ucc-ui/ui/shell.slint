@@ -5,6 +5,7 @@ import {
     AboutDocItem,
     AboutPackageRow,
     BannerItem,
+    Comparison, DeltaRow,
     ChartBounds,
     ChartCardData,
     Choice,
@@ -20,7 +21,7 @@ import {
     HomeRow,
     Icon,
     Icons,
-    KeyTileData,
+    KeyTileData, LightPanel, FxPreset, LabData, LabRow,
     Labels,
     LangOptionData,
     LeaseRowData,
@@ -42,6 +43,7 @@ import { ProfilesPage } from "pages/profiles.slint";
 import { CoolingPage } from "pages/cooling.slint";
 import { DgpuPage } from "pages/dgpu.slint";
 import { PowerPage } from "pages/power.slint";
+import { LabPage } from "pages/lab.slint";
 import { PeripheralsPage } from "pages/peripherals.slint";
 import { SettingsPage } from "pages/settings.slint";
 import {
@@ -418,6 +420,10 @@ export component Shell inherits Window {
     in property <[string]> compare-displays;
 
     // Cooling properties
+    in property <bool> fan-sync;
+    in property <int> fan-preview: -1;
+    in property <int> fan-other;
+    in property <[Choice]> fan-compare;
     in property <string> current-fan-name;
     in property <string> new-fan-name;
     in property <string> fan-base-name;
@@ -464,12 +470,18 @@ export component Shell inherits Window {
     in property <int> wc-manual-level;
     in property <[Choice]> wc-pump-choices;
     in property <int> wc-fan-val;
+    in property <color> wc-led-color;
+    in property <int> wc-led-r;
+    in property <int> wc-led-g;
+    in property <int> wc-led-b;
+    in property <[Choice]> wc-led-mode-choices;
 
     // Power & Devices properties
     in property <[Choice]> power-mode-choices;
     in property <string> power-source-summary;
     in property <string> battery-pct;
     in property <string> battery-state;
+    in property <string> battery-details;
     in property <[Choice]> charge-from-choices;
     in property <[Choice]> charge-to-choices;
     in property <bool> charge-from-slider;
@@ -502,6 +514,12 @@ export component Shell inherits Window {
     in property <[LeaseRowData]> leases;
 
     // Peripherals properties
+    in property <Comparison> comparison;
+    in property <LabData> lab;
+    in property <LightPanel> fx;
+    in property <[color]> fx-frame;
+    in property <[Choice]> link-options;
+    in property <string> link-name;
     in property <bool> kb-supported;
     in property <string> kb-layout-badge;
     in property <[Choice]> kb-layout-choices;
@@ -964,6 +982,10 @@ export component Shell inherits Window {
                             }
                         }
 
+                        VerticalLayout {
+                            alignment: center;
+                            ActionButton { text: root.lab.launch; chosen: root.lab.open; compact: true; clicked => { root.action("lab"); } }
+                        }
                         // Power source indicator (fixed stretch so it sits beside right-hand controls)
                         HorizontalLayout {
                             horizontal-stretch: 0;
@@ -1110,7 +1132,7 @@ export component Shell inherits Window {
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
                             }
-                            if !root.search && root.hub == 0 && root.tab == 0: ActionButton {
+                            if !root.search && !root.lab.open && root.hub == 0 && root.tab == 0: ActionButton {
                                 text: root.t.edit-dashboard;
                                 chosen: root.home-editing;
                                 compact: true;
@@ -1186,7 +1208,14 @@ export component Shell inherits Window {
                         }
 
                         // Active Hub Pages
-                        if !root.search && root.hub == 0 && root.tab == 0: OverviewSummaryView {
+                        if !root.search && root.lab.open: LabPage {
+                            lab: root.lab; t: root.t; action(a) => { root.action(a); }
+                        }
+                        if !root.search && !root.lab.open && (root.hub == 5 || (root.hub == 1 && root.tab == 3)): ActionButton {
+                            text: root.lab.launch + " · " + root.t.backlight-preview;
+                            primary: true; clicked => { root.action("lab"); }
+                        }
+                        if !root.search && !root.lab.open && root.hub == 0 && root.tab == 0: OverviewSummaryView {
                             chart-bounds: root.chart-bounds;
                             t: root.t;
                             online: root.online;
@@ -1217,7 +1246,7 @@ export component Shell inherits Window {
                             action(a) => { root.action(a); }
                         }
 
-                        if !root.search && root.hub == 0 && root.tab == 1: MonitorView {
+                        if !root.search && !root.lab.open && root.hub == 0 && root.tab == 1: MonitorView {
                             narrow: root.width - root.side-w < 820px;
                             chart-bounds: root.chart-bounds;
                             t: root.t;
@@ -1240,7 +1269,7 @@ export component Shell inherits Window {
                             action(a) => { root.action(a); }
                         }
 
-                        if !root.search && root.hub == 1: ProfilesPage {
+                        if !root.search && !root.lab.open && root.hub == 1: ProfilesPage {
                             t: root.t;
                             tab: root.tab;
                             online: root.online;
@@ -1259,6 +1288,8 @@ export component Shell inherits Window {
                             fan-preset-choices: root.fan-preset-choices;
                             auto-wc: root.profile-auto-wc;
                             display-val: root.profile-display;
+                            comparison: root.comparison; threads: root.threads; phase: root.phase;
+                            link-name: root.link-name; link-options: root.link-options;
                             kb-brightness-on: root.profile-kb-on;
                             kb-brightness-val: root.profile-kb-val;
                             kb-brightness-max: root.profile-kb-max;
@@ -1327,12 +1358,14 @@ export component Shell inherits Window {
                             }
                         }
 
-                        if !root.search && root.hub == 2: CoolingPage {
+                        if !root.search && !root.lab.open && root.hub == 2: CoolingPage {
                             chart-bounds: root.chart-bounds;
                             t: root.t;
                             tab: root.tab;
                             online: root.online;
                             dirty: root.dirty;
+                            fan-preview: root.fan-preview; fan-other: root.fan-other;
+                            fan-sync: root.fan-sync; fan-compare: root.fan-compare;
                             current-fan-name: root.current-fan-name;
                             new-fan-name: root.new-fan-name;
                             fan-base-name: root.fan-base-name;
@@ -1377,12 +1410,17 @@ export component Shell inherits Window {
                             wc-manual-level: root.wc-manual-level;
                             wc-pump-choices: root.wc-pump-choices;
                             wc-fan-val: root.wc-fan-val;
+                            wc-led-color: root.wc-led-color;
+                            wc-led-r: root.wc-led-r;
+                            wc-led-g: root.wc-led-g;
+                            wc-led-b: root.wc-led-b;
+                            wc-led-mode-choices: root.wc-led-mode-choices;
                             action(a) => { root.action(a); }
                             edit(k, v) => { root.edit(k, v); }
                             plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
                         }
 
-                        if !root.search && root.hub == 3: PowerPage {
+                        if !root.search && !root.lab.open && root.hub == 3: PowerPage {
                             t: root.t;
                             tab: root.tab;
                             online: root.online;
@@ -1391,6 +1429,7 @@ export component Shell inherits Window {
                             source-summary: root.power-source-summary;
                             battery-pct: root.battery-pct;
                             battery-state: root.battery-state;
+                            battery-details: root.battery-details;
                             charge-from-choices: root.charge-from-choices;
                             charge-to-choices: root.charge-to-choices;
                             charge-from-slider: root.charge-from-slider;
@@ -1412,7 +1451,7 @@ export component Shell inherits Window {
                             action(a) => { root.action(a); }
                         }
 
-                        if !root.search && root.hub == 9: DgpuPage {
+                        if !root.search && !root.lab.open && root.hub == 9: DgpuPage {
                             t: root.t;
                             online: root.online;
                             session-available: root.session-available;
@@ -1431,11 +1470,12 @@ export component Shell inherits Window {
                             action(a) => { root.action(a); }
                         }
 
-                        if !root.search && root.hub == 4: PeripheralsPage {
+                        if !root.search && !root.lab.open && root.hub == 4: PeripheralsPage {
                             t: root.t;
                             tab: root.tab;
                             online: root.online;
                             dirty: root.dirty;
+                            fx: root.fx; fx-frame: root.fx-frame;
                             kb-supported: root.kb-supported;
                             kb-layout-badge: root.kb-layout-badge;
                             layout-choices: root.kb-layout-choices;
@@ -1466,13 +1506,13 @@ export component Shell inherits Window {
                             edit(k, v) => { root.edit(k, v); }
                         }
 
-                        if !root.search && root.hub == 5: ExtensionsPage {
+                        if !root.search && !root.lab.open && root.hub == 5: ExtensionsPage {
                             t: root.t;
                             tab: root.tab;
                             gate-status: root.gate-status;
                         }
 
-                        if !root.search && root.hub == 6: SettingsPage {
+                        if !root.search && !root.lab.open && root.hub == 6: SettingsPage {
                             t: root.t;
                             tab: root.tab;
                             online: root.online;
@@ -1509,7 +1549,7 @@ export component Shell inherits Window {
                             edit(k, v) => { root.edit(k, v); }
                         }
 
-                        if !root.search && root.hub == 7: DiagnosticsPage {
+                        if !root.search && !root.lab.open && root.hub == 7: DiagnosticsPage {
                             t: root.t;
                             tab: root.tab;
                             hw-left: root.hw-left;
@@ -1534,7 +1574,7 @@ export component Shell inherits Window {
                             edit(k, v) => { root.edit(k, v); }
                         }
 
-                        if !root.search && root.hub == 8: NotificationsPage {
+                        if !root.search && !root.lab.open && root.hub == 8: NotificationsPage {
                             t: root.t;
                             events: root.events;
                         }

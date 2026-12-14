@@ -5,6 +5,7 @@ mod actions;
 mod changes;
 mod color_wheel;
 mod device_policy;
+mod effects;
 mod forecast;
 mod ipc;
 mod keyboard;

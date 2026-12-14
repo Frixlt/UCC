@@ -53,6 +53,7 @@ pub struct Preferences {
     pub iso: bool,
     pub home_modules: Vec<bool>,
     pub home_order: Vec<u8>,
+    #[serde(deserialize_with = "read_sizes")]
     pub home_sizes: [u8; HOME_MODULE_COUNT],
     pub pinned_profiles: Vec<String>,
     pub custom_colors: Vec<String>,
@@ -62,7 +63,14 @@ pub struct Preferences {
 
 // IDs 0..6 are persisted in appearance.json. Split the old sensor group
 // (1) into CPU / GPU / battery, and the graph (2) from cooling.
-pub const HOME_MODULE_COUNT: usize = 11;
+pub const HOME_MODULE_COUNT: usize = 15;
+fn read_sizes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; HOME_MODULE_COUNT], D::Error> {
+    let mut sizes = [1; HOME_MODULE_COUNT];
+    for (dest, val) in sizes.iter_mut().zip(Vec::<u8>::deserialize(d)?) {
+        *dest = val.clamp(1, 3)
+    }
+    Ok(sizes)
+}
 pub struct HomeLayout {
     pub visible: Vec<bool>,
     pub order: Vec<u8>,
@@ -78,7 +86,8 @@ pub const HOME_LEASES: u8 = 10;
 
 pub fn default_home_modules() -> Vec<bool> {
     vec![
-        true, true, true, false, false, false, false, true, true, true, true,
+        true, true, true, false, false, false, false, true, true, true, true, false, false, false,
+        false,
     ]
 }
 
@@ -95,6 +104,10 @@ pub fn default_home_order() -> Vec<u8> {
         5,
         6,
         HOME_LEASES,
+        11,
+        12,
+        13,
+        14,
     ]
 }
 
@@ -195,6 +208,9 @@ impl Preferences {
             let cooling = self.home_modules[2];
             self.home_modules.extend([sensors, sensors, cooling, true]);
         }
+        if self.home_modules.len() == 11 {
+            self.home_modules.resize(HOME_MODULE_COUNT, false);
+        }
         if self.home_modules.len() != HOME_MODULE_COUNT {
             self.home_modules = default_home_modules();
         }
@@ -218,6 +234,9 @@ impl Preferences {
             }
             next.push(HOME_LEASES);
             self.home_order = next;
+        }
+        if order_ok(&self.home_order, 11) {
+            self.home_order.extend(11..HOME_MODULE_COUNT as u8);
         }
         if !order_ok(&self.home_order, HOME_MODULE_COUNT as u8) {
             self.home_order = default_home_order();

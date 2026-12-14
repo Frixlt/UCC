@@ -191,7 +191,16 @@ impl Desktop {
         }
         if self.power_stale.get()
             || !(vm.pref.animate(vm.power, self.visible())
-                && (ui.get_hero() || vm.route == Route(0, 0) || vm.route == Route(2, 2)))
+                && (ui.get_hero()
+                    || vm.route == Route(0, 0)
+                    || vm.route == Route(2, 2)
+                    || (vm.route.0 == 4
+                        && vm.search.is_none()
+                        && vm
+                            .draft
+                            .scenes
+                            .get(vm.route.1)
+                            .is_some_and(|s| s.animated()))))
         {
             self.wave.stop()
         } else if !self.wave.running() {
@@ -203,6 +212,9 @@ impl Desktop {
                 Duration::from_millis(FRAME_MS),
                 move || {
                     if let Some(ui) = weak.upgrade() {
+                        if ui.get_hub() == 4 && !ui.get_search() {
+                            view.borrow().advance_light(&ui);
+                        }
                         if ui.get_hero() {
                             view.borrow_mut().advance_wave(&ui);
                         }
@@ -260,6 +272,16 @@ impl Desktop {
             {
                 let mut vm = self.vm.borrow_mut();
                 if key.logical_key == Key::Named(NamedKey::Escape)
+                    && vm.lab.open
+                    && vm.search.is_none()
+                    && vm.confirm_removal.is_none()
+                    && !vm.changes_open
+                {
+                    drop(vm);
+                    ui.invoke_action("lab".into());
+                    return EventResult::PreventDefault;
+                }
+                if key.logical_key == Key::Named(NamedKey::Escape)
                     && (vm.recorder
                         || vm.search.is_some()
                         || vm.confirmation.is_some()
@@ -280,7 +302,58 @@ impl Desktop {
                 }
                 use i_slint_backend_winit::winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
                 let logical = key.key_without_modifiers();
-                if matches!(vm.route, Route(2, 0 | 2)) && vm.search.is_none() && !vm.recorder {
+                if vm.search.is_some() {
+                    let step = match key.logical_key {
+                        Key::Named(NamedKey::ArrowUp) => Some("search-step:up"),
+                        Key::Named(NamedKey::ArrowDown) => Some("search-step:down"),
+                        Key::Named(NamedKey::Enter) => Some("first"),
+                        _ => None,
+                    };
+                    if let Some(cmd) = step {
+                        drop(vm);
+                        ui.invoke_action(cmd.into());
+                        return EventResult::PreventDefault;
+                    }
+                }
+                if !vm.lab.open
+                    && vm.route == Route(4, 0)
+                    && vm.search.is_none()
+                    && vm.draft.scenes[0].reactive()
+                    && self.mods.get().is_empty()
+                {
+                    let code = match key.physical_key {
+                        PhysicalKey::Code(c) => format!("{c:?}"),
+                        _ => String::new(),
+                    };
+                    let label = match code.as_str() {
+                        "ArrowUp" => "↑",
+                        "ArrowLeft" => "←",
+                        "ArrowDown" => "↓",
+                        "ArrowRight" => "→",
+                        "Enter" => "↵",
+                        "Escape" => "Esc",
+                        "Backspace" => "⌫",
+                        "Tab" => "↹",
+                        _ => code
+                            .strip_prefix("Key")
+                            .or_else(|| code.strip_prefix("Digit"))
+                            .unwrap_or(&code),
+                    };
+                    if let Some((_, _, x, y, w, h)) = crate::keyboard::geometry(&vm)
+                        .into_iter()
+                        .find(|r| r.0 == label)
+                    {
+                        vm.draft.scenes[0].tap(x + w / 2., y + h / 2.);
+                        drop(vm);
+                        self.paint(ui);
+                        vm = self.vm.borrow_mut();
+                    }
+                }
+                if !vm.lab.open
+                    && matches!(vm.route, Route(2, 0 | 2))
+                    && vm.search.is_none()
+                    && !vm.recorder
+                {
                     if let Some(action) =
                         curve_shortcut(self.mods.get(), key.physical_key, &logical)
                     {
@@ -423,7 +496,12 @@ impl Desktop {
             self.request(true, write)
         }
         self.paint(ui);
-        if navigate {
+        if navigate
+            || cmd == "lab"
+            || cmd.starts_with("lab:")
+            || cmd.starts_with("template:")
+            || cmd.starts_with("fan-preview:")
+        {
             ui.invoke_top();
             if open {
                 ui.invoke_clear_search();

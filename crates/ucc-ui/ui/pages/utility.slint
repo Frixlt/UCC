@@ -586,6 +586,8 @@ export component SearchOverlayView inherits Card {
                     { title: root.t.all, id: "search-group:0", active: root.search-group == 0, disabled: false, danger: false, tip: "" },
                     { title: root.t.hubs[6], id: "search-group:1", active: root.search-group == 1, disabled: false, danger: false, tip: "" },
                     { title: root.t.hubs[1], id: "search-group:2", active: root.search-group == 2, disabled: false, danger: false, tip: "" },
+                    { title: root.t.hubs[2], id: "search-group:3", active: root.search-group == 3, disabled: false, danger: false, tip: "" },
+                    { title: "WIP", id: "search-group:4", active: root.search-group == 4, disabled: false, danger: false, tip: "" },
                 ];
                 selected(id) => { root.action(id); }
             }

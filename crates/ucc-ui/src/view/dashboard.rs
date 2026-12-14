@@ -87,6 +87,10 @@ pub(super) fn update(ui: &Shell, v: &Vm) {
                 5 => v.t(Lighting),
                 6 => v.t(Screenshot),
                 HOME_LEASES => v.t(Leases),
+                11 => v.t(PinnedWord),
+                12 => v.t(QuickRules),
+                13 => v.t(DeviceBatteries),
+                14 => "RAPL PID",
                 _ => return None,
             };
             let cols = columns(id);

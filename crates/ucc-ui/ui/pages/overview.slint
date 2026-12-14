@@ -512,6 +512,27 @@ export component OverviewSummaryView inherits VerticalLayout {
                 }
             }
 
+            if mod.id >= 11: Card {
+                dense: true;
+                HorizontalLayout {
+                    padding: 14px; spacing: 8px;
+                    for m in root.home-modules: HorizontalLayout {
+                        if m.id == mod.id: Text { text: m.title; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if mod.id == 11: HorizontalLayout {
+                        spacing: 6px;
+                        for qp in root.quick-profiles: ActionButton {
+                            text: qp.title; chosen: qp.active; compact: true; disabled: !root.online; clicked => { root.action(qp.id); }
+                        }
+                    }
+                    if mod.id > 11: ActionButton {
+                        text: "WIP · " + root.t.backlight-preview; compact: true;
+                        clicked => { root.action(mod.id == 12 ? "lab:5" : mod.id == 13 ? "lab:2" : "lab:7"); }
+                    }
+                }
+            }
+
             // Module 3: Charge limit quick widget
             if mod.id == 3: Card {
                 dense: true;
@@ -560,6 +581,8 @@ export component OverviewSummaryView inherits VerticalLayout {
                     padding: 16px;
                     spacing: 10px;
                     Text { text: root.t.lighting-word; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    ActionButton { text: "Front"; compact: true; clicked => { root.action("jump:4:1"); } }
+                    ActionButton { text: "Logo"; compact: true; clicked => { root.action("jump:4:2"); } }
                     Text { text: root.rgb-summary; font-size: 13px; color: Style.p.sub; vertical-alignment: center; }
                     ToggleSwitch {
                         checked: root.rgb-on;

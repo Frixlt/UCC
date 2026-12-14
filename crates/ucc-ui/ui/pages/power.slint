@@ -28,6 +28,7 @@ export component PowerPage inherits VerticalLayout {
     in property <string> source-summary;
     in property <string> battery-pct;
     in property <string> battery-state;
+    in property <string> battery-details;
     in property <[Choice]> charge-from-choices;
     in property <[Choice]> charge-to-choices;
     in property <bool> charge-from-slider;
@@ -96,6 +97,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.battery-state; font-size: 13px; color: Style.p.ink; }
                     }
 
+                    if root.battery-details != "": Text { text: root.battery-details; color: Style.p.sub; font-size: 13px; wrap: word-wrap; }
                     if root.charge-to-slider: VerticalLayout {
                         spacing: 6px;
                         Text { text: root.t.charge-to; font-size: 13px; color: Style.p.sub; }
