@@ -9,11 +9,13 @@
 //! - `arbiter.rs`, `arbiter_queue.rs`, and `arbiter_conflict.rs`
 //! - `executor.rs`, `executor_leases.rs`, `executor_dispatch.rs`, and `idempotency.rs`
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};

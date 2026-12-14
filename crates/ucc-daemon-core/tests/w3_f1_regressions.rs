@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Regression tests for W3-01, W3-03, and W3-09 in `ucc-daemon-core`.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::fs;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;

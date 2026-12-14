@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Regression tests for Wave C Round 1 P0/P1/P2 audit findings across `ucc-daemon-core`.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -229,7 +231,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     .expect("warmup ok");
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let release = Arc::new(Barrier::new(2));
-    let start_shut = Arc::new(Barrier::new(2));
+    let (start_shut_tx, start_shut_rx) = std::sync::mpsc::channel::<()>();
     let hw3 = Arc::new(CountingP0Hw {
         calls: AtomicUsize::new(0),
         panic_pwup: false,
@@ -240,10 +242,11 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     // creation latency cannot trigger a spurious P0 timeout under 2 vCPU load.
     let lc3_s = Arc::clone(&lc3);
     let hw3_s = Arc::clone(&hw3);
-    let start_s = Arc::clone(&start_shut);
     let t_shut = std::thread::spawn(move || {
-        start_s.wait();
-        lc3_s.shutdown(hw3_s)
+        if start_shut_rx.recv().is_err() {
+            return None;
+        }
+        Some(lc3_s.shutdown(hw3_s))
     });
     let lc3_t = Arc::clone(&lc3);
     let hw3_t = Arc::clone(&hw3);
@@ -253,7 +256,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
         .recv_timeout(Duration::from_secs(5))
         .expect("suspend entered set_pwup");
     let mut release_guard = BarrierGuard::new(Arc::clone(&release));
-    start_shut.wait();
+    start_shut_tx.send(()).expect("signal t_shut");
     // Wait until shutdown() transitions phase to ShuttingDown (bounded 2s), then release suspend's triad.
     let shut_deadline = Instant::now() + Duration::from_secs(2);
     while !matches!(
@@ -268,7 +271,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     }
     release_guard.release();
     let susp_rep = t_susp.join().expect("suspend join").expect("suspend ok");
-    let shut_rep = t_shut.join().expect("shutdown join");
+    let shut_rep = t_shut.join().expect("shutdown join").expect("shutdown ran");
     assert!(susp_rep.all_ok());
     assert!(shut_rep.all_ok());
     assert_eq!(hw3.calls.load(Ordering::Acquire), 3);

@@ -8,10 +8,12 @@
 //! - `controllers.rs`, `controllers_helpers.rs`, `lease.rs`, `lease_ops.rs`, `state.rs`,
 //!   `event_bus.rs`, `telemetry.rs`
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};

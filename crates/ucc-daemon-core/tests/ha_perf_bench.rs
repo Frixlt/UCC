@@ -8,6 +8,8 @@
 //! Run in release mode:
 //! `cargo test --release -p ucc-daemon-core --test ha_perf_bench -- --ignored --nocapture`
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ucc_contracts::{
@@ -386,7 +388,7 @@ fn ha08_reproducible_core_benchmarks() {
     let mut conc_p50s = Vec::with_capacity(5);
     let (mut cw95, mut cw99, mut cw999, mut cwmax) = (0u64, 0u64, 0u64, 0u64);
     for _ in 0..5 {
-        let start_barrier = Arc::new(std::sync::Barrier::new(4));
+        let start_barrier = Arc::new(Barrier::new(4));
         let mut handles = Vec::with_capacity(4);
         for _ in 0..4 {
             let a = Arc::clone(&arbiter);

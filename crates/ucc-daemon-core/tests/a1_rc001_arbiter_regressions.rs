@@ -8,8 +8,10 @@
 //!   while allowing `SysfsCpu`/`Nvml`/`BleCooler` parallelism; `ports.rs` alignment with
 //!   `ucc_core::execution::CommandPort` (`ArbiterCommandPort`, bounded `completed_ops` ring `R3-3`).
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -638,7 +640,7 @@ fn l2_p2_arbiter_command_port_fails_closed_on_panic_and_timeout() {
     {
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
         let epoch = arbiter.claim_ownership().expect("claim");
-        let started = Arc::new(std::sync::Barrier::new(2));
+        let started = Arc::new(Barrier::new(2));
         let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let s_bg = Arc::clone(&started);
         let r_bg = Arc::clone(&release);

@@ -2,6 +2,8 @@
 //! HA-02 Combined Faults, HA-05 Mutation Survivor Killers, and HA-06 MC/DC Safety-Critical
 //! Decision Independence Tests.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -215,7 +217,7 @@ fn ha06_mcdc_d11_timeout_poison_latching_non_ec() {
         )
         .expect("warmup HidLighting worker");
     let (started_tx, started_rx) = std::sync::mpsc::channel();
-    struct ReleaseOnDrop(Option<Arc<std::sync::Barrier>>);
+    struct ReleaseOnDrop(Option<Arc<Barrier>>);
     impl Drop for ReleaseOnDrop {
         fn drop(&mut self) {
             if let Some(b) = self.0.take() {
@@ -223,7 +225,7 @@ fn ha06_mcdc_d11_timeout_poison_latching_non_ec() {
             }
         }
     }
-    let release = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
     let r1 = Arc::clone(&release);
     let arb1 = Arc::clone(&arbiter);
     let t1 = std::thread::spawn(move || {

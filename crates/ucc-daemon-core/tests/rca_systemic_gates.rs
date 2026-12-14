@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Wave RCA Systemic Gates (`A1-RC-001`, `A1-RC-002`).
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ucc_core::execution::{JournalEntry, OpId, ResourceKey, ResourceValue, WriteState};

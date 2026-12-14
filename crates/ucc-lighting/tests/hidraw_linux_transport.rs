@@ -2622,3 +2622,110 @@ fn rc026_failed_retry_and_same_device_detect_preserve_sibling_state() {
         );
     }
 }
+
+/// RC-028 regression:
+/// 1. On `048D:7001`, staging non-black color at brightness 0 (`lb_level == 0`) must NOT set
+///    `lightbar_7001_zone2_active = true`, so a subsequent failing write after same-device
+///    `detect_lightbar()` rolls back the EC `0x0748` power rail cleanly instead of leaking it ON.
+/// 2. External `set_lightbar_ec_power(false)` must clear `lid_logo_active` so subsequent
+///    `write_lightbar_brightness(0)` still emits `stop_fx` and powers off `0x0748`.
+#[test]
+fn rc028_048d_7001_zero_brightness_staging_and_external_ec_off() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleFailHid {
+        inner: Arc<MockHidTransport>,
+        fail_writes: AtomicBool,
+    }
+    impl HidDeviceTransport for ToggleFailHid {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            self.inner.enumerate_devices()
+        }
+        fn send_feature_report(&self, path: &str, data: &[u8]) -> Result<(), LightingError> {
+            if self.fail_writes.load(Ordering::Acquire) {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "injected write error",
+                )));
+            }
+            self.inner.send_feature_report(path, data)
+        }
+        fn get_feature_report(&self, path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+            self.inner.get_feature_report(path, len)
+        }
+    }
+
+    // 1. 048D:7001 color staging at brightness 0 does not block EC rollback after detect_lightbar().
+    {
+        let inner = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+            path: "/dev/hidraw7001_rc028".to_string(),
+        }]));
+        let hid = Arc::new(ToggleFailHid {
+            inner: Arc::clone(&inner),
+            fail_writes: AtomicBool::new(false),
+        });
+        let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let ec_hook = Arc::clone(&ec_events);
+        let transport = UniwillHidTransport::new(Arc::clone(&hid) as _)
+            .with_ec_lightbar_power_hook(Arc::new(move |on| {
+                ec_hook.lock().unwrap_or_else(|e| e.into_inner()).push(on);
+                Ok(())
+            }))
+            .with_ec_lid_logo_hook(Arc::new(|_, _, _| Ok(())));
+
+        transport.write_lightbar_brightness(0).expect("br 0");
+        transport
+            .write_lightbar_color(RgbColor::new(255, 0, 0))
+            .expect("stage color at br 0");
+        assert!(transport.detect_lightbar().expect("detect").is_some());
+
+        ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        hid.fail_writes.store(true, Ordering::Release);
+        assert!(transport
+            .write_lid_logo(true, RgbColor::WHITE, 200)
+            .is_err());
+        let events = ec_events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            events.last().copied(),
+            Some(false),
+            "failing write_lid_logo(true) after br=0 staging must roll back EC rail to false; got {events:?}"
+        );
+    }
+
+    // 2. External set_lightbar_ec_power(false) clears lid_logo_active.
+    {
+        let inner = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+            path: "/dev/hidraw7001_rc028_ec".to_string(),
+        }]));
+        let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let ec_hook = Arc::clone(&ec_events);
+        let transport = UniwillHidTransport::new(Arc::clone(&inner) as _)
+            .with_ec_lightbar_power_hook(Arc::new(move |on| {
+                ec_hook.lock().unwrap_or_else(|e| e.into_inner()).push(on);
+                Ok(())
+            }))
+            .with_ec_lid_logo_hook(Arc::new(|_, _, _| Ok(())));
+
+        transport
+            .write_lid_logo(true, RgbColor::WHITE, 200)
+            .expect("logo on");
+        transport
+            .set_lightbar_ec_power(false)
+            .expect("external EC rail off");
+
+        inner.clear_reports();
+        ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        transport.write_lightbar_brightness(0).expect("br 0");
+        let reports = inner.recorded_reports();
+        assert!(
+            reports
+                .iter()
+                .any(|(_, r)| r == &vec![0x08, 0x05, 0x00, 0, 0, 0, 0, 0]),
+            "write_lightbar_brightness(0) after external set_lightbar_ec_power(false) must emit stop_fx"
+        );
+    }
+}

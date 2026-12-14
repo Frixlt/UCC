@@ -2,9 +2,11 @@
 //! HA+-05 (Crash Consistency & Durability Fault Injection) and
 //! HA+-06 (Resource Exhaustion, P0 Saturation Safety, & Long-Running Stability Soak).
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use ucc_contracts::{

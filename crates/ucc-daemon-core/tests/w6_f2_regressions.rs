@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Regression tests for Wave 6 F2 defects: W6-09, W6-10, and W6-11.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -983,12 +985,12 @@ fn w8_03_temp_fan_curves_post_io_expiry_reconciles_immediately() {
 
 #[test]
 fn w9_01_shared_ec_acpi_bus_timeout_poisons_conflicting_ec_and_fences_ownership() {
-    use std::sync::Barrier;
     use ucc_contracts::OwnershipState;
     use ucc_daemon_core::{
         ArbiterError, ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain,
         HardwareHealth,
     };
+    use Barrier;
 
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().expect("claim");
@@ -1336,11 +1338,11 @@ fn w10_04_tx_commit_does_not_mark_converged_when_domain_poisoned_or_thermal_emer
 
 #[test]
 fn w10_05_p0_ec_timeout_in_pending_poisons_shared_ec_acpi_domains() {
-    use std::sync::Barrier;
     use ucc_daemon_core::{
         ArbiterError, ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain,
         HardwareHealth,
     };
+    use Barrier;
 
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().expect("claim");
@@ -1445,7 +1447,7 @@ fn w10_06_power_state_revocation_prevents_removed_snapshot_resurrection() {
 
 #[test]
 fn w11_01_post_lock_gates_block_read_only_preview_on_sibling_handlers() {
-    use std::sync::Barrier;
+    use Barrier;
 
     struct BlockingProfilePort {
         entered: Arc<Barrier>,
@@ -1668,9 +1670,9 @@ fn w11_02_tx_superseded_degraded_journal_preserves_durability_unknown() {
 
 #[test]
 fn w11_03_lighting_arbiter_timeout_syncs_ec_conflict_poison_and_fence_to_state_store() {
-    use std::sync::Barrier;
     use ucc_contracts::OwnershipState;
     use ucc_daemon_core::{HardwareDomain, HardwareHealth, LightingController};
+    use Barrier;
 
     struct ReleaseGuard(Option<Arc<Barrier>>);
     impl Drop for ReleaseGuard {
@@ -2926,8 +2928,8 @@ fn w20_01_phase2_journal_intent_failure_downgrades_converged_to_partial_degraded
 
 #[test]
 fn w20_02_sidecar_persist_failure_does_not_bump_external_unknown_epoch() {
-    use std::sync::Barrier;
     use ucc_daemon_core::CapabilityRegistry;
+    use Barrier;
 
     struct DualThreadPort {
         clock: Arc<MockDeterministicClock>,

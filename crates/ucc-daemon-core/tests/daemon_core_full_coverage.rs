@@ -8,10 +8,12 @@
 //! - `lease.rs` and `lease_ops.rs`
 //! - `executor_dispatch.rs` and `idempotency.rs`
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::fs;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -534,7 +536,7 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let release = Arc::new(Barrier::new(2));
-        let start_t2 = Arc::new(Barrier::new(2));
+        let (start_t2_tx, start_t2_rx) = std::sync::mpsc::channel::<()>();
         let port = Arc::new(ConfigurableP0Port {
             gate: Some((entered_tx, Arc::clone(&release))),
             ..Default::default()
@@ -544,10 +546,11 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
         // latency cannot trigger a spurious P0 timeout under 2 vCPU contention.
         let c2 = Arc::clone(&coord);
         let p2 = Arc::clone(&port);
-        let s2 = Arc::clone(&start_t2);
         let t2 = std::thread::spawn(move || {
-            s2.wait();
-            c2.shutdown(p2)
+            if start_t2_rx.recv().is_err() {
+                return None;
+            }
+            Some(c2.shutdown(p2))
         });
 
         let c1 = Arc::clone(&coord);
@@ -561,7 +564,7 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
         let release_guard = BarrierGuard(Some(Arc::clone(&release)));
         assert_eq!(coord.phase(), LifecycleState::ShuttingDown);
 
-        start_t2.wait();
+        start_t2_tx.send(()).expect("signal t2");
 
         // Wait deterministically until t2 enters the ShuttingDown wait loop, then release t1
         let wait_t2 = std::time::Instant::now();
@@ -575,7 +578,7 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
         release_guard.release();
 
         let rep1 = t1.join().expect("t1");
-        let rep2 = t2.join().expect("t2");
+        let rep2 = t2.join().expect("t2").expect("t2 ran");
         let rep3 = coord.shutdown(Arc::clone(&port));
         assert!(rep1.all_ok());
         assert_eq!(rep1, rep2);

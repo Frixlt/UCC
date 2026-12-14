@@ -7,8 +7,10 @@
 //! (c) Recovery `SensorInvalid -> Normal` atomically updates `watchdog_boot_deadline` before
 //!     publishing `Normal`, preventing concurrent watchdog re-tripping.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::thread;
 
 use ucc_core::clock::{BootTimestamp, OpDeadline};

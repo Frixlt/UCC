@@ -14,9 +14,11 @@
 //! (`tla2tools.jar`) exhaustive state-space verification or `loom`/`stateright` weak-memory
 //! interleaving exploration.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ucc_contracts::{
     AuthContext, CallerPrincipal, JournalEntry, LeasePriority, LeaseRequest, LeaseResource,

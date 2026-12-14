@@ -6,8 +6,10 @@
 //! - `UCC-12`: per-resource degradation prevents premature `Converged` (both orders)
 //! - `UCC-10`: `P2` anti-starvation bound under continuous `P1` flood while `P0` preempts
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
@@ -982,7 +984,7 @@ fn rc006_apply_and_revert_fan_profiles_commit_revision_and_enforce_cas() {
 // ============================================================================
 #[test]
 fn rc007_pending_cas_blocks_new_non_cas_admission() {
-    use std::sync::Barrier;
+    use Barrier;
 
     struct BlockingBrightnessPort {
         entered: Arc<Barrier>,
@@ -1102,8 +1104,8 @@ fn rc007_pending_cas_blocks_new_non_cas_admission() {
 fn rc011_apply_profile_and_passthrough_commit_revision_and_fast_fail_stale_cas() {
     struct BarrierAndConcurrentCommitPort {
         store: Arc<StateStore>,
-        entered: Arc<std::sync::Barrier>,
-        release: Arc<std::sync::Barrier>,
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
         gate_next_charge: Arc<AtomicBool>,
         bump_concurrent_rev: Arc<AtomicBool>,
     }
@@ -1136,8 +1138,8 @@ fn rc011_apply_profile_and_passthrough_commit_revision_and_fast_fail_stale_cas()
     let store = running_store();
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().expect("claim");
-    let entered = Arc::new(std::sync::Barrier::new(2));
-    let release = Arc::new(std::sync::Barrier::new(2));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
     let gate_next_charge = Arc::new(AtomicBool::new(false));
     let bump_concurrent_rev = Arc::new(AtomicBool::new(true));
     let exec = Arc::new(ActionExecutor::with_hardware_port(

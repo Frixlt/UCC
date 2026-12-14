@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Wave D regression & contract tests for GitHub issues #52, #55, #56, and #57 (core).
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -166,9 +168,9 @@ fn env_for(
     }
 }
 
-struct BarrierGuard(Option<Arc<std::sync::Barrier>>);
+struct BarrierGuard(Option<Arc<Barrier>>);
 impl BarrierGuard {
-    fn new(b: Arc<std::sync::Barrier>) -> Self {
+    fn new(b: Arc<Barrier>) -> Self {
         Self(Some(b))
     }
     fn release(&mut self) {
@@ -798,8 +800,8 @@ fn round2_p1_temp_profile_rollback_multi_scope_and_acquire_lease_upsert() {
 
 #[test]
 fn round2_p1_arbiter_p2_queue_timeout_does_not_poison_state_store() {
-    use std::sync::Barrier;
     use ucc_daemon_core::{ArbiterPriority, PowerThermalController};
+    use Barrier;
 
     let store = Arc::new(StateStore::new(StateSnapshot::default()));
     let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
@@ -886,7 +888,7 @@ fn round2_p1_journal_fail_closed_eof_corruption_and_schema_prefix() {
 
 #[test]
 fn round3_idempotency_in_flight_deadline_exceeded_under_mock_clock() {
-    use std::sync::Barrier;
+    use Barrier;
 
     struct BlockingPort {
         entered: Arc<Barrier>,
@@ -959,8 +961,8 @@ fn round3_idempotency_in_flight_deadline_exceeded_under_mock_clock() {
 
 #[test]
 fn round3_arbiter_eviction_and_shutdown_drop_outside_lock_survives_panicking_drop() {
-    use std::sync::Barrier;
     use ucc_daemon_core::ArbiterPriority;
+    use Barrier;
 
     struct PanicOnDrop;
     impl Drop for PanicOnDrop {

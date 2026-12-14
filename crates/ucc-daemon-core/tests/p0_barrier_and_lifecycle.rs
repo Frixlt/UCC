@@ -2,8 +2,10 @@
 //! Unit and concurrency tests for `StateStore`, `LeaseManager`, `HardwareArbiter`,
 //! and `LifecycleCoordinator` (P0 < 250 ms barrier, coalescing, panic isolation, fencing).
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;

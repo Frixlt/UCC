@@ -10,8 +10,10 @@
 //! - F-05: `OpDeadline::{Awake, Boot}` and `BootTimestamp` expiration across S3 sleep and reboot
 //!   in both `LeaseManager` and `TelemetryStore`.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};

@@ -15,6 +15,8 @@
 //! - Model 4: Production `ActionExecutor` idempotency at-most-once, conflict & FIFO eviction traces
 //! - Model 5: Production `compute_tx_outcome` over all reachable 2-step `WriteState` pairs (C05)
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -216,8 +218,8 @@ fn ha_plus_01_model1_arbiter_fencing_p0_preemption_deadlock_lost_wakeup_bfs() {
     //    (`PhysicalConflictSet` mutual exclusion is covered in `a1_rc001_arbiter_regressions.rs`.)
     let arb = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arb.claim_ownership().expect("claim");
-    let b_in = Arc::new(std::sync::Barrier::new(2));
-    let b_out = Arc::new(std::sync::Barrier::new(2));
+    let b_in = Arc::new(Barrier::new(2));
+    let b_out = Arc::new(Barrier::new(2));
     let b_in_c = Arc::clone(&b_in);
     let b_out_c = Arc::clone(&b_out);
     let arb_c = Arc::clone(&arb);
