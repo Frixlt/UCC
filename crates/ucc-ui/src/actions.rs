@@ -40,6 +40,24 @@ fn next<'a>(opts: &[&'a str], current: &Value) -> Option<&'a str> {
 }
 
 impl Vm {
+    // A telemetry poll can be in flight when the pointer is released.
+    // Keep only the last committed speed and recheck manual mode on reply.
+    pub fn take_water_request(&mut self) -> Option<Call> {
+        if self.pending {
+            return None;
+        }
+        let speed = self.queued_water_speed.take()?;
+        if self.route != Route(2, 2)
+            || !self.online
+            || self.get("IsWaterCoolerAutoControlEnabled") != false
+            || self.get("GetWaterCoolerFanSpeed") == speed
+        {
+            return None;
+        }
+        self.pending_water_speed = Some(speed);
+        Some(Call::Int("SetWaterCoolerFanSpeed", "speed", speed))
+    }
+
     pub fn command(&mut self, cmd: &str) -> Option<Call> {
         self.curve_drag = None;
         if self.confirm_removal.is_some() && !matches!(cmd, "cancel" | "confirm") {
@@ -76,6 +94,7 @@ impl Vm {
         let flag = arg == "1";
         let mut route = self.route;
         match k {
+            "overview-gpu" if self.route == Route(0, 0) => self.show_igpu = !self.show_igpu,
             "search" => {
                 if self.search.is_some() {
                     self.search = None
@@ -1028,11 +1047,14 @@ impl Vm {
                 ))
             }
             "water-pct" => {
-                *call = Some(Call::Int(
-                    "SetWaterCoolerFanSpeed",
-                    "speed",
-                    num()?.min(100) as i32,
-                ))
+                if self.route != Route(2, 2)
+                    || !self.online
+                    || self.get("IsWaterCoolerAutoControlEnabled") != false
+                {
+                    return None;
+                }
+                self.queued_water_speed = Some(num().filter(|n| *n <= 100)? as i32);
+                *call = self.take_water_request();
             }
             "mode" => {
                 let mode = arg.parse::<ucc_core::ManualPowerMode>().ok()?;

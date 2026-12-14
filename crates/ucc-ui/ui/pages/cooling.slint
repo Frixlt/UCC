@@ -3,6 +3,7 @@ import {
     ChartBounds,
     Choice,
     CoolPresetTileData,
+    CoolantIcon,
     CurveKnot,
     Icon,
     Icons,
@@ -344,17 +345,9 @@ export component CoolingPage inherits VerticalLayout {
                     spacing: 12px;
                     HorizontalLayout {
                         spacing: 10px;
-                        Rectangle {
-                            width: 18px;
-                            height: 22px;
-                            background: transparent;
-                            Icon {
-                                x: 0px;
-                                y: root.anim-active && root.wc-connected ? 2px + 1.6px * Math.sin(root.anim-tick * 18deg) : 2px;
-                                d: Icons.drop;
-                                size: 18px;
-                                tint: Style.p.accent;
-                            }
+                        CoolantIcon {
+                            level: root.wc-connected ? root.wc-manual-level : 0;
+                            tick: root.anim-active ? root.anim-tick : 0;
                         }
                         Text { text: "Watercool BLE"; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         Badge {
@@ -439,6 +432,8 @@ export component CoolingPage inherits VerticalLayout {
                             low: 0;
                             high: 100;
                             value: root.wc-fan-val;
+                            commit-on-release: true;
+                            label: root.t.fan-word;
                             suffix: "%";
                             disabled: !root.online;
                             changed(v) => { root.action("water-pct:" + v); }

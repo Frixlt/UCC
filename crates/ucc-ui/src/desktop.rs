@@ -590,8 +590,13 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
             if !c.refresh.get() {
                 c.power_stale.set(false);
             }
-            let redraw = redraw || chart_changed || prev != vm.power;
+            let redraw =
+                redraw || chart_changed || prev != vm.power || vm.queued_water_speed.is_some();
+            let water = vm.take_water_request();
             drop(vm);
+            if water.is_some() {
+                c.request(true, water);
+            }
             if c.visible() {
                 if redraw && c.vm.borrow().search.is_none() {
                     c.paint(&ui)

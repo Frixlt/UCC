@@ -11,6 +11,7 @@ import {
     LeaseRowData,
     MetricFilterItem,
     MetricTileData,
+    CoolantIcon,
     Style,
     ThreadTileData,
 } from "../theme.slint";
@@ -19,76 +20,145 @@ import { Sparkline, TimeSeriesChart } from "../charts.slint";
 
 component MetricTile inherits Card {
     in property <MetricTileData> item;
+    callback switch-gpu();
+    in property <bool> narrow;
+    private property <color> tint: item.kind == 0 ? Style.p.accent : item.kind == 1 ? Style.p.gpu : Style.p.warn;
+    private property <bool> switchable: item.switch-label != "";
     VerticalLayout {
-        padding: 16px;
-        spacing: 6px;
+        padding: root.narrow ? 11px : 15px;
+        spacing: 5px;
         HorizontalLayout {
-            spacing: 8px;
-            VerticalLayout {
-                alignment: center;
-                Icon {
-                    d: item.kind == 0 ? Icons.cpu : item.kind == 1 ? Icons.gpu : Icons.battery;
-                    size: 17px;
-                    tint: item.kind == 0 ? Style.p.accent : item.kind == 1 ? Style.p.gpu : Style.p.warn;
+            spacing: 4px;
+            height: 23px;
+            heading := Rectangle {
+                width: heading-layout.preferred-width;
+                border-radius: 6px;
+                background: root.switchable && toggle.has-hover ? root.tint.with-alpha(0.13) : transparent;
+                heading-layout := HorizontalLayout {
+                    spacing: 6px;
+                    padding-right: root.switchable ? 4px : 0px;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            d: item.kind == 0 ? Icons.cpu : item.kind == 1 ? Icons.gpu : Icons.battery;
+                            size: 17px;
+                            tint: root.tint;
+                        }
+                    }
+                    Text {
+                        text: item.title;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: toggle.has-hover && root.switchable ? root.tint : Style.p.ink;
+                        vertical-alignment: center;
+                    }
+                    if root.switchable: VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            d: "M3 8H21L16 3M21 16H3L8 21";
+                            size: 15px; tint: root.tint;
+                        }
+                    }
+                }
+                toggle := TouchArea {
+                    accessible-role: button;
+                    accessible-enabled: root.switchable;
+                    accessible-label: root.item.switch-label;
+                    accessible-action-default => { if root.switchable { root.switch-gpu(); } }
+                    enabled: root.switchable;
+                    mouse-cursor: pointer;
+                    clicked => { root.switch-gpu(); }
                 }
             }
             Text {
-                text: item.title;
-                font-size: 14px;
-                font-weight: 600;
-                color: Style.p.sub;
-                vertical-alignment: center;
+                text: toggle.has-hover && root.switchable ? root.item.switch-label : root.item.badge;
                 horizontal-stretch: 1;
-            }
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            height: 48px;
-            HorizontalLayout {
-                spacing: 4px;
-                horizontal-stretch: 0;
-                Text {
-                    min-width: item.unit != "" ? 66px : 0px;
-                    horizontal-stretch: 0;
-                    horizontal-alignment: item.unit != "" ? right : left;
-                    text: item.value;
-                    font-size: 32px;
-                    font-weight: 700;
-                    color: item.accent ? Style.p.accent : Style.p.ink;
-                    vertical-alignment: center;
-                }
-                if item.unit != "": VerticalLayout {
-                    alignment: end;
-                    padding-bottom: 6px;
-                    horizontal-stretch: 0;
-                    Text {
-                        text: item.unit;
-                        font-size: 17px;
-                        font-weight: 500;
-                        color: Style.p.sub;
-                    }
-                }
-            }
-            Rectangle { horizontal-stretch: 1; background: transparent; }
-            if !item.sleeping && (item.spark-line != ""): Sparkline {
-                width: 96px;
-                height: 44px;
-                fill-path: item.spark-fill;
-                line-path: item.spark-line;
-                line-color: item.kind == 0 ? Style.p.accent : item.kind == 1 ? Style.p.gpu : Style.p.warn;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                font-size: 11px;
+                font-weight: 600;
+                color: root.tint;
+                overflow: elide;
             }
         }
         Text {
-            text: item.footer;
+            text: root.item.model-name;
+            height: 16px;
             font-size: 12px;
             color: Style.p.mut-fg;
             overflow: elide;
         }
-        if item.health != "": Text {
+        HorizontalLayout {
+            height: 44px;
+            spacing: 4px;
+            Text {
+                text: item.value;
+                font-size: root.narrow ? 28px : 32px;
+                font-weight: 700;
+                color: item.sleeping ? Style.p.mut-fg : root.tint;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+            Text {
+                text: item.unit;
+                font-size: 15px;
+                font-weight: 500;
+                color: Style.p.sub;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if !item.sleeping && item.spark-line != "": Sparkline {
+                width: root.narrow ? 64px : 96px;
+                height: 40px;
+                fill-path: item.spark-fill;
+                line-path: item.spark-line;
+                line-color: root.tint;
+            }
+        }
+        Text {
+            text: item.footer;
+            height: 16px;
+            font-size: 13px;
+            font-weight: 500;
+            color: Style.p.ink;
+            overflow: elide;
+        }
+        Text {
             text: item.health;
+            height: 16px;
             font-size: 12px;
             color: Style.p.sub;
             overflow: elide;
+        }
+        Rectangle { height: 1px; }
+        if item.stats.length > 0: Rectangle {
+            height: 49px;
+            background: Style.p.solid;
+            border-radius: 8px;
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 3px;
+                for stat[i] in root.item.stats: Rectangle {
+                    horizontal-stretch: 1;
+                    if i > 0: Rectangle {
+                        x: 0px; width: 1px; y: 4px; height: parent.height - 8px;
+                        background: Style.p.line;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text {
+                            text: stat.label; color: Style.p.mut-fg; font-size: 11px;
+                            horizontal-alignment: center; overflow: elide;
+                        }
+                        Text {
+                            text: stat.value; color: Style.p.ink; font-size: root.narrow ? 12px : 13px;
+                            font-weight: 600; horizontal-alignment: center; overflow: elide;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -224,6 +294,7 @@ export component OverviewSummaryView inherits VerticalLayout {
     in property <ChartCardData> overview-chart;
     in property <[FanMeterData]> fan-meters;
     in property <string> wc-status;
+    in property <int> pump-level;
     in property <[LeaseRowData]> leases;
 
     // Modular center data
@@ -286,8 +357,11 @@ export component OverviewSummaryView inherits VerticalLayout {
         if mod.visible && mod.id == 1 && root.metrics.length > 0: HorizontalLayout {
             spacing: 14px;
             for item in root.metrics: MetricTile {
-                horizontal-stretch: 1;
+                // Keep the GPU toggle stationary as model names and readings change.
+                width: (root.width - 28px) * (item.kind == 0 ? 0.34 : item.kind == 1 ? 0.39 : 0.27);
                 item: item;
+                narrow: root.compact;
+                switch-gpu => { root.action("overview-gpu"); }
             }
         }
 
@@ -372,17 +446,9 @@ export component OverviewSummaryView inherits VerticalLayout {
 
                     HorizontalLayout {
                         spacing: 8px;
-                        Rectangle {
-                            width: 17px;
-                            height: 20px;
-                            background: transparent;
-                            Icon {
-                                x: 0px;
-                                y: root.anim-active ? 1.5px + 1.5px * Math.sin(root.anim-tick * 18deg) : 1.5px;
-                                d: Icons.drop;
-                                size: 17px;
-                                tint: Style.p.accent;
-                            }
+                        CoolantIcon {
+                            level: root.pump-level;
+                            tick: root.anim-active ? root.anim-tick : 0;
                         }
                         Text {
                             text: root.t.ble-word + " · " + root.wc-status;

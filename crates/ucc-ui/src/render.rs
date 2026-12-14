@@ -111,12 +111,13 @@ impl Client for Mock {
                 "GetCpuTopologyJSON" => json!((0..24)
                     .map(|id| json!({"id":id,"type":if id<8{"P"}else{"E"},"l2Id":if id<8{id}else{8+(id-8)/4},"hotpluggable":id!=0}))
                     .collect::<Vec<_>>()),
-                "GetCpuPowerValuesJSON" => json!({"powerDraw":32}),
+                "GetCpuPowerValuesJSON" => json!({"powerDraw":32.5,"pl1W":45,"pl2W":65,"pl4W":115,"tccLimitC":90,"pmscMode":"custom"}),
                 "GetFanDataCPU" => json!({"temp": {"data": 63},"speed":{"data":28},"realRpm":{"data":2180}}),
                 "GetFanDataGPU1" => json!({"temp": 48,"speed":25,"realRpm":1760}),
                 "GetFanDataGPU2" => json!({"temp": -1}),
                 "GetCpuFrequencyMHz" => json!(3800),
-                "GetDGpuInfoValuesJSON" => json!({"powerDraw":18,"temp":46,"coreFrequency":1600}),
+                "GetDGpuInfoValuesJSON" => json!({"powerDraw":18.4,"temp":46,"coreFrequency":1600,"computeUtilPct":12,"currentPstate":8,"vramUsedMiB":1536,"vramTotalMiB":16384,"enforcedPowerLimit":155,"ctgpW":150,"dynamicBoostW":5}),
+                "GetIGpuInfoValuesJSON" => json!({"powerDraw":4.3,"temp":43,"coreFrequency":880,"maxCoreFrequency":2100}),
                 "GetCapabilitiesJSON" => {
                     json!(ucc_contracts::GetCapabilitiesResponseDto::from_snapshot(Default::default()))
                 }
@@ -212,7 +213,7 @@ impl Client for Mock {
                 }
                 json!({
                     "gpuState":"active",
-                    "batteries":[{"capacity":76,"status":"Charging"}],
+                    "batteries":[{"capacity":76,"status":"Charging","name":"BAT0","powerWatts":24.2}],
                     "cpuLoad":{"t":1300000,"avg":34,"cores":cores},
                     "processes": if *processes {
                         json!([{"pid":2480,"name":"Blender · DEMO","startTime":168}])
@@ -357,6 +358,9 @@ pub fn export(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     for (name, hub, tab) in [
         ("overview", 0, 0),
+        ("igpu", 0, 0),
+        ("summary-compact", 0, 0),
+        ("manual", 2, 2),
         ("center", 0, 0),
         ("monitor", 0, 1),
         ("unified", 0, 1),
@@ -398,6 +402,13 @@ pub fn export(dir: &Path) -> Result<()> {
     ] {
         s.vm = Vm::new(Preferences::default());
         sample(&mut s.vm, Route(hub, tab));
+        if name == "igpu" {
+            s.vm.command("overview-gpu");
+        }
+        if name == "manual" {
+            s.vm.data
+                .insert("IsWaterCoolerAutoControlEnabled", json!(false));
+        }
         if matches!(name, "overview" | "monitor" | "d3cold") {
             let mut rows = std::collections::VecDeque::new();
             for mut row in s.vm.history.drain(..) {
@@ -440,7 +451,7 @@ pub fn export(dir: &Path) -> Result<()> {
         if name == "d3cold" {
             s.vm.data.insert(
                 "session",
-                json!({"gpuState":"suspended","batteries":[{"capacity":76,"status":"Charging"}]}),
+                json!({"gpuState":"suspended","batteries":[{"capacity":76,"status":"Charging","name":"BAT0","powerWatts":24.2}]}),
             );
             for row in s.vm.history.iter_mut().rev().take(40) {
                 for id in 4..10 {
@@ -496,7 +507,10 @@ pub fn export(dir: &Path) -> Result<()> {
         if name == "search" {
             s.vm.command("search");
         }
-        if matches!(name, "compact" | "narrow" | "fan-compact") {
+        if matches!(
+            name,
+            "compact" | "narrow" | "fan-compact" | "summary-compact"
+        ) {
             s.pixels.resize(860 * 600, Pixel::default());
             s.window.set_size(PhysicalSize::new(860, 600));
         } else if s.pixels.len() != 1200 * 780 {
@@ -646,6 +660,13 @@ fn dirty_strip() -> Result<()> {
     assert!(moved > 200);
     assert_eq!(s.draw(), (0, 0, 0, 0));
 
+    let style = s.ui.global::<ucc_ui::Style>();
+    assert!(style.invoke_coolant_path(0, 0).is_empty());
+    for (level, period) in [(1, 26), (2, 21), (3, 14)] {
+        let start = style.invoke_coolant_path(level, 0);
+        assert_ne!(start, style.invoke_coolant_path(level, 1));
+        assert_eq!(start, style.invoke_coolant_path(level, period));
+    }
     let original = s.ui.get_threads();
     let mut client = Mock::default();
     s.vm.command("activate:turbo")
@@ -678,6 +699,8 @@ fn dirty_strip() -> Result<()> {
     s.ui.on_action(move |cmd| *record.borrow_mut() = cmd.to_string());
     use slint::platform::{PointerEventButton, WindowEvent};
     for (x, y, expected) in [
+        (592., 332., "overview-gpu"),
+        (625., 332., "overview-gpu"),
         (1148., 34., "language"),
         (100., 205., "hub:1"),
         (100., 680., "jump:7:0"),
@@ -697,6 +720,9 @@ fn dirty_strip() -> Result<()> {
     assert_eq!(s.ui.get_hub(), 6);
     assert_eq!(style::THEMES[0], "dark");
     chart_interaction(&mut s, &clicked)?;
+    manual_slider_interaction(&mut s)?;
+    let record = clicked.clone();
+    s.ui.on_action(move |cmd| *record.borrow_mut() = cmd.to_string());
     sample(&mut s.vm, Route(2, 1));
     s.view.update(&s.ui, &s.vm)?;
     s.ui.invoke_top();
@@ -999,5 +1025,37 @@ fn chart_interaction(s: &mut Studio, clicked: &std::cell::RefCell<String>) -> Re
             "{edits:?}"
         );
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn manual_slider_interaction(s: &mut Studio) -> Result<()> {
+    use slint::{
+        platform::{PointerEventButton, WindowEvent},
+        LogicalPosition,
+    };
+    s.vm.data
+        .insert("IsWaterCoolerAutoControlEnabled", json!(false));
+    s.view.update(&s.ui, &s.vm)?;
+    s.draw();
+    let commands = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = commands.clone();
+    s.ui.on_action(move |cmd| record.borrow_mut().push(cmd.to_string()));
+    let button = PointerEventButton::Left;
+    let position = LogicalPosition::new(1030., 444.);
+    s.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    s.ui.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    for x in 1031..1060 {
+        let position = LogicalPosition::new(x as f32, 444.);
+        s.ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+    }
+    assert!(commands.borrow().is_empty());
+    let position = LogicalPosition::new(1110., 444.);
+    s.ui.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert_eq!(&*commands.borrow(), &["water-pct:100"]);
     Ok(())
 }

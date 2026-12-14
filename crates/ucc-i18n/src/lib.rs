@@ -70,7 +70,16 @@ catalog! {
     Refresh: "Refresh", "Обновить";
     Active: "Active profile", "Активный профиль";
     ActiveWord: "Active", "Активен";
-    Monitor: "Monitor", "Монитор";
+    Monitor: "Monitoring", "Мониторинг";
+    ShowIntegrated: "Show iGPU", "Показать iGPU";
+    ShowDiscrete: "Show dGPU", "Показать dGPU";
+    Office: "Office", "Офис";
+    Gaming: "Gaming", "Игры";
+    ProfileLimits: "Profile limits", "Лимиты профиля";
+    ChargeStartShort: "Start", "Начало";
+    ChargeStopShort: "Stop", "Предел";
+    MaxClock: "Max clock", "Макс. частота";
+    NoSensorData: "No sensor data", "Нет показаний";
     Interval: "Update interval", "Интервал";
     RefreshRate: "Refresh", "Обновление";
     Pause: "Pause", "Пауза";

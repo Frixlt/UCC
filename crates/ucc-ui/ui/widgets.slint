@@ -243,9 +243,14 @@ export component RangeSlider inherits Rectangle {
     in property <bool> disabled: false;
     in property <length> bar-width: 126px;
     in property <string> label: "";
+    in property <bool> commit-on-release: false;
+    private property <bool> adjusting: false;
+    private property <int> preview;
+    private property <int> display-value: root.adjusting ? root.preview : root.value;
+    changed disabled => { if root.disabled { root.adjusting = false; } }
     callback changed(int);
 
-    property <float> ratio: clamp((root.value - root.low) / max(1, root.high - root.low), 0, 1);
+    property <float> ratio: clamp((root.display-value - root.low) / max(1, root.high - root.low), 0, 1);
     height: 26px;
     min-width: root.bar-width + 58px;
     background: transparent;
@@ -254,7 +259,7 @@ export component RangeSlider inherits Rectangle {
     accessible-label: root.label;
     accessible-value-minimum: root.low;
     accessible-value-maximum: root.high;
-    accessible-value: root.value;
+    accessible-value: root.display-value;
 
     HorizontalLayout {
         spacing: 10px;
@@ -296,14 +301,23 @@ export component RangeSlider inherits Rectangle {
                 function emit-at() {
                     let frac = clamp(self.mouse-x / max(1px, self.width), 0, 1);
                     let next = clamp(root.low + round(frac * (root.high - root.low)), root.low, root.high);
-                    if next != root.value {
+                    if root.commit-on-release {
+                        root.preview = next;
+                    } else if next != root.value {
                         root.value = next;
                         root.changed(next);
                     }
                 }
                 pointer-event(e) => {
-                    if e.kind == PointerEventKind.down {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        root.adjusting = root.commit-on-release;
                         self.emit-at();
+                    } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.adjusting {
+                        self.emit-at();
+                        root.adjusting = false;
+                        if root.preview != root.value { root.changed(root.preview); }
+                    } else if e.kind == PointerEventKind.cancel {
+                        root.adjusting = false;
                     }
                 }
                 moved => {
@@ -315,7 +329,7 @@ export component RangeSlider inherits Rectangle {
         }
         Text {
             width: 52px;
-            text: root.value + root.suffix;
+            text: root.display-value + root.suffix;
             font-size: 13px;
             font-weight: 600;
             color: root.disabled ? Style.p.mut-fg : Style.p.ink;

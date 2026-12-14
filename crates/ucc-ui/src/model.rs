@@ -274,6 +274,8 @@ pub struct Vm {
     pub cpu_avg_load: Option<i32>,
     pub cpu_load_time: i64,
     pub fan_history: [VecDeque<(i32, f32)>; 3],
+    pub show_igpu: bool,
+    pub igpu_history: VecDeque<f64>,
     pub battery_history: VecDeque<f64>,
     pub selected: usize,
     pub curve_selected: Option<usize>,
@@ -285,6 +287,8 @@ pub struct Vm {
     pub metric: usize,
     pub horizon: i64,
     pub pending: bool,
+    pub queued_water_speed: Option<i32>,
+    pub pending_water_speed: Option<i32>,
     pub color_wheel_open: bool,
     pub picker_hue: f32,
     pub curve_drag: Option<FanProfile>,
@@ -343,6 +347,8 @@ impl Vm {
             cpu_avg_load: None,
             cpu_load_time: 0,
             fan_history: Default::default(),
+            show_igpu: false,
+            igpu_history: VecDeque::new(),
             battery_history: VecDeque::new(),
             selected: 0,
             curve_selected: None,
@@ -354,6 +360,8 @@ impl Vm {
             metric: 0,
             horizon: 5,
             pending: false,
+            queued_water_speed: None,
+            pending_water_speed: None,
             color_wheel_open: false,
             picker_hue: 168.0,
             curve_drag: None,
@@ -521,6 +529,7 @@ impl Vm {
             self.previous_route = self.route;
         }
         if self.route != r {
+            self.queued_water_speed = None;
             self.curve_drag = None;
             self.curve_selected = None;
             if !matches!(r, Route(2, 0 | 2)) {
@@ -670,8 +679,10 @@ impl Vm {
     pub fn apply(&mut self, mut u: Update) -> bool {
         let mut chart_changed = false;
         self.pending = false;
+        self.pending_water_speed = None;
         self.online = u.connected;
         if !self.online {
+            self.queued_water_speed = None;
             self.curve_prompt = None;
         }
         let prev_power = self.power;
@@ -703,6 +714,7 @@ impl Vm {
             self.cpu_avg_load = None;
             self.cpu_load_time = 0;
             self.battery_history.clear();
+            self.igpu_history.clear();
         }
         if let Some(load) = u.data.get("session").and_then(|s| s.get("cpuLoad")) {
             let avg = load["avg"].as_i64().map(|v| v.clamp(0, 100) as i32);
@@ -738,6 +750,19 @@ impl Vm {
             }
         }
         if self.route == Route(0, 0) {
+            if let Some(temp) = u
+                .data
+                .get("GetIGpuInfoValuesJSON")
+                .and_then(|gpu| gpu["temp"].as_f64())
+                .filter(|x| *x >= 0.)
+            {
+                self.igpu_history.push_back(temp);
+                if self.igpu_history.len() > 40 {
+                    self.igpu_history.pop_front();
+                }
+            } else {
+                self.igpu_history.clear();
+            }
             if let Some(cap) = u
                 .data
                 .get("session")

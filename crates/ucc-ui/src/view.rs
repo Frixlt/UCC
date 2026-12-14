@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+pub(crate) mod metrics;
 use crate::{
     about_docs, color_wheel, device_policy,
     ipc::{sleeping, Route},
@@ -14,8 +15,8 @@ use ucc_ui::{
     AboutDocBlock, AboutDocItem, AboutPackageRow, BannerItem, ChartCardData, ChartSample, Choice,
     ColorSwatchItem, CoolPresetTileData, CoreClusterData, CoreSingleData, CurveKnot,
     DevicePolicyRow, DiagPair, FanMeterData, HomeModuleData, LangOptionData, LeaseRowData,
-    MetricFilterItem, MetricTileData, PolicyTripleRow, ProcessRowData, ProfileListItem, SearchHit,
-    Shell, SleepBand, Style, ThreadTileData, TimeSeriesItem, TipRow,
+    MetricFilterItem, PolicyTripleRow, ProcessRowData, ProfileListItem, SearchHit, Shell,
+    SleepBand, Style, ThreadTileData, TimeSeriesItem, TipRow,
 };
 
 fn list<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
@@ -719,6 +720,39 @@ fn first_str<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
         .unwrap_or("")
 }
 
+// Sample the surface inside Icons.drop. Its sides are quadratic curves and
+// the bottom is a semicircle. The pump step sets both height and period.
+fn coolant_path(level: i32, tick: i32) -> SharedString {
+    use std::{fmt::Write, sync::OnceLock};
+    static FRAMES: OnceLock<[Vec<SharedString>; 3]> = OnceLock::new();
+    let frames = FRAMES.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let period = [26, 21, 14][i];
+            (0..period)
+                .map(|frame| {
+                    let mut path = String::new();
+                    for n in 0..=28 {
+                        let x = 5. + n as f32 * 0.5;
+                        let t = 1. - (1. - (x - 12.).abs() / 7.).sqrt();
+                        let top = 2. + 18. * t - 5. * t * t;
+                        let bottom = 15. + (49. - (x - 12.).powi(2)).sqrt();
+                        let phase =
+                            std::f32::consts::TAU * (x / 16. + frame as f32 / period as f32);
+                        let y = (15. - i as f32 * 2. + 1.6 * phase.sin()).clamp(top, bottom);
+                        let _ = write!(path, "{}{x:.1} {y:.2}", if n == 0 { 'M' } else { 'L' });
+                    }
+                    path.push_str("A7 7 0 0 1 5 15Z");
+                    path.into()
+                })
+                .collect()
+        })
+    });
+    let Some(sequence) = frames.get(level.wrapping_sub(1) as usize) else {
+        return Default::default();
+    };
+    sequence[tick.rem_euclid(sequence.len() as i32) as usize].clone()
+}
+
 fn fan_icon_path(angle_deg: i32) -> SharedString {
     use std::fmt::Write;
     use std::sync::OnceLock;
@@ -814,6 +848,7 @@ impl View {
             style.on_clock_at(|ms| fmt_hms(i64::from(ms)).into());
             style.on_tip_rows(tip_rows);
             style.on_fan_path(fan_icon_path);
+            style.on_coolant_path(coolant_path);
         }
         style.set_p(pal);
 
@@ -834,6 +869,13 @@ impl View {
         ui.set_tab(tab as i32);
         ui.set_has_unread(v.has_unread || !v.online);
         ui.set_anim_active(p.animate(v.power, true));
+        ui.set_wc_connected(v.get("GetWaterCoolerConnected") == true);
+        let pump = v
+            .get("GetWaterCoolerPumpLevel")
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .and_then(|n| ucc_core::SafePumpVoltage::from_discrete_code(n).ok());
+        ui.set_wc_manual_level(pump.map_or(0, |p| i32::from(p.speed_level())));
         ui.set_theme_idx(eff_theme);
         ui.set_theme_auto(p.theme_auto);
 
@@ -1126,7 +1168,7 @@ pub(crate) fn update_pending(ui: &Shell, v: &Vm) {
 fn update_overview(ui: &Shell, v: &Vm) {
     let t = |m| v.t(m);
     let active = v.get("GetActiveProfileJSON");
-    let pl1 = active["odmPowerLimits"][0]
+    let pl1 = metrics::profile_limits(active)[0]
         .as_u64()
         .map(|w| format!("PL1 · {w} W"))
         .unwrap_or_else(|| string(&active["cpu"]["governor"]));
@@ -1199,87 +1241,11 @@ fn update_overview(ui: &Shell, v: &Vm) {
         points
     };
 
-    let cpu_temp = latest("0");
-    let cpu_freq = v
-        .get("GetCpuFrequencyMHz")
-        .as_f64()
-        .map(|f| format!("{:.1} GHz", f / 1000.0))
-        .unwrap_or_else(|| "—".into());
-    let cpu_watts = scaled_unit(&v.get("GetCpuPowerValuesJSON")["powerDraw"], " W");
-    let (cpu_fill, cpu_line) = spark_paths(&series_vals("0"), 100.0);
-
     let cold = sleeping(&v.data);
-    let gpu = v.get("GetDGpuInfoValuesJSON");
-    let gpu_freq = gpu["coreFrequency"]
-        .as_f64()
-        .map(|f| format!("{f:.0} MHz"))
-        .unwrap_or_else(|| "—".into());
-    let gpu_watts = scaled_unit(&gpu["powerDraw"], " W");
-    let (gpu_fill, gpu_line) = if cold {
-        (String::new(), String::new())
-    } else {
-        spark_paths(&series_vals("4"), 100.0)
-    };
-
-    let bat = &v.get("session")["batteries"][0];
-    let bat_status = localize_battery_status(v, bat["status"].as_str().unwrap_or(""));
-    let cap_limit = v
-        .get("GetChargeEndThreshold")
-        .as_u64()
-        .map(|l| format!(" · {} {l}%", t(LimitWord)))
-        .unwrap_or_default();
-    let bat_pts: Vec<f64> = v.battery_history.iter().copied().collect();
-    let (bat_fill, bat_line) = spark_paths(&bat_pts, 100.0);
-
     let metrics_vec = vec![
-        MetricTileData {
-            kind: 0,
-            title: "CPU".into(),
-            value: scaled_num(cpu_temp).into(),
-            unit: "°C".into(),
-            footer: format!("{cpu_freq}  ·  {cpu_watts}").into(),
-            health: Default::default(),
-            spark_fill: cpu_fill.into(),
-            spark_line: cpu_line.into(),
-            sleeping: false,
-            accent: true,
-        },
-        MetricTileData {
-            kind: 1,
-            title: "dGPU".into(),
-            value: if cold {
-                "—".into()
-            } else {
-                scaled_num(&gpu["temp"]).into()
-            },
-            unit: if cold {
-                Default::default()
-            } else {
-                "°C".into()
-            },
-            footer: if cold {
-                format!("D3cold · {}", t(Asleep)).into()
-            } else {
-                format!("{gpu_freq}  ·  {gpu_watts}").into()
-            },
-            health: Default::default(),
-            spark_fill: gpu_fill.into(),
-            spark_line: gpu_line.into(),
-            sleeping: cold,
-            accent: false,
-        },
-        MetricTileData {
-            kind: 2,
-            title: t(Battery).into(),
-            value: scaled_num(&bat["capacity"]).into(),
-            unit: "%".into(),
-            footer: format!("{bat_status}{cap_limit}").into(),
-            health: Default::default(),
-            spark_fill: bat_fill.into(),
-            spark_line: bat_line.into(),
-            sleeping: false,
-            accent: false,
-        },
+        metrics::cpu(v, latest("0"), &series_vals("0")),
+        metrics::gpu(v, &series_vals("4")),
+        metrics::battery(v),
     ];
     set_model(ui.get_metrics(), |m| ui.set_metrics(m), metrics_vec);
 
@@ -1324,11 +1290,14 @@ fn update_overview(ui: &Shell, v: &Vm) {
             ],
         );
         let wc_str = if v.get("GetWaterCoolerConnected") == true {
-            format!(
-                "{} · {}%",
-                t(Connected),
-                v.get("GetWaterCoolerFanSpeed").as_i64().unwrap_or(0)
-            )
+            let speed = scaled_unit(v.get("GetWaterCoolerFanSpeed"), "%");
+            let voltage = match ui.get_wc_manual_level() {
+                1 => " · 7 V",
+                2 => " · 8 V",
+                3 => " · 11 V",
+                _ => "",
+            };
+            format!("{} · {speed}{voltage}", t(Connected))
         } else {
             t(Offline).to_string()
         };
@@ -2238,25 +2207,21 @@ fn update_cooling(ui: &Shell, v: &Vm) {
 
     // BLE Status & Controls
     let wc_sup = v.get("GetWaterCoolerSupported") == true;
-    let wc_conn = v.get("GetWaterCoolerConnected") == true;
     let wc_en = v.get("IsWaterCoolerEnabled") == true;
     let wc_auto = v.get("IsWaterCoolerAutoControlEnabled") == true;
-    let manual_lvl = v
-        .get("GetWaterCoolerPumpLevel")
-        .as_i64()
-        .and_then(|n| i32::try_from(n).ok())
-        .and_then(|n| ucc_core::SafePumpVoltage::from_discrete_code(n).ok())
-        .map_or(0, |x| x.speed_level() as usize);
+    let manual_lvl = ui.get_wc_manual_level() as usize;
     ui.set_wc_supported(wc_sup);
-    ui.set_wc_connected(wc_conn);
     ui.set_wc_enabled(wc_en);
     ui.set_wc_auto(wc_auto);
-    ui.set_wc_manual_level(manual_lvl as i32);
     ui.set_wc_fan_val(
-        v.get("GetWaterCoolerFanSpeed")
-            .as_i64()
-            .unwrap_or(50)
-            .clamp(0, 100) as i32,
+        v.queued_water_speed
+            .or(v.pending_water_speed)
+            .unwrap_or_else(|| {
+                v.get("GetWaterCoolerFanSpeed")
+                    .as_i64()
+                    .unwrap_or(50)
+                    .clamp(0, 100) as i32
+            }),
     );
 
     let levels = [t(Off), "7 V", "8 V", "11 V"];
@@ -3019,7 +2984,7 @@ fn update_diagnostics(ui: &Shell, v: &Vm) {
     let health = v.get("GetDriverHealthJSON");
     let diag = v.get("GetDiagnosticsJSON");
     let active = v.get("GetActiveProfileJSON");
-    let limits: Vec<String> = array(&active["odmPowerLimits"])
+    let limits: Vec<String> = array(metrics::profile_limits(active))
         .iter()
         .filter_map(|n| n.as_u64().map(|w| w.to_string()))
         .collect();

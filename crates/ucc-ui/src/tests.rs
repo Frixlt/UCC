@@ -1518,6 +1518,13 @@ fn mux_same_boot_mode_does_not_prompt_or_confirm() {
 fn renderer_change_and_dgpu_battery_trigger_restart_prompt() {
     let mut v = vm(6, 0);
     v.has_igpu = true;
+    if !cfg!(feature = "gpu-femtovg") {
+        v.active_renderer = "CPU";
+        v.command("renderer:2");
+        assert_eq!(v.desired_renderer(), "CPU");
+        assert_eq!(v.pending_renderer_restart(), None);
+        return;
+    }
     v.active_renderer = "iGPU";
     v.pref.renderer_mode = 1;
     v.pref.renderer_battery_eco = true;
@@ -1565,4 +1572,80 @@ fn renderer_change_and_dgpu_battery_trigger_restart_prompt() {
     });
     assert_eq!(v.power, PowerSource::Ac);
     assert_eq!(v.pending_renderer_restart(), None);
+}
+
+#[test]
+fn manual_cooler_coalesces_releases_while_busy_and_rechecks_mode() {
+    let mut v = vm(2, 2);
+    assert!(v.command("water-pct:75").is_none());
+    v.data
+        .insert("IsWaterCoolerAutoControlEnabled", json!(false));
+    assert!(v.command("water-pct:45").is_none());
+    v.pending = true;
+    for speed in [50, 70, 80] {
+        assert!(v.command(&format!("water-pct:{speed}")).is_none());
+        assert!(v.message.is_none());
+    }
+    let mut update = Update {
+        connected: true,
+        ..Default::default()
+    };
+    update.data.insert("GetWaterCoolerFanSpeed", json!(60));
+    v.apply(update);
+    assert!(matches!(
+        v.take_water_request(),
+        Some(Call::Int("SetWaterCoolerFanSpeed", "speed", 80))
+    ));
+    assert!(v.take_water_request().is_none());
+    v.pending = true;
+    assert!(v.command("water-pct:55").is_none());
+    sample(&mut v, Route(2, 2));
+    assert!(v.take_water_request().is_none());
+    assert!(v.queued_water_speed.is_none());
+}
+
+#[test]
+fn summary_gpu_is_local_and_keeps_sleep_and_sensor_data_separate() -> Result<()> {
+    use slint::Model;
+    let mut v = vm(0, 0);
+    let gpu = view::metrics::gpu(&v, &[]);
+    assert_eq!(gpu.stats.row_data(0).ok_or("cTGP")?.value, "150 W");
+    assert_eq!(gpu.stats.row_data(1).ok_or("Boost")?.value, "5 W");
+    v.data.insert("session", json!({"gpuState":"suspended"}));
+    let cold = view::metrics::gpu(&v, &[]);
+    assert!(cold.sleeping && cold.stats.row_count() == 0);
+    assert!(v.command("overview-gpu").is_none());
+    v.data.insert(
+        "GetIGpuInfoValuesJSON",
+        json!({"temp":-1,"coreFrequency":880,"powerDraw":4.3}),
+    );
+    let igpu = view::metrics::gpu(&v, &[71., 72.]);
+    assert_eq!(igpu.title, "iGPU");
+    assert_eq!(igpu.unit, "GHz");
+    assert!(igpu.spark_line.is_empty() && !igpu.sleeping);
+    assert_eq!(igpu.stats.row_count(), 0);
+    assert!(v.command("overview-gpu").is_none());
+    assert!(view::metrics::gpu(&v, &[]).sleeping);
+    Ok(())
+}
+
+#[test]
+fn summary_separates_live_limits_from_profile_fallback() -> Result<()> {
+    use slint::Model;
+    let mut v = vm(0, 0);
+    v.data.insert(
+        "GetActiveProfileJSON",
+        json!({"odmPowerLimits":{"tdpValues":[40,60,120]}}),
+    );
+    v.data
+        .insert("GetCpuPowerValuesJSON", json!({"pl1W":45,"pl4W":-1}));
+    let cpu = view::metrics::cpu(&v, &Value::Null, &[]);
+    assert_eq!(cpu.stats.row_data(0).ok_or("PL1")?.value, "45 W");
+    assert_eq!(cpu.stats.row_data(1).ok_or("PL2")?.value, "—");
+    assert_eq!(cpu.stats.row_data(2).ok_or("PL4")?.value, "—");
+    v.data.remove("GetCpuPowerValuesJSON");
+    let cpu = view::metrics::cpu(&v, &Value::Null, &[]);
+    assert_eq!(cpu.stats.row_data(2).ok_or("PL4")?.value, "120 W");
+    assert!(cpu.health.contains(v.t(ucc_i18n::Message::ProfileLimits)));
+    Ok(())
 }

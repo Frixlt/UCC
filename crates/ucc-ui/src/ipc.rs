@@ -229,6 +229,9 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
         match w.route.0 {
             0 => gets.extend([
                 "GetSystemInfoJSON",
+                "GetChargeStartThreshold",
+                "GetChargeEndThreshold",
+                "GetChargeEndAvailableThresholds",
                 "GetProfilesJSON",
                 "GetCpuTopologyJSON",
                 "GetFanProfileNames",
@@ -317,6 +320,8 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
         if w.route == Route(0, 0) {
             calls.extend([
                 Read("GetFanDataCPU"),
+                Read("GetIGpuInfoValuesJSON"),
+                Read("GetWaterCoolerPumpLevel"),
                 Read("GetWaterCoolerConnected"),
                 Read("GetWaterCoolerFanSpeed"),
             ]);

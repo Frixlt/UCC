@@ -68,7 +68,16 @@ export struct PendingChangeItem {
     discard-cmd: string,
 }
 
+export struct MetricStat {
+    label: string,
+    value: string,
+}
+
 export struct MetricTileData {
+    model-name: string,
+    switch-label: string,
+    badge: string,
+    stats: [MetricStat],
     kind: int,
     title: string,
     value: string,
@@ -78,7 +87,6 @@ export struct MetricTileData {
     spark-fill: string,
     spark-line: string,
     sleeping: bool,
-    accent: bool,
 }
 
 export struct FanMeterData {
@@ -527,6 +535,7 @@ export global Style {
     pure callback clock-at(int) -> string;
     pure callback tip-rows([TimeSeriesItem], int, string) -> [TipRow];
     pure callback fan-path(int) -> string;
+    pure callback coolant-path(int, int) -> string;
     public pure function series-color(kind: int) -> color {
         return kind == 0 ? p.accent : kind == 1 ? p.gpu : kind == 2 ? p.warn
             : kind == 3 ? p.ok : kind == 4 ? p.info : kind == 5 ? p.light-w
@@ -615,5 +624,24 @@ export component Icon inherits Rectangle {
         stroke-width: root.filled ? 0px : root.stroke-w;
         stroke-line-cap: round;
         stroke-line-join: round;
+    }
+}
+
+export component CoolantIcon inherits Rectangle {
+    in property <int> level;
+    in property <int> tick;
+    width: 22px;
+    height: 22px;
+    if root.level > 0: Icon {
+        d: Style.coolant-path(root.level, root.tick);
+        size: 22px;
+        tint: Style.p.accent.with-alpha(0.78);
+        filled: true;
+    }
+    Icon {
+        d: Icons.drop;
+        size: 22px;
+        tint: Style.p.accent;
+        stroke-w: 1.7px;
     }
 }

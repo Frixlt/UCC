@@ -1185,6 +1185,7 @@ export component Shell inherits Window {
                             overview-chart: root.overview-chart;
                             fan-meters: root.fan-meters;
                             wc-status: root.wc-status;
+                            pump-level: root.wc-connected ? root.wc-manual-level : 0;
                             leases: root.leases;
                             home-editing: root.home-editing;
                             home-modules: root.home-modules;
