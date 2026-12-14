@@ -805,7 +805,7 @@ export component Shell inherits Window {
                         connection: root.connection;
                         active-profile: root.active-profile-short;
                         about-active: root.hub == 7 && root.tab == 1;
-                        about-label: root.t.hubs[7];
+                        about-label: root.t.about-ucc;
                         about-clicked => { root.action("about"); }
                         info-hovered(on, ax, ay) => {
                             if root.rail && on { root.tip-text = root.t.about-ucc; root.tip-anchor-x = ax; root.tip-anchor-y = ay; root.tip-below = false; }

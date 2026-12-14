@@ -339,6 +339,7 @@ export component ProfilesPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.auto-wc; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
                         ToggleSwitch {
+                            label: root.t.auto-wc;
                             checked: root.auto-wc;
                             disabled: root.edit-builtin || !root.online;
                             on-text: root.t.on;
@@ -363,6 +364,7 @@ export component ProfilesPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.set-kb-on-activate; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
                         ToggleSwitch {
+                            label: root.t.set-kb-on-activate;
                             checked: root.kb-brightness-on;
                             disabled: root.edit-builtin || root.kb-brightness-max == 0;
                             on-text: root.t.on;

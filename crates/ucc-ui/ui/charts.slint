@@ -786,8 +786,8 @@ export component CurveEditorCard inherits Card {
                 items: root.pump-choices;
                 selected(id) => { root.action(id); }
             }
-            ActionButton { text: "↶"; compact: true; disabled: !root.can-undo || root.readonly; clicked => { root.action("curve-undo"); } }
-            ActionButton { text: "↷"; compact: true; disabled: !root.can-redo || root.readonly; clicked => { root.action("curve-redo"); } }
+            ActionButton { text: "↶"; a11y-label: root.undo-label; compact: true; disabled: !root.can-undo || root.readonly; clicked => { root.action("curve-undo"); } }
+            ActionButton { text: "↷"; a11y-label: root.redo-label; compact: true; disabled: !root.can-redo || root.readonly; clicked => { root.action("curve-redo"); } }
         }
         if root.hint-text != "": Text {
             text: root.hint-text;

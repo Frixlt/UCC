@@ -223,6 +223,7 @@ export component PowerPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.power-policy-enabled; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; }
                         ToggleSwitch {
+                            label: root.t.power-policy-enabled;
                             checked: root.policy-enabled;
                             disabled: !root.online;
                             on-text: root.t.on;
@@ -234,6 +235,7 @@ export component PowerPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.wake-lid-kb; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; }
                         ToggleSwitch {
+                            label: root.t.wake-lid-kb;
                             checked: root.wake-only-lid-kb;
                             disabled: !root.online;
                             on-text: root.t.on;

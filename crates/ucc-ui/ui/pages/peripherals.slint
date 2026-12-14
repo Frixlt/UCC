@@ -214,6 +214,10 @@ export component PeripheralsPage inherits VerticalLayout {
                             background: root.current-color;
                             border-width: preview-area.has-hover ? 2px : 1px;
                             border-color: preview-area.has-hover ? Style.p.accent : Style.p.strong;
+                            accessible-role: button;
+                            accessible-label: root.t.color-wheel-title;
+                            accessible-enabled: root.online;
+                            accessible-action-default => { if root.online { color-popup.show(); } }
 
                             color-popup := PopupWindow {
                                 x: 0px;

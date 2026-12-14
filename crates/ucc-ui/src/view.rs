@@ -1395,10 +1395,21 @@ fn update_overview(ui: &Shell, v: &Vm) {
         set_model(ui.get_home_modules(), |m| ui.set_home_modules(m), mods);
 
         let cur_end = v.get("GetChargeEndThreshold").as_u64();
-        let avail_ends: Vec<Choice> = array(v.get("GetChargeEndAvailableThresholds"))
+        let raw_ends: Vec<u64> = array(v.get("GetChargeEndAvailableThresholds"))
             .iter()
             .filter_map(|n| n.as_u64())
             .filter(|&n| n >= 70)
+            .collect();
+        let display_ends: Vec<u64> = if raw_ends.len() > 6 {
+            [70, 80, 90, 100]
+                .into_iter()
+                .filter(|p| raw_ends.contains(p))
+                .collect()
+        } else {
+            raw_ends
+        };
+        let avail_ends: Vec<Choice> = display_ends
+            .into_iter()
             .map(|n| {
                 choice(
                     format!("{n}%"),
@@ -1526,13 +1537,12 @@ fn update_overview(ui: &Shell, v: &Vm) {
             let Some(i) = core["id"].as_u64().and_then(|i| usize::try_from(i).ok()) else {
                 continue;
             };
+            all_ids.insert(i);
             match core["type"].as_str() {
                 Some("P") => {
-                    all_ids.insert(i);
                     p_ids.insert(i);
                 }
                 Some("E") => {
-                    all_ids.insert(i);
                     e_ids.insert(i);
                 }
                 _ => {}
@@ -1648,11 +1658,7 @@ fn update_overview(ui: &Shell, v: &Vm) {
             let Some(i) = core["id"].as_u64().and_then(|i| usize::try_from(i).ok()) else {
                 continue;
             };
-            let is_p = match core["type"].as_str() {
-                Some("P") => true,
-                Some("E") => false,
-                _ => continue,
-            };
+            let is_p = core["type"].as_str() != Some("E");
             let selected = v.monitor_mode == 2 && v.selected_threads.contains(&i);
             let tile = ThreadTileData {
                 id: i as i32,

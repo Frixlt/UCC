@@ -183,6 +183,7 @@ export component SettingsPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.motion-battery-save; font-size: 13px; color: Style.p.sub; vertical-alignment: center; horizontal-stretch: 1; }
                         ToggleSwitch {
+                            label: root.t.motion-battery-save;
                             checked: root.motion-battery-save;
                             on-text: root.t.on;
                             off-text: root.t.off;
@@ -311,6 +312,7 @@ export component SettingsPage inherits VerticalLayout {
                         HorizontalLayout {
                             Text { text: root.t.link-to-window; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
                             ToggleSwitch {
+                                label: root.t.link-to-window;
                                 checked: root.linked-side;
                                 on-text: root.t.on;
                                 off-text: root.t.off;
@@ -391,6 +393,7 @@ export component SettingsPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.link-to-window; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
                         ToggleSwitch {
+                            label: root.t.link-to-window;
                             checked: root.linked-side;
                             on-text: root.t.on;
                             off-text: root.t.off;
@@ -468,6 +471,7 @@ export component SettingsPage inherits VerticalLayout {
                 HorizontalLayout {
                     Text { text: root.t.render-battery-eco; font-size: 13px; color: Style.p.sub; vertical-alignment: center; horizontal-stretch: 1; }
                     ToggleSwitch {
+                        label: root.t.render-battery-eco;
                         checked: root.renderer-battery-eco;
                         on-text: root.t.on;
                         off-text: root.t.off;

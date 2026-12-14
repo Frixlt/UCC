@@ -257,6 +257,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                 ActionButton { text: "↑"; compact: true; disabled: idx == 0; clicked => { root.action("home-move:" + idx + ":up"); } }
                 ActionButton { text: "↓"; compact: true; disabled: idx + 1 >= root.home-modules.length; clicked => { root.action("home-move:" + idx + ":down"); } }
                 ToggleSwitch {
+                    label: m.title;
                     checked: m.visible;
                     on-text: root.t.on;
                     off-text: root.t.off;
@@ -435,6 +436,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                 Text { text: root.t.fan-boost; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                 Text { text: root.fan-boost-on ? root.t.on + " · 100%" : root.t.auto-word; font-size: 13px; color: Style.p.sub; vertical-alignment: center; }
                 ToggleSwitch {
+                    label: root.t.fan-boost;
                     checked: root.fan-boost-on;
                     on-text: root.t.on;
                     off-text: root.t.off;
@@ -454,6 +456,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                 Text { text: root.t.lighting-word; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                 Text { text: root.rgb-summary; font-size: 13px; color: Style.p.sub; vertical-alignment: center; }
                 ToggleSwitch {
+                    label: root.t.lighting-word;
                     checked: root.rgb-on;
                     on-text: root.t.on;
                     off-text: root.t.off;
