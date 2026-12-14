@@ -1955,11 +1955,9 @@ fn rc018_transient_retry_preserves_active_state_for_black_writes_and_lid_logo_of
         "lid logo off retry must not cut EC rail while front lightbar is active"
     );
 
-    // 3. Re-light front lightbar, then inject a transient failure on attempt 1 of
-    //    write_lightbar_color(RgbColor::BLACK). Retry must still emit 0x08 apply packets.
-    transport
-        .write_lightbar_color(RgbColor::new(255, 64, 0))
-        .expect("front lightbar re-lit");
+    // 3. WITHOUT re-lighting the front lightbar, inject a transient failure on attempt 1 of
+    //    write_lightbar_color(RgbColor::BLACK). Because step 2 preserved lightbar_7000_active_zones
+    //    across its same-device transient retry, step 3 must still emit 0x08 apply packets.
     inner.clear_reports();
     hid.fail_next_send.store(true, Ordering::Release);
     transport

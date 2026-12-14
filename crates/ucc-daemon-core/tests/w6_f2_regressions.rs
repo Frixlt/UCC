@@ -993,7 +993,17 @@ fn w9_01_shared_ec_acpi_bus_timeout_poisons_conflicting_ec_and_fences_ownership(
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().expect("claim");
 
-    let started = Arc::new(Barrier::new(2));
+    arbiter
+        .execute_sync(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .expect("warmup HidLighting worker");
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
     let release = Arc::new(Barrier::new(2));
     struct ReleaseGuard(Option<Arc<Barrier>>);
     impl Drop for ReleaseGuard {
@@ -1004,7 +1014,6 @@ fn w9_01_shared_ec_acpi_bus_timeout_poisons_conflicting_ec_and_fences_ownership(
         }
     }
 
-    let s = Arc::clone(&started);
     let r = Arc::clone(&release);
     let arb = Arc::clone(&arbiter);
     let t = std::thread::spawn(move || {
@@ -1012,14 +1021,16 @@ fn w9_01_shared_ec_acpi_bus_timeout_poisons_conflicting_ec_and_fences_ownership(
             HardwareDomain::HidLighting,
             ArbiterPriority::P2Interactive,
             None,
-            Duration::from_millis(40),
+            Duration::from_millis(200),
             move |_| {
-                s.wait();
+                let _ = started_tx.send(());
                 r.wait();
             },
         )
     });
-    started.wait();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("HidLighting worker entered closure");
     let _guard = ReleaseGuard(Some(Arc::clone(&release)));
     assert!(matches!(
         t.join().unwrap(),

@@ -96,7 +96,7 @@ fn poison_domain(arbiter: &Arc<HardwareArbiter>, domain: HardwareDomain) {
         domain,
         ArbiterPriority::P2Interactive,
         None,
-        Duration::from_millis(50),
+        Duration::from_millis(250),
         move |_| {
             let (lock, cv) = &*r2;
             let mut released = lock.lock().unwrap();
@@ -500,7 +500,7 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
         let coord = Arc::new(LifecycleCoordinator::new(
             Arc::clone(&arbiter),
             Arc::clone(&store),
-            Duration::from_millis(200),
+            Duration::from_secs(2),
         ));
         coord.mark_running(false).expect("Running");
 

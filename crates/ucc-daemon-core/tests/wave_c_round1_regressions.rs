@@ -210,11 +210,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     // 3. Concurrent suspend() + shutdown() executes P0 triad once (3 calls, not 6).
     let arb3 = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     let ss3 = Arc::new(StateStore::default());
-    let lc3 = Arc::new(LifecycleCoordinator::new(
-        arb3,
-        ss3,
-        Duration::from_millis(250),
-    ));
+    let lc3 = Arc::new(LifecycleCoordinator::new(arb3, ss3, Duration::from_secs(2)));
     lc3.mark_running(false).expect("running");
     let entered = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));

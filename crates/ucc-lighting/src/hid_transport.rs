@@ -1036,18 +1036,30 @@ impl UniwillHidTransport {
                     return retry_res;
                 }
                 let transient = is_transient_io_error(&first_err);
-                state.invalidate();
                 if !was_cached && !transient {
+                    state.invalidate();
                     return Err(first_err);
                 }
                 if transient {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                let (fresh_opt, new_epoch) = self.find_device(S::PRODUCT_IDS)?;
+                let (fresh_opt, new_epoch) = match self.find_device(S::PRODUCT_IDS) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state.invalidate();
+                        return Err(e);
+                    }
+                };
                 let Some(fresh) = fresh_opt else {
                     state.invalidate();
                     return Err(first_err);
                 };
+                let same_dev = fresh.path == dev.path
+                    && fresh.vendor_id == dev.vendor_id
+                    && fresh.product_id == dev.product_id;
+                if !transient || !same_dev {
+                    state.invalidate();
+                }
                 let fresh = Arc::new(fresh);
                 state.set_cached_dev(Some(Arc::clone(&fresh)), new_epoch, self);
                 let retry_res = op(state, &fresh);
@@ -1323,7 +1335,8 @@ impl UniwillHidTransport {
                     {
                         if turned_on_ec
                             && !state.lid_logo_active
-                            && state.cached_brightness.unwrap_or(0) == 0
+                            && (state.lightbar_7000_active_zones | saved_7000_active_zones) == 0
+                            && state.cached_brightness.or(saved_brightness).unwrap_or(0) == 0
                         {
                             let _ = self.set_lightbar_ec_power_locked(state, false);
                         }

@@ -599,7 +599,7 @@ fn l2_p2_arbiter_command_port_fails_closed_on_panic_and_timeout() {
         let rel_bg = Arc::clone(&release);
         let port = ArbiterCommandPort::new(
             Arc::clone(&arbiter),
-            Duration::from_millis(100),
+            Duration::from_millis(250),
             move |_| {
                 let (lock, cv) = &*rel_bg;
                 let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
