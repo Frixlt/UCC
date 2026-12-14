@@ -19,6 +19,7 @@ Clean-room спецификация аппаратных регистров, б�
 | [`EC_03_BATTERY_SWITCHES_MUX_WMI.md`](./EC_03_BATTERY_SWITCHES_MUX_WMI.md) | Пороги заряда (`0x07B9`/`0x07D0`), режимы защиты (`0x07A6`), Charge Hold, Type-C (`0x07CC`), телеметрия батареи/БП, переключатели (`Fn Lock 0x074E` vs `0x07A4`, `Win Lock`, USB Sleep, AC Auto Boot, Touchpad, Local Dimming), Display MUX (`MXDS`/`MXDM`) и полная таблица WMI-кодов. |
 | [`EC_04_LIGHTING_AND_HID.md`](./EC_04_LIGHTING_AND_HID.md) | Полоса (`0x0748..0x074B`, `0x0767`/`0x0768`), логотип крышки (`0x0769..0x076B`, `0x07AB`, `0x078C`, `0x07C5 BIT(5)`), клавиатура ITE HID (`048D:600B`/`CE00`/`7000`/`7001`), `0x073C`/`0x0766`, `0x0741 BIT(3)` Reactive, и аудит `crates/ucc-lighting/`. |
 | [`EC_05_CHASSIS_MATRIX_AND_AUDIT.md`](./EC_05_CHASSIS_MATRIX_AND_AUDIT.md) | Идентификация платформ (`0x0740` direct vs `<< 1`, `0x074C`, `0x07CA`, `0x0456`, `0x07D2`/`0x07D3`, `0x0782`, `0x078E`, `0x049F`), разграничение Intel `X6AR55xY` vs AMD `X6FR5xxY`, полный аудит `kernel/uwcc-rs/src/validation.rs` и приоритизированный список фиксов `UCC-Revorked`. |
+| [`yaoshi-16-ultra/README.md`](./yaoshi-16-ultra/README.md) | Сводная clean-room спецификация под `MECHREVO YAOSHI 16 Ultra` (`X6AR55xY`): Display MUX (`PS8461E`/`AMW0`/`OemMagicVariable` 180 B), 80 WMI-кодов, `WKDColor`, 40–420W БП и автономные HTML-симуляторы подсветки ([`yaoshi-16-ultra/previews/index.html`](./yaoshi-16-ultra/previews/index.html)). |
 
 ## Ключевые пункты дорожной карты по итогам аудита
 
