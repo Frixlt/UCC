@@ -29,26 +29,108 @@ pub mod wmi_code {
     pub const OSD_CAPSLOCK: u32 = 0x0001;
     /// EC OSD status: NumLock state changed (`0x0002`, status-only, no uinput key).
     pub const OSD_NUMLOCK: u32 = 0x0002;
+    /// EC OSD status: ScrollLock state changed (`0x0003`, `OSD_SROLLOCK`, status-only).
+    pub const OSD_SCROLLLOCK: u32 = 0x0003;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_TOUCHPAD_ON` (`0x0004`).
     pub const TOUCHPAD_TOGGLE_ON: u32 = 0x0004;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_TOUCHPAD_OFF` (`0x0005`).
     pub const TOUCHPAD_TOGGLE_OFF: u32 = 0x0005;
     /// Backwards-compatible alias for `UNIWILL_OSD_TOUCHPAD_OFF` (`0x0005`).
     pub const TOUCHPAD_TOGGLE: u32 = TOUCHPAD_TOGGLE_OFF;
+    /// EC OSD status: Silent mode enabled (`0x0006`).
+    pub const OSD_SILENT_ON: u32 = 0x0006;
+    /// EC OSD status: Silent mode disabled (`0x0007`).
+    pub const OSD_SILENT_OFF: u32 = 0x0007;
+    /// EC OSD status: WLAN enabled (`0x0008`).
+    pub const OSD_WLAN_ON: u32 = 0x0008;
+    /// EC OSD status: WLAN disabled (`0x0009`).
+    pub const OSD_WLAN_OFF: u32 = 0x0009;
+    /// EC OSD status: WinMax enabled (`0x000A`).
+    pub const OSD_WINMAX_ON: u32 = 0x000A;
+    /// EC OSD status: WinMax disabled (`0x000B`).
+    pub const OSD_WINMAX_OFF: u32 = 0x000B;
+    /// EC OSD status: Bluetooth enabled (`0x000C`).
+    pub const OSD_BT_ON: u32 = 0x000C;
+    /// EC OSD status: Bluetooth disabled (`0x000D`).
+    pub const OSD_BT_OFF: u32 = 0x000D;
+    /// EC OSD status: RF enabled (`0x000E`).
+    pub const OSD_RF_ON: u32 = 0x000E;
+    /// EC OSD status: RF disabled (`0x000F`).
+    pub const OSD_RF_OFF: u32 = 0x000F;
+    /// EC OSD status: WWAN/3G enabled (`0x0010`).
+    pub const OSD_WWAN_ON: u32 = 0x0010;
+    /// EC OSD status: WWAN/3G disabled (`0x0011`).
+    pub const OSD_WWAN_OFF: u32 = 0x0011;
+    /// EC OSD status: Webcam enabled (`0x0012`).
+    pub const OSD_WEBCAM_ON: u32 = 0x0012;
+    /// EC OSD status: Webcam disabled (`0x0013`).
+    pub const OSD_WEBCAM_OFF: u32 = 0x0013;
+    /// EC OSD status: Panel brightness up (`0x0014`).
+    pub const OSD_BRIGHTNESS_UP: u32 = 0x0014;
+    /// EC OSD status: Panel brightness down (`0x0015`).
+    pub const OSD_BRIGHTNESS_DOWN: u32 = 0x0015;
+    /// EC OSD status: Radio modules enabled (`0x001A`).
+    pub const OSD_RADIO_ON: u32 = 0x001A;
+    /// EC OSD status: Radio modules disabled (`0x001B`).
+    pub const OSD_RADIO_OFF: u32 = 0x001B;
+    /// EC OSD status: Power-save mode enabled (`0x0031`).
+    pub const OSD_POWERSAVE_ON: u32 = 0x0031;
+    /// EC OSD status: Power-save mode disabled (`0x0032`).
+    pub const OSD_POWERSAVE_OFF: u32 = 0x0032;
+    /// EC OSD status: OSD Menu (`0x0034`).
+    pub const OSD_MENU: u32 = 0x0034;
+    /// EC OSD status: Audio mute (`0x0035`).
+    pub const OSD_MUTE: u32 = 0x0035;
+    /// EC OSD status: Volume down (`0x0036`).
+    pub const OSD_VOLUMEDOWN: u32 = 0x0036;
+    /// EC OSD status: Volume up (`0x0037`).
+    pub const OSD_VOLUMEUP: u32 = 0x0037;
+    /// EC OSD status: Secondary OSD menu (`0x0038`).
+    pub const OSD_MENU_2: u32 = 0x0038;
+    /// EC OSD status: Breathing LED enabled (`0x0039`).
+    pub const OSD_BREATH_LED_ON: u32 = 0x0039;
+    /// EC OSD status: Breathing LED disabled (`0x003A`).
+    pub const OSD_BREATH_LED_OFF: u32 = 0x003A;
+    /// Single-zone keyboard backlight level 0 (`0x003B`).
+    pub const OSD_KB_LED_LEVEL0: u32 = 0x003B;
+    /// Single-zone keyboard backlight level 1 (`0x003C`).
+    pub const OSD_KB_LED_LEVEL1: u32 = 0x003C;
+    /// Single-zone keyboard backlight level 2 (`0x003D`).
+    pub const OSD_KB_LED_LEVEL2: u32 = 0x003D;
+    /// Single-zone keyboard backlight level 3 (`0x003E`).
+    pub const OSD_KB_LED_LEVEL3: u32 = 0x003E;
+    /// Single-zone keyboard backlight level 4 (`0x003F`).
+    pub const OSD_KB_LED_LEVEL4: u32 = 0x003F;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_SUPER_KEY_DISABLE` (`0x0040`, paired with `0x00A5` on `Fn+F2`).
     pub const WIN_LOCK_DISABLE: u32 = 0x0040;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_SUPER_KEY_ENABLE` (`0x0041`, paired with `0x00A5` on `Fn+F2`).
     pub const WIN_LOCK_ENABLE: u32 = 0x0041;
-    /// Live-verified Uniwill `0x1A` `Fn+F4` hotkey (`0x00A4`).
+    /// EC OSD status: Japanese OSD menu (`0x0042`).
+    pub const OSD_MENU_JP: u32 = 0x0042;
+    /// EC OSD status: Camera enabled (`0x0090`).
+    pub const OSD_CAMERA_ON: u32 = 0x0090;
+    /// EC OSD status: Camera disabled (`0x0091`).
+    pub const OSD_CAMERA_OFF: u32 = 0x0091;
+    /// Live-verified Uniwill `0x1A` `Fn+F4` hotkey / airplane mode (`0x00A4`).
     pub const FN_F4_HOTKEY: u32 = 0x00A4;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_SUPER_KEY_STATE_CHANGED` (`0x00A5`).
     pub const WIN_LOCK_TOGGLE: u32 = 0x00A5;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_FAN_BOOST_STATE_CHANGED` (`0x00A7`).
     pub const FAN_BOOST_TOGGLE: u32 = 0x00A7;
+    /// EC OSD status: Display switch (`0x00A9`).
+    pub const OSD_LCD_SW: u32 = 0x00A9;
+    /// System EC event: Fan over-temperature (`0x00AA`, `TimAP_MyFanOT`).
+    pub const MY_FAN_OVER_TEMP: u32 = 0x00AA;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_DC_ADAPTER_CHANGED` (`0x00AB`).
     pub const DC_ADAPTER_CHANGED: u32 = 0x00AB;
+    /// System EC event: High-power battery profile disabled on DC (`0x00AC`, `TimAP_MyBat_HPOff`).
+    pub const MY_BAT_HP_OFF: u32 = 0x00AC;
+    /// System EC event: Release USM (`0x00AD`, `TimAP_ReleaseUSM`).
+    pub const RELEASE_USM: u32 = 0x00AD;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_BATTERY_ALERT` (`0x00AE`).
     pub const BATTERY_ALERT: u32 = 0x00AE;
+    /// Hardware chassis lightbar power toggle (`0x00AF`, `TimAP_HaierLB_Sw`).
+    pub const LIGHTBAR_TOGGLE: u32 = 0x00AF;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_PERFORMANCE_MODE_TOGGLE` (`0x00B0`),
     /// emitted when `0x0741 BIT(0)` (`AP_EXIST`) is set and the physical mode button is pressed.
     pub const PERF_MODE_CYCLE: u32 = 0x00B0;
@@ -56,20 +138,54 @@ pub mod wmi_code {
     pub const KBD_BRIGHTNESS_DOWN: u32 = 0x00B1;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_KBDILLUMUP` (`0x00B2`).
     pub const KBD_BRIGHTNESS_UP: u32 = 0x00B2;
+    /// Backlight level change notification (`0x00B3`, `BacklightLevelChange`).
+    pub const BACKLIGHT_LEVEL_CHANGE: u32 = 0x00B3;
+    /// Backlight power change notification (`0x00B4`, `BacklightPowerChange`).
+    pub const BACKLIGHT_POWER_CHANGE: u32 = 0x00B4;
+    /// Keyboard backlight ChinaMode/welcome toggle (`0x00B6`).
+    pub const KBD_CHINA_MODE_TOGGLE: u32 = 0x00B6;
+    /// Hardware microphone mute toggle (`0x00B7`, `TimAP_MicMute_Sw`).
+    pub const MIC_MUTE_TOGGLE: u32 = 0x00B7;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_FN_LOCK` (`0x00B8`).
     pub const FN_LOCK_TOGGLE: u32 = 0x00B8;
+    /// Cyclic ITE keyboard brightness toggle (`0x00B9`, `(level + 1) % 5`).
+    pub const KBD_BRIGHTNESS_CYCLE: u32 = 0x00B9;
+    /// Launch Control Center shortcut (`0x00BA`, `CallAP`).
+    pub const CALL_AP: u32 = 0x00BA;
     /// System EC event: fan safety / emergency override (`0x00BB`).
     pub const EV_SAFETY: u32 = 0x00BB;
+    /// System EC event: NVIDIA WhisperMode state update (`0x00BC`, `TimAP_WhisperUpdate`).
+    pub const WHISPER_UPDATE: u32 = 0x00BC;
+    /// System EC event: liquid cooler OC toggle (`0x00C0`, `SC_SwitchOC`).
+    pub const SC_SWITCH_OC: u32 = 0x00C0;
     /// Background EC OSD/status notification (`0x00C1`, status-only, no uinput key).
     pub const OSD_STATUS_C1: u32 = 0x00C1;
     /// System EC event: liquid cooler power level change (`0x00C2`, `0x07C7 bits 4:2`).
     pub const EV_HWOC: u32 = 0x00C2;
+    /// Lid close notification (`0x00C3`, `TimAP_LidClose`).
+    pub const LID_CLOSE: u32 = 0x00C3;
+    /// Lid open notification (`0x00C4`, `TimAP_LidOpen`).
+    pub const LID_OPEN: u32 = 0x00C4;
+    /// Dual OEM event: USB-C PD warning / AC adapter change (`0x00C7`, `PDWarning_Event` / `TimAP_AC_Chg`).
+    pub const PD_WARNING_OR_AC_CHG: u32 = 0x00C7;
+    /// System EC event: thermal protect (`0x00C8`, `SC_ThermalProtect`).
+    pub const SC_THERMAL_PROTECT: u32 = 0x00C8;
+    /// System EC event: custom mode entered (`0x00C9`, `SC_CustomMode`).
+    pub const SC_CUSTOM_MODE: u32 = 0x00C9;
+    /// System EC event: PHx GPU rule 1 (`0x00CB`, `PHxGPURule1`).
+    pub const PHX_GPU_RULE1: u32 = 0x00CB;
+    /// OEM auxiliary hotkey Fn2 (`0x00CD`, `TimAP_ELU_Fn2`).
+    pub const FN2_HOTKEY: u32 = 0x00CD;
+    /// OEM auxiliary hotkey Fn3 (`0x00CE`, `TimAP_ELU_Fn3`).
+    pub const FN3_HOTKEY: u32 = 0x00CE;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_WEBCAM_TOGGLE` (`0x00CF`, webcam ON / toggle).
     pub const WEBCAM_TOGGLE: u32 = 0x00CF;
     /// Live-verified Uniwill `0x1A` camera key opposite state (`0x00D0`, webcam OFF).
     pub const WEBCAM_OFF: u32 = 0x00D0;
     /// Background EC OSD/status notification (`0x00D1`, status-only, no uinput key).
     pub const OSD_STATUS_D1: u32 = 0x00D1;
+    /// ITE firmware brightness sync event (`0x00F0`, triggers `0x88` readback after 50 ms).
+    pub const KBD_FW_BRIGHTNESS_SYNC: u32 = 0x00F0;
 }
 
 /// Standard Linux `<linux/input-event-codes.h>` keycodes emitted via `/dev/uinput`.
@@ -88,8 +204,10 @@ pub mod linux_key {
     pub const KEY_F21: u16 = 191;
     pub const KEY_PROG3: u16 = 202;
     pub const KEY_CAMERA: u16 = 212;
+    pub const KEY_KBDILLUMTOGGLE: u16 = 228;
     pub const KEY_KBDILLUMDOWN: u16 = 229;
     pub const KEY_KBDILLUMUP: u16 = 230;
+    pub const KEY_MICMUTE: u16 = 248;
     pub const KEY_FN_ESC: u16 = 465;
     pub const KEY_TOUCHPAD_TOGGLE: u16 = 530;
     pub const KEY_SELECTIVE_SCREENSHOT: u16 = 634;
@@ -105,8 +223,11 @@ pub enum UwccHotkeyEvent {
     PerformanceModeCycle,
     KeyboardBrightnessUp,
     KeyboardBrightnessDown,
+    KeyboardBrightnessCycle,
     WebcamToggle,
     FanBoostToggle,
+    MicMuteToggle,
+    LightbarToggle,
     Unknown(u32),
 }
 
@@ -126,8 +247,11 @@ pub fn translate_wmi_event(event: UwccWmiEvent) -> UwccHotkeyEvent {
         wmi_code::PERF_MODE_CYCLE => UwccHotkeyEvent::PerformanceModeCycle,
         wmi_code::KBD_BRIGHTNESS_UP => UwccHotkeyEvent::KeyboardBrightnessUp,
         wmi_code::KBD_BRIGHTNESS_DOWN => UwccHotkeyEvent::KeyboardBrightnessDown,
+        wmi_code::KBD_BRIGHTNESS_CYCLE => UwccHotkeyEvent::KeyboardBrightnessCycle,
         wmi_code::WEBCAM_TOGGLE | wmi_code::WEBCAM_OFF => UwccHotkeyEvent::WebcamToggle,
         wmi_code::FAN_BOOST_TOGGLE => UwccHotkeyEvent::FanBoostToggle,
+        wmi_code::MIC_MUTE_TOGGLE => UwccHotkeyEvent::MicMuteToggle,
+        wmi_code::LIGHTBAR_TOGGLE => UwccHotkeyEvent::LightbarToggle,
         other => UwccHotkeyEvent::Unknown(other),
     }
 }
@@ -142,9 +266,11 @@ pub fn hotkey_to_linux_keycode(event: UwccHotkeyEvent) -> Option<u16> {
         UwccHotkeyEvent::PerformanceModeCycle => Some(linux_key::KEY_PROG1),
         UwccHotkeyEvent::KeyboardBrightnessUp => Some(linux_key::KEY_KBDILLUMUP),
         UwccHotkeyEvent::KeyboardBrightnessDown => Some(linux_key::KEY_KBDILLUMDOWN),
+        UwccHotkeyEvent::KeyboardBrightnessCycle => Some(linux_key::KEY_KBDILLUMTOGGLE),
         UwccHotkeyEvent::WebcamToggle => Some(linux_key::KEY_CAMERA),
         UwccHotkeyEvent::FanBoostToggle => Some(linux_key::KEY_PROG2),
-        UwccHotkeyEvent::Unknown(_) => None,
+        UwccHotkeyEvent::MicMuteToggle => Some(linux_key::KEY_MICMUTE),
+        UwccHotkeyEvent::LightbarToggle | UwccHotkeyEvent::Unknown(_) => None,
     }
 }
 
@@ -356,8 +482,10 @@ impl LinuxUinputEmitter {
             linux_key::KEY_F21,
             linux_key::KEY_PROG3,
             linux_key::KEY_CAMERA,
+            linux_key::KEY_KBDILLUMTOGGLE,
             linux_key::KEY_KBDILLUMDOWN,
             linux_key::KEY_KBDILLUMUP,
+            linux_key::KEY_MICMUTE,
             linux_key::KEY_FN_ESC,
             linux_key::KEY_TOUCHPAD_TOGGLE,
             linux_key::KEY_SELECTIVE_SCREENSHOT,
@@ -634,6 +762,41 @@ mod tests {
             translate_wmi_event(evt(wmi_code::FAN_BOOST_TOGGLE)),
             UwccHotkeyEvent::FanBoostToggle
         );
+        assert_eq!(
+            translate_wmi_event(evt(wmi_code::MIC_MUTE_TOGGLE)),
+            UwccHotkeyEvent::MicMuteToggle
+        );
+        assert_eq!(
+            hotkey_to_linux_keycode(UwccHotkeyEvent::MicMuteToggle),
+            Some(linux_key::KEY_MICMUTE)
+        );
+        assert_eq!(
+            translate_wmi_event(evt(wmi_code::KBD_BRIGHTNESS_CYCLE)),
+            UwccHotkeyEvent::KeyboardBrightnessCycle
+        );
+        assert_eq!(
+            hotkey_to_linux_keycode(UwccHotkeyEvent::KeyboardBrightnessCycle),
+            Some(linux_key::KEY_KBDILLUMTOGGLE)
+        );
+        assert_eq!(
+            translate_wmi_event(evt(wmi_code::LIGHTBAR_TOGGLE)),
+            UwccHotkeyEvent::LightbarToggle
+        );
+        assert_eq!(
+            hotkey_to_linux_keycode(UwccHotkeyEvent::LightbarToggle),
+            None
+        );
+        assert_eq!(wmi_code::OSD_SCROLLLOCK, 0x0003);
+        assert_eq!(wmi_code::PD_WARNING_OR_AC_CHG, 0x00C7);
+        assert_eq!(wmi_code::FN2_HOTKEY, 0x00CD);
+        assert_eq!(wmi_code::FN3_HOTKEY, 0x00CE);
+        assert_eq!(wmi_code::KBD_FW_BRIGHTNESS_SYNC, 0x00F0);
+        let pd_evt = translate_wmi_event(evt(wmi_code::PD_WARNING_OR_AC_CHG));
+        assert_eq!(
+            pd_evt,
+            UwccHotkeyEvent::Unknown(wmi_code::PD_WARNING_OR_AC_CHG)
+        );
+        assert_eq!(hotkey_to_linux_keycode(pd_evt), None);
 
         // Status/OSD EC events (including Fn+F2 paired status codes 0x0040/0x0041) must not emit uinput keys
         for sys_code in [

@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MECHREVO Lid Logo (HID 0x23 + EC Fallback) — Interactive Preview</title>
+<style>
+
+:root {
+  --bg: #0b0e14;
+  --panel: #121722;
+  --panel-2: #171e2c;
+  --border: #253047;
+  --text: #e6edf7;
+  --muted: #8b9bb4;
+  --accent: #38bdf8;
+  --accent-2: #818cf8;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  background: radial-gradient(circle at top, #131b2e 0%, var(--bg) 60%);
+  color: var(--text);
+  min-height: 100vh;
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(11, 14, 20, 0.85);
+  backdrop-filter: blur(8px);
+}
+header h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: 0.2px; }
+header .sub { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+nav { display: flex; gap: 8px; flex-wrap: wrap; }
+nav a {
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 13px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  transition: all 0.15s ease;
+}
+nav a:hover, nav a.active {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.12);
+}
+main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 40px; }
+.grid { display: grid; grid-template-columns: 320px 1fr; gap: 20px; align-items: start; }
+@media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+.card h2 {
+  margin: 0 0 14px;
+  font-size: 14px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--accent);
+}
+.ctrl { margin-bottom: 14px; }
+.ctrl label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.ctrl label span.val { color: var(--text); font-family: var(--mono); }
+select, input[type="range"], button {
+  width: 100%;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+input[type="range"] { padding: 4px 0; cursor: pointer; accent-color: var(--accent); }
+button { cursor: pointer; font-weight: 600; transition: all 0.15s ease; }
+button:hover { border-color: var(--accent); background: #1e293b; }
+button.primary { background: linear-gradient(135deg, #0284c7, #4f46e5); border: none; }
+button.primary:hover { filter: brightness(1.12); }
+.row-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.palette { display: flex; gap: 6px; flex-wrap: wrap; }
+.palette input[type="color"] {
+  width: 34px; height: 30px; padding: 2px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--panel-2); cursor: pointer;
+}
+.hex-box {
+  background: #070a10;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: #a5f3fc;
+  overflow-x: auto;
+  white-space: pre;
+}
+.badge {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+}
+.badge.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); }
+.badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
+.badge.danger { color: var(--danger); border-color: rgba(248, 113, 113, 0.4); }
+
+.lid-stage {
+  background: linear-gradient(145deg, #1b2230 0%, #0d111a 60%, #151b26 100%);
+  border: 2px solid #2b3750;
+  border-radius: 18px;
+  height: 320px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  overflow: hidden;
+}
+.lid-stage::before {
+  content: "A-COVER • MECHREVO YAOSHI 16 ULTRA";
+  position: absolute;
+  top: 14px;
+  left: 18px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: 1px;
+}
+.logo-wrap {
+  width: 170px;
+  height: 170px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+svg#mechrevoLogo { width: 150px; height: 150px; overflow: visible; }
+.mode-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+.mode-tabs button.active { background: rgba(56,189,248,0.18); border-color: var(--accent); color: #fff; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Логотип крышки A-Cover — HID Zone 3 (0x23) &amp; EC Fallback</h1>
+    <div class="sub">ITE 8233 048D:7001 (ctrl=0x23, zone=0x03) • EC Fallback (0x0767, 0x0769..0x076B, 0x07AB, 0x07C5, 0x078C |= 0x10)</div>
+  </div>
+  <nav>
+    <a href="index.html">Обзор</a>
+    <a href="keyboard-048d-600b.html">Клавиатура 048D:600B</a>
+    <a href="lightbar-048d-7001.html">Лайтбар 048D:7001</a>
+    <a href="lid-logo-048d-7001-ec.html" class="active">Логотип крышки</a>
+  </nav>
+</header>
+<main>
+  <div class="grid">
+    <div class="card">
+      <h2>Режим контроллера</h2>
+      <div class="mode-tabs">
+        <button id="tabHid" class="active">USB HID (0x23)</button>
+        <button id="tabEc">EC Fallback (MBALogo)</button>
+      </div>
+
+      <div id="hidControls">
+        <div class="ctrl">
+          <label>Эффект HID (buf[3]) <span class="val" id="hidFxHex">0x01</span></label>
+          <select id="hidEffect">
+            <option value="0x01" selected>0x01 — Static / Single</option>
+            <option value="0x02">0x02 — Breathing (7 слотов)</option>
+            <option value="0x03">0x03 — Wave</option>
+            <option value="0x04">0x04 — Impact</option>
+            <option value="0x05">0x05 — Thinking</option>
+            <option value="0x06">0x06 — Raindrop</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>Скорость Logo UI 0..4 (10,7,5,2,1) <span class="val" id="hidSpdVal">2 → 0x05</span></label>
+          <input type="range" id="hidSpeed" min="0" max="4" value="2">
+        </div>
+      </div>
+
+      <div id="ecControls" style="display:none;">
+        <div class="ctrl">
+          <label>Режим EC Logo <span class="val" id="ecModeVal">Single</span></label>
+          <select id="ecMode">
+            <option value="single" selected>Single (0x0767 bit7=0, RGB/5.1)</option>
+            <option value="breathing">Breathing (0x07C5[2:0] preset 1..7)</option>
+            <option value="mix">Colorful / Mix (0x0767 |= 0x80)</option>
+          </select>
+        </div>
+        <div class="ctrl" id="ecPresetBox" style="display:none;">
+          <label>Пресет цвета 0x07C5[2:0]</label>
+          <select id="ecPreset">
+            <option value="1">1 — White (255,255,255)</option>
+            <option value="2">2 — Red (255,0,0)</option>
+            <option value="3">3 — Green (0,255,0)</option>
+            <option value="4">4 — Blue (0,0,255)</option>
+            <option value="5">5 — Yellow (255,255,0)</option>
+            <option value="6">6 — Purple (136,0,255)</option>
+            <option value="7" selected>7 — Cyan (0,255,255)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="ctrl">
+        <label>Яркость UI 0..4 (0..100%) <span class="val" id="brtVal">3 → 75%</span></label>
+        <input type="range" id="brightness" min="0" max="4" value="3">
+      </div>
+      <div class="ctrl">
+        <label>Цвет (дефолт из RGBKeyboard.reg: #00FFFF)</label>
+        <input type="color" id="logoColor" value="#00ffff" style="height:38px;">
+      </div>
+      <button id="powerBtn" class="primary">Питание: ВКЛ</button>
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:18px;">
+      <div class="card">
+        <h2>Предпросмотр подсветки логотипа</h2>
+        <div class="lid-stage">
+          <div class="logo-wrap">
+            <svg id="mechrevoLogo" viewBox="0 0 120 120">
+              <defs>
+                <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+                  <feGaussianBlur stdDeviation="6" result="blur"/>
+                  <feMerge>
+                    <feMergeNode in="blur"/>
+                    <feMergeNode in="SourceGraphic"/>
+                  </feMerge>
+                </filter>
+              </defs>
+              <!-- Stylized angular geometric emblem -->
+              <polygon id="logoOuter" points="60,8 108,36 108,84 60,112 12,84 12,36" fill="none" stroke="#00ffff" stroke-width="5" filter="url(#glow)"/>
+              <path id="logoInner" d="M32,82 L32,40 L60,64 L88,40 L88,82" fill="none" stroke="#00ffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)"/>
+            </svg>
+          </div>
+          <div class="sub" id="stageStatus" style="margin-top:8px;">HID Zone 3 (ctrl=0x23) • Static • 75%</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Живой инспектор HID / EC RAM регистров</h2>
+        <div class="hex-box" id="hexOut"></div>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+const WIRE_BRT = [0, 25, 50, 75, 100];
+const EC_BRT = [0x00, 0x20, 0x40, 0x60, 0x80];
+const LOGO_SPD = [10, 7, 5, 2, 1];
+const EC_PRESETS = {
+  1:[255,255,255], 2:[255,0,0], 3:[0,255,0], 4:[0,0,255], 5:[255,255,0], 6:[136,0,255], 7:[0,255,255]
+};
+const RAINBOW = [[255,0,0],[255,165,0],[255,255,0],[0,255,0],[0,0,255],[0,255,255],[139,0,255]];
+
+let busMode = 'hid';
+let powerOn = true;
+
+const h2 = n => n.toString(16).toUpperCase().padStart(2, '0');
+const fmt9 = a => '[' + a.map(h2).join(' ') + ']';
+const hexToRgb = h => { const v = parseInt(h.slice(1),16); return [(v>>16)&255,(v>>8)&255,v&255]; };
+
+document.getElementById('tabHid').onclick = () => {
+  busMode = 'hid';
+  document.getElementById('tabHid').classList.add('active');
+  document.getElementById('tabEc').classList.remove('active');
+  document.getElementById('hidControls').style.display = 'block';
+  document.getElementById('ecControls').style.display = 'none';
+  updateInspector();
+};
+document.getElementById('tabEc').onclick = () => {
+  busMode = 'ec';
+  document.getElementById('tabEc').classList.add('active');
+  document.getElementById('tabHid').classList.remove('active');
+  document.getElementById('hidControls').style.display = 'none';
+  document.getElementById('ecControls').style.display = 'block';
+  updateInspector();
+};
+document.getElementById('powerBtn').onclick = e => {
+  powerOn = !powerOn;
+  e.target.textContent = powerOn ? 'Питание: ВКЛ' : 'Питание: ВЫКЛ';
+  updateInspector();
+};
+['hidEffect','hidSpeed','ecMode','ecPreset','brightness','logoColor'].forEach(id => {
+  document.getElementById(id).addEventListener('input', updateInspector);
+});
+
+function updateInspector() {
+  const bUi = +document.getElementById('brightness').value;
+  const bWire = WIRE_BRT[bUi];
+  const rgb = hexToRgb(document.getElementById('logoColor').value);
+  document.getElementById('brtVal').textContent = `${bUi} → ${bWire}%`;
+
+  const lines = [];
+  if (busMode === 'hid') {
+    const fx = parseInt(document.getElementById('hidEffect').value, 16);
+    const sUi = +document.getElementById('hidSpeed').value;
+    const sWire = LOGO_SPD[sUi];
+    document.getElementById('hidFxHex').textContent = '0x' + h2(fx);
+    document.getElementById('hidSpdVal').textContent = `${sUi} → 0x${h2(sWire)}`;
+    document.getElementById('stageStatus').textContent = `HID Zone 3 (ctrl=0x23) • FX 0x${h2(fx)} • ${powerOn ? bWire+'%' : 'OFF'}`;
+
+    if (!powerOn) {
+      lines.push('TX 0x08 Stop FX:   ' + fmt9([0x00,0x08,0x05,0x00,0x00,0x00,0x00,0x00,0x00]) + '  // Sleep(20ms)');
+      lines.push('TX 0x08 Zone3 Off: ' + fmt9([0x00,0x08,0x01,0x03,0x00,0x00,0x00,0x00,0x00]) + '  // Sleep(20ms)');
+      lines.push('TX 0x08 Reset 23:  ' + fmt9([0x00,0x08,0x23,0xFF,0x01,0x32,0x00,0x00,0x01]) + '  // Flash: +100ms pre & +120ms post');
+      lines.push('TX 0x1A Timeout:   ' + fmt9([0x00,0x1A,0x03,0x00,0x00,0x00,0x00,0x00,0x01]) + '  // Flash: +100ms pre & +120ms post');
+    } else {
+      const clrArg = (fx === 0x02) ? 0x08 : 0x01;
+      lines.push('TX 0x08 Stop FX:   ' + fmt9([0x00,0x08,0x05,0x00,0x00,0x00,0x00,0x00,0x00]) + '  // Sleep(20ms)');
+      if (clrArg === 0x08) {
+        lines.push('// ENODEV Guard: 7-slot palette (7 -> 1) required before color_arg=0x08:');
+        for (let slot = 7; slot >= 1; slot--) {
+          const c = RAINBOW[slot - 1];
+          lines.push(`TX 0x14 (z3, s${slot}):  ` + fmt9([0x00,0x14,0x03,slot,c[0],c[1],c[2],0x00,0x00]) + '  // raw RGB, Sleep(20ms)');
+        }
+      } else {
+        lines.push('TX 0x14 (z3, s1):  ' + fmt9([0x00,0x14,0x03,0x01,rgb[0],rgb[1],rgb[2],0x00,0x00]) + '  // raw RGB, Sleep(20ms)');
+      }
+      lines.push('TX 0x08 (ctrl 23): ' + fmt9([0x00,0x08,0x23,fx,sWire,bWire,clrArg,0x00,0x00]) + '  // Sleep(20ms)');
+    }
+  } else {
+    const mode = document.getElementById('ecMode').value;
+    const preset = +document.getElementById('ecPreset').value;
+    document.getElementById('ecModeVal').textContent = mode;
+    document.getElementById('ecPresetBox').style.display = mode === 'breathing' ? 'block' : 'none';
+    document.getElementById('stageStatus').textContent = `EC Logo Fallback (MBALogo) • ${mode} • ${powerOn ? bWire+'%' : 'OFF'}`;
+
+    const r50 = Math.round(rgb[0] / 5.1);
+    const g50 = Math.round(rgb[1] / 5.1);
+    const b50 = Math.round(rgb[2] / 5.1);
+    const abBits = powerOn ? EC_BRT[bUi] : 0x00;
+
+    lines.push('// EC RAM Write Sequence via WMI GetSetULong (ACPI\\\\PNP0C14\\\\1_1):');
+    if (mode === 'mix') {
+      lines.push('RMW EC[0x0767] = (EC[0x0767] | 0x80)           // Colorful/Mix ON');
+      lines.push('RMW EC[0x07C5] = (EC[0x07C5] & 0xF8) | 0x00    // Clear Breathing preset');
+    } else if (mode === 'breathing') {
+      lines.push('RMW EC[0x0767] = (EC[0x0767] & 0x7F)           // Mix OFF');
+      lines.push(`RMW EC[0x07C5] = (EC[0x07C5] & 0xF8) | 0x0${preset}    // Breathing color idx=${preset}`);
+    } else {
+      lines.push('RMW EC[0x0767] = (EC[0x0767] & 0x7F)           // Single mode');
+      lines.push('RMW EC[0x07C5] = (EC[0x07C5] & 0xF8) | 0x00    // Clear Breathing preset');
+      lines.push(`WR  EC[0x0769] = 0x${h2(r50)} (${r50}/50)              // R = round(${rgb[0]} / 5.1)`);
+      lines.push(`WR  EC[0x076A] = 0x${h2(g50)} (${g50}/50)              // G = round(${rgb[1]} / 5.1)`);
+      lines.push(`WR  EC[0x076B] = 0x${h2(b50)} (${b50}/50)              // B = round(${rgb[2]} / 5.1)`);
+    }
+    lines.push(`RMW EC[0x07AB] = (EC[0x07AB] & 0x1F) | 0x${h2(abBits)}    // Brightness ${powerOn ? bWire : 0}%`);
+    lines.push('RMW EC[0x078C] = (EC[0x078C] | 0x10)           // Commit Strobe!');
+  }
+  document.getElementById('hexOut').textContent = lines.join('\n');
+}
+
+function render(now) {
+  const bScale = powerOn ? (WIRE_BRT[+document.getElementById('brightness').value] / 100) : 0;
+  let rgb = [0, 0, 0];
+  const t = now / 1000;
+
+  if (bScale > 0) {
+    if (busMode === 'hid') {
+      const fx = parseInt(document.getElementById('hidEffect').value, 16);
+      const spd = 1.6 / (LOGO_SPD[+document.getElementById('hidSpeed').value] * 0.3);
+      const base = hexToRgb(document.getElementById('logoColor').value);
+      if (fx === 0x01) rgb = base;
+      else if (fx === 0x02) {
+        const k = 0.5 - 0.5 * Math.cos(t * spd * 2.2);
+        const c = RAINBOW[Math.floor(t * spd * 0.35) % RAINBOW.length];
+        rgb = c.map(v => v * k);
+      } else if (fx === 0x03) {
+        const x = (t * spd * 0.4) % 7, i0 = Math.floor(x), i1 = (i0+1)%7, f = x - i0;
+        rgb = [0,1,2].map(ch => RAINBOW[i0][ch] + (RAINBOW[i1][ch] - RAINBOW[i0][ch]) * f);
+      } else if (fx === 0x04) {
+        const k = Math.pow(Math.abs(Math.sin(t * spd * 3.0)), 4);
+        rgb = base.map(v => v * (0.15 + 0.85 * k));
+      } else if (fx === 0x05) {
+        const k = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(t * spd * 2.0));
+        rgb = base.map(v => v * k);
+      } else if (fx === 0x06) {
+        const k = ((t * spd * 2.4) % 1) < 0.25 ? 1.0 : 0.2;
+        rgb = base.map(v => v * k);
+      }
+    } else {
+      const mode = document.getElementById('ecMode').value;
+      if (mode === 'single') rgb = hexToRgb(document.getElementById('logoColor').value);
+      else if (mode === 'breathing') {
+        const preset = EC_PRESETS[+document.getElementById('ecPreset').value];
+        const k = 0.5 - 0.5 * Math.cos(t * 2.2);
+        rgb = preset.map(v => v * k);
+      } else {
+        const x = (t * 0.5) % 7, i0 = Math.floor(x), i1 = (i0+1)%7, f = x - i0;
+        rgb = [0,1,2].map(ch => RAINBOW[i0][ch] + (RAINBOW[i1][ch] - RAINBOW[i0][ch]) * f);
+      }
+    }
+  }
+  const R = Math.round(rgb[0]*bScale), G = Math.round(rgb[1]*bScale), B = Math.round(rgb[2]*bScale);
+  const stroke = (R+G+B > 6) ? `rgb(${R},${G},${B})` : '#263042';
+  document.getElementById('logoOuter').setAttribute('stroke', stroke);
+  document.getElementById('logoInner').setAttribute('stroke', stroke);
+  requestAnimationFrame(render);
+}
+updateInspector();
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
