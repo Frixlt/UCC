@@ -3474,3 +3474,34 @@ fn rc_a3_17_18_deny_unknown_fields_on_safety_limits_ec_rule_and_oracle_report() 
         "unexpected: {err_out}"
     );
 }
+
+#[test]
+fn rc_a3_20_deny_unknown_fields_on_oracle_trace_and_nested_observations() {
+    let trace = clean_baseline_trace();
+    let mut trace_val = serde_json::to_value(&trace).expect("serialize trace");
+    trace_val["extendd"] = serde_json::json!({});
+    let err = serde_json::from_value::<OracleTrace>(trace_val)
+        .expect_err("misspelled OracleTrace field must fail closed");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "unexpected: {err}"
+    );
+
+    let mut ext_val = serde_json::to_value(&trace).expect("serialize trace");
+    ext_val["extended"]["ec_write"] = serde_json::json!([]);
+    let err2 = serde_json::from_value::<OracleTrace>(ext_val)
+        .expect_err("misspelled ExtendedOracleObservations field must fail closed");
+    assert!(
+        err2.to_string().contains("unknown field"),
+        "unexpected: {err2}"
+    );
+
+    let mut sample_val = serde_json::to_value(&trace).expect("serialize trace");
+    sample_val["samples"][0]["cpu_temp"] = serde_json::json!(99.0);
+    let err3 = serde_json::from_value::<OracleTrace>(sample_val)
+        .expect_err("misspelled PlantSample field must fail closed");
+    assert!(
+        err3.to_string().contains("unknown field"),
+        "unexpected: {err3}"
+    );
+}

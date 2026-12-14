@@ -164,6 +164,7 @@ pub enum LifecycleState {
 
 /// Authorization token presented on `CommandPort::dispatch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthToken {
     pub principal: String,
     pub owner_generation: u64,
@@ -184,6 +185,7 @@ pub struct EffectCommand {
 
 /// Rejection reasons returned by `CommandPort::dispatch` (never `()`).
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum DispatchReject {
     #[error("backpressure on lane '{lane}' (limit={limit})")]
     Backpressure { lane: String, limit: usize },
@@ -203,6 +205,7 @@ pub enum DispatchReject {
 
 /// Receipt returned on successful `CommandPort::dispatch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpReceipt {
     pub op_id: u64,
     pub owner_generation: u64,
@@ -228,6 +231,7 @@ pub enum PersistOutcome {
 
 /// Result of a single hardware execution step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ExecutionOutcome {
     ConfirmedApplied { new_rev: u64 },
     ConfirmedNotApplied { reason: String },
@@ -236,6 +240,7 @@ pub enum ExecutionOutcome {
 
 /// Compare-and-swap compensation outcome (Contract C04 / §2.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum CasOutcome {
     /// `live == target_value` → atomically swapped to `baseline_value`.
     Swapped { new_rev: u64 },

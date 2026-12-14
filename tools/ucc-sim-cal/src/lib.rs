@@ -211,6 +211,7 @@ impl Default for CalibrationThresholds {
 
 /// Error metrics computed on a trajectory.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrajectoryMetrics {
     #[serde(
         serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
@@ -338,6 +339,7 @@ where
 
 /// Parametric identifiability report derived from finite-difference sensitivities.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IdentifiabilityReport {
     #[serde(
         serialize_with = "serialize_canonical_f64_map",
@@ -367,6 +369,7 @@ pub struct IdentifiabilityReport {
 
 /// Complete deterministic calibration & holdout verification report (`STAND.CAL`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CalibrationReport {
     pub calibrated_params: ThermalPlantParams,
     pub train_metrics: TrajectoryMetrics,

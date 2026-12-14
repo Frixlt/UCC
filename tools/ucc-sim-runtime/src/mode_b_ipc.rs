@@ -86,6 +86,7 @@ impl WorkerBehaviorMode {
 /// Configuration for a real multi-process Mode B IPC run.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModeBProcessConfig {
     pub normal_workers: usize,
     pub ops_per_worker: usize,
@@ -121,6 +122,7 @@ pub enum IpcInterleavingEventKind {
 /// Single witnessed cross-process interleaving event recorded by the Mode B IPC daemon.
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IpcInterleavingEvent {
     pub seq_index: usize,
     pub worker_id: usize,
@@ -132,6 +134,7 @@ pub struct IpcInterleavingEvent {
 /// Summary report of a real multi-process Mode B IPC execution.
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModeBProcessReport {
     pub transport: String,
     pub server_pid: u32,
@@ -151,6 +154,7 @@ pub struct ModeBProcessReport {
 
 #[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum IpcWireRequest {
     Hello {
         worker_id: usize,
@@ -168,6 +172,7 @@ enum IpcWireRequest {
 
 #[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum IpcWireResponse {
     Ack,
     ActionResult { committed: bool },

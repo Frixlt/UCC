@@ -48,6 +48,7 @@ pub enum PeripheralTransport {
 
 /// Lifecycle state of a virtual peripheral.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum VirtualPeripheralState {
     Connected,
     Disconnected,
@@ -66,6 +67,7 @@ pub enum PeripheralFault {
 
 /// Outcome of injecting a peripheral fault, including synthesized key-release recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FaultReaction {
     pub device_id: u32,
     pub os: TargetOs,
@@ -335,6 +337,7 @@ pub enum InputPipelineError {
 
 /// Tail-latency & reliability report for an 8000 Hz input run (`STAND.INPUT-AC01`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InputPipelineReport {
     pub total_produced: u64,
     pub total_processed: u64,

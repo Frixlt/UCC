@@ -60,6 +60,7 @@ pub enum TxOutcome {
 
 /// Diagnostics emitted by a transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum TxDiagnostic {
     CompensationConflict {
         resource: ResourceKey,
@@ -119,6 +120,7 @@ pub enum ThermalSafetyState {
 
 /// Input step for a profile transaction plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileTxStep {
     pub resource: ResourceKey,
     pub target_value: ResourceValue,
@@ -126,6 +128,7 @@ pub struct ProfileTxStep {
 
 /// Complete report returned by `ProfileTxController::execute_tx`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileTxReport {
     pub tx_id: u64,
     pub outcome: TxOutcome,
@@ -135,6 +138,7 @@ pub struct ProfileTxReport {
 
 /// Summary of `PrepareForSleep` execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SleepPrepareReport {
     pub cancelled_not_started: usize,
     pub unresolved_in_flight: usize,
@@ -144,6 +148,7 @@ pub struct SleepPrepareReport {
 
 /// Summary of `ResumeReconciliation` execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResumeReconcileReport {
     pub expired_boot_leases: usize,
     pub readback_resources: usize,

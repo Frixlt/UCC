@@ -247,6 +247,7 @@ pub fn normalize_m16_outcome(outcome: &ActionOutcome) -> NormalizedOutcome {
 /// Canonical scenario specification executed identically against both the isolated pinned
 /// baseline and the live production M16 candidate (`STAND.DIFF`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiffScenarioSpec {
     pub scenario_id: String,
     pub action: DiffScenarioAction,
@@ -256,6 +257,7 @@ pub struct DiffScenarioSpec {
 /// Typed command payload for a `STAND.DIFF` scenario fixture covering all core UCC domains
 /// (charging thresholds, fan/thermal cooling profiles, CPU TDP PL1/PL2/PL4, GPU cTGP, and pump voltage).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum DiffScenarioAction {
     SetTempProfile { profile_id: String },
     SetWaterCoolerPumpVoltage { voltage_code: i32 },
@@ -268,6 +270,7 @@ pub enum DiffScenarioAction {
 
 /// Independently observed effect on an isolated simulated hardware/state plane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedHardwareEffect {
     pub scenario_id: String,
     pub active_temp_profile: Option<String>,
@@ -683,6 +686,7 @@ fn apply_production_domain_command(
 
 /// Configuration for the isolated pinned baseline runner (`STAND.DIFF`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PinnedBaselineConfig {
     pub baseline_id: String,
     /// Pre-M16 legacy baseline (`v1.1.3`) lacked the fail-closed V12 pump voltage guard (`BUG-07`).
@@ -703,6 +707,7 @@ impl Default for PinnedBaselineConfig {
 
 /// Cryptographic provenance and independently observed traces for a `STAND.DIFF` run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DifferentialProvenance {
     pub baseline_id: String,
     pub candidate_id: String,
@@ -714,6 +719,7 @@ pub struct DifferentialProvenance {
 /// Complete verified `STAND.DIFF` run combining real isolated baseline execution,
 /// real M16 candidate execution, independent hardware-plane observations, and provenance digests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedDifferentialRun {
     pub provenance: DifferentialProvenance,
     pub baseline_effects: Vec<ObservedHardwareEffect>,
