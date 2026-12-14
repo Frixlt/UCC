@@ -254,8 +254,8 @@ export component OverviewSummaryView inherits VerticalLayout {
             for m[idx] in root.home-modules: HorizontalLayout {
                 spacing: 8px;
                 Text { text: m.title; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                ActionButton { text: "↑"; compact: true; disabled: idx == 0; clicked => { root.action("home-move:" + idx + ":up"); } }
-                ActionButton { text: "↓"; compact: true; disabled: idx + 1 >= root.home-modules.length; clicked => { root.action("home-move:" + idx + ":down"); } }
+                ActionButton { text: "↑"; a11y-label: m.title + " — Move up"; compact: true; disabled: idx == 0; clicked => { root.action("home-move:" + idx + ":up"); } }
+                ActionButton { text: "↓"; a11y-label: m.title + " — Move down"; compact: true; disabled: idx + 1 >= root.home-modules.length; clicked => { root.action("home-move:" + idx + ":down"); } }
                 ToggleSwitch {
                     label: m.title;
                     checked: m.visible;

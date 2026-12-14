@@ -82,7 +82,7 @@ pub fn groups(topology: &Value) -> Vec<(String, Vec<u32>)> {
             Some(cache) => format!("{kind} · L2 {cache}"),
             None => kind.to_string(),
         };
-        map.entry((rank, l2.unwrap_or(u64::from(id)), key))
+        map.entry((rank, l2.unwrap_or(u64::MAX), key))
             .or_default()
             .push(id);
     }
@@ -1648,7 +1648,9 @@ impl Vm {
                     .collect()
             }
             _ => {
-                let group = if let Some(row) = lookup_group(&map, key) {
+                let group = if let Some(name) = key.strip_prefix("group:") {
+                    lookup_group(&map, name)?.clone()
+                } else if let Some(row) = lookup_group(&map, key) {
                     row.clone()
                 } else {
                     vec![key.parse().ok()?]

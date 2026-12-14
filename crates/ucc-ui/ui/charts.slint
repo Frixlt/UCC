@@ -371,6 +371,10 @@ export component CurveEditorCard inherits Card {
     in property <bool> has-selected: false;
     in property <bool> can-undo: false;
     in property <bool> can-redo: false;
+    in property <string> prev-point-label: "Previous point";
+    in property <string> next-point-label: "Next point";
+    in property <string> dec-point-label: "Decrease speed";
+    in property <string> inc-point-label: "Increase speed";
     in property <string> undo-label: "Undo";
     in property <string> redo-label: "Redo";
     in property <string> off-label: "Off";
@@ -776,10 +780,10 @@ export component CurveEditorCard inherits Card {
                 vertical-alignment: center;
                 horizontal-stretch: 1;
             }
-            ActionButton { text: "←"; compact: true; clicked => { root.action("point:prev"); } }
-            ActionButton { text: "→"; compact: true; clicked => { root.action("point:next"); } }
-            if !root.pump-mode: ActionButton { text: "−"; compact: true; disabled: root.readonly || !root.has-selected; clicked => { root.action("point:dec"); } }
-            if !root.pump-mode: ActionButton { text: "+"; compact: true; disabled: root.readonly || !root.has-selected; clicked => { root.action("point:inc"); } }
+            ActionButton { text: "←"; a11y-label: root.prev-point-label; compact: true; clicked => { root.action("point:prev"); } }
+            ActionButton { text: "→"; a11y-label: root.next-point-label; compact: true; clicked => { root.action("point:next"); } }
+            if !root.pump-mode: ActionButton { text: "−"; a11y-label: root.dec-point-label; compact: true; disabled: root.readonly || !root.has-selected; clicked => { root.action("point:dec"); } }
+            if !root.pump-mode: ActionButton { text: "+"; a11y-label: root.inc-point-label; compact: true; disabled: root.readonly || !root.has-selected; clicked => { root.action("point:inc"); } }
             if root.pump-mode && root.pump-choices.length > 0: SegmentedControl {
                 compact: true;
                 disabled: root.readonly;

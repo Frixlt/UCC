@@ -230,7 +230,7 @@ impl Vm {
                 let ids: Vec<usize> = array(self.get("GetCpuTopologyJSON"))
                     .iter()
                     .filter(|c| match group {
-                        0 => matches!(c["type"].as_str(), Some("P" | "E")),
+                        0 => true,
                         1 => c["type"].as_str() == Some("P"),
                         2 => c["type"].as_str() == Some("E"),
                         _ => false,

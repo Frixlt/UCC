@@ -1995,7 +1995,7 @@ fn update_profiles(ui: &Shell, v: &Vm) {
                     title: gname.replace("L2 ", "L2 #").into(),
                     ratio: format!("{cluster_on}/{}", ids.len()).into(),
                     toggle_label: t(if all_on { ClearAll } else { SelectAll }).into(),
-                    toggle_cmd: format!("core:{gname}").into(),
+                    toggle_cmd: format!("core:group:{gname}").into(),
                     all_on,
                     cores: list(cores),
                 });

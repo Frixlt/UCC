@@ -787,6 +787,7 @@ export component InputBox inherits Rectangle {
 export component ColorSwatchBar inherits VerticalLayout {
     in property <string> current-hex;
     in property <[ColorSwatchItem]> custom-swatches;
+    in property <string> save-label: "";
     in property <bool> disabled: false;
     callback picked(string);
     callback save-current();
@@ -828,7 +829,7 @@ export component ColorSwatchBar inherits VerticalLayout {
             border-width: 1px;
             border-color: add-area.has-hover ? Style.p.accent : Style.p.strong;
             accessible-role: button;
-            accessible-label: "+";
+            accessible-label: root.save-label != "" ? root.save-label : "+";
             accessible-enabled: !root.disabled;
             accessible-action-default => { if !root.disabled { root.save-current(); } }
             Text {

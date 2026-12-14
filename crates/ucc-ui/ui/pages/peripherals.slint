@@ -185,6 +185,7 @@ export component PeripheralsPage inherits VerticalLayout {
                     ColorSwatchBar {
                         current-hex: root.current-hex;
                         custom-swatches: root.custom-swatches;
+                        save-label: root.t.save-color;
                         disabled: !root.online;
                         picked(hex) => { root.action("swatch:" + hex); }
                         save-current() => { root.action("save-swatch"); }
@@ -347,6 +348,7 @@ export component PeripheralsPage inherits VerticalLayout {
                                             }
                                             ActionButton {
                                                 text: "+";
+                                                a11y-label: root.t.save-color;
                                                 compact: true;
                                                 clicked => { root.action("save-swatch"); }
                                             }
