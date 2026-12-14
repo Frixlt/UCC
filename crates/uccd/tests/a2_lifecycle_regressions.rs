@@ -2553,7 +2553,71 @@ fn w6_reconcile_power_state_hid_lighting_arbiter_resume_and_poison_guards() {
         "reconcile_power_state_checked must sync is_lightbar_animating() to false after mode switch"
     );
 
-    // 2. Poisoned HidLighting domain must skip lightbar HID writes and clear `is_lightbar_animating()` (`W5-03`/`W6-02`).
+    // 2. Live non-resume AC <-> Bat transition while `is_lightbar_animating()` is true must
+    // directly exercise `reconcile_power_state` syncing `is_lightbar_animating()` to false (`W7-07`/`W5-04`).
+    assert!(backend.trigger_lightbar_animation(true));
+    assert!(backend.is_lightbar_animating());
+    sysfs.set_file(
+        &ac_online, "1
+",
+    );
+    backend.reconcile_power_state(true);
+    let status_live_ac: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        status_live_ac["mode"].as_str(),
+        Some("ac"),
+        "live reconcile_power_state must switch lightbar power mode to ac"
+    );
+    assert!(
+        !backend.is_lightbar_animating(),
+        "live non-resume reconcile_power_state must sync is_lightbar_animating() to false"
+    );
+
+    // 3. Transient `!admitted` (`OwnershipState::Free` while `Running` + `hardware_activated`)
+    // must set `lightbar_mode_reapply_pending` without blocking `last_effective_mode`, and then
+    // retry cleanly on the next `reconcile_power_state(false)` once ownership is claimed (`W7-05`/`W7-07`).
+    backend
+        .facade()
+        .arbiter()
+        .release_ownership(ucc_contracts::OwnershipState::Free);
+    sysfs.set_file(
+        &ac_online, "0
+",
+    );
+    let ops_before_transient = lighting.ops().len();
+    backend.reconcile_power_state(false);
+    assert_eq!(
+        lighting.ops().len(),
+        ops_before_transient,
+        "transient !admitted (Free while Running + hardware_activated) must defer lightbar write"
+    );
+    let status_while_deferred: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        status_while_deferred["mode"].as_str(),
+        Some("ac"),
+        "lightbar power mode must remain ac while deferred by transient !admitted"
+    );
+    backend
+        .facade()
+        .arbiter()
+        .claim_ownership()
+        .expect("reclaim ownership");
+    backend.reconcile_power_state(false);
+    assert!(
+        lighting.ops().len() > ops_before_transient,
+        "next reconcile_power_state(false) after reclaiming ownership must replay deferred lightbar mode"
+    );
+    let status_after_retry: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        status_after_retry["mode"].as_str(),
+        Some("bat"),
+        "deferred lightbar power mode must switch to bat once ownership is reclaimed"
+    );
+
+    // 4. Poisoned HidLighting domain must skip lightbar HID writes and clear `is_lightbar_animating()` (`W5-03`/`W6-02`/`W7-01`).
     assert!(backend.trigger_lightbar_animation(true));
     assert!(backend.is_lightbar_animating());
     backend
@@ -2566,10 +2630,16 @@ fn w6_reconcile_power_state_hid_lighting_arbiter_resume_and_poison_guards() {
     );
     let ops_before_poisoned = lighting.ops().len();
     backend.reconcile_power_state(true);
+    let mut anim_started = Some(std::time::Instant::now());
+    backend.tick_lightbar_animation(&mut anim_started);
+    assert!(
+        anim_started.is_none(),
+        "poisoned HidLighting domain must clear animation timer in tick_lightbar_animation"
+    );
     assert_eq!(
         lighting.ops().len(),
         ops_before_poisoned,
-        "poisoned HidLighting domain must not issue HID lightbar writes during reconcile"
+        "poisoned HidLighting domain must not issue HID lightbar writes during reconcile or animation tick"
     );
     assert!(
         !backend.is_lightbar_animating(),

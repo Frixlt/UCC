@@ -665,6 +665,8 @@ pub struct LiveUccdBackend {
     pub(super) keyboard_ctrl: Arc<Mutex<KeyboardBacklightController>>,
     pub(super) lightbar_ctrl: Arc<Mutex<LightbarController>>,
     pub(super) lightbar_animating: AtomicBool,
+    pub(super) lightbar_mode_reapply_pending: AtomicBool,
+    pub(super) pending_facade_partial_degraded: AtomicBool,
     pub(super) lightbar_wake: Arc<(Mutex<u64>, Condvar)>,
     pub(super) telemetry_wake: Arc<(Mutex<u64>, Condvar)>,
     pub(super) power_wake: Arc<(Mutex<u64>, Condvar)>,
@@ -1122,6 +1124,8 @@ impl LiveUccdBackend {
             keyboard_ctrl: Arc::new(Mutex::new(keyboard_ctrl)),
             lightbar_ctrl: Arc::new(Mutex::new(lightbar_ctrl)),
             lightbar_animating: AtomicBool::new(false),
+            lightbar_mode_reapply_pending: AtomicBool::new(false),
+            pending_facade_partial_degraded: AtomicBool::new(false),
             lightbar_wake: Arc::new((Mutex::new(0), Condvar::new())),
             telemetry_wake: Arc::new((Mutex::new(0), Condvar::new())),
             power_wake: Arc::new((Mutex::new(0), Condvar::new())),
@@ -1625,12 +1629,24 @@ impl LiveUccdBackend {
         "default".to_string()
     }
 
+    /// Returns `true` when the `HardwareArbiter` has latched `domain` as `Poisoned`.
+    pub(super) fn is_domain_poisoned(&self, domain: ucc_daemon_core::HardwareDomain) -> bool {
+        self.facade.arbiter().domain_health(domain) == ucc_daemon_core::HardwareHealth::Poisoned
+    }
+
     /// Returns `true` when the `HardwareArbiter` has latched the EC domain as `Poisoned`.
     pub(super) fn is_ec_poisoned(&self) -> bool {
-        self.facade
-            .arbiter()
-            .domain_health(ucc_daemon_core::HardwareDomain::Ec)
-            == ucc_daemon_core::HardwareHealth::Poisoned
+        self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Ec)
+    }
+
+    /// Returns `true` when the `HardwareArbiter` has latched the HID lighting domain as `Poisoned`.
+    pub(super) fn is_hid_lighting_poisoned(&self) -> bool {
+        self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::HidLighting)
+    }
+
+    /// Returns `true` when the `HardwareArbiter` has latched the BLE cooler domain as `Poisoned`.
+    pub(super) fn is_ble_cooler_poisoned(&self) -> bool {
+        self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::BleCooler)
     }
 
     /// Synchronizes EC `0x0741 BIT(0)` (`AP_EXIST`) with `experimental.modeButton0x00b0Action`

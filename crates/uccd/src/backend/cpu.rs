@@ -992,7 +992,7 @@ impl LiveUccdBackend {
                     return Err((err, rollback));
                 }
                 if self.rollback_aborted() {
-                    self.mark_rollback_dirty_if_live_abort();
+                    self.mark_rollback_dirty_if_live_abort_locked();
                     return Err((err, Vec::new()));
                 }
                 if !self.rollback_cpu_writes(rollback) {
@@ -1002,7 +1002,7 @@ impl LiveUccdBackend {
                     if !self.rollback_aborted() {
                         self.sync_active_profile_from_hw_readback();
                     }
-                    self.mark_rollback_dirty_if_live_abort();
+                    self.mark_rollback_dirty_if_live_abort_locked();
                 }
                 Err((err, Vec::new()))
             }
@@ -1295,6 +1295,7 @@ impl LiveUccdBackend {
     pub fn validate_and_reapply_cpu_once(&self) {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
             || !self.allows_runtime_mutation()
             || self.is_tx_journal_blocked()
             || self.is_vendor_unsupported()
@@ -1308,6 +1309,7 @@ impl LiveUccdBackend {
         };
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
             || !self.allows_runtime_mutation()
             || self.is_tx_journal_blocked()
         {
@@ -1466,6 +1468,7 @@ impl LiveUccdBackend {
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
                 || !self.allows_runtime_mutation()
                 || self.is_tx_journal_blocked()
                 || self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch
@@ -1478,6 +1481,8 @@ impl LiveUccdBackend {
                 let active = self.read_rw(&self.active_profile).clone();
                 let _ = self.apply_cpu_settings_inner(&active, false, true, false, None);
             }
+            drop(_guard);
+            self.flush_pending_facade_partial_degraded();
         }
     }
 }

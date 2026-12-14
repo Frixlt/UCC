@@ -240,9 +240,15 @@ impl LiveUccdBackend {
         if self.is_ec_poisoned() {
             return;
         }
-        let has_non_nvml_ctrl =
-            self.nvidia_ctgp_sysfs_path().is_some() || self.platform.read_ctgp_limits().is_some();
+        let has_sysfs_ctgp = self.nvidia_ctgp_sysfs_path().is_some();
+        if has_sysfs_ctgp && self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return;
+        }
+        let has_non_nvml_ctrl = has_sysfs_ctgp || self.platform.read_ctgp_limits().is_some();
         if !has_non_nvml_ctrl {
+            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml) {
+                return;
+            }
             if !(dgpu_bdf.is_some() && has_baseline) {
                 return;
             }
@@ -271,6 +277,10 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || (has_sysfs_ctgp
+                && self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice))
+            || (!has_non_nvml_ctrl
+                && self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml))
             || !self.allows_runtime_mutation()
             || self.is_tx_journal_blocked()
             || !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)

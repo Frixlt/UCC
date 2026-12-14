@@ -482,26 +482,46 @@ impl LiveUccdBackend {
         )
     }
 
-    fn mark_facade_partial_degraded(&self) {
-        let _ = self
-            .facade
-            .state_store()
-            .try_commit_transition_result(None, |st| {
-                st.applied.mode_reapply_pending = true;
-                if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
-                    *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
-                }
-                Ok::<_, ()>(())
-            });
+    fn defer_facade_partial_degraded(&self) {
+        self.pending_facade_partial_degraded
+            .store(true, Ordering::SeqCst);
     }
 
-    pub(super) fn mark_rollback_dirty_if_live_abort(&self) {
+    /// Flushes any deferred `PartialDegraded` `StateStore` commit recorded while holding
+    /// `hw_reconcile_lock` (`W7-04`). Must only be called when `hw_reconcile_lock` is NOT held.
+    pub(super) fn flush_pending_facade_partial_degraded(&self) {
+        if self
+            .pending_facade_partial_degraded
+            .swap(false, Ordering::SeqCst)
+        {
+            let _ = self
+                .facade
+                .state_store()
+                .try_commit_transition_result(None, |st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                    Ok::<_, ()>(())
+                });
+        }
+    }
+
+    /// Marks rollback state dirty while `hw_reconcile_lock` is held, deferring the `StateStore`
+    /// update until the caller drops `hw_reconcile_lock` and invokes
+    /// [`Self::flush_pending_facade_partial_degraded`] (`W7-04`).
+    pub(super) fn mark_rollback_dirty_if_live_abort_locked(&self) {
         if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
             *self.lock_mutex(&self.last_applied_profile_state) = None;
             *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
             self.set_mode_reapply_pending(true);
-            self.mark_facade_partial_degraded();
+            self.defer_facade_partial_degraded();
         }
+    }
+
+    pub(super) fn mark_rollback_dirty_if_live_abort(&self) {
+        self.mark_rollback_dirty_if_live_abort_locked();
+        self.flush_pending_facade_partial_degraded();
     }
 
     pub(super) fn restore_device_writes(
@@ -548,7 +568,10 @@ impl LiveUccdBackend {
     #[must_use]
     pub(super) fn rollback_tx(&self, mut undo: TxUndo, start_epoch: Option<u64>) -> bool {
         let guard = self.lock_mutex(&self.hw_reconcile_lock);
-        self.rollback_tx_locked(&mut undo, start_epoch, &guard)
+        let ok = self.rollback_tx_locked(&mut undo, start_epoch, &guard);
+        drop(guard);
+        self.flush_pending_facade_partial_degraded();
+        ok
     }
 
     #[must_use]
@@ -576,7 +599,7 @@ impl LiveUccdBackend {
         // 1. Keyboard
         if undo.wrote_kb {
             if self.rollback_aborted() {
-                self.mark_rollback_dirty_if_live_abort();
+                self.mark_rollback_dirty_if_live_abort_locked();
                 return false;
             }
             let direct_kb_committed =
@@ -602,7 +625,7 @@ impl LiveUccdBackend {
         // 2. NVIDIA Dynamic Boost
         if undo.wrote_dynamic_boost {
             if self.rollback_aborted() {
-                self.mark_rollback_dirty_if_live_abort();
+                self.mark_rollback_dirty_if_live_abort_locked();
                 return false;
             }
             if let Some(prev_db) = undo.prev_dynamic_boost_w {
@@ -625,7 +648,7 @@ impl LiveUccdBackend {
         // 3. cTGP
         if undo.wrote_ctgp {
             if self.rollback_aborted() {
-                self.mark_rollback_dirty_if_live_abort();
+                self.mark_rollback_dirty_if_live_abort_locked();
                 return false;
             }
             let target_ctgp =
@@ -647,7 +670,7 @@ impl LiveUccdBackend {
         // 4. Charging
         if let Some(ref rb) = undo.charging_rb {
             if self.rollback_aborted() {
-                self.mark_rollback_dirty_if_live_abort();
+                self.mark_rollback_dirty_if_live_abort_locked();
                 return false;
             }
             if !self.restore_charging_rollback(rb, start_epoch) {
@@ -690,7 +713,7 @@ impl LiveUccdBackend {
         // 6. CPU TCC offset
         if undo.wrote_tcc {
             if self.rollback_aborted() {
-                self.mark_rollback_dirty_if_live_abort();
+                self.mark_rollback_dirty_if_live_abort_locked();
                 return false;
             }
             if let Some(prev_tcc) = undo.prev_tcc_offset {
@@ -718,7 +741,7 @@ impl LiveUccdBackend {
         };
         if undo.wrote_odm {
             if self.rollback_aborted() {
-                self.mark_rollback_dirty_if_live_abort();
+                self.mark_rollback_dirty_if_live_abort_locked();
                 return false;
             }
             if let Some(code) = undo.hw_odm_prev {
@@ -742,7 +765,7 @@ impl LiveUccdBackend {
         // 8. TDPs (reverse channel order)
         for rb_idx in (0..tdp_count).rev() {
             if self.rollback_aborted() {
-                self.mark_rollback_dirty_if_live_abort();
+                self.mark_rollback_dirty_if_live_abort_locked();
                 return false;
             }
             let Some(prev_w) = undo.prev_tdps.get(rb_idx).copied().flatten() else {
@@ -778,7 +801,7 @@ impl LiveUccdBackend {
 
         // 9. CPU sysfs writes
         if self.rollback_aborted() {
-            self.mark_rollback_dirty_if_live_abort();
+            self.mark_rollback_dirty_if_live_abort_locked();
             return false;
         }
         let cpu_rb = std::mem::take(&mut undo.cpu_rollback);
@@ -786,7 +809,7 @@ impl LiveUccdBackend {
             ok = false;
         }
         if self.rollback_aborted() {
-            self.mark_rollback_dirty_if_live_abort();
+            self.mark_rollback_dirty_if_live_abort_locked();
             return false;
         }
         if !ok {
@@ -795,7 +818,7 @@ impl LiveUccdBackend {
             *self.lock_mutex(&self.last_applied_profile_state) = None;
             *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
             self.set_mode_reapply_pending(true);
-            self.mark_facade_partial_degraded();
+            self.defer_facade_partial_degraded();
         }
         ok
     }
@@ -812,7 +835,11 @@ impl LiveUccdBackend {
             return ApplyOutcome::Failed;
         }
         let guard = self.lock_mutex(&self.hw_reconcile_lock);
-        self.abort_apply_on_shutdown_locked(&mut undo, start_epoch, rollback_failed, &guard)
+        let outcome =
+            self.abort_apply_on_shutdown_locked(&mut undo, start_epoch, rollback_failed, &guard);
+        drop(guard);
+        self.flush_pending_facade_partial_degraded();
+        outcome
     }
 
     pub(super) fn abort_apply_on_shutdown_locked(
@@ -823,7 +850,7 @@ impl LiveUccdBackend {
         guard: &std::sync::MutexGuard<'_, ()>,
     ) -> ApplyOutcome {
         if self.rollback_aborted() {
-            self.mark_rollback_dirty_if_live_abort();
+            self.mark_rollback_dirty_if_live_abort_locked();
             *rollback_failed = true;
             return ApplyOutcome::Failed;
         }
@@ -843,17 +870,22 @@ impl LiveUccdBackend {
             *self.lock_mutex(&self.last_applied_profile_state) = None;
             *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
             self.set_mode_reapply_pending(true);
-            self.mark_facade_partial_degraded();
+            self.defer_facade_partial_degraded();
         }
         ApplyOutcome::Failed
     }
 
     pub(super) fn reconcile_to_latest_committed(&self, mut undo: TxUndo) -> ApplyOutcome {
         if self.rollback_aborted() {
-            return self.abort_reconcile();
+            let outcome = self.abort_reconcile();
+            self.flush_pending_facade_partial_degraded();
+            return outcome;
         }
         let guard = self.lock_mutex(&self.hw_reconcile_lock);
-        self.reconcile_to_latest_committed_locked(&mut undo, &guard)
+        let outcome = self.reconcile_to_latest_committed_locked(&mut undo, &guard);
+        drop(guard);
+        self.flush_pending_facade_partial_degraded();
+        outcome
     }
 
     pub(super) fn reconcile_to_latest_committed_locked(
@@ -1299,7 +1331,7 @@ impl LiveUccdBackend {
             *self.lock_mutex(&self.last_applied_profile_state) = None;
             *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
             self.set_mode_reapply_pending(true);
-            self.mark_facade_partial_degraded();
+            self.defer_facade_partial_degraded();
             ApplyOutcome::Failed
         }
     }

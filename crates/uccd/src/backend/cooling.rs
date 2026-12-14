@@ -1486,6 +1486,7 @@ impl LiveUccdBackend {
                 if !self.shutting_down.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
+                    && !self.is_ble_cooler_poisoned()
                     && self.water_cooler_enabled.load(Ordering::SeqCst)
                 {
                     let watchdog_fenced = self.thermal_watchdog_fenced.load(Ordering::SeqCst);
@@ -3072,6 +3073,7 @@ pub async fn run_water_cooler_ble_loop(
         } else if active_session.is_none()
             && backend.allows_runtime_mutation()
             && !backend.is_tx_journal_blocked()
+            && !backend.is_ble_cooler_poisoned()
         {
             let debounce_remaining = disconnect_since.and_then(|since| {
                 backend
@@ -3117,6 +3119,7 @@ pub async fn run_water_cooler_ble_loop(
                             || !backend.water_cooler_enabled.load(Ordering::SeqCst)
                             || !backend.allows_runtime_mutation()
                             || backend.is_tx_journal_blocked()
+                            || backend.is_ble_cooler_poisoned()
                             || *stop_rx.borrow()
                             || backend.shutting_down.load(Ordering::SeqCst)
                         {
@@ -3210,6 +3213,7 @@ pub async fn run_water_cooler_ble_loop(
                     if backend.clock.elapsed_since(since) >= WC_CONNECT_DEBOUNCE
                         && backend.allows_runtime_mutation()
                         && !backend.is_tx_journal_blocked()
+                        && !backend.is_ble_cooler_poisoned()
                         && !backend.water_cooler_connected.swap(true, Ordering::SeqCst)
                     {
                         sync_wc_pwup_blocking(&backend, true).await;
@@ -3234,8 +3238,9 @@ pub async fn run_water_cooler_ble_loop(
                     }
                 }
 
-                let allow_runtime =
-                    backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
+                let allow_runtime = backend.allows_runtime_mutation()
+                    && !backend.is_tx_journal_blocked()
+                    && !backend.is_ble_cooler_poisoned();
                 if allow_runtime {
                     pending_ble_packets.extend_coalesced(backend.drain_cooler_commands());
                 } else {
@@ -3252,8 +3257,9 @@ pub async fn run_water_cooler_ble_loop(
                 let mut aborted = false;
                 if let Some(ref sess) = active_session {
                     loop {
-                        let pop_runtime =
-                            backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
+                        let pop_runtime = backend.allows_runtime_mutation()
+                            && !backend.is_tx_journal_blocked()
+                            && !backend.is_ble_cooler_poisoned();
                         let pop_emergency = !pop_runtime
                             && (backend.thermal_watchdog_fenced.load(Ordering::SeqCst)
                                 || backend.facade.is_manual_thermal_override_blocked()
@@ -3279,8 +3285,9 @@ pub async fn run_water_cooler_ble_loop(
                                 }
                             }
                         }
-                        let runtime_allowed =
-                            backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
+                        let runtime_allowed = backend.allows_runtime_mutation()
+                            && !backend.is_tx_journal_blocked()
+                            && !backend.is_ble_cooler_poisoned();
                         let emergency_only_allowed = !runtime_allowed
                             && is_emergency_wc_packet(&pkt)
                             && (backend.thermal_watchdog_fenced.load(Ordering::SeqCst)

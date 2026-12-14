@@ -258,6 +258,10 @@ impl FaultLightingTransport {
         self.fail_lightbar_write_on_call.lock().unwrap().clear();
     }
 
+    fn lightbar_write_count(&self) -> usize {
+        self.lightbar_write_count.load(Ordering::SeqCst)
+    }
+
     fn check_lightbar_fault(&self) -> Result<(), LightingError> {
         let n = self.lightbar_write_count.fetch_add(1, Ordering::SeqCst) + 1;
         if self.fail_lightbar_writes.load(Ordering::SeqCst)
@@ -317,6 +321,17 @@ impl LightingTransport for FaultLightingTransport {
     fn write_lightbar_zones(&self, zones: &[RgbColor]) -> Result<(), LightingError> {
         self.check_lightbar_fault()?;
         self.inner.write_lightbar_zones(zones)
+    }
+    fn has_lid_logo(&self) -> Result<bool, LightingError> {
+        Ok(true)
+    }
+    fn write_lid_logo(
+        &self,
+        _enabled: bool,
+        _rgb: RgbColor,
+        _brightness: u8,
+    ) -> Result<(), LightingError> {
+        self.check_lightbar_fault()
     }
 }
 
@@ -708,23 +723,58 @@ fn lighting_power_lid_initial_sync_and_transitions_handle_errors_and_gates() {
     let backend = build_backend_with(tmp.path(), platform, sysfs, fault_lighting.clone());
     backend.activate_hardware();
 
-    // Configure lightbar + lid logo so `set_lid_closed` exercises hardware writes.
+    // Configure lightbar + lid logo so `set_lid_closed` exercises real hardware writes (`W7-06`).
     let mut lb_cfg: Value = serde_json::from_str(&backend.get_lightbar_settings_json()).unwrap();
-    lb_cfg["enabled"] = json!(true);
-    if let Some(logo) = lb_cfg.get_mut("lid_logo").and_then(Value::as_object_mut) {
-        logo.insert("enabled".into(), json!(true));
-        logo.insert("brightness".into(), json!(200));
-    }
+    lb_cfg["managed"] = json!(true);
+    lb_cfg["lid_logo"] = json!({
+        "enabled": true,
+        "brightness": 200,
+        "color": [255, 255, 255]
+    });
     assert!(backend.set_lightbar_settings_json(&lb_cfg.to_string()));
 
     // Inject lightbar write failures for initial lid sync, lid close, and lid open.
+    fault_lighting.reset_lightbar_counter();
     fault_lighting.set_fail_lightbar(true);
     backend.seed_initial_lid_state(true);
     assert!(backend.is_lid_closed());
+    assert!(
+        fault_lighting.lightbar_write_count() >= 1,
+        "seed_initial_lid_state(true) must attempt a real lid-logo/lightbar hardware write"
+    );
+    let lb_status_seed: Value = serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        lb_status_seed["ok"].as_bool(),
+        Some(false),
+        "injected lid-logo transport fault on seed_initial_lid_state must record ok == false"
+    );
+    // Transition lid open -> closed with fault active to exercise on_lid_state_changed(true) fault.
     assert!(backend.on_lid_state_changed(false));
     assert!(!backend.is_lid_closed());
+    let calls_before_close = fault_lighting.lightbar_write_count();
     assert!(backend.on_lid_state_changed(true));
     assert!(backend.is_lid_closed());
+    assert!(
+        fault_lighting.lightbar_write_count() > calls_before_close,
+        "on_lid_state_changed(true) must attempt a real hardware write"
+    );
+    // Let lid close succeed so LightbarController records lid_closed == true, then fault lid open.
+    fault_lighting.set_fail_lightbar(false);
+    backend.seed_initial_lid_state(true);
+    fault_lighting.set_fail_lightbar(true);
+    let calls_before_open = fault_lighting.lightbar_write_count();
+    assert!(backend.on_lid_state_changed(false));
+    assert!(!backend.is_lid_closed());
+    assert!(
+        fault_lighting.lightbar_write_count() > calls_before_open,
+        "on_lid_state_changed(false) must attempt a real hardware write"
+    );
+    let lb_status_open: Value = serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        lb_status_open["ok"].as_bool(),
+        Some(false),
+        "injected lid-logo transport fault on lid open must record ok == false"
+    );
     fault_lighting.set_fail_lightbar(false);
 
     // Block mutation via journal durability unknown and verify lid open/close/seed gates.
@@ -777,6 +827,26 @@ fn lighting_power_lightbar_settings_shutdown_empty_merge_and_persistence_rollbac
     assert!(
         !backend.is_lightbar_animating(),
         "failed lightbar rollback must clear lightbar_animating"
+    );
+    assert!(
+        fault_lighting.lightbar_write_count() >= 3,
+        "initial configure + failed rollback must invoke at least 3 lightbar writes (got {})",
+        fault_lighting.lightbar_write_count()
+    );
+    let rb_status: Value = serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        rb_status["ok"].as_bool(),
+        Some(false),
+        "failed lightbar rollback must preserve ok == false"
+    );
+    assert!(
+        backend
+            .facade()
+            .state_store()
+            .load()
+            .applied
+            .mode_reapply_pending,
+        "failed lightbar rollback must mark state_store.applied.mode_reapply_pending == true"
     );
     restore_settings_path(tmp.path());
     fault_lighting.reset_lightbar_counter();

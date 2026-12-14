@@ -371,6 +371,10 @@ impl HookLightingTransport {
         *self.fail_lightbar_after.lock().unwrap() = after;
     }
 
+    fn lightbar_calls(&self) -> usize {
+        self.lightbar_calls.load(Ordering::SeqCst)
+    }
+
     fn check_lightbar(&self) -> Result<(), LightingError> {
         let n = self.lightbar_calls.fetch_add(1, Ordering::SeqCst);
         if self
@@ -429,6 +433,19 @@ impl LightingTransport for HookLightingTransport {
     fn write_lightbar_zones(&self, zones: &[RgbColor]) -> Result<(), LightingError> {
         self.check_lightbar()?;
         self.inner.write_lightbar_zones(zones)
+    }
+
+    fn has_lid_logo(&self) -> Result<bool, LightingError> {
+        Ok(true)
+    }
+
+    fn write_lid_logo(
+        &self,
+        _enabled: bool,
+        _rgb: RgbColor,
+        _brightness: u8,
+    ) -> Result<(), LightingError> {
+        self.check_lightbar()
     }
 }
 
@@ -767,26 +784,51 @@ fn lighting_power_lid_ec_poisoned_transport_errors_and_rollback_paths() {
     assert!(!backend.scan_power_devices());
     backend.on_system_resume();
 
-    // Configure lightbar with lid_logo enabled so set_lid_closed issues real transport writes.
+    // Configure lightbar with lid_logo enabled so set_lid_closed issues real transport writes (`W7-06`).
     let mut lb_cfg: Value = serde_json::from_str(&backend.get_lightbar_settings_json()).unwrap();
-    lb_cfg["enabled"] = json!(true);
-    if let Some(logo) = lb_cfg.get_mut("lid_logo").and_then(Value::as_object_mut) {
-        logo.insert("enabled".into(), json!(true));
-        logo.insert("brightness".into(), json!(200));
-    }
+    lb_cfg["managed"] = json!(true);
+    lb_cfg["lid_logo"] = json!({
+        "enabled": true,
+        "brightness": 200,
+        "color": [255, 255, 255]
+    });
     assert!(backend.set_lightbar_settings_json(&lb_cfg.to_string()));
 
-    // Fail all lightbar writes -> seed_initial_lid_state, on_lid_state_changed(true/false) log warnings.
+    // Fail all lightbar writes -> seed_initial_lid_state(true), on_lid_state_changed(true/false) log warnings.
     hook_lighting.set_fail_lightbar_after(Some(0));
-    backend.seed_initial_lid_state(false);
-    assert!(backend.on_lid_state_changed(true));
+    backend.seed_initial_lid_state(true);
+    assert!(
+        hook_lighting.lightbar_calls() >= 1,
+        "seed_initial_lid_state(true) must attempt a real lid-logo/lightbar hardware write"
+    );
     assert!(backend.on_lid_state_changed(false));
+    let calls_before_close = hook_lighting.lightbar_calls();
+    assert!(backend.on_lid_state_changed(true));
+    assert!(
+        hook_lighting.lightbar_calls() > calls_before_close,
+        "on_lid_state_changed(true) must attempt a real hardware write"
+    );
+    // Let lid close succeed so LightbarController records lid_closed == true, then fault lid open.
+    hook_lighting.set_fail_lightbar_after(None);
+    backend.seed_initial_lid_state(true);
+    hook_lighting.set_fail_lightbar_after(Some(0));
+    assert!(backend.on_lid_state_changed(false));
+    assert!(
+        hook_lighting.lightbar_calls() >= 1,
+        "on_lid_state_changed(false) must attempt a real hardware write"
+    );
+    let lb_status: Value = serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        lb_status["ok"].as_bool(),
+        Some(false),
+        "injected lid-logo transport faults must record ok == false"
+    );
     hook_lighting.set_fail_lightbar_after(None);
 
-    // Persist failure + rollback hardware failure (initial configure succeeds, rollback fails) (`W5-02`/`W6-05`).
+    // Persist failure + rollback hardware failure (initial configure succeeds, rollback fails) (`W5-02`/`W6-05`/`W7-08`).
     let prev_lb_cfg = backend.get_lightbar_settings_json();
     poison_settings_path(tmp.path());
-    hook_lighting.set_fail_lightbar_after(Some(2));
+    hook_lighting.set_fail_lightbar_after(Some(3));
     let lb_update = json!({
         "managed": true,
         "power_settings": {
@@ -807,6 +849,26 @@ fn lighting_power_lid_ec_poisoned_transport_errors_and_rollback_paths() {
     assert!(
         !backend.is_lightbar_animating(),
         "failed lightbar rollback must clear lightbar_animating"
+    );
+    assert!(
+        hook_lighting.lightbar_calls() >= 4,
+        "initial configure + failed rollback must invoke at least 4 lightbar/lid-logo writes (got {})",
+        hook_lighting.lightbar_calls()
+    );
+    let rb_status: Value = serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        rb_status["ok"].as_bool(),
+        Some(false),
+        "failed lightbar rollback must preserve ok == false"
+    );
+    assert!(
+        backend
+            .facade()
+            .state_store()
+            .load()
+            .applied
+            .mode_reapply_pending,
+        "failed lightbar rollback must mark state_store.applied.mode_reapply_pending == true"
     );
     hook_lighting.set_fail_lightbar_after(None);
     restore_settings_path(tmp.path());
