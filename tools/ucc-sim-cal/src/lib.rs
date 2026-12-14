@@ -770,7 +770,9 @@ pub fn evaluate_trajectory(
     let mut preds = Vec::with_capacity(samples.len());
     let mut scratch = MetricsScratch::with_capacity(samples.len() - 1);
     let metrics = evaluate_trajectory_into(params, samples, Some(&mut preds), Some(&mut scratch))?
-        .expect("metrics requested");
+        .ok_or_else(|| {
+            CalibrationError::SolverFailure("trajectory metrics unavailable".to_owned())
+        })?;
     Ok((metrics, preds))
 }
 
@@ -1044,7 +1046,9 @@ fn calibrate_thermal_plant_validated(
     let mut scratch = MetricsScratch::with_capacity(train.len().max(holdout.len()));
     let mut best_train =
         evaluate_trajectory_into(&array_to_params(cur), train, None, Some(&mut scratch))?
-            .expect("metrics requested");
+            .ok_or_else(|| {
+                CalibrationError::SolverFailure("training metrics unavailable".to_owned())
+            })?;
     let mut step_frac = 0.20f64;
     let mut iterations = 0usize;
 
@@ -1067,7 +1071,9 @@ fn calibrate_thermal_plant_validated(
                     None,
                     Some(&mut scratch),
                 )?
-                .expect("metrics requested");
+                .ok_or_else(|| {
+                    CalibrationError::SolverFailure("candidate metrics unavailable".to_owned())
+                })?;
                 if metrics.combined_rmse_c + 1e-9 < best_train.combined_rmse_c {
                     cur = cand;
                     best_train = metrics;
@@ -1087,7 +1093,9 @@ fn calibrate_thermal_plant_validated(
     let calibrated_params = array_to_params(cur);
     let holdout_metrics =
         evaluate_trajectory_into(&calibrated_params, holdout, None, Some(&mut scratch))?
-            .expect("metrics requested");
+            .ok_or_else(|| {
+                CalibrationError::SolverFailure("holdout metrics unavailable".to_owned())
+            })?;
     let identifiability = assess_identifiability_validated(
         &calibrated_params,
         &bounds,

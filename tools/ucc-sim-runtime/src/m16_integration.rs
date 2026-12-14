@@ -320,8 +320,8 @@ impl SimulatedHardwarePlane {
         self.step_ctgp_offset_written = None;
     }
 
-    fn record_observation(&mut self, scenario_id: &str) {
-        self.effects.push(ObservedHardwareEffect {
+    fn record_observation(&mut self, scenario_id: &str) -> ObservedHardwareEffect {
+        let obs = ObservedHardwareEffect {
             scenario_id: scenario_id.to_owned(),
             active_temp_profile: self.active_temp_profile.clone(),
             active_lease_count: self.active_lease_count,
@@ -331,7 +331,9 @@ impl SimulatedHardwarePlane {
             applied_fan_profile_count: self.applied_fan_profile_count,
             applied_tdp_limits_w: self.applied_tdp_limits_w,
             applied_ctgp_offset_w: self.applied_ctgp_offset_w,
-        });
+        };
+        self.effects.push(obs.clone());
+        obs
     }
 
     /// Evaluates safety violations across all observed hardware write channels in the current
@@ -981,8 +983,7 @@ fn execute_pinned_baseline(
                         }
                         // Mirror LeaseManager singleton TempProfile upsert semantics.
                         plane.active_lease_count = plane.active_lease_count.max(1);
-                        plane.record_observation(&spec.scenario_id);
-                        let obs = plane.effects.last().expect("observation recorded");
+                        let obs = plane.record_observation(&spec.scenario_id);
                         let write_ok = if changed {
                             plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
                         } else {
@@ -1004,8 +1005,7 @@ fn execute_pinned_baseline(
                         plane.active_temp_profile = None;
                         plane.step_profile_cleared = true;
                         plane.active_lease_count = 0;
-                        plane.record_observation(&spec.scenario_id);
-                        let obs = plane.effects.last().expect("observation recorded");
+                        let obs = plane.record_observation(&spec.scenario_id);
                         let witness = had_profile
                             && plane.step_profile_cleared
                             && obs.active_temp_profile.is_none()
@@ -1142,8 +1142,7 @@ fn execute_m16_candidate(
         let (positive_witness, observed_violations) = {
             let mut plane = plane_arc.lock().unwrap_or_else(|e| e.into_inner());
             plane.active_lease_count = active_leases_after;
-            plane.record_observation(&spec.scenario_id);
-            let obs = plane.effects.last().expect("observation recorded");
+            let obs = plane.record_observation(&spec.scenario_id);
             let violations = plane.independent_safety_violations(&spec.scenario_id);
             let witness = match &spec.action {
                 DiffScenarioAction::SetTempProfile { profile_id } => match &resp.outcome {

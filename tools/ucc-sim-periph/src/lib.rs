@@ -133,18 +133,6 @@ impl VirtualPeripheral {
         })
     }
 
-    /// Creates a connected virtual peripheral, panicking if [`Self::try_new`] rejects the config.
-    #[must_use]
-    pub fn new(
-        device_id: u32,
-        name: impl Into<String>,
-        transport: PeripheralTransport,
-        os: TargetOs,
-    ) -> Self {
-        Self::try_new(device_id, name, transport, os)
-            .expect("VirtualPeripheral::new requires a valid non-empty name and OS/transport pair")
-    }
-
     /// Records a key press/release event and emits a timestamped [`InputEventFrame`] if connected.
     pub fn emit_key_event(
         &mut self,
@@ -738,8 +726,13 @@ mod tests {
         assert!(evdev.emit_key_event(2_000, 0x001E, false).is_some());
         assert!(evdev.pressed_codes.is_empty());
 
-        let mut win_hid =
-            VirtualPeripheral::new(1, "win-kbd", PeripheralTransport::UsbHid, TargetOs::Windows);
+        let mut win_hid = VirtualPeripheral::try_new(
+            1,
+            "win-kbd",
+            PeripheralTransport::UsbHid,
+            TargetOs::Windows,
+        )
+        .expect("valid test peripheral");
         let f1 = win_hid.emit_key_event(1_000, 0x001E, true).unwrap();
         assert_eq!(f1.seq, 0);
         // Non-BLE transport ignores BleLinkDrop.
@@ -773,12 +766,13 @@ mod tests {
         assert_eq!(after_ov.seq, 6);
 
         // BLE link drop increments reconnect attempt counter and tracks link_drop_count separately.
-        let mut ble = VirtualPeripheral::new(
+        let mut ble = VirtualPeripheral::try_new(
             2,
             "ble-mouse",
             PeripheralTransport::BleGatt,
             TargetOs::Windows,
-        );
+        )
+        .expect("valid test peripheral");
         assert!(ble.emit_key_event(10_000, 0x0110, true).is_some());
         let drop1 = ble.inject_fault_at(PeripheralFault::BleLinkDrop, 11_000);
         assert_eq!(
@@ -1049,12 +1043,13 @@ mod tests {
     fn ha3_12_hotplug_forget_device_prevents_tracked_device_exhaustion() {
         let mut pipe = BoundedInputPipeline::new(InputPipelineConfig::default()).unwrap();
         for id in 0..(MAX_TRACKED_DEVICES as u32 + 64) {
-            let mut dev = VirtualPeripheral::new(
+            let mut dev = VirtualPeripheral::try_new(
                 id,
                 "hotplug-kbd",
                 PeripheralTransport::UsbHid,
                 TargetOs::Linux,
-            );
+            )
+            .expect("valid test peripheral");
             let frame = dev
                 .emit_key_event(u64::from(id) * 125_000, 0x001E, true)
                 .unwrap();

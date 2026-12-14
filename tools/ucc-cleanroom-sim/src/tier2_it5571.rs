@@ -217,7 +217,7 @@ impl Tier2It5571Vm {
             xdata: vec![0u8; XDATA_SIZE]
                 .into_boxed_slice()
                 .try_into()
-                .expect("XDATA_SIZE matches"),
+                .map_err(|_| Tier2Error::InvalidConfig("XDATA_SIZE mismatch".to_string()))?,
             pc: 0x0000,
             boot_ns: 0,
             total_instructions: 0,
@@ -230,11 +230,11 @@ impl Tier2It5571Vm {
             xram_write_counts: vec![0u64; XRAM_WINDOW_SIZE]
                 .into_boxed_slice()
                 .try_into()
-                .expect("XRAM_WINDOW_SIZE matches"),
+                .map_err(|_| Tier2Error::InvalidConfig("XRAM_WINDOW_SIZE mismatch".to_string()))?,
             mmio_read_counts: vec![0u64; MMIO_WINDOW_SIZE]
                 .into_boxed_slice()
                 .try_into()
-                .expect("MMIO_WINDOW_SIZE matches"),
+                .map_err(|_| Tier2Error::InvalidConfig("MMIO_WINDOW_SIZE mismatch".to_string()))?,
             pc_sample_counts: vec![0u64; rom_len],
             smfi_spi_cmd: 0,
             smfi_spi_byte_idx: 0,

@@ -580,17 +580,17 @@ pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
         };
 
         let target = match kind {
-            SectionKind::Meta => meta_map.as_mut().expect("meta initialized"),
-            SectionKind::Limits => limits_map.as_mut().expect("limits initialized"),
-            SectionKind::EcWriteRange => write_maps.last_mut().expect("ec_write_range initialized"),
-            SectionKind::EcRmwRule => rmw_maps.last_mut().expect("ec_rmw_rule initialized"),
-            SectionKind::SafeFanAutoRule => safe_auto_maps
-                .last_mut()
-                .expect("safe_fan_auto_rule initialized"),
-            SectionKind::ForbiddenRegister => forbidden_maps
-                .last_mut()
-                .expect("forbidden_register initialized"),
-        };
+            SectionKind::Meta => meta_map.as_mut(),
+            SectionKind::Limits => limits_map.as_mut(),
+            SectionKind::EcWriteRange => write_maps.last_mut(),
+            SectionKind::EcRmwRule => rmw_maps.last_mut(),
+            SectionKind::SafeFanAutoRule => safe_auto_maps.last_mut(),
+            SectionKind::ForbiddenRegister => forbidden_maps.last_mut(),
+        }
+        .ok_or_else(|| SpecError::Parse {
+            line: line_no,
+            message: format!("internal parser state missing section `{}`", kind.name()),
+        })?;
 
         if target.insert(key, (line_no, val)).is_some() {
             return Err(SpecError::DuplicateKey {

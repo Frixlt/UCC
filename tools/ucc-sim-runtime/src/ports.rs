@@ -1277,11 +1277,12 @@ impl SimExecutionPorts {
             self.hardware.resources.remove(resource);
             0
         } else {
-            let entry = self
-                .hardware
-                .resources
-                .get_mut(resource)
-                .expect("resource checked above");
+            let Some(entry) = self.hardware.resources.get_mut(resource) else {
+                return CasOutcome::Failed {
+                    reason: "resource not found".to_owned(),
+                    unknown: false,
+                };
+            };
             entry.value = baseline_value.clone();
             entry.rev = entry.rev.saturating_add(1);
             entry.last_origin = WriteOrigin::Compensation(tx_id);

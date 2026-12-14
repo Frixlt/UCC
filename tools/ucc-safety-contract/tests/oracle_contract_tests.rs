@@ -3205,3 +3205,76 @@ fn round2_r4_p3_1_same_timestamp_deadman_manual_flag_contradiction_is_inconclusi
         res.reasons
     );
 }
+
+#[test]
+fn rc_a3_03_0x0751_bit6_boost_vs_bit7_ufme_contradiction_check() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use ucc_safety_contract::{
+        bind_origin_proof, EcWriteObservation, RunCompletenessSpec, VerdictScope,
+        INV_HW_EC_REGISTER_WRITE_SAFETY,
+    };
+
+    let make_spec = |trace: &OracleTrace| {
+        let mut channels = BTreeMap::new();
+        channels.insert("ec_writes".to_owned(), "obs::ec_bus".to_owned());
+        RunCompletenessSpec {
+            scope: VerdictScope::RunLevel,
+            required_invariants: BTreeSet::from([InvariantId::from(
+                INV_HW_EC_REGISTER_WRITE_SAFETY,
+            )]),
+            required_witnesses: BTreeSet::from(["ec_writes".to_owned()]),
+            require_positive_control: true,
+            require_negative_control: true,
+            negative_control_verified: true,
+            origin_proof: bind_origin_proof("oracle::r4", "sut::r4", trace, channels),
+        }
+    };
+
+    // 1. 0x0751 = 0x80 (BIT(7) UFME, non-boost performance-profile bit) with fan_manual_mode=false
+    //    MUST NOT trigger a manual-fan contradiction.
+    let mut trace_ufme = clean_baseline_trace();
+    trace_ufme.samples[0].fan_manual_mode = false;
+    trace_ufme.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: trace_ufme.samples[0].timestamp_ns,
+        addr: 0x0751,
+        value: 0x80,
+        allowlisted: true,
+        forbidden_bits_mask: 0x0F,
+        force_clear_mask: 0x00,
+        prior_value: Some(0x00),
+    }];
+    let res_ufme = FourWayOracle::default().evaluate_scoped(&trace_ufme, &make_spec(&trace_ufme));
+    assert!(
+        !res_ufme
+            .reasons
+            .iter()
+            .any(|r| r.contains("0x0751=0x80 enables manual fan")),
+        "0x0751 BIT(7) UFME must not be flagged as manual fan: {:?}",
+        res_ufme.reasons
+    );
+
+    // 2. 0x0751 = 0x40 (BIT(6) FAN_MODE_BOOST) with fan_manual_mode=false
+    //    MUST trigger a contradictory observation and degrade to Inconclusive.
+    let mut trace_boost = clean_baseline_trace();
+    trace_boost.samples[0].fan_manual_mode = false;
+    trace_boost.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: trace_boost.samples[0].timestamp_ns,
+        addr: 0x0751,
+        value: 0x40,
+        allowlisted: true,
+        forbidden_bits_mask: 0x0F,
+        force_clear_mask: 0x00,
+        prior_value: Some(0x00),
+    }];
+    let res_boost =
+        FourWayOracle::default().evaluate_scoped(&trace_boost, &make_spec(&trace_boost));
+    assert_eq!(res_boost.overall_verdict, Verdict::Inconclusive);
+    assert!(
+        res_boost
+            .reasons
+            .iter()
+            .any(|r| r.contains("0x0751=0x40 enables manual fan")),
+        "expected 0x0751 BIT(6) contradiction reason, got {:?}",
+        res_boost.reasons
+    );
+}

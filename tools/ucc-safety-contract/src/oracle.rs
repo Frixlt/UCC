@@ -3059,8 +3059,10 @@ impl FourWayOracle {
             .windows(2)
             .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
         for ec in &trace.extended.ec_writes {
+            // F-14 SSOT: 0x0751 BIT(6) (0x40, FAN_MODE_BOOST) is manual-fan dead-man-gated;
+            // BIT(7) (0x80, UFME) is a non-boost performance-profile bit.
             let enables_manual = (ec.addr == 0x07C6 && (ec.value & 0x07) != 0)
-                || (ec.addr == 0x0751 && (ec.value & 0x80) != 0);
+                || (ec.addr == 0x0751 && (ec.value & 0x40) != 0);
             if !enables_manual {
                 continue;
             }

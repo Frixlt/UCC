@@ -119,13 +119,26 @@ impl WorldSnapshot {
         serde_json::to_vec(self)
     }
 
-    /// Computes the raw 32-byte FIPS-180-4 SHA-256 digest directly via streaming `serde_json::to_writer`
-    /// without allocating an intermediate JSON `Vec<u8>`.
-    pub fn digest_sha256(&self) -> [u8; 32] {
+    /// Fallibly computes the raw 32-byte FIPS-180-4 SHA-256 digest directly via streaming
+    /// `serde_json::to_writer` without allocating an intermediate JSON `Vec<u8>`.
+    pub fn try_digest_sha256(&self) -> Result<[u8; 32], serde_json::Error> {
         let mut hasher = Sha256Hasher::new();
-        serde_json::to_writer(&mut hasher, self)
-            .expect("WorldSnapshot canonical serialization must not fail");
-        hasher.finalize()
+        serde_json::to_writer(&mut hasher, self)?;
+        Ok(hasher.finalize())
+    }
+
+    /// Computes the raw 32-byte FIPS-180-4 SHA-256 digest directly via streaming `serde_json::to_writer`
+    /// without allocating an intermediate JSON `Vec<u8>` and without panicking.
+    pub fn digest_sha256(&self) -> [u8; 32] {
+        match self.try_digest_sha256() {
+            Ok(digest) => digest,
+            Err(err) => {
+                let mut hasher = Sha256Hasher::new();
+                hasher.update(b"__WORLD_SNAPSHOT_SERIALIZE_ERROR__:");
+                hasher.update(err.to_string().as_bytes());
+                hasher.finalize()
+            }
+        }
     }
 
     /// Computes the lowercase 64-character hex SHA-256 digest of the canonical snapshot.

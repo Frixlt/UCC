@@ -408,6 +408,8 @@ impl Tier1EcModel {
             && (1..=7).contains(&effective_next)
             && (self.pending_ramfan_magic_0
                 || self.pending_ramfan_magic_1
+                // When step 15 is >= 90 C (or unused 0xFF sentinel), a 1..=7 write to 0x0F5F
+                // while latched cannot be a valid SAFE-HW-003 duty and stages factory reload.
                 || self.ramfan_table.gpu.up_temp_c[15] >= 90);
         if ramfan_latched
             && !completes_factory_reload
@@ -1856,11 +1858,26 @@ mod tests {
         ec.write_ramfan_table_internal(&table).unwrap();
         ec.write_host_reg(ec_reg::AP_OEM_6, ec_bits::RAMFAN_LATCH_BIT, 2_000)
             .unwrap();
-        // Writing duty = 5 to 0x0F5F with no magic pending and up_temp_c[15] < 90 must persist.
-        let events = ec
+        // Writing duty = 5 to 0x0F5F with no magic pending and active up_temp_c[15] = 85 (< 90)
+        // must NOT be silently swallowed as a factory trigger: SAFE-HW-003 rejects effective
+        // duty 5 (< 60 raw / 30%) at 90 C.
+        let err = ec
             .write_host_reg(ec_reg::RAMFAN_FACTORY_TRIGGER, 5, 3_000)
+            .expect_err("SAFE-HW-003 must reject effective duty < 60 at 90 C");
+        assert!(matches!(
+            err,
+            EcModelError::UnsafeHighTempFanDuty {
+                step: 15,
+                temp_c: 90,
+                raw_duty: 5,
+                min_duty: 60
+            }
+        ));
+        // A SAFE-HW-003-compliant duty write to 0x0F5F persists and emits an event.
+        let events = ec
+            .write_host_reg(ec_reg::RAMFAN_FACTORY_TRIGGER, 64, 4_000)
             .unwrap();
-        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_TRIGGER), 5);
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_TRIGGER), 64);
         assert!(!events.is_empty());
     }
 }

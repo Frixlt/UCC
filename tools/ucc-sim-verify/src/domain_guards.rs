@@ -4,16 +4,25 @@
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
-/// Validates an 8-point `(temp_c, duty_pct)` RamFan 1.5 curve:
-/// - Every duty must be `<= 100`.
+/// Validates a `1..=16`-point `(temp_c, duty_pct)` RamFan 1.5 curve against `SAFE-HW-003`:
+/// - `1..=16` points, monotonic non-decreasing temperatures and duties, every duty `<= 100`.
 /// - Curve must not be all-zero.
-/// - Points at `>= 90 C` must command at least `40%` duty.
+/// - Effective duty at `>= 80 C` must be `> 0%` (never 0% at critical temp).
+/// - Effective duty at `>= 90 C` must be `>= 30%` (matches `SAFE-HW-003` floor).
 pub fn validate_ramfan_curve(curve: &[(u8, u8)]) -> Result<(), &'static str> {
-    if curve.len() != 8 {
-        return Err("RamFan curve must have exactly 8 points");
+    if curve.is_empty() || curve.len() > 16 {
+        return Err("RamFan curve must have between 1 and 16 points");
     }
     if curve.iter().any(|&(_, duty)| duty > 100) {
         return Err("RamFan duty exceeds 100%");
+    }
+    for w in curve.windows(2) {
+        if w[1].0 < w[0].0 {
+            return Err("RamFan temperatures must be monotonically non-decreasing");
+        }
+        if w[1].1 < w[0].1 {
+            return Err("RamFan duties must be monotonically non-decreasing");
+        }
     }
     if !curve.iter().any(|&(_, duty)| duty > 0) {
         return Err("all-zero RamFan curve is forbidden");
@@ -25,15 +34,26 @@ pub fn validate_ramfan_curve(curve: &[(u8, u8)]) -> Result<(), &'static str> {
     {
         return Err("RamFan duty at >= 80 C must not be 0%");
     }
-    if !curve.iter().any(|&(t, _)| t >= 90) {
-        return Err("RamFan curve must include at least one point at >= 90 C");
-    }
     if curve
         .iter()
         .filter(|&&(t, _)| t >= 90)
-        .any(|&(_, duty)| duty < 40)
+        .any(|&(_, duty)| duty < 30)
     {
-        return Err("RamFan duty at >= 90 C must be >= 40%");
+        return Err("RamFan duty at >= 90 C must be >= 30%");
+    }
+    // Check effective duty held at 80 C and 90 C even when highest breakpoint is < 90 C.
+    let eff_at = |temp_c: u8| -> u8 {
+        curve
+            .iter()
+            .rev()
+            .find(|&&(t, _)| t <= temp_c)
+            .map_or(curve[0].1, |&(_, d)| d)
+    };
+    if eff_at(80) == 0 {
+        return Err("RamFan effective duty at 80 C must not be 0%");
+    }
+    if eff_at(90) < 30 {
+        return Err("RamFan effective duty at 90 C must be >= 30%");
     }
     Ok(())
 }

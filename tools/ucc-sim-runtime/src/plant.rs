@@ -1462,19 +1462,18 @@ impl AdversarialPlantEnvelope {
                         || total_subdiv_nodes >= MAX_TOTAL_SUBDIV_NODES
                     {
                         // Fail closed at the left endpoint of the unresolved straddling interval.
-                        let node = match (cpu_may_hit, gpu_may_hit) {
-                            (false, true) => ThermalNode::Gpu,
-                            (true, false) => ThermalNode::Cpu,
-                            (true, true) => {
-                                let cpu_excess = cu - critical_cpu_c;
-                                let gpu_excess = gu - critical_gpu_c;
-                                if gpu_excess > cpu_excess {
-                                    ThermalNode::Gpu
-                                } else {
-                                    ThermalNode::Cpu
-                                }
+                        let node = if !cpu_may_hit {
+                            ThermalNode::Gpu
+                        } else if !gpu_may_hit {
+                            ThermalNode::Cpu
+                        } else {
+                            let cpu_excess = cu - critical_cpu_c;
+                            let gpu_excess = gu - critical_gpu_c;
+                            if gpu_excess > cpu_excess {
+                                ThermalNode::Gpu
+                            } else {
+                                ThermalNode::Cpu
                             }
-                            (false, false) => unreachable!(),
                         };
                         found = Some((seg.t0, node));
                         break;
