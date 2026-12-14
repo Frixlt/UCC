@@ -1363,3 +1363,31 @@ fn curve_zero_min_speed_unlocks_full_range_and_linear_ramp() -> Result<()> {
     assert_eq!(v.points()[idx90].1, 100);
     Ok(())
 }
+
+#[test]
+fn about_build_commit_is_hidden_only_on_official_main_releases() {
+    assert_eq!(
+        view::format_build_commit(true, "phase3/v1.2.0", None, "830ad326", false),
+        ""
+    );
+    assert_eq!(
+        view::format_build_commit(false, "main", Some("v1.2.0"), "830ad326", false),
+        ""
+    );
+    assert_eq!(
+        view::format_build_commit(false, "main", Some("v1.2.0"), "830ad326", true),
+        "830ad326-dirty"
+    );
+    assert_eq!(
+        view::format_build_commit(false, "main", None, "830ad326", false),
+        "830ad326"
+    );
+    assert_eq!(
+        view::format_build_commit(false, "phase3/v1.2.0", None, "830ad326", false),
+        "830ad326"
+    );
+    assert_eq!(
+        view::format_build_commit(false, "phase3/v1.2.0", None, "", true),
+        ""
+    );
+}

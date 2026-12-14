@@ -194,6 +194,7 @@ export component DiagnosticsPage inherits VerticalLayout {
     in property <[LeaseRowData]> leases;
 
     in property <int> about-tab;
+    in property <string> build-commit;
     in property <string> model-name;
     in property <string> cpu-name;
     in property <string> igpu-name;
@@ -336,6 +337,7 @@ export component DiagnosticsPage inherits VerticalLayout {
             if root.about-tab == 0: VerticalLayout {
                 spacing: 10px;
                 HorizontalLayout { Text { text: root.t.service-version; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "1.2.0 · Frixlt/UCC"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
+                if root.build-commit != "": HorizontalLayout { Text { text: "Build"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.build-commit; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
                 HorizontalLayout { Text { text: "UI"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "Rust · Slint 1.19 · GPL-3.0-or-later"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
                 HorizontalLayout { Text { text: "uwcc-rs"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "Linux Kernel Driver · GPL-2.0-only (" + root.driver-status + ")"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
                 HorizontalLayout { Text { text: root.t.model-word; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.model-name != "" ? root.model-name : "—"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }

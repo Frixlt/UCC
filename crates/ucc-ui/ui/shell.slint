@@ -548,6 +548,7 @@ export component Shell inherits Window {
     in property <[DiagPair]> hw-right;
     in property <[DiagPair]> service-rows;
     in property <int> about-tab;
+    in property <string> about-build-commit;
     in property <string> diag-model;
     in property <string> diag-cpu;
     in property <string> diag-igpu;
@@ -1465,6 +1466,7 @@ export component Shell inherits Window {
                             service-rows: root.service-rows;
                             leases: root.leases;
                             about-tab: root.about-tab;
+                            build-commit: root.about-build-commit;
                             model-name: root.diag-model;
                             cpu-name: root.diag-cpu;
                             igpu-name: root.diag-igpu;

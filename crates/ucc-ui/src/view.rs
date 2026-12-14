@@ -3141,6 +3141,7 @@ fn update_diagnostics(ui: &Shell, v: &Vm) {
     set_model(ui.get_service_rows(), |m| ui.set_service_rows(m), svc_rows);
 
     ui.set_about_tab(v.about_tab as i32);
+    ui.set_about_build_commit(build_commit_label().into());
     ui.set_diag_model(model.into());
     ui.set_diag_cpu(cpu_name.into());
     ui.set_diag_igpu(igpu_name.into());
@@ -3207,6 +3208,35 @@ fn update_diagnostics(ui: &Shell, v: &Vm) {
         |m| ui.set_about_open_doc_blocks(m),
         open_blocks,
     );
+}
+
+pub(crate) fn format_build_commit(
+    official_release: bool,
+    branch: &str,
+    exact_tag: Option<&str>,
+    short_hash: &str,
+    dirty: bool,
+) -> String {
+    if official_release || short_hash.is_empty() {
+        return String::new();
+    }
+    if branch == "main" && exact_tag.is_some_and(|tag| tag.starts_with('v')) && !dirty {
+        return String::new();
+    }
+    if dirty {
+        format!("{short_hash}-dirty")
+    } else {
+        short_hash.to_string()
+    }
+}
+
+fn build_commit_label() -> String {
+    let official = option_env!("UCC_BUILD_OFFICIAL") == Some("1");
+    let branch = option_env!("UCC_BUILD_BRANCH").unwrap_or("");
+    let tag = option_env!("UCC_BUILD_TAG").filter(|s| !s.is_empty());
+    let hash = option_env!("UCC_BUILD_HASH").unwrap_or("");
+    let dirty = option_env!("UCC_BUILD_DIRTY") == Some("1");
+    format_build_commit(official, branch, tag, hash, dirty)
 }
 
 #[cfg(test)]
