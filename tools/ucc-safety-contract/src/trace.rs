@@ -4,8 +4,65 @@
 //! All types are independent of `ucc-hardware`, `uwcc-rs`, `ucc-spec-gen`, and `HardwareSpec` (B6).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
 const CANONICAL_QNAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+/// Returns canonical IEEE-754 bit representation (`-0.0 -> +0.0`, any `NaN -> CANONICAL_QNAN_BITS`)
+/// matching [`serialize_canonical_f64`] and [`deserialize_canonical_f64`].
+#[inline]
+#[must_use]
+pub(crate) fn canonical_f64_bits(v: f64) -> u64 {
+    if v.is_nan() {
+        CANONICAL_QNAN_BITS
+    } else if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Deserializes a `BTreeMap` while failing closed on duplicate keys (no silent last-key-wins overwrite).
+pub(crate) fn deserialize_unique_btreemap<'de, D, K, V>(
+    deserializer: D,
+) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct UniqueBTreeMapVisitor<K, V>(PhantomData<fn() -> (K, V)>);
+
+    impl<'de, K, V> serde::de::Visitor<'de> for UniqueBTreeMapVisitor<K, V>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+    {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map with unique keys")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            while let Some((k, v)) = access.next_entry::<K, V>()? {
+                if map.insert(k, v).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "duplicate key in canonical BTreeMap",
+                    ));
+                }
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueBTreeMapVisitor(PhantomData))
+}
 
 struct CanonicalF64Visitor;
 

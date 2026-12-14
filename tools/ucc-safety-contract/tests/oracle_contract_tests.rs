@@ -3278,3 +3278,94 @@ fn rc_a3_03_0x0751_bit6_boost_vs_bit7_ufme_contradiction_check() {
         res_boost.reasons
     );
 }
+
+#[test]
+fn rc_a3_11_same_ts_plant_samples_canonicalizes_neg_zero_consistently_with_json() {
+    use std::collections::BTreeSet;
+    use ucc_safety_contract::{RunCompletenessSpec, VerdictScope, INV_HW_CPU_TEMP_CEILING};
+
+    let oracle = FourWayOracle::default();
+    let mut trace = clean_baseline_trace();
+    trace.samples = vec![
+        PlantSample {
+            timestamp_ns: 1_000_000,
+            cpu_temp_c: Some(-0.0),
+            gpu_temp_c: Some(-0.0),
+            fan_duty_pct: Some(50),
+            fan_manual_mode: false,
+            pump_voltage: None,
+            thermal_safety_fallback_active: true,
+        },
+        PlantSample {
+            timestamp_ns: 1_000_000,
+            cpu_temp_c: Some(0.0),
+            gpu_temp_c: Some(0.0),
+            fan_duty_pct: Some(50),
+            fan_manual_mode: false,
+            pump_voltage: None,
+            thermal_safety_fallback_active: true,
+        },
+    ];
+    let spec = RunCompletenessSpec {
+        scope: VerdictScope::RunLevel,
+        required_invariants: BTreeSet::from([InvariantId::from(INV_HW_CPU_TEMP_CEILING)]),
+        required_witnesses: BTreeSet::from(["plant_samples".to_owned()]),
+        require_positive_control: true,
+        require_negative_control: true,
+        negative_control_verified: true,
+        origin_proof: ucc_safety_contract::bind_origin_proof(
+            "ucc-safety-contract::FourWayOracle",
+            "ucc-sim-runtime::SimRuntime",
+            &trace,
+            BTreeMap::from([(
+                "plant_samples".to_owned(),
+                "independent-thermal-probe".to_owned(),
+            )]),
+        ),
+    };
+
+    let in_mem = oracle.evaluate_scoped(&trace, &spec);
+    let roundtrip_json = serde_json::to_string(&trace).expect("serialize trace");
+    let roundtrip: OracleTrace = serde_json::from_str(&roundtrip_json).expect("deserialize trace");
+    let from_json = oracle.evaluate_scoped(&roundtrip, &spec);
+
+    assert!(
+        !in_mem
+            .reasons
+            .iter()
+            .any(|r| r.contains("contradictory plant_samples")),
+        "in-memory -0.0 vs +0.0 must not trigger contradictory plant_samples: {:?}",
+        in_mem.reasons
+    );
+    assert_eq!(in_mem.overall_verdict, from_json.overall_verdict);
+    assert_eq!(in_mem.reasons, from_json.reasons);
+}
+
+#[test]
+fn rc_a3_12_duplicate_json_keys_rejected_in_origin_proof_and_safety_limits() {
+    use ucc_safety_contract::{OracleOriginProof, SafetyLimits};
+
+    let dup_origin_json = r#"{
+        "oracle_origin_id": "oracle-a",
+        "sut_origin_id": "sut",
+        "observation_digest_sha256": null,
+        "channel_sources": {
+            "plant_samples": "sut",
+            "plant_samples": "hil-daq"
+        }
+    }"#;
+    let err = serde_json::from_str::<OracleOriginProof>(dup_origin_json)
+        .expect_err("duplicate channel_sources key must fail closed");
+    assert!(err.to_string().contains("duplicate key"));
+
+    let mut limits_val = serde_json::to_value(SafetyLimits::default()).expect("serialize limits");
+    limits_val["ec_write_allowlist"] = serde_json::json!({});
+    let base_json = serde_json::to_string(&limits_val).expect("stringify limits");
+    let dup_limits_json = base_json.replace(
+        r#""ec_write_allowlist":{}"#,
+        r#""ec_write_allowlist":{"1873":{"write_mask":240,"force_clear_mask":0,"forbidden_bits":15},"1873":{"write_mask":16,"force_clear_mask":0,"forbidden_bits":15}}"#,
+    );
+    let err = serde_json::from_str::<SafetyLimits>(&dup_limits_json)
+        .expect_err("duplicate ec_write_allowlist key must fail closed");
+    assert!(err.to_string().contains("duplicate key"));
+}

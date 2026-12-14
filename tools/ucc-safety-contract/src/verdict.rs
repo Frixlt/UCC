@@ -257,7 +257,10 @@ pub struct OracleOriginProof {
     #[serde(default)]
     pub observation_digest_sha256: Option<String>,
     /// Independent observer provenance per witness channel (`channel_name -> observer_origin_id`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::trace::deserialize_unique_btreemap"
+    )]
     pub channel_sources: BTreeMap<String, String>,
 }
 

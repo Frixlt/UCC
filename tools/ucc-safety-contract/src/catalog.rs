@@ -531,7 +531,10 @@ pub struct SafetyLimits {
     /// Maximum fan duty percentage (physical percent scale 0..=100).
     pub max_fan_duty_pct: u8,
     /// Independent EC register write allowlist & bitmask rules (F-22).
-    #[serde(default = "default_ec_write_allowlist")]
+    #[serde(
+        default = "default_ec_write_allowlist",
+        deserialize_with = "crate::trace::deserialize_unique_btreemap"
+    )]
     pub ec_write_allowlist: BTreeMap<u16, EcRegisterSafetyRule>,
     /// Independent upper bound for platform PL4 power limit in watts (F-22).
     #[serde(

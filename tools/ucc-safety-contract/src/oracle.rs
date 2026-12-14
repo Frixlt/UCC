@@ -3166,8 +3166,8 @@ impl FourWayOracle {
             |s| s.timestamp_ns,
             |s| {
                 (
-                    s.cpu_temp_c.map(f64::to_bits),
-                    s.gpu_temp_c.map(f64::to_bits),
+                    s.cpu_temp_c.map(crate::trace::canonical_f64_bits),
+                    s.gpu_temp_c.map(crate::trace::canonical_f64_bits),
                     s.fan_duty_pct,
                     s.fan_manual_mode,
                     s.pump_voltage,
