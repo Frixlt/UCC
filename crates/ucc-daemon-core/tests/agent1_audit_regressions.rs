@@ -1093,21 +1093,42 @@ fn rc007_pending_cas_blocks_new_non_cas_admission() {
 }
 
 // ============================================================================
-// RC-011: ApplyProfile & pass-through CoreCommands commit StateStore revision
-//         and stale CAS fails fast without waiting on in-flight non-CAS.
+// RC-011 / RC-016: ApplyProfile & pass-through CoreCommands unconditionally
+// commit StateStore revision (even across concurrent StateStore updates), and
+// mismatched CAS (both stale < current and future > current) fails fast
+// without waiting on in-flight non-CAS commands.
 // ============================================================================
 #[test]
 fn rc011_apply_profile_and_passthrough_commit_revision_and_fast_fail_stale_cas() {
-    struct OkPort;
-    impl ActionHardwarePort for OkPort {
+    struct BarrierAndConcurrentCommitPort {
+        store: Arc<StateStore>,
+        entered: Arc<std::sync::Barrier>,
+        release: Arc<std::sync::Barrier>,
+        gate_next_charge: Arc<AtomicBool>,
+        bump_concurrent_rev: Arc<AtomicBool>,
+    }
+    impl ActionHardwarePort for BarrierAndConcurrentCommitPort {
         fn execute_domain_command(
             &self,
-            _cmd: &CoreCommand,
+            cmd: &CoreCommand,
             _auth: &AuthContext,
             _session: Option<&SessionIdentity>,
             _lease: Option<&LeaseSpec>,
             _now_awake_ns: u64,
         ) -> Result<serde_json::Value, ActionError> {
+            if matches!(cmd, CoreCommand::SetChargeThresholds { .. }) {
+                if self.bump_concurrent_rev.swap(false, Ordering::AcqRel) {
+                    // Simulate a concurrent StateStore commit (e.g., P4 telemetry or diagnostics)
+                    // while pass-through hardware I/O is in flight.
+                    self.store.commit_transition(|st| {
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    });
+                }
+                if self.gate_next_charge.swap(false, Ordering::AcqRel) {
+                    self.entered.wait();
+                    self.release.wait();
+                }
+            }
             Ok(serde_json::json!({"ok": true}))
         }
     }
@@ -1115,7 +1136,11 @@ fn rc011_apply_profile_and_passthrough_commit_revision_and_fast_fail_stale_cas()
     let store = running_store();
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().expect("claim");
-    let exec = ActionExecutor::with_hardware_port(
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let gate_next_charge = Arc::new(AtomicBool::new(false));
+    let bump_concurrent_rev = Arc::new(AtomicBool::new(true));
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
         Arc::clone(&store),
         Arc::new(LeaseManager::default()),
         Arc::clone(&arbiter),
@@ -1123,8 +1148,14 @@ fn rc011_apply_profile_and_passthrough_commit_revision_and_fast_fail_stale_cas()
         Arc::new(EventBus::new()),
         Arc::new(MockDeterministicClock::new([0x68; 16], 1_000, 1_000, 0)),
         false,
-        Arc::new(OkPort),
-    );
+        Arc::new(BarrierAndConcurrentCommitPort {
+            store: Arc::clone(&store),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            gate_next_charge: Arc::clone(&gate_next_charge),
+            bump_concurrent_rev: Arc::clone(&bump_concurrent_rev),
+        }),
+    ));
 
     let rev0 = store.load().published_revision;
     let resp_apply = exec.execute(make_env(
@@ -1140,6 +1171,8 @@ fn rc011_apply_profile_and_passthrough_commit_revision_and_fast_fail_stale_cas()
     };
     assert!(rev1 > rev0, "ApplyProfile must advance published_revision");
 
+    // Pass-through command must still commit charging_gen and advance published_revision
+    // even when a concurrent StateStore commit happened during hardware I/O.
     let resp_pass = exec.execute(make_env(
         802,
         ActionPayload::Core(CoreCommand::SetChargeThresholds {
@@ -1153,14 +1186,29 @@ fn rc011_apply_profile_and_passthrough_commit_revision_and_fast_fail_stale_cas()
         other => panic!("expected Applied for SetChargeThresholds, got {other:?}"),
     };
     assert!(
-        rev2 > rev1,
-        "pass-through CoreCommand must advance published_revision"
+        rev2 > rev1 + 1,
+        "pass-through CoreCommand must commit its own transition even after concurrent commit (rev1={rev1}, rev2={rev2})"
     );
-    assert!(store.load().desired.revisions.charging_gen >= 1);
+    assert_eq!(store.load().desired.revisions.charging_gen, 1);
 
-    // Stale CAS with rev0 must immediately fail with StaleRevision.
+    // Hold a non-CAS command in flight at the barrier and verify BOTH stale (< current)
+    // and future (> current) CAS requests fast-fail with StaleRevision BEFORE barrier release.
+    gate_next_charge.store(true, Ordering::Release);
+    let exec_bg = Arc::clone(&exec);
+    let in_flight_handle = std::thread::spawn(move || {
+        exec_bg.execute(make_env(
+            803,
+            ActionPayload::Core(CoreCommand::SetChargeThresholds {
+                start_percent: 45,
+                end_percent: 85,
+            }),
+            None,
+        ))
+    });
+    entered.wait();
+
     let mut env_stale = make_env(
-        803,
+        804,
         ActionPayload::Core(CoreCommand::SetChargeThresholds {
             start_percent: 50,
             end_percent: 90,
@@ -1173,6 +1221,25 @@ fn rc011_apply_profile_and_passthrough_commit_revision_and_fast_fail_stale_cas()
         stale.outcome,
         ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::StaleRevision
     ));
+
+    let mut env_future = make_env(
+        805,
+        ActionPayload::Core(CoreCommand::SetChargeThresholds {
+            start_percent: 55,
+            end_percent: 95,
+        }),
+        None,
+    );
+    env_future.request.expected_revision = Some(rev2 + 1);
+    let future = exec.execute(env_future);
+    assert!(matches!(
+        future.outcome,
+        ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::StaleRevision
+    ));
+
+    release.wait();
+    let bg_resp = in_flight_handle.join().expect("join in-flight non-CAS");
+    assert!(matches!(bg_resp.outcome, ActionOutcome::Applied { .. }));
 
     arbiter.shutdown_workers();
 }

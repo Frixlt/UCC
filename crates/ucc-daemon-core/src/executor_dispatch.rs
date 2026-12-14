@@ -68,7 +68,7 @@ impl ActionExecutor {
                     if in_flight.active_cas_rev.is_some() {
                         return stale_rev_outcome(exp, snap.published_revision);
                     }
-                    if exp < snap.published_revision {
+                    if snap.published_revision != exp {
                         return stale_rev_outcome(exp, snap.published_revision);
                     }
                     if in_flight.active_non_cas > 0 {
@@ -103,9 +103,6 @@ impl ActionExecutor {
                             self.dispatch_cv.notify_all();
                         }
                         continue;
-                    }
-                    if snap.published_revision != exp {
-                        return stale_rev_outcome(exp, snap.published_revision);
                     }
                     let now_ns = self.clock.awake_now().as_nanos();
                     in_flight.active_cas_rev = Some(exp);
@@ -418,7 +415,6 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
-                let pre_rev = self.state_store.load().published_revision;
                 let prev_unknown = self.snapshot_unknown_cursor();
                 match port.execute_domain_command(
                     &cmd,
@@ -428,66 +424,55 @@ impl ActionExecutor {
                     now_ns,
                 ) {
                     Ok(data) => {
-                        let cur_rev = self.state_store.load().published_revision;
-                        let rev = if cur_rev == pre_rev {
-                            let commit_ns = self.clock.awake_now().as_nanos();
-                            let (committed_rev, _) = self.state_store.commit_transition(|st| {
-                                match &cmd {
-                                    CoreCommand::AddCustomProfile { .. }
-                                    | CoreCommand::SaveCustomProfile { .. }
-                                    | CoreCommand::UpdateCustomProfile { .. }
-                                    | CoreCommand::DeleteCustomProfile { .. } => {
-                                        st.desired.revisions.profile_gen =
-                                            st.desired.revisions.profile_gen.saturating_add(1);
-                                    }
-                                    CoreCommand::SetManualPowerMode { .. }
-                                    | CoreCommand::SetStateMap { .. }
-                                    | CoreCommand::SetBatchStateMap { .. }
-                                    | CoreCommand::SetPowerDeviceSettings { .. }
-                                    | CoreCommand::RegisterPowerRequest { .. }
-                                    | CoreCommand::UnregisterPowerRequest { .. } => {
-                                        st.desired.revisions.power_devices_gen = st
-                                            .desired
-                                            .revisions
-                                            .power_devices_gen
-                                            .saturating_add(1);
-                                    }
-                                    CoreCommand::SetNvidiaPowerOffset { .. } => {
-                                        st.desired.revisions.gpu_ctgp_gen =
-                                            st.desired.revisions.gpu_ctgp_gen.saturating_add(1);
-                                    }
-                                    CoreCommand::SetMuxBootMode { .. } => {
-                                        st.desired.revisions.display_gen =
-                                            st.desired.revisions.display_gen.saturating_add(1);
-                                    }
-                                    CoreCommand::SetChargeThresholds { .. }
-                                    | CoreCommand::SetChargeProfile { .. } => {
-                                        st.desired.revisions.charging_gen =
-                                            st.desired.revisions.charging_gen.saturating_add(1);
-                                    }
-                                    CoreCommand::SetKeyboardBacklightStates { .. }
-                                    | CoreCommand::SetLightbarSettings { .. } => {
-                                        st.desired.revisions.lighting_gen =
-                                            st.desired.revisions.lighting_gen.saturating_add(1);
-                                    }
-                                    CoreCommand::SetWaterCoolerFanSpeed { .. }
-                                    | CoreCommand::SetWaterCoolerPumpVoltage { .. }
-                                    | CoreCommand::SetWaterCoolerAutoControl { .. }
-                                    | CoreCommand::EnableWaterCooler { .. } => {
-                                        st.desired.revisions.cooling_gen =
-                                            st.desired.revisions.cooling_gen.saturating_add(1);
-                                    }
-                                    _ => {}
+                        let commit_ns = self.clock.awake_now().as_nanos();
+                        let (rev, _) = self.state_store.commit_transition(|st| {
+                            match &cmd {
+                                CoreCommand::AddCustomProfile { .. }
+                                | CoreCommand::SaveCustomProfile { .. }
+                                | CoreCommand::UpdateCustomProfile { .. }
+                                | CoreCommand::DeleteCustomProfile { .. } => {
+                                    st.desired.revisions.profile_gen =
+                                        st.desired.revisions.profile_gen.saturating_add(1);
                                 }
-                                st.applied.committed_gen =
-                                    st.applied.committed_gen.saturating_add(1);
-                                st.applied.committed_at_ns =
-                                    st.applied.committed_at_ns.max(commit_ns);
-                            });
-                            committed_rev
-                        } else {
-                            cur_rev
-                        };
+                                CoreCommand::SetManualPowerMode { .. }
+                                | CoreCommand::SetStateMap { .. }
+                                | CoreCommand::SetBatchStateMap { .. }
+                                | CoreCommand::SetPowerDeviceSettings { .. }
+                                | CoreCommand::RegisterPowerRequest { .. }
+                                | CoreCommand::UnregisterPowerRequest { .. } => {
+                                    st.desired.revisions.power_devices_gen =
+                                        st.desired.revisions.power_devices_gen.saturating_add(1);
+                                }
+                                CoreCommand::SetNvidiaPowerOffset { .. } => {
+                                    st.desired.revisions.gpu_ctgp_gen =
+                                        st.desired.revisions.gpu_ctgp_gen.saturating_add(1);
+                                }
+                                CoreCommand::SetMuxBootMode { .. } => {
+                                    st.desired.revisions.display_gen =
+                                        st.desired.revisions.display_gen.saturating_add(1);
+                                }
+                                CoreCommand::SetChargeThresholds { .. }
+                                | CoreCommand::SetChargeProfile { .. } => {
+                                    st.desired.revisions.charging_gen =
+                                        st.desired.revisions.charging_gen.saturating_add(1);
+                                }
+                                CoreCommand::SetKeyboardBacklightStates { .. }
+                                | CoreCommand::SetLightbarSettings { .. } => {
+                                    st.desired.revisions.lighting_gen =
+                                        st.desired.revisions.lighting_gen.saturating_add(1);
+                                }
+                                CoreCommand::SetWaterCoolerFanSpeed { .. }
+                                | CoreCommand::SetWaterCoolerPumpVoltage { .. }
+                                | CoreCommand::SetWaterCoolerAutoControl { .. }
+                                | CoreCommand::EnableWaterCooler { .. } => {
+                                    st.desired.revisions.cooling_gen =
+                                        st.desired.revisions.cooling_gen.saturating_add(1);
+                                }
+                                _ => {}
+                            }
+                            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                            st.applied.committed_at_ns = st.applied.committed_at_ns.max(commit_ns);
+                        });
                         ActionOutcome::Applied {
                             generation: rev,
                             data,

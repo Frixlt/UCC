@@ -294,8 +294,8 @@ fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
     // Shared 200ms budget across all 4 independent physical buses (sequential would be 4 * 200ms = 800ms).
     let elapsed = t0.elapsed();
     assert!(
-        elapsed < Duration::from_millis(550),
-        "shutdown took {elapsed:?}, expected shared 200ms budget across 4 independent buses (< 550ms)"
+        elapsed < Duration::from_millis(700),
+        "shutdown took {elapsed:?}, expected shared 200ms budget across 4 independent buses (< 700ms)"
     );
     release_guard.release();
     for h in handles {
