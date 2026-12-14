@@ -2471,3 +2471,154 @@ fn rc025_retry_invalidation_preserves_untouched_sibling_state() {
         );
     }
 }
+
+/// RC-026 regression:
+/// 1. When both attempts of `with_cached_device_retry` fail and trigger `state.invalidate()`,
+///    logical sibling lightbar state (`lightbar_7000_active_zones`, `lightbar_7001_zone2_active`,
+///    `cached_7001_zone2_colors`) must NOT be wiped.
+/// 2. Re-calling `detect_lightbar()` when the exact same `(path, product_id)` device is still
+///    attached must NOT wipe logical sibling lightbar state.
+#[test]
+fn rc026_failed_retry_and_same_device_detect_preserve_sibling_state() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailNHid {
+        inner: Arc<MockHidTransport>,
+        fail_remaining: AtomicUsize,
+    }
+    impl HidDeviceTransport for FailNHid {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            self.inner.enumerate_devices()
+        }
+        fn send_feature_report(&self, path: &str, data: &[u8]) -> Result<(), LightingError> {
+            let rem = self.fail_remaining.load(Ordering::Acquire);
+            if rem > 0 && data.first() != Some(&0xA2) {
+                self.fail_remaining.fetch_sub(1, Ordering::AcqRel);
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "transient HID failure",
+                )));
+            }
+            self.inner.send_feature_report(path, data)
+        }
+        fn get_feature_report(&self, path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+            self.inner.get_feature_report(path, len)
+        }
+    }
+
+    // 1. 048D:7000: failed double-attempt lid-logo write + same-device detect_lightbar()
+    {
+        let path = "/dev/hidraw7000_rc026".to_string();
+        let inner = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+            path: path.clone(),
+        }]));
+        inner.set_feature_response(&path, 0xA2, vec![0xA2, 0x07, 0, 0, 0, 0, 0, 0]);
+        let hid = Arc::new(FailNHid {
+            inner: Arc::clone(&inner),
+            fail_remaining: AtomicUsize::new(0),
+        });
+        let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let ec_hook = Arc::clone(&ec_events);
+        let transport = UniwillHidTransport::new(Arc::clone(&hid) as _)
+            .with_ec_lightbar_power_hook(Arc::new(move |on| {
+                ec_hook.lock().unwrap_or_else(|e| e.into_inner()).push(on);
+                Ok(())
+            }));
+
+        transport
+            .write_lightbar_color(RgbColor::new(255, 0, 0))
+            .expect("front lit");
+        transport
+            .write_lid_logo(true, RgbColor::WHITE, 200)
+            .expect("logo on");
+
+        // Fail BOTH retry attempts of write_lid_logo(true, ...) -> with_cached_device_retry calls invalidate()
+        hid.fail_remaining.store(2, Ordering::Release);
+        assert!(transport
+            .write_lid_logo(true, RgbColor::new(0, 0, 255), 255)
+            .is_err());
+
+        // Also re-run detect_lightbar() on the exact same device.
+        assert!(transport.detect_lightbar().expect("detect").is_some());
+
+        inner.clear_reports();
+        ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        transport
+            .write_lid_logo(false, RgbColor::BLACK, 0)
+            .expect("logo off succeeds");
+        let reports = inner.recorded_reports();
+        assert!(
+            !reports
+                .iter()
+                .any(|(_, r)| r == &vec![0x08, 0x05, 0x00, 0, 0, 0, 0, 0]),
+            "048D:7000 logo off must not emit stop_fx after failed retry or same-device detect_lightbar"
+        );
+        assert!(
+            !ec_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&false),
+            "048D:7000 logo off must not cut EC rail while front lightbar remains lit"
+        );
+    }
+
+    // 2. 048D:7001: failed double-attempt lid-logo write + same-device detect_lightbar()
+    {
+        let inner = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+            path: "/dev/hidraw7001_rc026".to_string(),
+        }]));
+        let hid = Arc::new(FailNHid {
+            inner: Arc::clone(&inner),
+            fail_remaining: AtomicUsize::new(0),
+        });
+        let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let ec_hook = Arc::clone(&ec_events);
+        let transport = UniwillHidTransport::new(Arc::clone(&hid) as _)
+            .with_ec_lightbar_power_hook(Arc::new(move |on| {
+                ec_hook.lock().unwrap_or_else(|e| e.into_inner()).push(on);
+                Ok(())
+            }))
+            .with_ec_lid_logo_hook(Arc::new(|_, _, _| Ok(())));
+
+        let amber = RgbColor::new(255, 160, 0);
+        transport
+            .write_lightbar_zones(&[amber, amber, amber, amber])
+            .expect("zone2 lit");
+        transport
+            .write_lid_logo(true, RgbColor::WHITE, 200)
+            .expect("logo on");
+
+        // Fail BOTH retry attempts -> with_cached_device_retry calls invalidate()
+        hid.fail_remaining.store(2, Ordering::Release);
+        assert!(transport
+            .write_lid_logo(true, RgbColor::new(0, 0, 255), 255)
+            .is_err());
+
+        // Re-run detect_lightbar() on the exact same device.
+        assert!(transport.detect_lightbar().expect("detect").is_some());
+
+        inner.clear_reports();
+        ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        transport
+            .write_lid_logo(false, RgbColor::BLACK, 0)
+            .expect("logo off restores Zone 2");
+        let reports = inner.recorded_reports();
+        assert!(
+            reports
+                .iter()
+                .any(|(_, r)| r == &vec![0x14, 0x02, 0x01, 255, 160, 0, 0, 0]),
+            "048D:7001 logo off must restore Zone 2 after failed retry and same-device detect_lightbar"
+        );
+        assert!(
+            !ec_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&false),
+            "048D:7001 logo off must not cut EC rail while Zone 2 is restored"
+        );
+    }
+}

@@ -654,24 +654,39 @@ fn lighting_controller_errors_poison_and_phase_superseding() {
     // HidLighting task acquire the shared EC/HID conflict lock ahead of call 2 on a busy host.
     {
         let mut superseded_observed = false;
+        struct LocalBarrierGuard(Option<Arc<Barrier>>);
+        impl LocalBarrierGuard {
+            fn release(&mut self) {
+                if let Some(b) = self.0.take() {
+                    b.wait();
+                }
+            }
+        }
+        impl Drop for LocalBarrierGuard {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
         for attempt in 0..20u64 {
-            let ec1_entered = Arc::new(Barrier::new(2));
+            let (ec1_entered_tx, ec1_entered_rx) = std::sync::mpsc::channel::<()>();
             let ec1_release = Arc::new(Barrier::new(2));
-            let ec1_e = Arc::clone(&ec1_entered);
             let ec1_r = Arc::clone(&ec1_release);
             let ctrl1 = Arc::clone(&ctrl);
             let t1 = std::thread::spawn(move || {
                 ctrl1.apply_lightbar(
                     400 + attempt * 2,
                     move || {
-                        ec1_e.wait();
+                        let _ = ec1_entered_tx.send(());
                         ec1_r.wait();
                         Ok(())
                     },
                     || Ok(()),
                 )
             });
-            ec1_entered.wait();
+            ec1_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("timed out waiting for ec1 to enter");
+            let mut ec1_release_guard = LocalBarrierGuard(Some(Arc::clone(&ec1_release)));
             let ctrl2 = Arc::clone(&ctrl);
             let t2 = std::thread::spawn(move || {
                 ctrl2.apply_lightbar(401 + attempt * 2, || Err("bump-only".into()), || Ok(()))
@@ -685,7 +700,7 @@ fn lighting_controller_errors_poison_and_phase_superseding() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert!(ec2_queued, "t2 must be queued on Ec before releasing t1");
-            ec1_release.wait();
+            ec1_release_guard.release();
             let r1 = t1.join().expect("t1");
             let r2 = t2.join().expect("t2");
             assert_eq!(r2.unwrap_err(), "bump-only");
@@ -965,9 +980,21 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
 
     // 7. QueueFull -> Backpressure (p2_limit == 1)
     {
-        let entered = Arc::new(Barrier::new(2));
+        struct LocalBarrierGuard(Option<Arc<Barrier>>);
+        impl LocalBarrierGuard {
+            fn release(&mut self) {
+                if let Some(b) = self.0.take() {
+                    b.wait();
+                }
+            }
+        }
+        impl Drop for LocalBarrierGuard {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let release = Arc::new(Barrier::new(2));
-        let e2 = Arc::clone(&entered);
         let r2 = Arc::clone(&release);
         let arb_b = Arc::clone(&arbiter);
         let t_block = std::thread::spawn(move || {
@@ -977,12 +1004,15 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
                 None,
                 Duration::from_secs(2),
                 move |_| {
-                    e2.wait();
+                    let _ = entered_tx.send(());
                     r2.wait();
                 },
             );
         });
-        entered.wait();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for SysfsDevice worker to enter");
+        let mut release_guard = LocalBarrierGuard(Some(Arc::clone(&release)));
 
         // Fill the single P2 queue slot using a generous timeout port so t_queued cannot spuriously time out.
         let bp_port = Arc::new(ArbiterCommandPort::new(
@@ -1014,7 +1044,7 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
                 limit: 1
             }
         ));
-        release.wait();
+        release_guard.release();
         t_block.join().expect("t_block");
         assert!(t_queued.join().expect("t_queued").is_ok());
     }

@@ -558,8 +558,8 @@ fn f5_mock_heartbeat_deadman_with_proof_atomic_cas_blocks_concurrent_replay_and_
     for _ in 0..THREADS {
         let m = Arc::clone(&mock);
         let b = Arc::clone(&barrier);
+        let proof = verified_proof(active_gen, 42).expect("valid proof");
         handles.push(std::thread::spawn(move || {
-            let proof = verified_proof(active_gen, 42).expect("valid proof");
             b.wait();
             m.heartbeat_deadman_with_proof(proof)
         }));
@@ -587,8 +587,8 @@ fn f5_mock_heartbeat_deadman_with_proof_atomic_cas_blocks_concurrent_replay_and_
         let b = Arc::clone(&barrier2);
         // Launch in descending order to maximize out-of-order contention.
         let seq = 100 + (THREADS - idx) as u64;
+        let proof = verified_proof(active_gen, seq).expect("valid proof");
         handles2.push(std::thread::spawn(move || {
-            let proof = verified_proof(active_gen, seq).expect("valid proof");
             b.wait();
             m.heartbeat_deadman_with_proof(proof)
         }));

@@ -3739,8 +3739,10 @@ fn set_fan_speed_percent_and_apply_ramfan_curve_claim_deadman_inside_manual_targ
             .recv_timeout(Duration::from_secs(5))
             .expect("set_fans_auto must hold manual_fan_targets lock");
 
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let b_manual = Arc::clone(&backend);
         let manual_thread = std::thread::spawn(move || {
+            let _ = started_tx.send(());
             if test_curve {
                 let curve = RamFanCurve::balanced_default();
                 b_manual.apply_ramfan_curve(&curve).unwrap();
@@ -3749,7 +3751,10 @@ fn set_fan_speed_percent_and_apply_ramfan_curve_claim_deadman_inside_manual_targ
             }
         });
 
-        // Give the manual thread time to reach manual_fan_targets.lock(); it must NOT
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("manual_thread must start before negative claim_calls check");
+        // Give the started manual thread time to reach manual_fan_targets.lock(); it must NOT
         // claim the dead-man lease before acquiring that lock.
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(
