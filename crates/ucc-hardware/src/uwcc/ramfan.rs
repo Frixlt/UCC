@@ -597,19 +597,31 @@ impl RamFanController {
             if cpu0 == u8::MAX {
                 return Err(PlatformError::Unavailable);
             }
-            if cpu0 == 0 && self.transport.ec_read(reg::CPU_UP_BASE + 1)? == 0 {
-                return Err(PlatformError::InvalidArgument(
-                    "RamFan 1.5 verification failed: EC[0x0F00..=0x0F01] are zero",
-                ));
+            if cpu0 == 0 {
+                let cpu1 = self.transport.ec_read(reg::CPU_UP_BASE + 1)?;
+                if cpu1 == u8::MAX {
+                    return Err(PlatformError::Unavailable);
+                }
+                if cpu1 == 0 {
+                    return Err(PlatformError::InvalidArgument(
+                        "RamFan 1.5 verification failed: EC[0x0F00..=0x0F01] are zero",
+                    ));
+                }
             }
             let gpu0 = self.transport.ec_read(reg::GPU_UP_BASE)?;
             if gpu0 == u8::MAX {
                 return Err(PlatformError::Unavailable);
             }
-            if gpu0 == 0 && self.transport.ec_read(reg::GPU_UP_BASE + 1)? == 0 {
-                return Err(PlatformError::InvalidArgument(
-                    "RamFan 1.5 verification failed: EC[0x0F30..=0x0F31] are zero",
-                ));
+            if gpu0 == 0 {
+                let gpu1 = self.transport.ec_read(reg::GPU_UP_BASE + 1)?;
+                if gpu1 == u8::MAX {
+                    return Err(PlatformError::Unavailable);
+                }
+                if gpu1 == 0 {
+                    return Err(PlatformError::InvalidArgument(
+                        "RamFan 1.5 verification failed: EC[0x0F30..=0x0F31] are zero",
+                    ));
+                }
             }
             // 5. Latch custom table via fresh RMW so concurrent EC updates to 0x07C6 (e.g. BIT(6)) are preserved.
             self.rmw_ec_bits_locked(ec_guard, reg::AP_OEM_6, flags::ENABLE_UNIVERSAL_FAN_CTRL, 0)?;
@@ -1080,5 +1092,69 @@ mod tests {
             t.journal().is_empty(),
             "0xFF on AP_OEM_6 must abort before writing 0xFB to 0x07C6"
         );
+
+        // RC-046/RC-047: step-4 readback returning 0xFF on CPU_UP_BASE, CPU_UP_BASE+1,
+        // GPU_UP_BASE, or GPU_UP_BASE+1 must fail closed without latching AP_OEM_6 BIT(2).
+        struct ReadbackFaultTransport {
+            inner: MockUwccTransport,
+            fault_addr: u16,
+        }
+        impl UwccTransport for ReadbackFaultTransport {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn get_info(&self) -> Result<crate::uwcc::uapi::UwccInfo, PlatformError> {
+                self.inner.get_info()
+            }
+            fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+                if addr == self.fault_addr {
+                    return Ok(u8::MAX);
+                }
+                self.inner.ec_read(addr)
+            }
+            fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+                self.inner.ec_write(addr, val)
+            }
+            fn smrw(
+                &self,
+                req: crate::uwcc::uapi::UwccSmrw,
+            ) -> Result<crate::uwcc::uapi::UwccSmrw, PlatformError> {
+                self.inner.smrw(req)
+            }
+            fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+                self.inner.pwup(enable, level)
+            }
+            fn poll_event(&self) -> Result<Option<crate::uwcc::uapi::UwccWmiEvent>, PlatformError> {
+                self.inner.poll_event()
+            }
+        }
+        let zero_start_curve = RamFanCurve::from_points(
+            &[RamFanPoint::new(0, 0), RamFanPoint::new(60, 50)],
+            &[RamFanPoint::new(0, 0), RamFanPoint::new(60, 50)],
+        )
+        .expect("valid zero-start curve");
+        for fault_addr in [
+            reg::CPU_UP_BASE,
+            reg::CPU_UP_BASE + 1,
+            reg::GPU_UP_BASE,
+            reg::GPU_UP_BASE + 1,
+        ] {
+            let ft = Arc::new(ReadbackFaultTransport {
+                inner: MockUwccTransport::new(),
+                fault_addr,
+            });
+            ft.inner.set_reg(reg::AP_OEM_6, 0x00);
+            let fctrl = RamFanController::new(Arc::clone(&ft) as _);
+            let err = fctrl.apply_curve(&zero_start_curve);
+            assert!(
+                matches!(err, Err(PlatformError::Unavailable)),
+                "readback 0xFF at 0x{fault_addr:04X} must return Unavailable, got {err:?}"
+            );
+            assert_eq!(
+                ft.inner.get_reg(reg::AP_OEM_6).unwrap_or(0) & flags::ENABLE_UNIVERSAL_FAN_CTRL,
+                0,
+                "AP_OEM_6 BIT(2) must not be latched when readback at 0x{fault_addr:04X} returns 0xFF"
+            );
+        }
     }
 }

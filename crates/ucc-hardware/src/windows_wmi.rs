@@ -496,6 +496,17 @@ impl WindowsWmiEcBackend {
         crate::uniwill_ec::tdp_reg(idx)
     }
 
+    /// Reads an EC control/data register and rejects the `0xFF` (`u8::MAX`)
+    /// unmapped-register / bus-fault sentinel fail-closed with [`PlatformError::Unavailable`].
+    /// Do NOT use for `DB_TPP_TARGET` (`0x0745`), which legitimately stores `0xFF` when enabled.
+    fn read_ec_ctrl(&self, addr: u16) -> Result<u8, PlatformError> {
+        let val = self.transport.read_ec_byte(addr)?;
+        if val == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok(val)
+    }
+
     fn rmw_ec_bits_locked(
         &self,
         _guard: &MutexGuard<'_, ()>,
@@ -625,14 +636,14 @@ impl WindowsWmiEcBackend {
     ) -> Result<CustomMode0x1aSnapshot, PlatformError> {
         let mut snap = CustomMode0x1aSnapshot::default();
         let res = (|| -> Result<(), PlatformError> {
-            let prev_ap_oem = self.transport.read_ec_byte(ec_reg::AP_OEM)?;
+            let prev_ap_oem = self.read_ec_ctrl(ec_reg::AP_OEM)?;
             let next_ap_oem = prev_ap_oem | ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
             if next_ap_oem != prev_ap_oem {
                 self.transport.write_ec_byte(ec_reg::AP_OEM, next_ap_oem)?;
                 snap.prev_ap_oem = Some(prev_ap_oem);
             }
 
-            let prev_ctrl = self.transport.read_ec_byte(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
+            let prev_ctrl = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
             let next_ctrl = prev_ctrl | uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT;
             if next_ctrl != prev_ctrl {
                 self.transport
@@ -640,7 +651,7 @@ impl WindowsWmiEcBackend {
                 snap.prev_ctrl = Some(prev_ctrl);
             }
 
-            let prev_cume = self.transport.read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)?;
+            let prev_cume = self.read_ec_ctrl(ec_reg::CUSTOM_MODE_ENABLE)?;
             let next_cume = prev_cume | ec_reg::CUSTOM_MODE_CUME_BIT;
             if next_cume != prev_cume {
                 self.transport
@@ -648,9 +659,7 @@ impl WindowsWmiEcBackend {
                 snap.prev_cume = Some(prev_cume);
             }
 
-            let prev_ac_shadow = self
-                .transport
-                .read_ec_byte(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW)?;
+            let prev_ac_shadow = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW)?;
             let next_ac_shadow = prev_ac_shadow | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
             if next_ac_shadow != prev_ac_shadow {
                 self.transport
@@ -658,7 +667,7 @@ impl WindowsWmiEcBackend {
                 snap.prev_ac_shadow = Some(prev_ac_shadow);
             }
 
-            let prev_0706 = self.transport.read_ec_byte(uwcc_ec_reg::CUSTOM_MODE_0706)?;
+            let prev_0706 = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_0706)?;
             if prev_0706 != uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE {
                 self.transport.write_ec_byte(
                     uwcc_ec_reg::CUSTOM_MODE_0706,
@@ -670,7 +679,7 @@ impl WindowsWmiEcBackend {
             // M16.WIN-PREVIEW-SAFETY: never latch 0x0751 BIT(7) (UFME) when
             // `caps.device.fan_control` is false (no signed KMDF kernel dead-man).
             if latch_ufme && self.caps.device.fan_control {
-                let prev_fan_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
+                let prev_fan_mode = self.read_ec_ctrl(ec_reg::FAN_MANUAL_MODE)?;
                 let next_fan_mode = (prev_fan_mode | ec_reg::FAN_MANUAL_MODE_BIT)
                     & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
                 if next_fan_mode != prev_fan_mode {
@@ -679,7 +688,7 @@ impl WindowsWmiEcBackend {
                     snap.prev_fan_mode = Some(prev_fan_mode);
                 }
             } else {
-                let prev_fan_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
+                let prev_fan_mode = self.read_ec_ctrl(ec_reg::FAN_MANUAL_MODE)?;
                 let next_fan_mode = prev_fan_mode
                     & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
                 if next_fan_mode != prev_fan_mode {
@@ -747,16 +756,14 @@ impl WindowsWmiEcBackend {
     /// Reads battery charge `(start_percent, end_percent)` thresholds (`0x07D0`/`0x07B9`).
     pub fn read_charge_thresholds(&self) -> Result<(u8, u8), PlatformError> {
         let _ec_guard = self.lock_ec();
-        let raw_end = self.transport.read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)?;
+        let raw_end = self.read_ec_ctrl(ec_reg::CHARGE_END_THRESHOLD)?;
         let end = Self::decode_charge_end(raw_end);
         if !((MIN_CHARGE_THRESHOLD_PERCENT + 1)..=MAX_CHARGE_THRESHOLD_PERCENT).contains(&end) {
             return Err(PlatformError::InvalidArgument(
                 "EC reported invalid charge end threshold",
             ));
         }
-        let raw_start = self
-            .transport
-            .read_ec_byte(ec_reg::CHARGE_START_THRESHOLD)?;
+        let raw_start = self.read_ec_ctrl(ec_reg::CHARGE_START_THRESHOLD)?;
         let start = if (MIN_CHARGE_THRESHOLD_PERCENT..end).contains(&raw_start) {
             raw_start
         } else {
@@ -799,7 +806,7 @@ impl WindowsWmiEcBackend {
             ));
         }
         let _ec_guard = self.lock_ec();
-        let prev_end_raw = self.transport.read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)?;
+        let prev_end_raw = self.read_ec_ctrl(ec_reg::CHARGE_END_THRESHOLD)?;
         let prev_end_masked = prev_end_raw & ec_reg::CHARGE_END_MASK;
         let current_end = Self::decode_charge_end(prev_end_raw);
         let end_masked = end_percent & ec_reg::CHARGE_END_MASK;
@@ -824,9 +831,7 @@ impl WindowsWmiEcBackend {
                 return Err(err);
             }
         } else {
-            let prev_start = self
-                .transport
-                .read_ec_byte(ec_reg::CHARGE_START_THRESHOLD)?;
+            let prev_start = self.read_ec_ctrl(ec_reg::CHARGE_START_THRESHOLD)?;
             let wrote_start = if prev_start != start_percent {
                 self.transport
                     .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)?;
@@ -969,7 +974,7 @@ impl WindowsWmiEcBackend {
             ));
         }
         let guard = self.lock_ec();
-        let prev_offset = self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS)?;
+        let prev_offset = self.read_ec_ctrl(ec_reg::CTGP_OFFSET_WATTS)?;
         let wrote_offset = if prev_offset != watts {
             self.transport
                 .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, watts)?;
@@ -1014,7 +1019,7 @@ impl WindowsWmiEcBackend {
         let guard = self.lock_ec();
         let tpp_target: u8 = if watts > 0 { 0xFF } else { 0x00 };
         let prev_tpp = self.transport.read_ec_byte(ec_reg::DB_TPP_TARGET)?;
-        let prev_db = self.transport.read_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS)?;
+        let prev_db = self.read_ec_ctrl(ec_reg::DYNAMIC_BOOST_WATTS)?;
 
         let wrote_tpp = if prev_tpp != tpp_target {
             self.transport
@@ -1253,7 +1258,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
             }
             return Ok(());
         }
-        let prev_ap_oem = self.transport.read_ec_byte(ec_reg::AP_OEM)?;
+        let prev_ap_oem = self.read_ec_ctrl(ec_reg::AP_OEM)?;
         let next_ap_oem = prev_ap_oem | ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
         let mutated_ap_oem = next_ap_oem != prev_ap_oem;
         if mutated_ap_oem {
@@ -1323,7 +1328,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
                     let mut rmw_tracked =
                         |addr: u16, set_bits: u8, clear_bits: u8| -> Result<(), PlatformError> {
                             let mask = set_bits | clear_bits;
-                            let prev = self.transport.read_ec_byte(addr)?;
+                            let prev = self.read_ec_ctrl(addr)?;
                             let next = (prev & !clear_bits) | set_bits;
                             if next != prev {
                                 self.transport.write_ec_byte(addr, next)?;
@@ -2922,5 +2927,59 @@ mod tests {
             backend.read_perf_profile(),
             Err(PlatformError::Unavailable)
         ));
+
+        // RC-047: non-vacuous FAN_MANUAL_MODE == 0xFF with CUSTOM_MODE_ENABLE == 0x00.
+        transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, 0x00);
+        transport.set_reg(ec_reg::FAN_MANUAL_MODE, u8::MAX);
+        assert!(matches!(
+            backend.read_perf_profile(),
+            Err(PlatformError::Unavailable)
+        ));
+
+        // RC-046: inline EC RMWs must fail closed on 0xFF without writing.
+        let has_writes = |t: &MockWmiEcTransport| {
+            t.ops()
+                .iter()
+                .any(|op| matches!(op, WmiEcOp::WriteByte { .. }))
+        };
+        transport.set_reg(uwcc_ec_reg::AP_OEM_6, u8::MAX);
+        transport.clear_ops();
+        assert!(matches!(
+            backend.set_perf_profile(2),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(!has_writes(&transport));
+
+        transport.set_reg(ec_reg::AP_OEM, u8::MAX);
+        transport.clear_ops();
+        assert!(matches!(
+            backend.set_tdp(0, 55),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(!has_writes(&transport));
+
+        transport.set_reg(ec_reg::CHARGE_END_THRESHOLD, 80);
+        transport.set_reg(ec_reg::CHARGE_START_THRESHOLD, u8::MAX);
+        assert!(matches!(
+            backend.read_charge_thresholds(),
+            Err(PlatformError::Unavailable)
+        ));
+        transport.set_reg(ec_reg::CHARGE_END_THRESHOLD, u8::MAX);
+        transport.clear_ops();
+        assert!(matches!(
+            backend.set_charge_thresholds(70, 80),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(!has_writes(&transport));
+
+        // DB_TPP_TARGET (0x0745) legitimately holds 0xFF when Dynamic Boost is active.
+        transport.set_reg(ec_reg::DB_TPP_TARGET, u8::MAX);
+        transport.set_reg(ec_reg::DYNAMIC_BOOST_WATTS, 15);
+        transport.set_reg(ec_reg::CTGP_DB_CTRL, 0x03);
+        backend
+            .set_dynamic_boost_watts(0)
+            .expect("DB_TPP_TARGET == 0xFF is valid active state and must not fail");
+        assert_eq!(transport.get_reg(ec_reg::DB_TPP_TARGET), Some(0x00));
+        assert_eq!(transport.get_reg(ec_reg::DYNAMIC_BOOST_WATTS), Some(0));
     }
 }
