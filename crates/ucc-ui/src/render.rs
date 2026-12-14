@@ -364,6 +364,8 @@ pub fn export(dir: &Path) -> Result<()> {
         ("summary-compact", 0, 0),
         ("manual", 2, 2),
         ("center", 0, 0),
+        ("dashboard", 0, 0),
+        ("dashboard-wide", 0, 0),
         ("monitor", 0, 1),
         ("unified", 0, 1),
         ("narrow", 0, 1),
@@ -465,6 +467,12 @@ pub fn export(dir: &Path) -> Result<()> {
             }
         }
         s.vm.pref.modular = name == "center";
+        s.vm.home_editing = name == "dashboard";
+        if name == "dashboard-wide" {
+            s.vm.command("home-size:7:2");
+            s.vm.command("home-toggle:8");
+            s.vm.command("home-move:2:1");
+        }
         s.vm.pref.rail = matches!(name, "light");
         s.vm.pro = true;
         s.vm.pref.english = matches!(name, "light" | "hcLight");
@@ -721,6 +729,22 @@ fn dirty_strip() -> Result<()> {
             .dispatch_event(WindowEvent::PointerReleased { position, button });
         assert_eq!(clicked.borrow().as_str(), expected);
     }
+    s.vm.command("home-edit");
+    s.view.update(&s.ui, &s.vm)?;
+    s.draw();
+    let button = PointerEventButton::Left;
+    let position = slint::LogicalPosition::new(280., 261.);
+    s.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    s.ui.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    let position = slint::LogicalPosition::new(280., 349.);
+    s.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    s.ui.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert_eq!(clicked.borrow().as_str(), "home-move:1:3");
+    s.vm.command("home-edit");
     s.vm.command("language");
     s.view.update(&s.ui, &s.vm)?;
     s.draw();

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod dashboard;
 pub(crate) mod metrics;
 use crate::{
     about_docs, color_wheel, device_policy,
@@ -14,9 +15,9 @@ use ucc_i18n::Message::{self as M, *};
 use ucc_ui::{
     AboutDocBlock, AboutDocItem, AboutPackageRow, BannerItem, ChartCardData, ChartSample, Choice,
     ColorSwatchItem, CoolPresetTileData, CoreClusterData, CoreSingleData, CurveKnot,
-    DevicePolicyRow, DiagPair, FanMeterData, HomeModuleData, LangOptionData, LeaseRowData,
-    MetricFilterItem, PolicyTripleRow, ProcessRowData, ProfileListItem, SearchHit, Shell,
-    SleepBand, Style, ThreadTileData, TimeSeriesItem, TipRow,
+    DevicePolicyRow, DiagPair, FanMeterData, LangOptionData, LeaseRowData, MetricFilterItem,
+    PolicyTripleRow, ProcessRowData, ProfileListItem, SearchHit, Shell, SleepBand, Style,
+    ThreadTileData, TimeSeriesItem, TipRow,
 };
 
 fn list<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
@@ -936,6 +937,7 @@ impl View {
         } else {
             ui.set_remove_prompt(Default::default());
         }
+        ui.set_can_undo_home(v.undo_home.is_some() && v.message == Some(Done));
         ui.set_can_undo_removal(
             v.undo_removal.is_some() && matches!(v.message, Some(Done | Failed | Busy)),
         );
@@ -1298,30 +1300,7 @@ fn update_overview(ui: &Shell, v: &Vm) {
 
         // Unified modular overview widgets
         ui.set_home_editing(v.home_editing);
-        let mods: Vec<HomeModuleData> = v
-            .pref
-            .home_order
-            .iter()
-            .filter(|&&id| (id as usize) < v.pref.home_modules.len())
-            .map(|&id| {
-                let (title, nav) = match id {
-                    0 => (t(ModuleHero), "hub:1"),
-                    1 => (t(ModuleSensors), "hub:0"),
-                    2 => (t(ModuleChartCooling), "jump:0:1"),
-                    3 => (t(ChargeLimit), "hub:3"),
-                    4 => (t(FanBoost), "hub:2"),
-                    5 => (t(Lighting), "hub:4"),
-                    _ => (t(Screenshot), "hub:1"),
-                };
-                HomeModuleData {
-                    id: id as i32,
-                    title: title.into(),
-                    visible: v.pref.home_modules[id as usize],
-                    nav_cmd: nav.into(),
-                }
-            })
-            .collect();
-        set_model(ui.get_home_modules(), |m| ui.set_home_modules(m), mods);
+        dashboard::update(ui, v);
 
         let cur_end = v.get("GetChargeEndThreshold").as_u64();
         let avail_ends: Vec<Choice> = array(v.get("GetChargeEndAvailableThresholds"))

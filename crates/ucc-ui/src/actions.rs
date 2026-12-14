@@ -71,6 +71,9 @@ impl Vm {
         {
             self.curve_prompt = None;
         }
+        if cmd != "undo-home" {
+            self.undo_home = None;
+        }
         if !matches!(cmd, "undo-removal" | "confirm") {
             self.undo_removal = None;
         }
@@ -286,6 +289,12 @@ impl Vm {
                     return None;
                 }
             }
+            "home-size" => {
+                let (id, size) = idx()?;
+                let id = id.parse::<usize>().ok()?;
+                let size = size.parse::<u8>().ok().filter(|n| (1..=3).contains(n))?;
+                *self.pref.home_sizes.get_mut(id)? = size;
+            }
             "home-move" => {
                 self.pref.normalize_home();
                 let (pos_s, dir) = idx()?;
@@ -293,17 +302,33 @@ impl Vm {
                 if pos >= crate::settings::HOME_MODULE_COUNT {
                     return None;
                 }
-                match dir {
-                    "up" if pos > 0 => self.pref.home_order.swap(pos, pos - 1),
-                    "down" if pos + 1 < crate::settings::HOME_MODULE_COUNT => {
-                        self.pref.home_order.swap(pos, pos + 1)
-                    }
-                    _ => return None,
+                let to = match dir {
+                    "up" => pos.checked_sub(1)?,
+                    "down" => pos + 1,
+                    target => target.parse::<usize>().ok()?,
+                };
+                if to >= self.pref.home_order.len() {
+                    return None;
                 }
+                let id = self.pref.home_order.remove(pos);
+                self.pref.home_order.insert(to, id);
+            }
+            "undo-home" => {
+                let previous = self.undo_home.take()?;
+                self.pref.home_order = previous.order;
+                self.pref.home_modules = previous.visible;
+                self.pref.home_sizes = previous.sizes;
             }
             "home-reset" => {
+                self.undo_home = Some(crate::settings::HomeLayout {
+                    visible: self.pref.home_modules.clone(),
+                    order: self.pref.home_order.clone(),
+                    sizes: self.pref.home_sizes,
+                });
+                self.message = Some(Done);
                 self.pref.home_modules = crate::settings::default_home_modules();
                 self.pref.home_order = crate::settings::default_home_order();
+                self.pref.home_sizes.fill(1);
             }
             "home-boost" => {
                 if self.fan_boost {

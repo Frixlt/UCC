@@ -100,7 +100,17 @@ export struct HomeModuleData {
     id: int,
     title: string,
     visible: bool,
-    nav-cmd: string,
+    size: int,
+    columns: int,
+}
+
+export struct HomeCell {
+    id: int,
+    fraction: float,
+}
+
+export struct HomeRow {
+    cells: [HomeCell],
 }
 
 export struct SleepBand {

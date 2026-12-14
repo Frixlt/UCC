@@ -53,20 +53,49 @@ pub struct Preferences {
     pub iso: bool,
     pub home_modules: Vec<bool>,
     pub home_order: Vec<u8>,
+    pub home_sizes: [u8; HOME_MODULE_COUNT],
     pub pinned_profiles: Vec<String>,
     pub custom_colors: Vec<String>,
     pub hidden_builtin_profiles: Vec<String>,
     pub hidden_builtin_fan_profiles: Vec<String>,
 }
 
-pub const HOME_MODULE_COUNT: usize = 7;
+// IDs 0..6 are persisted in appearance.json. Split the old sensor group
+// (1) into CPU / GPU / battery, and the graph (2) from cooling.
+pub const HOME_MODULE_COUNT: usize = 11;
+pub struct HomeLayout {
+    pub visible: Vec<bool>,
+    pub order: Vec<u8>,
+    pub sizes: [u8; HOME_MODULE_COUNT],
+}
+
+pub const HOME_CPU: u8 = 1;
+pub const HOME_CHART: u8 = 2;
+pub const HOME_GPU: u8 = 7;
+pub const HOME_BATTERY: u8 = 8;
+pub const HOME_COOLING: u8 = 9;
+pub const HOME_LEASES: u8 = 10;
 
 pub fn default_home_modules() -> Vec<bool> {
-    vec![true, true, true, false, false, false, false]
+    vec![
+        true, true, true, false, false, false, false, true, true, true, true,
+    ]
 }
 
 pub fn default_home_order() -> Vec<u8> {
-    vec![0, 1, 2, 3, 4, 5, 6]
+    vec![
+        0,
+        HOME_CPU,
+        HOME_GPU,
+        HOME_BATTERY,
+        HOME_CHART,
+        HOME_COOLING,
+        3,
+        4,
+        5,
+        6,
+        HOME_LEASES,
+    ]
 }
 
 impl Default for Preferences {
@@ -94,6 +123,7 @@ impl Default for Preferences {
             iso: false,
             home_modules: default_home_modules(),
             home_order: default_home_order(),
+            home_sizes: [1; HOME_MODULE_COUNT],
             pinned_profiles: vec!["quiet".into(), "office".into(), "turbo".into()],
             custom_colors: Vec::new(),
             hidden_builtin_profiles: Vec::new(),
@@ -160,21 +190,40 @@ impl Preferences {
             let old = self.home_modules.clone();
             self.home_modules = vec![true, true, true, old[0], old[1], old[2], old[3]];
         }
-        while self.home_modules.len() < HOME_MODULE_COUNT {
-            self.home_modules.push(false);
+        if self.home_modules.len() == 7 {
+            let sensors = self.home_modules[1];
+            let cooling = self.home_modules[2];
+            self.home_modules.extend([sensors, sensors, cooling, true]);
         }
-        self.home_modules.truncate(HOME_MODULE_COUNT);
-
-        let valid_order = self.home_order.len() == HOME_MODULE_COUNT
-            && (0..HOME_MODULE_COUNT as u8).all(|id| self.home_order.contains(&id));
-        if !valid_order {
-            if self.home_order.len() == 4 && (0..4u8).all(|id| self.home_order.contains(&id)) {
-                let mut next = vec![0, 1, 2];
-                next.extend(self.home_order.iter().map(|id| id + 3));
-                self.home_order = next;
-            } else {
-                self.home_order = default_home_order();
+        if self.home_modules.len() != HOME_MODULE_COUNT {
+            self.home_modules = default_home_modules();
+        }
+        let order_ok = |order: &[u8], n: u8| {
+            order.len() == usize::from(n) && (0..n).all(|id| order.contains(&id))
+        };
+        if order_ok(&self.home_order, 4) {
+            let mut next = vec![0, 1, 2];
+            next.extend(self.home_order.iter().map(|id| id + 3));
+            self.home_order = next;
+        }
+        if order_ok(&self.home_order, 7) {
+            let mut next = Vec::with_capacity(HOME_MODULE_COUNT);
+            for &id in &self.home_order {
+                next.push(id);
+                match id {
+                    HOME_CPU => next.extend([HOME_GPU, HOME_BATTERY]),
+                    HOME_CHART => next.push(HOME_COOLING),
+                    _ => {}
+                }
             }
+            next.push(HOME_LEASES);
+            self.home_order = next;
+        }
+        if !order_ok(&self.home_order, HOME_MODULE_COUNT as u8) {
+            self.home_order = default_home_order();
+        }
+        for size in &mut self.home_sizes {
+            *size = (*size).clamp(1, 3);
         }
     }
 

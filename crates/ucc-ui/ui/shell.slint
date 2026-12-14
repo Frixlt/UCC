@@ -17,6 +17,7 @@ import {
     DiagPair,
     FanMeterData,
     HomeModuleData,
+    HomeRow,
     Icon,
     Icons,
     KeyTileData,
@@ -307,6 +308,7 @@ export component Shell inherits Window {
     in property <string> remove-action;
     in property <string> remove-cancel;
     in property <bool> can-undo-removal;
+    in property <bool> can-undo-home;
     in property <string> toast-text: "";
     in property <bool> ctrl-held;
     in-out property <int> anim-tick: 0;
@@ -326,6 +328,7 @@ export component Shell inherits Window {
     in property <string> wc-status;
     in property <bool> home-editing;
     in property <[HomeModuleData]> home-modules;
+    in property <[HomeRow]> home-rows;
     in property <[Choice]> charge-limit-choices;
     in property <bool> fan-boost-on;
     in property <bool> rgb-on;
@@ -1205,6 +1208,7 @@ export component Shell inherits Window {
                             leases: root.leases;
                             home-editing: root.home-editing;
                             home-modules: root.home-modules;
+                            home-rows: root.home-rows;
                             charge-limit-choices: root.charge-limit-choices;
                             fan-boost-on: root.fan-boost-on;
                             rgb-on: root.rgb-on;
@@ -1551,7 +1555,7 @@ export component Shell inherits Window {
                 HorizontalLayout {
                     padding-left: 14px;
                     spacing: 12px;
-                    padding-right: root.can-undo-removal ? 6px : 14px;
+                    padding-right: root.can-undo-removal || root.can-undo-home ? 6px : 14px;
                     padding-top: 6px;
                     padding-bottom: 6px;
                     Text {
@@ -1562,10 +1566,10 @@ export component Shell inherits Window {
                         vertical-alignment: center;
                         overflow: elide;
                     }
-                    if root.can-undo-removal: ActionButton {
+                    if root.can-undo-removal || root.can-undo-home: ActionButton {
                         compact: true;
                         text: root.t.undo-word;
-                        clicked => { root.action("undo-removal"); }
+                        clicked => { root.action(root.can-undo-home ? "undo-home" : "undo-removal"); }
                     }
                 }
             }

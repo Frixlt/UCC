@@ -795,21 +795,21 @@ fn hardware_limits_ctgp_wheel_snap_dashboard_and_hsv_popover() -> Result<()> {
     vp_create.command("restore-builtin-profiles");
     assert!(vp_create.pref.hidden_builtin_profiles.is_empty());
 
-    // Unified 7-module home dashboard toggle, reorder & reset
+    // Home dashboard toggle, reorder & reset
     let mut vh = vm(0, 0);
     assert_eq!(
         vh.pref.home_modules,
-        vec![true, true, true, false, false, false, false]
+        crate::settings::default_home_modules()
     );
     vh.command("home-toggle:3");
     assert!(vh.pref.home_modules[3]);
     vh.command("home-move:1:up");
     assert_eq!(vh.pref.home_order[0], 1);
     vh.command("home-reset");
-    assert_eq!(vh.pref.home_order, vec![0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(vh.pref.home_order, crate::settings::default_home_order());
     assert_eq!(
         vh.pref.home_modules,
-        vec![true, true, true, false, false, false, false]
+        crate::settings::default_home_modules()
     );
 
     // HSV SV + Hue bar preserve hue across black/white
@@ -1742,4 +1742,35 @@ fn power_label_uses_only_the_selected_connected_supply() {
     v.power = PowerSource::Ac;
     v.data.remove("GetSystemInfoJSON");
     assert_eq!(view::metrics::power_source(&v), "USB-C PD");
+}
+
+#[test]
+fn dashboard_migrates_order_visibility_and_undoes_reset() -> Result<()> {
+    let mut v = vm(0, 0);
+    v.pref.home_order = vec![3, 2, 1, 0, 4, 5, 6];
+    v.pref.home_modules = vec![true, false, true, true, false, false, false];
+    v.pref.normalize_home();
+    assert_eq!(v.pref.home_order, [3, 2, 9, 1, 7, 8, 0, 4, 5, 6, 10]);
+    assert!(v.pref.home_modules[9]);
+    assert!(!v.pref.home_modules[7] && !v.pref.home_modules[8]);
+    v.command("home-toggle:7");
+    v.command("home-move:4:0");
+    v.command("home-size:7:2");
+    let prefs = serde_json::to_value(&v.pref)?;
+    v.command("home-reset");
+    assert!(v.undo_home.is_some());
+    assert_eq!(v.pref.home_sizes[7], 1);
+    v.command("undo-home");
+    assert_eq!(serde_json::to_value(&v.pref)?, prefs);
+    assert_eq!(v.pref.home_order[0], 7);
+    assert_eq!(v.pref.home_sizes[7], 2);
+    v.command("home-move:0:999");
+    v.command("home-size:7:4");
+    assert_eq!(serde_json::to_value(&v.pref)?, prefs);
+    let mut old: Preferences = serde_json::from_value(
+        json!({"home_order":[2,0,1,3],"home_modules":[true,false,true,false]}),
+    )?;
+    old.normalize_home();
+    assert_eq!(old.home_order, [0, 1, 7, 8, 2, 9, 5, 3, 4, 6, 10]);
+    Ok(())
 }
