@@ -2361,6 +2361,7 @@ async fn main() {
                 if let Ok(args) = sig.args() {
                     let policy_raw = args.json;
                     let mut source_changed = false;
+                    let was_policy_dirty = policy_dirty;
                     if let Some(policy_val) = parse_non_empty_json_object(&policy_raw) {
                         policy_dirty = false;
                         state.policy_mode = Some(parse_policy_mode_value(&policy_val));
@@ -2393,7 +2394,7 @@ async fn main() {
                             )
                             .await;
                     }
-                    if source_changed {
+                    if source_changed || (was_policy_dirty && !policy_dirty) {
                         state.schedule_refresh_check(&comp_tx);
                     }
                 }

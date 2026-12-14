@@ -908,6 +908,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn parse_fan_points_json(points_json: &str) -> Option<Vec<FanPoint>> {
+        if points_json.len() > 1024 * 1024 {
+            return None;
+        }
         let mut val: Value = serde_json::from_str(points_json).ok()?;
         let arr = val.as_array_mut()?;
         if !round_point_array_coords(arr) {
@@ -2304,6 +2307,9 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if fan_profiles_json.len() > 1024 * 1024 {
+            return false;
+        }
         let Ok(mut raw_val) = serde_json::from_str::<Value>(fan_profiles_json) else {
             return false;
         };

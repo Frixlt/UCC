@@ -161,14 +161,7 @@ impl SettingsManager {
                     if k.trim().is_empty() {
                         return None;
                     }
-                    if let Some(id_val) = v.as_object().and_then(|obj| obj.get("id")) {
-                        if !id_val.is_null() {
-                            let id_str = id_val.as_str()?;
-                            if !id_str.is_empty() && id_str != k {
-                                return None;
-                            }
-                        }
-                    }
+                    validate_legacy_custom_fan_entry_id(k, v).ok()?;
                     validate_legacy_fan_profile_pump_safety(k, v, 0).ok()?;
                     settings
                         .custom_fan_profiles
@@ -369,20 +362,7 @@ impl SettingsManager {
                 ));
             }
             let val: serde_json::Value = serde_json::from_str(v)?;
-            if let Some(id_val) = val.as_object().and_then(|obj| obj.get("id")) {
-                if !id_val.is_null() {
-                    let Some(id_str) = id_val.as_str() else {
-                        return Err(ConfigError::Validation(format!(
-                            "customFanProfiles[{k:?}] has non-string id"
-                        )));
-                    };
-                    if !id_str.is_empty() && id_str != k {
-                        return Err(ConfigError::Validation(format!(
-                            "customFanProfiles[{k:?}] embedded id {id_str:?} does not match key"
-                        )));
-                    }
-                }
-            }
+            validate_legacy_custom_fan_entry_id(k, &val)?;
             validate_legacy_fan_profile_pump_safety(k, &val, 0)?;
             fanp_json.insert(k.clone(), val);
         }
@@ -814,6 +794,35 @@ fn validate_legacy_profile_pump_safety(
         )));
     }
     validate_legacy_fan_profile_pump_safety(&format!("profiles.{profile_id}.fan"), fan, 0)
+}
+
+fn validate_legacy_custom_fan_entry_id(
+    k: &str,
+    val: &serde_json::Value,
+) -> Result<(), ConfigError> {
+    let parsed_string;
+    let effective = match val {
+        serde_json::Value::String(raw) => {
+            parsed_string = serde_json::from_str::<serde_json::Value>(raw)?;
+            &parsed_string
+        }
+        other => other,
+    };
+    if let Some(id_val) = effective.as_object().and_then(|obj| obj.get("id")) {
+        if !id_val.is_null() {
+            let Some(id_str) = id_val.as_str() else {
+                return Err(ConfigError::Validation(format!(
+                    "customFanProfiles[{k:?}] has non-string id"
+                )));
+            };
+            if !id_str.is_empty() && id_str != k {
+                return Err(ConfigError::Validation(format!(
+                    "customFanProfiles[{k:?}] embedded id {id_str:?} does not match key"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_legacy_fan_profile_pump_safety(

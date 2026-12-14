@@ -208,11 +208,14 @@ impl Win32IpcProxy {
                         Err(err @ NamedPipeError::InvalidAcl(_)) => {
                             return Err(map_named_pipe_error(err));
                         }
-                        Err(NamedPipeError::Io(ref io_err))
-                            if io_err.kind() == std::io::ErrorKind::PermissionDenied
-                                || io_err.raw_os_error() == Some(5) =>
+                        Err(NamedPipeError::Io(ref msg))
+                            if msg.contains("(Win32 error 5)")
+                                || msg.to_ascii_lowercase().contains("access denied")
+                                || msg.to_ascii_lowercase().contains("permission denied") =>
                         {
-                            return Err(zbus::Error::Failure(format!("AccessDenied: {io_err}")));
+                            return Err(zbus::Error::FDO(Box::new(
+                                zbus::fdo::Error::AccessDenied(msg.clone()),
+                            )));
                         }
                         Err(_) => {}
                     }
@@ -282,11 +285,14 @@ impl Win32IpcProxy {
                         Err(connect_err @ NamedPipeError::InvalidAcl(_)) => {
                             Err(map_named_pipe_error(connect_err))
                         }
-                        Err(NamedPipeError::Io(ref io_err))
-                            if io_err.kind() == std::io::ErrorKind::PermissionDenied
-                                || io_err.raw_os_error() == Some(5) =>
+                        Err(NamedPipeError::Io(ref msg))
+                            if msg.contains("(Win32 error 5)")
+                                || msg.to_ascii_lowercase().contains("access denied")
+                                || msg.to_ascii_lowercase().contains("permission denied") =>
                         {
-                            Err(zbus::Error::Failure(format!("AccessDenied: {io_err}")))
+                            Err(zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+                                msg.clone(),
+                            ))))
                         }
                         Err(_) => Err(map_named_pipe_error(err)),
                     }
