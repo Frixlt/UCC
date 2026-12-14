@@ -85,20 +85,80 @@
 | `048D:600B` | Per-key RGB-клавиатура (ITE 8291r3, шасси `0x1A` X6AR55xY) | **Только `0xFF03`** (коллекция `0xFF89` на `MI_00` НЕ управляет светодиодами!) | 9-байтные Feature Reports (`0x08`, `0x09`, `0x12`, `0x14`, `0x16`, `0x80`); 65-байтные Output Reports: либо 6 строк × 21 столбец (`0x16 0x00 row` + `[0x00, 0x00, B[21], G[21], R[21]]`), либо 8 пакетов через `0x12`. Яркость `0..=50` (`0x32`). | [open-uniwill-cc ite.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/ite.py) |
 | `048D:CE00` | 4-зонная RGB-клавиатура (`0xFF12`) **или** Per-key ITE 8291 rev `0.03` (`VersionNumber == 3`, `OutputLen == 65`) | `0xFF12` (4-зонная, напр. Tsunami `0x73C = 0x07`, FW `11.5`) или `0xFF03` / `Usage == 1` (per-key) | 4-зонная: цвета в слоты палитры `1..=4` командой `0x14`, применение `0x08 0x02 0x01 0x00 <light> 0x08 0x00 0x00`; перед сменой эффекта обязательна остановка `0x08 0x05` + `0x08 0x01` + пауза 30 мс. Per-key rev `0.03`: протокол строк `0x16` + 65-байтный Output Report и `0x08 0x02 0x33 0x00 <0..50> 0 0 <save>`. | [open-uniwill-cc ite.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/ite.py), [MechControl-RE peripherals.cpp](https://github.com/Liddo-kun/MechControl-RE/blob/main/src/peripherals.cpp) |
 | `048D:7000` | Многозонная световая полоса (`HIDLightbar4`: hinge / base / logo) | `0xFF03` | Опрос зон `0xA2`; яркость `0..=50` (`[0, 8, 0x16, 0x24, 0x32]`); `0x14` принимает `flag = 1|2|3` (зона) и `index = 1..7` (палитра); `0x08` принимает `ctrl = 0x21|0x22|0x23`. Для `base` (`0x22`) в статическом режиме требуется повторная отправка `0x08` через 500 мс. Сохраняет состояние после сна. | [open-uniwill-cc ite.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/ite.py) |
-| `048D:7001` | Световая полоса 2025 (`0x1A` X6AR55xY / XMG NEO 16 E25 / Stellaris Gen7) + Zone 3 логотип | `0xFF03` (`Usage == 2`) | Без `0xA2`; яркость `0..=100` (`0x64`); обязательный `power_on`: `0x1A 0x02 0x01 0x04 0 0 0 0x01` (при старте и после сна!); цвет: `0x14 0x00 0x01 R G B` (`ite.py`) или `0x14 0x02 0x01 R G B` (`peripherals.cpp`); эффект: `0x08 0x22 0x01 0x01 <0..100> 0x01 0 0`; выключение: `0x12 0x00 0x03`, `0x08 0x05`, `0x08 0x01 0x02`, `0x1A 0x02 0x00 ... 0x01`. | [open-uniwill-cc ite.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/ite.py), [MechControl-RE peripherals.cpp](https://github.com/Liddo-kun/MechControl-RE/blob/main/src/peripherals.cpp) |
-| Прочие ITE PID | Клавиатуры: `6000..6004, 6006, 6007, 600A`; полосы: `6005, 6008, 6010` | Клавиатуры: приоритет `0xFF03 > 0xFF12 > 0xFF02`; полосы: `0xFF03` | Единое семейство Feature Reports `0x08`/`0x09`/`0x12`/`0x14`/`0x16`/`0x80`. | [open-uniwill-cc ite.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/ite.py) |
+| `048D:7001` | Световая полоса 2025 (`0x1A` X6AR55xY / XMG NEO 16 E25 / Stellaris Gen7) + Zone 3 логотип | `0xFF03` (`Usage == 2`) | На FW `31.05`: `0x80` возвращает `31 05`, `0xA2` возвращает `01` (см. `§3.3.1`); яркость `0..=100` (`0x64`); обязательный `power_on`: `0x1A 0x02 0x01 0x04 0 0 0 0x01` (при старте и после сна!); цвет: `0x14 0x00 0x01 R G B` (`ite.py`) или `0x14 0x02 0x01 R G B` (`peripherals.cpp`, 7-слотовая палитра `1..=7`); эффект: `0x08 0x22 0x01 0x01 <0..100> 0x01 0 0`; выключение: `0x12 0x00 0x03`, `0x08 0x05`, `0x08 0x01 0x02`, `0x1A 0x02 0x00 ... 0x01`. | [open-uniwill-cc ite.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/ite.py), [MechControl-RE peripherals.cpp](https://github.com/Liddo-kun/MechControl-RE/blob/main/src/peripherals.cpp) |
+| Прочие ITE PID | Клавиатуры: `6000..6004, 6006, 6007, 600A, 600C`; полосы: `6005, 6008, 6010` | Клавиатуры: приоритет `0xFF03 > 0xFF12 > 0xFF02`; полосы: `0xFF03` | Единое семейство Feature Reports `0x08`/`0x09`/`0x12`/`0x14`/`0x16`/`0x80`/`0x88`/`0xA2`; калибровка цветов `WKDColor` по `0x0742`/`0x073D`/`0xA2` (см. `calibration.rs` и [`yaoshi-16-ultra/docs/05-hid-keyboard-048d-600b.md`](./yaoshi-16-ultra/docs/05-hid-keyboard-048d-600b.md)). | [open-uniwill-cc ite.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/ite.py) |
 
 ### 3.2 EC-регистры клавиатуры и официальный драйвер `uniwill-acpi.c`
 
 | Адрес EC | Имя / назначение | Доступ | Битовая структура и поведение | Источники |
 |---|---|---|---|---|
 | `0x073C` | `KB_ID` (подтип клавиатуры ITE) | RO | Используется совместно с `usage_page` и старшим байтом версии FW (`0x80`) для выбора таблицы раскладки и цветокоррекции (`FF02 -> type 4`; `FF12 -> type 2/3 (4-zone)`; `FF03` + `FW 0x14/0x13/0x16/0x12/0x20` + код `0x073C` -> per-key типы `5..0x12`). `0x073D` (`LED_VENDOR_2`) и `0x0742` (биты `2,3,6,7`) задают производителя диодов. | [open-uniwill-cc ite.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/ite.py), [open-uniwill-cc keyboard.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/keyboard.py), [open-uniwill-cc Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md) |
-| `0x0741` | `EC_ADDR_AP_OEM` / `AP_EXIST` | R/W | `BIT(0)` (`0x01`): `ENABLE_MANUAL_CTRL` / приложение запущено; **`BIT(3)` (`0x08`): `ITE_KBD_EFFECT_REACTIVE`** — EC пересылает нажатия клавиш в ITE-контроллер для аппаратных реактивных эффектов (`Reactive 0x04`, `Ripple 0x06`, `Aurora 0x0E`, `Spark 0x11` при `dir=1`). | [Linux uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c), [open-uniwill-cc Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md), [open-uniwill-cc ite.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/ite.py) |
+| `0x0741` | `EC_ADDR_AP_OEM` / `AP_EXIST` | R/W | `BIT(0)` (`0x01`): `ENABLE_MANUAL_CTRL` / приложение запущено; **`BIT(3)` (`0x08`): `ITE_KBD_EFFECT_REACTIVE`** — EC пересылает нажатия клавиш в ITE-контроллер для аппаратных реактивных эффектов (в `open-uniwill-cc`: `Reactive 0x04`, `Ripple 0x06`, `Aurora 0x0E`, `Spark 0x11` при `dir=1`; живая верификация на `X6AR55xY` / `048D:600B` подтвердила реактивные эффекты на кодах `0x07`, `0x08`, `0x0F`, `0x12` при `0x0741 BIT(3) = 1`, см. `§3.3.2`). | [Linux uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c), [open-uniwill-cc Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md), [open-uniwill-cc ite.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/ite.py) |
 | `0x0766` | `EC_ADDR_SUPPORT_2` | RO | **`BIT(2)` (`0x04`): `RGB_KEYBOARD`** — однозонная RGB-клавиатура под управлением EC (без USB-контроллера ITE, напр. MECHREVO Aurora X); **`BIT(5)` (`0x20`): `CHINA_MODE`** — разрешает хосту управлять цветом (без него EC может сбрасывать/гасить подсветку; драйвер Linux при `BIT(5)=0` взводит `0x0782 BIT(6)` `ENABLE_CHINA_MODE`). | [Linux uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c), [MechControl-RE ec.h](https://github.com/Liddo-kun/MechControl-RE/blob/main/src/ec.h), [open-uniwill-cc keyboard.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/keyboard.py) |
 | `0x078C` | `EC_ADDR_KBD_STATUS` | R/W | `BIT(0)` (`0x01`): `KBD_WHITE_ONLY` (ненадёжен на части моделей); `BIT(1)` (`0x02`): `KBD_POWER_OFF` (1 = выкл); `BIT(3:2)`: `KBD_TURBO_LEVEL_MASK`; `BIT(4)` (`0x10`): `KBD_APPLY` (обязателен при каждой записи); `BIT(7:5)` (`0xE0`): `KBD_BRIGHTNESS_MASK` (`0..=4`; значения `5..=7` сбрасывают подсветку в `0`). | [Linux uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c), [open-uniwill-cc Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md), [open-uniwill-cc keyboard.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/keyboard.py) |
 | `0x0769..=0x076B` + `0x0767 BIT(5)` | `EC_ADDR_RGB_RED/GREEN/BLUE` + `RGB_APPLY_COLOR` | R/W | Однозонная RGB-клавиатура через EC: каналы `0..=50` (`KBD_LED_MAX_INTENSITY = 50`). **Квирк EC**: `0x00, 0x00, 0x00` трактуется EC как сброс к заводскому цвету по умолчанию — `uniwill-acpi.c` подменяет его на `0x01, 0x01, 0x01`, а `MechControl-RE` выставляет яркость `level = 0`. После записи каналов обязательна запись `0x0767 BIT(5)` (`0x20`) и затем `0x078C` с `BIT(4)` (`0x10`). | [Linux uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c), [MechControl-RE peripherals.cpp](https://github.com/Liddo-kun/MechControl-RE/blob/main/src/peripherals.cpp), [open-uniwill-cc keyboard.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/lighting/keyboard.py) |
 
 **О поддержке 4-зонной клавиатуры в `uniwill-acpi.c`**: в официальном драйвере ядра [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c) **нет** регистров для 4-зонной EC-клавиатуры — через EC управляются только одноцветная (белая, 2 или 4 уровня яркости, с маппингом WMI OSD `LEVEL0/2/4 -> 0/1/2` для 3-уровневых плат) и однозонная RGB-клавиатура (`0x0769..=0x076B` + `0x0767 BIT(5)` + `0x078C`). Четырёхзонные клавиатуры Uniwill работают поверх USB HID ITE (`048D:CE00`, `usage_page = 0xFF12`).
+
+### 3.3 Верифицированные на железе карты аппаратных эффектов (`X6AR55xY`, 2026-12-14)
+
+#### 3.3.1 Световая полоса `048D:7001` (`ITE Device(8233)`, FW `31.05`, Zone 2 / Zone 1 / Zone 3)
+
+- **Идентификация и чтение состояния:** `0x80` -> `00 80 31 05 00 00 00 00 00`; `0xA2` -> `00 A2 01 00 00 00 00 00 00`; `0x88` -> чтение текущего пакета эффекта `[ctrl, eff, speed, bright, color_arg, dir, ...]`.
+- **Пакет 7-слотовой палитры (зоны `1..=3`):** `[0x00, 0x14, zone, slot (1..=7), R, G, B, 0x00, save]`.
+- **Пакет эффекта (строго без записи во flash, `save = 0x00`):** `[0x00, 0x08, ctrl (0x21 Hinge | 0x22 Front | 0x23 Logo), effect, speed, brightness_0_100, color_arg, dir (0..=4), save]`. При `color_arg = 0x01..=0x07` используется один выбранный слот палитры (проверено: `0x02` выводит цвет слота 2); при `color_arg = 0x08` используется вся 7-цветная палитра.
+- **Инверсная шкала скорости и направления (`ControlCenterX 5.56.60.45`):**
+  - Уровни скорости `0..=4` (от медленного к быстрому): `[10, 7, 5, 3, 1]` для Hinge/Front (`0x21`/`0x22`) и `[10, 7, 5, 2, 1]` для Logo (`0x23`).
+  - Направление `dir`: `0` = None, `1` = Left->Right, `2` = Right->Left, `3` = Down->Up / Sync, `4` = Up->Down.
+  - Позонное выключение: `[0x00, 0x08, ctrl, 0xFF, 0x01, 0x32, 0x00, 0x00, save]`.
+  - Тайминги `SetFeature`: выдержка `>= 20 мс` после управляющих `0x08`/`0x14`/`0x1A` (и `100 мс` при `0x14` с `save = 1`), `1 мс` между `SetFeature` и `GetFeature` для `0x80`/`0x88`/`0xA2`.
+
+| Код эффекта (`eff`) | Имя OEM / Поведение при `speed = 0x03, brightness = 0x64, color_arg = 0x08, dir = 0x01` |
+|---|---|
+| `0x01` | **`Static`** — сплошной статический цвет |
+| `0x02` | **`Breathing`** — дыхание со сменой 7 цветов палитры по кругу |
+| `0x03` | **`Wave`** — многоцветная волна (поддерживает `dir`) |
+| `0x04` | **`Clash` (`Center Fill`)** — бегущие огни, поэтапно заполняющие полосу от центра |
+| `0x05` | **`Catchup` (`Running Dots`)** — точечное перемещение цветных огней по отдельным светодиодам |
+| `0x06` | **`Meteor`** — последовательные цветные кометы по 7-слотовой палитре (после прохода одной запускается следующий цвет) |
+| `0x07..=0x16` | Не поддерживаются на FW `31.05` (полоса остаётся погашенной) |
+| `0xFF` | **Zone Off** — позонное выключение (`color_arg = 0x00`, `speed = 0x01`, `brightness = 0x32`) |
+
+- **Ограничения безопасности и квирки FW `31.05`:**
+  - **Запрет `color_arg = 0x00`:** передача `color_arg = 0x00` вызывает аппаратный USB-сброс контроллера (`ENODEV`, перенумерация `/dev/hidraw*`). Допустимый диапазон `color_arg` — `0x01..=0x08`.
+  - **Обязательный `Stop FX` (`0x08 0x05`) перед переключением эффектов:** прямой переход `0x02 -> 0x03` без предварительного `0x08 0x05` вызывает аппаратный USB-сброс (`ENODEV`). После `Stop FX` необходимо восстанавливать Zone 3 (логотип крышки), если он активен.
+  - **Отсутствие хост-буфера per-LED на FW `31.05`:** пробы `0x12` (`0x12 0x00 0x01/0x02/0x03/0x08`, `0x12 0x02 0x01/0x04`) и `0x16` (`0x16 0x00/0x02 0x00..0x05`, планарные и interleaved 64-байтные Output Reports) как с `0x08 0x22 0x33`, так и без него не дали свечения полосы.
+
+#### 3.3.2 Per-key клавиатура `048D:600B` (`ITE Device(8291)`, Usage Page `0xFF03`)
+
+- **Пакет 7-слотовой палитры:** `[0x00, 0x14, 0x00, slot (1..=7), R, G, B, 0x00, 0x00]`.
+- **Пакет встроенного эффекта (`save = 0x00`):** `[0x00, 0x08, 0x02, effect, speed, brightness_0_50, color_arg, dir, 0x00]`.
+- **Возврат в пользовательский per-key режим (`0x33`):** `[0x00, 0x08, 0x02, 0x33, 0x00, brightness_0_50, 0x00, 0x00, 0x00]`.
+- **Реактивные режимы:** эффекты `0x07`, `0x08`, `0x0F`, `0x12` требуют взведённого `EC 0x0741 BIT(3) = 1` (проверено через `/dev/uwcc` в пределах маски RMW `0x0D` ядра `uwcc-rs`).
+
+| Код эффекта (`eff`) | Поведение при `speed = 0x05, brightness = 0x32, color_arg = 0x08, dir = 0x00` | Требование `0x0741 BIT(3)` |
+|---|---|---|
+| `0x01` | `Static` — сплошной статический цвет | Нет |
+| `0x02` | `Breathing` — дыхание со сменой цветов палитры | Нет |
+| `0x03` | `Rainbow Wave` — радужная волна слева направо | Нет |
+| `0x04` | `Raindrop / Twinkle` — редкое загорание случайных клавиш случайными цветами | Нет |
+| `0x05` | `Multi-Zone Static` — позонная статика | Нет |
+| `0x06` | `3-Zone Crystals` — распространение от 3 зон | Нет |
+| `0x07` | `Reactive Ripple` — цветная волна/круги от нажатой клавиши | Да |
+| `0x08` | `Reactive Wave Up` — волна вверх при печати | Да |
+| `0x09` | `Snake` — ползающая разноцветная змейка | Нет |
+| `0x0A` | `Fireflies` — частое загорание и затухание случайных клавиш | Нет |
+| `0x0B` | `Sparkle / Flicker` — мерцание и затухание случайных клавиш | Нет |
+| `0x0C`, `0x0D` | Без действия (сохраняется предыдущий активный эффект при переключении без сброса) | — |
+| `0x0E` | `Row Fill` — поочерёдное заполнение и затухание случайных строк | Нет |
+| `0x0F` | `Reactive Line` — линейная волна вдоль строки от нажатой клавиши | Да |
+| `0x10` | Без действия (сохраняется `0x0F` при переключении без сброса) | — |
+| `0x11` | `Cluster Spark` — мерцание и затухание случайной клавиши и соседних клавиш | Нет |
+| `0x12` | `Reactive Cluster` — вспышка и затухание нажатой клавиши и соседних клавиш | Да |
+| `0x13`, `0x14` | Без действия (сохраняется `0x12` при переключении без сброса) | — |
+| `0x15` | `Gaming Highlight` — подсветка WASD и стрелок раздельными цветами на клавишу | Нет |
+| `0x16` | Без действия (сохраняется `0x15` при переключении без сброса) | — |
+| `0x33` | `User Per-Key Mode` — покадровая 126-клавишная раскладка с хоста (65B Output Reports) | Нет |
 
 ---
 
