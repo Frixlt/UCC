@@ -108,7 +108,8 @@ export component SegmentedControl inherits Rectangle {
             min-height: root.compact ? 26px : 28px;
             border-radius: 6px;
             private property <bool> chip-disabled: root.disabled || item.disabled;
-            background: item.active ? (seg-area.has-hover && !self.chip-disabled ? Style.p.accent-hover : Style.p.accent)
+            background: item.active && !self.chip-disabled
+                ? (seg-area.has-hover ? Style.p.accent-hover : Style.p.accent)
                 : seg-area.has-hover && !self.chip-disabled ? Style.p.card
                 : transparent;
             border-width: item.active && self.chip-disabled ? 1px : 0px;

@@ -153,9 +153,6 @@ impl Desktop {
                 self.refresh.set(true)
             }
             if write.is_some() {
-                if let Some(prev) = vm.fan_boost_pending.take() {
-                    vm.fan_boost = prev;
-                }
                 vm.message = Some(Message::Busy)
             }
             return;
@@ -169,6 +166,10 @@ impl Desktop {
             .unwrap_or_default()
             .as_millis() as i64;
         let since = vm.history_since(now, full || !vm.online);
+        let is_boost_write = matches!(
+            &write,
+            Some(ipc::Call::Read("RevertFanProfiles") | ipc::Call::Text("ApplyFanProfiles", ..))
+        );
         let work = Work {
             light_mode: if vm.route == ipc::Route(4, 1) {
                 vm.selected.min(2)
@@ -185,6 +186,10 @@ impl Desktop {
             vm.pending = true;
             self.poll.stop();
             self.refresh.set(false)
+        } else if is_boost_write {
+            if let Some(prev) = vm.fan_boost_pending.take() {
+                vm.fan_boost = prev;
+            }
         }
     }
     fn schedule(&self, ui: &Shell) {
@@ -487,6 +492,7 @@ fn detect_igpu_available() -> bool {
     false
 }
 
+#[cfg(not(windows))]
 fn detect_on_battery_sync() -> bool {
     #[cfg(target_os = "linux")]
     if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {

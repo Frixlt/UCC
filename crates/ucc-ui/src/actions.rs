@@ -275,6 +275,10 @@ impl Vm {
                 self.pref.home_order = crate::settings::default_home_order();
             }
             "home-boost" => {
+                if self.pending {
+                    self.message = Some(Busy);
+                    return Some(());
+                }
                 if self.fan_boost {
                     self.fan_boost_pending = Some(true);
                     self.fan_boost = false;

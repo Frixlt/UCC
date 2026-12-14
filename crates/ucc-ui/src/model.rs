@@ -194,7 +194,7 @@ impl Draft {
                     .insert("brightness".into(), json!(level));
                 p.keyboard.keyboard_profile_data = data.to_string();
             }
-        } else {
+        } else if profile_brightness(&p).is_some() {
             p.keyboard.keyboard_profile_data.clear();
             p.keyboard.keyboard_profile_id.clear();
             p.selected_keyboard_profile = None;
@@ -775,22 +775,30 @@ impl Vm {
                             "SetKeyboardBacklightStatesJSON" | "SetLightbarSettingsJSON" => 4,
                             _ => 0,
                         };
-                        if hub == 2 {
-                            self.draft.original_fans = self.draft.fans.clone();
-                        }
                         let preserve_profile_draft =
                             hub == 1 && self.route.0 != 1 && self.draft.dirty.contains(&1);
+                        let preserve_fan_draft =
+                            hub == 2 && self.route.0 != 2 && self.draft.dirty.contains(&2);
+                        let preserve_light_draft =
+                            hub == 4 && self.route.0 != 4 && self.draft.dirty.contains(&4);
+                        if hub == 2 && !preserve_fan_draft {
+                            self.draft.original_fans = self.draft.fans.clone();
+                        }
                         if !preserve_profile_draft {
                             if let Some(profile) = u.saved_profile.take() {
                                 self.draft.load_profile(profile);
                             }
                         }
-                        if let Some(key) = u.light_form.take() {
-                            self.draft.fields.remove(&format!("rgb{key}"));
-                            self.draft.fields.remove(&format!("level{key}"));
+                        if !preserve_light_draft {
+                            if let Some(key) = u.light_form.take() {
+                                self.draft.fields.remove(&format!("rgb{key}"));
+                                self.draft.fields.remove(&format!("level{key}"));
+                            }
                         }
                         if hub != 0
                             && !preserve_profile_draft
+                            && !preserve_fan_draft
+                            && !preserve_light_draft
                             && (hub != 4
                                 || !self
                                     .draft
