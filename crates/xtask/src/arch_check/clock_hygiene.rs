@@ -1,66 +1,56 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `syn`-based `CLOCK_HYGIENE` gate for production crates.
-use super::rust_ast::{
-    collect_cfg_test_only_files, path_segs, preprocess_rust_source, skip_cfg_test_visits,
-    unraw_ident,
-};
+use super::rust_ast::{parse_prod_rs_files, skip_cfg_test_visits, unraw_ident, ParsedRs};
 use super::{
     collect_rs_files_sorted, gate_json, to_repo_rel, CLOCK_BOUNDARY_ADAPTER_REL,
     CLOCK_HYGIENE_ALLOW_MARKER, CLOCK_HYGIENE_TARGETS,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, path::Path};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{ExprMethodCall, ExprPath, Item, ItemImpl, UseTree};
 pub fn check_clock_hygiene(repo_root: &Path) -> Value {
-    let fail = |n, m| {
-        gate_json(
-            "CLOCK_HYGIENE",
-            Some(("files_scanned", n)),
-            json!([]),
-            Some(m),
-        )
-    };
+    check_clock_hygiene_with(repo_root, None)
+}
+pub(crate) fn check_clock_hygiene_with(repo_root: &Path, cached: Option<&[ParsedRs]>) -> Value {
+    let g = |n, v, e| gate_json("CLOCK_HYGIENE", Some(("files_scanned", n)), v, e);
     let (mut n, mut violations) = (0usize, Vec::new());
     for target in CLOCK_HYGIENE_TARGETS {
         let dir = repo_root.join(target);
         if !dir.is_dir() {
-            return fail(n, format!("Missing `{target}`"));
+            return g(n, json!([]), Some(format!("Missing `{target}`")));
         }
-        let Ok(rs_files) = collect_rs_files_sorted(&dir) else {
-            return fail(n, format!("Scan `{target}` failed"));
+        let owned;
+        let entries: Vec<&ParsedRs> = match cached {
+            Some(all) => all.iter().filter(|(p, _)| p.starts_with(&dir)).collect(),
+            None => {
+                let Ok(rs_files) = collect_rs_files_sorted(&dir) else {
+                    return g(n, json!([]), Some(format!("Scan `{target}` failed")));
+                };
+                owned = parse_prod_rs_files(&rs_files);
+                owned.iter().collect()
+            }
         };
-        let test_only = collect_cfg_test_only_files(&dir, &rs_files);
-        for p in rs_files.iter().filter(|p| !test_only.contains(*p)) {
+        for (p, res) in entries {
             let rel = to_repo_rel(repo_root, p);
-            let Ok(raw) = fs::read_to_string(p) else {
-                return fail(n, format!("Read {rel}"));
+            let (clean, file) = match res {
+                Ok(pair) => pair,
+                Err((true, _)) => return g(n, json!([]), Some(format!("Read {rel}"))),
+                Err((false, _)) => return g(n + 1, json!([]), Some(format!("{rel}: parse error"))),
             };
             n += 1;
-            let clean = preprocess_rust_source(&raw);
-            let Ok(file) = syn::parse_file(&clean) else {
-                return fail(n, format!("{rel}: parse error"));
-            };
             let lines: Vec<&str> = clean.lines().collect();
+            #[rustfmt::skip]
             let mut v = ClockVisitor {
-                rel: &rel,
-                lines: &lines,
-                is_adapter: rel == CLOCK_BOUNDARY_ADAPTER_REL,
-                in_real_clock: false,
-                instants: BTreeSet::from(["Instant".into()]),
-                seen: BTreeSet::new(),
-                violations: &mut violations,
+                rel: &rel, lines: &lines, is_adapter: rel == CLOCK_BOUNDARY_ADAPTER_REL,
+                in_real_clock: false, instants: BTreeSet::from(["Instant".into()]),
+                seen: BTreeSet::new(), violations: &mut violations,
             };
-            v.visit_file(&file);
+            v.visit_file(file);
         }
     }
-    gate_json(
-        "CLOCK_HYGIENE",
-        Some(("files_scanned", n)),
-        Value::Array(violations),
-        None,
-    )
+    g(n, Value::Array(violations), None)
 }
 struct ClockVisitor<'a> {
     rel: &'a str,
@@ -127,11 +117,14 @@ impl<'ast> Visit<'ast> for ClockVisitor<'_> {
         self.in_real_clock = prev;
     }
     fn visit_expr_path(&mut self, ep: &'ast ExprPath) {
-        let segs = path_segs(&ep.path);
-        if let [.., ty, m] = segs.as_slice() {
-            if self.instants.contains(ty) && m == "now" {
-                self.record(ep.path.span().start().line);
-            }
+        let s = &ep.path.segments;
+        let is_now = s.len() >= 2 && unraw_ident(&s[s.len() - 1].ident.to_string()) == "now";
+        if is_now
+            && self
+                .instants
+                .contains(unraw_ident(&s[s.len() - 2].ident.to_string()))
+        {
+            self.record(ep.path.span().start().line);
         }
         visit::visit_expr_path(self, ep);
     }
@@ -146,6 +139,7 @@ impl<'ast> Visit<'ast> for ClockVisitor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::TempDir;
 
     #[test]

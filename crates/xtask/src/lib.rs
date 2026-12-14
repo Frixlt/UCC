@@ -75,20 +75,17 @@ pub fn walk_files_sorted(dir: &Path, ext: &str, skip_hidden: bool) -> Result<Vec
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))? {
             let e = e.map_err(|e| e.to_string())?;
-            let (p, nm) = (e.path(), e.file_name());
+            let nm = e.file_name();
             let n = nm.to_string_lossy();
             let skip = (skip_hidden && n.starts_with('.'))
                 || matches!(n.as_ref(), "target" | "build" | "node_modules");
-            let Ok(md) = fs::symlink_metadata(&p) else {
+            let Some(ft) = e.file_type().ok().filter(|ft| !skip && !ft.is_symlink()) else {
                 continue;
             };
-            if skip || md.file_type().is_symlink() {
-                continue;
-            }
-            if md.is_dir() {
-                stack.push(p);
-            } else if md.is_file() && p.extension().is_some_and(|x| x == ext) {
-                out.push(p);
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if ft.is_file() && Path::new(&nm).extension().is_some_and(|x| x == ext) {
+                out.push(e.path());
             }
         }
     }

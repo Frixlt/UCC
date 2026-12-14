@@ -61,6 +61,7 @@ jobs:
           workspaces: |
             . -> target/llvm-cov-target
             crates/ucc-ui -> crates/ucc-ui/target/llvm-cov-target
+            crates/ucc-i18n -> crates/ucc-i18n/target/llvm-cov-target
 
       - name: Generate LCOV coverage report
         run: |

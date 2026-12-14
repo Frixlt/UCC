@@ -83,17 +83,27 @@ impl Call {
         if let Self::Int("SetWaterCoolerPumpVoltage", _, v) = self {
             ucc_core::SafePumpVoltage::from_discrete_code(*v).map_err(|e| e.to_string())?;
         }
-        let request = ucc_dbus::IpcRequest {
-            id: 1,
-            method: self.name().into(),
-            params: self.params(),
-        };
-        if ucc_dbus::encode_frame(&request)
-            .map_err(|e| e.to_string())?
-            .len()
-            > MAX
-        {
-            return Err("IPC payload".into());
+        if matches!(
+            self,
+            Self::Fan(_)
+                | Self::Text(..)
+                | Self::Pair(..)
+                | Self::SaveFan(..)
+                | Self::SaveKeys(..)
+                | Self::Profile { .. }
+        ) {
+            let request = ucc_dbus::IpcRequest {
+                id: 1,
+                method: self.name().into(),
+                params: self.params(),
+            };
+            if ucc_dbus::encode_frame(&request)
+                .map_err(|e| e.to_string())?
+                .len()
+                > MAX
+            {
+                return Err("IPC payload".into());
+            }
         }
         if let Self::Profile { method, json, keys } = self {
             ucc_dbus::validate_profile_json(json).map_err(|e| e.to_string())?;
@@ -136,10 +146,26 @@ impl Call {
                 return serde_json::from_str(s).map_err(|e| e.to_string());
             }
         } else if !matches!(self, Self::History(_))
-            && serde_json::to_vec(&v).map_err(|e| e.to_string())?.len() > MAX
+            && matches!(v, Value::Array(_) | Value::Object(_))
         {
             // History is checked on the actual binary frame in decode(), before JSON expansion.
-            return Err("IPC payload".into());
+            struct Limit(usize);
+            impl std::io::Write for Limit {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0 = self.0.saturating_add(buf.len());
+                    if self.0 > MAX {
+                        Err(std::io::Error::other("IPC payload"))
+                    } else {
+                        Ok(buf.len())
+                    }
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            if serde_json::to_writer(Limit(0), &v).is_err() {
+                return Err("IPC payload".into());
+            }
         }
         if matches!(
             self,
@@ -392,12 +418,19 @@ pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
         if !tag.starts_with("cpu") {
             continue;
         }
-        let nums: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
-        if nums.len() < 4 {
+        let mut count = 0usize;
+        let mut sum = 0u64;
+        let mut idle = 0u64;
+        for n in parts.filter_map(|p| p.parse::<u64>().ok()) {
+            sum = sum.saturating_add(n);
+            if count == 3 || count == 4 {
+                idle = idle.saturating_add(n);
+            }
+            count += 1;
+        }
+        if count < 4 {
             continue;
         }
-        let sum: u64 = nums.iter().copied().fold(0u64, u64::saturating_add);
-        let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
         let busy = sum.saturating_sub(idle);
         let suffix = &tag[3..];
         if suffix.is_empty() {
@@ -477,11 +510,13 @@ impl Live {
         };
         let bus = self.bus.as_ref().ok_or("bus")?;
         let run = || -> zbus::Result<Value> {
-            let p = zbus::blocking::Proxy::new(bus, service, path, interface)?;
             let n = q.name();
             macro_rules! invoke {
                 ($t:ty,$args:expr) => {{
-                    let value: $t = p.call(n, &$args)?;
+                    let value: $t = bus
+                        .call_method(Some(service), path, Some(interface), n, &$args)?
+                        .body()
+                        .deserialize()?;
                     json!(value)
                 }};
             }
@@ -508,8 +543,10 @@ impl Live {
                     | "RevertFanProfiles",
                 ) => invoke!(bool, ()),
                 Call::Read("GetFanDataCPU" | "GetFanDataGPU1" | "GetFanDataGPU2") => {
-                    let fields: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
-                        p.call(n, &())?;
+                    let fields: std::collections::HashMap<String, zbus::zvariant::OwnedValue> = bus
+                        .call_method(Some(service), path, Some(interface), n, &())?
+                        .body()
+                        .deserialize()?;
                     let mut sample = json!({});
                     for (key, value) in fields {
                         if let Ok(data) = i32::try_from(&value) {
@@ -536,7 +573,10 @@ impl Live {
                 Call::Pair(_, a, b) => invoke!(bool, (a, b)),
                 Call::SaveFan(a, b, c) | Call::SaveKeys(a, b, c) => invoke!(bool, (a, b, c)),
                 Call::History(since) => {
-                    let bytes: Vec<u8> = p.call(n, &(since,))?;
+                    let bytes: Vec<u8> = bus
+                        .call_method(Some(service), path, Some(interface), n, &(since,))?
+                        .body()
+                        .deserialize()?;
                     if bytes.len() > MAX {
                         return Err(zbus::Error::Failure("IPC payload".into()));
                     }
@@ -553,13 +593,16 @@ impl Live {
             .method_timeout(std::time::Duration::from_secs(3))
             .build()
             .ok()?;
-        let p = zbus::blocking::Proxy::new(
-            &conn,
-            "org.freedesktop.UPower",
-            "/org/freedesktop/UPower",
-            "org.freedesktop.UPower",
-        )
-        .ok()?;
+        let p = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'static>>::new(&conn)
+            .destination("org.freedesktop.UPower")
+            .ok()?
+            .path("/org/freedesktop/UPower")
+            .ok()?
+            .interface("org.freedesktop.UPower")
+            .ok()?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .ok()?;
         p.get_property("OnBattery").ok()
     }
 }
@@ -674,8 +717,9 @@ pub fn decode(mut bytes: &[u8]) -> Reply {
     if bytes.len() > MAX {
         return Err("IPC payload".into());
     }
+    const KEYS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
     let mut seen = [false; 10];
-    let mut data = BTreeMap::<i64, Value>::new();
+    let mut data = BTreeMap::<i64, serde_json::Map<String, Value>>::new();
     while !bytes.is_empty() {
         let id = take::<1>(&mut bytes)?[0];
         let found = seen.get_mut(usize::from(id)).ok_or("unknown metric")?;
@@ -687,19 +731,26 @@ pub fn decode(mut bytes: &[u8]) -> Reply {
         if n > bytes.len() / 16 {
             return Err("truncated".into());
         }
+        let key = KEYS[usize::from(id)];
         for _ in 0..n {
             let time = i64::from_ne_bytes(take(&mut bytes)?);
             let v = f64::from_ne_bytes(take(&mut bytes)?);
-            if !v.is_finite() {
+            let Some(num) = serde_json::Number::from_f64(v) else {
                 return Err("non-finite sample".into());
-            }
+            };
             if v >= 0.0 {
-                let row = data.entry(time).or_insert_with(|| json!({"t":time}));
-                row[id.to_string()] = json!(v);
+                let row = data.entry(time).or_insert_with(|| {
+                    let mut m = serde_json::Map::new();
+                    m.insert("t".to_owned(), Value::from(time));
+                    m
+                });
+                row.insert(key.to_owned(), Value::Number(num));
             }
         }
     }
-    Ok(Value::Array(data.into_values().collect()))
+    Ok(Value::Array(
+        data.into_values().map(Value::Object).collect(),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -716,7 +767,14 @@ pub fn watch_power(wake: slint::Weak<ucc_ui::Shell>) {
                 let Ok(bus) = zbus::blocking::Connection::system() else {
                     return;
                 };
-                let Ok(proxy) = zbus::blocking::Proxy::new(&bus, service, path, interface) else {
+                let Ok(proxy) =
+                    zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'static>>::new(&bus)
+                        .destination(service)
+                        .and_then(|b| b.path(path))
+                        .and_then(|b| b.interface(interface))
+                        .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
+                        .and_then(|b| b.build())
+                else {
                     return;
                 };
                 let Ok(signals) = proxy.receive_signal("PowerPolicyChanged") else {

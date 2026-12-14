@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `syn` + `toml_edit` isolation and citation checks for `tools/ucc-safety-contract`.
-use super::rust_ast::{
-    collect_cfg_test_only_files, path_segs, preprocess_rust_source, skip_cfg_test_visits,
-    unraw_ident,
-};
+use super::rust_ast::{parse_prod_rs_files, path_segs, skip_cfg_test_visits, unraw_ident};
 use super::{
     collect_rs_files_sorted, gate_json, to_repo_rel, FORBIDDEN_SAFETY_CONTRACT_DEPS,
     SAFETY_CONTRACT_MANIFEST_REL_PATH as MAN, SAFETY_CONTRACT_SRC_REL_PATH,
@@ -96,14 +93,13 @@ fn parse_contract_files(
     v: &mut Vec<String>,
 ) -> Result<Vec<(String, syn::File)>, String> {
     let rs_files = collect_rs_files_sorted(&root.join(SAFETY_CONTRACT_SRC_REL_PATH))?;
-    let test_only = collect_cfg_test_only_files(root, &rs_files);
     let mut parsed = Vec::new();
-    for p in rs_files.iter().filter(|p| !test_only.contains(*p)) {
-        let rel = to_repo_rel(root, p);
-        let raw = fs::read_to_string(p).map_err(|e| format!("Read {rel}: {e}"))?;
-        match syn::parse_file(&preprocess_rust_source(&raw)) {
-            Ok(f) => parsed.push((rel, f)),
-            Err(_) => v.push(format!("{rel}: AST parse error")),
+    for (p, res) in parse_prod_rs_files(&rs_files) {
+        let rel = to_repo_rel(root, &p);
+        match res {
+            Ok((_, f)) => parsed.push((rel, f)),
+            Err((true, e)) => return Err(format!("Read {rel}: {e}")),
+            Err((false, _)) => v.push(format!("{rel}: AST parse error")),
         }
     }
     Ok(parsed)

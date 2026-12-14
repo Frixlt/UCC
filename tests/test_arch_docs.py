@@ -7567,7 +7567,7 @@ UNBLOCKED only here
             k: v for k, v in os.environ.items()
             if k not in ("UCC_MIN_TRUST_FLOOR_EPOCH", "UCC_TRUST_FLOOR_FILE")
         }
-        with mock.patch.dict(os.environ, clean_env, clear=True):
+        with self._cached_live_leak_guard(), mock.patch.dict(os.environ, clean_env, clear=True):
             # 1. check_repo_consistency in rc-gate with require_external_trust_floor=True and no floor MUST fail
             errs_req = check_arch_docs.check_repo_consistency(
                 REPO_ROOT, mode="rc-gate", require_external_trust_floor=True

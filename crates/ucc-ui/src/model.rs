@@ -37,7 +37,7 @@ impl Feature {
 
     pub fn advertised(self, data: &Value) -> bool {
         let Ok(dto) =
-            serde_json::from_value::<ucc_contracts::GetCapabilitiesResponseDto>(data.clone())
+            <ucc_contracts::GetCapabilitiesResponseDto as serde::Deserialize>::deserialize(data)
         else {
             return false;
         };
@@ -912,6 +912,9 @@ impl Vm {
             }
             self.events.truncate(50);
         }
+        let policy_updated = !u.connected
+            || u.data.contains_key("GetPowerDeviceSettingsJSON")
+            || u.failed.contains(&"GetPowerDeviceSettingsJSON");
         let cooling_sample = u.connected
             && matches!(self.route, Route(2, 0 | 2))
             && ["GetFanDataCPU", "GetFanDataGPU1", "GetWaterCoolerFanSpeed"]
@@ -961,7 +964,7 @@ impl Vm {
         if self.draft.fans.is_none() && !self.draft.dirty.contains(&2) {
             self.restore(2)
         }
-        if !self.draft.dirty.contains(&3) {
+        if !self.draft.dirty.contains(&3) && (self.draft.policy.is_none() || policy_updated) {
             self.restore(3)
         }
         chart_changed

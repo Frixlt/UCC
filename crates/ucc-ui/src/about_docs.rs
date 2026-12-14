@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bundled license texts, origin attributions, and Cargo workspace package inventory.
 
+use std::sync::OnceLock;
+
 const LICENSE_TXT: &str = include_str!("../../../LICENSE");
 const COPYING_TXT: &str = include_str!("../../../COPYING");
 const THIRD_PARTY_TXT: &str = include_str!("../../../THIRD_PARTY.md");
@@ -18,7 +20,6 @@ pub struct DocEntry {
     pub title: &'static str,
     pub summary: &'static str,
     pub body: &'static str,
-    pub is_markdown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub struct DocBlock {
     pub col3: String,
 }
 
+#[derive(Clone, Copy)]
 pub struct PkgEntry {
     pub name: &'static str,
     pub version: &'static str,
@@ -43,28 +45,24 @@ pub fn license_docs(lang: ucc_i18n::Language) -> Vec<DocEntry> {
             title: "LICENSE",
             summary: "GPL-3.0-or-later · © 2026 Frixit",
             body: LICENSE_TXT,
-            is_markdown: false,
         },
         DocEntry {
             id: "copying",
             title: "GNU GPL v3 · COPYING",
             summary: lang.text(DocCopyingSummary),
             body: COPYING_TXT,
-            is_markdown: false,
         },
         DocEntry {
             id: "uwcc",
             title: "uwcc-rs · GPL-2.0-only & Linux-syscall-note",
             summary: lang.text(DocUwccSummary),
             body: UWCC_NOTICE,
-            is_markdown: false,
         },
         DocEntry {
             id: "third_party",
             title: "THIRD_PARTY.md",
             summary: "Slint · ICU4X · BlueZ · systemd · Polkit · NVML · TUXEDO",
             body: THIRD_PARTY_TXT,
-            is_markdown: true,
         },
     ]
 }
@@ -77,14 +75,12 @@ pub fn credit_docs(lang: ucc_i18n::Language) -> Vec<DocEntry> {
             title: "PROJECT_ORIGINS.md",
             summary: lang.text(DocOriginsSummary),
             body: PROJECT_ORIGINS_TXT,
-            is_markdown: true,
         },
         DocEntry {
             id: "third_party",
             title: "THIRD_PARTY.md",
             summary: lang.text(DocThirdPartySummary),
             body: THIRD_PARTY_TXT,
-            is_markdown: true,
         },
     ]
 }
@@ -121,50 +117,65 @@ fn known_license(name: &str) -> &'static str {
     "MIT / Apache-2.0"
 }
 
-pub fn all_packages() -> Vec<PkgEntry> {
-    let mut out = Vec::new();
-    let mut name: Option<&str> = None;
-    let mut version: Option<&str> = None;
-    for raw in CARGO_LOCK.lines() {
-        let line = raw.trim();
-        if line == "[[package]]" {
-            if let (Some(n), Some(v)) = (name.take(), version.take()) {
-                out.push(PkgEntry {
-                    name: n,
-                    version: v,
-                    license: known_license(n),
-                });
+fn cached_packages() -> &'static [PkgEntry] {
+    static PACKAGES: OnceLock<Vec<PkgEntry>> = OnceLock::new();
+    PACKAGES.get_or_init(|| {
+        let mut out = Vec::new();
+        let mut name: Option<&str> = None;
+        let mut version: Option<&str> = None;
+        for raw in CARGO_LOCK.lines() {
+            let line = raw.trim();
+            if line == "[[package]]" {
+                if let (Some(n), Some(v)) = (name.take(), version.take()) {
+                    out.push(PkgEntry {
+                        name: n,
+                        version: v,
+                        license: known_license(n),
+                    });
+                }
+                name = None;
+                version = None;
+            } else if let Some(rest) = line.strip_prefix("name = \"") {
+                name = rest.strip_suffix('"');
+            } else if let Some(rest) = line.strip_prefix("version = \"") {
+                version = rest.strip_suffix('"');
             }
-            name = None;
-            version = None;
-        } else if let Some(rest) = line.strip_prefix("name = \"") {
-            name = rest.strip_suffix('"');
-        } else if let Some(rest) = line.strip_prefix("version = \"") {
-            version = rest.strip_suffix('"');
         }
+        if let (Some(n), Some(v)) = (name, version) {
+            out.push(PkgEntry {
+                name: n,
+                version: v,
+                license: known_license(n),
+            });
+        }
+        out
+    })
+}
+
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
     }
-    if let (Some(n), Some(v)) = (name, version) {
-        out.push(PkgEntry {
-            name: n,
-            version: v,
-            license: known_license(n),
-        });
-    }
-    out
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
 }
 
 pub fn packages(query: &str) -> (usize, Vec<PkgEntry>) {
-    let all = all_packages();
+    let all = cached_packages();
     let total = all.len();
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim();
     let filtered = if q.is_empty() {
-        all
+        all.to_vec()
     } else {
-        all.into_iter()
+        all.iter()
+            .copied()
             .filter(|p| {
-                p.name.to_ascii_lowercase().contains(&q)
-                    || p.version.to_ascii_lowercase().contains(&q)
-                    || p.license.to_ascii_lowercase().contains(&q)
+                contains_ascii_icase(p.name, q)
+                    || contains_ascii_icase(p.version, q)
+                    || contains_ascii_icase(p.license, q)
             })
             .collect()
     };
@@ -362,10 +373,19 @@ pub fn open_doc_blocks(id: &str) -> Vec<DocBlock> {
     if id.is_empty() {
         return Vec::new();
     }
-    license_docs(ucc_i18n::Language::En)
-        .into_iter()
-        .chain(credit_docs(ucc_i18n::Language::En))
-        .find(|d| d.id == id)
-        .map(|d| parse_doc_blocks(d.body, d.is_markdown))
+    static CACHE: OnceLock<[(&'static str, Vec<DocBlock>); 5]> = OnceLock::new();
+    let entries = CACHE.get_or_init(|| {
+        [
+            ("license", parse_doc_blocks(LICENSE_TXT, false)),
+            ("copying", parse_doc_blocks(COPYING_TXT, false)),
+            ("uwcc", parse_doc_blocks(UWCC_NOTICE, false)),
+            ("third_party", parse_doc_blocks(THIRD_PARTY_TXT, true)),
+            ("origins", parse_doc_blocks(PROJECT_ORIGINS_TXT, true)),
+        ]
+    });
+    entries
+        .iter()
+        .find(|(k, _)| *k == id)
+        .map(|(_, blocks)| blocks.clone())
         .unwrap_or_default()
 }

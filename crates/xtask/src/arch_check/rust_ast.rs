@@ -131,20 +131,29 @@ impl<'ast> Visit<'ast> for ModV<'_> {
         dst.extend(cands.into_iter().filter(|c| c.is_file()));
     }
 }
-pub(crate) fn collect_cfg_test_only_files(_root: &Path, rs_files: &[PathBuf]) -> BTreeSet<PathBuf> {
+pub(crate) type ParsedRs = (PathBuf, Result<(String, syn::File), (bool, String)>);
+pub(crate) fn parse_prod_rs_files(rs_files: &[PathBuf]) -> Vec<ParsedRs> {
     let (mut edges, mut test_only) = (Vec::new(), BTreeSet::new());
+    let mut out = Vec::with_capacity(rs_files.len());
     for p in rs_files {
-        let raw = fs::read_to_string(p).ok();
-        let Some(file) = raw.and_then(|r| syn::parse_file(&preprocess_rust_source(&r)).ok()) else {
-            continue;
-        };
-        if has_cfg_test_attr(&file.attrs) {
-            test_only.insert(p.clone());
-            continue;
+        let entry = fs::read_to_string(p)
+            .map_err(|e| (true, e.to_string()))
+            .and_then(|r| {
+                let c = preprocess_rust_source(&r);
+                syn::parse_file(&c)
+                    .map(|f| (c, f))
+                    .map_err(|e| (false, e.to_string()))
+            });
+        if let Ok((_, f)) = &entry {
+            if has_cfg_test_attr(&f.attrs) {
+                test_only.insert(p.clone());
+                continue;
+            }
+            let (mut t, mut pr) = (BTreeSet::new(), BTreeSet::new());
+            ModV(p, false, &mut t, &mut pr).visit_file(f);
+            edges.push((p.clone(), t, pr));
         }
-        let (mut t, mut pr) = (BTreeSet::new(), BTreeSet::new());
-        ModV(p, false, &mut t, &mut pr).visit_file(&file);
-        edges.push((p.clone(), t, pr));
+        out.push((p.clone(), entry));
     }
     loop {
         let (mut t_all, mut p_all) = (test_only.clone(), BTreeSet::new());
@@ -158,7 +167,8 @@ pub(crate) fn collect_cfg_test_only_files(_root: &Path, rs_files: &[PathBuf]) ->
         }
         let next: BTreeSet<_> = t_all.difference(&p_all).cloned().collect();
         if next == test_only {
-            return next;
+            out.retain(|(p, _)| !test_only.contains(p));
+            return out;
         }
         test_only = next;
     }
@@ -199,9 +209,15 @@ impl<'ast> Visit<'ast> for OctalV<'_> {
         self.walk(m.tokens.clone());
     }
 }
-pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> Value {
-    const R: &str = "NO_HARDCODED_O_NOFOLLOW_OCTAL";
-    let err = |n, m| gate_json(R, Some(("files_scanned", n)), json!([]), Some(m));
+pub(crate) fn check_octal_and_parsed(repo_root: &Path) -> (Value, Vec<ParsedRs>) {
+    let g = |n, v, e| {
+        gate_json(
+            "NO_HARDCODED_O_NOFOLLOW_OCTAL",
+            Some(("files_scanned", n)),
+            v,
+            e,
+        )
+    };
     let mut rs_files = Vec::new();
     for (dir, req) in [("crates", true), ("kernel", false), ("tools", false)] {
         let p = repo_root.join(dir);
@@ -210,23 +226,28 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> Value {
         }
         match collect_rs_files_sorted(&p) {
             Ok(f) => rs_files.extend(f),
-            Err(e) => return err(0, e),
+            Err(e) => return (g(0, json!([]), Some(e)), vec![]),
         }
     }
-    let test_only = collect_cfg_test_only_files(repo_root, &rs_files);
+    let parsed = parse_prod_rs_files(&rs_files);
     let (mut n, mut violations) = (0, Vec::new());
-    for p in rs_files.iter().filter(|p| !test_only.contains(*p)) {
+    for (p, res) in &parsed {
         let rel = to_repo_rel(repo_root, p);
-        let Ok(raw) = fs::read_to_string(p) else {
-            return err(n, format!("Read {rel}"));
+        let Ok((_, file)) = res else {
+            let (k, m) = if res.as_ref().is_err_and(|(r, _)| *r) {
+                (n, format!("Read {rel}"))
+            } else {
+                (n + 1, format!("{rel}: AST parse error"))
+            };
+            return (g(k, json!([]), Some(m)), vec![]);
         };
         n += 1;
-        let Ok(file) = syn::parse_file(&preprocess_rust_source(&raw)) else {
-            return err(n, format!("{rel}: AST parse error"));
-        };
-        OctalV(&rel, &mut violations).visit_file(&file);
+        OctalV(&rel, &mut violations).visit_file(file);
     }
-    gate_json(R, Some(("files_scanned", n)), json!(violations), None)
+    (g(n, json!(violations), None), parsed)
+}
+pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> Value {
+    check_octal_and_parsed(repo_root).0
 }
 
 #[cfg(test)]

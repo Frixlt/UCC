@@ -3,6 +3,7 @@ use crate::{
     ipc::Call,
     model::{array, Vm, MODES},
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use slint::Color;
 use ucc_core::KeyboardBacklightState;
@@ -70,7 +71,7 @@ pub fn preset(v: &Vm, p: &ucc_core::UccProfile, level: u8) -> Option<String> {
 }
 
 fn color(val: &Value) -> [u8; 3] {
-    serde_json::from_value::<KeyboardBacklightState>(val.clone())
+    KeyboardBacklightState::deserialize(val)
         .map(|s| [s.red, s.green, s.blue])
         .unwrap_or([30, 60, 78])
 }
@@ -86,14 +87,15 @@ pub fn baseline(v: &Vm, tab: usize, mode: usize) -> (String, String) {
         let Some(first) = selected.next() else {
             return Default::default();
         };
-        let mut rgb = hex(color(first));
+        let first_color = color(first);
+        let mut rgb = hex(first_color);
         let mut level = first["brightness"]
             .as_u64()
             .map(|x| x.to_string())
             .unwrap_or_default();
         let mixed = v.t(ucc_i18n::Message::MixedValues);
         for row in selected {
-            if color(row) != color(first) {
+            if color(row) != first_color {
                 rgb = mixed.into();
             }
             if row["brightness"] != first["brightness"] {
@@ -570,15 +572,18 @@ fn geometry(v: &Vm) -> Vec<(String, usize, f32, f32, f32, f32)> {
 }
 
 pub fn tiles(v: &Vm) -> Vec<KeyTileData> {
-    let mut out = Vec::new();
+    let geo = geometry(v);
+    let mut out = Vec::with_capacity(geo.len());
     let preview = parse_rgb(&current(v).0);
     let zones = count(v);
-    for (label, zone, x, y, w, h) in geometry(v) {
+    let rows = states(v);
+    for (label, zone, x, y, w, h) in geo {
         let active = zone < zones && v.draft.zones.contains(&zone);
-        let mut rgb = color(states(v).get(zone).unwrap_or(&Value::Null));
-        if active {
-            rgb = preview.unwrap_or(rgb)
-        }
+        let rgb = if active {
+            preview.unwrap_or_else(|| color(rows.get(zone).unwrap_or(&Value::Null)))
+        } else {
+            color(rows.get(zone).unwrap_or(&Value::Null))
+        };
         out.push(KeyTileData {
             x,
             y,

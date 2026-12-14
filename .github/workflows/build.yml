@@ -284,6 +284,7 @@ jobs:
             . -> target
             tools -> tools/target
             crates/ucc-ui -> crates/ucc-ui/target
+            crates/ucc-i18n -> crates/ucc-i18n/target
       - name: Check manifest version parity & architecture gates
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |

@@ -15,8 +15,8 @@ pub use manifests::{
 pub use phase2::{check_kernel_validation_bounds, check_validation_gen_zero_diff};
 pub use rust_ast::check_no_hardcoded_o_nofollow_octal;
 pub(crate) use rust_ast::{
-    collect_cfg_test_only_files, has_cfg_test_attr, item_is_cfg_test, path_segs,
-    preprocess_rust_source, unraw_ident,
+    has_cfg_test_attr, item_is_cfg_test, parse_prod_rs_files, path_segs, preprocess_rust_source,
+    unraw_ident,
 };
 pub use safety_contract::{
     check_safety_contract_citations, check_safety_contract_isolation,
@@ -73,11 +73,10 @@ pub(crate) fn gate_json(
     obj
 }
 pub fn run_arch_check(repo_root: &Path) -> Value {
-    let (a, b, c) = (
-        check_clock_hygiene(repo_root),
-        check_no_sim_deps_in_prod_lock(repo_root),
-        check_no_hardcoded_o_nofollow_octal(repo_root),
-    );
+    let (c, parsed) = rust_ast::check_octal_and_parsed(repo_root);
+    let a =
+        clock_hygiene::check_clock_hygiene_with(repo_root, c["error"].is_null().then_some(&parsed));
+    let b = check_no_sim_deps_in_prod_lock(repo_root);
     let passed = [&a, &b, &c].iter().all(|x| x["passed"] == true);
     json!({
         "passed": passed, "clock_hygiene": a,

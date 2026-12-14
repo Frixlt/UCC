@@ -5,6 +5,7 @@
 use icu_locale_core::locale;
 use icu_plurals::PluralRules;
 pub use icu_plurals::{PluralCategory, PluralOperands};
+use std::cell::OnceCell;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
@@ -23,13 +24,20 @@ impl Language {
 
     /// ICU4X uses compiled CLDR data. Decimal strings retain visible zeros.
     pub fn cardinal(self, count: impl Into<PluralOperands>) -> PluralCategory {
-        let locale = match self {
-            Self::Ru => locale!("ru"),
-            Self::En => locale!("en"),
+        thread_local! {
+            static EN: OnceCell<Option<PluralRules>> = const { OnceCell::new() };
+            static RU: OnceCell<Option<PluralRules>> = const { OnceCell::new() };
+        }
+        let (cell, locale) = match self {
+            Self::Ru => (&RU, locale!("ru")),
+            Self::En => (&EN, locale!("en")),
         };
-        PluralRules::try_new_cardinal(locale.into())
-            .map(|r| r.category_for(count))
-            .unwrap_or(PluralCategory::Other)
+        cell.with(|c| {
+            c.get_or_init(|| PluralRules::try_new_cardinal(locale.into()).ok())
+                .as_ref()
+                .map(|r| r.category_for(count))
+                .unwrap_or(PluralCategory::Other)
+        })
     }
 }
 

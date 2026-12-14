@@ -70,6 +70,7 @@ jobs:
             . -> target
             tools -> tools/target
             crates/ucc-ui -> crates/ucc-ui/target
+            crates/ucc-i18n -> crates/ucc-i18n/target
 
       - name: Verify version parity, architecture gates & Leak-Guard
         env:
@@ -765,6 +766,7 @@ jobs:
             . -> target
             tools -> tools/target
             crates/ucc-ui -> crates/ucc-ui/target
+            crates/ucc-i18n -> crates/ucc-i18n/target
 
       - name: Clippy & test portable crates and tools on Windows MSVC
         shell: bash

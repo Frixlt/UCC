@@ -250,7 +250,7 @@ pub(crate) fn tip_rows(
 
 fn series_path(samples: &[ChartSample], duration: i64, scale: f64, dashed: bool) -> String {
     use std::fmt::Write;
-    let mut path = String::new();
+    let mut path = String::with_capacity(samples.len() * if dashed { 24 } else { 12 });
     let mut prev: Option<(i32, f64, f64)> = None;
     let mut phase: f64 = 0.;
     for sample in samples {
@@ -557,28 +557,33 @@ fn build_chart_card(
         .unwrap_or(600_000);
     let duration = horizon_min.max(1) * 60_000;
     let start = end.saturating_sub(duration);
+    let start_idx = v
+        .history
+        .partition_point(|r| r["t"].as_i64().is_none_or(|t| t < start));
     let data: Vec<_> = v
         .history
-        .iter()
+        .range(start_idx..)
         .filter(|r| r["t"].as_i64().is_some_and(|t| t >= start))
         .collect();
     let unified = v.route == Route(0, 1) && v.monitor_mode == 1;
+    let raw_series: Vec<Vec<ChartSample>> = series_ids
+        .iter()
+        .map(|(_, key, ..)| samples_for(&data, key, start))
+        .collect();
     let max_val = if unified {
         100.
     } else {
-        data.iter()
-            .flat_map(|r| {
-                series_ids
-                    .iter()
-                    .filter_map(|(_, k, ..)| r[k.as_str()].as_f64())
-            })
+        raw_series
+            .iter()
+            .flat_map(|samples| samples.iter().filter(|p| p.value >= 0.))
+            .map(|p| f64::from(p.value))
             .fold(scale_max, f64::max)
     };
     let cold = sleeping(&v.data);
     let series: Vec<TimeSeriesItem> = series_ids
         .iter()
-        .map(|(id, key, label, color_kind, dashed)| {
-            let samples = samples_for(&data, key, start);
+        .zip(raw_series)
+        .map(|((id, _key, label, color_kind, dashed), samples)| {
             let scale = if unified {
                 samples
                     .iter()
@@ -752,12 +757,15 @@ fn fan_icon_path(angle_deg: i32) -> SharedString {
     table[idx].clone()
 }
 
+type PaletteCache = ((i32, i32, i32, i32, i32, bool), [Color; 6]);
+
 pub struct View {
     tokens: Value,
     pub backend: &'static str,
     wave: threads::Wave,
     hue_cache: Option<slint::Image>,
     sv_cache: Option<(u16, slint::Image)>,
+    palette_cache: Option<PaletteCache>,
     english: Option<bool>,
 }
 
@@ -769,6 +777,7 @@ impl View {
             wave: threads::Wave::default(),
             hue_cache: None,
             sv_cache: None,
+            palette_cache: None,
             english: None,
         })
     }
@@ -788,23 +797,7 @@ impl View {
         let eff_theme = p.effective_theme(v.system_dark);
         let opaque = p.opaque || p.blur_mode == 2 || eff_theme >= 2 || self.backend.is_empty();
         let side_eff = p.effective_side();
-        let pal = style::palette(
-            &self.tokens,
-            eff_theme,
-            p.window,
-            side_eff,
-            p.density,
-            p.tint,
-            opaque,
-        )?;
-        let wave_colors = [
-            pal.accent,
-            pal.gpu,
-            pal.fan_w,
-            pal.info,
-            pal.warn,
-            pal.light_w,
-        ];
+        let pal_key = (eff_theme, p.window, side_eff, p.density, p.tint, opaque);
         let style = ui.global::<Style>();
         if self.english.is_none() {
             style.on_curve_hit(curve_hit);
@@ -815,7 +808,31 @@ impl View {
             style.on_tip_rows(tip_rows);
             style.on_fan_path(fan_icon_path);
         }
-        style.set_p(pal);
+        let wave_colors =
+            if let Some((_, colors)) = self.palette_cache.as_ref().filter(|(k, _)| *k == pal_key) {
+                *colors
+            } else {
+                let pal = style::palette(
+                    &self.tokens,
+                    eff_theme,
+                    p.window,
+                    side_eff,
+                    p.density,
+                    p.tint,
+                    opaque,
+                )?;
+                let colors = [
+                    pal.accent,
+                    pal.gpu,
+                    pal.fan_w,
+                    pal.info,
+                    pal.warn,
+                    pal.light_w,
+                ];
+                style.set_p(pal);
+                self.palette_cache = Some((pal_key, colors));
+                colors
+            };
 
         if ui.get_t().hubs.row_count() == 0 || self.english != Some(p.english) {
             ui.set_t(style::labels(v.lang()));
@@ -969,44 +986,49 @@ impl View {
         );
 
         // Leases (shared on Overview / Power / Diagnostics)
-        let leases_vec: Vec<LeaseRowData> = serde_json::from_value::<
-            ucc_contracts::GetActiveLeasesResponseDto,
-        >(v.get("GetActiveLeasesJSON").clone())
-        .map(|dto| {
-            dto.leases
-                .into_iter()
-                .map(|l| {
-                    let resource: SharedString = match l.resource {
-                        ucc_contracts::LeaseResource::TempProfile => t(LeaseResTempProfile).into(),
-                        ucc_contracts::LeaseResource::TempFanCurves => {
-                            t(LeaseResTempFanCurves).into()
+        let leases_vec: Vec<LeaseRowData> =
+            <ucc_contracts::GetActiveLeasesResponseDto as serde::Deserialize>::deserialize(
+                v.get("GetActiveLeasesJSON"),
+            )
+            .map(|dto| {
+                dto.leases
+                    .into_iter()
+                    .map(|l| {
+                        let resource: SharedString = match l.resource {
+                            ucc_contracts::LeaseResource::TempProfile => {
+                                t(LeaseResTempProfile).into()
+                            }
+                            ucc_contracts::LeaseResource::TempFanCurves => {
+                                t(LeaseResTempFanCurves).into()
+                            }
+                            ucc_contracts::LeaseResource::PowerInhibit => {
+                                t(LeaseResPowerInhibit).into()
+                            }
+                            ucc_contracts::LeaseResource::Custom(s) => s.into(),
+                        };
+                        let priority = match l.priority {
+                            ucc_contracts::LeasePriority::Plugin => t(LeasePrioPlugin),
+                            ucc_contracts::LeasePriority::Auto => t(Automatic),
+                            ucc_contracts::LeasePriority::User => t(LeasePrioUser),
+                            ucc_contracts::LeasePriority::HardwareKey => t(Hotkey),
+                            ucc_contracts::LeasePriority::Safety => t(Safety),
+                        };
+                        let scope = match l.scope {
+                            ucc_contracts::LeaseScope::SessionBound => t(LeaseScopeSession),
+                            ucc_contracts::LeaseScope::ExplicitOrProfileBound => {
+                                t(LeaseScopeProfile)
+                            }
+                        };
+                        LeaseRowData {
+                            resource,
+                            priority: priority.into(),
+                            principal: l.principal.into(),
+                            scope: scope.into(),
                         }
-                        ucc_contracts::LeaseResource::PowerInhibit => {
-                            t(LeaseResPowerInhibit).into()
-                        }
-                        ucc_contracts::LeaseResource::Custom(s) => s.into(),
-                    };
-                    let priority = match l.priority {
-                        ucc_contracts::LeasePriority::Plugin => t(LeasePrioPlugin),
-                        ucc_contracts::LeasePriority::Auto => t(Automatic),
-                        ucc_contracts::LeasePriority::User => t(LeasePrioUser),
-                        ucc_contracts::LeasePriority::HardwareKey => t(Hotkey),
-                        ucc_contracts::LeasePriority::Safety => t(Safety),
-                    };
-                    let scope = match l.scope {
-                        ucc_contracts::LeaseScope::SessionBound => t(LeaseScopeSession),
-                        ucc_contracts::LeaseScope::ExplicitOrProfileBound => t(LeaseScopeProfile),
-                    };
-                    LeaseRowData {
-                        resource,
-                        priority: priority.into(),
-                        principal: l.principal.into(),
-                        scope: scope.into(),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         set_model(ui.get_leases(), |m| ui.set_leases(m), leases_vec);
 
         // Page-specific models
