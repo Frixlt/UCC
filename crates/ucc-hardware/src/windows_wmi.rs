@@ -853,7 +853,11 @@ impl WindowsWmiEcBackend {
 
     /// Reads the Fn-Lock hardware switch state (`0x074E BIT(4)`).
     pub fn read_fn_lock(&self) -> Result<bool, PlatformError> {
-        Ok((self.transport.read_ec_byte(ec_reg::FN_LOCK)? & ec_reg::FN_LOCK_BIT) != 0)
+        let raw = self.transport.read_ec_byte(ec_reg::FN_LOCK)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok((raw & ec_reg::FN_LOCK_BIT) != 0)
     }
 
     /// Sets the Fn-Lock hardware switch state (`0x074E BIT(4)`), preserving other bits.
@@ -869,7 +873,11 @@ impl WindowsWmiEcBackend {
 
     /// Reads the firmware webcam hardware switch state (`0x0761`).
     pub fn read_webcam_switch(&self) -> Result<bool, PlatformError> {
-        Ok(self.transport.read_ec_byte(ec_reg::WEBCAM_SWITCH)? != 0)
+        let raw = self.transport.read_ec_byte(ec_reg::WEBCAM_SWITCH)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok(raw != 0)
     }
 
     /// Sets the firmware webcam hardware switch state (`0x0761`).
@@ -880,10 +888,11 @@ impl WindowsWmiEcBackend {
 
     /// Reads the chassis lightbar power rail switch (`0x0748`, active-low `BIT(2)` `LIGHTBAR_S0_OFF`).
     pub fn read_lightbar_power(&self) -> Result<bool, PlatformError> {
-        Ok(
-            (self.transport.read_ec_byte(ec_reg::LIGHTBAR_POWER)? & ec_reg::LIGHTBAR_S0_OFF_BIT)
-                == 0,
-        )
+        let raw = self.transport.read_ec_byte(ec_reg::LIGHTBAR_POWER)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok((raw & ec_reg::LIGHTBAR_S0_OFF_BIT) == 0)
     }
 
     /// Enables or disables the chassis lightbar power rail (`0x0748`), keeping `BIT(0)` set and
@@ -910,7 +919,11 @@ impl WindowsWmiEcBackend {
 
     /// Reads the EC Fan Boost mode state (`0x0751 BIT(6)`).
     pub fn read_fan_boost(&self) -> Result<bool, PlatformError> {
-        Ok((self.transport.read_ec_byte(ec_reg::FAN_BOOST)? & ec_reg::FAN_BOOST_BIT) != 0)
+        let raw = self.transport.read_ec_byte(ec_reg::FAN_BOOST)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok((raw & ec_reg::FAN_BOOST_BIT) != 0)
     }
 
     /// Enables or disables EC Fan Boost mode (`0x0751 BIT(6)`), preserving other bits.
@@ -1193,7 +1206,11 @@ impl PlatformBackend for WindowsWmiEcBackend {
 
     fn read_tdp(&self, idx: usize) -> Result<i32, PlatformError> {
         let reg = Self::tdp_reg(idx)?;
-        let raw = i32::from(self.transport.read_ec_byte(reg)?);
+        let raw_byte = self.transport.read_ec_byte(reg)?;
+        if raw_byte == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        let raw = i32::from(raw_byte);
         let pl4_doubled = if idx == 2 {
             self.is_pl4_doubled()?
         } else {
@@ -1259,13 +1276,17 @@ impl PlatformBackend for WindowsWmiEcBackend {
     fn read_perf_profile(&self) -> Result<i32, PlatformError> {
         if self.is_chassis_0x1a()? {
             let _guard = self.lock_ec();
-            let cume = (self.transport.read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)?
-                & ec_reg::CUSTOM_MODE_CUME_BIT)
-                != 0;
-            if cume {
+            let cume_raw = self.transport.read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)?;
+            if cume_raw == u8::MAX {
+                return Err(PlatformError::Unavailable);
+            }
+            if (cume_raw & ec_reg::CUSTOM_MODE_CUME_BIT) != 0 {
                 return Ok(3);
             }
             let fan_ctrl = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
+            if fan_ctrl == u8::MAX {
+                return Err(PlatformError::Unavailable);
+            }
             if (fan_ctrl & uwcc_ec_reg::FAN_MODE_TURBO_BIT) != 0 {
                 return Ok(3);
             }
@@ -1478,6 +1499,9 @@ impl PlatformBackend for WindowsWmiEcBackend {
 
     fn read_pwup_level(&self) -> Result<u32, PlatformError> {
         let raw = self.transport.read_ec_byte(uwcc_ec_reg::LC_STATUS)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         Ok(u32::from(
             (raw >> uwcc_ec_reg::LC_OC_LEVEL_SHIFT) & uwcc_ec_reg::LC_OC_LEVEL_MASK,
         ))
@@ -2861,5 +2885,42 @@ mod tests {
             Err(PlatformError::Unavailable)
         ));
         assert_eq!(backend.read_fan_speed_percent(1).unwrap(), 60);
+
+        // RC-044: Windows WMI EC readers must fail closed on 0xFF sentinels.
+        transport.set_reg(ec_reg::PL1_WATTS, u8::MAX);
+        transport.set_reg(ec_reg::FN_LOCK, u8::MAX);
+        transport.set_reg(ec_reg::WEBCAM_SWITCH, u8::MAX);
+        transport.set_reg(ec_reg::LIGHTBAR_POWER, u8::MAX);
+        transport.set_reg(ec_reg::FAN_BOOST, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::LC_STATUS, u8::MAX);
+        transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, u8::MAX);
+        assert!(matches!(
+            backend.read_tdp(0),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            backend.read_fn_lock(),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            backend.read_webcam_switch(),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            backend.read_lightbar_power(),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            backend.read_fan_boost(),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            backend.read_pwup_level(),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            backend.read_perf_profile(),
+            Err(PlatformError::Unavailable)
+        ));
     }
 }

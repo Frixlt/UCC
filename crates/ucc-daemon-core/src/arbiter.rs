@@ -981,7 +981,12 @@ mod tests {
             let mut q_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let arb_clone = std::sync::Arc::clone(&arbiter);
             let claim_handle = std::thread::spawn(move || arb_clone.claim_ownership());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while arbiter.ownership_tx.try_write().is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for claim_ownership to acquire ownership_tx"
+                );
                 std::thread::yield_now();
             }
             q_guard.stopped = true;
@@ -1004,7 +1009,12 @@ mod tests {
             let q_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let arb_clone = std::sync::Arc::clone(&arbiter);
             let claim_handle = std::thread::spawn(move || arb_clone.claim_ownership());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while arbiter.ownership_tx.try_write().is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for claim_ownership to acquire ownership_tx"
+                );
                 std::thread::yield_now();
             }
             arbiter.fence.shutting_down.store(true, Ordering::SeqCst);

@@ -690,7 +690,12 @@ pub fn read_uniwill_fan_speed_percent(
     fan_idx: usize,
 ) -> Result<u8, IoctlError> {
     let raw = read_uniwill_fan_speed(hw, fan_idx)?;
-    if raw <= 0 {
+    // Negative ioctl payloads and 0xFF (255) EC bus-fault sentinels must fail closed rather than
+    // clamping to Ok(0) or Ok(100) (valid Uniwill EC duty is 0..=200).
+    if raw < 0 || raw == 0xFF {
+        return Err(IoctlError::DeviceUnavailable);
+    }
+    if raw == 0 {
         Ok(0)
     } else {
         let pct = ((raw as f64) * 100.0 / 200.0).ceil() as u8;
@@ -871,5 +876,39 @@ mod tests {
         let dev_null = TuxedoIoDevice::open("/dev/null")
             .expect("/dev/null is a character device and must open cleanly");
         assert_eq!(dev_null.path(), Path::new("/dev/null"));
+    }
+
+    #[test]
+    fn rc044_read_uniwill_fan_speed_percent_rejects_0xff_and_negative_sentinels() {
+        struct StubIo(std::sync::atomic::AtomicI32);
+        impl HardwareIo for StubIo {
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn read_i32(&self, _request: u64) -> Result<i32, IoctlError> {
+                Ok(self.0.load(std::sync::atomic::Ordering::Acquire))
+            }
+            fn write_i32(&self, _request: u64, _value: i32) -> Result<(), IoctlError> {
+                Ok(())
+            }
+            fn read_str(&self, _request: u64, _max_len: usize) -> Result<String, IoctlError> {
+                Ok(String::new())
+            }
+            fn call_none(&self, _request: u64) -> Result<(), IoctlError> {
+                Ok(())
+            }
+        }
+        let stub = StubIo(std::sync::atomic::AtomicI32::new(0xFF));
+        assert!(matches!(
+            read_uniwill_fan_speed_percent(&stub, 0),
+            Err(IoctlError::DeviceUnavailable)
+        ));
+        stub.0.store(-1, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            read_uniwill_fan_speed_percent(&stub, 0),
+            Err(IoctlError::DeviceUnavailable)
+        ));
+        stub.0.store(100, std::sync::atomic::Ordering::Release);
+        assert_eq!(read_uniwill_fan_speed_percent(&stub, 0).unwrap(), 50);
     }
 }

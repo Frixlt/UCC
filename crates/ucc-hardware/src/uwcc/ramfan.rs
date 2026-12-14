@@ -520,7 +520,11 @@ impl RamFanController {
         }
 
         let oem6 = match self.transport.ec_read(reg::AP_OEM_6) {
-            Ok(val) => val,
+            Ok(val) if val != u8::MAX => val,
+            Ok(_) => {
+                state.applied_tables = None;
+                return Err(PlatformError::Unavailable);
+            }
             Err(err) => {
                 state.applied_tables = None;
                 return Err(err);
@@ -587,16 +591,22 @@ impl RamFanController {
                 prev_tables.as_ref().map(|(_, g)| g),
             )?;
             // 4. Verify both CPU and GPU tables are populated before latching.
-            if self.transport.ec_read(reg::CPU_UP_BASE)? == 0
-                && self.transport.ec_read(reg::CPU_UP_BASE + 1)? == 0
-            {
+            // encode_fan_table guarantees UpT[0] <= RAMFAN_MAX_TEMP_C (115), so 0xFF on
+            // CPU_UP_BASE / GPU_UP_BASE is strictly an unmapped-EC / bus-fault sentinel.
+            let cpu0 = self.transport.ec_read(reg::CPU_UP_BASE)?;
+            if cpu0 == u8::MAX {
+                return Err(PlatformError::Unavailable);
+            }
+            if cpu0 == 0 && self.transport.ec_read(reg::CPU_UP_BASE + 1)? == 0 {
                 return Err(PlatformError::InvalidArgument(
                     "RamFan 1.5 verification failed: EC[0x0F00..=0x0F01] are zero",
                 ));
             }
-            if self.transport.ec_read(reg::GPU_UP_BASE)? == 0
-                && self.transport.ec_read(reg::GPU_UP_BASE + 1)? == 0
-            {
+            let gpu0 = self.transport.ec_read(reg::GPU_UP_BASE)?;
+            if gpu0 == u8::MAX {
+                return Err(PlatformError::Unavailable);
+            }
+            if gpu0 == 0 && self.transport.ec_read(reg::GPU_UP_BASE + 1)? == 0 {
                 return Err(PlatformError::InvalidArgument(
                     "RamFan 1.5 verification failed: EC[0x0F30..=0x0F31] are zero",
                 ));
@@ -1056,5 +1066,19 @@ mod tests {
         );
         assert_eq!(t_ff.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0), Some(70));
         assert_eq!(t_ff.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1), Some(80));
+    }
+
+    #[test]
+    fn rc043_apply_curve_rejects_0xff_on_oem6_and_readback_without_clobber() {
+        let t = Arc::new(MockUwccTransport::new());
+        t.set_reg(reg::AP_OEM_6, u8::MAX);
+        let ctrl = RamFanController::new(Arc::clone(&t) as _);
+        let curve = RamFanCurve::balanced_default();
+        let res = ctrl.apply_curve(&curve);
+        assert!(matches!(res, Err(PlatformError::Unavailable)));
+        assert!(
+            t.journal().is_empty(),
+            "0xFF on AP_OEM_6 must abort before writing 0xFB to 0x07C6"
+        );
     }
 }

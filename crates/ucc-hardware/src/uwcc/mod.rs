@@ -1033,10 +1033,15 @@ impl UwccBackend {
             0x20 => 63,
             _ => 0,
         };
-        let unscale = |v: u8| -> u8 { ((u16::from(v.min(50)) * 255 + 25) / 50) as u8 };
-        let r = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_R)?);
-        let g = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_G)?);
-        let b = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_B)?);
+        let unscale = |v: u8| -> Result<u8, PlatformError> {
+            if v == u8::MAX {
+                return Err(PlatformError::Unavailable);
+            }
+            Ok(((u16::from(v.min(50)) * 255 + 25) / 50) as u8)
+        };
+        let r = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_R)?)?;
+        let g = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_G)?)?;
+        let b = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_B)?)?;
         Ok((brightness > 0, r, g, b, brightness))
     }
 
@@ -2331,7 +2336,11 @@ impl PlatformBackend for UwccBackend {
     fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
         self.require_ec()?;
         let reg = Self::tdp_reg(index)?;
-        let raw = i32::from(self.transport.ec_read(reg)?);
+        let raw_byte = self.transport.ec_read(reg)?;
+        if raw_byte == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        let raw = i32::from(raw_byte);
         if index == 2 && self.pl4_doubled {
             Ok(raw * 2)
         } else {
@@ -2427,13 +2436,17 @@ impl PlatformBackend for UwccBackend {
         // 2. TBME (0x0751 BIT(4)) -> "turbo"
         // 3. UFME (0x0751 BIT(7)) -> "office"
         // 4. else                 -> "gaming"
-        let cume = (self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?
-            & uwcc_ec_reg::CUSTOM_MODE_CUME_BIT)
-            != 0;
-        if cume {
+        let cume_raw = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
+        if cume_raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        if (cume_raw & uwcc_ec_reg::CUSTOM_MODE_CUME_BIT) != 0 {
             return Ok("custom");
         }
         let fan_ctrl = self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
+        if fan_ctrl == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         if (fan_ctrl & uwcc_ec_reg::FAN_MODE_TURBO_BIT) != 0 {
             return Ok("turbo");
         }
@@ -2721,6 +2734,9 @@ impl PlatformBackend for UwccBackend {
     fn read_pwup_level(&self) -> Result<u32, PlatformError> {
         self.require_ec()?;
         let raw = self.transport.ec_read(uwcc_ec_reg::LC_STATUS)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         Ok(u32::from(
             (raw >> uwcc_ec_reg::LC_OC_LEVEL_SHIFT) & uwcc_ec_reg::LC_OC_LEVEL_MASK,
         ))
@@ -2747,10 +2763,12 @@ impl PlatformBackend for UwccBackend {
         // When software cTGP override is latched (0x0743 BIT(2)), read back the programmed
         // register 0x0744 first: EC live telemetry 0x0788 updates asynchronously (or stays at
         // idle/P8 value), which would otherwise fail immediate post-write verification.
-        let ctgp_override_active = self
-            .transport
-            .ec_read(uwcc_ec_reg::CTGP_DB_CTRL)
-            .is_ok_and(|ctrl| (ctrl & uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT) != 0);
+        let ctgp_override_active =
+            self.transport
+                .ec_read(uwcc_ec_reg::CTGP_DB_CTRL)
+                .is_ok_and(|ctrl| {
+                    ctrl != u8::MAX && (ctrl & uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT) != 0
+                });
         let mut initial_offset: Option<Result<u8, PlatformError>> = None;
         if ctgp_override_active {
             let res = self.transport.ec_read(uwcc_ec_reg::CTGP_WATTS);
@@ -2784,7 +2802,7 @@ impl PlatformBackend for UwccBackend {
         self.require_ec()?;
         let mut initial_raw: Option<Result<u8, PlatformError>> = None;
         if let Ok(ctrl) = self.transport.ec_read(uwcc_ec_reg::CTGP_DB_CTRL) {
-            if (ctrl & uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT) != 0 {
+            if ctrl != u8::MAX && (ctrl & uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT) != 0 {
                 let res = self.transport.ec_read(uwcc_ec_reg::DYNAMIC_BOOST_WATTS);
                 if let Ok(raw) = res {
                     if raw != u8::MAX {
@@ -3025,7 +3043,11 @@ impl PlatformBackend for UwccBackend {
 
     fn read_fn_lock(&self) -> Result<bool, PlatformError> {
         self.require_ec()?;
-        Ok((self.transport.ec_read(uwcc_ec_reg::FN_LOCK)? & uwcc_ec_reg::FN_LOCK_BIT) != 0)
+        let raw = self.transport.ec_read(uwcc_ec_reg::FN_LOCK)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok((raw & uwcc_ec_reg::FN_LOCK_BIT) != 0)
     }
 
     fn set_fn_lock(&self, enabled: bool) -> Result<(), PlatformError> {
@@ -3039,7 +3061,11 @@ impl PlatformBackend for UwccBackend {
 
     fn read_win_lock(&self) -> Result<bool, PlatformError> {
         self.require_ec()?;
-        Ok((self.transport.ec_read(uwcc_ec_reg::WIN_LOCK)? & uwcc_ec_reg::WIN_LOCK_BIT) != 0)
+        let raw = self.transport.ec_read(uwcc_ec_reg::WIN_LOCK)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok((raw & uwcc_ec_reg::WIN_LOCK_BIT) != 0)
     }
 
     fn set_win_lock(&self, enabled: bool) -> Result<(), PlatformError> {
@@ -3050,6 +3076,9 @@ impl PlatformBackend for UwccBackend {
             return Ok(());
         }
         let prev_trigger = self.transport.ec_read(uwcc_ec_reg::WIN_LOCK_TRIGGER)?;
+        if prev_trigger == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         self.transport.ec_write(
             uwcc_ec_reg::WIN_LOCK_TRIGGER,
             prev_trigger | uwcc_ec_reg::WIN_LOCK_BIT,
@@ -3058,9 +3087,11 @@ impl PlatformBackend for UwccBackend {
 
     fn read_usb_sleep_charging(&self) -> Result<bool, PlatformError> {
         self.require_ec()?;
-        Ok((self.transport.ec_read(uwcc_ec_reg::USB_SLEEP_CHARGING)?
-            & uwcc_ec_reg::USB_SLEEP_CHARGING_BIT)
-            != 0)
+        let raw = self.transport.ec_read(uwcc_ec_reg::USB_SLEEP_CHARGING)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok((raw & uwcc_ec_reg::USB_SLEEP_CHARGING_BIT) != 0)
     }
 
     fn set_usb_sleep_charging(&self, enabled: bool) -> Result<(), PlatformError> {
@@ -4417,5 +4448,48 @@ mod tests {
             Err(PlatformError::Unavailable)
         ));
         assert_eq!(b.read_fan_speed_percent(1).unwrap(), 50);
+
+        // RC-044: remaining EC readers must fail closed on 0xFF sentinels.
+        t.set_reg(uwcc_ec_reg::PL1_WATTS, u8::MAX);
+        t.set_reg(uwcc_ec_reg::LC_STATUS, u8::MAX);
+        t.set_reg(uwcc_ec_reg::FN_LOCK, u8::MAX);
+        t.set_reg(uwcc_ec_reg::WIN_LOCK, u8::MAX);
+        t.set_reg(uwcc_ec_reg::USB_SLEEP_CHARGING, u8::MAX);
+        assert!(matches!(b.read_tdp(0), Err(PlatformError::Unavailable)));
+        assert!(matches!(
+            b.read_pmsc_mode(),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            b.read_pwup_level(),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(b.read_fn_lock(), Err(PlatformError::Unavailable)));
+        assert!(matches!(b.read_win_lock(), Err(PlatformError::Unavailable)));
+        assert!(matches!(
+            b.set_win_lock(true),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            b.read_usb_sleep_charging(),
+            Err(PlatformError::Unavailable)
+        ));
+        // Lid logo RGB channel 0xFF must fail closed even when 0x07AB presence bit is valid.
+        t.set_reg(uwcc_ec_reg::LOGO_BRIGHTNESS, 0x81);
+        t.set_reg(uwcc_ec_reg::LOGO_R, u8::MAX);
+        t.set_reg(uwcc_ec_reg::LOGO_G, 25);
+        t.set_reg(uwcc_ec_reg::LOGO_B, 25);
+        assert!(matches!(
+            b.read_lid_logo_ec(),
+            Err(PlatformError::Unavailable)
+        ));
+        // CTGP/DB 0x0743 == 0xFF must NOT treat override as active; fall through to live telemetry.
+        t.set_reg(uwcc_ec_reg::CTGP_DB_CTRL, u8::MAX);
+        t.set_reg(uwcc_ec_reg::CTGP_WATTS, 0);
+        t.set_reg(uwcc_ec_reg::CTGP_LIVE_OFFSET, 15);
+        assert_eq!(b.read_ctgp_watts().unwrap(), b.smrw_limits.base_tgp_w + 15);
+        t.set_reg(uwcc_ec_reg::DYNAMIC_BOOST_WATTS, 0);
+        t.set_reg(uwcc_ec_reg::DB_LIVE_WATTS, 20);
+        assert_eq!(b.read_dynamic_boost_watts().unwrap(), 20);
     }
 }
