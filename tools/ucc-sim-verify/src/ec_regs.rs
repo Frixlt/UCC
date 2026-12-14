@@ -4,7 +4,7 @@
 //! Enforces hardware safety invariants for:
 //! - `0x07A6`: Battery charge mode (mask `0x30`, preserving `BIT(3)` touchpad LED and other bits)
 //! - `0x07B9`: Charge end threshold (`0 | 20..=100`, never writing back `BIT(7)` status flag)
-//! - `0x07D0`: Charge start threshold (`0 | 20..=95`, `start < end` when `end > 0`)
+//! - `0x07D0`: Charge start threshold (`0 | 20..=95`, active `end > 0` and `end >= start + 5` per `SAFE-HW-008`)
 //! - `0x07C5`: OEM Byte 5 (`BIT(4)` hardware thermal-disable strictly forbidden)
 //! - `0x0743`: cTGP / Dynamic Boost control (`BIT(2)` = `0x04` for cTGP-only, never `0x05`)
 //! - `PWBT`: NVIDIA NPCF Base TGP in `1/8 W` units (`0..=2400`, i.e. `0..=300 W`)
@@ -47,6 +47,8 @@ pub mod limits {
     pub const CHARGE_END_MAX: u8 = 100;
     pub const CHARGE_START_MIN_NONZERO: u8 = 20;
     pub const CHARGE_START_MAX: u8 = 95;
+    /// Minimum hysteresis gap between active `0x07D0` start and `0x07B9` end thresholds (`SAFE-HW-008`).
+    pub const CHARGE_MIN_HYSTERESIS_PCT: u8 = 5;
     /// `300 W * 8 = 2400` in `1/8 W` units.
     pub const PWBT_MAX_EIGHTH_WATTS: u16 = 2400;
     /// `100 W * 8 = 800` in `1/8 W` units.
@@ -147,7 +149,8 @@ pub const fn validate_charge_start_07d0(raw_value: u8) -> Result<u8, EcValidatio
 }
 
 /// Validates a `(start, end)` charge threshold pair (`0x07D0` / `0x07B9`),
-/// enforcing individual bounds plus `start < end` whenever `end > 0`.
+/// enforcing individual bounds, rejecting orphaned `(start > 0, end == 0)`, and requiring
+/// `end >= start + CHARGE_MIN_HYSTERESIS_PCT` (`5%`, `SAFE-HW-008`) whenever `start > 0`.
 pub const fn validate_charge_thresholds_pair(
     start: u8,
     end: u8,
@@ -158,7 +161,7 @@ pub const fn validate_charge_thresholds_pair(
     if let Err(e) = validate_charge_end_07b9(end) {
         return Err(e);
     }
-    if end > 0 && start >= end {
+    if start > 0 && (end == 0 || end < start.saturating_add(limits::CHARGE_MIN_HYSTERESIS_PCT)) {
         return Err(EcValidationError::InvalidChargeThresholdPair { start, end });
     }
     Ok((start, end))
@@ -255,6 +258,28 @@ mod tests {
         assert_eq!(
             validate_ctgp_db_0743(0x00, 0x08),
             Err(EcValidationError::InvalidCtgpDb0743(0x08))
+        );
+    }
+
+    #[test]
+    fn validate_charge_thresholds_pair_enforces_orphaned_start_and_hysteresis() {
+        assert_eq!(validate_charge_thresholds_pair(0, 0), Ok((0, 0)));
+        assert_eq!(validate_charge_thresholds_pair(0, 80), Ok((0, 80)));
+        assert_eq!(validate_charge_thresholds_pair(75, 80), Ok((75, 80)));
+        assert_eq!(validate_charge_thresholds_pair(95, 100), Ok((95, 100)));
+        // Orphaned start > 0 with end == 0 must be rejected.
+        assert_eq!(
+            validate_charge_thresholds_pair(50, 0),
+            Err(EcValidationError::InvalidChargeThresholdPair { start: 50, end: 0 })
+        );
+        // Hysteresis < 5% (SAFE-HW-008) must be rejected.
+        assert_eq!(
+            validate_charge_thresholds_pair(76, 80),
+            Err(EcValidationError::InvalidChargeThresholdPair { start: 76, end: 80 })
+        );
+        assert_eq!(
+            validate_charge_thresholds_pair(95, 99),
+            Err(EcValidationError::InvalidChargeThresholdPair { start: 95, end: 99 })
         );
     }
 }

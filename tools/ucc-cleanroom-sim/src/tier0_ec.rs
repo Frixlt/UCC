@@ -24,6 +24,9 @@ pub const EC_CHARGE_START_MAX_PCT: u8 = 95;
 pub const EC_CHARGE_END_MIN_PCT: u8 = 20;
 /// Maximum battery charge end threshold (`0x07B9`, %).
 pub const EC_CHARGE_END_MAX_PCT: u8 = 100;
+/// Minimum required hysteresis gap between active `0x07D0` start and `0x07B9` end thresholds
+/// (`SAFE-HW-008`, matches `ucc_safety_contract::SafetyLimits::battery_min_hysteresis_pct`).
+pub const EC_CHARGE_MIN_HYSTERESIS_PCT: u8 = 5;
 /// Number of points per channel in a RamFan 1.5 curve table.
 pub const RAMFAN_TABLE_POINTS: usize = 16;
 /// Default temperature (°C) at which autonomous EC thermal override triggers.
@@ -578,7 +581,7 @@ impl fmt::Display for EcModelError {
             Self::InvalidChargeStartThreshold { start_pct, end_pct } => {
                 write!(
                     f,
-                    "invalid 0x07D0 charge start threshold {start_pct}% for end threshold {end_pct}% (expected 0, or 20..=95 with active end > 0 and start < end)"
+                    "invalid 0x07D0 charge start threshold {start_pct}% for end threshold {end_pct}% (expected 0, or 20..=95 with active end > 0 and end >= start + 5)"
                 )
             }
             Self::InvalidChargeEndThreshold { pct } => {
@@ -645,7 +648,8 @@ impl fmt::Display for EcModelError {
 
 impl std::error::Error for EcModelError {}
 
-/// Validates a `0x07D0` charge start threshold (`0`, or `20..=95` with active `end_pct > 0` and `start_pct < end_pct`).
+/// Validates a `0x07D0` charge start threshold (`0`, or `20..=95` with active `end_pct > 0` and
+/// `end_pct >= start_pct + EC_CHARGE_MIN_HYSTERESIS_PCT`, matching `SAFE-HW-008`).
 pub const fn validate_charge_start_pct(start_pct: u8, end_pct: u8) -> Result<(), EcModelError> {
     if start_pct == 0 {
         return Ok(());
@@ -653,7 +657,7 @@ pub const fn validate_charge_start_pct(start_pct: u8, end_pct: u8) -> Result<(),
     if start_pct < EC_CHARGE_START_MIN_PCT || start_pct > EC_CHARGE_START_MAX_PCT {
         return Err(EcModelError::InvalidChargeStartThreshold { start_pct, end_pct });
     }
-    if end_pct == 0 || start_pct >= end_pct {
+    if end_pct == 0 || end_pct < start_pct.saturating_add(EC_CHARGE_MIN_HYSTERESIS_PCT) {
         return Err(EcModelError::InvalidChargeStartThreshold { start_pct, end_pct });
     }
     Ok(())
@@ -949,7 +953,7 @@ impl Tier0EcModel {
     }
 
     /// Sets battery charge start threshold (`0x07D0`, `0` or `20..=95` with active `end_threshold > 0`
-    /// and `start < end_threshold`), updating inhibit hysteresis state.
+    /// and `end_threshold >= start + 5` per `SAFE-HW-008`), updating inhibit hysteresis state.
     pub fn set_charge_start_threshold(&mut self, pct: u8) -> Result<(), EcModelError> {
         validate_charge_start_pct(pct, self.charging.end_threshold_pct)?;
         self.charging.start_threshold_pct = pct;
@@ -1341,16 +1345,24 @@ mod tests {
         assert!(ec.set_charge_start_threshold(96).is_err());
         assert!(ec.set_charge_start_threshold(100).is_err());
 
-        // Set end threshold to 80%, then validate start < end ordering.
+        // Orphaned non-zero start threshold while end_threshold == 0 must fail closed.
+        assert!(ec.set_charge_start_threshold(50).is_err());
+
+        // Set end threshold to 80%, then validate SAFE-HW-008 >= 5% hysteresis ordering.
         ec.set_charge_end_threshold(80).unwrap();
         assert!(ec.set_charge_start_threshold(80).is_err());
         assert!(ec.set_charge_start_threshold(85).is_err());
+        assert!(ec.set_charge_start_threshold(76).is_err());
+        ec.set_charge_start_threshold(75).unwrap();
+        assert_eq!(ec.observe().charging.start_threshold_pct, 75);
         ec.set_charge_start_threshold(60).unwrap();
         assert_eq!(ec.observe().charging.start_threshold_pct, 60);
 
-        // Lowering end threshold <= active start threshold must fail closed.
+        // Lowering end threshold below active start + 5% (or disabling end while start > 0) must fail closed.
+        assert!(ec.set_charge_end_threshold(64).is_err());
         assert!(ec.set_charge_end_threshold(60).is_err());
         assert!(ec.set_charge_end_threshold(50).is_err());
+        assert!(ec.set_charge_end_threshold(0).is_err());
 
         // Hysteresis behavior:
         // 1. Below end (55%) -> charging allowed (not inhibited).
