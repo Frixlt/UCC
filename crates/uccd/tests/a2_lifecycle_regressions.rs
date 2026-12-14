@@ -961,11 +961,16 @@ fn wmi_system_events_custom_mode_button_resume_charging_and_shutdown_disconnect(
     sysfs.set_file(bat_dir.join("type"), "Battery\n");
     sysfs.set_file(&end_path, "100\n");
 
+    let lighting = Arc::new(MockLightingTransport::default());
+    lighting.set_lightbar_caps(Some(LightbarCapabilities {
+        zones: 4,
+        max_brightness: 255,
+    }));
     let backend = LiveUccdBackend::new(UccdDependencies {
         device_name: "TestWmiSystem".into(),
         platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
         sysfs: Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
-        lighting_transport: Arc::new(MockLightingTransport::default()),
+        lighting_transport: Arc::clone(&lighting) as Arc<dyn ucc_lighting::LightingTransport>,
         config_manager: ConfigManager::with_custom_path(cfg_path),
         sys_root: tmp.path().to_path_buf(),
         telemetry_config: TelemetryConfig {
@@ -1028,15 +1033,23 @@ fn wmi_system_events_custom_mode_button_resume_charging_and_shutdown_disconnect(
         level: 1,
     }));
 
-    // 3b. WMI 0x00AF (toggle_lightbar) flips active power mode's enabled flag and marks managed.
+    // 3b. WMI 0x00AF (toggle_lightbar) flips active power mode's enabled flag, writes to HID
+    // lightbar hardware, marks managed, and preserves lid_logo across toggles (`W5-06`).
     let lb_status: serde_json::Value =
         serde_json::from_str(&backend.get_lightbar_status_json()).expect("lightbar status json");
+    assert_eq!(
+        lb_status["available"].as_bool(),
+        Some(true),
+        "MockLightingTransport with lightbar_caps must report lightbar available"
+    );
     let lb_mode_key = lb_status["mode"].as_str().expect("lightbar power mode");
     let lb_before: serde_json::Value =
         serde_json::from_str(&backend.get_lightbar_settings_json()).expect("lightbar json before");
     let mode_enabled_before = lb_before["power_settings"][lb_mode_key]["enabled"]
         .as_bool()
         .expect("active mode enabled bool");
+    let lid_logo_before = lb_before["lid_logo"].clone();
+    let ops_before_first = lighting.ops().len();
     backend.handle_wmi_system_event(
         "toggle_lightbar",
         ucc_hardware::UwccWmiEvent {
@@ -1053,6 +1066,41 @@ fn wmi_system_events_custom_mode_button_resume_charging_and_shutdown_disconnect(
         lb_after["power_settings"][lb_mode_key]["enabled"].as_bool(),
         Some(!mode_enabled_before),
         "WMI 0x00AF toggle_lightbar must flip active power mode's enabled state"
+    );
+    assert_eq!(
+        lb_after["lid_logo"], lid_logo_before,
+        "WMI 0x00AF toggle_lightbar must preserve lid_logo settings"
+    );
+    let ops_after_first = lighting.ops().len();
+    assert!(
+        ops_after_first > ops_before_first,
+        "WMI 0x00AF toggle_lightbar must issue HID lightbar hardware writes"
+    );
+
+    backend.handle_wmi_system_event(
+        "toggle_lightbar",
+        ucc_hardware::UwccWmiEvent {
+            code: ucc_hardware::uwcc::wmi_events::wmi_code::LIGHTBAR_TOGGLE,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        None,
+    );
+    let lb_after_second: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_settings_json())
+            .expect("lightbar json after second toggle");
+    assert_eq!(
+        lb_after_second["power_settings"][lb_mode_key]["enabled"].as_bool(),
+        Some(mode_enabled_before),
+        "Second WMI 0x00AF toggle_lightbar must restore original enabled state"
+    );
+    assert_eq!(
+        lb_after_second["lid_logo"], lid_logo_before,
+        "Second WMI 0x00AF toggle_lightbar must preserve lid_logo settings"
+    );
+    assert!(
+        lighting.ops().len() > ops_after_first,
+        "Second WMI 0x00AF toggle_lightbar must issue HID lightbar hardware writes"
     );
 
     // 4. Custom ODM profile enables firmware mode_button fallback cycling.

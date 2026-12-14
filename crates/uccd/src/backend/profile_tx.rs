@@ -4485,28 +4485,76 @@ impl LiveUccdBackend {
                 ProfileState::TypeC => LightbarPowerMode::TypeC,
                 ProfileState::Bat => LightbarPowerMode::Bat,
             };
-            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            let hard_abort = self.write_aborted_by_shutdown()
-                || self.is_ec_poisoned()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.is_tx_journal_blocked()
-                || self.facade.arbiter().p0_latch_active()
-                || matches!(
-                    self.facade.arbiter().ownership(),
-                    ucc_contracts::OwnershipState::Fenced(_)
-                        | ucc_contracts::OwnershipState::Revoking(_)
-                );
-            if hard_abort || !lifecycle_allows() {
-                if hard_abort
-                    || self.facade.state_store().load().observed.lifecycle
-                        != ucc_contracts::LifecycleState::Resuming
-                {
-                    self.lightbar_animating.store(false, Ordering::SeqCst);
+            let hid_poisoned = self
+                .facade
+                .arbiter()
+                .domain_health(ucc_daemon_core::HardwareDomain::HidLighting)
+                == ucc_daemon_core::HardwareHealth::Poisoned;
+            if hid_poisoned {
+                self.set_lightbar_animating(false);
+            } else {
+                let apply_lb_mode = || -> bool {
+                    let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                    let hard_abort = self.write_aborted_by_shutdown()
+                        || self.is_ec_poisoned()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || self.is_tx_journal_blocked()
+                        || self.facade.arbiter().p0_latch_active()
+                        || matches!(
+                            self.facade.arbiter().ownership(),
+                            ucc_contracts::OwnershipState::Fenced(_)
+                                | ucc_contracts::OwnershipState::Revoking(_)
+                        );
+                    if hard_abort || !lifecycle_allows() {
+                        if hard_abort
+                            || self.facade.state_store().load().observed.lifecycle
+                                != ucc_contracts::LifecycleState::Resuming
+                        {
+                            self.lightbar_animating.store(false, Ordering::SeqCst);
+                        }
+                        return true;
+                    }
+                    if self
+                        .facade
+                        .arbiter()
+                        .domain_health(ucc_daemon_core::HardwareDomain::HidLighting)
+                        == ucc_daemon_core::HardwareHealth::Poisoned
+                    {
+                        self.set_lightbar_animating(false);
+                        return false;
+                    }
+                    lb.set_power_mode(lb_mode);
+                    self.set_lightbar_animating(lb.is_animating());
+                    false
+                };
+                let admitted = if !self.was_hardware_activated()
+                    && matches!(
+                        self.facade.arbiter().ownership(),
+                        ucc_contracts::OwnershipState::Free
+                    ) {
+                    true
+                } else {
+                    match self.facade.arbiter().execute_sync(
+                        ucc_daemon_core::HardwareDomain::HidLighting,
+                        ucc_daemon_core::ArbiterPriority::P2Interactive,
+                        None,
+                        super::dbus_impl::ARBITER_WRITE_TIMEOUT,
+                        |token| (!token.is_cancelled()).then(|| token.issued_epoch()),
+                    ) {
+                        Ok(Some(admitted_epoch)) => {
+                            matches!(
+                                self.facade.arbiter().ownership_and_epoch(),
+                                (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == admitted_epoch
+                            ) && !self.facade.arbiter().p0_latch_active()
+                        }
+                        _ => false,
+                    }
+                };
+                let aborted = if admitted { apply_lb_mode() } else { false };
+                if aborted {
+                    return applied_profile_now;
                 }
-                drop(lb);
-                return applied_profile_now;
             }
-            lb.set_power_mode(lb_mode);
         }
         if !defer_temp_transition_side_effects && (force_apply || effective_changed) {
             *self.lock_mutex(&self.last_effective_mode) = Some(effective_mode);

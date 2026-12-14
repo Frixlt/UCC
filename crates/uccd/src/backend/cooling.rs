@@ -1536,6 +1536,7 @@ impl LiveUccdBackend {
     /// `active_profile` + settings if the controller rejects the command (e.g. overheat override).
     fn persist_and_apply_wc_manual_locked<F>(
         &self,
+        reconcile_guard: std::sync::MutexGuard<'_, ()>,
         fan_speed: Option<u8>,
         pump_voltage: Option<i32>,
         apply_ctrl: F,
@@ -1595,6 +1596,7 @@ impl LiveUccdBackend {
                         tracing::error!(
                             "Failed to roll back persisted water cooler manual settings after hardware apply failure"
                         );
+                        drop(reconcile_guard);
                         self.set_mode_reapply_pending(true);
                         self.facade.mark_journal_durability_unknown();
                     }
@@ -1604,6 +1606,7 @@ impl LiveUccdBackend {
                     warn!(
                         "Skipped water cooler manual settings rollback due to suspend/lifecycle gate; marking mode_reapply_pending and PartialDegraded"
                     );
+                    drop(reconcile_guard);
                     self.set_mode_reapply_pending(true);
                     self.facade.state_store().commit_transition(|st| {
                         st.applied.mode_reapply_pending = true;
@@ -1823,7 +1826,7 @@ impl LiveUccdBackend {
         let Ok(pct) = u8::try_from(duty_cycle_percent) else {
             return false;
         };
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
@@ -1831,7 +1834,7 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        self.persist_and_apply_wc_manual_locked(Some(pct), None, |ctrl| {
+        self.persist_and_apply_wc_manual_locked(reconcile_guard, Some(pct), None, |ctrl| {
             ctrl.set_manual_fan_speed(pct).is_ok()
         })
     }
@@ -1849,7 +1852,7 @@ impl LiveUccdBackend {
             ucc_core::SafePumpVoltage::V8 => PumpVoltage::V8,
             ucc_core::SafePumpVoltage::Off => PumpVoltage::Off,
         };
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
@@ -1857,7 +1860,7 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        self.persist_and_apply_wc_manual_locked(None, Some(voltage), |ctrl| {
+        self.persist_and_apply_wc_manual_locked(reconcile_guard, None, Some(voltage), |ctrl| {
             ctrl.set_manual_pump_voltage(hw_v).is_ok()
         })
     }
@@ -2052,7 +2055,7 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
@@ -2060,7 +2063,7 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        self.persist_and_apply_wc_manual_locked(Some(0), None, |ctrl| {
+        self.persist_and_apply_wc_manual_locked(reconcile_guard, Some(0), None, |ctrl| {
             ctrl.turn_off_manual_fan().is_ok()
         })
     }
@@ -2069,7 +2072,7 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
@@ -2077,7 +2080,7 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        self.persist_and_apply_wc_manual_locked(None, Some(4), |ctrl| {
+        self.persist_and_apply_wc_manual_locked(reconcile_guard, None, Some(4), |ctrl| {
             ctrl.turn_off_manual_pump().is_ok()
         })
     }
@@ -2094,7 +2097,7 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
@@ -2155,6 +2158,7 @@ impl LiveUccdBackend {
                         tracing::error!(
                             "Failed to roll back persisted water cooler auto_control_wc after gate abort"
                         );
+                        drop(reconcile_guard);
                         self.set_mode_reapply_pending(true);
                         self.facade.mark_journal_durability_unknown();
                     }
@@ -2164,6 +2168,7 @@ impl LiveUccdBackend {
                     warn!(
                         "Skipped water cooler auto_control_wc rollback due to suspend/lifecycle gate; marking mode_reapply_pending and PartialDegraded"
                     );
+                    drop(reconcile_guard);
                     self.set_mode_reapply_pending(true);
                     self.facade.state_store().commit_transition(|st| {
                         st.applied.mode_reapply_pending = true;
@@ -2595,18 +2600,6 @@ impl LiveUccdBackend {
                 };
                 if affects_active {
                     live_update_aborted = true;
-                    self.set_mode_reapply_pending(true);
-                    let _ = self
-                        .facade
-                        .state_store()
-                        .try_commit_transition_result(None, |st| {
-                            st.applied.mode_reapply_pending = true;
-                            if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
-                                *st.transition_status =
-                                    ucc_daemon_core::TransitionStatus::PartialDegraded;
-                            }
-                            Ok::<_, ()>(())
-                        });
                 }
                 false
             } else {
@@ -2672,6 +2665,19 @@ impl LiveUccdBackend {
                 }
             }
         };
+        if live_update_aborted {
+            self.set_mode_reapply_pending(true);
+            let _ = self
+                .facade
+                .state_store()
+                .try_commit_transition_result(None, |st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                    Ok::<_, ()>(())
+                });
+        }
         if should_tick {
             let _ = self.tick_fans_once();
         }

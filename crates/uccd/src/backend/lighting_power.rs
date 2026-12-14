@@ -1729,41 +1729,22 @@ impl LiveUccdBackend {
             && !self.is_tx_journal_blocked()
     }
 
-    pub(super) fn set_lightbar_settings_json_impl(&self, json_str: &str) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        if json_str.len() > 1024 * 1024 {
-            tracing::warn!(
-                len = json_str.len(),
-                "set_lightbar_settings_json rejected: payload exceeds 1 MiB"
-            );
-            return false;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(json_str) else {
-            return false;
-        };
-        let Some(incoming_obj) = val.as_object() else {
-            return false;
-        };
-        let has_lid_logo = incoming_obj.contains_key("lid_logo");
-        let has_front_fields = incoming_obj.contains_key("power_settings")
-            || incoming_obj.contains_key("managed")
-            || incoming_obj.contains_key("silent_mode")
-            || incoming_obj.contains_key("welcome_anim");
-        if !has_front_fields && !has_lid_logo {
-            return false;
-        }
-        let is_logo_only = has_lid_logo && !has_front_fields;
-        let is_front_only = has_front_fields && !has_lid_logo;
+    fn apply_lightbar_settings_mut<T, F>(&self, mutate: F) -> Option<T>
+    where
+        F: FnOnce(
+            &ucc_lighting::LightbarController,
+            &mut ucc_lighting::LightbarSettings,
+        ) -> Option<T>,
+    {
+        let _op_guard = self.enter_hardware_op()?;
         if self.write_aborted_by_shutdown() {
-            return false;
+            return None;
         }
-        // #58 / W-R3 P1-6..P1-8: Hold `lightbar_ctrl` across merge, hardware apply, and
-        // `update_settings` so concurrent front-lightbar and lid-logo saves serialize cleanly,
-        // never observe an unpersisted failed state, and preserve all omitted fields.
+        // #58 / W-R3 P1-6..P1-8 / W5-01: Hold `lightbar_ctrl` across read-modify-merge,
+        // hardware apply, and `update_settings` so concurrent front-lightbar, lid-logo, and
+        // WMI toggle mutations serialize cleanly without TOCTOU lost updates.
         let mut rollback_failed = false;
-        let Some(()) = ('apply: {
+        let Some(result) = ('apply: {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
@@ -1771,24 +1752,11 @@ impl LiveUccdBackend {
                 || !self.allows_runtime_mutation()
                 || self.is_tx_journal_blocked()
             {
-                return false;
+                return None;
             }
             let prev_cfg = lb.settings().clone();
             let mut merged_cfg = prev_cfg.clone();
-            let merge_res = if has_front_fields && has_lid_logo {
-                merged_cfg
-                    .merge_front_from_json(&val)
-                    .and_then(|()| merged_cfg.merge_lid_logo_from_json(&val))
-            } else if is_logo_only {
-                merged_cfg.merge_lid_logo_from_json(&val)
-            } else if is_front_only {
-                merged_cfg.merge_front_from_json(&val)
-            } else {
-                return false;
-            };
-            if merge_res.is_err() {
-                return false;
-            }
+            let out = mutate(&lb, &mut merged_cfg)?;
             let normalized_json = merged_cfg.to_json();
             let passive_mode = self.is_vendor_unsupported();
             if passive_mode {
@@ -1817,7 +1785,9 @@ impl LiveUccdBackend {
                                 }
                             }
                             self.set_lightbar_animating(
-                                !self.write_aborted_by_shutdown() && lb.is_animating(),
+                                !rollback_failed
+                                    && !self.write_aborted_by_shutdown()
+                                    && lb.is_animating(),
                             );
                         } else {
                             if !self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -1858,6 +1828,7 @@ impl LiveUccdBackend {
                     if let Err(err) = lb.configure(&rollback_json) {
                         if !matches!(err, ucc_lighting::LightingError::Unavailable) {
                             rollback_failed = true;
+                            lb.restore_config_preserving_error(prev_cfg);
                             tracing::warn!(
                                 error = %err,
                                 "Lightbar hardware rollback failed after settings persistence error"
@@ -1865,7 +1836,7 @@ impl LiveUccdBackend {
                         }
                     }
                     self.set_lightbar_animating(
-                        !self.write_aborted_by_shutdown() && lb.is_animating(),
+                        !rollback_failed && !self.write_aborted_by_shutdown() && lb.is_animating(),
                     );
                 } else {
                     if !passive_mode
@@ -1886,7 +1857,7 @@ impl LiveUccdBackend {
                         json: lb.settings_json().to_string(),
                     });
                 }
-                Some(())
+                Some(out)
             }
         }) else {
             if rollback_failed
@@ -1901,9 +1872,71 @@ impl LiveUccdBackend {
                     }
                 });
             }
+            return None;
+        };
+        Some(result)
+    }
+
+    pub(super) fn set_lightbar_settings_json_impl(&self, json_str: &str) -> bool {
+        if json_str.len() > 1024 * 1024 {
+            tracing::warn!(
+                len = json_str.len(),
+                "set_lightbar_settings_json rejected: payload exceeds 1 MiB"
+            );
+            return false;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(json_str) else {
             return false;
         };
-        true
+        let Some(incoming_obj) = val.as_object() else {
+            return false;
+        };
+        let has_lid_logo = incoming_obj.contains_key("lid_logo");
+        let has_front_fields = incoming_obj.contains_key("power_settings")
+            || incoming_obj.contains_key("managed")
+            || incoming_obj.contains_key("silent_mode")
+            || incoming_obj.contains_key("welcome_anim");
+        if !has_front_fields && !has_lid_logo {
+            return false;
+        }
+        let is_logo_only = has_lid_logo && !has_front_fields;
+        let is_front_only = has_front_fields && !has_lid_logo;
+        self.apply_lightbar_settings_mut(|_, merged_cfg| {
+            let merge_res = if has_front_fields && has_lid_logo {
+                merged_cfg
+                    .merge_front_from_json(&val)
+                    .and_then(|()| merged_cfg.merge_lid_logo_from_json(&val))
+            } else if is_logo_only {
+                merged_cfg.merge_lid_logo_from_json(&val)
+            } else if is_front_only {
+                merged_cfg.merge_front_from_json(&val)
+            } else {
+                return None;
+            };
+            merge_res.ok()
+        })
+        .is_some()
+    }
+
+    /// Atomically toggles the chassis lightbar `enabled` flag for the active power mode under
+    /// a single `lightbar_ctrl` lock acquisition while preserving `lid_logo` and all other fields (`W5-01`).
+    pub(super) fn toggle_lightbar_for_current_mode_impl(&self) -> Option<(&'static str, bool)> {
+        self.apply_lightbar_settings_mut(|lb, cfg| {
+            let status = lb.status_json();
+            let mode_key = match status.get("mode").and_then(|v| v.as_str()) {
+                Some("type_c") => "type_c",
+                Some("bat") => "bat",
+                _ => "ac",
+            };
+            cfg.managed = true;
+            let profile = match mode_key {
+                "type_c" => &mut cfg.type_c,
+                "bat" => &mut cfg.bat,
+                _ => &mut cfg.ac,
+            };
+            profile.enabled = !profile.enabled;
+            Some((mode_key, profile.enabled))
+        })
     }
 
     pub fn is_lightbar_animating(&self) -> bool {

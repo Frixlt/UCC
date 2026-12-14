@@ -21,7 +21,7 @@ use ucc_hardware::{CoolerMode, CoolerState, DeviceVendor, MetricsHistoryStore};
 use zbus::zvariant::OwnedValue;
 
 const MAX_STATE_MAP_JSON_BYTES: usize = 64 * 1024;
-const ARBITER_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const ARBITER_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 thread_local! {
     static IN_ARBITED_WRITE: std::cell::Cell<Option<(HardwareDomain, Option<u64>)>> =
