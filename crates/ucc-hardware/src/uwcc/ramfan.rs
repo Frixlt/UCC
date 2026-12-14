@@ -987,11 +987,18 @@ mod tests {
                             source: std::io::Error::other("simulated poll read error"),
                         });
                     }
-                    // On poll 1 return 0xFF bus-fault sentinel; on poll 2 return valid EC duty.
+                    // Poll attempt 0 (n == 1): (0xFF, 80) -> tests m0 != u8::MAX guard.
+                    // Poll attempt 1 (n == 2): (70, 0xFF) -> tests m1 != u8::MAX guard.
+                    // Poll attempt 2 (n >= 3): (70, 80)   -> valid completion.
                     if n == 1 {
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 80);
                         return Ok(u8::MAX);
                     }
-                    if n >= 2 {
+                    if n == 2 {
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, u8::MAX);
+                        return Ok(70);
+                    }
+                    if n >= 3 {
                         self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0, 70);
                         self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 80);
                     }
@@ -1043,8 +1050,8 @@ mod tests {
         RamFanController::reset_to_rom_table(&t_ff, 3)
             .expect("must wait past 0xFF sentinel until valid duty values appear");
         assert!(
-            t_ff.m0_reads.load(Ordering::Acquire) >= 3,
-            "must not accept 0xFF on first poll read (reads={})",
+            t_ff.m0_reads.load(Ordering::Acquire) >= 4,
+            "must reject both (0xFF, 80) and (70, 0xFF) bus-fault sentinels before accepting (70, 80) (reads={})",
             t_ff.m0_reads.load(Ordering::Acquire)
         );
         assert_eq!(t_ff.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0), Some(70));
