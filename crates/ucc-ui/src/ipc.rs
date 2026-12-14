@@ -31,7 +31,9 @@ pub enum Call {
         json: String,
         keys: Option<Box<Call>>,
     },
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Session(bool),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Terminate(i64, u64),
     Catalog {
         item: Removal,
@@ -501,6 +503,9 @@ pub struct Live {
 }
 #[cfg(target_os = "linux")]
 impl Live {
+    pub fn new() -> Self {
+        Self::default()
+    }
     fn query(&self, q: &Call) -> Reply {
         use ucc_dbus::*;
         let (service, path, interface) = if self.alt {
@@ -670,6 +675,9 @@ impl Client for Live {
 pub struct Live;
 #[cfg(windows)]
 impl Live {
+    pub fn new() -> Self {
+        Self
+    }
     pub fn fallback(&self) -> Option<bool> {
         use windows::System::Power::{PowerManager, PowerSupplyStatus};
         Some(PowerManager::PowerSupplyStatus().ok()? != PowerSupplyStatus::Adequate)

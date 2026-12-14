@@ -48,11 +48,13 @@ jobs:
       - name: Verify Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Install D-Bus runtime and shellcheck
+      - name: Install D-Bus runtime, shellcheck, and fontconfig development headers
         run: |
           pkgs=()
           command -v dbus-run-session >/dev/null 2>&1 || pkgs+=(dbus)
           command -v shellcheck >/dev/null 2>&1 || pkgs+=(shellcheck)
+          command -v pkg-config >/dev/null 2>&1 || pkgs+=(pkg-config)
+          pkg-config --exists fontconfig >/dev/null 2>&1 || pkgs+=(libfontconfig1-dev)
           if [ "${#pkgs[@]}" -gt 0 ]; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi

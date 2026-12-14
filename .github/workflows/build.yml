@@ -261,11 +261,15 @@ jobs:
           # Full history is required for live evidence git-ancestry checks on verified requirements.
           fetch-depth: 0
           persist-credentials: false
-      - name: Install D-Bus runtime
+      - name: Install D-Bus runtime and fontconfig development headers
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
-          if ! command -v dbus-run-session >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+          pkgs=()
+          command -v dbus-run-session >/dev/null 2>&1 || pkgs+=(dbus)
+          command -v pkg-config >/dev/null 2>&1 || pkgs+=(pkg-config)
+          pkg-config --exists fontconfig >/dev/null 2>&1 || pkgs+=(libfontconfig1-dev)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
       - name: Install Rust toolchain
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'

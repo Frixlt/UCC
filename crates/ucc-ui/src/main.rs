@@ -43,7 +43,7 @@ fn main() -> Result<()> {
             },
             true,
         ),
-        None => desktop::run(ipc::Live::default(), false),
+        None => desktop::run(ipc::Live::new(), false),
         _ => Err("ucc-ui [--render DIR | --bench] (requires render-png)".into()),
     }
 }
