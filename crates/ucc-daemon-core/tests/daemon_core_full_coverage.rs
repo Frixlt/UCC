@@ -126,7 +126,7 @@ struct ConfigurableP0Port {
     fans_err: Option<String>,
     fans_panic: bool,
     pwup_calls: AtomicUsize,
-    gate: Option<(Arc<Barrier>, Arc<Barrier>)>,
+    gate: Option<(std::sync::mpsc::Sender<()>, Arc<Barrier>)>,
 }
 
 impl Default for ConfigurableP0Port {
@@ -147,8 +147,8 @@ impl Default for ConfigurableP0Port {
 impl P0SafetyHardwarePort for ConfigurableP0Port {
     fn set_pwup(&self, _enable: bool, _level: u8) -> Result<(), String> {
         self.pwup_calls.fetch_add(1, Ordering::AcqRel);
-        if let Some((ref entered, ref release)) = self.gate {
-            entered.wait();
+        if let Some((ref entered_tx, ref release)) = self.gate {
+            let _ = entered_tx.send(());
             release.wait();
         }
         if self.pwup_panic {
@@ -519,12 +519,24 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
             Duration::from_millis(250),
         ));
         coord.mark_running(false).expect("Running");
+        // Warm up the Ec worker before entering the 250 ms P0 window so cold-worker
+        // scheduling cannot time out set_pwup in TASK_PENDING under 2 vCPU / CI load.
+        arbiter
+            .execute_sync(
+                HardwareDomain::Ec,
+                ArbiterPriority::P2Interactive,
+                None,
+                Duration::from_secs(2),
+                |_| Ok::<_, ()>(()),
+            )
+            .expect("warmup Ec")
+            .expect("warmup ok");
 
-        let entered = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let release = Arc::new(Barrier::new(2));
         let start_t2 = Arc::new(Barrier::new(2));
         let port = Arc::new(ConfigurableP0Port {
-            gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+            gate: Some((entered_tx, Arc::clone(&release))),
             ..Default::default()
         });
 
@@ -542,8 +554,10 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
         let p1 = Arc::clone(&port);
         let t1 = std::thread::spawn(move || c1.shutdown(p1));
 
-        // Wait until t1 is inside set_pwup (phase == ShuttingDown)
-        entered.wait();
+        // Wait (bounded) until t1 is inside set_pwup (phase == ShuttingDown)
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t1 entered set_pwup");
         let release_guard = BarrierGuard(Some(Arc::clone(&release)));
         assert_eq!(coord.phase(), LifecycleState::ShuttingDown);
 

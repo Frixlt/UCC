@@ -26,14 +26,13 @@ use crate::controllers::CapabilityRegistry;
 pub use crate::event_bus::{EdgeEmitError, EventBus, SafetyLatchSnapshot};
 use crate::executor_helpers::{
     effective_domain_health, effective_ownership, hardware_unavailable_error, is_profile_mutation,
-    is_state_blocked, journal_recovery_blocked_error, lease_temp_profile_id,
-    DEGRADED_TEMP_FAN_CURVES, DEGRADED_TEMP_PROFILE,
+    is_state_blocked, journal_recovery_blocked_error, lease_temp_profile_id, DEGRADED_TEMP_PROFILE,
 };
 use crate::idempotency::{canonical_request_digest, IdempotencyCache, IdempotencyEntry};
 pub use crate::idempotency::{MAX_IDEMPOTENCY_GLOBAL, MAX_IDEMPOTENCY_PER_PRINCIPAL};
 use crate::lease::LeaseManager;
 pub use crate::ports::{ActionHardwarePort, UnboundHardwarePort};
-use crate::state::{HardwareHealth, StateSnapshot, StateStore, TransitionStatus};
+use crate::state::{HardwareHealth, StateSnapshot, StateStore};
 
 /// In-flight dispatch barrier coordinating optimistic CAS (`expected_revision: Some(r)`)
 /// and concurrent non-CAS (`None`) mutations without holding `dispatch_lock` across blocking I/O
@@ -571,59 +570,6 @@ impl ActionExecutor {
         }
     }
 
-    /// Clears the cached applied `TempFanCurves` lease key when external hardware paths
-    /// (suspend, profile switch, or legacy `RevertFanProfiles`) clear temporary fan curves directly.
-    pub fn clear_applied_temp_fan_lease(&self) {
-        let mut guard = self
-            .applied_temp_fan_lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.0 = None;
-        guard.1 = guard.1.wrapping_add(1);
-    }
-
-    pub(crate) fn applied_temp_fan_snapshot(&self) -> (Option<(u64, u64)>, u64) {
-        *self
-            .applied_temp_fan_lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Returns `true` when `TempFanCurves` hardware state differs from the currently effective
-    /// `TempFanCurves` lease (after pruning expired leases at the current dual clock).
-    #[must_use]
-    pub fn needs_temp_fan_curves_reconcile(&self) -> bool {
-        let now_ns = self.clock.awake_now().as_nanos();
-        let now_boot = self.clock.boot_now();
-        self.needs_temp_fan_reconcile(false, now_ns, now_boot)
-    }
-
-    /// Reconciles `TempFanCurves` hardware state against the currently effective lease without
-    /// touching `TempProfile` state (for callers like `uccd` that reconcile `TempProfile` through
-    /// a dedicated two-phase transaction path).
-    pub fn reconcile_temp_fan_curves_only(&self) -> Result<(), ActionError> {
-        let _in_flight = self.enter_non_cas_in_flight();
-        let start_degrade_epoch = self.state_store.partial_degraded_epoch();
-        let was_partial_degraded =
-            self.state_store.load().transition_status == TransitionStatus::PartialDegraded;
-        let (needs_fan, fan_was_degraded) = {
-            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let now_ns = self.clock.awake_now().as_nanos();
-            let now_boot = self.clock.boot_now();
-            let fan_was_degraded =
-                (self.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_FAN_CURVES) != 0;
-            let needs_fan = self.needs_temp_fan_reconcile(false, now_ns, now_boot);
-            (needs_fan, fan_was_degraded)
-        };
-        if !needs_fan && !fan_was_degraded {
-            self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
-            return Ok(());
-        }
-        let _did_io = self.reconcile_temp_fan_curves_io_with_flag(true, fan_was_degraded)?;
-        self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
-        Ok(())
-    }
-
     /// Checks whether the daemon is currently fenced, suspending/stopped, or EC-poisoned.
     pub(crate) fn is_exec_blocked(&self, snap: &StateSnapshot) -> bool {
         self.is_observed_blocked(&snap.observed)
@@ -640,15 +586,6 @@ impl ActionExecutor {
         let arbiter_ec = self.arbiter.domain_health(HardwareDomain::Ec);
         is_state_blocked(obs.lifecycle, eff_own)
             || effective_domain_health(observed_ec, arbiter_ec) == HardwareHealth::Poisoned
-    }
-
-    /// Reconciles `TempProfile` hardware + `StateStore` state under per-domain `profile_io_lock`
-    /// WITHOUT holding `dispatch_lock` across blocking hardware I/O (`F-11`, `R5-3`).
-    pub(crate) fn mark_reconcile_partial_degraded(&self) {
-        let (rev, _) = self.state_store.commit_transition(|st| {
-            st.mark_reconcile_partial_degraded();
-        });
-        self.event_bus.notify_stream(rev);
     }
 
     pub(crate) fn publish_profile_applied(&self, profile_id: String, generation: u64) {
@@ -938,7 +875,7 @@ impl ActionExecutor {
 mod rev9_p1_tests {
     use super::*;
     use crate::arbiter::ArbiterLimits;
-    use crate::state::StateSnapshot;
+    use crate::state::{StateSnapshot, TransitionStatus};
     use serde_json::{json, Value};
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;

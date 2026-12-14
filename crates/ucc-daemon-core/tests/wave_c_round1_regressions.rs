@@ -31,14 +31,14 @@ use ucc_daemon_core::tx::{
 struct CountingP0Hw {
     calls: AtomicUsize,
     panic_pwup: bool,
-    enter_barrier: Option<Arc<Barrier>>,
+    enter_tx: Option<std::sync::mpsc::Sender<()>>,
     release_barrier: Option<Arc<Barrier>>,
 }
 
 impl P0SafetyHardwarePort for CountingP0Hw {
     fn set_pwup(&self, _enable: bool, _level: u8) -> Result<(), String> {
-        if let Some(ref b) = self.enter_barrier {
-            b.wait();
+        if let Some(ref tx) = self.enter_tx {
+            let _ = tx.send(());
         }
         if let Some(ref b) = self.release_barrier {
             b.wait();
@@ -183,7 +183,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let hw1 = Arc::new(CountingP0Hw {
         calls: AtomicUsize::new(0),
         panic_pwup: false,
-        enter_barrier: None,
+        enter_tx: None,
         release_barrier: None,
     });
     let rep1 = lc1.shutdown(Arc::clone(&hw1));
@@ -198,7 +198,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let hw2 = Arc::new(CountingP0Hw {
         calls: AtomicUsize::new(0),
         panic_pwup: true,
-        enter_barrier: None,
+        enter_tx: None,
         release_barrier: None,
     });
     let rep2 = lc2.shutdown(Arc::clone(&hw2));
@@ -211,18 +211,29 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let arb3 = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     let ss3 = Arc::new(StateStore::default());
     let lc3 = Arc::new(LifecycleCoordinator::new(
-        arb3,
+        Arc::clone(&arb3),
         ss3,
         Duration::from_millis(250),
     ));
     lc3.mark_running(false).expect("running");
-    let entered = Arc::new(Barrier::new(2));
+    // Warm up the Ec worker before entering the 250 ms P0 window so cold-worker
+    // scheduling cannot time out set_pwup in TASK_PENDING under 2 vCPU / CI load.
+    arb3.execute_sync(
+        HardwareDomain::Ec,
+        ArbiterPriority::P2Interactive,
+        None,
+        Duration::from_secs(2),
+        |_| Ok::<_, ()>(()),
+    )
+    .expect("warmup Ec")
+    .expect("warmup ok");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let release = Arc::new(Barrier::new(2));
     let start_shut = Arc::new(Barrier::new(2));
     let hw3 = Arc::new(CountingP0Hw {
         calls: AtomicUsize::new(0),
         panic_pwup: false,
-        enter_barrier: Some(Arc::clone(&entered)),
+        enter_tx: Some(entered_tx),
         release_barrier: Some(Arc::clone(&release)),
     });
     // Pre-spawn t_shut before suspend() enters the 250 ms P0 window so OS thread
@@ -238,7 +249,9 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let hw3_t = Arc::clone(&hw3);
     let t_susp = std::thread::spawn(move || lc3_t.suspend(hw3_t));
     // Guarantee suspend() is mid-triad inside set_pwup before shutdown() enters!
-    entered.wait();
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("suspend entered set_pwup");
     let mut release_guard = BarrierGuard::new(Arc::clone(&release));
     start_shut.wait();
     // Wait until shutdown() transitions phase to ShuttingDown (bounded 2s), then release suspend's triad.

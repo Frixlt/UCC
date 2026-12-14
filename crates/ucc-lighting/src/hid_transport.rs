@@ -1467,6 +1467,7 @@ impl UniwillHidTransport {
     pub fn write_lightbar_zones(&self, zone_colors: &[RgbColor]) -> Result<(), LightingError> {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
         let saved_7001_powered = state.lightbar_7001_powered;
+        let saved_7001_zone2_colors = state.cached_7001_zone2_colors;
         let saved_7000_active_zones = state.lightbar_7000_active_zones;
         let saved_lid_logo_active = state.lid_logo_active;
         let saved_brightness = state.cached_brightness;
@@ -1518,11 +1519,15 @@ impl UniwillHidTransport {
                 }
                 let mut cached = state
                     .cached_7001_zone2_colors
+                    .or(saved_7001_zone2_colors)
                     .unwrap_or([RgbColor::BLACK; LIGHTBAR_FRONT_ZONES]);
                 for (dst, &src) in cached.iter_mut().zip(zone_colors.iter()) {
                     *dst = src;
                 }
                 state.cached_7001_zone2_colors = Some(cached);
+                if saved_7001_powered && cached.iter().any(|&c| c != RgbColor::BLACK) {
+                    state.lightbar_7001_powered = true;
+                }
                 return Ok(());
             }
 
@@ -1543,7 +1548,8 @@ impl UniwillHidTransport {
                 .cached_brightness
                 .map(Self::scale_keyboard_brightness)
                 .unwrap_or(ITE_KEYBOARD_MAX_HW_BRIGHTNESS);
-            let mut updated_front_zones = state.lightbar_7000_active_zones;
+            let mut updated_front_zones =
+                state.lightbar_7000_active_zones | saved_7000_active_zones;
             let mut logo_written: Option<bool> = None;
             let io_res = (|| -> Result<(), LightingError> {
                 for (zone, rgb) in topology[..max_zones].iter().zip(zone_colors.iter()) {
