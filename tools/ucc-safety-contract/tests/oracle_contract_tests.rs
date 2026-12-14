@@ -3526,9 +3526,9 @@ fn rc_a3_23_manual_or_boost_ec_write_without_deadman_lease_violates_c03_even_off
 
     let oracle = FourWayOracle::default();
 
-    for (addr, value, label) in [
-        (0x07C6u16, 0x01u8, "0x07C6 manual fan"),
-        (0x0751u16, 0x40u8, "0x0751 BIT(6) FAN_MODE_BOOST"),
+    for (addr, value, forbidden_bits_mask, label) in [
+        (0x07C6u16, 0x01u8, 0xF8u8, "0x07C6 manual fan"),
+        (0x0751u16, 0x40u8, 0x0Fu8, "0x0751 BIT(6) FAN_MODE_BOOST"),
     ] {
         let mut trace = clean_baseline_trace();
         for s in &mut trace.samples {
@@ -3542,12 +3542,20 @@ fn rc_a3_23_manual_or_boost_ec_write_without_deadman_lease_violates_c03_even_off
             addr,
             value,
             allowlisted: true,
-            forbidden_bits_mask: 0x0F,
+            forbidden_bits_mask,
             force_clear_mask: 0x00,
             prior_value: Some(0x00),
         }];
 
         let report = oracle.evaluate(&trace);
+        assert_eq!(
+            report
+                .outcomes
+                .get(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY))
+                .map(|o| o.verdict),
+            Some(Verdict::Pass),
+            "{label} EC write itself must satisfy SAFE-HW-006 so C03 is isolated"
+        );
         assert_eq!(
             report.verdict,
             Verdict::Violation,
