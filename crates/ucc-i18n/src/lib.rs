@@ -123,6 +123,10 @@ catalog! {
     Unpin: "Unpin", "Открепить";
     Rename: "Rename", "Переименовать";
     Delete: "Delete", "Удалить";
+    HideProfile: "Hide", "Скрыть";
+    ConfirmHideProfile: "Hide built-in profile “{}”?", "Скрыть встроенный профиль «{}»?";
+    ConfirmDeleteProfile: "Delete profile “{}”?", "Удалить профиль «{}»?";
+    CancelRemoval: "Cancel", "Отмена";
     Cores: "CPU cores", "Ядра CPU";
     PrivateL2: "P-cores · Private L2", "P-cores · Отдельный L2";
     SharedL2: "E-cores · Shared L2 per four cores", "E-cores · Общий L2 на четыре ядра";
@@ -218,7 +222,8 @@ catalog! {
     RedoWord: "Redo", "Повторить";
     CurveHintShort: "Drag knots · Wheel ±1% · Ctrl ±5% · ←→↑↓ · Ctrl+Z/Y", "Тяните узлы · Колесо ±1% · Ctrl ±5% · ←→↑↓ · Ctrl+Z/Y";
     ActualWord: "Actual", "Актуально";
-    TargetForecastWord: "Target forecast", "Прогноз цели";
+    TargetForecastWord: "Forecast", "Прогноз";
+    TargetWord: "Target", "Цель";
     BatteryAndCharge: "Battery and charging", "Батарея и зарядка";
     SleepAndWake: "Sleep and wake", "Сон и пробуждение";
     ActiveProfilePolicy: "Active profile policy", "Политика активного профиля";
@@ -241,6 +246,8 @@ catalog! {
     Layout: "Layout", "Раскладка";
     DetectLayout: "Detect layout", "Определить раскладку";
     Brightness: "Brightness", "Яркость";
+    ColorName: "Color", "Цвет";
+    MixedValues: "Mixed", "Разные";
     Color: "Color · #RRGGBB", "Цвет · #RRGGBB";
     Backlight: "Backlight", "Подсветка";
     Effect: "Effect", "Эффект";

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Only this module creates real transports. No retries of uncertain mutations.
+use crate::removal::Removal;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use ucc_dbus::MAX_JSON_PAYLOAD_BYTES as MAX;
@@ -32,6 +33,10 @@ pub enum Call {
     },
     Session(bool),
     Terminate(i64, u64),
+    Catalog {
+        item: Removal,
+        restore: bool,
+    },
 }
 impl Call {
     fn name(&self) -> &'static str {
@@ -48,6 +53,7 @@ impl Call {
             Self::Profile { method, .. } => method,
             Self::Session(_) => "session",
             Self::Terminate(..) => "terminate",
+            Self::Catalog { item, restore } => item.method(*restore),
         }
     }
     fn params(&self) -> Value {
@@ -64,10 +70,13 @@ impl Call {
             Self::SaveKeys(id, name, data) | Self::SaveFan(id, name, data) => {
                 json!({"id":id,"name":name,"json":data})
             }
-            Self::Session(_) | Self::Terminate(..) => Value::Null,
+            Self::Session(_) | Self::Terminate(..) | Self::Catalog { .. } => Value::Null,
         }
     }
     pub fn checked(&self, c: &mut impl Client) -> Reply {
+        if let Self::Catalog { item, restore } = self {
+            return item.execute(c, *restore);
+        }
         if let Self::Text("ApplyFanProfiles", _, payload) | Self::SaveFan(_, _, payload) = self {
             ucc_dbus::ipc::validate_fan_profile_pump_table(payload)?;
         }
@@ -163,6 +172,8 @@ pub struct Work {
 pub struct Update {
     pub data: Data,
     pub light_form: Option<String>,
+    pub removed: Option<Removal>,
+    pub restored: bool,
     pub saved_profile: Option<ucc_core::UccProfile>,
     pub failed: Vec<&'static str>,
     pub connected: bool,
@@ -185,6 +196,12 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 )
             ) {
                 out.light_form = Some(format!("{}-{}", w.route.1, w.light_mode));
+            }
+            if let Call::Catalog { item, restore } = &req {
+                out.restored = *restore;
+                if !restore {
+                    out.removed = Some(item.clone());
+                }
             }
             if let Call::Profile { ref json, .. } = req {
                 out.saved_profile = serde_json::from_str(json).ok();
@@ -214,6 +231,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetSystemInfoJSON",
                 "GetProfilesJSON",
                 "GetCpuTopologyJSON",
+                "GetFanProfileNames",
                 "GetCustomFanProfilesJSON",
             ]),
             1 => gets.extend([
@@ -236,6 +254,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetAvailableEPPs",
             ]),
             2 => gets.extend([
+                "GetProfilesJSON",
                 "GetFanProfileNames",
                 "GetCustomFanProfilesJSON",
                 "GetWaterCoolerSupported",

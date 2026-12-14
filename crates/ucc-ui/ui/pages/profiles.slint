@@ -148,7 +148,6 @@ export component ProfilesPage inherits VerticalLayout {
                             compact: true;
                             value: root.base-profile-name;
                             options: root.base-profile-choices;
-                            picked(id) => { root.action(id); }
                         }
                         HorizontalLayout {
                             spacing: 6px;
@@ -327,8 +326,7 @@ export component ProfilesPage inherits VerticalLayout {
                         value: root.fan-preset-name;
                         options: root.fan-preset-choices;
                         disabled: root.edit-builtin || !root.online;
-                        menu-min-width: 240px;
-                        picked(id) => { root.action(id); }
+
                     }
 
                     Rectangle { height: 1px; background: Style.p.line; }
@@ -455,7 +453,6 @@ export component ProfilesPage inherits VerticalLayout {
                             options: root.governor-choices;
                             disabled: root.edit-builtin;
                             clicked => { root.action("cycle-profile-gov"); }
-                            picked(id) => { root.action(id); }
                         }
                     }
                     HorizontalLayout {
@@ -468,7 +465,6 @@ export component ProfilesPage inherits VerticalLayout {
                             options: root.epp-choices;
                             disabled: root.edit-builtin;
                             clicked => { root.action("cycle-profile-epp"); }
-                            picked(id) => { root.action(id); }
                         }
                     }
 
@@ -491,9 +487,9 @@ export component ProfilesPage inherits VerticalLayout {
                         for r in root.cpu-policy-rows: HorizontalLayout {
                             spacing: 6px;
                             Text { text: r.label; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
-                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-ac; options: r.opts-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } picked(id) => { root.action(id); } }
-                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-tc; options: r.opts-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } picked(id) => { root.action(id); } }
-                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-bat; options: r.opts-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } picked(id) => { root.action(id); } }
+                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-ac; options: r.opts-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } }
+                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-tc; options: r.opts-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } }
+                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-bat; options: r.opts-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } }
                         }
                     }
 
@@ -658,12 +654,12 @@ export component ProfilesPage inherits VerticalLayout {
                         HorizontalLayout {
                             spacing: 10px;
                             Text { text: "AC"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
-                            DropdownPicker { horizontal-stretch: 1; value: root.assign-ac; options: root.assign-ac-choices; disabled: !root.online; clicked => { root.action("cycle-state:ac"); } picked(id) => { root.action(id); } }
+                            DropdownPicker { horizontal-stretch: 1; value: root.assign-ac; options: root.assign-ac-choices; disabled: !root.online; clicked => { root.action("cycle-state:ac"); } }
                         }
                         HorizontalLayout {
                             spacing: 10px;
                             Text { text: "Type-C"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
-                            DropdownPicker { horizontal-stretch: 1; value: root.assign-tc; options: root.assign-tc-choices; disabled: !root.online; clicked => { root.action("cycle-state:type_c"); } picked(id) => { root.action(id); } }
+                            DropdownPicker { horizontal-stretch: 1; value: root.assign-tc; options: root.assign-tc-choices; disabled: !root.online; clicked => { root.action("cycle-state:type_c"); } }
                         }
                     }
                     VerticalLayout {
@@ -672,12 +668,12 @@ export component ProfilesPage inherits VerticalLayout {
                         HorizontalLayout {
                             spacing: 10px;
                             Text { text: root.t.battery-word; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
-                            DropdownPicker { horizontal-stretch: 1; value: root.assign-bat; options: root.assign-bat-choices; disabled: !root.online; clicked => { root.action("cycle-state:bat"); } picked(id) => { root.action(id); } }
+                            DropdownPicker { horizontal-stretch: 1; value: root.assign-bat; options: root.assign-bat-choices; disabled: !root.online; clicked => { root.action("cycle-state:bat"); } }
                         }
                         HorizontalLayout {
                             spacing: 10px;
                             Text { text: root.t.ble-word + " · BLE"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
-                            DropdownPicker { horizontal-stretch: 1; value: root.assign-wc; options: root.assign-wc-choices; disabled: !root.online; clicked => { root.action("cycle-state:wc"); } picked(id) => { root.action(id); } }
+                            DropdownPicker { horizontal-stretch: 1; value: root.assign-wc; options: root.assign-wc-choices; disabled: !root.online; clicked => { root.action("cycle-state:wc"); } }
                         }
                     }
                 }

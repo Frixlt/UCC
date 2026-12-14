@@ -14,8 +14,8 @@ use ucc_ui::{
     AboutDocBlock, AboutDocItem, AboutPackageRow, BannerItem, ChartCardData, ChartSample, Choice,
     ColorSwatchItem, CoolPresetTileData, CoreClusterData, CoreSingleData, CurveKnot,
     DevicePolicyRow, DiagPair, FanMeterData, HomeModuleData, LangOptionData, LeaseRowData,
-    MetricFilterItem, MetricTileData, PendingChangeItem, PolicyTripleRow, ProcessRowData,
-    ProfileListItem, SearchHit, Shell, SleepBand, Style, ThreadTileData, TimeSeriesItem, TipRow,
+    MetricFilterItem, MetricTileData, PolicyTripleRow, ProcessRowData, ProfileListItem, SearchHit,
+    Shell, SleepBand, Style, ThreadTileData, TimeSeriesItem, TipRow,
 };
 
 fn list<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
@@ -316,7 +316,7 @@ fn curve_hit(
     }
 }
 
-fn curve_readout(knots: ModelRc<CurveKnot>, pump: bool, x: f32) -> SharedString {
+fn curve_readout(knots: ModelRc<CurveKnot>, pump: bool, water: bool, x: f32) -> SharedString {
     let temp = (20. + 80. * x).round() as i32;
     let mut last = (20, 0.);
     for knot in knots.iter() {
@@ -333,7 +333,13 @@ fn curve_readout(knots: ModelRc<CurveKnot>, pump: bool, x: f32) -> SharedString 
     let val = if pump {
         ["Off", "7 V", "8 V", "11 V"][(last.1 * 3.).round() as usize].to_string()
     } else {
-        format!("{:.0}%", last.1 * 100.)
+        let requested = (last.1 * 100.).round() as u8;
+        let target = fan_floor(temp, requested, water);
+        if requested != target {
+            format!("{requested}% → {target}%")
+        } else {
+            format!("{target}%")
+        }
     };
     format!("{temp} °C · {val}").into()
 }
@@ -548,7 +554,7 @@ fn localize_battery_status(v: &Vm, raw: &str) -> SharedString {
 }
 
 pub(crate) fn builtin_preset_curves(name: &str) -> ([u8; 17], [u8; 17], [u8; 17]) {
-    match name {
+    match name.trim_end_matches(" [Built-in]") {
         "Silent" => (
             [0, 0, 0, 0, 0, 0, 0, 0, 0, 25, 28, 40, 80, 80, 100, 100, 100],
             [
@@ -658,7 +664,7 @@ fn fan_icon_path(angle_deg: i32) -> SharedString {
 pub struct View {
     tokens: Value,
     pub backend: &'static str,
-    wave_cache: Option<(String, i32)>,
+    wave: threads::Wave,
     wheel_cache: Option<(u8, slint::Image)>,
     hue_cache: Option<slint::Image>,
     sv_cache: Option<(u16, slint::Image)>,
@@ -670,12 +676,19 @@ impl View {
         Ok(Self {
             tokens: style::tokens()?,
             backend,
-            wave_cache: None,
+            wave: threads::Wave::default(),
             wheel_cache: None,
             hue_cache: None,
             sv_cache: None,
             english: None,
         })
+    }
+
+    pub fn advance_wave(&mut self, ui: &Shell) {
+        ui.set_phase((ui.get_phase() + 1) % threads::PERIOD as i32);
+        if let Some(frame) = self.wave.advance() {
+            ui.set_threads(frame);
+        }
     }
 
     pub fn update(&mut self, ui: &Shell, v: &Vm) -> Result<()> {
@@ -786,85 +799,22 @@ impl View {
         }
         set_model(ui.get_tabs(), |m| ui.set_tabs(m), tabs);
 
-        // Priority Banners & Pending changes
-        let mut banners = Vec::new();
-        if !v.online {
-            banners.push(BannerItem {
-                level: 1,
-                text: format!("uccd · {}", t(Offline)).into(),
-                action_label: t(Refresh).into(),
-                action_id: "refresh".into(),
-                secondary_label: t(Diagnostics).into(),
-                secondary_id: "jump:7:0".into(),
-            });
-        } else if v
-            .get("GetDriverHealthJSON")
-            .get("healthy")
-            .and_then(Value::as_bool)
-            .or_else(|| {
-                v.get("GetDriverHealthJSON")
-                    .get("available")
-                    .and_then(Value::as_bool)
-            })
-            == Some(false)
-        {
-            banners.push(BannerItem {
-                level: 1,
-                text: format!("uwcc-rs · {}", t(Unsupported)).into(),
-                action_label: t(Diagnostics).into(),
-                action_id: "jump:7:0".into(),
-                secondary_label: Default::default(),
-                secondary_id: Default::default(),
-            });
-        }
-        let mut pending_vec = Vec::new();
-        for &dirty_hub in &v.draft.dirty {
-            let (section, detail) = match dirty_hub {
-                1 => (
-                    t(HUBS[1]),
-                    v.draft
-                        .profile
-                        .as_ref()
-                        .map(|p| p.name.clone())
-                        .unwrap_or_default(),
-                ),
-                2 => (
-                    t(HUBS[2]),
-                    v.draft
-                        .fans
-                        .as_ref()
-                        .map(|f| f.name.clone())
-                        .unwrap_or_default(),
-                ),
-                3 => (t(HUBS[3]), t(CpuPcieMatrix).to_string()),
-                4 => (t(HUBS[4]), ui.get_light_hex().to_string()),
-                _ => (t(HUBS[dirty_hub.min(HUBS.len() - 1)]), String::new()),
+        update_pending(ui, v);
+        if let Some(item) = &v.confirm_removal {
+            let (prompt, action) = if item.builtin {
+                (ConfirmHideProfile, HideProfile)
+            } else {
+                (ConfirmDeleteProfile, Delete)
             };
-            pending_vec.push(PendingChangeItem {
-                hub: dirty_hub as i32,
-                section: section.into(),
-                detail: detail.into(),
-                jump_cmd: format!("jump:{dirty_hub}:0").into(),
-                discard_cmd: format!("discard-hub:{dirty_hub}").into(),
-            });
+            ui.set_remove_prompt(t(prompt).replace("{}", &item.name).into());
+            ui.set_remove_action(t(action).into());
+            ui.set_remove_cancel(t(CancelRemoval).into());
+        } else {
+            ui.set_remove_prompt(Default::default());
         }
-        if !pending_vec.is_empty() {
-            banners.push(BannerItem {
-                level: 2,
-                text: format!("{} ({})", t(Pending), pending_vec.len()).into(),
-                action_label: t(ViewChanges).into(),
-                action_id: "toggle-changes".into(),
-                secondary_label: t(DiscardAll).into(),
-                secondary_id: "discard-all".into(),
-            });
-        }
-        set_model(
-            ui.get_pending_changes(),
-            |m| ui.set_pending_changes(m),
-            pending_vec,
+        ui.set_can_undo_removal(
+            v.undo_removal.is_some() && matches!(v.message, Some(Done | Failed | Busy)),
         );
-        ui.set_changes_open(v.changes_open && !v.draft.dirty.is_empty());
-        set_model(ui.get_banners(), |m| ui.set_banners(m), banners);
         ui.set_toast_text(
             match v.message {
                 Some(Failed) => format!("{} · {}", t(Failed), v.failure),
@@ -894,9 +844,20 @@ impl View {
 
         // Page-specific models
         ui.set_hero(
-            v.search.is_none() && v.route == Route(0, 0) && v.online && active["id"].is_string(),
+            v.search.is_none()
+                && v.route == Route(0, 0)
+                && v.online
+                && active["id"].is_string()
+                && v.pref.home_modules.first() == Some(&true),
         );
 
+        if ui.get_hero() {
+            if let Some(frame) = self.wave.update(active, wave_colors, ui.get_anim_active()) {
+                ui.set_threads(frame);
+            }
+        } else {
+            self.wave = threads::Wave::default();
+        }
         if v.search.is_some() {
             let hits = results(v);
             ui.set_search_query(v.search.as_deref().unwrap_or_default().into());
@@ -918,7 +879,7 @@ impl View {
         }
 
         match h {
-            0 => update_overview(self, ui, v, wave_colors),
+            0 => update_overview(ui, v),
             1 => update_profiles(ui, v),
             2 => update_cooling(ui, v),
             3 => update_power(ui, v),
@@ -959,25 +920,72 @@ impl View {
     }
 }
 
-fn update_overview(view: &mut View, ui: &Shell, v: &Vm, wave_colors: [slint::Color; 6]) {
+pub(crate) fn update_pending(ui: &Shell, v: &Vm) {
+    let t = |m| v.t(m);
+    // Priority Banners & Pending changes
+    let mut banners = Vec::new();
+    if !v.online {
+        banners.push(BannerItem {
+            level: 1,
+            text: format!("uccd · {}", t(Offline)).into(),
+            action_label: t(Refresh).into(),
+            action_id: "refresh".into(),
+            secondary_label: t(Diagnostics).into(),
+            secondary_id: "jump:7:0".into(),
+        });
+    } else if v
+        .get("GetDriverHealthJSON")
+        .get("healthy")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            v.get("GetDriverHealthJSON")
+                .get("available")
+                .and_then(Value::as_bool)
+        })
+        == Some(false)
+    {
+        banners.push(BannerItem {
+            level: 1,
+            text: format!("uwcc-rs · {}", t(Unsupported)).into(),
+            action_label: t(Diagnostics).into(),
+            action_id: "jump:7:0".into(),
+            secondary_label: Default::default(),
+            secondary_id: Default::default(),
+        });
+    }
+    let pending_vec = crate::changes::pending(v);
+    if !pending_vec.is_empty() {
+        banners.push(BannerItem {
+            level: 2,
+            text: format!("{} ({})", t(Pending), pending_vec.len()).into(),
+            action_label: t(ViewChanges).into(),
+            action_id: "toggle-changes".into(),
+            secondary_label: t(DiscardAll).into(),
+            secondary_id: "discard-all".into(),
+        });
+    }
+    set_model(
+        ui.get_pending_changes(),
+        |m| ui.set_pending_changes(m),
+        pending_vec,
+    );
+    ui.set_changes_open(v.changes_open && !v.draft.dirty.is_empty());
+    set_model(ui.get_banners(), |m| ui.set_banners(m), banners);
+}
+
+fn update_overview(ui: &Shell, v: &Vm) {
     let t = |m| v.t(m);
     let active = v.get("GetActiveProfileJSON");
     let pl1 = active["odmPowerLimits"][0]
         .as_u64()
         .map(|w| format!("PL1 · {w} W"))
         .unwrap_or_else(|| string(&active["cpu"]["governor"]));
-    let fan_name = string(&active["fan"]["fanProfile"]);
+    let fan_name = v.fan_label(active["fan"]["fanProfile"].as_str().unwrap_or(""));
     let disp = active["display"]["brightness"].as_u64().unwrap_or(65);
 
     ui.set_profile_caption(t(Active).into());
     ui.set_profile_name(active["name"].as_str().unwrap_or("—").into());
     ui.set_profile_detail(format!("{pl1}  ·  {fan_name}  ·  {} {disp}%", t(Screen)).into());
-
-    let wave_key = (active.to_string(), v.pref.theme);
-    if view.wave_cache.as_ref() != Some(&wave_key) {
-        ui.set_threads(threads::image(active, wave_colors));
-        view.wave_cache = Some(wave_key);
-    }
 
     let mut qps: Vec<Choice> = array(v.get("GetProfilesJSON"))
         .iter()
@@ -1618,19 +1626,30 @@ fn update_profiles(ui: &Shell, v: &Vm) {
         ui.set_edit_active(p.id == active_id);
         ui.set_editor_subtab(v.editor_subtab as i32);
         ui.set_pro_mode(v.pro);
-        ui.set_fan_preset_name(p.fan.fan_profile.clone().into());
+        ui.set_fan_preset_name(v.fan_label(&p.fan.fan_profile).into());
 
-        let mut fan_choices: Vec<Choice> = array(v.get("GetFanProfileNames"))
-            .iter()
-            .filter_map(|f| f["name"].as_str())
-            .filter(|n| !v.pref.hidden_builtin_fan_profiles.iter().any(|h| h == n))
-            .map(|n| choice(n, format!("set-fan:{n}"), n == p.fan.fan_profile))
+        let mut fan_choices: Vec<Choice> = v
+            .visible_builtins()
+            .filter_map(|f| {
+                let name = f["name"].as_str()?;
+                Some(choice(
+                    name,
+                    format!("set-fan:{name}"),
+                    v.fan_same(f, &p.fan.fan_profile),
+                ))
+            })
             .collect();
         fan_choices.extend(
             array(v.get("GetCustomFanProfilesJSON"))
                 .iter()
-                .filter_map(|f| f["name"].as_str())
-                .map(|n| choice(n, format!("set-fan:{n}"), n == p.fan.fan_profile)),
+                .filter_map(|f| {
+                    let name = f["name"].as_str()?;
+                    Some(choice(
+                        name,
+                        format!("set-fan:{name}"),
+                        v.fan_same(f, &p.fan.fan_profile),
+                    ))
+                }),
         );
         set_model(
             ui.get_fan_preset_choices(),
@@ -1869,7 +1888,10 @@ fn update_profiles(ui: &Shell, v: &Vm) {
             cmp_h.push(format!("{label}: {}", string(&prof["name"])).into());
             cmp_g.push(string(&prof["cpu"]["governor"]).into());
             cmp_e.push(string(&prof["cpu"]["energyPerformancePreference"]).into());
-            cmp_f.push(string(&prof["fan"]["fanProfile"]).into());
+            cmp_f.push(
+                v.fan_label(prof["fan"]["fanProfile"].as_str().unwrap_or(""))
+                    .into(),
+            );
             cmp_d.push(format!("{}%", prof["display"]["brightness"].as_u64().unwrap_or(65)).into());
         }
     }
@@ -1908,13 +1930,28 @@ fn update_profiles(ui: &Shell, v: &Vm) {
 fn update_cooling(ui: &Shell, v: &Vm) {
     let t = |m| v.t(m);
     let c = v.channel;
-    let fan_name = v
+    let cur_key = v
         .draft
         .fans
         .as_ref()
-        .map(|f| f.name.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("—");
+        .map(|f| {
+            if f.id != "draft" && !f.id.is_empty() {
+                f.id.clone()
+            } else {
+                f.name.clone()
+            }
+        })
+        .unwrap_or_default();
+    let fan_name = if cur_key.is_empty() {
+        "—"
+    } else {
+        let lbl = v.fan_label(&cur_key);
+        if lbl.is_empty() {
+            "—"
+        } else {
+            lbl
+        }
+    };
     ui.set_current_fan_name(fan_name.into());
     ui.set_new_fan_name(v.draft.value("fan-name").into());
     ui.set_temp_override_active(v.get("HasTemporaryFanCurves") == true);
@@ -1926,14 +1963,9 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         |m| ui.set_channel_choices(m),
         choices(&["CPU", "dGPU", t(CoolerShort)], "channel", c),
     );
-    let fan_base = if v.new_fan_base.is_empty() {
-        "Balanced"
-    } else {
-        v.new_fan_base.as_str()
-    };
-    let fan_base_choices: Vec<Choice> = ["GetFanProfileNames", "GetCustomFanProfilesJSON"]
-        .iter()
-        .flat_map(|&k| array(v.get(k)))
+    let fan_base = v.fan_base().and_then(|f| f["name"].as_str()).unwrap_or("—");
+    let fan_base_choices: Vec<Choice> = v
+        .fan_catalog()
         .filter_map(|f| {
             let name = f["name"].as_str()?;
             Some(choice(
@@ -1951,26 +1983,14 @@ fn update_cooling(ui: &Shell, v: &Vm) {
     );
     ui.set_fan_has_hidden_builtins(!v.pref.hidden_builtin_fan_profiles.is_empty());
 
-    let mut cool_drop_choices: Vec<Choice> = array(v.get("GetFanProfileNames"))
-        .iter()
+    let cool_drop_choices: Vec<Choice> = v
+        .fan_catalog()
         .filter_map(|f| {
             let name = f["name"].as_str()?;
-            if v.pref.hidden_builtin_fan_profiles.iter().any(|h| h == name) {
-                return None;
-            }
             let id = f["id"].as_str().unwrap_or(name);
-            Some(choice(name, format!("fan:{id}"), name == fan_name))
+            Some(choice(name, format!("fan:{id}"), v.fan_same(f, &cur_key)))
         })
         .collect();
-    cool_drop_choices.extend(
-        array(v.get("GetCustomFanProfilesJSON"))
-            .iter()
-            .filter_map(|f| {
-                let name = f["name"].as_str()?;
-                let id = f["id"].as_str().unwrap_or(name);
-                Some(choice(name, format!("fan:{id}"), name == fan_name))
-            }),
-    );
     set_model(
         ui.get_cool_preset_choices(),
         |m| ui.set_cool_preset_choices(m),
@@ -1982,25 +2002,23 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         .as_str()
         .unwrap_or("");
     let all_profiles = array(v.get("GetProfilesJSON"));
+    let cur_entry = v.fan_entry(&cur_key);
     let owners: Vec<String> = all_profiles
         .iter()
-        .filter(|p| p["fan"]["fanProfile"] == fan_name)
+        .filter(|p| {
+            p["fan"]["fanProfile"].as_str().is_some_and(|k| {
+                k == cur_key || k == fan_name || cur_entry.is_some_and(|e| v.fan_same(e, k))
+            })
+        })
         .map(|p| string(&p["name"]))
         .collect();
     ui.set_assigned_profiles_text(owners.join(" · ").into());
 
     let custom_fans = array(v.get("GetCustomFanProfilesJSON"));
     let mut presets = Vec::new();
-    for entry in array(v.get("GetFanProfileNames")) {
+    for entry in v.visible_builtins() {
         let id = string(&entry["id"]);
         let name = string(&entry["name"]);
-        if v.pref
-            .hidden_builtin_fan_profiles
-            .iter()
-            .any(|h| h == &name)
-        {
-            continue;
-        }
         let (cpu, gpu, wc) = builtin_preset_curves(&name);
         presets.push(CoolPresetTileData {
             id: id.into(),
@@ -2008,14 +2026,14 @@ fn update_cooling(ui: &Shell, v: &Vm) {
             meta: format!(
                 "{}{}",
                 t(Builtin),
-                if name == active_fan {
+                if v.fan_same(entry, active_fan) {
                     format!(" · {}", t(Assigned))
                 } else {
                     String::new()
                 }
             )
             .into(),
-            selected: name == fan_name,
+            selected: v.fan_same(entry, &cur_key),
             builtin: true,
             path_cpu: mini_curve_path(&cpu).into(),
             path_gpu: mini_curve_path(&gpu).into(),
@@ -2025,25 +2043,45 @@ fn update_cooling(ui: &Shell, v: &Vm) {
     for entry in custom_fans {
         let id = string(&entry["id"]);
         let name = string(&entry["name"]);
-        let (cpu, gpu, wc) = builtin_preset_curves("Balanced");
+        let payload = &entry["json"];
+        let decoded = payload
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        let preview = |key: &str| {
+            let points = array(&decoded.as_ref().unwrap_or(payload)[key]);
+            points
+                .iter()
+                .filter_map(|pt| Some((pt["temp"].as_i64()?, pt["speed"].as_i64()?)))
+                .enumerate()
+                .map(|(i, (t, y))| {
+                    format!(
+                        "{}{} {}",
+                        if i == 0 { 'M' } else { 'L' },
+                        (t.clamp(20, 100) - 20) * 2,
+                        100 - y.clamp(0, 100)
+                    )
+                })
+                .collect::<String>()
+                .into()
+        };
         presets.push(CoolPresetTileData {
             id: id.into(),
             name: name.clone().into(),
             meta: format!(
                 "{}{}",
                 t(Custom),
-                if name == active_fan {
+                if v.fan_same(entry, active_fan) {
                     format!(" · {}", t(Assigned))
                 } else {
                     String::new()
                 }
             )
             .into(),
-            selected: name == fan_name,
+            selected: v.fan_same(entry, &cur_key),
             builtin: false,
-            path_cpu: mini_curve_path(&cpu).into(),
-            path_gpu: mini_curve_path(&gpu).into(),
-            path_wc: mini_curve_path(&wc).into(),
+            path_cpu: preview("tableCPU"),
+            path_gpu: preview("tableGPU"),
+            path_wc: preview("tableWaterCoolerFan"),
         });
     }
     set_model(ui.get_cool_presets(), |m| ui.set_cool_presets(m), presets);
@@ -2110,7 +2148,7 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         p
     };
     let sensor = v.curve_temperature();
-    let live_x = ((sensor.unwrap_or(temp) as f32 - 20.0) * 10.0).clamp(0.0, 800.0);
+
     let denom = if c == 3 { 3.0 } else { 100.0 };
     let knots: Vec<CurveKnot> = points
         .iter()
@@ -2150,39 +2188,69 @@ fn update_cooling(ui: &Shell, v: &Vm) {
     );
     ui.set_sensor_temp(sensor.unwrap_or(-1));
     ui.set_curve_path(curve_path.into());
-    ui.set_live_line_path(format!("M{live_x:.1} 0V140").into());
 
-    if c != 3 {
-        let live_temp = sensor.unwrap_or(temp).clamp(20, 100);
-        let target_pct = interp_fan_target(&points, live_temp, c == 2);
-        let actual_pct = match c {
-            0 => v.fan_sample("GetFanDataCPU", "speed"),
-            1 => v.fan_sample("GetFanDataGPU1", "speed"),
-            _ => v
-                .get("GetWaterCoolerFanSpeed")
-                .as_i64()
-                .and_then(|x| i32::try_from(x).ok()),
-        }
-        .unwrap_or(i32::from(target_pct))
-        .clamp(0, 100);
-        let actual_y = (138.0 - 134.0 * (actual_pct as f32) / 100.0).clamp(2.0, 138.0);
-        let target_y = (138.0 - 134.0 * f32::from(target_pct) / 100.0).clamp(2.0, 138.0);
-        ui.set_curve_actual_line_path(format!("M0 {actual_y:.1}H800").into());
-        ui.set_curve_target_delta_path(if (actual_y - target_y).abs() >= 1.0 {
-            format!("M{live_x:.1} {actual_y:.1}V{target_y:.1}").into()
-        } else {
-            Default::default()
-        });
-        ui.set_curve_trail_path(fan_ewma_trail(v, c).into());
-        ui.set_curve_actual_label(format!("{} {actual_pct}%", t(ActualWord)).into());
-        ui.set_curve_target_label(format!("{} {target_pct}%", t(TargetForecastWord)).into());
+    let actual = v.fan_duty(c);
+    let forecast = sensor
+        .filter(|t| (20..=100).contains(t))
+        .zip(actual)
+        .zip(v.fan_history.get(c))
+        .map(|((temp, duty), history)| {
+            crate::forecast::project(&points, c == 2, history, (temp as f32, duty as f32))
+        })
+        .unwrap_or_default();
+    let end = forecast.last().copied().or_else(|| {
+        sensor
+            .filter(|_| c < 3)
+            .map(|t| (t as f32, crate::forecast::target(&points, t as f32, c == 2)))
+    });
+    ui.set_curve_forecast_path(crate::forecast::dashed_path(&forecast).into());
+    ui.set_curve_target_temp(end.map_or(-1., |(t, _)| t));
+    ui.set_curve_target_pct(end.map_or(-1., |(_, y)| y));
+    let pct = |n: Option<i32>| n.map_or_else(|| "—".to_string(), |v| format!("{v}%"));
+    ui.set_curve_actual_pct(actual.unwrap_or(-1));
+    ui.set_curve_actual_label(if c == 3 {
+        Default::default()
     } else {
-        ui.set_curve_actual_line_path(Default::default());
-        ui.set_curve_target_delta_path(Default::default());
-        ui.set_curve_trail_path(Default::default());
-        ui.set_curve_actual_label(Default::default());
-        ui.set_curve_target_label(Default::default());
-    }
+        format!("EWMA · {} {}", t(ActualWord), pct(actual)).into()
+    });
+    ui.set_curve_target_label(if c == 3 {
+        Default::default()
+    } else {
+        let label = if forecast.is_empty() {
+            t(TargetWord)
+        } else {
+            t(TargetForecastWord)
+        };
+        end.map_or_else(
+            || "—".into(),
+            |(t, y)| format!("{label} {t:.1} °C · {y:.0}%").into(),
+        )
+    });
+    let trail: Vec<_> = v
+        .fan_history
+        .get(c)
+        .into_iter()
+        .flatten()
+        .map(|&(temp, speed)| CurveKnot {
+            x: ((temp as f32 - 20.) / 80.).clamp(0., 1.),
+            y: (138. - 1.34 * speed) / 140.,
+            selected: false,
+        })
+        .collect();
+    let path: String = trail
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            format!(
+                "{}{:.1} {:.1}",
+                if i == 0 { 'M' } else { 'L' },
+                k.x * 800.,
+                k.y * 140.
+            )
+        })
+        .collect();
+    ui.set_curve_trail_path(path.into());
+    set_model(ui.get_curve_trail(), |m| ui.set_curve_trail(m), trail);
     ui.set_selected_point_label(format!("{temp} °C · {val_label}").into());
     set_model(ui.get_knots(), |m| ui.set_knots(m), knots);
 
@@ -2628,64 +2696,6 @@ fn build_device_rows(v: &Vm) -> Vec<DevicePolicyRow> {
             }
         })
         .collect()
-}
-
-fn interp_fan_target(points: &[(i32, u8)], temp: i32, water: bool) -> u8 {
-    if points.is_empty() {
-        return 0;
-    }
-    let mut prev = points[0];
-    let raw = if temp <= prev.0 {
-        prev.1
-    } else if temp >= points[points.len() - 1].0 {
-        points[points.len() - 1].1
-    } else {
-        let mut res = points[points.len() - 1].1;
-        for &(t1, y1) in &points[1..] {
-            if temp <= t1 && t1 > prev.0 {
-                let frac = (temp - prev.0) as f32 / (t1 - prev.0) as f32;
-                res =
-                    (f32::from(prev.1) + (f32::from(y1) - f32::from(prev.1)) * frac).round() as u8;
-                break;
-            }
-            prev = (t1, y1);
-        }
-        res
-    };
-    fan_floor(temp, raw, water)
-}
-
-fn fan_ewma_trail(v: &Vm, channel: usize) -> String {
-    use std::fmt::Write;
-    let (temp_k, speed_k) = match channel {
-        0 => ("0", "1"),
-        1 => ("4", "5"),
-        _ => return String::new(),
-    };
-    let pts: Vec<(f32, f32)> = v
-        .history
-        .iter()
-        .rev()
-        .filter_map(|row| {
-            Some((
-                row.get(temp_k)?.as_f64()? as f32,
-                row.get(speed_k)?.as_f64()? as f32,
-            ))
-        })
-        .take(16)
-        .collect();
-    if pts.len() < 2 {
-        return String::new();
-    }
-    let mut smooth = pts.last().map_or(0.0, |p| p.1);
-    let mut path = String::new();
-    for (idx, (t, s)) in pts.iter().rev().enumerate() {
-        smooth += (*s - smooth) * 0.45;
-        let ax = ((*t - 20.0) * 10.0).clamp(0.0, 800.0);
-        let ay = (138.0 - 134.0 * smooth / 100.0).clamp(2.0, 138.0);
-        let _ = write!(path, "{}{ax:.1} {ay:.1}", if idx == 0 { 'M' } else { 'L' });
-    }
-    path
 }
 
 fn update_settings(ui: &Shell, v: &Vm, backend: &str, opaque: bool, side_eff: i32) {

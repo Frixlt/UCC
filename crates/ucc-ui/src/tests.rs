@@ -246,7 +246,7 @@ fn motion_stops_on_battery_unless_overridden_or_hidden() {
 #[test]
 fn monitor_rates_are_focus_gated() {
     let mut v = vm(0, 1);
-    assert_eq!(v.pref.shortcut, "Ctrl+Space");
+    assert_eq!(v.pref.shortcut, "Ctrl+K");
     assert!(!v.pref.rail && !v.pref.modular && !v.pref.fast);
     for (i, interval) in INTERVALS.iter().enumerate() {
         v.command(&format!("interval:{i}"));
@@ -639,6 +639,10 @@ fn curve_clamp_undo_redo_and_explicit_dropdown_actions() {
     assert!(v1.message.is_none());
     v1.command("set-profile-epp:balance_performance");
     assert!(v1.message.is_none());
+    // Selecting the two already-saved values is a no-op.
+    assert!(!v1.draft.dirty.contains(&1));
+    v1.command("set-profile-gov:performance");
+    assert!(v1.message.is_none());
     v1.command("set-policy:ac:governor:powersave");
     assert!(v1.message.is_none());
     v1.command("set-device:0:ac:auto");
@@ -743,7 +747,22 @@ fn hardware_limits_ctgp_wheel_snap_dashboard_and_hsv_popover() -> Result<()> {
         })
     ));
     vp_create.command("pick:office");
-    assert!(vp_create.command("delete-profile").is_none()); // hides built-in locally
+    assert!(vp_create.command("delete-profile").is_none()); // asks confirmation first
+    assert!(vp_create
+        .confirm_removal
+        .as_ref()
+        .is_some_and(|r| r.id == "office" && r.builtin));
+    assert!(vp_create.pref.hidden_builtin_profiles.is_empty());
+    assert!(vp_create.command("confirm").is_none()); // hides built-in locally and arms undo
+    assert!(vp_create
+        .pref
+        .hidden_builtin_profiles
+        .contains(&"office".to_string()));
+    assert!(vp_create.command("undo-removal").is_none());
+    assert!(vp_create.pref.hidden_builtin_profiles.is_empty());
+    vp_create.command("pick:office");
+    vp_create.command("delete-profile");
+    vp_create.command("confirm");
     assert!(vp_create
         .pref
         .hidden_builtin_profiles
@@ -846,4 +865,217 @@ fn hardware_limits_ctgp_wheel_snap_dashboard_and_hsv_popover() -> Result<()> {
     vj.command("jump:1:0");
     assert_eq!(vj.route, Route(1, 0));
     Ok(())
+}
+
+#[test]
+fn cooling_catalog_hides_ids_and_deletes_only_custom_entries() -> Result<()> {
+    let mut v = vm(2, 1);
+    v.data.insert(
+        "GetFanProfileNames",
+        json!([
+            {"id":"fan-quiet","name":"Quiet [Built-in]"},
+            {"id":"fan-balanced","name":"Balanced [Built-in]"}
+        ]),
+    );
+    v.data.insert(
+        "GetCustomFanProfilesJSON",
+        json!([{"id":"user-1","name":"Mine"}]),
+    );
+    v.command("set-fan-base:Quiet [Built-in]");
+    assert!(v.command("delete-fan:fan-quiet").is_none());
+    assert!(v
+        .confirm_removal
+        .as_ref()
+        .is_some_and(|r| r.id == "fan-quiet" && r.builtin));
+    assert!(v.command("confirm").is_none());
+    assert_eq!(v.visible_builtins().count(), 1);
+    assert_eq!(v.fan_base().ok_or("missing base")?["id"], "fan-balanced");
+    assert_eq!(v.fan_catalog().count(), 2);
+    assert!(v.command("undo-removal").is_none());
+    assert_eq!(v.visible_builtins().count(), 2);
+    assert!(v.command("delete-fan:user-1").is_none());
+    assert!(v
+        .confirm_removal
+        .as_ref()
+        .is_some_and(|r| r.id == "user-1" && !r.builtin));
+    let req = v.command("confirm").ok_or("missing delete")?;
+    assert!(matches!(
+        &req,
+        Call::Catalog { item, restore: false } if item.id == "user-1" && !item.builtin
+    ));
+    assert_eq!(v.fan_catalog().count(), 3);
+    struct CatalogMock {
+        inner: Mock,
+        custom_fans: Value,
+    }
+    impl Client for CatalogMock {
+        fn call(&mut self, c: &Call) -> Reply {
+            if matches!(c, Call::Read("GetCustomFanProfilesJSON")) {
+                return Ok(self.custom_fans.clone());
+            }
+            self.inner.call(c)
+        }
+    }
+    let mut mock_del = CatalogMock {
+        inner: Mock::default(),
+        custom_fans: json!([{"id":"user-1","name":"Mine"}]),
+    };
+    let mut reply = ipc::collect(&mut mock_del, job(&v, Some(req)));
+    reply
+        .data
+        .insert("GetFanProfileNames", v.get("GetFanProfileNames").clone());
+    reply.data.insert("GetCustomFanProfilesJSON", json!([]));
+    v.apply(reply);
+    assert_eq!(v.fan_catalog().count(), 2);
+    assert!(v.undo_removal.as_ref().is_some_and(|r| r.id == "user-1"));
+    let undo_req = v.command("undo-removal").ok_or("missing undo")?;
+    assert!(matches!(
+        &undo_req,
+        Call::Catalog { item, restore: true } if item.id == "user-1" && !item.builtin
+    ));
+    assert!(v.command("delete-fan:missing").is_none());
+    assert!(v.pref.hidden_builtin_fan_profiles.is_empty());
+    assert_ne!(
+        view::builtin_preset_curves("Quiet [Built-in]"),
+        view::builtin_preset_curves("Balanced")
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_rows_show_differences_and_reset_the_right_light() -> Result<()> {
+    let mut v = vm(4, 0);
+    v.command("key:1");
+    v.command("key:4");
+    v.command("brightness-slider:224");
+    let rows = crate::changes::pending(&v);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].detail.contains("150 → 224"));
+    assert!(!rows[0].detail.contains('#'));
+    let Some(Call::Text(_, _, data)) = keyboard::write(&v) else {
+        return Err("missing LED write".into());
+    };
+    let applied: Value = serde_json::from_str(&data)?;
+    for idx in [1, 4] {
+        assert_eq!(applied[idx]["brightness"], 224);
+        assert_eq!(
+            applied[idx]["red"],
+            v.get("GetKeyboardBacklightStatesJSON")[idx]["red"]
+        );
+    }
+    v.change(Route(4, 2));
+    v.command("swatch:#318272");
+    v.change(Route(0, 0));
+    let rows = crate::changes::pending(&v);
+    assert_eq!(rows.len(), 2);
+    assert!(rows[1].detail.contains("#62E4BE → #318272"));
+    v.command(&rows[1].jump_cmd);
+    assert_eq!(v.route, Route(4, 2));
+    v.command(&rows[0].discard_cmd);
+    assert_eq!(crate::changes::pending(&v).len(), 1);
+    v.command("discard-all");
+    assert!(crate::changes::pending(&v).is_empty());
+    assert!(v.draft.value("rgb2-0").is_empty());
+    Ok(())
+}
+
+#[test]
+fn fan_trail_is_paired_bounded_and_breaks_at_missing_samples() {
+    let mut v = vm(2, 0);
+    assert_eq!(v.fan_duty(0), Some(28));
+    v.data
+        .insert("GetFanDataCPU", json!({"temp":66,"speed":48}));
+    v.record_fans();
+    assert_eq!(v.fan_history[0].back(), Some(&(66, 37.)));
+    for _ in 0..24 {
+        v.record_fans();
+    }
+    assert_eq!(v.fan_history[0].len(), 16);
+    v.data
+        .insert("GetFanDataCPU", json!({"temp":66,"speed":-1}));
+    v.record_fans();
+    assert_eq!(v.fan_duty(0), None);
+    assert!(v.fan_history[0].is_empty());
+    assert!(!v.fan_history[1].is_empty());
+    v.change(Route(0, 1));
+    assert!(v.fan_history.iter().all(|h| h.is_empty()));
+}
+
+#[test]
+fn change_descriptions_follow_edits_and_undo() {
+    let mut v = vm(1, 0);
+    v.edit("display", "80".into());
+    assert!(crate::changes::pending(&v)[0].detail.contains("65 → 80"));
+    let mut v = vm(2, 0);
+    v.command("point:inc");
+    assert!(crate::changes::pending(&v)[0].detail.contains("0% → 25%"));
+    v.command("curve-undo");
+    assert!(crate::changes::pending(&v).is_empty());
+    let mut v = vm(3, 0);
+    v.command("set-device:0:ac:auto");
+    assert!(crate::changes::pending(&v)[0]
+        .detail
+        .contains("NVIDIA RTX 5080 AC on → auto"));
+}
+
+#[test]
+fn forecast_single_drag_undo_fan_id_labels_and_safe_floor_drag() {
+    use std::collections::VecDeque;
+
+    // 1. Forecast moves horizontally along rising/falling temp trend onto curve target, vertical when flat.
+    let v = vm(2, 0);
+    let pts = v.points();
+    let mut rising = VecDeque::new();
+    for t in [50, 52, 54, 56, 58, 60] {
+        rising.push_back((t, 30.));
+    }
+    let proj_rise = crate::forecast::project(&pts, false, &rising, (60., 30.));
+    let end_rise = *proj_rise.last().unwrap();
+    assert!(end_rise.0 > 60.);
+    assert!(
+        (end_rise.1 - crate::forecast::target(&pts, end_rise.0, false)).abs() < 1.0,
+        "forecast must converge onto target curve: {end_rise:?}"
+    );
+    let flat: VecDeque<(i32, f32)> = [(55, 30.), (55, 32.), (55, 34.)].into();
+    let proj_flat = crate::forecast::project(&pts, false, &flat, (55., 34.));
+    assert!((proj_flat.last().unwrap().0 - 55.).abs() < 0.01);
+
+    // 2. Single pointer drag produces ONE undo entry; Ctrl+Z undoes whole drag, Ctrl+Y redoes it.
+    let mut vd = vm(2, 0);
+    let initial = vd.points();
+    vd.command("curve-begin");
+    vd.edit_curve(6, false, 0.0, 0.45);
+    vd.edit_curve(6, false, 0.0, 0.60);
+    vd.edit_curve(6, false, 0.0, 0.72);
+    vd.command("curve-end");
+    assert_eq!(vd.curve_undo.len(), 1);
+    assert_ne!(vd.points(), initial);
+    vd.command("curve-undo");
+    assert_eq!(vd.points(), initial);
+    vd.command("curve-redo");
+    assert_eq!(vd.points()[6].1, 72);
+
+    // 5. Raw custom fan profile IDs resolve to human-readable catalog names.
+    let mut vf = vm(2, 0);
+    vf.data.insert(
+        "GetCustomFanProfilesJSON",
+        json!([{"id":"frixit-tcc-l287pgdbmxpmks8k","name":"type c (TCC Balanced)","json":{}}]),
+    );
+    assert_eq!(
+        vf.fan_label("frixit-tcc-l287pgdbmxpmks8k"),
+        "type c (TCC Balanced)"
+    );
+    let custom_entry = vf.fan_entry("frixit-tcc-l287pgdbmxpmks8k").unwrap();
+    assert!(vf.fan_same(custom_entry, "frixit-tcc-l287pgdbmxpmks8k"));
+    assert!(vf.fan_same(custom_entry, "type c (TCC Balanced)"));
+
+    // 6. Dragging 80 °C knot to the bottom clamps it at 80% without pulling lower points down.
+    let mut vs = vm(2, 0);
+    let before = vs.points();
+    let idx80 = before.iter().position(|(t, _)| *t == 80).unwrap();
+    vs.edit_curve(idx80 as i32, false, 0.0, 0.0);
+    let after = vs.points();
+    assert_eq!(after[idx80].1, 80);
+    assert_eq!(after[idx80 - 1].1, before[idx80 - 1].1);
+    assert_eq!(after[idx80 - 2].1, before[idx80 - 2].1);
 }

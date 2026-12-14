@@ -9,7 +9,7 @@ use crate::{
 use i_slint_backend_winit::{
     winit::{
         event::{ElementState, WindowEvent},
-        keyboard::{Key, ModifiersState, NamedKey},
+        keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     },
     Backend, EventResult, WinitWindowAccessor,
 };
@@ -25,7 +25,7 @@ use ucc_ui::Shell;
 
 struct Desktop {
     vm: RefCell<Vm>,
-    view: RefCell<View>,
+    view: Rc<RefCell<View>>,
     weak: slint::Weak<Shell>,
     sender: mpsc::SyncSender<Work>,
     receiver: mpsc::Receiver<Update>,
@@ -88,6 +88,28 @@ fn shortcut(mods: ModifiersState, key: &Key) -> Option<String> {
     pieces.push(&code);
     Some(pieces.join("+"))
 }
+fn curve_shortcut(mods: ModifiersState, code: PhysicalKey, key: &Key) -> Option<&'static str> {
+    if !mods.control_key() || mods.alt_key() || mods.super_key() {
+        return None;
+    }
+    let letter = match key {
+        Key::Character(s) => s.as_str(),
+        _ => "",
+    };
+    if code == PhysicalKey::Code(KeyCode::KeyZ) || matches!(letter, "z" | "Z" | "я" | "Я") {
+        Some(if mods.shift_key() {
+            "curve-redo"
+        } else {
+            "curve-undo"
+        })
+    } else if code == PhysicalKey::Code(KeyCode::KeyY) || matches!(letter, "y" | "Y" | "н" | "Н")
+    {
+        Some("curve-redo")
+    } else {
+        None
+    }
+}
+
 impl Desktop {
     fn visible(&self) -> bool {
         self.focused.get() && !self.covered.get()
@@ -174,16 +196,20 @@ impl Desktop {
             self.wave.stop()
         } else if !self.wave.running() {
             let weak = self.weak.clone();
+            let view = self.view.clone();
+            let mut tick = 0;
             self.wave.start(
-                TimerMode::SingleShot,
+                TimerMode::Repeated,
                 Duration::from_millis(FRAME_MS),
                 move || {
                     if let Some(ui) = weak.upgrade() {
                         if ui.get_hero() {
-                            crate::advance(&ui);
+                            view.borrow_mut().advance_wave(&ui);
                         }
-                        if (ui.get_hub() == 0 && ui.get_tab() == 0)
-                            || (ui.get_hub() == 2 && ui.get_tab() == 2)
+                        tick = (tick + 1) % 3;
+                        if tick == 0
+                            && ((ui.get_hub() == 0 && ui.get_tab() == 0)
+                                || (ui.get_hub() == 2 && ui.get_tab() == 2))
                         {
                             crate::advance_icons(&ui);
                         }
@@ -234,7 +260,10 @@ impl Desktop {
             {
                 let mut vm = self.vm.borrow_mut();
                 if key.logical_key == Key::Named(NamedKey::Escape)
-                    && (vm.recorder || vm.search.is_some() || vm.confirmation.is_some())
+                    && (vm.recorder
+                        || vm.search.is_some()
+                        || vm.confirmation.is_some()
+                        || vm.confirm_removal.is_some())
                 {
                     let action = if vm.search.is_some() {
                         "search"
@@ -249,6 +278,15 @@ impl Desktop {
                 }
                 use i_slint_backend_winit::winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
                 let logical = key.key_without_modifiers();
+                if matches!(vm.route, Route(2, 0 | 2)) && vm.search.is_none() && !vm.recorder {
+                    if let Some(action) =
+                        curve_shortcut(self.mods.get(), key.physical_key, &logical)
+                    {
+                        drop(vm);
+                        ui.invoke_action(action.into());
+                        return EventResult::PreventDefault;
+                    }
+                }
                 if let Some(s) = shortcut(self.mods.get(), &logical) {
                     if vm.recorder {
                         vm.pref.shortcut = s;
@@ -259,53 +297,16 @@ impl Desktop {
                         return EventResult::PreventDefault;
                     }
                     let physical = matches!(
-                        key.physical_key,
-                        i_slint_backend_winit::winit::keyboard::PhysicalKey::Code(
-                            i_slint_backend_winit::winit::keyboard::KeyCode::Space
-                        )
+                        (key.physical_key, vm.pref.shortcut.as_str()),
+                        (PhysicalKey::Code(KeyCode::Space), "Ctrl+Space")
+                            | (PhysicalKey::Code(KeyCode::KeyK), "Ctrl+K")
                     );
                     if s == vm.pref.shortcut
-                        || physical
-                            && vm.pref.shortcut == "Ctrl+Space"
-                            && self.mods.get() == ModifiersState::CONTROL
+                        || physical && self.mods.get() == ModifiersState::CONTROL
                     {
                         drop(vm);
                         ui.invoke_action("search".into());
                         return EventResult::PreventDefault;
-                    }
-                    if vm.route.0 == 2
-                        && (vm.route.1 == 0 || vm.route.1 == 2)
-                        && vm.search.is_none()
-                    {
-                        let ctrl_only = self.mods.get() == ModifiersState::CONTROL;
-                        let ctrl_shift =
-                            self.mods.get() == (ModifiersState::CONTROL | ModifiersState::SHIFT);
-                        let z_code = matches!(
-                            key.physical_key,
-                            i_slint_backend_winit::winit::keyboard::PhysicalKey::Code(
-                                i_slint_backend_winit::winit::keyboard::KeyCode::KeyZ
-                            )
-                        );
-                        let y_code = matches!(
-                            key.physical_key,
-                            i_slint_backend_winit::winit::keyboard::PhysicalKey::Code(
-                                i_slint_backend_winit::winit::keyboard::KeyCode::KeyY
-                            )
-                        );
-                        if s == "Ctrl+Z" || (ctrl_only && z_code) {
-                            drop(vm);
-                            ui.invoke_action("curve-undo".into());
-                            return EventResult::PreventDefault;
-                        }
-                        if s == "Ctrl+Y"
-                            || s == "Ctrl+Shift+Z"
-                            || (ctrl_only && y_code)
-                            || (ctrl_shift && z_code)
-                        {
-                            drop(vm);
-                            ui.invoke_action("curve-redo".into());
-                            return EventResult::PreventDefault;
-                        }
                     }
                 }
             }
@@ -327,48 +328,51 @@ impl Desktop {
         let mut vm = self.vm.borrow_mut();
         let old = vm.route;
         let search = vm.search.is_some();
+        let local_removal = (cmd == "confirm"
+            && vm.confirm_removal.as_ref().is_some_and(|r| r.builtin))
+            || (cmd == "undo-removal" && vm.undo_removal.as_ref().is_some_and(|r| r.builtin));
         let write = vm.command(cmd);
         let navigate = old != vm.route
             || search != vm.search.is_some()
             || cmd == "language"
             || cmd == "about"
             || cmd == "back";
-        if matches!(
-            cmd.split(':').next(),
-            Some(
-                "nav"
-                    | "home"
-                    | "theme"
-                    | "theme-toggle"
-                    | "side"
-                    | "window"
-                    | "linked-side"
-                    | "density"
-                    | "tint"
-                    | "blur"
-                    | "motion"
-                    | "motion-battery"
-                    | "lang"
-                    | "opaque"
-                    | "layout"
-                    | "fast"
-                    | "interval"
-                    | "import-qt"
-                    | "default-key"
-                    | "home-toggle"
-                    | "home-move"
-                    | "home-reset"
-                    | "renderer"
-                    | "renderer-battery"
-                    | "delete-profile"
-                    | "restore-builtin-profiles"
-                    | "delete-fan"
-                    | "restore-builtin-fans"
-                    | "pin"
-                    | "save-swatch"
-                    | "remove-swatch"
-            )
-        ) && vm.pref.save().is_err()
+        if (local_removal
+            || matches!(
+                cmd.split(':').next(),
+                Some(
+                    "nav"
+                        | "home"
+                        | "theme"
+                        | "theme-toggle"
+                        | "side"
+                        | "window"
+                        | "linked-side"
+                        | "density"
+                        | "tint"
+                        | "blur"
+                        | "motion"
+                        | "motion-battery"
+                        | "lang"
+                        | "opaque"
+                        | "layout"
+                        | "fast"
+                        | "interval"
+                        | "import-qt"
+                        | "default-key"
+                        | "home-toggle"
+                        | "home-move"
+                        | "home-reset"
+                        | "renderer"
+                        | "renderer-battery"
+                        | "restore-builtin-profiles"
+                        | "restore-builtin-fans"
+                        | "pin"
+                        | "save-swatch"
+                        | "remove-swatch"
+                )
+            ))
+            && vm.pref.save().is_err()
         {
             vm.message = Some(Message::Failed)
         }
@@ -519,7 +523,7 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     vm_init.active_renderer = active_renderer;
     let controller = Rc::new(Desktop {
         vm: RefCell::new(vm_init),
-        view: RefCell::new(View::new(compositor())?),
+        view: Rc::new(RefCell::new(View::new(compositor())?)),
         weak: ui.as_weak(),
         sender: tx,
         receiver,
@@ -566,6 +570,7 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
         let Some(ui) = c.weak.upgrade() else { return };
         let mut vm = c.vm.borrow_mut();
         vm.edit(&k, s.to_string());
+        crate::view::update_pending(&ui, &vm);
         ui.set_dirty(!vm.draft.dirty.is_empty());
         drop(vm);
         if k == "search" {

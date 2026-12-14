@@ -289,9 +289,9 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: dev.name; font-size: 13px; font-weight: 600; color: Style.p.ink; overflow: elide; }
                         Text { text: dev.sub; font-size: 11px; color: Style.p.mut-fg; overflow: elide; }
                     }
-                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.ac-val; options: dev.opts-ac; disabled: !root.online; clicked => { root.action(dev.cmd-ac); } picked(id) => { root.action(id); } }
-                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.tc-val; options: dev.opts-tc; disabled: !root.online; clicked => { root.action(dev.cmd-tc); } picked(id) => { root.action(id); } }
-                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.bat-val; options: dev.opts-bat; disabled: !root.online; clicked => { root.action(dev.cmd-bat); } picked(id) => { root.action(id); } }
+                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.ac-val; options: dev.opts-ac; disabled: !root.online; clicked => { root.action(dev.cmd-ac); } }
+                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.tc-val; options: dev.opts-tc; disabled: !root.online; clicked => { root.action(dev.cmd-tc); } }
+                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.bat-val; options: dev.opts-bat; disabled: !root.online; clicked => { root.action(dev.cmd-bat); } }
                 }
             }
         }

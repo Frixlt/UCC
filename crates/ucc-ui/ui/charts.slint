@@ -359,10 +359,12 @@ export component CurveEditorCard inherits Card {
     in property <bool> water-channel: false;
     in property <bool> readonly: false;
     in property <string> curve-path;
-    in property <string> live-line-path;
     in property <string> trail-path;
-    in property <string> actual-line-path;
-    in property <string> target-delta-path;
+    in property <[CurveKnot]> trail;
+    in property <int> actual-pct: -1;
+    in property <string> forecast-path;
+    in property <float> target-temp: -1;
+    in property <float> target-pct: -1;
     in property <string> actual-label;
     in property <string> target-label;
     in property <string> selected-point-label;
@@ -382,11 +384,11 @@ export component CurveEditorCard inherits Card {
 
     key-scope := FocusScope {
         key-pressed(event) => {
-            if event.modifiers.control && (event.text == "z" || event.text == "Z") {
+            if event.modifiers.control && (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
                 root.action(event.modifiers.shift ? "curve-redo" : "curve-undo");
                 return accept;
             }
-            if event.modifiers.control && (event.text == "y" || event.text == "Y") {
+            if event.modifiers.control && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н") {
                 root.action("curve-redo");
                 return accept;
             }
@@ -438,7 +440,7 @@ export component CurveEditorCard inherits Card {
                 color: Style.p.warn;
                 vertical-alignment: center;
             }
-            Text {
+            if root.width >= 858px: Text {
                 text: root.header-right;
                 font-size: 12px;
                 font-weight: 600;
@@ -447,12 +449,17 @@ export component CurveEditorCard inherits Card {
             }
         }
 
+        if root.width < 858px: Text {
+            text: root.header-right;
+            font-size: 12px;
+            color: Style.p.sub;
+        }
         HorizontalLayout {
             spacing: 8px;
             // Y axis ticks
             VerticalLayout {
                 width: 40px;
-                height: 224px;
+                height: root.pump-mode || root.width < 720px ? 250px : 300px;
                 alignment: space-between;
                 if root.pump-mode: Text { text: "11 V"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
                 if root.pump-mode: Text { text: "8 V"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
@@ -467,7 +474,7 @@ export component CurveEditorCard inherits Card {
             }
 
             plot-box := Rectangle {
-                height: 224px;
+                height: root.pump-mode || root.width < 720px ? 250px : 300px;
                 horizontal-stretch: 1;
                 background: transparent;
 
@@ -478,8 +485,8 @@ export component CurveEditorCard inherits Card {
                     height: 1px;
                     background: Style.p.line.with-alpha(0.65);
                 }
-                for i in 9: Rectangle {
-                    x: (parent.width - 1px) * i / 8;
+                for i in 17: Rectangle {
+                    x: (parent.width - 1px) * i / 16;
                     width: 1px;
                     height: 100%;
                     background: Style.p.line.with-alpha(0.5);
@@ -488,60 +495,43 @@ export component CurveEditorCard inherits Card {
                 // SAFE-HW-003 forbidden floor zone (80°C..90°C below 80%, >=90°C below 100%) & air deadband 1..24%
                 if !root.pump-mode && !root.water-channel: Rectangle {
                     x: parent.width * 0.75;
-                    y: parent.height * 0.20;
+                    y: parent.height * (138 - 1.34 * 80) / 140;
                     width: parent.width * 0.125;
-                    height: parent.height * 0.80;
+                    height: parent.height - self.y;
                     background: Style.p.bad.with-alpha(0.11);
                     border-width: 1px;
                     border-color: Style.p.bad.with-alpha(0.45);
                 }
                 if !root.pump-mode && !root.water-channel: Rectangle {
                     x: parent.width * 0.875;
-                    y: 0px;
+                    y: parent.height * 4 / 140;
                     width: parent.width * 0.125;
-                    height: parent.height;
+                    height: parent.height - self.y;
                     background: Style.p.bad.with-alpha(0.11);
                     border-width: 1px;
                     border-color: Style.p.bad.with-alpha(0.45);
                 }
                 if !root.pump-mode && !root.water-channel: Rectangle {
                     x: 0px;
-                    y: parent.height * 0.76;
+                    y: parent.height * (138 - 1.34 * 25) / 140;
                     width: parent.width * 0.75;
-                    height: parent.height * 0.23;
+                    height: parent.height * 1.34 * 25 / 140;
                     background: Style.p.bad.with-alpha(0.08);
                     border-width: 1px;
                     border-color: Style.p.bad.with-alpha(0.35);
                 }
 
-                // Selected cursor line (only when live sensor line is hidden)
-                if root.live-line-path != "" && (root.sensor-temp < 20 || root.sensor-temp > 100): Path {
-                    width: 100%;
-                    height: 100%;
-                    fit: fill;
-                    viewbox-x: 0;
-                    viewbox-y: 0;
-                    viewbox-width: 800;
-                    viewbox-height: 140;
-                    fill: transparent;
-                    commands: root.live-line-path;
-                    stroke: Style.p.cursor;
-                    stroke-width: 1.6px;
-                }
-
-                // Actual horizontal floor & EWMA trail & predicted target delta
-                if root.actual-line-path != "": Path {
-                    width: 100%;
-                    height: 100%;
-                    fit: fill;
-                    viewbox-x: 0;
-                    viewbox-y: 0;
-                    viewbox-width: 800;
-                    viewbox-height: 140;
-                    fill: transparent;
-                    commands: root.actual-line-path;
-                    stroke: Style.p.cursor.with-alpha(0.55);
-                    stroke-width: 1.2px;
+                property <length> actual-y: self.height * (138 - 1.34 * root.actual-pct) / 140;
+                property <length> target-y: self.height * (138 - 1.34 * root.target-pct) / 140;
+                property <length> live-x: clamp((root.sensor-temp - 20) / 80, 0, 1) * self.width;
+                if root.actual-pct >= 0: Rectangle {
+                    y: plot-box.actual-y - 1px;
+                    height: 2px;
+                    width: parent.width;
+                    for i in floor(self.width / 7px): Rectangle {
+                        x: i * 7px; width: 4px; height: 1.5px;
+                        background: Style.p.cursor;
+                    }
                 }
                 if root.trail-path != "": Path {
                     width: 100%;
@@ -557,19 +547,11 @@ export component CurveEditorCard inherits Card {
                     stroke-width: 2.3px;
                     stroke-line-join: round;
                 }
-                if root.target-delta-path != "": Path {
-                    width: 100%;
-                    height: 100%;
-                    fit: fill;
-                    viewbox-x: 0;
-                    viewbox-y: 0;
-                    viewbox-width: 800;
-                    viewbox-height: 140;
-                    fill: transparent;
-                    commands: root.target-delta-path;
-                    stroke: Style.p.warn;
-                    stroke-width: 3px;
-                    stroke-line-cap: round;
+                for pt[i] in root.trail: Rectangle {
+                    x: pt.x * parent.width - 3.5px;
+                    y: pt.y * parent.height - 3.5px;
+                    width: 7px; height: 7px; border-radius: 3.5px;
+                    background: Style.p.gpu.with-alpha(0.3 + 0.7 * (i + 1) / max(1,root.trail.length));
                 }
 
                 // Curve SVG path
@@ -601,10 +583,34 @@ export component CurveEditorCard inherits Card {
                 }
 
                 if root.sensor-temp >= 20 && root.sensor-temp <= 100: Rectangle {
-                    x: (parent.width - self.width) * (root.sensor-temp - 20) / 80;
+                    x: plot-box.live-x - 1px;
                     width: 2px;
                     height: 100%;
-                    background: Style.p.warn;
+                    for i in floor(self.height / 7px): Rectangle {
+                        y: i * 7px; width: 1.5px; height: 4px;
+                        background: Style.p.cursor;
+                    }
+                    if root.actual-pct >= 0: Rectangle {
+                        x: -3px; y: plot-box.actual-y - 4px;
+                        width: 8px; height: 8px; border-radius: 4px;
+                        background: Style.p.gpu;
+                    }
+                }
+                if root.forecast-path != "": Path {
+                    width: 100%; height: 100%;
+                    fit: fill;
+                    viewbox-width: 800; viewbox-height: 140;
+                    commands: root.forecast-path;
+                    fill: transparent;
+                    stroke: Style.p.warn;
+                    stroke-width: 2.4px;
+                }
+                if root.target-temp >= 20 && root.target-temp <= 100 && root.target-pct >= 0: Rectangle {
+                    x: parent.width * (root.target-temp - 20) / 80 - 5px;
+                    y: plot-box.target-y - 5px;
+                    width: 10px; height: 10px; border-radius: 5px;
+                    border-width: 2px; border-color: Style.p.warn;
+                    background: Style.p.solid;
                 }
                 if drag.has-hover: Rectangle {
                     x: min(parent.width - 1px, drag.frac * parent.width);
@@ -619,10 +625,10 @@ export component CurveEditorCard inherits Card {
                     anchor-y: drag.mouse-y;
                     plot-width: plot-box.width;
                     plot-height: plot-box.height;
-                    tip-width: 126px;
+                    tip-width: root.pump-mode ? 126px : 164px;
                     height: 28px;
                     Text {
-                        text: Style.curve-readout(root.knots, root.pump-mode, drag.frac);
+                        text: Style.curve-readout(root.knots, root.pump-mode, root.water-channel, drag.frac);
                         font-size: 12px;
                         color: Style.p.ink;
                         horizontal-alignment: center;
@@ -641,12 +647,14 @@ export component CurveEditorCard inherits Card {
                             key-scope.focus();
                             self.grabbed = self.hit;
                             if self.grabbed != 0 {
+                                root.action("curve-begin");
                                 // Selecting a knot must not change its value.
                                 root.plot(abs(self.grabbed) - 1, self.grabbed < 0,
                                     root.knots[abs(self.grabbed) - 1].x,
                                     (138 - 140 * root.knots[abs(self.grabbed) - 1].y) / 134);
                             }
                         } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                            if self.grabbed != 0 { root.action("curve-end"); }
                             self.grabbed = 0;
                         }
                     }

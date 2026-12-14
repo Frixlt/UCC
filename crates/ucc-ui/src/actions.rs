@@ -41,10 +41,21 @@ fn next<'a>(opts: &[&'a str], current: &Value) -> Option<&'a str> {
 
 impl Vm {
     pub fn command(&mut self, cmd: &str) -> Option<Call> {
+        self.curve_drag = None;
+        if self.confirm_removal.is_some() && !matches!(cmd, "cancel" | "confirm") {
+            self.confirm_removal = None;
+        }
+        if !matches!(cmd, "undo-removal" | "confirm") {
+            self.undo_removal = None;
+        }
         self.message = None;
         let mut call = None;
+        let revision = self.draft.revision;
         if self.try_command(cmd, &mut call).is_none() && self.message.is_none() {
             self.message = Some(Invalid)
+        }
+        if self.draft.revision != revision {
+            crate::changes::reconcile(self);
         }
         call
     }
@@ -315,7 +326,7 @@ impl Vm {
             "record" => self.recorder = !self.recorder,
             "default-key" => {
                 self.recorder = false;
-                self.pref.shortcut = "Ctrl+Space".into()
+                self.pref.shortcut = crate::settings::Preferences::default().shortcut
             }
             "import-qt" => {
                 if !self.pref.import_qt(&read_file(self.draft.value("qt"))?) {
@@ -444,84 +455,12 @@ impl Vm {
                 });
             }
             "delete-profile" => {
-                let target_id = if arg.is_empty() {
+                let id = if arg.is_empty() {
                     self.draft.profile.as_ref()?.id.clone()
                 } else {
-                    arg.to_string()
+                    arg.into()
                 };
-                let all = array(self.get("GetProfilesJSON")).to_vec();
-                let custom_ids: Vec<String> = array(self.get("GetCustomProfilesJSON"))
-                    .iter()
-                    .filter_map(|p| p["id"].as_str().map(String::from))
-                    .collect();
-                let is_custom = custom_ids.iter().any(|id| id == &target_id);
-                let remaining: Vec<&Value> = all
-                    .iter()
-                    .filter(|p| {
-                        let id = p["id"].as_str().unwrap_or("");
-                        id != target_id
-                            && (custom_ids.iter().any(|c| c == id)
-                                || !self.pref.hidden_builtin_profiles.iter().any(|h| h == id))
-                    })
-                    .collect();
-                let next_p_opt = remaining
-                    .first()
-                    .copied()
-                    .or_else(|| all.iter().find(|p| p["id"] != target_id))
-                    .and_then(|v| serde_json::from_value::<ucc_core::UccProfile>(v.clone()).ok());
-                let fallback_template = all
-                    .iter()
-                    .find(|p| p["id"] == "office")
-                    .or_else(|| all.first())
-                    .and_then(|v| serde_json::from_value::<ucc_core::UccProfile>(v.clone()).ok());
-                if is_custom {
-                    if remaining.is_empty() {
-                        if let Some(restored) = self.pref.hidden_builtin_profiles.first().cloned() {
-                            self.pref.hidden_builtin_profiles.retain(|h| h != &restored);
-                        }
-                    }
-                    *call = Some(Call::Text(
-                        "DeleteCustomProfile",
-                        "profileId",
-                        target_id.clone(),
-                    ));
-                    if let Some(next_p) = next_p_opt {
-                        self.draft.dirty.remove(&1);
-                        self.draft.load_profile(next_p);
-                    }
-                } else {
-                    if !self
-                        .pref
-                        .hidden_builtin_profiles
-                        .iter()
-                        .any(|h| h == &target_id)
-                    {
-                        self.pref.hidden_builtin_profiles.push(target_id.clone());
-                    }
-                    if !remaining.is_empty() {
-                        if let Some(next_p) = next_p_opt {
-                            self.draft.dirty.remove(&1);
-                            self.draft.load_profile(next_p);
-                        }
-                    } else {
-                        let mut fallback = fallback_template?;
-                        fallback.id = fresh_id();
-                        fallback.name = if self.pref.english {
-                            "Default".into()
-                        } else {
-                            "Базовый".into()
-                        };
-                        let s = serde_json::to_string(&fallback).ok()?;
-                        ucc_dbus::validate_profile_json(&s).ok()?;
-                        self.draft.dirty.remove(&1);
-                        self.draft.load_profile(fallback);
-                        *call = Some(Call::Profile {
-                            method: "SaveCustomProfile",
-                            json: s,
-                            keys: None,
-                        });
-                    }
-                }
+                self.ask_removal(false, &id)?;
             }
             "restore-builtin-profiles" => self.pref.hidden_builtin_profiles.clear(),
             "toggle-wc" => {
@@ -755,9 +694,8 @@ impl Vm {
             }
             "core" => self.select_cores(arg)?,
             "choose-fan" => {
-                let fans: Vec<_> = ["GetFanProfileNames", "GetCustomFanProfilesJSON"]
-                    .iter()
-                    .flat_map(|&k| array(self.get(k)))
+                let fans: Vec<_> = self
+                    .fan_catalog()
                     .filter_map(|f| f["name"].as_str().map(String::from))
                     .collect();
                 if fans.is_empty() {
@@ -801,9 +739,8 @@ impl Vm {
                     self.message = Some(Protect);
                     return None;
                 }
-                let names: Vec<String> = ["GetFanProfileNames", "GetCustomFanProfilesJSON"]
-                    .iter()
-                    .flat_map(|&k| array(self.get(k)))
+                let names: Vec<String> = self
+                    .fan_catalog()
                     .filter_map(|f| {
                         f["id"]
                             .as_str()
@@ -852,6 +789,8 @@ impl Vm {
                     _ => self.set_point(self.selected, PUMPS.get(num()?)?.speed_level()),
                 }
             }
+            "curve-begin" => self.curve_drag = self.draft.fans.clone(),
+            "curve-end" => {}
             "curve-undo" => {
                 if !self.undo_curve() {
                     return None;
@@ -875,16 +814,12 @@ impl Vm {
                 if name.is_empty() {
                     return None;
                 }
-                let base = if self.new_fan_base.is_empty() {
-                    "Balanced"
-                } else {
-                    self.new_fan_base.as_str()
-                };
-                let custom_json = array(self.get("GetCustomFanProfilesJSON"))
-                    .iter()
-                    .find(|f| f["id"] == base || f["name"] == base)
-                    .and_then(|f| f["json"].as_str().map(String::from));
-                let json = if let Some(raw) = custom_json {
+                let source = self.fan_base()?;
+                let base = source["name"].as_str()?;
+                let json = if !source["json"].is_null() {
+                    let raw = source["json"]
+                        .as_str()
+                        .map_or_else(|| source["json"].to_string(), String::from);
                     ucc_dbus::ipc::validate_fan_profile_pump_table(&raw).ok()?;
                     raw
                 } else {
@@ -923,78 +858,43 @@ impl Vm {
                 self.draft.fields.remove("fan-name");
                 *call = Some(Call::SaveFan(fresh_id(), name, json));
             }
-            "delete-fan" => {
-                let builtins = array(self.get("GetFanProfileNames"));
-                let customs = array(self.get("GetCustomFanProfilesJSON"));
-                let is_custom = customs.iter().any(|f| f["id"] == arg);
-                let visible_after: Vec<String> = builtins
-                    .iter()
-                    .filter_map(|f| f["id"].as_str())
-                    .filter(|id| {
-                        *id != arg
-                            && !self
-                                .pref
-                                .hidden_builtin_fan_profiles
-                                .iter()
-                                .any(|h| h == id)
-                    })
-                    .chain(
-                        customs
-                            .iter()
-                            .filter_map(|f| f["id"].as_str())
-                            .filter(|id| *id != arg),
-                    )
-                    .map(String::from)
-                    .collect();
-                if is_custom {
-                    if visible_after.is_empty() {
-                        self.pref
-                            .hidden_builtin_fan_profiles
-                            .retain(|h| h != "Balanced");
-                    }
-                    *call = Some(Call::Text("DeleteCustomFanProfile", "id", arg.to_string()));
-                } else {
-                    if !self
-                        .pref
-                        .hidden_builtin_fan_profiles
-                        .iter()
-                        .any(|h| h == arg)
-                    {
-                        self.pref.hidden_builtin_fan_profiles.push(arg.to_string());
-                    }
-                    if visible_after.is_empty() {
-                        let (cpu, gpu, wc) = view::builtin_preset_curves("Balanced");
-                        let pts = |arr: &[u8; 17]| -> Vec<ucc_core::FanPoint> {
-                            arr.iter()
-                                .enumerate()
-                                .map(|(i, &s)| ucc_core::FanPoint::new(20 + i as i32 * 5, s))
-                                .collect()
-                        };
-                        let pump: Vec<ucc_core::PumpPoint> = (0..17)
-                            .map(|i| ucc_core::PumpPoint::new(20 + i * 5, (i / 4).min(3) as u8))
-                            .collect();
-                        let payload = json!({
-                            "tableCPU": pts(&cpu),
-                            "tableGPU": pts(&gpu),
-                            "tableWaterCoolerFan": pts(&wc),
-                            "tablePump": pump,
-                        })
-                        .to_string();
-                        ucc_dbus::ipc::validate_fan_profile_pump_table(&payload).ok()?;
-                        let name = if self.pref.english {
-                            "Default".into()
-                        } else {
-                            "Базовый".into()
-                        };
-                        *call = Some(Call::SaveFan(fresh_id(), name, payload));
-                    }
-                }
-            }
+            "delete-fan" => self.ask_removal(true, arg)?,
+            "undo-removal" => self.remove_or_restore(true, call)?,
             "restore-builtin-fans" => self.pref.hidden_builtin_fan_profiles.clear(),
             "toggle-changes" => self.changes_open = !self.changes_open,
+            "jump-light" | "discard-light" => {
+                let (tab, mode) = arg.split_once('-')?;
+                let tab = tab.parse::<usize>().ok()?;
+                let mode = mode.parse::<usize>().ok()?;
+                if tab > 2 || mode > 2 || (tab != 1 && mode != 0) {
+                    return None;
+                }
+                if k == "jump-light" {
+                    self.change(Route(4, tab));
+                    self.selected = mode;
+                    return Some(());
+                }
+                self.draft.fields.remove(&format!("rgb{arg}"));
+                self.draft.fields.remove(&format!("level{arg}"));
+                if tab == 0 {
+                    self.draft.zones.clear();
+                }
+                if !self
+                    .draft
+                    .fields
+                    .keys()
+                    .any(|k| k.starts_with("rgb") || k.starts_with("level"))
+                {
+                    self.draft.dirty.remove(&4);
+                }
+            }
             "discard-hub" => {
                 let h = num()?;
-                self.restore(h);
+                if h == 4 {
+                    self.clear_lighting()
+                } else {
+                    self.restore(h)
+                }
                 if self.draft.dirty.is_empty() {
                     self.changes_open = false;
                 }
@@ -1002,7 +902,11 @@ impl Vm {
             "discard-all" => {
                 for h in [1usize, 2, 3, 4] {
                     if self.draft.dirty.contains(&h) {
-                        self.restore(h);
+                        if h == 4 {
+                            self.clear_lighting()
+                        } else {
+                            self.restore(h)
+                        }
                     }
                 }
                 self.changes_open = false;
@@ -1216,7 +1120,11 @@ impl Vm {
                 *call = Some(Call::Pair("SetHotkeyAction", key.into(), val.into()))
             }
             "stop" | "mux" => self.confirmation = Some(cmd.into()),
-            "cancel" => self.confirmation = None,
+            "cancel" => {
+                self.confirmation = None;
+                self.confirm_removal = None;
+            }
+            "confirm" if self.confirm_removal.is_some() => self.remove_or_restore(false, call)?,
             "confirm" => {
                 let action = self.confirmation.take()?;
                 let (op, s) = action.split_once(':')?;

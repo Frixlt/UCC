@@ -87,7 +87,7 @@ impl Default for Preferences {
             opaque: false,
             motion: 2,
             motion_battery_save: true,
-            shortcut: "Ctrl+Space".into(),
+            shortcut: "Ctrl+K".into(),
             interval: 2,
             fast: false,
             iso: false,

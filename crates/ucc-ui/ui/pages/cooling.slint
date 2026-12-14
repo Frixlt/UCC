@@ -45,10 +45,12 @@ export component CoolingPage inherits VerticalLayout {
     in property <string> curve-left;
     in property <string> curve-right;
     in property <string> curve-path;
-    in property <string> live-line-path;
     in property <string> trail-path;
-    in property <string> actual-line-path;
-    in property <string> target-delta-path;
+    in property <[CurveKnot]> trail;
+    in property <int> actual-pct;
+    in property <string> forecast-path;
+    in property <float> target-temp: -1;
+    in property <float> target-pct;
     in property <string> actual-label;
     in property <string> target-label;
     in property <[CurveKnot]> knots;
@@ -88,10 +90,8 @@ export component CoolingPage inherits VerticalLayout {
                     horizontal-stretch: 0;
                     value: root.current-fan-name + (root.dirty ? " *" : "");
                     options: root.preset-choices;
-                    menu-min-width: 220px;
                     disabled: !root.online;
                     clicked => { root.action("cycle-fan-preset"); }
-                    picked(id) => { root.action(id); }
                 }
                 Rectangle { horizontal-stretch: 1; }
                 ActionButton {
@@ -139,10 +139,12 @@ export component CoolingPage inherits VerticalLayout {
             readonly: !root.online;
             curve-path: root.curve-path;
             sensor-temp: root.sensor-temp;
-            live-line-path: root.live-line-path;
             trail-path: root.trail-path;
-            actual-line-path: root.actual-line-path;
-            target-delta-path: root.target-delta-path;
+            trail: root.trail;
+            actual-pct: root.actual-pct;
+            forecast-path: root.forecast-path;
+            target-temp: root.target-temp;
+            target-pct: root.target-pct;
             actual-label: root.actual-label;
             target-label: root.target-label;
             selected-point-label: root.selected-point-label;
@@ -179,12 +181,11 @@ export component CoolingPage inherits VerticalLayout {
                     value: root.fan-base-name;
                     options: root.fan-base-choices;
                     disabled: !root.online;
-                    picked(id) => { root.action(id); }
                 }
                 ActionButton {
                     text: root.t.create-word;
                     primary: true;
-                    disabled: !root.online || root.new-fan-name == "";
+                    disabled: !root.online || root.new-fan-name == "" || root.fan-base-choices.length == 0;
                     clicked => { root.action("create-fan"); }
                 }
             }
@@ -385,7 +386,6 @@ export component CoolingPage inherits VerticalLayout {
                 readonly: !root.online;
                 curve-path: root.curve-path;
                 sensor-temp: root.sensor-temp;
-                live-line-path: root.live-line-path;
                 selected-point-label: root.selected-point-label;
                 can-undo: root.can-undo;
                 can-redo: root.can-redo;

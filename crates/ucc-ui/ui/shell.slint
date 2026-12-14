@@ -34,7 +34,7 @@ import {
     Style,
     ThreadTileData,
 } from "theme.slint";
-import { ActionButton, SegmentedControl } from "widgets.slint";
+import { ActionButton, SegmentedControl, Picker, PickerLayer } from "widgets.slint";
 import { MonitorView, OverviewSummaryView } from "pages/overview.slint";
 import { ProfilesPage } from "pages/profiles.slint";
 import { CoolingPage } from "pages/cooling.slint";
@@ -301,6 +301,10 @@ export component Shell inherits Window {
     in property <[BannerItem]> banners;
     in property <bool> changes-open;
     in property <[PendingChangeItem]> pending-changes;
+    in property <string> remove-prompt;
+    in property <string> remove-action;
+    in property <string> remove-cancel;
+    in property <bool> can-undo-removal;
     in property <string> toast-text: "";
     in property <bool> ctrl-held;
     in-out property <int> anim-tick: 0;
@@ -420,10 +424,12 @@ export component Shell inherits Window {
     in property <string> curve-left;
     in property <string> curve-right;
     in property <string> curve-path;
-    in property <string> live-line-path;
     in property <string> curve-trail-path;
-    in property <string> curve-actual-line-path;
-    in property <string> curve-target-delta-path;
+    in property <[CurveKnot]> curve-trail;
+    in property <int> curve-actual-pct;
+    in property <string> curve-forecast-path;
+    in property <float> curve-target-temp: -1;
+    in property <float> curve-target-pct;
     in property <string> curve-actual-label;
     in property <string> curve-target-label;
     in property <[CurveKnot]> knots;
@@ -569,6 +575,14 @@ export component Shell inherits Window {
     };
     property <bool> compact: root.width < 960px;
     property <length> pad: root.compact ? 16px : 24px;
+    init => { Picker.viewport = root.height; Picker.motion = root.anim-active; }
+    changed anim-active => { Picker.motion = root.anim-active; }
+    changed height => { Picker.open = false; Picker.viewport = root.height; }
+    changed width => { Picker.open = false; }
+    changed hub => { Picker.open = false; }
+    changed tab => { Picker.open = false; }
+    changed search => { Picker.open = false; }
+
     property <length> side-w: root.rail ? 70px : 218px;
 
     Rectangle {
@@ -1062,7 +1076,7 @@ export component Shell inherits Window {
                                         color: Style.p.sub;
                                         horizontal-stretch: 1;
                                         vertical-alignment: center;
-                                        overflow: elide;
+                                        wrap: word-wrap;
                                     }
                                     ActionButton {
                                         text: root.t.go-to;
@@ -1253,10 +1267,12 @@ export component Shell inherits Window {
                             curve-right: root.curve-right;
                             curve-path: root.curve-path;
                             sensor-temp: root.sensor-temp;
-                            live-line-path: root.live-line-path;
                             trail-path: root.curve-trail-path;
-                            actual-line-path: root.curve-actual-line-path;
-                            target-delta-path: root.curve-target-delta-path;
+                            trail: root.curve-trail;
+                            actual-pct: root.curve-actual-pct;
+                            forecast-path: root.curve-forecast-path;
+                            target-temp: root.curve-target-temp;
+                            target-pct: root.curve-target-pct;
                             actual-label: root.curve-actual-label;
                             target-label: root.curve-target-label;
                             knots: root.knots;
@@ -1427,7 +1443,7 @@ export component Shell inherits Window {
             }
 
             // Toast Notification Overlay (bottom right)
-            if root.toast-text != "": Rectangle {
+            if root.toast-text != "" && root.remove-prompt == "": Rectangle {
                 x: parent.width - min(340px, self.preferred-width) - 20px;
                 y: parent.height - self.height - 20px;
                 width: min(340px, self.preferred-width);
@@ -1438,7 +1454,10 @@ export component Shell inherits Window {
                 border-color: Style.p.accent;
                 HorizontalLayout {
                     padding-left: 14px;
-                    padding-right: 14px;
+                    spacing: 12px;
+                    padding-right: root.can-undo-removal ? 6px : 14px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
                     Text {
                         text: root.toast-text;
                         font-size: 13px;
@@ -1447,12 +1466,62 @@ export component Shell inherits Window {
                         vertical-alignment: center;
                         overflow: elide;
                     }
+                    if root.can-undo-removal: ActionButton {
+                        compact: true;
+                        text: root.t.undo-word;
+                        clicked => { root.action("undo-removal"); }
+                    }
                 }
             }
         }
     }
 
-    if root.tip-text != "": Rectangle {
+    if root.remove-prompt != "": Rectangle {
+        z: 400;
+        width: root.width;
+        height: root.height;
+        background: #00000066;
+        TouchArea { clicked => { root.action("cancel"); } }
+        Rectangle {
+            width: min(440px, parent.width - 40px);
+            height: confirm-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Style.p.strong;
+            background: Style.p.solid.with-alpha(1.0);
+            TouchArea {}
+            confirm-layout := VerticalLayout {
+                padding: 18px;
+                spacing: 18px;
+                Text {
+                    text: root.remove-prompt;
+                    color: Style.p.ink;
+                    font-size: 15px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    max-height: 100px;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    ActionButton { text: root.remove-cancel; clicked => { root.action("cancel"); } }
+                    ActionButton { text: root.remove-action; danger: true; clicked => { root.action("confirm"); } }
+                }
+            }
+        }
+    }
+
+    if Picker.open: PickerLayer {
+        z: 300;
+        width: root.width;
+        height: root.height;
+        picked(id) => { root.action(id); }
+    }
+
+    if !Picker.open && root.tip-text != "": Rectangle {
         z: 200;
         width: min(260px, tip-lbl.preferred-width + 20px);
         height: 28px;

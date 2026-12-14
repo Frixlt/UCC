@@ -37,6 +37,7 @@ impl platform::Platform for Platform {
 pub struct Mock {
     pub calls: Vec<Call>,
     pub battery: bool,
+    pub active_profile: Option<String>,
 }
 
 impl Client for Mock {
@@ -91,9 +92,18 @@ impl Client for Mock {
                 "GetPowerPolicyJSON" => {
                     json!({"real_power_source":if self.battery{"bat"}else{"ac"},"manual_mode":"auto"})
                 }
-                "GetActiveProfileJSON" => json!(p),
-                "GetProfilesJSON" => {
-                    json!([{"id":"quiet","name":"Тихий","cpu":{"governor":"powersave","energyPerformancePreference":"power"},"fan":{"fanProfile":"Silent"},"display":{"brightness":50}},p,{"id":"turbo","name":"Турбо","cpu":{"governor":"performance","energyPerformancePreference":"performance"},"fan":{"fanProfile":"Cool"},"display":{"brightness":80}}])
+                "GetActiveProfileJSON" | "GetProfilesJSON" => {
+                    let profiles = [
+                        json!({"id":"quiet","name":"Тихий","cpu":{"governor":"powersave","energyPerformancePreference":"power"},"fan":{"fanProfile":"Silent"},"display":{"brightness":50}}),
+                        json!(p),
+                        json!({"id":"turbo","name":"Турбо","cpu":{"governor":"performance","energyPerformancePreference":"performance"},"fan":{"fanProfile":"Cool"},"display":{"brightness":80},"odmPowerLimits":{"tdpValues":[85,95,115]},"nvidiaDynamicBoostW":20}),
+                    ];
+                    if *k == "GetProfilesJSON" {
+                        Value::Array(profiles.into())
+                    } else {
+                        let id = self.active_profile.as_deref().unwrap_or("office");
+                        profiles.into_iter().find(|p| p["id"] == id).unwrap_or_default()
+                    }
                 }
                 "GetSettingsJSON" => json!({
                     "stateMap": {"ac": "office", "type_c": "quiet", "bat": "quiet", "wc": "turbo"}
@@ -102,8 +112,8 @@ impl Client for Mock {
                     .map(|id| json!({"id":id,"type":if id<8{"P"}else{"E"},"l2Id":if id<8{id}else{8+(id-8)/4},"hotpluggable":id!=0}))
                     .collect::<Vec<_>>()),
                 "GetCpuPowerValuesJSON" => json!({"powerDraw":32}),
-                "GetFanDataCPU" => json!({"temp": {"data": 63},"realRpm":{"data":2180}}),
-                "GetFanDataGPU1" => json!({"temp": 48,"realRpm":1760}),
+                "GetFanDataCPU" => json!({"temp": {"data": 63},"speed":{"data":28},"realRpm":{"data":2180}}),
+                "GetFanDataGPU1" => json!({"temp": 48,"speed":25,"realRpm":1760}),
                 "GetFanDataGPU2" => json!({"temp": -1}),
                 "GetCpuFrequencyMHz" => json!(3800),
                 "GetDGpuInfoValuesJSON" => json!({"powerDraw":18,"temp":46,"coreFrequency":1600}),
@@ -116,6 +126,7 @@ impl Client for Mock {
                 | "IsWaterCoolerAutoControlEnabled" => json!(true),
                 "GetWaterCoolerPumpLevel" => json!(2),
                 "GetWaterCoolerFanSpeed" => json!(45),
+                "GetCustomProfilesJSON" | "GetCustomFanProfilesJSON" => json!([]),
                 "GetFanProfileNames" => json!(["Silent", "Quiet", "Balanced", "Cool", "Freezy"]
                     .map(|n| json!({"id":n,"name":n}))),
                 "ODMPowerLimitsJSON" => json!([{"max":210},{"max":210},{"max":420}]),
@@ -182,6 +193,10 @@ impl Client for Mock {
                 "UccdVersion" => json!("1.2.0 · DEMO"),
                 _ => Value::Null,
             },
+            Call::Text("SetActiveProfile", _, id) => {
+                self.active_profile = Some(id.clone());
+                json!(true)
+            }
             Call::Text("DeleteCustomProfile" | "DeleteCustomFanProfile", ..) => json!(true),
             Call::Session(processes) => {
                 let mut cores = serde_json::Map::new();
@@ -278,6 +293,20 @@ impl Studio {
         })
     }
 
+    fn click(&mut self, x: f32, y: f32) {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let position = slint::LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed { position, button },
+            WindowEvent::PointerReleased { position, button },
+        ] {
+            self.ui.window().dispatch_event(event);
+        }
+        self.draw();
+    }
+
     fn draw(&mut self) -> (i32, i32, u32, u32) {
         platform::update_timers_and_animations();
         let mut damage = (0, 0, 0, 0);
@@ -337,11 +366,13 @@ pub fn export(dir: &Path) -> Result<()> {
         ("auto", 1, 2),
         ("rapl", 1, 3),
         ("fan", 2, 0),
+        ("fan-compact", 2, 0),
         ("curves", 2, 1),
         ("pump", 2, 2),
         ("power", 3, 0),
         ("processes", 3, 1),
         ("keyboard", 4, 0),
+        ("changes", 4, 0),
         ("lightbar", 4, 1),
         ("logo", 4, 2),
         ("plugins", 5, 0),
@@ -428,13 +459,42 @@ pub fn export(dir: &Path) -> Result<()> {
         if name == "language" {
             s.vm.command("language");
         }
+        if name == "changes" {
+            s.vm.draft.zones.extend([66, 44, 45, 46]);
+            s.vm.command("brightness-slider:224");
+            s.vm.command("swatch:#318272");
+            s.vm.command("toggle-changes");
+        }
+        if matches!(name, "fan" | "fan-compact") {
+            s.vm.fan_history[0].clear();
+            for (t, speed) in [
+                (42, 14),
+                (44, 14),
+                (45, 15),
+                (48, 16),
+                (50, 19),
+                (52, 21),
+                (55, 23),
+                (59, 24),
+                (62, 25),
+                (65, 27),
+                (67, 29),
+                (66, 30),
+                (64, 29),
+                (63, 28),
+            ] {
+                s.vm.data
+                    .insert("GetFanDataCPU", json!({"temp":t,"speed":speed}));
+                s.vm.record_fans();
+            }
+        }
         if name == "keyboard" {
             s.vm.draft.zones.extend([66, 44, 45, 46]);
         }
         if name == "search" {
             s.vm.command("search");
         }
-        if matches!(name, "compact" | "narrow") {
+        if matches!(name, "compact" | "narrow" | "fan-compact") {
             s.pixels.resize(860 * 600, Pixel::default());
             s.window.set_size(PhysicalSize::new(860, 600));
         } else if s.pixels.len() != 1200 * 780 {
@@ -446,6 +506,14 @@ pub fn export(dir: &Path) -> Result<()> {
         s.draw();
         s.draw();
         save(&s, &dir.join(format!("{name}.png")))?;
+        if name == "curves" {
+            s.click(1005., 187.);
+            // Capture the expanded arrow once the short opening transition has settled.
+            std::thread::sleep(std::time::Duration::from_millis(170));
+            s.draw();
+            save(&s, &dir.join("dropdown.png"))?;
+            s.click(1005., 187.);
+        }
         if matches!(
             name,
             "monitor" | "threads" | "unified" | "pump" | "overview" | "d3cold" | "fan" | "narrow"
@@ -481,9 +549,9 @@ pub fn bench() -> Result<()> {
     let start = std::time::Instant::now();
     let frames = 1200;
     for _ in 0..frames {
-        crate::advance(&s.ui);
+        s.view.advance_wave(&s.ui);
         area = s.draw();
-        if area.2 > 660 || area.3 > 140 || area.2 == 0 {
+        if area.2 > 722 || area.3 > 140 || area.2 == 0 {
             return Err(format!("invalid damage {area:?}").into());
         }
     }
@@ -498,27 +566,55 @@ pub fn bench() -> Result<()> {
 
 #[test]
 fn dirty_strip() -> Result<()> {
+    use slint::Model;
     let mut s = Studio::new()?;
     s.draw();
     s.draw();
-    s.ui.set_phase(718);
+    s.ui.set_phase(719);
     s.draw();
     let prev = s.pixels.clone();
-    crate::advance(&s.ui);
+    s.view.advance_wave(&s.ui);
     let (x, y, w, h) = s.draw();
-    assert!(w > 0 && w <= 660 && h <= 140, "{x} {y} {w} {h}");
+    assert!(w > 0 && w <= 722 && h <= 140, "{x} {y} {w} {h}");
     let mut moved = 0;
     for row in y..y + h as i32 {
         for col in x + w as i32 / 4..x + 3 * w as i32 / 4 {
             let i = (row * 1200 + col) as usize;
             let p = s.pixels[i];
-            let q = prev[i + 2];
+            let q = prev[i + 1];
             assert_eq!((p.red, p.blue, p.green), (q.red, q.blue, q.green));
             moved += usize::from(p.red != prev[i].red);
         }
     }
     assert!(moved > 200);
     assert_eq!(s.draw(), (0, 0, 0, 0));
+
+    let original = s.ui.get_threads();
+    let mut client = Mock::default();
+    s.vm.command("activate:turbo")
+        .ok_or("activate")?
+        .checked(&mut client)?;
+    let active = Call::Read("GetActiveProfileJSON").checked(&mut client)?;
+    assert_eq!(active["id"], "turbo");
+    s.vm.data.insert("GetActiveProfileJSON", active);
+    s.view.update(&s.ui, &s.vm)?;
+    assert_eq!(s.ui.get_threads(), original);
+    s.draw();
+    for _ in 0..6 {
+        s.view.advance_wave(&s.ui);
+        let (_, _, w, h) = s.draw();
+        assert!(w > 0 && w <= 722 && h <= 140, "{w} {h}");
+    }
+    assert_eq!(s.ui.get_phase(), 6);
+    let midway = s.ui.get_threads();
+    assert_ne!(midway, original);
+    s.vm.power = crate::settings::PowerSource::Battery;
+    s.view.update(&s.ui, &s.vm)?;
+    assert!(!s.ui.get_anim_active());
+    let settled = s.ui.get_threads();
+    assert_ne!(settled, midway);
+    s.view.update(&s.ui, &s.vm)?;
+    assert_eq!(s.ui.get_threads(), settled);
 
     let clicked = Rc::new(std::cell::RefCell::new(String::new()));
     let record = clicked.clone();
@@ -544,6 +640,67 @@ fn dirty_strip() -> Result<()> {
     assert_eq!(s.ui.get_hub(), 6);
     assert_eq!(style::THEMES[0], "dark");
     chart_interaction(&mut s, &clicked)?;
+    sample(&mut s.vm, Route(2, 1));
+    s.view.update(&s.ui, &s.vm)?;
+    s.ui.invoke_top();
+    s.draw();
+    for _ in 0..3 {
+        clicked.borrow_mut().clear();
+        s.click(1005., 187.);
+        s.click(1005., 223.);
+        assert_eq!(clicked.borrow().as_str(), "set-fan-base:Silent");
+    }
+    s.click(1005., 187.);
+    s.click(1005., 187.);
+    // Escape closes the layer without choosing an item. Arrows and Return
+    // must operate the next open list after repeated pointer dismissals.
+    clicked.borrow_mut().clear();
+    let key = |s: &mut Studio, key: slint::platform::Key| {
+        s.ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        s.ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        s.draw();
+    };
+    s.click(1005., 187.);
+    key(&mut s, slint::platform::Key::Escape);
+    assert!(clicked.borrow().is_empty());
+    s.click(1005., 187.);
+    key(&mut s, slint::platform::Key::DownArrow);
+    key(&mut s, slint::platform::Key::Return);
+    assert_eq!(clicked.borrow().as_str(), "set-fan-base:Silent");
+    s.click(529., 277.);
+    assert_eq!(clicked.borrow().as_str(), "delete-fan:Silent");
+    s.vm.command(&clicked.borrow());
+    s.view.update(&s.ui, &s.vm)?;
+    assert_eq!(s.ui.get_fan_base_choices().row_count(), 5);
+    assert!(s.ui.get_remove_prompt().contains("Silent"));
+    s.draw();
+    s.vm.command("confirm");
+    s.view.update(&s.ui, &s.vm)?;
+    assert!(s.ui.get_can_undo_removal());
+    assert_eq!(s.ui.get_fan_base_choices().row_count(), 4);
+
+    // A missing speed must never be shown as the forecast value.
+    sample(&mut s.vm, Route(2, 0));
+    s.vm.data.insert("GetFanDataCPU", json!({"temp":66}));
+    s.vm.record_fans();
+    s.view.update(&s.ui, &s.vm)?;
+    assert_eq!(s.ui.get_curve_actual_pct(), -1);
+    assert!(s.ui.get_curve_target_pct() > 0.);
+    assert_eq!(s.ui.get_curve_trail().row_count(), 0);
+
+    // Low anchor in a short window: the list must open above it.
+    sample(&mut s.vm, Route(1, 0));
+    s.vm.pro = true;
+    s.window.set_size(PhysicalSize::new(1200, 580));
+    s.view.update(&s.ui, &s.vm)?;
+    s.ui.invoke_top();
+    s.draw();
+    s.draw();
+    s.click(1100., 465.);
+    s.click(1100., 427.);
+    assert_eq!(clicked.borrow().as_str(), "set-fan:Freezy");
     Ok(())
 }
 

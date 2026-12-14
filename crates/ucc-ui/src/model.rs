@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
     ipc::{sleeping, Call, Data, Route, Update},
+    removal::Removal,
     settings::{PowerSource, Preferences, HUBS},
 };
 use serde_json::{json, Value};
@@ -8,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ucc_core::{FanProfile, SafePumpVoltage as Pump, ThermalSafetyPolicy, UccProfile};
 use ucc_i18n::{Language, Message as M};
 
+pub const FAN_ALPHA: f32 = 0.45;
 pub const PUMPS: [Pump; 4] = [Pump::Off, Pump::V7, Pump::V8, Pump::V11];
 pub const MODES: [&str; 3] = [
     ucc_core::ProfileState::Ac.mode_name(),
@@ -99,6 +101,8 @@ pub fn lookup_group<'a>(groups: &'a [(String, Vec<u32>)], key: &str) -> Option<&
 #[derive(Default)]
 pub struct Draft {
     pub fields: BTreeMap<String, String>,
+    pub original_profile: Option<UccProfile>,
+    pub original_fans: Option<FanProfile>,
     pub profile: Option<UccProfile>,
     pub fans: Option<FanProfile>,
     pub policy: Option<Value>,
@@ -109,7 +113,11 @@ pub struct Draft {
 
 impl Draft {
     pub fn mark(&mut self, hub: usize) {
-        self.dirty.insert(hub);
+        if hub == 2 && self.fans == self.original_fans {
+            self.dirty.remove(&hub);
+        } else {
+            self.dirty.insert(hub);
+        }
         self.revision += 1;
     }
 
@@ -144,6 +152,7 @@ impl Draft {
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
         );
+        self.original_profile = Some(p.clone());
         self.profile = Some(p);
     }
 
@@ -251,9 +260,12 @@ pub struct Vm {
     pub cpu_loads: BTreeMap<usize, i32>,
     pub cpu_avg_load: Option<i32>,
     pub cpu_load_time: i64,
+    pub fan_history: [VecDeque<(i32, f32)>; 3],
     pub battery_history: VecDeque<f64>,
     pub selected: usize,
     pub channel: usize,
+    pub confirm_removal: Option<Removal>,
+    pub undo_removal: Option<Removal>,
     pub confirmation: Option<String>,
     pub events: VecDeque<String>,
     pub metric: usize,
@@ -261,6 +273,7 @@ pub struct Vm {
     pub pending: bool,
     pub color_wheel_open: bool,
     pub picker_hue: f32,
+    pub curve_drag: Option<FanProfile>,
     pub curve_undo: Vec<FanProfile>,
     pub curve_redo: Vec<FanProfile>,
     pub ctrl_held: bool,
@@ -312,9 +325,12 @@ impl Vm {
             cpu_loads: BTreeMap::new(),
             cpu_avg_load: None,
             cpu_load_time: 0,
+            fan_history: Default::default(),
             battery_history: VecDeque::new(),
             selected: 0,
             channel: 0,
+            confirm_removal: None,
+            undo_removal: None,
             confirmation: None,
             events: VecDeque::new(),
             metric: 0,
@@ -322,6 +338,7 @@ impl Vm {
             pending: false,
             color_wheel_open: false,
             picker_hue: 168.0,
+            curve_drag: None,
             curve_undo: Vec::new(),
             curve_redo: Vec::new(),
             ctrl_held: false,
@@ -385,6 +402,54 @@ impl Vm {
         self.data.get(k).unwrap_or(&Value::Null)
     }
 
+    pub fn visible_builtins(&self) -> impl Iterator<Item = &Value> {
+        array(self.get("GetFanProfileNames")).iter().filter(|f| {
+            !self
+                .pref
+                .hidden_builtin_fan_profiles
+                .iter()
+                .any(|h| f["id"] == *h || f["name"] == *h)
+        })
+    }
+
+    pub fn fan_catalog(&self) -> impl Iterator<Item = &Value> {
+        self.visible_builtins()
+            .chain(array(self.get("GetCustomFanProfilesJSON")))
+    }
+
+    pub fn fan_base(&self) -> Option<&Value> {
+        self.fan_catalog()
+            .find(|f| f["name"] == self.new_fan_base || f["id"] == self.new_fan_base)
+            .or_else(|| self.visible_builtins().find(|f| f["id"] == "fan-balanced"))
+            .or_else(|| self.fan_catalog().next())
+    }
+
+    pub fn fan_entry(&self, key: &str) -> Option<&Value> {
+        if key.is_empty() {
+            return None;
+        }
+        array(self.get("GetCustomFanProfilesJSON"))
+            .iter()
+            .chain(array(self.get("GetFanProfileNames")))
+            .find(|f| f["id"] == key || f["name"] == key)
+    }
+
+    pub fn fan_label<'a>(&'a self, key: &'a str) -> &'a str {
+        self.fan_entry(key)
+            .and_then(|f| f["name"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key)
+    }
+
+    pub fn fan_same(&self, entry: &Value, key: &str) -> bool {
+        !key.is_empty()
+            && (entry["id"] == key
+                || entry["name"] == key
+                || self
+                    .fan_entry(key)
+                    .is_some_and(|e| !e["id"].is_null() && e["id"] == entry["id"]))
+    }
+
     pub fn is_utility_route(&self) -> bool {
         self.route == Route(7, 1) || self.route == Route(8, 0)
     }
@@ -397,6 +462,10 @@ impl Vm {
             self.previous_route = self.route;
         }
         if self.route != r {
+            self.curve_drag = None;
+            if !matches!(r, Route(2, 0 | 2)) {
+                self.fan_history = Default::default();
+            }
             self.controls
                 .insert((self.route.0, self.route.1), (self.selected, self.channel));
             (self.selected, self.channel) = self
@@ -411,12 +480,14 @@ impl Vm {
         self.recorder = false;
         self.highlight = false;
         self.confirmation = None;
+        self.confirm_removal = None;
         if r == Route(8, 0) {
             self.has_unread = false;
         }
     }
 
     pub fn edit(&mut self, key: &str, v: String) {
+        let revision = self.draft.revision;
         match key {
             "search" => self.search = Some(v),
             "profile-search" => self.profile_search = v,
@@ -434,6 +505,9 @@ impl Vm {
                 }
             }
         }
+        if self.draft.revision != revision {
+            crate::changes::reconcile(self);
+        }
     }
 
     pub fn poll(&self, visible: bool) -> Option<u64> {
@@ -446,6 +520,7 @@ impl Vm {
         match self.route {
             Route(0, 1) if self.paused => None,
             Route(0, 1) => Some(self.pref.interval_ms(true)),
+            Route(2, 0 | 2) => Some(1000),
             Route(0, _) | Route(3, 2) => Some(2000),
             _ => Some(5000),
         }
@@ -551,6 +626,7 @@ impl Vm {
         };
         if !u.connected {
             self.data.clear();
+            self.fan_history = Default::default();
             self.cpu_loads.clear();
             self.cpu_avg_load = None;
             self.cpu_load_time = 0;
@@ -607,8 +683,11 @@ impl Vm {
         if let Some(res) = u.result {
             match res {
                 Ok(n) => {
-                    self.message = Some(M::Done);
-                    if self.draft.revision == u.version {
+                    self.message = (n != "GetFanProfile").then_some(M::Done);
+                    if u.restored {
+                        self.undo_removal = None;
+                    }
+                    if !u.restored && self.draft.revision == u.version {
                         let hub = match n.as_str() {
                             "SaveCustomProfile" | "UpdateCustomProfile" => 1,
                             "SaveCustomFanProfile" | "ApplyFanProfiles" => 2,
@@ -616,6 +695,9 @@ impl Vm {
                             "SetKeyboardBacklightStatesJSON" | "SetLightbarSettingsJSON" => 4,
                             _ => 0,
                         };
+                        if hub == 2 {
+                            self.draft.original_fans = self.draft.fans.clone();
+                        }
                         if let Some(profile) = u.saved_profile.take() {
                             self.draft.load_profile(profile);
                         }
@@ -633,12 +715,46 @@ impl Vm {
                         {
                             self.draft.dirty.remove(&hub);
                         }
+                        if n == "DeleteCustomFanProfile" && !self.draft.dirty.contains(&2) {
+                            if let Some(rows) = u
+                                .data
+                                .get("GetCustomFanProfilesJSON")
+                                .and_then(Value::as_array)
+                            {
+                                if self.draft.fans.as_ref().is_some_and(|f| {
+                                    array(self.get("GetCustomFanProfilesJSON"))
+                                        .iter()
+                                        .any(|old| old["id"] == f.id)
+                                        && rows.iter().all(|row| row["id"] != f.id)
+                                }) {
+                                    self.draft.fans = None;
+                                }
+                            }
+                        }
                         if n == "GetFanProfile" {
-                            self.draft.fans = u
+                            let mut loaded = u
                                 .data
                                 .get("GetFanProfile")
-                                .and_then(|v| serde_json::from_value(v.clone()).ok());
+                                .and_then(|v| serde_json::from_value::<FanProfile>(v.clone()).ok());
+                            if let Some(f) = &mut loaded {
+                                if let Some(entry) =
+                                    self.fan_entry(&f.id).or_else(|| self.fan_entry(&f.name))
+                                {
+                                    if let Some(id) = entry["id"].as_str().filter(|s| !s.is_empty())
+                                    {
+                                        f.id = id.into();
+                                    }
+                                    if let Some(name) =
+                                        entry["name"].as_str().filter(|s| !s.is_empty())
+                                    {
+                                        f.name = name.into();
+                                    }
+                                }
+                            }
+                            self.draft.fans = loaded;
+                            self.draft.original_fans = self.draft.fans.clone();
                             self.selected = 0;
+                            self.curve_drag = None;
                             self.curve_undo.clear();
                             self.curve_redo.clear();
                         }
@@ -659,6 +775,11 @@ impl Vm {
             }
             self.events.truncate(50);
         }
+        let cooling_sample = u.connected
+            && matches!(self.route, Route(2, 0 | 2))
+            && ["GetFanDataCPU", "GetFanDataGPU1", "GetWaterCoolerFanSpeed"]
+                .iter()
+                .all(|k| u.data.contains_key(k) || u.failed.contains(k));
         for n in u.failed {
             self.data.remove(n);
             if self.failure.is_empty() {
@@ -674,6 +795,13 @@ impl Vm {
             }
         }
         self.data.append(&mut u.data);
+        if let Some(item) = u.removed {
+            self.after_removal(item);
+        }
+        if cooling_sample {
+            self.record_fans();
+            chart_changed = true;
+        }
         if self.draft.profile.is_none() && !self.draft.dirty.contains(&1) {
             self.restore(1)
         }
@@ -684,6 +812,14 @@ impl Vm {
             self.restore(3)
         }
         chart_changed
+    }
+
+    pub fn clear_lighting(&mut self) {
+        self.draft.zones.clear();
+        self.draft
+            .fields
+            .retain(|k, _| !k.starts_with("rgb") && !k.starts_with("level"));
+        self.draft.dirty.remove(&4);
     }
 
     pub fn restore(&mut self, hub: usize) {
@@ -699,12 +835,22 @@ impl Vm {
                     serde_json::from_value::<UccProfile>(self.get("GetActiveProfileJSON").clone())
                 {
                     let mut f = FanProfile::new("draft", p.fan.fan_profile);
+                    if let Some(entry) = self.fan_entry(&f.name) {
+                        if let Some(id) = entry["id"].as_str().filter(|s| !s.is_empty()) {
+                            f.id = id.into();
+                        }
+                        if let Some(name) = entry["name"].as_str().filter(|s| !s.is_empty()) {
+                            f.name = name.into();
+                        }
+                    }
                     f.table_cpu = p.fan.table_cpu;
                     f.table_gpu = p.fan.table_gpu;
                     f.table_pump = p.fan.table_pump;
                     f.table_water_cooler_fan = p.fan.table_water_cooler_fan;
+                    self.draft.original_fans = Some(f.clone());
                     self.draft.fans = Some(f);
                     self.selected = 0;
+                    self.curve_drag = None;
                     self.curve_undo.clear();
                     self.curve_redo.clear();
                 }
@@ -761,17 +907,58 @@ impl Vm {
             .filter(|v| *v >= 0)
     }
 
+    pub fn fan_duty(&self, channel: usize) -> Option<i32> {
+        match channel {
+            0 => self.fan_sample("GetFanDataCPU", "speed"),
+            1 if !sleeping(&self.data) => self.fan_sample("GetFanDataGPU1", "speed"),
+            2 if self.get("GetWaterCoolerConnected") == true => self
+                .get("GetWaterCoolerFanSpeed")
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok()),
+            _ => None,
+        }
+        .filter(|n| (0..=100).contains(n))
+    }
+
+    // Pair readings from one poll. Monitor streams can have different timestamps.
+    pub fn record_fans(&mut self) {
+        for channel in 0..3 {
+            let pair = self
+                .channel_temperature(channel)
+                .zip(self.fan_duty(channel));
+            let history = &mut self.fan_history[channel];
+            if let Some((temp, duty)) = pair {
+                let duty = duty as f32;
+                let smooth = history
+                    .back()
+                    .map_or(duty, |(_, old)| old + FAN_ALPHA * (duty - old));
+                if history.len() == 16 {
+                    history.pop_front();
+                }
+                history.push_back((temp, smooth));
+            } else {
+                history.clear();
+            }
+        }
+    }
+
     pub fn curve_temperature(&self) -> Option<i32> {
+        self.channel_temperature(self.channel)
+    }
+
+    fn channel_temperature(&self, channel: usize) -> Option<i32> {
         let read = |key| {
             self.fan_sample(key, "temp")
                 .filter(|t| (1..=150).contains(t))
         };
         let cpu = read("GetFanDataCPU");
-        let gpu = read("GetFanDataGPU1");
-        match self.channel {
+        let gpu = read("GetFanDataGPU1").filter(|_| !sleeping(&self.data));
+        match channel {
             0 => cpu,
             1 => gpu,
-            _ => cpu.max(gpu).max(read("GetFanDataGPU2")),
+            _ => cpu
+                .max(gpu)
+                .max(read("GetFanDataGPU2").filter(|_| !sleeping(&self.data))),
         }
     }
 
@@ -790,10 +977,10 @@ impl Vm {
             if self.channel != 3 {
                 return;
             }
-            let Some(fan) = self.draft.fans.as_mut() else {
+            let Some(mut fan) = self.draft.fans.clone() else {
                 return;
             };
-            let mut curve = fan.table_pump.clone();
+            let curve = &mut fan.table_pump;
             let min = idx
                 .checked_sub(1)
                 .map_or(20, |i| curve[i].temp.saturating_add(1).max(20));
@@ -805,19 +992,8 @@ impl Vm {
             }
             let temp = (20. + 80. * x.clamp(0., 1.)).round() as i32;
             curve[idx].temp = temp.clamp(min, max);
-            if curve != fan.table_pump && ucc_core::PumpPoint::validate_slice(&curve).is_ok() {
-                let prev = fan.clone();
-                if self.curve_undo.last() != Some(&prev) {
-                    self.curve_undo.push(prev);
-                    if self.curve_undo.len() > 40 {
-                        self.curve_undo.remove(0);
-                    }
-                }
-                self.curve_redo.clear();
-                if let Some(f) = self.draft.fans.as_mut() {
-                    f.table_pump = curve;
-                }
-                self.draft.mark(2);
+            if ucc_core::PumpPoint::validate_slice(curve).is_ok() {
+                self.commit_curve(fan);
             }
         } else {
             let level = if self.channel == 3 {
@@ -899,20 +1075,30 @@ impl Vm {
         }
     }
 
-    pub fn push_curve_undo(&mut self) {
-        let Some(prev) = self.draft.fans.clone() else {
+    fn commit_curve(&mut self, next: FanProfile) {
+        if self.draft.fans.as_ref() == Some(&next) {
+            return;
+        }
+        let Some(prev) = self.draft.fans.replace(next) else {
             return;
         };
-        if self.curve_undo.last() != Some(&prev) {
-            self.curve_undo.push(prev);
+        // One undo entry per gesture, even when the pointer sends hundreds of moves.
+        let origin = self.curve_drag.as_ref().unwrap_or(&prev);
+        if self.curve_undo.last() != Some(origin) {
+            self.curve_undo.push(origin.clone());
             if self.curve_undo.len() > 40 {
                 self.curve_undo.remove(0);
             }
         }
+        if self.curve_drag.is_some() && self.draft.fans == self.curve_drag {
+            self.curve_undo.pop();
+        }
         self.curve_redo.clear();
+        self.draft.mark(2);
     }
 
     pub fn undo_curve(&mut self) -> bool {
+        self.curve_drag = None;
         let Some(prev) = self.curve_undo.pop() else {
             return false;
         };
@@ -924,6 +1110,7 @@ impl Vm {
     }
 
     pub fn redo_curve(&mut self) -> bool {
+        self.curve_drag = None;
         let Some(next_f) = self.curve_redo.pop() else {
             return false;
         };
@@ -935,21 +1122,26 @@ impl Vm {
     }
 
     pub fn set_point(&mut self, idx: usize, speed: u8) {
-        self.push_curve_undo();
-        let Some(f) = &mut self.draft.fans else {
+        let Some(mut f) = self
+            .curve_drag
+            .as_ref()
+            .or(self.draft.fans.as_ref())
+            .cloned()
+        else {
             return;
         };
         if self.channel == 3 {
             let Some(p) = f.table_pump.get_mut(idx) else {
                 return;
             };
-            p.speed = speed.min(3);
+            let speed = speed.min(3);
+            p.speed = speed;
             for (i, p) in f.table_pump.iter_mut().enumerate() {
                 p.speed = if i < idx {
                     p.speed.min(speed)
                 } else {
-                    p.speed.max(speed.min(3))
-                }
+                    p.speed.max(speed)
+                };
             }
         } else {
             let table = match self.channel {
@@ -957,20 +1149,27 @@ impl Vm {
                 1 => &mut f.table_gpu,
                 _ => &mut f.table_water_cooler_fan,
             };
-            if idx >= table.len() {
+            let Some(point) = table.get(idx) else { return };
+            // Apply the selected knot's safety limit BEFORE enforcing monotonicity.
+            let water = self.channel == 2;
+            let speed = fan_floor(point.temp, speed, water);
+            if point.speed == speed {
+                self.commit_curve(f);
                 return;
             }
             for (i, p) in table.iter_mut().enumerate() {
                 let target = match i.cmp(&idx) {
                     std::cmp::Ordering::Less => p.speed.min(speed),
-                    _ => p.speed.max(speed),
+                    std::cmp::Ordering::Equal => speed,
+                    std::cmp::Ordering::Greater => p.speed.max(speed),
                 };
-                let target = if i == idx { speed } else { target };
-                p.speed = fan_floor(p.temp, target, self.channel == 2);
+                if p.speed != target {
+                    p.speed = fan_floor(p.temp, target, water);
+                }
             }
         }
         self.selected = idx;
-        self.draft.mark(2);
+        self.commit_curve(f);
     }
 
     pub fn cooling_call(&self, save: bool) -> Option<Call> {

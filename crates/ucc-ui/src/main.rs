@@ -2,11 +2,14 @@
 #![forbid(unsafe_code)]
 mod about_docs;
 mod actions;
+mod changes;
 mod color_wheel;
 mod device_policy;
+mod forecast;
 mod ipc;
 mod keyboard;
 mod model;
+mod removal;
 mod settings;
 mod style;
 mod threads;
@@ -15,11 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 mod desktop;
 #[cfg(any(test, feature = "render-png"))]
 mod render;
-const FRAME_MS: u64 = 80;
-fn advance(ui: &ucc_ui::Shell) {
-    ui.set_phase((ui.get_phase() + 2) % threads::PERIOD as i32);
-}
-
+const FRAME_MS: u64 = 33;
 fn advance_icons(ui: &ucc_ui::Shell) {
     ui.set_anim_tick((ui.get_anim_tick() + 1) % 3600);
 }

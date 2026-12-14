@@ -72,42 +72,82 @@ fn color(val: &Value) -> [u8; 3] {
         .unwrap_or([30, 60, 78])
 }
 
+fn hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+pub fn baseline(v: &Vm, tab: usize, mode: usize) -> (String, String) {
+    if tab == 0 {
+        let rows = states(v);
+        let mut selected = v.draft.zones.iter().filter_map(|&i| rows.get(i));
+        let Some(first) = selected.next() else {
+            return Default::default();
+        };
+        let mut rgb = hex(color(first));
+        let mut level = first["brightness"]
+            .as_u64()
+            .map(|x| x.to_string())
+            .unwrap_or_default();
+        let mixed = v.t(ucc_i18n::Message::MixedValues);
+        for row in selected {
+            if color(row) != color(first) {
+                rgb = mixed.into();
+            }
+            if row["brightness"] != first["brightness"] {
+                level = mixed.into();
+            }
+        }
+        return (rgb, level);
+    }
+    let lights = v.get("GetLightbarSettingsJSON");
+    let (data, ck, bk) = if tab == 1 {
+        (
+            &lights["power_settings"][MODES[mode.min(2)]],
+            "color_mode",
+            "brightness_val",
+        )
+    } else {
+        (&lights["lid_logo"], "color", "brightness")
+    };
+    (
+        serde_json::from_value(data[ck].clone())
+            .map(hex)
+            .unwrap_or_default(),
+        data[bk].as_u64().map(|x| x.to_string()).unwrap_or_default(),
+    )
+}
+
 pub fn current(v: &Vm) -> (String, String) {
     let k = suffix(v);
-    let lights = v.get("GetLightbarSettingsJSON");
-    let (rgb, b) = match v.route.1 {
-        0 => {
-            let zone = v.draft.zones.first().copied().unwrap_or_default();
-            let s = states(v).get(zone).unwrap_or(&Value::Null);
-            (color(s), s["brightness"].as_u64())
-        }
-        i => {
-            let (data, ck, bk) = if i == 1 {
-                (
-                    &lights["power_settings"][MODES[v.selected.min(2)]],
-                    "color_mode",
-                    "brightness_val",
-                )
+    let (rgb, b) = if v.route.1 == 0 {
+        let zone = v.draft.zones.first().copied().unwrap_or_default();
+        let first = states(v).get(zone).unwrap_or(&Value::Null);
+        (
+            hex(color(first)),
+            first["brightness"].as_u64().unwrap_or(100).to_string(),
+        )
+    } else {
+        let (rgb, b) = baseline(v, v.route.1, v.selected);
+        (
+            if rgb.is_empty() {
+                "#4AC9B4".into()
             } else {
-                (&lights["lid_logo"], "color", "brightness")
-            };
-            (
-                serde_json::from_value(data[ck].clone()).unwrap_or([74, 201, 180]),
-                data[bk].as_u64(),
-            )
-        }
+                rgb
+            },
+            if b.is_empty() { "100".into() } else { b },
+        )
     };
     (
         v.draft
             .fields
             .get(&format!("rgb{k}"))
             .cloned()
-            .unwrap_or_else(|| format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])),
+            .unwrap_or(rgb),
         v.draft
             .fields
             .get(&format!("level{k}"))
             .cloned()
-            .unwrap_or_else(|| b.unwrap_or(100).to_string()),
+            .unwrap_or(b),
     )
 }
 
@@ -141,7 +181,19 @@ pub fn write(v: &Vm) -> Option<Call> {
             }
         }
         for idx in &v.draft.zones {
-            *rows.get_mut(*idx)? = json!(KeyboardBacklightState::new(level, r, g, blue));
+            let row = rows.get_mut(*idx)?;
+            let [red, green, blue] = if v.draft.fields.contains_key("rgb0-0") {
+                [r, g, blue]
+            } else {
+                let saved: KeyboardBacklightState = serde_json::from_value(row.clone()).ok()?;
+                [saved.red, saved.green, saved.blue]
+            };
+            let brightness = if v.draft.fields.contains_key("level0-0") {
+                level
+            } else {
+                u8::try_from(row["brightness"].as_u64()?).ok()?
+            };
+            *row = json!(KeyboardBacklightState::new(brightness, red, green, blue));
         }
         return Some(Call::Text(
             "SetKeyboardBacklightStatesJSON",
