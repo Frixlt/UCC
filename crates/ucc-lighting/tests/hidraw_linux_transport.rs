@@ -2759,10 +2759,9 @@ fn rc028_048d_7001_zero_brightness_staging_and_external_ec_off() {
         );
     }
 
-    // 3. RC-030: write_lid_logo(true) on 048D:7001 must not promote hardware lightbar_7001_powered
-    //    into logical lightbar_7001_zone2_active when Zone 2 is dark (staged at br=0).
-    //    After turning the lid logo off and failing a subsequent write_lid_logo(true), EC rail
-    //    must roll back to false (would stay leaked ON if lightbar_7001_zone2_active were true).
+    // 3. 048D:7001 dark-Zone-2 lid-logo on/off cycle + failing write_lid_logo(true) must roll back
+    //    the EC rail to false (direct RC-030 lightbar_7001_zone2_active invariant is verified in
+    //    hid_transport::tests::rc030_048d_7001_lid_logo_on_does_not_promote_dark_zone2_active).
     {
         let inner = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
             vendor_id: ITE_VENDOR_ID,

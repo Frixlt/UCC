@@ -2849,4 +2849,33 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .contains(&ITE_7001_STOP_FX_DELAY));
     }
+
+    #[test]
+    fn rc030_048d_7001_lid_logo_on_does_not_promote_dark_zone2_active() {
+        let dev = HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+            path: "/dev/hidraw7001_rc030_unit".to_string(),
+        };
+        let hid = Arc::new(MockHidTransport::new(vec![dev]));
+        let transport = UniwillHidTransport::new(hid)
+            .with_ec_lightbar_power_hook(Arc::new(|_| Ok(())))
+            .with_ec_lid_logo_hook(Arc::new(|_, _, _| Ok(())));
+
+        transport.write_lightbar_brightness(0).expect("br 0");
+        transport
+            .write_lightbar_color(RgbColor::new(255, 0, 0))
+            .expect("stage Zone 2 color while br=0");
+        transport
+            .write_lid_logo(true, RgbColor::WHITE, 200)
+            .expect("lid logo on");
+
+        let state = transport.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(state.lid_logo_active);
+        assert!(state.lightbar_7001_powered);
+        assert!(
+            !state.lightbar_7001_zone2_active,
+            "RC-030: write_lid_logo(true) must not promote hardware lightbar_7001_powered into logical lightbar_7001_zone2_active when Zone 2 is staged dark at br=0"
+        );
+    }
 }

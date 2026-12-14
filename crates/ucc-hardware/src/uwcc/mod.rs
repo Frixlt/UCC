@@ -1047,7 +1047,8 @@ impl UwccBackend {
             .ec_read(uwcc_ec_reg::ADAPTER_VOLTAGE_DECI_V)?;
         let raw_07cc = self.transport.ec_read(uwcc_ec_reg::PD_PORT_STATUS)?;
         let eff_07cc = if raw_07cc == u8::MAX { 0 } else { raw_07cc };
-        let dc_connected = if (eff_07cc & 0x0F) != 0 {
+        let port_known_mask = uwcc_ec_reg::PD_DC_CONNECTED_BIT | uwcc_ec_reg::PD_TYPEC_ACTIVE_MASK;
+        let dc_connected = if (eff_07cc & port_known_mask) != 0 {
             (eff_07cc & uwcc_ec_reg::PD_DC_CONNECTED_BIT) != 0
         } else {
             let raw_0490 = self.transport.ec_read(uwcc_ec_reg::POWER_SOURCE_STATUS)?;
@@ -1080,16 +1081,40 @@ impl UwccBackend {
     }
 
     /// Resets RamFan 1.5 EC RAM (`0x0F00..=0x0F5F`) to a factory ROM profile (`1..=7`) under
-    /// dead-man lease gating and the canonical `manual_fan_targets -> ramfan.state -> ec_rmw_lock`
-    /// lock hierarchy.
+    /// fail-closed `fan_control` + `ramfan_supported` capability gates, dead-man lease gating,
+    /// and the canonical `manual_fan_targets -> ramfan.state -> ec_rmw_lock` lock hierarchy.
     pub fn reset_ramfan_to_rom_table(&self, profile_id: u8) -> Result<(), PlatformError> {
         self.require_ec()?;
-        self.ensure_deadman_claimed()?;
-        let _targets = self
+        if !self.capabilities.device.fan_control {
+            return Err(PlatformError::Unsupported(
+                "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed)",
+            ));
+        }
+        if !self.ramfan_supported {
+            return Err(PlatformError::Unsupported(
+                "RamFan 1.5 curves unsupported on this EC",
+            ));
+        }
+        if !(1..=7).contains(&profile_id) {
+            return Err(PlatformError::InvalidArgument(
+                "RamFan 1.5 ROM profile ID must be 1..=7",
+            ));
+        }
+        let mut targets = self
             .manual_fan_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.ramfan.reset_to_rom_table_controller(profile_id)
+        let deadman_gen = self.ensure_deadman_claimed()?;
+        let res = self.ramfan.reset_to_rom_table_controller(profile_id);
+        if let Err(ref err) = res {
+            if Self::is_deadman_lease_lost(err) {
+                self.invalidate_deadman_lease_if_gen(deadman_gen);
+            }
+        }
+        if !self.ramfan.is_custom_active() {
+            *targets = [None, None];
+        }
+        res
     }
 
     /// Enables or disables EC keystroke forwarding (`0x0741 BIT(3)`, `ITE_KBD_EFFECT_REACTIVE`)
@@ -1657,7 +1682,9 @@ pub fn decode_adapter_voltage_mv(raw_0448: u8) -> Option<u32> {
 pub fn decode_bios_project_id(raw_074d: u8, raw_074c: u8, raw_07ca: u8) -> u8 {
     let raw = if raw_074d > 0 && raw_074d != u8::MAX {
         raw_074d
-    } else if (raw_07ca & 1) != 0 {
+    } else if raw_074c == u8::MAX {
+        return 0;
+    } else if raw_07ca != u8::MAX && (raw_07ca & 1) != 0 {
         raw_074c & 0x3F
     } else {
         raw_074c & 0x0F
@@ -4268,5 +4295,83 @@ mod tests {
         assert!(info_pd.usb_pd_connected);
         assert_eq!(info_pd.usb_pd_watts, Some(100));
         assert!(!info_pd.epr_active);
+
+        // RC-037: Upper-nibble USB-C PD bits (0x10/0x20/0x30) must NOT fall back to 0x0490
+        // and falsely report DC barrel connected; 0xFF fallback on 0x074C must return 0.
+        assert_eq!(decode_bios_project_id(0x00, u8::MAX, 0x00), 0);
+        assert_eq!(decode_bios_project_id(u8::MAX, u8::MAX, 0x01), 0);
+        assert_eq!(decode_bios_project_id(0x00, 0x12, u8::MAX), 3);
+        transport.set_reg(uwcc_ec_reg::POWER_SOURCE_STATUS, 0x01);
+        transport.set_reg(uwcc_ec_reg::ADAPTER_STATUS_TYPE, 0x20);
+        transport.set_reg(uwcc_ec_reg::PD_PORT_STATUS, 0x10);
+        let info_upper_pd = backend
+            .read_power_adapter_info()
+            .expect("read upper-nibble pd info");
+        assert!(info_upper_pd.usb_pd_connected);
+        assert!(!info_upper_pd.dc_connected);
+        assert_eq!(info_upper_pd.dc_watts, None);
+    }
+
+    #[test]
+    fn rc036_reset_ramfan_to_rom_table_enforces_gates_and_clears_manual_targets() {
+        // 1. Fail-closed when dead-man switch (fan_control) is unavailable.
+        let t_no_dm = Arc::new(MockUwccTransport::new());
+        let mut no_dm_info = t_no_dm.get_info().expect("mock info");
+        no_dm_info.flags = uapi::UWCC_FLAG_HAS_EC | uapi::UWCC_FLAG_HAS_WMI_EVENTS;
+        t_no_dm.set_info(no_dm_info);
+        t_no_dm.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        let b_no_dm = UwccBackend::new(Arc::clone(&t_no_dm) as _, None, None);
+        assert!(matches!(
+            b_no_dm.reset_ramfan_to_rom_table(2),
+            Err(PlatformError::Unsupported(_))
+        ));
+
+        // 2. Fail-closed when EC does not advertise RamFan 1.5 (0x078E BIT(6) == 0).
+        let t_no_rf = Arc::new(MockUwccTransport::new());
+        t_no_rf.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, 0x00);
+        let b_no_rf = UwccBackend::new(Arc::clone(&t_no_rf) as _, None, None);
+        assert!(matches!(
+            b_no_rf.reset_ramfan_to_rom_table(2),
+            Err(PlatformError::Unsupported(_))
+        ));
+
+        // 3. Invalid profile_id must reject BEFORE claiming dead-man lease; valid reset clears
+        //    cached manual_fan_targets.
+        let t_ok = Arc::new(MockUwccTransport::new());
+        t_ok.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        let b_ok = UwccBackend::new(Arc::clone(&t_ok) as _, None, None);
+        assert!(matches!(
+            b_ok.reset_ramfan_to_rom_table(0),
+            Err(PlatformError::InvalidArgument(_))
+        ));
+        assert!(
+            !b_ok
+                .deadman_lease
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claimed,
+            "invalid profile_id must not spuriously claim dead-man lease"
+        );
+        *b_ok
+            .manual_fan_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = [Some(60), Some(70)];
+        // MockUwccTransport keeps written bytes unless overwritten, so inject a quick ack hook
+        // by verifying disarm + target clearing even on timeout (Unavailable).
+        let _ = b_ok.reset_ramfan_to_rom_table(2);
+        assert_eq!(
+            *b_ok
+                .manual_fan_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            [None, None],
+            "reset_ramfan_to_rom_table must clear stale manual_fan_targets after disarming 0x07C6"
+        );
     }
 }

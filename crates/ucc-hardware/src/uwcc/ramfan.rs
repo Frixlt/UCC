@@ -635,11 +635,13 @@ impl RamFanController {
     }
 
     /// Triggers the 3-byte EC ROM-table reload handshake (`[0x0F5D..=0x0F5F] = [0xFD, 0xC9, profile_id]`)
-    /// and waits up to ~500 ms until EC firmware overwrites BOTH handshake magic bytes
-    /// (`EC[0x0F5D] != 0xFD && EC[0x0F5E] != 0xC9`) after copying the factory 96-byte table.
+    /// and waits up to ~500 ms until EC firmware overwrites BOTH handshake magic bytes with valid
+    /// non-`0xFF` values (`EC[0x0F5D] != 0xFD && EC[0x0F5E] != 0xC9 && != 0xFF`) after copying
+    /// the factory 96-byte table.
     ///
-    /// Restores the prior `0x0F5D..=0x0F5F` bytes (best-effort) on partial write error or timeout
-    /// so out-of-range magic values (`0xFD`, `0xC9`) are never left stranded in EC RAM.
+    /// Restores the prior `0x0F5D..=0x0F5F` bytes (best-effort) on partial write error, poll
+    /// read error, or timeout so out-of-range magic values (`0xFD`, `0xC9`) are never stranded in
+    /// EC RAM.
     pub fn reset_to_rom_table(
         transport: &dyn UwccTransport,
         profile_id: u8,
@@ -687,9 +689,25 @@ impl RamFanController {
         // Fast-poll 5 x 1ms for instant/mock EC ack, then 50 x 10ms (~505ms total) for IT5571
         // firmware thermal ticks (100-500ms).
         for attempt in 0..55u8 {
-            let m0 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC0)?;
-            let m1 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC1)?;
-            if m0 != RAMFAN_HANDSHAKE_MAGIC0 && m1 != RAMFAN_HANDSHAKE_MAGIC1 {
+            let m0 = match transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC0) {
+                Ok(v) => v,
+                Err(err) => {
+                    restore_prev(true, true, true);
+                    return Err(err);
+                }
+            };
+            let m1 = match transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC1) {
+                Ok(v) => v,
+                Err(err) => {
+                    restore_prev(true, true, true);
+                    return Err(err);
+                }
+            };
+            if m0 != RAMFAN_HANDSHAKE_MAGIC0
+                && m1 != RAMFAN_HANDSHAKE_MAGIC1
+                && m0 != u8::MAX
+                && m1 != u8::MAX
+            {
                 return Ok(());
             }
             if attempt < 5 {
@@ -941,5 +959,95 @@ mod tests {
             transport.inner.get_reg(reg::AP_OEM_6).unwrap_or(0) & flags::ENABLE_UNIVERSAL_FAN_CTRL,
             0
         );
+    }
+
+    #[test]
+    fn rc036_reset_to_rom_table_rolls_back_on_poll_read_error_and_rejects_0xff() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+        struct FaultyPollTransport {
+            inner: MockUwccTransport,
+            fail_poll_read: AtomicBool,
+            m0_reads: AtomicU8,
+        }
+
+        impl UwccTransport for FaultyPollTransport {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn get_info(&self) -> Result<crate::uwcc::uapi::UwccInfo, PlatformError> {
+                self.inner.get_info()
+            }
+            fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+                if addr == RAMFAN_HANDSHAKE_ADDR_MAGIC0 {
+                    let n = self.m0_reads.fetch_add(1, Ordering::AcqRel);
+                    if n >= 1 && self.fail_poll_read.load(Ordering::Acquire) {
+                        return Err(PlatformError::Io {
+                            context: "transient EC poll read failure",
+                            source: std::io::Error::other("simulated poll read error"),
+                        });
+                    }
+                    // On poll 1 return 0xFF bus-fault sentinel; on poll 2 return valid EC duty.
+                    if n == 1 {
+                        return Ok(u8::MAX);
+                    }
+                    if n >= 2 {
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0, 70);
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 80);
+                    }
+                }
+                self.inner.ec_read(addr)
+            }
+            fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+                self.inner.ec_write(addr, val)
+            }
+            fn smrw(
+                &self,
+                req: crate::uwcc::uapi::UwccSmrw,
+            ) -> Result<crate::uwcc::uapi::UwccSmrw, PlatformError> {
+                self.inner.smrw(req)
+            }
+            fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+                self.inner.pwup(enable, level)
+            }
+            fn poll_event(&self) -> Result<Option<crate::uwcc::uapi::UwccWmiEvent>, PlatformError> {
+                self.inner.poll_event()
+            }
+        }
+
+        // 1. Poll read error must restore prior 0x0F5D..=0x0F5F bytes instead of stranding magic.
+        let t_err = FaultyPollTransport {
+            inner: MockUwccTransport::new(),
+            fail_poll_read: AtomicBool::new(true),
+            m0_reads: AtomicU8::new(0),
+        };
+        t_err.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0, 41);
+        t_err.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 42);
+        t_err.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE, 43);
+        let err = RamFanController::reset_to_rom_table(&t_err, 2)
+            .expect_err("poll ec_read error must fail");
+        assert!(matches!(err, PlatformError::Io { .. }));
+        assert_eq!(t_err.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0), Some(41));
+        assert_eq!(t_err.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1), Some(42));
+        assert_eq!(t_err.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE), Some(43));
+
+        // 2. 0xFF bus-fault sentinel on attempt 0 must NOT be accepted as ROM reload completion.
+        let t_ff = FaultyPollTransport {
+            inner: MockUwccTransport::new(),
+            fail_poll_read: AtomicBool::new(false),
+            m0_reads: AtomicU8::new(0),
+        };
+        t_ff.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0, 10);
+        t_ff.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 20);
+        t_ff.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE, 30);
+        RamFanController::reset_to_rom_table(&t_ff, 3)
+            .expect("must wait past 0xFF sentinel until valid duty values appear");
+        assert!(
+            t_ff.m0_reads.load(Ordering::Acquire) >= 3,
+            "must not accept 0xFF on first poll read (reads={})",
+            t_ff.m0_reads.load(Ordering::Acquire)
+        );
+        assert_eq!(t_ff.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0), Some(70));
+        assert_eq!(t_ff.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1), Some(80));
     }
 }
