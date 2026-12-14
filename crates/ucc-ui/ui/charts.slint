@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { ChartBounds, ChartSample, Choice, TimeSeriesItem, ChartCardData, CurveKnot, TipRow, Style } from "theme.slint";
-import { ActionButton, Card, SegmentedControl } from "widgets.slint";
+import { ActionButton, Card, CurvePromptAnchor, SegmentedControl } from "widgets.slint";
 
 export component Sparkline inherits Rectangle {
     in property <string> fill-path;
@@ -388,35 +388,30 @@ export component CurveEditorCard inherits Card {
 
     dense: true;
 
-    key-scope := FocusScope {
-        key-pressed(event) => {
-            if event.modifiers.control && (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
-                root.action(event.modifiers.shift ? "curve-redo" : "curve-undo");
-                return accept;
-            }
-            if event.modifiers.control && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н") {
-                root.action("curve-redo");
-                return accept;
-            }
-            if event.text == Key.LeftArrow {
-                root.action("point:prev");
-                return accept;
-            }
-            if event.text == Key.RightArrow {
-                root.action("point:next");
-                return accept;
-            }
-            if event.text == Key.UpArrow && !root.readonly && !root.pump-mode {
-                root.action("point:inc");
-                return accept;
-            }
-            if event.text == Key.DownArrow && !root.readonly && !root.pump-mode {
-                root.action("point:dec");
-                return accept;
-            }
-            reject
+    private property <float> pending-norm-x: root.pending-kind == 1
+        ? root.pending-x
+        : (root.pending-kind == 2 && root.pending-idx >= 0 && root.pending-idx < root.knots.length)
+            ? root.knots[root.pending-idx].x : 0;
+    private property <float> pending-norm-y: root.pending-kind == 1
+        ? root.pending-y
+        : (root.pending-kind == 2 && root.pending-idx >= 0 && root.pending-idx < root.knots.length)
+            ? root.knots[root.pending-idx].y : 0;
+    private property <length> pending-anchor-x: plot-box.absolute-position.x
+        + clamp(root.pending-norm-x * plot-box.width, 11.5px, max(11.5px, plot-box.width - 11.5px));
+    private property <length> pending-anchor-y: plot-box.absolute-position.y
+        + clamp(root.pending-norm-y * plot-box.height, 11.5px, max(11.5px, plot-box.height - 11.5px));
+    function sync-prompt-anchor() {
+        if root.pending-kind != 0 {
+            CurvePromptAnchor.x = root.pending-anchor-x;
+            CurvePromptAnchor.y = root.pending-anchor-y;
+            CurvePromptAnchor.live = true;
+        } else {
+            CurvePromptAnchor.live = false;
         }
     }
+    changed pending-kind => { root.sync-prompt-anchor(); }
+    changed pending-anchor-x => { root.sync-prompt-anchor(); }
+    changed pending-anchor-y => { root.sync-prompt-anchor(); }
 
     VerticalLayout {
         padding: 16px;
@@ -661,6 +656,39 @@ export component CurveEditorCard inherits Card {
                         vertical-alignment: center;
                     }
                 }
+                key-scope := FocusScope {
+                    x: clamp(drag.mouse-x, 0px, max(0px, parent.width - 1px));
+                    y: clamp(drag.mouse-y, 0px, max(0px, parent.height - 1px));
+                    width: 1px;
+                    height: 1px;
+                    key-pressed(event) => {
+                        if event.modifiers.control && (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
+                            root.action(event.modifiers.shift ? "curve-redo" : "curve-undo");
+                            return accept;
+                        }
+                        if event.modifiers.control && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н") {
+                            root.action("curve-redo");
+                            return accept;
+                        }
+                        if event.text == Key.LeftArrow {
+                            root.action("point:prev");
+                            return accept;
+                        }
+                        if event.text == Key.RightArrow {
+                            root.action("point:next");
+                            return accept;
+                        }
+                        if event.text == Key.UpArrow && !root.readonly && !root.pump-mode {
+                            root.action("point:inc");
+                            return accept;
+                        }
+                        if event.text == Key.DownArrow && !root.readonly && !root.pump-mode {
+                            root.action("point:dec");
+                            return accept;
+                        }
+                        reject
+                    }
+                }
                 drag := TouchArea {
                     property <float> frac: clamp(self.mouse-x / max(1px, self.width), 0, 1);
                     property <int> hit: Style.curve-hit(root.knots, root.pump-mode, self.frac,
@@ -675,9 +703,9 @@ export component CurveEditorCard inherits Card {
                     mouse-cursor: self.target > 0 ? ns-resize : self.target < 0 ? ew-resize : (!self.pressed && self.line-hit) ? pointer : crosshair;
                     pointer-event(e) => {
                         if e.kind == PointerEventKind.down && e.button == PointerEventButton.left && !root.readonly {
-                            key-scope.focus();
                             self.grabbed = self.hit;
                             if self.grabbed != 0 {
+                                key-scope.focus();
                                 root.action("curve-begin");
                                 // Selecting a knot must not change its value.
                                 root.plot(abs(self.grabbed) - 1, self.grabbed < 0,
@@ -689,6 +717,8 @@ export component CurveEditorCard inherits Card {
                                     + (plot-box.absolute-position.y / 1px) + ":"
                                     + (plot-box.width / 1px) + ":"
                                     + (plot-box.height / 1px));
+                            } else {
+                                key-scope.focus();
                             }
                         } else if e.kind == PointerEventKind.down && e.button == PointerEventButton.right && !root.readonly {
                             if self.hit > 0 {

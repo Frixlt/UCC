@@ -758,6 +758,130 @@ fn dirty_strip() -> Result<()> {
     s.click(1100., 465.);
     s.click(1100., 427.);
     assert_eq!(clicked.borrow().as_str(), "set-fan:Freezy");
+    curve_prompt_scroll_and_anchor(&mut s)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn curve_prompt_scroll_and_anchor(s: &mut Studio) -> Result<()> {
+    use slint::{
+        platform::{PointerEventButton, WindowEvent},
+        LogicalPosition,
+    };
+
+    sample(&mut s.vm, Route(2, 0));
+    s.window.set_size(PhysicalSize::new(1200, 600));
+    s.view.update(&s.ui, &s.vm)?;
+    s.ui.invoke_top();
+    s.draw();
+    s.draw();
+    assert!(
+        s.ui.get_scroll_y().abs() < 0.5,
+        "expected top scroll before click, got {}",
+        s.ui.get_scroll_y()
+    );
+
+    let fired = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let record = fired.clone();
+    s.ui.on_action(move |cmd| record.borrow_mut().push(cmd.into()));
+
+    let mut prompt_cmd = None;
+    for y in (440..=540).step_by(2) {
+        fired.borrow_mut().clear();
+        s.click(762., y as f32);
+        if let Some(cmd) = fired
+            .borrow()
+            .iter()
+            .rfind(|c| c.starts_with("curve-add-prompt:"))
+            .cloned()
+        {
+            prompt_cmd = Some(cmd);
+            break;
+        }
+    }
+    let prompt_cmd = prompt_cmd.ok_or("curve-add-prompt not triggered on curve segment")?;
+    assert!(
+        s.ui.get_scroll_y().abs() < 0.5,
+        "curve click unexpectedly scrolled viewport to {}",
+        s.ui.get_scroll_y()
+    );
+
+    s.vm.command(&prompt_cmd);
+    s.view.update(&s.ui, &s.vm)?;
+    s.draw();
+    s.draw();
+
+    let anchor = s.ui.global::<ucc_ui::CurvePromptAnchor>();
+    assert!(anchor.get_live(), "CurvePromptAnchor must be live");
+    let ax0 = anchor.get_x();
+    let ay0 = anchor.get_y();
+    assert!(
+        (ax0 - s.ui.get_curve_prompt_x()).abs() < 2.0,
+        "anchor x mismatch: live={ax0} snap={}",
+        s.ui.get_curve_prompt_x()
+    );
+    assert!(
+        (ay0 - s.ui.get_curve_prompt_y()).abs() < 2.0,
+        "anchor y mismatch: live={ay0} snap={}",
+        s.ui.get_curve_prompt_y()
+    );
+
+    // Scrolling the page must move the live prompt anchor alongside plot-box.
+    s.ui.invoke_set_scroll_y(-40.0);
+    s.draw();
+    s.draw();
+    let scrolled_y = s.ui.get_scroll_y();
+    assert!(
+        (scrolled_y + 40.0).abs() < 1.0,
+        "expected scroll_y near -40, got {scrolled_y}"
+    );
+    let ay1 = s.ui.global::<ucc_ui::CurvePromptAnchor>().get_y();
+    assert!(
+        (ay1 - (ay0 - 40.0)).abs() < 2.0,
+        "live prompt anchor did not track scroll: before={ay0} after={ay1}",
+    );
+
+    s.vm.command("curve-prompt-cancel");
+    s.view.update(&s.ui, &s.vm)?;
+    s.ui.invoke_top();
+    s.draw();
+    s.draw();
+    assert!(
+        !s.ui.global::<ucc_ui::CurvePromptAnchor>().get_live(),
+        "CurvePromptAnchor must clear after cancelling prompt"
+    );
+
+    // Grabbing an existing knot focuses key-scope without scrolling the viewport.
+    let mut knot_grabbed = false;
+    for y in (460..=515).step_by(2) {
+        fired.borrow_mut().clear();
+        let pos = LogicalPosition::new(788.5, y as f32);
+        for ev in [
+            WindowEvent::PointerMoved { position: pos },
+            WindowEvent::PointerPressed {
+                position: pos,
+                button: PointerEventButton::Left,
+            },
+            WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Left,
+            },
+        ] {
+            s.ui.window().dispatch_event(ev);
+        }
+        s.draw();
+        if fired.borrow().iter().any(|c| c == "curve-begin") {
+            knot_grabbed = true;
+            break;
+        }
+    }
+    assert!(knot_grabbed, "expected knot grab on 65°C point");
+    assert!(
+        s.ui.get_scroll_y().abs() < 0.5,
+        "knot focus unexpectedly scrolled viewport to {}",
+        s.ui.get_scroll_y()
+    );
+    s.ui.on_action(|_| {});
     Ok(())
 }
 

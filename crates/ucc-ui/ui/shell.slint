@@ -34,7 +34,7 @@ import {
     Style,
     ThreadTileData,
 } from "theme.slint";
-import { ActionButton, CurvePromptLayer, SegmentedControl, Picker, PickerLayer } from "widgets.slint";
+import { ActionButton, CurvePromptAnchor, CurvePromptLayer, SegmentedControl, Picker, PickerLayer } from "widgets.slint";
 import { MonitorView, OverviewSummaryView } from "pages/overview.slint";
 import { ProfilesPage } from "pages/profiles.slint";
 import { CoolingPage } from "pages/cooling.slint";
@@ -48,7 +48,7 @@ import {
     SearchOverlayView,
 } from "pages/utility.slint";
 
-export { Labels, Palette, Style }
+export { Labels, Palette, Style, CurvePromptAnchor }
 
 component NavItemButton inherits Rectangle {
     in property <string> label;
@@ -575,6 +575,9 @@ export component Shell inherits Window {
     public function focus-search() { search-overlay.focus-box(); }
     public function clear-search() { search-overlay.clear-box(); }
     public function top() { scroller.content-y = 0px; }
+    public function set-scroll-y(y: length) { scroller.content-y = y; }
+    out property <length> scroll-y: scroller.content-y;
+    changed curve-prompt-kind => { if root.curve-prompt-kind == 0 { CurvePromptAnchor.live = false; } }
 
     property <string> tip-text: "";
     property <length> tip-anchor-x: 0px;
@@ -1568,8 +1571,8 @@ export component Shell inherits Window {
         width: root.width;
         height: root.height;
         kind: root.curve-prompt-kind;
-        anchor-x: root.curve-prompt-x * 1px;
-        anchor-y: root.curve-prompt-y * 1px;
+        anchor-x: CurvePromptAnchor.live ? CurvePromptAnchor.x : root.curve-prompt-x * 1px;
+        anchor-y: CurvePromptAnchor.live ? CurvePromptAnchor.y : root.curve-prompt-y * 1px;
         title: root.curve-prompt-title;
         ok-label: root.curve-prompt-ok;
         cancel-label: root.curve-prompt-cancel;

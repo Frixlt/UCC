@@ -529,6 +529,12 @@ export component PickerLayer inherits FocusScope {
     }
 }
 
+export global CurvePromptAnchor {
+    in-out property <bool> live: false;
+    in-out property <length> x: 0px;
+    in-out property <length> y: 0px;
+}
+
 export component CurvePromptLayer inherits FocusScope {
     in property <int> kind: 0;
     in property <length> anchor-x: 0px;
@@ -542,7 +548,7 @@ export component CurvePromptLayer inherits FocusScope {
     private property <length> bubble-w: clamp(max(content.preferred-width, 200px), 200px, min(300px, root.width - 16px));
     private property <length> bubble-h: content.preferred-height;
     private property <length> tail-h: 9px;
-    private property <length> gap: 11px;
+    private property <length> gap: 14px;
     private property <bool> below: root.anchor-y - self.bubble-h - self.tail-h - self.gap < 12px;
     private property <length> bubble-x: clamp(root.anchor-x - 28px, 8px, root.width - self.bubble-w - 8px);
     private property <length> bubble-y: self.below
