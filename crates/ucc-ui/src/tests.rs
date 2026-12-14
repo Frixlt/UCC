@@ -295,19 +295,28 @@ fn sleeping_gpu_has_a_gap_and_no_info_request() {
         .back()
         .is_some_and(|row| row["4"].is_null() && row["0"].is_number()));
     assert!(v.history.front().is_some_and(|row| row["4"].is_number()));
+    v.change(Route(9, 0));
+    v.apply(ipc::collect(&mut m, job(&v, None)));
+    assert!(view::metrics::discrete(&v).sleeping);
+    assert!(!m
+        .0
+        .calls
+        .iter()
+        .any(|c| matches!(c, Call::Read("GetDGpuInfoValuesJSON" | "GetFanDataGPU1"))));
 }
 
 #[test]
-fn process_scan_only_on_devices_and_pid_reuse_invalidates_confirmation() {
-    let mut v = vm(3, 2);
-    assert!(view::valid_route(Route(3, 2)));
-    assert!(!view::valid_route(Route(3, 3)));
+fn process_scan_only_on_dgpu_and_pid_reuse_invalidates_confirmation() {
+    let mut v = vm(9, 0);
+    assert!(view::valid_route(Route(9, 0)));
+    assert!(!view::valid_route(Route(3, 2)));
+    assert!(!view::valid_route(Route(9, 1)));
     for route in [
         Route(0, 0),
         Route(1, 0),
         Route(3, 0),
         Route(3, 1),
-        Route(3, 2),
+        Route(9, 0),
         Route(7, 0),
     ] {
         v.change(route);
@@ -315,10 +324,10 @@ fn process_scan_only_on_devices_and_pid_reuse_invalidates_confirmation() {
         v.apply(ipc::collect(&mut m, job(&v, None)));
         assert_eq!(
             m.calls.iter().any(|c| matches!(c, Call::Session(true))),
-            route == Route(3, 2)
+            route == Route(9, 0)
         );
     }
-    v.change(Route(3, 2));
+    v.change(Route(9, 0));
     assert_eq!(v.poll(true), Some(2000));
     assert!(v.command("stop:2480:168").is_none());
     v.data.insert(
@@ -1648,4 +1657,89 @@ fn summary_separates_live_limits_from_profile_fallback() -> Result<()> {
     assert_eq!(cpu.stats.row_data(2).ok_or("PL4")?.value, "120 W");
     assert!(cpu.health.contains(v.t(ucc_i18n::Message::ProfileLimits)));
     Ok(())
+}
+
+#[test]
+fn gpu_hub_uses_enforced_limit_and_preserves_a_dirty_profile() -> Result<()> {
+    use slint::Model;
+    let mut v = vm(0, 0);
+    v.command("overview-gpu");
+    v.command("hub:9");
+    assert_eq!(v.route, Route(9, 0));
+    sample(&mut v, Route(9, 0));
+    let tile = view::metrics::discrete(&v);
+    assert_eq!(tile.title, "dGPU");
+    assert_eq!(tile.stats.row_data(2).ok_or("driver limit")?.value, "150 W");
+    let ratio = view::metrics::power_ratio(v.get("GetDGpuInfoValuesJSON"));
+    assert!((ratio - 18.4 / 150.).abs() < 0.0001);
+    assert!(view::metrics::power_ratio(&json!({"powerDraw":18.4, "enforcedPowerLimit":-1})) < 0.);
+    v.command("gpu-profile");
+    assert!(v.pro && v.route == Route(1, 0) && v.editor_subtab == 0);
+    v.edit("name", "Edited".into());
+    v.command("hub:9");
+    v.command("gpu-profile");
+    assert_eq!(v.message, Some(ucc_i18n::Message::Protect));
+    assert_eq!(v.draft.value("name"), "Edited");
+    Ok(())
+}
+
+#[test]
+fn profile_boost_requires_capability_and_preserves_default_and_zero() -> Result<()> {
+    let mut v = vm(1, 0);
+    v.data.insert("ODMPowerLimitsJSON", json!([220, 250, 500]));
+    assert_eq!(v.hw_power_limits(), [220, 250, 420]);
+    assert_eq!(v.boost_range(), Some((0, 25)));
+    v.command("profile-boost:0");
+    assert_eq!(
+        v.draft
+            .build_profile()
+            .ok_or("profile")?
+            .nvidia_dynamic_boost_w,
+        Some(0)
+    );
+    assert!(crate::changes::pending(&v)
+        .iter()
+        .any(|d| d.detail.contains("Dynamic Boost")));
+    v.command("profile-boost:default");
+    assert!(!v.draft.dirty.contains(&1));
+    v.data
+        .insert("GetSystemInfoJSON", json!({"dynamicBoostRangeW":[0,15]}));
+    v.command("profile-boost:20");
+    assert_eq!(
+        v.draft
+            .build_profile()
+            .ok_or("profile")?
+            .nvidia_dynamic_boost_w,
+        None
+    );
+    v.command("profile-boost:15");
+    v.data.remove("GetSystemInfoJSON");
+    v.command("profile-boost:10");
+    assert_eq!(
+        v.draft
+            .build_profile()
+            .ok_or("profile")?
+            .nvidia_dynamic_boost_w,
+        Some(15)
+    );
+    Ok(())
+}
+
+#[test]
+fn power_label_uses_only_the_selected_connected_supply() {
+    let mut v = vm(0, 0);
+    assert_eq!(view::metrics::power_source(&v), "AC 330 W");
+    v.data
+        .insert("GetPowerPolicyJSON", json!({"real_power_source":"type_c"}));
+    assert_eq!(view::metrics::power_source(&v), "USB-C PD");
+    v.data.insert("GetSystemInfoJSON", json!({"powerAdapter":{"dcConnected":true,"dcWatts":330,"usbPdConnected":true,"usbPdWatts":100}}));
+    assert_eq!(view::metrics::power_source(&v), "USB-C PD 100 W");
+    v.power = PowerSource::Battery;
+    assert_eq!(
+        view::metrics::power_source(&v),
+        v.t(ucc_i18n::Message::Battery)
+    );
+    v.power = PowerSource::Ac;
+    v.data.remove("GetSystemInfoJSON");
+    assert_eq!(view::metrics::power_source(&v), "USB-C PD");
 }

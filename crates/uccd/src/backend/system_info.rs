@@ -470,6 +470,28 @@ impl LiveUccdBackend {
             "perfProfilesAvailable": self.capabilities.perf_profiles_available,
         });
         if let Some(obj) = payload.as_object_mut() {
+            if self.platform.is_available()
+                && !self.is_ec_poisoned()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                if let Some((min, max)) = self.platform.dynamic_boost_range_w() {
+                    obj.insert("dynamicBoostRangeW".into(), json!([min, max]));
+                }
+                if let Ok(info) = self.platform.read_power_adapter_info() {
+                    obj.insert(
+                        "powerAdapter".into(),
+                        json!({
+                            "dcConnected": info.dc_connected,
+                            "usbPdConnected": info.usb_pd_connected,
+                            "dcWatts": info.dc_watts,
+                            "usbPdWatts": info.usb_pd_watts,
+                            "voltageMv": info.voltage_mv,
+                            "eprActive": info.epr_active,
+                            "turboSupported": info.turbo_supported,
+                        }),
+                    );
+                }
+            }
             let tcc_offset_res =
                 if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
                     Err(ucc_hardware::PlatformError::Unavailable)

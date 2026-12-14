@@ -58,6 +58,10 @@ export component ProfilesPage inherits VerticalLayout {
     in property <int> ctgp-min: 90;
     in property <int> ctgp-max: 175;
     in property <int> ctgp-val: 140;
+    in property <string> adapter;
+    in property <int> boost-min;
+    in property <int> boost-max;
+    in property <int> boost-val;
     in property <bool> ctgp-active;
     in property <bool> new-profile-open;
     in property <string> new-profile-name;
@@ -384,7 +388,9 @@ export component ProfilesPage inherits VerticalLayout {
                         spacing: 10px;
                         Rectangle { height: 1px; background: Style.p.line; }
                         HorizontalLayout {
+                            spacing: 8px;
                             Text { text: "PL1 / PL2 / PL4"; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                            Text { text: root.adapter; font-size: 11px; color: Style.p.sub; vertical-alignment: center; }
                             if root.edit-builtin: Text { text: root.t.platform-defaults; font-size: 12px; color: Style.p.mut-fg; }
                             if !root.edit-builtin: ActionButton {
                                 text: root.has-pl ? root.t.reset : root.t.customize;
@@ -434,6 +440,33 @@ export component ProfilesPage inherits VerticalLayout {
                                     suffix: " W";
                                     disabled: root.edit-builtin;
                                     changed(v) => { root.action("ctgp-slider:" + v); }
+                                }
+                            }
+                        }
+
+                        if root.boost-max > 0 || root.boost-val >= 0: VerticalLayout {
+                            spacing: 8px;
+                            Rectangle { height: 1px; background: Style.p.line; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Dynamic Boost"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                                Text { text: root.boost-val < 0 ? root.t.auto-word : root.boost-val + " W"; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
+                                if !root.edit-builtin && root.boost-max > 0: ActionButton {
+                                    text: root.boost-val < 0 ? root.t.customize : root.t.reset;
+                                    compact: true;
+                                    clicked => { root.action("profile-boost:" + (root.boost-val < 0 ? root.boost-min + "" : "default")); }
+                                }
+                            }
+                            if root.boost-val >= 0 && root.boost-max > 0: HorizontalLayout {
+                                Text { text: root.boost-min + "–" + root.boost-max + " W"; font-size: 12px; color: Style.p.mut-fg; horizontal-stretch: 1; vertical-alignment: center; }
+                                RangeSlider {
+                                    label: "Dynamic Boost";
+                                    low: root.boost-min;
+                                    high: root.boost-max;
+                                    value: root.boost-val;
+                                    suffix: " W";
+                                    disabled: root.edit-builtin;
+                                    changed(v) => { root.action("profile-boost:" + v); }
                                 }
                             }
                         }

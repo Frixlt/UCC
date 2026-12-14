@@ -157,6 +157,18 @@ impl Vm {
                 route = Route(a.parse().ok()?, b.parse().ok()?);
                 self.search = None;
             }
+            "gpu-profile" => {
+                if self.draft.dirty.contains(&1) {
+                    self.message = Some(Protect);
+                    return Some(());
+                }
+                let active =
+                    serde_json::from_value(self.get("GetActiveProfileJSON").clone()).ok()?;
+                self.draft.load_profile(active);
+                self.pro = true;
+                self.editor_subtab = 0;
+                route = Route(1, 0);
+            }
             "jump-policy" => {
                 route = Route(1, 0);
                 self.editor_subtab = 1;
@@ -528,6 +540,15 @@ impl Vm {
                     .clamp(1, 255) as i32;
                 let raw = (pct * max + 50) / 100;
                 self.draft.fields.insert("keys".into(), raw.to_string());
+                self.draft.mark(1);
+            }
+            "profile-boost" => {
+                let (lo, hi) = self.boost_range()?;
+                let value = match arg {
+                    "default" => None,
+                    _ => Some(arg.parse::<u8>().ok().filter(|w| (lo..=hi).contains(w))?),
+                };
+                self.draft.profile.as_mut()?.nvidia_dynamic_boost_w = value;
                 self.draft.mark(1);
             }
             "toggle-ctgp" => {
@@ -1268,7 +1289,7 @@ impl Vm {
                 if op == "stop" {
                     let (pid, start) = s.split_once(':')?;
                     let (pid, start) = (pid.parse::<i64>().ok()?, start.parse::<u64>().ok()?);
-                    if self.route != Route(3, 2)
+                    if self.route != Route(9, 0)
                         || !array(&self.get("session")["processes"])
                             .iter()
                             .any(|p| p["pid"] == pid && p["startTime"] == start)

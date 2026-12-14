@@ -17,6 +17,8 @@ pub fn labels(lang: Language) -> Labels {
             Extensions,
             Settings,
             Diagnostics,
+            Messages,
+            DgpuTab,
         ]
         .map(t)
         .as_slice()
@@ -125,6 +127,11 @@ pub fn labels(lang: Language) -> Labels {
         source: t(Source),
         power_mode: t(Mode),
         rescan: t(Scan),
+        gpu_limits: t(GpuLimits),
+        gpu_profile: t(GpuProfile),
+        gpu_budget_hint: t(GpuBudgetHint),
+        gpu_sleep_hint: t(GpuSleepHint),
+        mux_restart: t(MuxRestart),
         nvidia_processes: t(NvidiaProcesses),
         no_processes: t(NoProcesses),
         devices_list: t(DevicesList),

@@ -116,7 +116,7 @@ impl Client for Mock {
                 "GetFanDataGPU1" => json!({"temp": 48,"speed":25,"realRpm":1760}),
                 "GetFanDataGPU2" => json!({"temp": -1}),
                 "GetCpuFrequencyMHz" => json!(3800),
-                "GetDGpuInfoValuesJSON" => json!({"powerDraw":18.4,"temp":46,"coreFrequency":1600,"computeUtilPct":12,"currentPstate":8,"vramUsedMiB":1536,"vramTotalMiB":16384,"enforcedPowerLimit":155,"ctgpW":150,"dynamicBoostW":5}),
+                "GetDGpuInfoValuesJSON" => json!({"powerDraw":18.4,"temp":46,"coreFrequency":1600,"computeUtilPct":12,"currentPstate":8,"vramUsedMiB":1536,"vramTotalMiB":16384,"coreVoltageMv":735,"vramFrequency":7001,"enforcedPowerLimit":150,"ctgpW":150,"dynamicBoostW":5}),
                 "GetIGpuInfoValuesJSON" => json!({"powerDraw":4.3,"temp":43,"coreFrequency":880,"maxCoreFrequency":2100}),
                 "GetCapabilitiesJSON" => {
                     json!(ucc_contracts::GetCapabilitiesResponseDto::from_snapshot(Default::default()))
@@ -180,6 +180,8 @@ impl Client for Mock {
                     "iGpuModel":"Intel Graphics (Arrow Lake)",
                     "dGpuModel":"NVIDIA GeForce RTX 5080 Laptop GPU",
                     "platformBackend":"uwcc",
+                    "powerAdapter":{"dcConnected":true,"dcWatts":330,"usbPdConnected":false},
+                    "dynamicBoostRangeW":[0,25],
                     "fansMinSpeed":20,
                     "fansOffAvailable":true
                 }),
@@ -376,7 +378,10 @@ pub fn export(dir: &Path) -> Result<()> {
         ("curves", 2, 1),
         ("pump", 2, 2),
         ("power", 3, 0),
-        ("processes", 3, 1),
+        ("devices", 3, 1),
+        ("processes", 9, 0),
+        ("gpu-compact", 9, 0),
+        ("gpu-sleep", 9, 0),
         ("keyboard", 4, 0),
         ("changes", 4, 0),
         ("lightbar", 4, 1),
@@ -448,7 +453,7 @@ pub fn export(dir: &Path) -> Result<()> {
         if name == "offline" {
             s.vm = Vm::new(Preferences::default());
         }
-        if name == "d3cold" {
+        if matches!(name, "d3cold" | "gpu-sleep") {
             s.vm.data.insert(
                 "session",
                 json!({"gpuState":"suspended","batteries":[{"capacity":76,"status":"Charging","name":"BAT0","powerWatts":24.2}]}),
@@ -509,7 +514,7 @@ pub fn export(dir: &Path) -> Result<()> {
         }
         if matches!(
             name,
-            "compact" | "narrow" | "fan-compact" | "summary-compact"
+            "compact" | "narrow" | "fan-compact" | "summary-compact" | "gpu-compact"
         ) {
             s.pixels.resize(860 * 600, Pixel::default());
             s.window.set_size(PhysicalSize::new(860, 600));
@@ -701,6 +706,8 @@ fn dirty_strip() -> Result<()> {
     for (x, y, expected) in [
         (592., 332., "overview-gpu"),
         (625., 332., "overview-gpu"),
+        (860., 482., "hub:9"),
+        (97., 301., "hub:9"),
         (1148., 34., "language"),
         (100., 205., "hub:1"),
         (100., 680., "jump:7:0"),

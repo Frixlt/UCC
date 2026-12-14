@@ -21,6 +21,7 @@ import { Sparkline, TimeSeriesChart } from "../charts.slint";
 component MetricTile inherits Card {
     in property <MetricTileData> item;
     callback switch-gpu();
+    callback open-dgpu();
     in property <bool> narrow;
     private property <color> tint: item.kind == 0 ? Style.p.accent : item.kind == 1 ? Style.p.gpu : Style.p.warn;
     private property <bool> switchable: item.switch-label != "";
@@ -93,6 +94,8 @@ component MetricTile inherits Card {
             spacing: 4px;
             Text {
                 text: item.value;
+                width: root.narrow ? 55px : 64px;
+                horizontal-alignment: right;
                 font-size: root.narrow ? 28px : 32px;
                 font-weight: 700;
                 color: item.sleeping ? Style.p.mut-fg : root.tint;
@@ -109,7 +112,7 @@ component MetricTile inherits Card {
             }
             Rectangle { horizontal-stretch: 1; }
             if !item.sleeping && item.spark-line != "": Sparkline {
-                width: root.narrow ? 64px : 96px;
+                width: clamp(root.width - (root.narrow ? 124px : 150px), 20px, root.narrow ? 64px : 96px);
                 height: 40px;
                 fill-path: item.spark-fill;
                 line-path: item.spark-line;
@@ -134,8 +137,13 @@ component MetricTile inherits Card {
         Rectangle { height: 1px; }
         if item.stats.length > 0: Rectangle {
             height: 49px;
-            background: Style.p.solid;
+            background: details.has-hover && details.enabled ? root.tint.with-alpha(0.13) : Style.p.solid;
             border-radius: 8px;
+            details := TouchArea {
+                enabled: root.item.title == "dGPU";
+                mouse-cursor: pointer;
+                clicked => { root.open-dgpu(); }
+            }
             HorizontalLayout {
                 padding: 6px;
                 spacing: 3px;
@@ -362,6 +370,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                 item: item;
                 narrow: root.compact;
                 switch-gpu => { root.action("overview-gpu"); }
+                open-dgpu => { root.action("hub:9"); }
             }
         }
 

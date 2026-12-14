@@ -662,6 +662,8 @@ gdbus monitor --system \
 - `HasTemporaryFanCurves() -> b` (`AuthAction::Read` / `OffloadLane::Read`): additive read-only getter exposing live temporary fan-curve override state (135 methods / 7 signals total, 1:1 parity across canonical, legacy, and Windows Named Pipe IPC).
 - `GetCpuPowerValuesJSON() -> s`: optional `"pl1W"`, `"pl2W"`, `"pl4W"`, `"tccLimitC"`, `"pmscMode"` (`"office"|"gaming"|"turbo"|"custom"`).
 - `GetDGpuInfoValuesJSON() -> s`: optional `"ctgpW"`, `"dynamicBoostW"`.
+- `GetSystemInfoJSON() -> s` может возвращать `dynamicBoostRangeW` в виде пары `[min, max]` в ваттах. Редактор ограничивает аппаратный диапазон пределами схемы профиля 0–25 Вт. Отсутствие поля исключает редактирование Dynamic Boost.
+- `GetSystemInfoJSON() -> s` включает опциональный объект `powerAdapter` при успешном чтении контроллера питания. Поля `dcConnected`, `usbPdConnected`, `eprActive` и `turboSupported` имеют тип boolean. `dcWatts` и `usbPdWatts` обозначают номинал блока питания и доступную мощность PD в ваттах. `voltageMv` задаёт напряжение в милливольтах. Неизвестные числовые значения передаются как `null`. Источник выбирается по `real_power_source` из `GetPowerPolicyJSON`. Мощности двух входов не складываются.
 - `GetSystemInfoJSON() -> s`: `"tccSupported"`, `"tccMinC": 80`, `"tccMaxC": 105`, `"tccOffset"`, `"tccLimitC"` (`105 - tccOffset`).
 - Experimental & hotkey methods (`Read` for getters, `ManageHardware` for setters):
   - `GetModeButtonAction() -> s`, `SetModeButtonAction(action: s) -> b`

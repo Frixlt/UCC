@@ -2665,6 +2665,15 @@ impl PlatformBackend for UwccBackend {
         self.transport.pwup(enable, level)
     }
 
+    fn read_power_adapter_info(&self) -> Result<PowerAdapterInfo, PlatformError> {
+        if !self.is_chassis_0x1a() {
+            return Err(PlatformError::Unsupported(
+                "Unknown adapter register layout",
+            ));
+        }
+        UwccBackend::read_power_adapter_info(self)
+    }
+
     fn read_ctgp_limits(&self) -> Option<(i32, i32)> {
         if self.is_available()
             && (self.info.flags & UWCC_FLAG_HAS_EC) != 0
@@ -2712,6 +2721,11 @@ impl PlatformBackend for UwccBackend {
 
     fn set_ctgp_watts(&self, watts: i32) -> Result<(), PlatformError> {
         self.set_ctgp(watts)
+    }
+
+    fn dynamic_boost_range_w(&self) -> Option<(i32, i32)> {
+        PlatformBackend::read_ctgp_limits(self)?;
+        Some(self.read_dynamic_boost_limits())
     }
 
     fn read_dynamic_boost_watts(&self) -> Result<i32, PlatformError> {
@@ -4098,9 +4112,11 @@ mod tests {
         transport.set_reg(uwcc_ec_reg::AP_OEM, 0x01);
 
         let backend = UwccBackend::new(transport.clone() as _, None, None);
-        let info = backend
-            .read_power_adapter_info()
-            .expect("adapter telemetry");
+        let info = PlatformBackend::read_power_adapter_info(&backend).expect("adapter telemetry");
+        assert_eq!(
+            backend.dynamic_boost_range_w(),
+            Some(backend.read_dynamic_boost_limits())
+        );
         assert_eq!(
             info,
             PowerAdapterInfo {

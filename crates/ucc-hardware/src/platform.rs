@@ -168,6 +168,13 @@ pub trait PlatformBackend: Send + Sync {
         Err(PlatformError::Unsupported("PWUP unsupported"))
     }
 
+    /// Optional read-only DC/PD ratings for the system information snapshot.
+    fn read_power_adapter_info(&self) -> Result<crate::PowerAdapterInfo, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "Power adapter telemetry unsupported",
+        ))
+    }
+
     /// Returns `(min_w, max_w)` GPU cTGP wattage limits when supported directly by the platform backend.
     fn read_ctgp_limits(&self) -> Option<(i32, i32)> {
         None
@@ -181,6 +188,11 @@ pub trait PlatformBackend: Send + Sync {
     /// Sets the GPU cTGP wattage via EC/platform registers when supported.
     fn set_ctgp_watts(&self, _watts: i32) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported("cTGP wattage write unsupported"))
+    }
+
+    /// Inclusive Dynamic Boost budget advertised for profile editing.
+    fn dynamic_boost_range_w(&self) -> Option<(i32, i32)> {
+        None
     }
 
     /// Reads the live or configured NVIDIA Dynamic Boost wattage (`0x07D5` / `0x0746`) when supported.

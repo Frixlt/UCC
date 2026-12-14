@@ -41,6 +41,14 @@ fn profile(v: &Vm) -> Vec<String> {
     ] {
         delta(&mut out, label, before.value(key), d.value(key));
     }
+    let budget =
+        |watts: Option<u8>| watts.map_or_else(|| v.t(Automatic).to_string(), |w| format!("{w} W"));
+    delta(
+        &mut out,
+        "Dynamic Boost",
+        &budget(base.nvidia_dynamic_boost_w),
+        &budget(p.nvidia_dynamic_boost_w),
+    );
     for (key, label, old, cur) in [
         ("governor", "Governor", &base.cpu.governor, &p.cpu.governor),
         (

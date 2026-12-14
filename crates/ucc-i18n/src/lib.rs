@@ -250,6 +250,18 @@ catalog! {
     ChargeTo: "Stop charging", "Предел зарядки";
     Mode: "Power mode", "Режим питания";
     Scan: "Rescan", "Пересканировать";
+    GpuLimits: "Power limits", "Лимиты мощности";
+    GpuProfile: "Profile limits", "Лимиты профиля";
+    GpuNow: "GPU draw", "Потребление";
+    GpuActive: "Active", "Активна";
+    GpuClock: "Core", "Ядро";
+    GpuVoltage: "Voltage", "Напряжение";
+    GpuDriver: "Driver limit", "Лимит драйвера";
+    GpuCurrent: "Now", "Сейчас";
+    GpuBudgetHint: "Dynamic Boost is a separate power budget. NVML reports the limit currently enforced by the driver.", "Dynamic Boost задаёт дополнительный бюджет. NVML показывает лимит, который драйвер применяет сейчас.";
+    GpuSleepHint: "Telemetry is paused while the GPU sleeps.", "Опрос приостановлен, пока видеокарта спит.";
+    DisplayMux: "Display MUX", "Display MUX";
+    MuxRestart: "A cold restart is required to change the display mode. Save your work before restarting.", "Для смены режима экрана нужна холодная перезагрузка. Сохраните работу перед перезапуском.";
     NvidiaProcesses: "NVIDIA processes", "Процессы NVIDIA";
     Terminate: "Terminate", "Завершить";
     Copy: "Copy", "Скопировать";

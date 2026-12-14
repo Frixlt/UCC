@@ -417,7 +417,7 @@ impl Vm {
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|&n| (15..=500).contains(&n))
             {
-                *slot = val;
+                *slot = val.min(420);
             }
         }
         out
@@ -434,6 +434,16 @@ impl Vm {
         self.get("GetSystemInfoJSON")["fansOffAvailable"]
             .as_bool()
             .unwrap_or(true)
+    }
+
+    pub fn boost_range(&self) -> Option<(u8, u8)> {
+        let limits = self.get("GetSystemInfoJSON")["dynamicBoostRangeW"].as_array()?;
+        let [lo, hi] = limits.as_slice() else {
+            return None;
+        };
+        let lo = u8::try_from(lo.as_u64()?).ok()?;
+        let hi = hi.as_u64()?.min(25) as u8;
+        (lo < hi).then_some((lo, hi))
     }
 
     pub fn gpu_ctgp_range(&self) -> Option<(i32, i32, i32)> {
@@ -591,7 +601,7 @@ impl Vm {
             Route(0, 1) if self.paused => None,
             Route(0, 1) => Some(self.pref.interval_ms(true)),
             Route(2, 0 | 2) => Some(1000),
-            Route(0, _) | Route(3, 2) => Some(2000),
+            Route(0, _) | Route(9, 0) => Some(2000),
             _ => Some(5000),
         }
     }

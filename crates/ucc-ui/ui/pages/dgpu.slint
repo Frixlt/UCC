@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Choice, Icon, Icons, Labels, MetricStat, ProcessRowData, Style } from "../theme.slint";
+import { ActionButton, Badge, Card, SegmentedControl } from "../widgets.slint";
+
+component Readouts inherits HorizontalLayout {
+    in property <[MetricStat]> rows;
+    in property <bool> limits;
+    spacing: 6px;
+    height: 61px;
+    for stat[i] in root.rows: Rectangle {
+        background: root.limits && i == 2 ? Style.p.gpu.with-alpha(0.10) : Style.p.solid;
+        border-radius: 8px;
+        min-width: 0px;
+        preferred-width: 0px;
+        horizontal-stretch: 1;
+        VerticalLayout {
+            padding: 6px;
+            spacing: 4px;
+            alignment: center;
+            Text {
+                text: stat.label;
+                font-size: 12px;
+                color: Style.p.sub;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: stat.value;
+                font-size: 16px;
+                font-weight: 600;
+                color: root.limits && i == 2 ? Style.p.gpu : Style.p.ink;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component DgpuPage inherits VerticalLayout {
+    in property <Labels> t;
+    in property <bool> online;
+    in property <string> model-name;
+    in property <bool> sleeping;
+    in property <string> state;
+    in property <string> detail;
+    in property <[MetricStat]> readings;
+    in property <[MetricStat]> limits;
+    in property <float> power-ratio;
+    in property <bool> session-available;
+    in property <[ProcessRowData]> processes;
+    in property <string> confirm-stop-label;
+    in property <bool> mux-writable;
+    in property <[Choice]> mux-choices;
+    in property <string> mux-confirm-mode;
+    callback action(string);
+    spacing: 14px;
+
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon { d: Icons.gpu; size: 20px; tint: Style.p.gpu; }
+                }
+                Text {
+                    text: root.model-name != "" ? root.model-name : "dGPU";
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: Style.p.ink;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Badge { text: root.state; tone: root.sleeping || !root.online ? 0 : 5; }
+            }
+            if root.sleeping || root.detail != "": Text {
+                text: root.sleeping ? root.t.gpu-sleep-hint : root.detail;
+                font-size: 13px;
+                color: Style.p.sub;
+                overflow: elide;
+            }
+            if root.readings.length > 0: Readouts { rows: root.readings; }
+        }
+    }
+
+    if root.limits.length > 0: Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.t.gpu-limits;
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: Style.p.ink;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                ActionButton {
+                    text: root.t.gpu-profile;
+                    flat: true;
+                    compact: true;
+                    icon-right: true;
+                    icon-d: Icons.arrow;
+                    clicked => { root.action("gpu-profile"); }
+                }
+            }
+            Readouts { rows: root.limits; limits: true; }
+            if root.power-ratio >= 0: HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: root.readings[0].value + " / " + root.limits[2].value;
+                    font-size: 12px; font-weight: 600; color: Style.p.gpu;
+                    vertical-alignment: center; width: 134px;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 6px; border-radius: 3px; background: Style.p.line;
+                        Rectangle {
+                            x: 0px; width: parent.width * root.power-ratio;
+                            height: 6px; border-radius: 3px; background: Style.p.gpu;
+                        }
+                    }
+                }
+                Text {
+                    text: round(root.power-ratio * 100) + "%";
+                    font-size: 12px; font-weight: 600; color: Style.p.gpu;
+                    horizontal-alignment: right; width: 40px;
+                }
+            }
+            Text {
+                text: root.t.gpu-budget-hint;
+                font-size: 12px; color: Style.p.sub;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            HorizontalLayout {
+                Text {
+                    text: "Display MUX"; font-size: 15px; font-weight: 600;
+                    color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center;
+                }
+                if !root.mux-writable || root.mux-choices.length == 0: Badge { text: root.t.unsupported; tone: 3; }
+                if root.mux-writable && root.mux-choices.length > 0: SegmentedControl {
+                    items: root.mux-choices;
+                    selected(id) => { root.action(id); }
+                }
+            }
+            if root.mux-confirm-mode != "": HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: root.mux-confirm-mode + " · " + root.t.mux-restart;
+                    font-size: 13px; font-weight: 500; color: Style.p.warn;
+                    horizontal-stretch: 1; wrap: word-wrap;
+                }
+                ActionButton { text: root.t.apply; primary: true; compact: true; clicked => { root.action("confirm"); } }
+                ActionButton { text: root.t.back; compact: true; clicked => { root.action("cancel"); } }
+            }
+        }
+    }
+    if root.confirm-stop-label != "": Card {
+        dense: true;
+        highlighted: true;
+        HorizontalLayout {
+            padding: 14px;
+            spacing: 10px;
+            Text { text: "SIGTERM → 3 s → SIGKILL · " + root.confirm-stop-label; font-size: 13px; font-weight: 600; color: Style.p.warn; horizontal-stretch: 1; vertical-alignment: center; }
+            ActionButton { text: root.t.apply; primary: true; compact: true; clicked => { root.action("confirm"); } }
+            ActionButton { text: root.t.back; compact: true; clicked => { root.action("cancel"); } }
+        }
+    }
+
+    Card {
+        dense: true;
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.t.nvidia-processes; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                ActionButton { text: root.t.refresh; compact: true; clicked => { root.action("refresh"); } }
+            }
+            if !root.session-available: Text { text: root.t.unsupported; font-size: 13px; color: Style.p.mut-fg; }
+            if root.session-available && root.processes.length == 0: Text { text: root.t.no-processes; font-size: 13px; color: Style.p.mut-fg; }
+            for proc in root.processes: HorizontalLayout {
+                spacing: 10px;
+                Text { text: proc.name; overflow: elide; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                Text { text: "PID " + proc.pid; font-size: 12px; color: Style.p.mut-fg; vertical-alignment: center; }
+                ActionButton { text: "SIGTERM"; danger: true; compact: true; clicked => { root.action(proc.cmd); } }
+            }
+        }
+    }
+}

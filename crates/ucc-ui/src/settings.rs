@@ -4,7 +4,7 @@ use std::{fs, path::PathBuf};
 use ucc_i18n::Message;
 use ucc_i18n::Message::*;
 
-pub const HUBS: [Message; 9] = [
+pub const HUBS: [Message; 10] = [
     Overview,
     Profiles,
     Cooling,
@@ -14,6 +14,7 @@ pub const HUBS: [Message; 9] = [
     Settings,
     Diagnostics,
     Messages,
+    DgpuTab,
 ];
 pub const INTERVALS: [u64; 5] = [500, 1000, 2000, 5000, 10000];
 

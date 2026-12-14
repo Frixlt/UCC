@@ -238,6 +238,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetCustomFanProfilesJSON",
             ]),
             1 => gets.extend([
+                "GetSystemInfoJSON",
                 "GetProfilesJSON",
                 "GetCustomProfilesJSON",
                 "GetSettingsJSON",
@@ -292,6 +293,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetHotkeyActionsJSON",
                 "GetModeButtonAction",
             ]),
+            9 => gets.extend(["GetSystemInfoJSON", "GetMuxStateJSON"]),
             7 | 8 => gets.extend(["GetDiagnosticsJSON", "GetSystemInfoJSON", "UccdVersion"]),
             _ => {}
         }
@@ -313,10 +315,17 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
         ]);
     }
     let mut calls: Vec<_> = gets.into_iter().map(Read).collect();
-    if w.route.0 == 0 || w.route.0 == 3 {
-        if let Ok(session) = Call::Session(w.route == Route(3, 2)).checked(client) {
+    if matches!(w.route.0, 0 | 3 | 9) {
+        if let Ok(session) = Call::Session(w.route == Route(9, 0)).checked(client) {
             out.data.insert("session", session);
+        } else {
+            // Do not retain stale PIDs or query a GPU whose sleep state is unknown.
+            out.failed.push("session");
         }
+        let gpu_active = out
+            .data
+            .get("session")
+            .is_some_and(|s| s["gpuState"] == "active");
         if w.route == Route(0, 0) {
             calls.extend([
                 Read("GetFanDataCPU"),
@@ -325,12 +334,16 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 Read("GetWaterCoolerConnected"),
                 Read("GetWaterCoolerFanSpeed"),
             ]);
-            if !sleeping(&out.data) {
+            if gpu_active {
                 calls.push(Read("GetFanDataGPU1"));
             }
         }
-        if (w.route.0 == 0 || w.route == Route(3, 2)) && !sleeping(&out.data) {
-            calls.push(Read("GetDGpuInfoValuesJSON"))
+        if matches!(w.route.0, 0 | 9) {
+            if gpu_active {
+                calls.push(Read("GetDGpuInfoValuesJSON"))
+            } else if !sleeping(&out.data) {
+                out.failed.push("GetDGpuInfoValuesJSON");
+            }
         }
         if w.route.0 == 0 {
             calls.push(Call::History(w.since));

@@ -4,7 +4,7 @@ use crate::{
     about_docs, color_wheel, device_policy,
     ipc::{sleeping, Route},
     model::*,
-    settings::{PowerSource, HUBS},
+    settings::HUBS,
     style, threads, Result,
 };
 use serde_json::Value;
@@ -86,15 +86,16 @@ pub fn valid_route(r: Route) -> bool {
     TABS.get(r.0).is_some_and(|tabs| r.1 < tabs.len().max(1)) || r == Route(1, 3)
 }
 
-const TABS: [&[M]; 9] = [
+const TABS: [&[M]; HUBS.len()] = [
     &[Summary, Monitor],
     &[ProfilesTab, Cores, AutoProfile],
     &[Fans, Curves, Cooler],
-    &[PowerTab, DevicesTab, DgpuTab],
+    &[PowerTab, DevicesTab],
     &[Keyboard, Bar, Logo],
     &[Plugins, Input, Automation],
     &[General, Appearance, Experimental],
     &[Health, About],
+    &[],
     &[],
 ];
 
@@ -122,12 +123,13 @@ pub fn results(v: &Vm) -> Vec<(Route, M)> {
             ]),
             1 => targets.extend([(0, Screenshot), (0, KeysLevel), (0, Ranges)]),
             2 => targets.push((2, Pump)),
-            3 => targets.extend([(0, ChargeFrom), (0, ChargeTo), (2, NvidiaProcesses)]),
+            3 => targets.extend([(0, ChargeFrom), (0, ChargeTo)]),
+            9 => targets.extend([(0, NvidiaProcesses), (0, GpuLimits), (0, DisplayMux)]),
             _ => {}
         }
         for (tab, m) in targets {
             let group_ok = match v.search_group {
-                1 => hub == 6 || hub == 3,
+                1 => matches!(hub, 6 | 3 | 9),
                 2 => hub == 1 || hub == 2,
                 _ => true,
             };
@@ -890,17 +892,7 @@ impl View {
         ui.set_device_title(dev_main.into());
         ui.set_device_sub(dev_sub.into());
 
-        ui.set_power(
-            match v.power {
-                PowerSource::Unknown => t(Unknown),
-                PowerSource::Battery => t(Battery),
-                PowerSource::Ac if v.get("GetPowerPolicyJSON")["real_power_source"] == "type_c" => {
-                    "Type-C"
-                }
-                PowerSource::Ac => "AC",
-            }
-            .into(),
-        );
+        ui.set_power(metrics::power_source(v).into());
         ui.set_connection(t(if v.online { Connected } else { Offline }).into());
 
         let active = v.get("GetActiveProfileJSON");
@@ -1068,6 +1060,7 @@ impl View {
             1 => update_profiles(ui, v),
             2 => update_cooling(ui, v),
             3 => update_power(ui, v),
+            9 => update_dgpu(ui, v),
             4 => update_peripherals(self, ui, v),
             5 => {
                 let f = [Feature::Plugins, Feature::Input, Feature::Automation][tab.min(2)];
@@ -1799,6 +1792,12 @@ fn update_profiles(ui: &Shell, v: &Vm) {
         };
         ui.set_profile_kb_pct(kb_pct);
 
+        let (lo, hi) = v
+            .boost_range()
+            .map_or((0, 0), |(lo, hi)| (i32::from(lo), i32::from(hi)));
+        ui.set_profile_boost_min(lo);
+        ui.set_profile_boost_max(hi);
+        ui.set_profile_boost_val(p.nvidia_dynamic_boost_w.map_or(-1, i32::from));
         let pl_max = v.hw_power_limits();
         ui.set_profile_pl1_max(pl_max[0] as i32);
         ui.set_profile_pl2_max(pl_max[1] as i32);
@@ -2560,17 +2559,32 @@ fn update_power(ui: &Shell, v: &Vm) {
     ui.set_policy_enabled(config["enabled"] == true);
     ui.set_wake_only_lid_kb(config["lid"]["wakeOnlyLidAndKeyboard"] == true);
 
-    // Tab 1: Processes & Devices
-    ui.set_session_available(!v.get("session").is_null());
+    set_model(
+        ui.get_device_rows(),
+        |m| ui.set_device_rows(m),
+        build_device_rows(v),
+    );
+}
+
+fn update_dgpu(ui: &Shell, v: &Vm) {
+    let session = v.get("session");
+    ui.set_session_available(!session.is_null() && session["processesSampled"] != false);
     ui.set_confirm_stop_label(
         v.confirmation
             .as_deref()
             .and_then(|s| s.strip_prefix("stop:"))
-            .unwrap_or("")
+            .and_then(|target| {
+                array(&session["processes"])
+                    .iter()
+                    .find(|p| format!("{}:{}", p["pid"], p["startTime"]) == target)
+            })
+            .map(|p| format!("{} · PID {}", string(&p["name"]), p["pid"]))
+            .unwrap_or_default()
             .into(),
     );
-    let procs: Vec<ProcessRowData> = array(&v.get("session")["processes"])
+    let procs: Vec<ProcessRowData> = array(&session["processes"])
         .iter()
+        .take(512)
         .map(|p| ProcessRowData {
             name: string(&p["name"]).into(),
             pid: string(&p["pid"]).into(),
@@ -2580,27 +2594,79 @@ fn update_power(ui: &Shell, v: &Vm) {
         .collect();
     set_model(ui.get_processes(), |m| ui.set_processes(m), procs);
 
-    set_model(
-        ui.get_device_rows(),
-        |m| ui.set_device_rows(m),
-        build_device_rows(v),
-    );
-
-    // Tab 2: dGPU status (zero wakeups when sleeping)
-    let cold = sleeping(&v.data);
-    let sys = v.get("GetSystemInfoJSON");
+    let tile = metrics::discrete(v);
     let gpu = v.get("GetDGpuInfoValuesJSON");
-    ui.set_dgpu_name(first_str(sys, &["dGpuModel", "dGPU"]).into());
-    ui.set_dgpu_sleeping(cold);
-    if !cold {
-        ui.set_dgpu_temp(scaled_unit(&gpu["temp"], " °C").into());
-        ui.set_dgpu_power(scaled_unit(&gpu["powerDraw"], " W").into());
-        ui.set_dgpu_clock(scaled_unit(&gpu["coreFrequency"], " MHz").into());
+    ui.set_dgpu_name(tile.model_name);
+    ui.set_dgpu_sleeping(tile.sleeping);
+    let state = if tile.sleeping {
+        format!("D3cold · {}", v.t(Asleep))
+    } else if !v.online {
+        v.t(Offline).to_string()
+    } else if session["gpuState"] == "active" {
+        v.t(GpuActive).to_string()
     } else {
-        ui.set_dgpu_temp(Default::default());
-        ui.set_dgpu_power(Default::default());
-        ui.set_dgpu_clock(Default::default());
+        v.t(NoSensorData).to_string()
+    };
+    ui.set_dgpu_state(state.into());
+    ui.set_dgpu_detail(
+        [tile.badge.as_str(), tile.health.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+            .into(),
+    );
+    let visible = !tile.sleeping && gpu.is_object();
+    ui.set_dgpu_readings(if visible {
+        metrics::gpu_readings(v)
+    } else {
+        Default::default()
+    });
+    ui.set_dgpu_limits(if visible {
+        metrics::gpu_limits(v)
+    } else {
+        Default::default()
+    });
+    ui.set_dgpu_ratio(if visible {
+        metrics::power_ratio(gpu)
+    } else {
+        -1.
+    });
+    update_mux(ui, v);
+}
+
+fn mux_label(mode: &str) -> &str {
+    match mode {
+        "mshybrid" => "MSHybrid",
+        "dynamic" => "Intel DDS",
+        "dgpu_only" => "dGPU only",
+        "igpu_only" => "iGPU only",
+        other => other,
     }
+}
+
+fn update_mux(ui: &Shell, v: &Vm) {
+    let mux = v.get("GetMuxStateJSON");
+    ui.set_mux_writable(mux["writable"] == true);
+    let mux_c: Vec<Choice> = array(&mux["supportedModes"])
+        .iter()
+        .map(|m| {
+            choice(
+                mux_label(m.as_str().unwrap_or("")),
+                format!("mux:{}", string(m)),
+                mux["bootMode"] == *m,
+            )
+        })
+        .collect();
+    set_model(ui.get_mux_choices(), |m| ui.set_mux_choices(m), mux_c);
+    ui.set_mux_confirm_mode(
+        v.confirmation
+            .as_deref()
+            .and_then(|s| s.strip_prefix("mux:"))
+            .map(mux_label)
+            .unwrap_or("")
+            .into(),
+    );
 }
 
 fn update_peripherals(view: &mut View, ui: &Shell, v: &Vm) {
@@ -2929,28 +2995,7 @@ fn update_settings(ui: &Shell, v: &Vm, backend: &str, opaque: bool, side_eff: i3
     };
     ui.set_effective_alpha(format!("{w_eff}% / {s_eff}% / {c_eff}%").into());
 
-    // Experimental MUX & Hotkeys
-    let mux = v.get("GetMuxStateJSON");
-    ui.set_mux_writable(mux["writable"] == true);
-    let mux_c: Vec<Choice> = array(&mux["supportedModes"])
-        .iter()
-        .map(|m| {
-            choice(
-                string(m),
-                format!("mux:{}", string(m)),
-                mux["bootMode"] == *m,
-            )
-        })
-        .collect();
-    set_model(ui.get_mux_choices(), |m| ui.set_mux_choices(m), mux_c);
-    ui.set_mux_confirm_mode(
-        v.confirmation
-            .as_deref()
-            .and_then(|s| s.strip_prefix("mux:"))
-            .unwrap_or("")
-            .into(),
-    );
-
+    update_mux(ui, v);
     let hk_rows: Vec<PolicyTripleRow> = ucc_core::VALID_HOTKEY_IDS
         .iter()
         .filter_map(|&key| {

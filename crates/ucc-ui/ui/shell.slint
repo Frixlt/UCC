@@ -25,6 +25,7 @@ import {
     LeaseRowData,
     MetricFilterItem,
     MetricTileData,
+    MetricStat,
     Palette,
     PendingChangeItem,
     PolicyTripleRow,
@@ -38,6 +39,7 @@ import { ActionButton, CurvePromptAnchor, CurvePromptLayer, SegmentedControl, Pi
 import { MonitorView, OverviewSummaryView } from "pages/overview.slint";
 import { ProfilesPage } from "pages/profiles.slint";
 import { CoolingPage } from "pages/cooling.slint";
+import { DgpuPage } from "pages/dgpu.slint";
 import { PowerPage } from "pages/power.slint";
 import { PeripheralsPage } from "pages/peripherals.slint";
 import { SettingsPage } from "pages/settings.slint";
@@ -377,6 +379,9 @@ export component Shell inherits Window {
     in property <int> profile-ctgp-min: 90;
     in property <int> profile-ctgp-max: 175;
     in property <int> profile-ctgp-val: 140;
+    in property <int> profile-boost-min;
+    in property <int> profile-boost-max;
+    in property <int> profile-boost-val;
     in property <bool> profile-ctgp-active;
     in property <bool> profile-new-open;
     in property <string> profile-new-name;
@@ -486,9 +491,11 @@ export component Shell inherits Window {
     in property <[DevicePolicyRow]> device-rows;
     in property <string> dgpu-name;
     in property <bool> dgpu-sleeping;
-    in property <string> dgpu-temp;
-    in property <string> dgpu-power;
-    in property <string> dgpu-clock;
+    in property <[MetricStat]> dgpu-readings;
+    in property <[MetricStat]> dgpu-limits;
+    in property <string> dgpu-state;
+    in property <string> dgpu-detail;
+    in property <float> dgpu-ratio;
     in property <[LeaseRowData]> leases;
 
     // Peripherals properties
@@ -622,7 +629,7 @@ export component Shell inherits Window {
                 padding-right: root.rail ? 10px : 14px;
                 padding-top: 18px;
                 padding-bottom: 16px;
-                spacing: 18px;
+                spacing: root.height < 670px ? 7px : 18px;
 
                 // Brand Box
                 Rectangle {
@@ -708,9 +715,9 @@ export component Shell inherits Window {
                     }
                 }
 
-                // 7 Primary Hubs
+                // Keep route IDs stable when inserting dGPU between cooling and power.
                 VerticalLayout {
-                    spacing: 5px;
+                    spacing: root.height < 670px ? 2px : 5px;
                     NavItemButton {
                         rail: root.rail; label: root.t.hubs[0]; icon-d: Icons.home;
                         active: !root.is-utility && !root.search && root.hub == 0;
@@ -735,6 +742,15 @@ export component Shell inherits Window {
                         clicked => { root.action("hub:2"); }
                         hovered(on, ax, ay) => {
                             if root.rail && on { root.tip-text = root.t.hubs[2]; root.tip-anchor-x = ax; root.tip-anchor-y = ay; root.tip-below = false; }
+                            else if !on { root.tip-text = ""; }
+                        }
+                    }
+                    NavItemButton {
+                        rail: root.rail; label: root.t.hubs[9]; icon-d: Icons.gpu;
+                        active: !root.search && root.hub == 9;
+                        clicked => { root.action("hub:9"); }
+                        hovered(on, ax, ay) => {
+                            if root.rail && on { root.tip-text = root.t.hubs[9]; root.tip-anchor-x = ax; root.tip-anchor-y = ay; root.tip-below = false; }
                             else if !on { root.tip-text = ""; }
                         }
                     }
@@ -1255,6 +1271,10 @@ export component Shell inherits Window {
                             ctgp-min: root.profile-ctgp-min;
                             ctgp-max: root.profile-ctgp-max;
                             ctgp-val: root.profile-ctgp-val;
+                            boost-min: root.profile-boost-min;
+                            boost-max: root.profile-boost-max;
+                            boost-val: root.profile-boost-val;
+                            adapter: root.power;
                             ctgp-active: root.profile-ctgp-active;
                             new-profile-open: root.profile-new-open;
                             new-profile-name: root.profile-new-name;
@@ -1384,15 +1404,26 @@ export component Shell inherits Window {
                             policy-enabled: root.policy-enabled;
                             wake-only-lid-kb: root.wake-only-lid-kb;
                             active-profile-name: root.profile-name;
+                            device-rows: root.device-rows;
+                            action(a) => { root.action(a); }
+                        }
+
+                        if !root.search && root.hub == 9: DgpuPage {
+                            t: root.t;
+                            online: root.online;
                             session-available: root.session-available;
                             processes: root.processes;
                             confirm-stop-label: root.confirm-stop-label;
-                            device-rows: root.device-rows;
-                            dgpu-name: root.dgpu-name;
-                            dgpu-sleeping: root.dgpu-sleeping;
-                            dgpu-temp: root.dgpu-temp;
-                            dgpu-power: root.dgpu-power;
-                            dgpu-clock: root.dgpu-clock;
+                            model-name: root.dgpu-name;
+                            sleeping: root.dgpu-sleeping;
+                            readings: root.dgpu-readings;
+                            limits: root.dgpu-limits;
+                            state: root.dgpu-state;
+                            detail: root.dgpu-detail;
+                            power-ratio: root.dgpu-ratio;
+                            mux-writable: root.mux-writable;
+                            mux-choices: root.mux-choices;
+                            mux-confirm-mode: root.mux-confirm-mode;
                             action(a) => { root.action(a); }
                         }
 

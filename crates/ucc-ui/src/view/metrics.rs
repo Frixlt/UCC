@@ -99,6 +99,14 @@ pub(crate) fn cpu(v: &Vm, temp: &Value, samples: &[f64]) -> MetricTileData {
 }
 
 pub(crate) fn gpu(v: &Vm, dgpu_samples: &[f64]) -> MetricTileData {
+    gpu_tile(v, dgpu_samples, v.show_igpu)
+}
+
+pub(crate) fn discrete(v: &Vm) -> MetricTileData {
+    gpu_tile(v, &[], false)
+}
+
+fn gpu_tile(v: &Vm, dgpu_samples: &[f64], show_igpu: bool) -> MetricTileData {
     let sys = v.get("GetSystemInfoJSON");
     let integrated = v.get("GetIGpuInfoValuesJSON");
     let name = first_str(sys, &["iGpuModel", "iGPU"]);
@@ -107,7 +115,7 @@ pub(crate) fn gpu(v: &Vm, dgpu_samples: &[f64]) -> MetricTileData {
         || ["temp", "coreFrequency", "powerDraw"]
             .iter()
             .any(|k| reading(&integrated[k]).is_some());
-    let igpu = v.show_igpu && switchable;
+    let igpu = show_igpu && switchable;
     let gpu = if igpu {
         integrated
     } else {
@@ -183,10 +191,62 @@ pub(crate) fn gpu(v: &Vm, dgpu_samples: &[f64]) -> MetricTileData {
         tile.stats = stats([
             stat("cTGP", &gpu["ctgpW"], " W"),
             stat("Boost", &gpu["dynamicBoostW"], " W"),
-            stat(v.t(LimitWord), &gpu["enforcedPowerLimit"], " W"),
+            stat(v.t(GpuCurrent), &gpu["enforcedPowerLimit"], " W"),
         ]);
     }
     tile
+}
+
+pub(super) fn gpu_readings(v: &Vm) -> ModelRc<MetricStat> {
+    let gpu = v.get("GetDGpuInfoValuesJSON");
+    stats([
+        MetricStat {
+            label: v.t(GpuNow).into(),
+            value: watts(&gpu["powerDraw"]).into(),
+        },
+        stat("GPU", &gpu["temp"], " °C"),
+        stat(v.t(GpuClock), &gpu["coreFrequency"], " MHz"),
+        stat("VRAM", &gpu["vramFrequency"], " MHz"),
+        stat(v.t(GpuVoltage), &gpu["coreVoltageMv"], " mV"),
+    ])
+}
+
+pub(crate) fn power_ratio(gpu: &Value) -> f32 {
+    match (
+        reading(&gpu["powerDraw"]),
+        reading(&gpu["enforcedPowerLimit"]),
+    ) {
+        (Some(draw), Some(limit)) if limit > 0. => (draw / limit).min(1.) as f32,
+        _ => -1.,
+    }
+}
+
+pub(super) fn gpu_limits(v: &Vm) -> ModelRc<MetricStat> {
+    let gpu = v.get("GetDGpuInfoValuesJSON");
+    stats([
+        stat("cTGP", &gpu["ctgpW"], " W"),
+        stat("Dynamic Boost", &gpu["dynamicBoostW"], " W"),
+        stat(v.t(GpuDriver), &gpu["enforcedPowerLimit"], " W"),
+    ])
+}
+
+pub(crate) fn power_source(v: &Vm) -> String {
+    use crate::settings::PowerSource;
+    let adapter = &v.get("GetSystemInfoJSON")["powerAdapter"];
+    let (label, connected, watts) = match v.power {
+        PowerSource::Unknown => return v.t(Unknown).to_owned(),
+        PowerSource::Battery => return v.t(Battery).to_owned(),
+        PowerSource::Ac if v.get("GetPowerPolicyJSON")["real_power_source"] == "type_c" => {
+            ("USB-C PD", "usbPdConnected", "usbPdWatts")
+        }
+        PowerSource::Ac => ("AC", "dcConnected", "dcWatts"),
+    };
+    if adapter[connected] == true {
+        if let Some(w) = adapter[watts].as_u64().filter(|w| (1..=420).contains(w)) {
+            return format!("{label} {w} W");
+        }
+    }
+    label.to_owned()
 }
 
 pub(crate) fn battery(v: &Vm) -> MetricTileData {
