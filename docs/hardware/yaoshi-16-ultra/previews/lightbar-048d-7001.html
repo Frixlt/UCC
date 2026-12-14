@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ITE 8233 Lightbar (048D:7001) — Interactive RGB Preview</title>
+<style>
+
+:root {
+  --bg: #0b0e14;
+  --panel: #121722;
+  --panel-2: #171e2c;
+  --border: #253047;
+  --text: #e6edf7;
+  --muted: #8b9bb4;
+  --accent: #38bdf8;
+  --accent-2: #818cf8;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  background: radial-gradient(circle at top, #131b2e 0%, var(--bg) 60%);
+  color: var(--text);
+  min-height: 100vh;
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(11, 14, 20, 0.85);
+  backdrop-filter: blur(8px);
+}
+header h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: 0.2px; }
+header .sub { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+nav { display: flex; gap: 8px; flex-wrap: wrap; }
+nav a {
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 13px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  transition: all 0.15s ease;
+}
+nav a:hover, nav a.active {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.12);
+}
+main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 40px; }
+.grid { display: grid; grid-template-columns: 320px 1fr; gap: 20px; align-items: start; }
+@media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+.card h2 {
+  margin: 0 0 14px;
+  font-size: 14px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--accent);
+}
+.ctrl { margin-bottom: 14px; }
+.ctrl label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.ctrl label span.val { color: var(--text); font-family: var(--mono); }
+select, input[type="range"], button {
+  width: 100%;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+input[type="range"] { padding: 4px 0; cursor: pointer; accent-color: var(--accent); }
+button { cursor: pointer; font-weight: 600; transition: all 0.15s ease; }
+button:hover { border-color: var(--accent); background: #1e293b; }
+button.primary { background: linear-gradient(135deg, #0284c7, #4f46e5); border: none; }
+button.primary:hover { filter: brightness(1.12); }
+.row-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.palette { display: flex; gap: 6px; flex-wrap: wrap; }
+.palette input[type="color"] {
+  width: 34px; height: 30px; padding: 2px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--panel-2); cursor: pointer;
+}
+.hex-box {
+  background: #070a10;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: #a5f3fc;
+  overflow-x: auto;
+  white-space: pre;
+}
+.badge {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+}
+.badge.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); }
+.badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
+.badge.danger { color: var(--danger); border-color: rgba(248, 113, 113, 0.4); }
+
+.chassis-stage {
+  background: radial-gradient(ellipse at center, #182032 0%, #090c12 75%);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 28px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  align-items: center;
+}
+.laptop-front {
+  width: 100%;
+  max-width: 720px;
+  background: linear-gradient(180deg, #222938 0%, #141923 100%);
+  border: 1px solid #334155;
+  border-radius: 12px 12px 20px 20px;
+  padding: 18px 22px 14px;
+  position: relative;
+}
+.bar-label { font-size: 11px; font-family: var(--mono); color: var(--muted); margin-bottom: 10px; display: flex; justify-content: space-between; }
+.led-strip {
+  display: grid;
+  grid-template-columns: repeat(24, 1fr);
+  gap: 3px;
+  height: 16px;
+  padding: 2px 6px;
+  background: #07090e;
+  border-radius: 999px;
+  border: 1px solid #1e293b;
+}
+.led-seg { border-radius: 999px; transition: background 0.04s linear; }
+.guard-banner {
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  background: rgba(52, 211, 153, 0.08);
+  color: #a7f3d0;
+}
+.guard-banner.danger {
+  border-color: rgba(248, 113, 113, 0.5);
+  background: rgba(248, 113, 113, 0.12);
+  color: #fecaca;
+}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Лайтбар ITE 8233 (FW 31.05) — Front Bar (0x22) &amp; Hinge (0x21)</h1>
+    <div class="sub">VID:PID 048D:7001 • UsagePage 0xFF03 / Usage 0x0002 • 9B Feature Report • Яркость 0..100</div>
+  </div>
+  <nav>
+    <a href="index.html">Обзор</a>
+    <a href="keyboard-048d-600b.html">Клавиатура 048D:600B</a>
+    <a href="lightbar-048d-7001.html" class="active">Лайтбар 048D:7001</a>
+    <a href="lid-logo-048d-7001-ec.html">Логотип крышки</a>
+  </nav>
+</header>
+<main>
+  <div class="grid">
+    <div class="card">
+      <h2>Управление ITE 8233</h2>
+      <div class="ctrl">
+        <label>Целевая зона (ctrl / zone) <span class="val" id="zoneVal">0x22 / 0x02</span></label>
+        <select id="zone">
+          <option value="2" selected>Zone 2 (ctrl=0x22) — Front / Base Bar</option>
+          <option value="1">Zone 1 (ctrl=0x21) — Hinge Bar</option>
+          <option value="sync">Sync (0x21 + 0x22) — Обе зоны</option>
+        </select>
+      </div>
+      <div class="ctrl">
+        <label>Эффект FW (buf[3]) <span class="val" id="fxHex">0x03</span></label>
+        <select id="effect">
+          <option value="0x01">0x01 — Static (color_arg=0x01)</option>
+          <option value="0x02">0x02 — Breathing (7 слотов, 0x08)</option>
+          <option value="0x03" selected>0x03 — Wave (Волна)</option>
+          <option value="0x04">0x04 — Impact (UI 0x0D → 0x04)</option>
+          <option value="0x05">0x05 — Thinking (UI 0x21 → 0x05)</option>
+          <option value="0x06">0x06 — Raindrop (UI 0x0A → 0x06)</option>
+          <option value="0x07">0x07 — Dawn (7× #00C0FF, Sync)</option>
+          <option value="0x08">0x08 — Sync Rainbow (7 цветов)</option>
+        </select>
+      </div>
+      <div class="ctrl">
+        <label>Яркость UI 0..4 (wire 0..100) <span class="val" id="brtVal">3 → 0x4B (75)</span></label>
+        <input type="range" id="brightness" min="0" max="4" value="3">
+      </div>
+      <div class="ctrl">
+        <label>Скорость UI 0..4 (wire 10..1) <span class="val" id="spdVal">2 → 0x05</span></label>
+        <input type="range" id="speed" min="0" max="4" value="2">
+      </div>
+      <div class="ctrl">
+        <label>Направление (buf[7]) <span class="val" id="dirVal">0x01</span></label>
+        <select id="direction">
+          <option value="1" selected>0x01 — Left → Right</option>
+          <option value="2">0x02 — Right → Left</option>
+          <option value="0">0x00 — None</option>
+        </select>
+      </div>
+      <div class="ctrl">
+        <label>Палитра 0x14 (сырой RGB, слоты 1..7)</label>
+        <div class="palette" id="paletteBox"></div>
+      </div>
+      <div class="ctrl">
+        <label>Защита от ENODEV (0x08 0x05 Stop FX)</label>
+        <select id="guardMode">
+          <option value="safe" selected>ВКЛ — слать 0x08 0x05 перед сменой FX</option>
+          <option value="unsafe">ВЫКЛ — риск USB ENODEV при 0x02 → 0x03</option>
+        </select>
+      </div>
+      <div class="row-btns">
+        <button id="powerBtn" class="primary">Питание: ВКЛ</button>
+        <button id="saveBtn">save = 0x00 (RAM)</button>
+      </div>
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:18px;">
+      <div class="card">
+        <h2>Визуализация корпуса YAOSHI 16 Ultra</h2>
+        <div class="chassis-stage">
+          <div class="laptop-front">
+            <div class="bar-label"><span>ZONE 1 — HINGE LIGHTBAR (ctrl=0x21)</span><span id="hingeState">STANDBY</span></div>
+            <div class="led-strip" id="hingeStrip"></div>
+          </div>
+          <div class="laptop-front">
+            <div class="bar-label"><span>ZONE 2 — FRONT LIGHTBAR (ctrl=0x22)</span><span id="frontState">ACTIVE</span></div>
+            <div class="led-strip" id="frontStrip"></div>
+          </div>
+        </div>
+        <div id="guardBanner" class="guard-banner" style="margin-top:14px;"></div>
+      </div>
+
+      <div class="card">
+        <h2>Последовательность 9-байтных Feature Report (FW 31.05)</h2>
+        <div class="hex-box" id="hexOut"></div>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+const WIRE_BRT = [0, 25, 50, 75, 100];
+const WIRE_SPD = [10, 7, 5, 3, 1];
+let palette = ['#ff0000','#ffa500','#ffff00','#00ff00','#0000ff','#00ffff','#8b00ff'];
+let powerOn = true, saveFlash = 0, lastFx = 0x03;
+
+function mkStrip(id) {
+  const el = document.getElementById(id);
+  const segs = [];
+  for (let i = 0; i < 24; i++) {
+    const s = document.createElement('div');
+    s.className = 'led-seg';
+    el.appendChild(s);
+    segs.push(s);
+  }
+  return segs;
+}
+const hingeSegs = mkStrip('hingeStrip');
+const frontSegs = mkStrip('frontStrip');
+
+const paletteBox = document.getElementById('paletteBox');
+palette.forEach((hex, idx) => {
+  const inp = document.createElement('input');
+  inp.type = 'color'; inp.value = hex; inp.title = 'Slot ' + (idx + 1);
+  inp.addEventListener('input', () => { palette[idx] = inp.value; updateHex(); });
+  paletteBox.appendChild(inp);
+});
+
+const h2 = n => n.toString(16).toUpperCase().padStart(2, '0');
+const fmt9 = a => '[' + a.map(h2).join(' ') + ']';
+const hexToRgb = h => { const v = parseInt(h.slice(1),16); return [(v>>16)&255,(v>>8)&255,v&255]; };
+function samplePal(t, pal) {
+  const n = pal.length, x = ((t%1)+1)%1 * n, i0 = Math.floor(x)%n, i1 = (i0+1)%n, f = x - Math.floor(x);
+  const c0 = hexToRgb(pal[i0]), c1 = hexToRgb(pal[i1]);
+  return [Math.round(c0[0]+(c1[0]-c0[0])*f), Math.round(c0[1]+(c1[1]-c0[1])*f), Math.round(c0[2]+(c1[2]-c0[2])*f)];
+}
+
+document.getElementById('powerBtn').onclick = e => { powerOn = !powerOn; e.target.textContent = powerOn ? 'Питание: ВКЛ' : 'Питание: ВЫКЛ'; updateHex(); };
+document.getElementById('saveBtn').onclick = e => { saveFlash = saveFlash ? 0 : 1; e.target.textContent = saveFlash ? 'save = 0x01 (Flash +200ms)' : 'save = 0x00 (RAM)'; updateHex(); };
+['zone','effect','brightness','speed','direction','guardMode'].forEach(id => {
+  document.getElementById(id).addEventListener('input', () => {
+    const newFx = parseInt(document.getElementById('effect').value, 16);
+    updateHex(lastFx, newFx);
+    lastFx = newFx;
+  });
+});
+
+function updateHex(prevFx = lastFx, curFx = parseInt(document.getElementById('effect').value, 16)) {
+  const z = document.getElementById('zone').value;
+  const bUi = +document.getElementById('brightness').value;
+  const sUi = +document.getElementById('speed').value;
+  const dir = +document.getElementById('direction').value;
+  const guard = document.getElementById('guardMode').value === 'safe';
+  const bWire = WIRE_BRT[bUi], sWire = WIRE_SPD[sUi];
+  const zones = z === 'sync' ? [1, 2] : [+z];
+
+  document.getElementById('zoneVal').textContent = z === 'sync' ? '0x21+0x22' : `0x${h2(0x20+zones[0])} / 0x0${zones[0]}`;
+  document.getElementById('fxHex').textContent = '0x' + h2(curFx);
+  document.getElementById('brtVal').textContent = `${bUi} → 0x${h2(bWire)} (${bWire})`;
+  document.getElementById('spdVal').textContent = `${sUi} → 0x${h2(sWire)}`;
+  document.getElementById('dirVal').textContent = '0x' + h2(dir);
+  document.getElementById('hingeState').textContent = (powerOn && zones.includes(1)) ? 'ACTIVE' : 'OFF';
+  document.getElementById('frontState').textContent = (powerOn && zones.includes(2)) ? 'ACTIVE' : 'OFF';
+
+  const banner = document.getElementById('guardBanner');
+  if (!guard && prevFx === 0x02 && curFx === 0x03) {
+    banner.className = 'guard-banner danger';
+    banner.textContent = '⚠ ВНИМАНИЕ: переход 0x02 (Breathing) → 0x03 (Wave) БЕЗ предварительного Stop FX (0x08 0x05) на FW 31.05 вызывает сброс MCU и USB ENODEV!';
+  } else if (!guard) {
+    banner.className = 'guard-banner danger';
+    banner.textContent = '⚠ Защита ENODEV отключена. Для безопасности на ITE 8233 всегда отправляйте [00 08 05 00...] + Sleep(20ms) при смене эффекта.';
+  } else {
+    banner.className = 'guard-banner';
+    banner.textContent = '✓ Безопасная последовательность FW 31.05: Stop FX (0x08 0x05) → Sleep(20ms) → Палитра 0x14 → Эффект 0x08 (color_arg != 0x00).';
+  }
+
+  const lines = [];
+  if (!powerOn) {
+    lines.push('TX 0x08 Stop FX: ' + fmt9([0x00,0x08,0x05,0x00,0x00,0x00,0x00,0x00,0x00]) + '  // Sleep(20ms)');
+    for (const zn of zones) {
+      lines.push(`TX 0x08 Zone ${zn} Off: ${fmt9([0x00,0x08,0x01,zn,0x00,0x00,0x00,0x00,0x00])}  // Sleep(20ms)`);
+      lines.push(`TX 0x08 Reset ${zn}:    ${fmt9([0x00,0x08,0x20+zn,0xFF,0x01,0x32,0x00,0x00,0x01])}  // Sleep(20ms)`);
+      lines.push(`TX 0x1A Timeout:   ${fmt9([0x00,0x1A,zn,0x00,0x00,0x00,0x00,0x00,0x01])}`);
+    }
+  } else {
+    if (guard) lines.push('TX 0x08 Stop FX:   ' + fmt9([0x00,0x08,0x05,0x00,0x00,0x00,0x00,0x00,0x00]) + '  // Sleep(20ms)');
+    const isCirc = [0x02, 0x03, 0x04, 0x07, 0x08].includes(curFx);
+    const colorArg = isCirc ? 0x08 : 0x01;
+    const effDir = (curFx === 0x03 || isCirc) ? dir : 0x00;
+    const palNote = saveFlash ? '// Flash: +100ms pre & +120ms post' : '// Sleep(20ms)';
+    const txZones = (curFx === 0x07 || curFx === 0x08) ? [1, 2] : zones;
+    for (const zn of txZones) {
+      if (isCirc) {
+        const usePal = curFx === 0x07 ? Array(7).fill('#00c0ff') : palette;
+        lines.push(`// Zone ${zn} (ctrl=0x${h2(0x20+zn)}): 7-slot palette (7 -> 1) ${palNote}`);
+        for (let slot = 7; slot >= 1; slot--) {
+          const c = hexToRgb(usePal[slot-1]);
+          lines.push(`TX 0x14 (slot ${slot}): ${fmt9([0x00,0x14,zn,slot,c[0],c[1],c[2],0x00,saveFlash])}`);
+        }
+      } else {
+        const c = hexToRgb(palette[0]);
+        lines.push(`TX 0x14 (slot 1):  ${fmt9([0x00,0x14,zn,0x01,c[0],c[1],c[2],0x00,saveFlash])}  ${palNote}`);
+      }
+      lines.push(`TX 0x08 (Effect):  ${fmt9([0x00,0x08,0x20+zn,curFx,sWire,bWire,colorArg,effDir,saveFlash])}  // Sleep(20ms)`);
+    }
+  }
+  document.getElementById('hexOut').textContent = lines.join('\n');
+}
+
+function render(now) {
+  const z = document.getElementById('zone').value;
+  const fx = parseInt(document.getElementById('effect').value, 16);
+  const bScale = powerOn ? (WIRE_BRT[+document.getElementById('brightness').value] / 100) : 0;
+  const spdFactor = 1.8 / (WIRE_SPD[+document.getElementById('speed').value] * 0.28);
+  const dir = +document.getElementById('direction').value;
+  const t = (now / 1000) * spdFactor;
+  const activeZones = z === 'sync' ? [1, 2] : [+z];
+
+  const paintStrip = (segs, active) => {
+    for (let i = 0; i < segs.length; i++) {
+      let rgb = [0, 0, 0];
+      if (active && bScale > 0) {
+        const p = dir === 2 ? (1 - i / 23) : (i / 23);
+        if (fx === 0x01) rgb = hexToRgb(palette[0]);
+        else if (fx === 0x02) {
+          const ci = Math.floor(t * 0.25) % 7;
+          const k = 0.5 - 0.5 * Math.cos(t * 2.4);
+          rgb = hexToRgb(palette[ci]).map(v => v * k);
+        } else if (fx === 0x03 || fx === 0x08) {
+          rgb = samplePal(p - t * 0.3, palette);
+        } else if (fx === 0x04) {
+          const center = Math.abs(p - 0.5) * 2;
+          const wave = Math.max(0, 1 - Math.abs(center - ((t * 0.7) % 1.2)) * 4.5);
+          rgb = samplePal(t * 0.15, palette).map(v => v * wave);
+        } else if (fx === 0x05) {
+          const pos = 0.5 + 0.42 * Math.sin(t * 1.8);
+          const k = Math.max(0.08, 1 - Math.abs(p - pos) * 4.2);
+          rgb = hexToRgb(palette[0]).map(v => v * k);
+        } else if (fx === 0x06) {
+          const h = Math.sin(i * 31.7 + Math.floor(t * 5) * 19.3) * 43758.5453;
+          const f = h - Math.floor(h);
+          rgb = f > 0.78 ? hexToRgb(palette[0]) : [10, 14, 24];
+        } else if (fx === 0x07) {
+          const k = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(p * 3.14 - t * 1.5));
+          rgb = [0, 192 * k, 255 * k];
+        }
+      }
+      const R = Math.round(rgb[0]*bScale), G = Math.round(rgb[1]*bScale), B = Math.round(rgb[2]*bScale);
+      segs[i].style.background = `rgb(${R},${G},${B})`;
+      segs[i].style.boxShadow = (R+G+B > 15) ? `0 0 14px rgba(${R},${G},${B},0.85)` : 'none';
+    }
+  };
+  paintStrip(hingeSegs, activeZones.includes(1));
+  paintStrip(frontSegs, activeZones.includes(2));
+  requestAnimationFrame(render);
+}
+updateHex();
+requestAnimationFrame(render);
+</script>
+</body>
+</html>

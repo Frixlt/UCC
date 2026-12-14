@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ITE 8291 Keyboard (048D:600B) — Interactive RGB Preview</title>
+<style>
+
+:root {
+  --bg: #0b0e14;
+  --panel: #121722;
+  --panel-2: #171e2c;
+  --border: #253047;
+  --text: #e6edf7;
+  --muted: #8b9bb4;
+  --accent: #38bdf8;
+  --accent-2: #818cf8;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  background: radial-gradient(circle at top, #131b2e 0%, var(--bg) 60%);
+  color: var(--text);
+  min-height: 100vh;
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(11, 14, 20, 0.85);
+  backdrop-filter: blur(8px);
+}
+header h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: 0.2px; }
+header .sub { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+nav { display: flex; gap: 8px; flex-wrap: wrap; }
+nav a {
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 13px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  transition: all 0.15s ease;
+}
+nav a:hover, nav a.active {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.12);
+}
+main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 40px; }
+.grid { display: grid; grid-template-columns: 320px 1fr; gap: 20px; align-items: start; }
+@media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+.card h2 {
+  margin: 0 0 14px;
+  font-size: 14px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--accent);
+}
+.ctrl { margin-bottom: 14px; }
+.ctrl label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.ctrl label span.val { color: var(--text); font-family: var(--mono); }
+select, input[type="range"], button {
+  width: 100%;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+input[type="range"] { padding: 4px 0; cursor: pointer; accent-color: var(--accent); }
+button { cursor: pointer; font-weight: 600; transition: all 0.15s ease; }
+button:hover { border-color: var(--accent); background: #1e293b; }
+button.primary { background: linear-gradient(135deg, #0284c7, #4f46e5); border: none; }
+button.primary:hover { filter: brightness(1.12); }
+.row-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.palette { display: flex; gap: 6px; flex-wrap: wrap; }
+.palette input[type="color"] {
+  width: 34px; height: 30px; padding: 2px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--panel-2); cursor: pointer;
+}
+.hex-box {
+  background: #070a10;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: #a5f3fc;
+  overflow-x: auto;
+  white-space: pre;
+}
+.badge {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+}
+.badge.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); }
+.badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
+.badge.danger { color: var(--danger); border-color: rgba(248, 113, 113, 0.4); }
+
+.kb-chassis {
+  background: linear-gradient(180deg, #161c28 0%, #0d1119 100%);
+  border: 2px solid #2a354d;
+  border-radius: 16px;
+  padding: 18px;
+  box-shadow: inset 0 2px 18px rgba(0,0,0,0.7), 0 18px 40px rgba(0,0,0,0.5);
+}
+.kb-grid {
+  display: grid;
+  grid-template-columns: repeat(21, minmax(0, 1fr));
+  gap: 5px;
+}
+.key {
+  aspect-ratio: 1 / 0.92;
+  border-radius: 6px;
+  background: #141923;
+  border: 1px solid #2a3447;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-family: var(--mono);
+  color: rgba(255,255,255,0.85);
+  user-select: none;
+  cursor: pointer;
+  transition: transform 0.06s ease;
+  position: relative;
+  overflow: hidden;
+}
+.key:hover { transform: scale(1.06); z-index: 2; border-color: #fff; }
+.key.empty { visibility: hidden; pointer-events: none; }
+.legend { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Клавиатура ITE 8291 — Per-Key RGB (6×21 = 126 LED)</h1>
+    <div class="sub">VID:PID 048D:600B • UsagePage 0xFF03 / Usage 0x0001 • Feature 9B + Output 65B (Planar BGR 0x16 / Col-Major 0x12)</div>
+  </div>
+  <nav>
+    <a href="index.html">Обзор</a>
+    <a href="keyboard-048d-600b.html" class="active">Клавиатура 048D:600B</a>
+    <a href="lightbar-048d-7001.html">Лайтбар 048D:7001</a>
+    <a href="lid-logo-048d-7001-ec.html">Логотип крышки</a>
+  </nav>
+</header>
+<main>
+  <div class="grid">
+    <div class="card">
+      <h2>Параметры 0x08 / 0x14</h2>
+      <div class="ctrl">
+        <label>Эффект (buf[3]) <span class="val" id="fxHex">0x05</span></label>
+        <select id="effect">
+          <option value="0x01">0x01 — Static (Один цвет)</option>
+          <option value="0x02">0x02 — Breathing (Дыхание)</option>
+          <option value="0x03">0x03 — Wave (Волна)</option>
+          <option value="0x04">0x04 — Reactive (Отклик на клик)</option>
+          <option value="0x05" selected>0x05 — Rainbow (Радуга, дефолт)</option>
+          <option value="0x06">0x06 — Ripple (Круги от клика)</option>
+          <option value="0x07">0x07 — Dawn (Рассвет)</option>
+          <option value="0x09">0x09 — Marquee (Бегущая строка)</option>
+          <option value="0x0A">0x0A — Raindrop (Капли дождя)</option>
+          <option value="0x0E">0x0E — Aurora (Северное сияние)</option>
+          <option value="0x11">0x11 — Spark (Искры)</option>
+          <option value="0x33">0x33 — UserMode (Поклавишный редактор)</option>
+        </select>
+      </div>
+      <div class="ctrl">
+        <label>Яркость UI 0..4 (wire 0..50) <span class="val" id="brtVal">3 → 0x24 (36)</span></label>
+        <input type="range" id="brightness" min="0" max="4" value="3">
+      </div>
+      <div class="ctrl">
+        <label>Скорость UI 0..4 (wire 10..1) <span class="val" id="spdVal">2 → 0x05</span></label>
+        <input type="range" id="speed" min="0" max="4" value="2">
+      </div>
+      <div class="ctrl">
+        <label>Направление (buf[7]) <span class="val" id="dirVal">0x01</span></label>
+        <select id="direction">
+          <option value="1" selected>0x01 — Left → Right</option>
+          <option value="2">0x02 — Right → Left</option>
+          <option value="3">0x03 — Down → Up</option>
+          <option value="4">0x04 — Up → Down</option>
+          <option value="0">0x00 — None</option>
+        </select>
+      </div>
+      <div class="ctrl">
+        <label>Калибровка WKDColor <span class="val" id="wkdVal">3nd/3p1nd</span></label>
+        <select id="wkd">
+          <option value="raw">Raw RGB (без калибровки)</option>
+          <option value="3nd" selected>cheatRGB_HIDKeyboard3 (3nd/3p1nd)</option>
+          <option value="2p2_ev">2p2nd EVERGREEN_CIE (0xA2=8)</option>
+          <option value="2p2_lo">2p2nd LITEON_CIE_USUK</option>
+        </select>
+      </div>
+      <div class="ctrl">
+        <label>7-слотовая палитра (0x14 slots 1..7)</label>
+        <div class="palette" id="paletteBox"></div>
+      </div>
+      <div class="ctrl" id="paintCtrl" style="display:none;">
+        <label>Кисть UserMode (клик по клавише)</label>
+        <div class="row-btns">
+          <input type="color" id="brushColor" value="#38bdf8" style="height:36px;">
+          <button id="fillAllBtn">Залить все</button>
+        </div>
+      </div>
+      <div class="row-btns">
+        <button id="powerBtn" class="primary">Питание: ВКЛ</button>
+        <button id="saveToggleBtn">save = 0x00 (RAM)</button>
+      </div>
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:18px;">
+      <div class="card">
+        <h2>Матрица 6×21 (кликните по клавишам для Reactive / Ripple / UserMode)</h2>
+        <div class="kb-chassis">
+          <div class="kb-grid" id="kbGrid"></div>
+        </div>
+        <div class="legend">
+          <span class="badge ok">126 LED (rows 5..0 bottom-to-top)</span>
+          <span class="badge">Mutex + Sleep(20 ms)</span>
+          <span class="badge">0x14 Sleep(100 ms)</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Живой HID-инспектор (9B Feature / 65B Output)</h2>
+        <div class="hex-box" id="hexOut"></div>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+const ROWS = 6, COLS = 21;
+const WIRE_BRT = [0, 8, 22, 36, 50];
+const WIRE_SPD = [10, 7, 5, 3, 1];
+const DEFAULT_PALETTE = ['#ff0000','#ffa500','#ffff00','#00ff00','#0000ff','#00ffff','#8b00ff'];
+const LABELS = [
+  ['ESC','F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12','INS','DEL','PGU','PGD','/','*','-','+'],
+  ['`','1','2','3','4','5','6','7','8','9','0','-','=','BKSP','','','NUM','7','8','9',''],
+  ['TAB','Q','W','E','R','T','Y','U','I','O','P','[',']','\\','','','4','5','6','',''],
+  ['CAPS','A','S','D','F','G','H','J','K','L',';',"'",'ENTER','','','','1','2','3','ENT',''],
+  ['SHFT','Z','X','C','V','B','N','M',',','.','/','RSHF','','','UP','','0','','.','',''],
+  ['CTRL','FN','WIN','ALT','','SPACE','','','','ALT','CTRL','','','LT','DN','RT','','','','','']
+];
+
+let palette = [...DEFAULT_PALETTE];
+let powerOn = true;
+let saveFlash = 0;
+let userFrame = Array.from({length: ROWS * COLS}, () => [56, 189, 248]);
+let pulses = [];
+let drops = Array.from({length: 18}, () => ({r: Math.random()*6, c: Math.floor(Math.random()*21), life: Math.random(), ci: Math.floor(Math.random()*7)}));
+
+const kbGrid = document.getElementById('kbGrid');
+const keyEls = [];
+for (let r = 0; r < ROWS; r++) {
+  for (let c = 0; c < COLS; c++) {
+    const el = document.createElement('div');
+    const lbl = LABELS[r][c];
+    el.className = 'key' + (lbl === '' ? ' empty' : '');
+    el.textContent = lbl;
+    el.dataset.r = r;
+    el.dataset.c = c;
+    el.addEventListener('click', () => onKeyClick(r, c));
+    kbGrid.appendChild(el);
+    keyEls.push(el);
+  }
+}
+
+const paletteBox = document.getElementById('paletteBox');
+palette.forEach((hex, idx) => {
+  const inp = document.createElement('input');
+  inp.type = 'color';
+  inp.value = hex;
+  inp.title = 'Slot ' + (idx + 1);
+  inp.addEventListener('input', () => { palette[idx] = inp.value; updateHex(); });
+  paletteBox.appendChild(inp);
+});
+
+function hexToRgb(h) {
+  const v = parseInt(h.slice(1), 16);
+  return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+}
+function wkdCalibrate([r, g, b], mode) {
+  if (mode === 'raw') return [r, g, b];
+  if (mode === '2p2_ev') return [r, (g * 70 / 255) | 0, (b * 80 / 255) | 0];
+  if (mode === '2p2_lo') return [(r * 220 / 255) | 0, (g * 120 / 255) | 0, (b * 110 / 255) | 0];
+  if (r===255 && g===255 && b===255) return [125,255,185];
+  if (r===255 && g===165 && b===0) return [255,125,0];
+  if (r===255 && g===255 && b===0) return [210,255,0];
+  if (r===0 && g===0 && b===255) return [0,20,255];
+  if (r===139 && g===0 && b===255) return [110,0,255];
+  return [r, g, b];
+}
+function samplePalette(t) {
+  const n = palette.length;
+  const x = ((t % 1) + 1) % 1 * n;
+  const i0 = Math.floor(x) % n, i1 = (i0 + 1) % n, f = x - Math.floor(x);
+  const c0 = hexToRgb(palette[i0]), c1 = hexToRgb(palette[i1]);
+  return [Math.round(c0[0]+(c1[0]-c0[0])*f), Math.round(c0[1]+(c1[1]-c0[1])*f), Math.round(c0[2]+(c1[2]-c0[2])*f)];
+}
+function onKeyClick(r, c) {
+  const fx = parseInt(document.getElementById('effect').value, 16);
+  if (fx === 0x33) {
+    userFrame[r * COLS + c] = hexToRgb(document.getElementById('brushColor').value);
+    updateHex();
+  } else {
+    pulses.push({r, c, t0: performance.now()});
+  }
+}
+
+document.getElementById('fillAllBtn').onclick = () => {
+  const rgb = hexToRgb(document.getElementById('brushColor').value);
+  userFrame = userFrame.map(() => [...rgb]);
+  updateHex();
+};
+document.getElementById('powerBtn').onclick = (e) => {
+  powerOn = !powerOn;
+  e.target.textContent = powerOn ? 'Питание: ВКЛ' : 'Питание: ВЫКЛ';
+  updateHex();
+};
+document.getElementById('saveToggleBtn').onclick = (e) => {
+  saveFlash = saveFlash ? 0 : 1;
+  e.target.textContent = saveFlash ? 'save = 0x01 (Flash)' : 'save = 0x00 (RAM)';
+  updateHex();
+};
+['effect','brightness','speed','direction','wkd'].forEach(id => {
+  document.getElementById(id).addEventListener('input', updateHex);
+});
+
+const h2 = n => n.toString(16).toUpperCase().padStart(2, '0');
+function fmt9(arr) { return '[' + arr.map(h2).join(' ') + ']'; }
+
+function updateHex() {
+  const fx = parseInt(document.getElementById('effect').value, 16);
+  const bUi = +document.getElementById('brightness').value;
+  const sUi = +document.getElementById('speed').value;
+  const dir = +document.getElementById('direction').value;
+  const wkd = document.getElementById('wkd').value;
+  const bWire = WIRE_BRT[bUi], sWire = WIRE_SPD[sUi];
+  document.getElementById('fxHex').textContent = '0x' + h2(fx);
+  document.getElementById('brtVal').textContent = `${bUi} → 0x${h2(bWire)} (${bWire})`;
+  document.getElementById('spdVal').textContent = `${sUi} → 0x${h2(sWire)}`;
+  document.getElementById('dirVal').textContent = '0x' + h2(dir);
+  document.getElementById('wkdVal').textContent = wkd;
+  document.getElementById('paintCtrl').style.display = fx === 0x33 ? 'block' : 'none';
+
+  const lines = [];
+  if (!powerOn) {
+    lines.push('// Power Off / Suspend Sequence:');
+    lines.push('TX Feature 0x08 (Pre-Off): ' + fmt9([0x00,0x08,0x05,0x00,0x00,0x00,0x00,0x00,0x00]) + '  // +20ms');
+    lines.push('TX Feature 0x08 (LED Off): ' + fmt9([0x00,0x08,0x01,0x00,0x00,0x00,0x00,0x00,0x00]) + '  // +20ms');
+    lines.push('TX Feature 0x1A (Welcome): ' + fmt9([0x00,0x1A,0x00,0x00,0x00,0x00,0x00,0x00,0x01]) + '  // +20ms');
+  } else if (fx === 0x33) {
+    lines.push('// Enter UserMode (0x33) — Option A: Planar BGR (0x16, hwRow=0 -> srcRow=5):');
+    lines.push('TX Feature 0x08: ' + fmt9([0x00,0x08,0x02,0x33,0x00,bWire,0x00,0x00,saveFlash]) + '  // +20ms');
+    lines.push('TX Feature 0x16: ' + fmt9([0x00,0x16,0x00,0x00,0x00,0x00,0x00,0x00,0x00]) + '  // +22ms');
+    const row5 = userFrame.slice(5 * COLS, 6 * COLS).map(c => wkdCalibrate(c, wkd));
+    const bStr = row5.slice(0,6).map(c => h2(c[2])).join(' ');
+    const gStr = row5.slice(0,6).map(c => h2(c[1])).join(' ');
+    const rStr = row5.slice(0,6).map(c => h2(c[0])).join(' ');
+    lines.push(`TX Output 65B (row 0): [00 00 | B: ${bStr}.. | G: ${gStr}.. | R: ${rStr}..]`);
+    lines.push('// Option B: Col-Major 8x65B (0x12, 3nd/3p1nd):');
+    lines.push('TX Feature 0x12: ' + fmt9([0x00,0x12,0x00,0x00,0x08,0x00,0x00,0x00,0x00]) + '  // +21ms, followed by 8 x 65B Output Reports');
+  } else {
+    const isCirc = (fx !== 0x01);
+    const colorIdx = isCirc ? 0x08 : 0x01;
+    const effDir = isCirc ? dir : 0x00;
+    if (isCirc) {
+      lines.push('// 7-Slot Palette (0x14 descending 7 -> 1, +120ms/slot):');
+      for (let slot = 7; slot >= 1; slot--) {
+        const c = wkdCalibrate(hexToRgb(palette[slot - 1]), wkd);
+        lines.push(`TX Feature 0x14 (slot ${slot}): ${fmt9([0x00,0x14,0x00,slot,c[0],c[1],c[2],0x00,0x00])}`);
+      }
+    } else {
+      const c = wkdCalibrate(hexToRgb(palette[0]), wkd);
+      lines.push(`TX Feature 0x14 (slot 1): ${fmt9([0x00,0x14,0x00,0x01,c[0],c[1],c[2],0x00,0x00])}`);
+    }
+    lines.push('TX Feature 0x08 (Effect): ' + fmt9([0x00,0x08,0x02,fx,sWire,bWire,colorIdx,effDir,saveFlash]) + '  // +20ms');
+  }
+  document.getElementById('hexOut').textContent = lines.join('\n');
+}
+
+function render(now) {
+  const fx = parseInt(document.getElementById('effect').value, 16);
+  const bScale = powerOn ? (WIRE_BRT[+document.getElementById('brightness').value] / 50) : 0;
+  const spdFactor = 1.6 / (WIRE_SPD[+document.getElementById('speed').value] * 0.28);
+  const dir = +document.getElementById('direction').value;
+  const t = (now / 1000) * spdFactor;
+  pulses = pulses.filter(p => (now - p.t0) < 1600);
+
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const idx = r * COLS + c;
+      const el = keyEls[idx];
+      if (el.classList.contains('empty')) continue;
+      let rgb = [0, 0, 0];
+      if (bScale > 0) {
+        let phase = c / COLS;
+        if (dir === 2) phase = 1 - c / COLS;
+        else if (dir === 3) phase = 1 - r / ROWS;
+        else if (dir === 4) phase = r / ROWS;
+
+        if (fx === 0x01) {
+          rgb = hexToRgb(palette[0]);
+        } else if (fx === 0x02) {
+          const ci = Math.floor(t * 0.25) % palette.length;
+          const k = 0.5 - 0.5 * Math.cos(t * 2.4);
+          rgb = hexToRgb(palette[ci]).map(v => v * k);
+        } else if (fx === 0x03 || fx === 0x05) {
+          rgb = samplePalette(phase - t * 0.25);
+        } else if (fx === 0x07) {
+          const w = 0.5 + 0.5 * Math.sin((phase * 3.14) - t * 1.2);
+          rgb = [0, 192 * w, 255 * (0.3 + 0.7 * w)];
+        } else if (fx === 0x09) {
+          const head = (t * 8) % COLS;
+          const dist = Math.abs(c - head);
+          const k = Math.max(0, 1 - dist / 3.2);
+          rgb = samplePalette(t * 0.1).map(v => v * k);
+        } else if (fx === 0x0A) {
+          let k = 0, ci = 0;
+          for (const d of drops) {
+            const dr = Math.abs(r - ((d.r + t * 1.6) % (ROWS + 2)));
+            if (d.c === c && dr < 1.2) { k = Math.max(k, 1 - dr / 1.2); ci = d.ci; }
+          }
+          rgb = hexToRgb(palette[ci]).map(v => v * k);
+        } else if (fx === 0x0E) {
+          const w = 0.5 + 0.5 * Math.sin(c * 0.45 + t * 1.5) * Math.cos(r * 0.7 - t);
+          rgb = samplePalette(w * 0.5 + t * 0.08).map(v => v * (0.35 + 0.65 * w));
+        } else if (fx === 0x11) {
+          const h = Math.sin(idx * 12.9898 + Math.floor(t * 6) * 78.233) * 43758.5453;
+          const frac = h - Math.floor(h);
+          rgb = frac > 0.86 ? samplePalette(frac * 7) : [12, 16, 28];
+        } else if (fx === 0x04) {
+          let k = 0.08;
+          for (const p of pulses) {
+            if (p.r === r && p.c === c) k = Math.max(k, 1 - (now - p.t0) / 1100);
+          }
+          rgb = hexToRgb(palette[0]).map(v => v * k);
+        } else if (fx === 0x06) {
+          let k = 0.06;
+          for (const p of pulses) {
+            const dist = Math.hypot(r - p.r, c - p.c);
+            const waveR = ((now - p.t0) / 1000) * 12;
+            const ring = Math.max(0, 1 - Math.abs(dist - waveR) / 1.6) * (1 - (now - p.t0) / 1600);
+            k = Math.max(k, ring);
+          }
+          rgb = samplePalette(t * 0.2 + r * 0.1).map(v => v * k);
+        } else if (fx === 0x33) {
+          rgb = userFrame[idx];
+        }
+      }
+      const R = Math.round(rgb[0] * bScale), G = Math.round(rgb[1] * bScale), B = Math.round(rgb[2] * bScale);
+      el.style.background = `rgb(${18 + (R*0.65|0)}, ${22 + (G*0.65|0)}, ${32 + (B*0.65|0)})`;
+      el.style.borderColor = `rgba(${R}, ${G}, ${B}, ${bScale > 0 ? 0.85 : 0.2})`;
+      el.style.boxShadow = (R+G+B > 20) ? `0 0 12px rgba(${R},${G},${B},0.55), inset 0 0 8px rgba(${R},${G},${B},0.45)` : 'none';
+    }
+  }
+  requestAnimationFrame(render);
+}
+updateHex();
+requestAnimationFrame(render);
+</script>
+</body>
+</html>

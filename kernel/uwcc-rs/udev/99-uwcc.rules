@@ -8,8 +8,8 @@ SUBSYSTEM=="misc", KERNEL=="uwcc", OWNER="root", GROUP="root", MODE="0600", TAG+
 
 SUBSYSTEM!="hidraw", GOTO="uwcc_end"
 
-# ITE 8291r3 per-key / 4-zone RGB keyboard lighting interfaces (048D:600B, 048D:CE00, interface 01 only — excludes boot keyboard 00)
-SUBSYSTEMS=="usb", ATTRS{bInterfaceNumber}=="01", ATTRS{../idVendor}=="048d", ATTRS{../idProduct}=="600b|ce00", OWNER="root", GROUP="root", MODE="0600", GOTO="uwcc_end"
+# ITE 8291r3 per-key / 4-zone RGB keyboard lighting interfaces (048D:600B, 048D:600C, 048D:CE00, interface 01 only — excludes boot keyboard 00)
+SUBSYSTEMS=="usb", ATTRS{bInterfaceNumber}=="01", ATTRS{../idVendor}=="048d", ATTRS{../idProduct}=="600b|600c|ce00", OWNER="root", GROUP="root", MODE="0600", GOTO="uwcc_end"
 
 # ITE Lightbar + lid logo controllers (048D:7000 5-zone, 048D:7001 4-zone)
 SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="7000|7001", OWNER="root", GROUP="root", MODE="0600"

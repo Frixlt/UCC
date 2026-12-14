@@ -20,9 +20,13 @@ use std::time::Duration;
 
 pub const ITE_VENDOR_ID: u16 = 0x048D;
 pub const ITE_KEYBOARD_PRODUCT_ID: u16 = 0x600B;
+pub const ITE_KEYBOARD_PRODUCT_ID_600C: u16 = 0x600C;
 pub const ITE_KEYBOARD_PRODUCT_ID_CE00: u16 = 0xCE00;
-pub const ITE_KEYBOARD_PRODUCT_IDS: [u16; 2] =
-    [ITE_KEYBOARD_PRODUCT_ID, ITE_KEYBOARD_PRODUCT_ID_CE00];
+pub const ITE_KEYBOARD_PRODUCT_IDS: [u16; 3] = [
+    ITE_KEYBOARD_PRODUCT_ID,
+    ITE_KEYBOARD_PRODUCT_ID_600C,
+    ITE_KEYBOARD_PRODUCT_ID_CE00,
+];
 pub const ITE_LIGHTBAR_PRODUCT_ID_4ZONE: u16 = 0x7001;
 pub const ITE_LIGHTBAR_PRODUCT_ID_5ZONE: u16 = 0x7000;
 pub const ITE_LIGHTBAR_PRODUCT_IDS: [u16; 2] =
@@ -58,6 +62,11 @@ pub const ITE_CE00_STOP_RESET_DELAY: Duration = Duration::from_millis(30);
 /// Mandatory static-mode repeat delay for ITE `048D:7000` `Base` (`0x22`) `0x08` apply
 /// (`EC_04_LIGHTING_AND_HID.md` §3.1).
 pub const ITE_7000_BASE_REPEAT_DELAY: Duration = Duration::from_millis(500);
+/// Minimum recovery wait after `Stop FX` (`0x08 0x05`) on `048D:7001` FW `31.05` to avoid
+/// USB WDT reset (`ENODEV`) during effect transitions.
+pub const ITE_7001_STOP_FX_DELAY: Duration = Duration::from_millis(20);
+/// Additional flash-commit delay after `0x14` with `save = 1` on `048D:7001` / `048D:600B`.
+pub const ITE_7001_SAVE_DELAY: Duration = Duration::from_millis(100);
 
 /// Optional protocol delay hook invoked for inter-packet waits (e.g. `30 ms` on `048D:CE00`
 /// and `500 ms` `Base` repeat on `048D:7000`), allowing deterministic fast testing.
@@ -84,6 +93,98 @@ pub const fn usage_page_priority(usage_page: u16) -> u8 {
         up if up >= 0xFF00 => 1,
         _ => 0,
     }
+}
+
+/// Hardware effect codes verified on ITE `048D:7001` (FW `31.05`, `Lightbar4` Zones `0x21`/`0x22`/`0x23`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Ite7001Effect {
+    Static = 0x01,
+    Breathing = 0x02,
+    Wave = 0x03,
+    Clash = 0x04,
+    Catchup = 0x05,
+    Meteor = 0x06,
+}
+
+/// Maps UI speed level (`0..=4`, slowest -> fastest) to OEM ITE inverted raw speed values
+/// (`[10, 7, 5, 3, 1]` for keyboard/hinge/front, `[10, 7, 5, 2, 1]` for lid logo Zone 3).
+pub const fn ite_speed_level_to_raw(level: u8, is_logo: bool) -> u8 {
+    let clamped = if level > 4 { 4 } else { level };
+    if is_logo {
+        [10, 7, 5, 2, 1][clamped as usize]
+    } else {
+        [10, 7, 5, 3, 1][clamped as usize]
+    }
+}
+
+fn validate_7001_zone_ctrl(zone_ctrl: u8) -> Result<(), LightingError> {
+    if !matches!(zone_ctrl, 0x21..=0x23) {
+        return Err(LightingError::InvalidConfig(format!(
+            "Invalid 048D:7001 zone ctrl 0x{zone_ctrl:02X} (expected 0x21, 0x22, or 0x23)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates and builds an 8-byte `0x08` effect payload for `048D:7001` (FW `31.05`).
+///
+/// Rejects `color_arg == 0` or `color_arg > 8` to prevent the firmware `ENODEV` USB WDT reset.
+pub fn build_7001_effect_packet(
+    zone_ctrl: u8,
+    effect: Ite7001Effect,
+    speed: u8,
+    brightness: u8,
+    color_arg: u8,
+    dir: u8,
+    save: bool,
+) -> Result<[u8; 8], LightingError> {
+    validate_7001_zone_ctrl(zone_ctrl)?;
+    if !(1..=10).contains(&speed) {
+        return Err(LightingError::InvalidConfig(format!(
+            "Invalid 048D:7001 speed {speed} (expected 1..=10)"
+        )));
+    }
+    if brightness > 100 {
+        return Err(LightingError::InvalidConfig(format!(
+            "Invalid 048D:7001 brightness {brightness} (expected 0..=100)"
+        )));
+    }
+    if color_arg == 0 || color_arg > 8 {
+        return Err(LightingError::InvalidConfig(format!(
+            "Invalid 048D:7001 color_arg 0x{color_arg:02X} (must be 1..=8; 0x00 triggers ENODEV)"
+        )));
+    }
+    if dir > 4 {
+        return Err(LightingError::InvalidConfig(format!(
+            "Invalid 048D:7001 direction {dir} (expected 0..=4)"
+        )));
+    }
+    Ok([
+        0x08,
+        zone_ctrl,
+        effect as u8,
+        speed,
+        brightness,
+        color_arg,
+        dir,
+        u8::from(save),
+    ])
+}
+
+/// Validates and builds a per-zone off (`eff = 0xFF`) `0x08` packet for `048D:7001`.
+pub fn build_7001_zone_off_packet(zone_ctrl: u8, save: bool) -> Result<[u8; 8], LightingError> {
+    validate_7001_zone_ctrl(zone_ctrl)?;
+    Ok([
+        0x08,
+        zone_ctrl,
+        0xFF,
+        0x01,
+        0x32,
+        0x00,
+        0x00,
+        u8::from(save),
+    ])
 }
 
 /// Detected ITE USB HID keyboard protocol variant.
@@ -1291,6 +1392,36 @@ impl UniwillHidTransport {
         Ok(dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_4ZONE && self.ec_lid_logo_hook.is_some())
     }
 
+    /// Queries ITE firmware version (`0x80` SetFeature -> GetFeature, returning `[Ver_High, Ver_Low, Ver_Test, Ver_Customer]`).
+    pub fn query_ite_fw_version(&self, path: &str) -> Result<[u8; 4], LightingError> {
+        let probe = [0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        self.hid.send_feature_report(path, &probe)?;
+        let resp = self.hid.get_feature_report(path, 8)?;
+        if resp.len() < 5 || resp[0] != 0x80 {
+            return Err(LightingError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid ITE 0x80 firmware version feature response",
+            )));
+        }
+        Ok([resp[1], resp[2], resp[3], resp[4]])
+    }
+
+    /// Queries the current ITE controller effect packet (`0x88` SetFeature -> GetFeature).
+    pub fn query_ite_current_effect(&self, path: &str) -> Result<[u8; 8], LightingError> {
+        let probe = [0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        self.hid.send_feature_report(path, &probe)?;
+        let resp = self.hid.get_feature_report(path, 8)?;
+        let mut out = [0u8; 8];
+        if resp.len() < out.len() {
+            return Err(LightingError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated ITE 0x88 effect readback response",
+            )));
+        }
+        out.copy_from_slice(&resp[..8]);
+        Ok(out)
+    }
+
     /// Returns `true` for `048D:7001` where turning off the lid logo issues global `stop_fx`
     /// (`0x08 0x05`) and extinguishes the front lightbar; `false` for `048D:7000`.
     pub fn lid_logo_off_extinguishes_front(&self) -> bool {
@@ -1435,6 +1566,7 @@ impl UniwillHidTransport {
                 let pwr_off = [0x1A, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
                 self.hid.send_feature_report(&dev.path, &reset)?;
                 self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                self.protocol_delay(ITE_7001_STOP_FX_DELAY);
                 // `0x08 0x05` extinguishes Zone 2 as a side effect and resets active FX state.
                 state.lightbar_7001_powered = false;
                 state.lightbar_7001_zone2_active = false;
@@ -1974,6 +2106,7 @@ impl LightingTransport for UniwillHidTransport {
                         let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &reset)?;
                         self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                        self.protocol_delay(ITE_7001_STOP_FX_DELAY);
                         state.lightbar_7001_powered = false;
                         state.lightbar_7001_zone3_powered = false;
                     }
@@ -2601,5 +2734,109 @@ mod tests {
         }];
         ctrl.apply_states(&next_states).unwrap();
         assert_eq!(transport.read_keyboard_brightness().unwrap(), Some(200));
+    }
+
+    #[test]
+    fn ite7001_effect_packet_and_zone_off_enforce_enodev_invariants() {
+        assert_eq!(ite_speed_level_to_raw(0, false), 10);
+        assert_eq!(ite_speed_level_to_raw(4, false), 1);
+        assert_eq!(ite_speed_level_to_raw(3, true), 2);
+        assert_eq!(ite_speed_level_to_raw(9, true), 1);
+
+        let pkt = build_7001_effect_packet(0x22, Ite7001Effect::Meteor, 3, 100, 0x08, 1, false)
+            .expect("valid 7001 effect packet");
+        assert_eq!(pkt, [0x08, 0x22, 0x06, 0x03, 100, 0x08, 0x01, 0x00]);
+
+        // color_arg == 0 or > 8 must fail closed before reaching HID transport.
+        assert!(matches!(
+            build_7001_effect_packet(0x22, Ite7001Effect::Static, 3, 100, 0x00, 0, false),
+            Err(LightingError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            build_7001_effect_packet(0x22, Ite7001Effect::Static, 3, 100, 0x09, 0, false),
+            Err(LightingError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            build_7001_effect_packet(0x20, Ite7001Effect::Static, 3, 100, 0x01, 0, false),
+            Err(LightingError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            build_7001_effect_packet(0x22, Ite7001Effect::Static, 0, 100, 0x01, 0, false),
+            Err(LightingError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            build_7001_effect_packet(0x22, Ite7001Effect::Static, 3, 101, 0x01, 0, false),
+            Err(LightingError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            build_7001_effect_packet(0x22, Ite7001Effect::Static, 3, 100, 0x01, 5, false),
+            Err(LightingError::InvalidConfig(_))
+        ));
+
+        let off = build_7001_zone_off_packet(0x23, true).expect("zone off packet");
+        assert_eq!(off, [0x08, 0x23, 0xFF, 0x01, 0x32, 0x00, 0x00, 0x01]);
+        assert!(matches!(
+            build_7001_zone_off_packet(0x01, false),
+            Err(LightingError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn queries_ite_fw_version_effect_and_detects_600c_keyboard() {
+        let kb_600c = HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_ID_600C,
+            path: "/dev/hidraw3".to_string(),
+        };
+        let hid = Arc::new(MockHidTransport::new(vec![kb_600c]));
+        hid.set_feature_response(
+            "/dev/hidraw3",
+            0x80,
+            vec![0x80, 0x31, 0x05, 0x00, 0x00, 0, 0, 0],
+        );
+        let transport = UniwillHidTransport::new(hid.clone());
+
+        let caps = transport.detect_keyboard().unwrap().expect("600C keyboard");
+        assert_eq!(caps.zones, 126);
+        assert_eq!(
+            transport.query_ite_fw_version("/dev/hidraw3").unwrap(),
+            [0x31, 0x05, 0x00, 0x00]
+        );
+
+        hid.set_feature_response(
+            "/dev/hidraw3",
+            0x88,
+            vec![0x22, 0x03, 0x05, 100, 0x08, 0x01, 0x00, 0x00],
+        );
+        assert_eq!(
+            transport.query_ite_current_effect("/dev/hidraw3").unwrap(),
+            [0x22, 0x03, 0x05, 100, 0x08, 0x01, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn stop_fx_on_7001_records_protocol_delay_hook() {
+        let dev = HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+            path: "/dev/hidraw6".to_string(),
+        };
+        let hid = Arc::new(MockHidTransport::new(vec![dev]));
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let delays_ref = Arc::clone(&delays);
+        let transport = UniwillHidTransport::new(hid)
+            .with_ec_lid_logo_hook(Arc::new(|_, _, _| Ok(())))
+            .with_delay_hook(Arc::new(move |d| {
+                delays_ref.lock().unwrap_or_else(|e| e.into_inner()).push(d);
+            }));
+
+        transport
+            .write_lid_logo(true, RgbColor::new(10, 20, 30), 100)
+            .unwrap();
+        transport.write_lid_logo(false, RgbColor::BLACK, 0).unwrap();
+        assert!(delays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&ITE_7001_STOP_FX_DELAY));
     }
 }

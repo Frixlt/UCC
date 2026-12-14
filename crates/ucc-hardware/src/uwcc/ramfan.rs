@@ -29,6 +29,22 @@ pub const RAMFAN_HYSTERESIS_C: u8 = 4;
 /// Sentinel byte used to pad unused `UpT` and `DownT` slots.
 pub const RAMFAN_PADDING_TEMP: u8 = 0xFF;
 
+/// Verification-confirmed `RamFan 1.5` ROM-reload 3-byte handshake registers and magic values
+/// (`EC IT5571` `N133MRO62`, `0x18E43..0x18E87`).
+pub const RAMFAN_HANDSHAKE_ADDR_MAGIC0: u16 = 0x0F5D;
+pub const RAMFAN_HANDSHAKE_ADDR_MAGIC1: u16 = 0x0F5E;
+pub const RAMFAN_HANDSHAKE_ADDR_PROFILE: u16 = 0x0F5F;
+pub const RAMFAN_HANDSHAKE_MAGIC0: u8 = 0xFD;
+pub const RAMFAN_HANDSHAKE_MAGIC1: u8 = 0xC9;
+
+/// Returns `true` if `table.duty[13..=15]` matches the EC ROM-reload trigger `[0xFD, 0xC9, 1..=7]`.
+pub const fn contains_rom_reset_handshake(table: &EncodedRamFanTable) -> bool {
+    table.duty[13] == RAMFAN_HANDSHAKE_MAGIC0
+        && table.duty[14] == RAMFAN_HANDSHAKE_MAGIC1
+        && table.duty[15] >= 1
+        && table.duty[15] <= 7
+}
+
 /// `RamFan 1.5` EC RAM 96-byte table layout (`0x0F00..=0x0F5F`) and control registers.
 pub mod reg {
     /// 16-byte CPU step-up temperature table (`0x0F00..=0x0F0F`, °C; unused = `0xFF`).
@@ -618,6 +634,37 @@ impl RamFanController {
         Ok(())
     }
 
+    /// Triggers the 3-byte EC ROM-table reload handshake (`[0x0F5D..=0x0F5F] = [0xFD, 0xC9, profile_id]`)
+    /// and waits bounded cycles until EC firmware clears the handshake bytes after copying the
+    /// factory 96-byte table.
+    pub fn reset_to_rom_table(
+        transport: &dyn UwccTransport,
+        profile_id: u8,
+    ) -> Result<(), PlatformError> {
+        if !transport.is_available() {
+            return Err(PlatformError::Unavailable);
+        }
+        if !(1..=7).contains(&profile_id) {
+            return Err(PlatformError::InvalidArgument(
+                "RamFan 1.5 ROM profile ID must be 1..=7",
+            ));
+        }
+        transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC0, RAMFAN_HANDSHAKE_MAGIC0)?;
+        transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC1, RAMFAN_HANDSHAKE_MAGIC1)?;
+        transport.ec_write(RAMFAN_HANDSHAKE_ADDR_PROFILE, profile_id)?;
+        for attempt in 0..20 {
+            let m0 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC0)?;
+            let m1 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC1)?;
+            if m0 != RAMFAN_HANDSHAKE_MAGIC0 || m1 != RAMFAN_HANDSHAKE_MAGIC1 {
+                return Ok(());
+            }
+            if attempt < 19 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        Err(PlatformError::Unavailable)
+    }
+
     /// Clears `0x07C6 BIT(2)` and `0x0751 BIT(6)` via RMW, restoring EC firmware automatic
     /// fan control without corrupting `0x0F00..=0x0F5F`.
     pub fn restore_firmware_auto(&self) -> Result<(), PlatformError> {
@@ -650,5 +697,114 @@ impl Drop for RamFanController {
             let _ = self.rmw_ec_bits(reg::FAN_MANUAL_MODE, 0, flags::FAN_MODE_BOOST);
             state.fan_boost = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uwcc::uapi::MockUwccTransport;
+
+    #[test]
+    fn encoded_curves_never_match_rom_reset_handshake() {
+        let low = [RamFanPoint::new(30, 0); RAMFAN_POINTS];
+        let max = [RamFanPoint::new(90, 100); RAMFAN_POINTS];
+        assert!(!contains_rom_reset_handshake(&encode_fan_table(&low)));
+        assert!(!contains_rom_reset_handshake(&encode_fan_table(&max)));
+        let custom = [
+            RamFanPoint::new(20, 10),
+            RamFanPoint::new(50, 30),
+            RamFanPoint::new(70, 60),
+            RamFanPoint::new(85, 100),
+            RamFanPoint::new(90, 100),
+            RamFanPoint::new(90, 100),
+            RamFanPoint::new(90, 100),
+            RamFanPoint::new(90, 100),
+            RamFanPoint::new(90, 100),
+            RamFanPoint::new(90, 100),
+            RamFanPoint::new(90, 100),
+            RamFanPoint::new(90, 100),
+            RamFanPoint::new(90, 100),
+            RamFanPoint::new(90, 100),
+            RamFanPoint::new(90, 100),
+            RamFanPoint::new(90, 100),
+        ];
+        assert!(!contains_rom_reset_handshake(&encode_fan_table(&custom)));
+
+        let mut synthetic = encode_fan_table(&max);
+        synthetic.duty[13] = RAMFAN_HANDSHAKE_MAGIC0;
+        synthetic.duty[14] = RAMFAN_HANDSHAKE_MAGIC1;
+        synthetic.duty[15] = 3;
+        assert!(contains_rom_reset_handshake(&synthetic));
+    }
+
+    #[test]
+    fn reset_to_rom_table_validates_profile_and_polls_completion() {
+        struct ClearingHandshakeTransport {
+            inner: MockUwccTransport,
+        }
+
+        impl UwccTransport for ClearingHandshakeTransport {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn get_info(&self) -> Result<crate::uwcc::uapi::UwccInfo, PlatformError> {
+                self.inner.get_info()
+            }
+            fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+                self.inner.ec_read(addr)
+            }
+            fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+                self.inner.ec_write(addr, val)?;
+                if addr == RAMFAN_HANDSHAKE_ADDR_PROFILE
+                    && self.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0)
+                        == Some(RAMFAN_HANDSHAKE_MAGIC0)
+                    && self.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1)
+                        == Some(RAMFAN_HANDSHAKE_MAGIC1)
+                {
+                    self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0, 80);
+                    self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 90);
+                    self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE, 100);
+                }
+                Ok(())
+            }
+            fn smrw(
+                &self,
+                req: crate::uwcc::uapi::UwccSmrw,
+            ) -> Result<crate::uwcc::uapi::UwccSmrw, PlatformError> {
+                self.inner.smrw(req)
+            }
+            fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+                self.inner.pwup(enable, level)
+            }
+            fn poll_event(&self) -> Result<Option<crate::uwcc::uapi::UwccWmiEvent>, PlatformError> {
+                self.inner.poll_event()
+            }
+        }
+
+        let transport = ClearingHandshakeTransport {
+            inner: MockUwccTransport::new(),
+        };
+        assert!(matches!(
+            RamFanController::reset_to_rom_table(&transport, 0),
+            Err(PlatformError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            RamFanController::reset_to_rom_table(&transport, 8),
+            Err(PlatformError::InvalidArgument(_))
+        ));
+        RamFanController::reset_to_rom_table(&transport, 2).expect("handshake completes");
+        assert_eq!(
+            transport.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0),
+            Some(80)
+        );
+        assert_eq!(
+            transport.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1),
+            Some(90)
+        );
+        assert_eq!(
+            transport.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE),
+            Some(100)
+        );
     }
 }

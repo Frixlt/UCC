@@ -8,6 +8,7 @@
 //! [`WindowsHidTransport`]), and deterministic unit testing via [`MockLightingTransport`] and
 //! [`MockHidTransport`].
 
+pub mod calibration;
 mod handle_cache;
 pub mod hid_transport;
 pub mod hidraw_linux;
@@ -16,16 +17,19 @@ pub mod lightbar;
 pub mod transport;
 pub mod windows_hid;
 
+pub use calibration::{calibrate_rgb_wkd, detect_led_vendor, IteKeyboardGeneration, IteLedVendor};
 pub use hid_transport::{
-    create_hidraw_lighting_transport, decode_ite7000_topology, open_best_lighting_transport,
+    build_7001_effect_packet, build_7001_zone_off_packet, create_hidraw_lighting_transport,
+    decode_ite7000_topology, ite_speed_level_to_raw, open_best_lighting_transport,
     read_sysfs_hidraw_interface_number, select_best_lighting_transport, usage_page_priority,
     EcLidLogoHook, EcLightbarPowerHook, HidDeviceInfo, HidDeviceTransport, Ite7000Zone,
-    IteKeyboardKind, MockHidTransport, UniwillHidTransport, EC_LIGHTBAR_POWER_REG_PRIMARY,
-    EC_LIGHTBAR_POWER_REG_SECONDARY, ITE_KEYBOARD_MAX_HW_BRIGHTNESS, ITE_KEYBOARD_PRODUCT_ID,
-    ITE_KEYBOARD_PRODUCT_IDS, ITE_KEYBOARD_PRODUCT_ID_CE00, ITE_LIGHTBAR_PRODUCT_IDS,
-    ITE_LIGHTBAR_PRODUCT_ID_4ZONE, ITE_LIGHTBAR_PRODUCT_ID_5ZONE, ITE_USAGE_PAGE_4ZONE,
-    ITE_USAGE_PAGE_EXCLUDED_FF89, ITE_USAGE_PAGE_LEGACY, ITE_USAGE_PAGE_PER_KEY, ITE_VENDOR_ID,
-    LIGHTBAR_FRONT_ZONES, LIGHTBAR_LID_LOGO_ZONE_ID,
+    Ite7001Effect, IteKeyboardKind, MockHidTransport, UniwillHidTransport,
+    EC_LIGHTBAR_POWER_REG_PRIMARY, EC_LIGHTBAR_POWER_REG_SECONDARY, ITE_7001_SAVE_DELAY,
+    ITE_7001_STOP_FX_DELAY, ITE_KEYBOARD_MAX_HW_BRIGHTNESS, ITE_KEYBOARD_PRODUCT_ID,
+    ITE_KEYBOARD_PRODUCT_IDS, ITE_KEYBOARD_PRODUCT_ID_600C, ITE_KEYBOARD_PRODUCT_ID_CE00,
+    ITE_LIGHTBAR_PRODUCT_IDS, ITE_LIGHTBAR_PRODUCT_ID_4ZONE, ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+    ITE_USAGE_PAGE_4ZONE, ITE_USAGE_PAGE_EXCLUDED_FF89, ITE_USAGE_PAGE_LEGACY,
+    ITE_USAGE_PAGE_PER_KEY, ITE_VENDOR_ID, LIGHTBAR_FRONT_ZONES, LIGHTBAR_LID_LOGO_ZONE_ID,
 };
 pub use hidraw_linux::{
     hidiocgfeature_request, hidiocsfeature_request, parse_hid_id_from_uevent,
