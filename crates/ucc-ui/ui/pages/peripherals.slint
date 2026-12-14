@@ -193,17 +193,17 @@ export component PeripheralsPage inherits VerticalLayout {
                     HorizontalLayout {
                         spacing: 8px;
                         Text { text: "R"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.bad; vertical-alignment: center; }
-                        RangeSlider { horizontal-stretch: 1; low: 0; high: 255; value: root.red-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:r:" + v); } }
+                        RangeSlider { horizontal-stretch: 1; label: "R"; low: 0; high: 255; value: root.red-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:r:" + v); } }
                     }
                     HorizontalLayout {
                         spacing: 8px;
                         Text { text: "G"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.ok; vertical-alignment: center; }
-                        RangeSlider { horizontal-stretch: 1; low: 0; high: 255; value: root.green-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:g:" + v); } }
+                        RangeSlider { horizontal-stretch: 1; label: "G"; low: 0; high: 255; value: root.green-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:g:" + v); } }
                     }
                     HorizontalLayout {
                         spacing: 8px;
                         Text { text: "B"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.info; vertical-alignment: center; }
-                        RangeSlider { horizontal-stretch: 1; low: 0; high: 255; value: root.blue-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:b:" + v); } }
+                        RangeSlider { horizontal-stretch: 1; label: "B"; low: 0; high: 255; value: root.blue-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:b:" + v); } }
                     }
                     HorizontalLayout {
                         spacing: 8px;
@@ -389,6 +389,7 @@ export component PeripheralsPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.brightness; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         RangeSlider {
+                            label: root.t.brightness;
                             low: 0;
                             high: root.max-level;
                             value: root.level-val;

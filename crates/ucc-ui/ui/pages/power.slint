@@ -112,6 +112,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charge-to; font-size: 13px; color: Style.p.sub; }
                         RangeSlider {
                             horizontal-stretch: 1;
+                            label: root.t.charge-to;
                             low: root.charge-to-min;
                             high: root.charge-to-max;
                             value: root.charge-to-val;
@@ -142,6 +143,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charge-from; font-size: 13px; color: Style.p.sub; }
                         RangeSlider {
                             horizontal-stretch: 1;
+                            label: root.t.charge-from;
                             low: root.charge-from-min;
                             high: root.charge-from-max;
                             value: root.charge-from-val;
@@ -297,9 +299,9 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: dev.name; font-size: 13px; font-weight: 600; color: Style.p.ink; overflow: elide; }
                         Text { text: dev.sub; font-size: 11px; color: Style.p.mut-fg; overflow: elide; }
                     }
-                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.ac-val; options: dev.opts-ac; disabled: !root.online; clicked => { root.action(dev.cmd-ac); } }
-                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.tc-val; options: dev.opts-tc; disabled: !root.online; clicked => { root.action(dev.cmd-tc); } }
-                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.bat-val; options: dev.opts-bat; disabled: !root.online; clicked => { root.action(dev.cmd-bat); } }
+                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: dev.name + " · AC"; value: dev.ac-val; options: dev.opts-ac; disabled: !root.online; clicked => { root.action(dev.cmd-ac); } }
+                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: dev.name + " · Type-C"; value: dev.tc-val; options: dev.opts-tc; disabled: !root.online; clicked => { root.action(dev.cmd-tc); } }
+                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: dev.name + " · " + root.t.battery-word; value: dev.bat-val; options: dev.opts-bat; disabled: !root.online; clicked => { root.action(dev.cmd-bat); } }
                 }
             }
         }

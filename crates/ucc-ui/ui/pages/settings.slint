@@ -106,6 +106,9 @@ export component SettingsPage inherits VerticalLayout {
                         background: lang.active ? Style.p.accent.with-alpha(0.08) : Style.p.solid;
                         border-width: 1px;
                         border-color: lang.active ? Style.p.accent : l-area.has-hover ? Style.p.accent : Style.p.line;
+                        accessible-role: button;
+                        accessible-label: lang.native + " " + lang.other;
+                        accessible-action-default => { root.action(lang.cmd); }
 
                         HorizontalLayout {
                             padding-left: 12px;
@@ -284,6 +287,7 @@ export component SettingsPage inherits VerticalLayout {
                         HorizontalLayout {
                             Text { text: root.t.window; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                             RangeSlider {
+                                label: root.t.window;
                                 low: 60;
                                 high: 100;
                                 value: root.opaque ? 100 : root.window-level;
@@ -295,6 +299,7 @@ export component SettingsPage inherits VerticalLayout {
                         HorizontalLayout {
                             Text { text: root.t.sidebar; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                             RangeSlider {
+                                label: root.t.sidebar;
                                 low: 55;
                                 high: 100;
                                 value: root.opaque ? 100 : root.side-level;
@@ -362,6 +367,7 @@ export component SettingsPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.window; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         RangeSlider {
+                            label: root.t.window;
                             low: 60;
                             high: 100;
                             value: root.opaque ? 100 : root.window-level;
@@ -373,6 +379,7 @@ export component SettingsPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.sidebar; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         RangeSlider {
+                            label: root.t.sidebar;
                             low: 55;
                             high: 100;
                             value: root.opaque ? 100 : root.side-level;
@@ -525,6 +532,7 @@ export component SettingsPage inherits VerticalLayout {
                     DropdownPicker {
                         width: 260px;
                         horizontal-stretch: 0;
+                        label: hk.label;
                         value: hk.val-ac;
                         options: hk.opts-ac;
                         disabled: !root.online;

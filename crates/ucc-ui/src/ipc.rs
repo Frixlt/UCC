@@ -237,6 +237,12 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetCpuTopologyJSON",
                 "GetFanProfileNames",
                 "GetCustomFanProfilesJSON",
+                "GetDisplayBrightness",
+                "GetKeyboardBacklightCapabilitiesJSON",
+                "GetKeyboardBacklightStatesJSON",
+                "GetChargeStartThreshold",
+                "GetChargeEndThreshold",
+                "GetChargeEndAvailableThresholds",
             ]),
             1 => gets.extend([
                 "GetProfilesJSON",
@@ -483,6 +489,7 @@ impl Live {
                 Call::Read(
                     "GetChargeStartThreshold"
                     | "GetChargeEndThreshold"
+                    | "GetDisplayBrightness"
                     | "GetCpuFrequencyMHz"
                     | "GetWaterCoolerPumpLevel"
                     | "GetWaterCoolerFanSpeed"

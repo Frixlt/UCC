@@ -46,11 +46,14 @@ pub fn preset(v: &Vm, p: &ucc_core::UccProfile, level: u8) -> Option<String> {
         .filter(|id| !id.is_empty())
         .unwrap_or(&p.keyboard.keyboard_profile_id);
     let embedded = serde_json::from_str::<Value>(&p.keyboard.keyboard_profile_data).ok();
-    let data = array(v.get("GetCustomKeyboardProfilesJSON"))
+    let custom_parsed = array(v.get("GetCustomKeyboardProfilesJSON"))
         .iter()
         .find(|row| !id.is_empty() && (row["id"] == id || row["name"] == id))
-        .map(|row| &row["json"])
-        .or(embedded.as_ref());
+        .and_then(|row| match &row["json"] {
+            Value::String(raw) => serde_json::from_str::<Value>(raw).ok(),
+            other => Some(other.clone()),
+        });
+    let data = custom_parsed.as_ref().or(embedded.as_ref());
     let saved = data
         .map(|data| array(data.get("states").unwrap_or(data)))
         .unwrap_or_default();

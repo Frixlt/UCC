@@ -174,7 +174,11 @@ impl Draft {
         }
         if !self.value("keys").is_empty() {
             let level = self.value("keys").parse::<u8>().ok()?;
-            if profile_brightness(&p).or(self.initial_keys_brightness) != Some(level) {
+            if self
+                .initial_keys_brightness
+                .or_else(|| profile_brightness(&p))
+                != Some(level)
+            {
                 let mut data = if p.keyboard.keyboard_profile_data.is_empty() {
                     json!({})
                 } else {
@@ -928,6 +932,7 @@ impl Vm {
             }
         }
         let temp_curves_cleared = u.data.get("HasTemporaryFanCurves") == Some(&Value::Bool(false));
+        let kb_presets_loaded = u.data.contains_key("GetCustomKeyboardProfilesJSON");
         self.data.append(&mut u.data);
         if temp_curves_cleared {
             self.fan_boost = false;
@@ -939,8 +944,19 @@ impl Vm {
             self.record_fans();
             chart_changed = true;
         }
-        if self.draft.profile.is_none() && !self.draft.dirty.contains(&1) {
-            self.restore(1)
+        if !self.draft.dirty.contains(&1) {
+            if self.draft.profile.is_none() {
+                self.restore(1);
+            } else if kb_presets_loaded {
+                if let Some(p) = self.draft.profile.clone() {
+                    self.draft.load_profile_with(
+                        p,
+                        self.data
+                            .get("GetCustomKeyboardProfilesJSON")
+                            .unwrap_or(&Value::Null),
+                    );
+                }
+            }
         }
         if self.draft.fans.is_none() && !self.draft.dirty.contains(&2) {
             self.restore(2)

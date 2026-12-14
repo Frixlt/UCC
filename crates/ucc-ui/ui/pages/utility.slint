@@ -360,6 +360,9 @@ export component DiagnosticsPage inherits VerticalLayout {
                     background: Style.p.solid;
                     border-width: 1px;
                     border-color: doc.expanded ? Style.p.accent : Style.p.line;
+                    accessible-role: button;
+                    accessible-label: doc.title;
+                    accessible-action-default => { root.action("about-doc:" + doc.id); }
                     VerticalLayout {
                         padding: 12px;
                         spacing: 8px;
@@ -489,6 +492,9 @@ export component DiagnosticsPage inherits VerticalLayout {
                     background: Style.p.solid;
                     border-width: 1px;
                     border-color: doc.expanded ? Style.p.accent : Style.p.line;
+                    accessible-role: button;
+                    accessible-label: doc.title;
+                    accessible-action-default => { root.action("about-doc:" + doc.id); }
                     VerticalLayout {
                         padding: 12px;
                         spacing: 8px;
@@ -609,6 +615,9 @@ export component SearchOverlayView inherits Card {
                 height: 38px;
                 border-radius: 6px;
                 background: hit.active || h-area.has-hover ? Style.p.accent.with-alpha(0.09) : transparent;
+                accessible-role: list-item;
+                accessible-label: hit.title + " · " + hit.location;
+                accessible-action-default => { root.action(hit.cmd); }
                 HorizontalLayout {
                     padding-left: 10px;
                     padding-right: 10px;

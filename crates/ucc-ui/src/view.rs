@@ -1150,12 +1150,21 @@ pub(crate) fn update_pending(ui: &Shell, v: &Vm) {
 fn update_overview(ui: &Shell, v: &Vm) {
     let t = |m| v.t(m);
     let active = v.get("GetActiveProfileJSON");
-    let pl1 = active["odmPowerLimits"][0]
+    let tdp = active["odmPowerLimits"]
+        .get("tdpValues")
+        .unwrap_or(&active["odmPowerLimits"]);
+    let pl1 = tdp[0]
         .as_u64()
         .map(|w| format!("PL1 · {w} W"))
         .unwrap_or_else(|| string(&active["cpu"]["governor"]));
     let fan_name = v.fan_label(active["fan"]["fanProfile"].as_str().unwrap_or(""));
-    let disp = active["display"]["brightness"].as_u64().unwrap_or(65);
+    let disp = v
+        .get("GetDisplayBrightness")
+        .as_i64()
+        .filter(|&n| (0..=100).contains(&n))
+        .map(|n| n as u64)
+        .or_else(|| active["display"]["brightness"].as_u64())
+        .unwrap_or(65);
 
     ui.set_profile_caption(t(Active).into());
     ui.set_profile_name(active["name"].as_str().unwrap_or("—").into());
@@ -3033,7 +3042,10 @@ fn update_diagnostics(ui: &Shell, v: &Vm) {
     let health = v.get("GetDriverHealthJSON");
     let diag = v.get("GetDiagnosticsJSON");
     let active = v.get("GetActiveProfileJSON");
-    let limits: Vec<String> = array(&active["odmPowerLimits"])
+    let tdp = active["odmPowerLimits"]
+        .get("tdpValues")
+        .unwrap_or(&active["odmPowerLimits"]);
+    let limits: Vec<String> = array(tdp)
         .iter()
         .filter_map(|n| n.as_u64().map(|w| w.to_string()))
         .collect();

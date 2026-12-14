@@ -349,17 +349,7 @@ impl Vm {
             }
             "display-slider" => {
                 let val = num()?.min(100) as i32;
-                let mut p: ucc_core::UccProfile =
-                    serde_json::from_value(self.get("GetActiveProfileJSON").clone()).ok()?;
-                p.display.use_brightness = true;
-                p.display.brightness = val;
-                let payload = serde_json::to_string(&p).ok()?;
-                ucc_dbus::validate_profile_json(&payload).ok()?;
-                *call = Some(Call::Profile {
-                    method: "SaveCustomProfile",
-                    json: payload,
-                    keys: None,
-                });
+                *call = Some(Call::Int("SetDisplayBrightness", "brightness", val));
             }
             "record" => self.recorder = !self.recorder,
             "default-key" => {
@@ -704,8 +694,11 @@ impl Vm {
                     p.name.push_str(" +");
                 }
                 let mut keys = None;
-                if let Some(level) = profile_brightness(&p).filter(|level| {
-                    self.draft.profile.as_ref().and_then(profile_brightness) != Some(*level)
+                if let Some(level) = self.draft.value("keys").parse::<u8>().ok().filter(|level| {
+                    self.draft
+                        .initial_keys_brightness
+                        .or_else(|| self.draft.profile.as_ref().and_then(profile_brightness))
+                        != Some(*level)
                 }) {
                     let data = keyboard::preset(self, &p, level)?;
                     p.keyboard.keyboard_profile_data = data.clone();
@@ -927,6 +920,14 @@ impl Vm {
             }
             "set-fan-base" => self.new_fan_base = arg.to_string(),
             "create-fan" => {
+                if self.pending {
+                    self.message = Some(Busy);
+                    return Some(());
+                }
+                if self.draft.dirty.contains(&2) {
+                    self.message = Some(Protect);
+                    return None;
+                }
                 let name = self.draft.value("fan-name").trim().to_string();
                 if name.is_empty() {
                     return None;

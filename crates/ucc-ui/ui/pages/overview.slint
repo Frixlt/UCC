@@ -320,6 +320,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                         }
                         ActionButton {
                             text: "";
+                            a11y-label: root.t.cooling-word;
                             flat: true;
                             compact: true;
                             icon-d: Icons.arrow;
@@ -713,6 +714,9 @@ export component MonitorView inherits VerticalLayout {
                                     background: Style.p.card;
                                     border-width: 1px;
                                     border-color: root.p-threads[idx].selected ? Style.series-color(root.p-threads[idx].color-kind) : Style.p.line;
+                                    accessible-role: button;
+                                    accessible-label: root.p-threads[idx].label;
+                                    accessible-action-default => { root.action("thread-pick:" + root.p-threads[idx].id); }
                                     HorizontalLayout {
                                         padding-left: 8px;
                                         padding-right: 8px;
@@ -766,6 +770,9 @@ export component MonitorView inherits VerticalLayout {
                                     background: Style.p.card;
                                     border-width: 1px;
                                     border-color: root.e-threads[idx].selected ? Style.series-color(root.e-threads[idx].color-kind) : Style.p.line;
+                                    accessible-role: button;
+                                    accessible-label: root.e-threads[idx].label;
+                                    accessible-action-default => { root.action("thread-pick:" + root.e-threads[idx].id); }
                                     HorizontalLayout {
                                         padding-left: 8px;
                                         padding-right: 8px;

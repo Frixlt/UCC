@@ -11,6 +11,7 @@ export component ActionButton inherits Rectangle {
     in property <string> icon-d: "";
     in property <bool> icon-right: false;
     in property <bool> compact: false;
+    in property <string> a11y-label: "";
     callback clicked();
     callback hovered(bool);
 
@@ -30,7 +31,7 @@ export component ActionButton inherits Rectangle {
         : Style.p.solid;
 
     accessible-role: button;
-    accessible-label: root.text;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : root.text;
     accessible-enabled: !root.disabled;
     accessible-action-default => {
         if !root.disabled { root.clicked(); }
@@ -259,6 +260,24 @@ export component RangeSlider inherits Rectangle {
     accessible-value-maximum: root.high;
     accessible-value: root.value;
     accessible-enabled: !root.disabled;
+    accessible-action-increment => {
+        if !root.disabled && root.value < root.high {
+            root.value = min(root.high, root.value + 1);
+            root.changed(root.value);
+        }
+    }
+    accessible-action-decrement => {
+        if !root.disabled && root.value > root.low {
+            root.value = max(root.low, root.value - 1);
+            root.changed(root.value);
+        }
+    }
+    accessible-action-set-value(val) => {
+        if !root.disabled && val.is-float() {
+            root.value = clamp(round(val.to-float()), root.low, root.high);
+            root.changed(root.value);
+        }
+    }
 
     HorizontalLayout {
         spacing: 10px;
@@ -348,6 +367,7 @@ export component DropdownPicker inherits Rectangle {
     in property <string> value;
     in property <bool> disabled: false;
     in property <bool> dirty: false;
+    in property <string> label: "";
     in property <bool> compact: false;
     in property <[Choice]> options;
     callback clicked();
@@ -370,6 +390,7 @@ export component DropdownPicker inherits Rectangle {
         : Style.p.strong;
 
     accessible-role: combobox;
+    accessible-label: root.label;
     accessible-value: root.value;
     accessible-enabled: !root.disabled;
 
@@ -789,6 +810,10 @@ export component ColorSwatchBar inherits VerticalLayout {
             background: hex-color.c;
             border-width: root.current-hex == hex-color.label ? 2px : 1px;
             border-color: root.current-hex == hex-color.label ? Style.p.accent : Style.p.strong;
+            accessible-role: button;
+            accessible-label: hex-color.label;
+            accessible-enabled: !root.disabled;
+            accessible-action-default => { if !root.disabled { root.picked(hex-color.label); } }
             TouchArea {
                 enabled: !root.disabled;
                 mouse-cursor: pointer;
@@ -802,6 +827,10 @@ export component ColorSwatchBar inherits VerticalLayout {
             background: add-area.has-hover ? Style.p.card : Style.p.solid;
             border-width: 1px;
             border-color: add-area.has-hover ? Style.p.accent : Style.p.strong;
+            accessible-role: button;
+            accessible-label: "+";
+            accessible-enabled: !root.disabled;
+            accessible-action-default => { if !root.disabled { root.save-current(); } }
             Text {
                 text: "+";
                 font-size: 16px;
@@ -827,6 +856,10 @@ export component ColorSwatchBar inherits VerticalLayout {
             background: sw.c;
             border-width: root.current-hex == sw.hex ? 2px : 1px;
             border-color: root.current-hex == sw.hex ? Style.p.accent : Style.p.strong;
+            accessible-role: button;
+            accessible-label: sw.hex;
+            accessible-enabled: !root.disabled;
+            accessible-action-default => { if !root.disabled { root.picked(sw.hex); } }
             TouchArea {
                 enabled: !root.disabled;
                 mouse-cursor: pointer;
@@ -841,6 +874,10 @@ export component ColorSwatchBar inherits VerticalLayout {
                 background: Style.p.solid;
                 border-width: 1px;
                 border-color: Style.p.strong;
+                accessible-role: button;
+                accessible-label: "× " + sw.hex;
+                accessible-enabled: !root.disabled;
+                accessible-action-default => { if !root.disabled { root.remove-custom(sw.hex); } }
                 Text {
                     text: "×";
                     font-size: 9px;

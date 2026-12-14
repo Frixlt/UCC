@@ -129,6 +129,7 @@ component DaemonStatusCard inherits Rectangle {
     in property <string> connection;
     in property <string> active-profile;
     in property <bool> about-active;
+    in property <string> about-label: "";
     in property <bool> compact: false;
     callback about-clicked();
     callback info-hovered(bool, length, length);
@@ -157,6 +158,9 @@ component DaemonStatusCard inherits Rectangle {
                 background: root.about-active ? Style.p.accent : transparent;
                 border-width: 1px;
                 border-color: root.about-active ? Style.p.accent : compact-info-area.has-hover ? Style.p.accent : Style.p.strong;
+                accessible-role: button;
+                accessible-label: root.about-label;
+                accessible-action-default => { root.about-clicked(); }
 
                 Icon {
                     x: 6px;
@@ -249,6 +253,9 @@ component DaemonStatusCard inherits Rectangle {
                 background: root.about-active ? Style.p.accent : transparent;
                 border-width: 1px;
                 border-color: root.about-active ? Style.p.accent : info-area.has-hover ? Style.p.accent : Style.p.strong;
+                accessible-role: button;
+                accessible-label: root.about-label;
+                accessible-action-default => { root.about-clicked(); }
 
                 Icon {
                     x: 6px;
@@ -659,6 +666,9 @@ export component Shell inherits Window {
                     background: root.search ? Style.p.solid : s-area.has-hover ? Style.p.solid : Style.p.side-guard;
                     border-width: 1px;
                     border-color: root.search ? Style.p.accent : s-area.has-hover ? Style.p.accent : transparent;
+                    accessible-role: button;
+                    accessible-label: root.search-label;
+                    accessible-action-default => { root.action("search"); }
                     HorizontalLayout {
                         padding-left: root.rail ? 0px : 10px;
                         padding-right: root.rail ? 0px : 8px;
@@ -795,6 +805,7 @@ export component Shell inherits Window {
                         connection: root.connection;
                         active-profile: root.active-profile-short;
                         about-active: root.hub == 7 && root.tab == 1;
+                        about-label: root.t.hubs[7];
                         about-clicked => { root.action("about"); }
                         info-hovered(on, ax, ay) => {
                             if root.rail && on { root.tip-text = root.t.about-ucc; root.tip-anchor-x = ax; root.tip-anchor-y = ay; root.tip-below = false; }
@@ -841,6 +852,7 @@ export component Shell inherits Window {
                             alignment: center;
                             menu-btn := ActionButton {
                                 text: "";
+                                a11y-label: root.t.navigation;
                                 flat: true;
                                 compact: true;
                                 icon-d: Icons.menu;
@@ -889,6 +901,9 @@ export component Shell inherits Window {
                                         : changes-area.has-hover ? Style.p.card : Style.p.solid;
                                     border-width: 1px;
                                     border-color: Style.p.accent;
+                                    accessible-role: button;
+                                    accessible-label: root.t.view-changes;
+                                    accessible-action-default => { root.action("toggle-changes"); }
                                     HorizontalLayout {
                                         padding-left: 10px;
                                         padding-right: 9px;
@@ -972,6 +987,9 @@ export component Shell inherits Window {
                                 background: root.hub == 8 ? Style.p.accent : bell-area.has-hover ? Style.p.solid : transparent;
                                 border-width: 1px;
                                 border-color: root.hub == 8 ? Style.p.accent : bell-area.has-hover ? Style.p.line : transparent;
+                                accessible-role: button;
+                                accessible-label: root.t.messages-title;
+                                accessible-action-default => { root.action("hub:8"); }
                                 Icon {
                                     x: 8px;
                                     y: 8px;
@@ -1012,6 +1030,7 @@ export component Shell inherits Window {
                             alignment: center;
                             sun-btn := ActionButton {
                                 text: "";
+                                a11y-label: root.t.theme;
                                 flat: true;
                                 compact: true;
                                 icon-d: root.theme-auto ? Icons.sun-moon : (root.theme-idx == 0 || root.theme-idx == 2) ? Icons.moon : Icons.sun;
@@ -1076,6 +1095,7 @@ export component Shell inherits Window {
                             spacing: 12px;
                             if root.is-utility || root.search: ActionButton {
                                 text: "";
+                                a11y-label: root.t.back;
                                 flat: true;
                                 compact: true;
                                 icon-d: Icons.back;
@@ -1640,6 +1660,7 @@ export component Shell inherits Window {
                     }
                     ActionButton {
                         text: "";
+                        a11y-label: root.t.close;
                         icon-d: Icons.close;
                         compact: true;
                         flat: true;

@@ -146,6 +146,7 @@ export component ProfilesPage inherits VerticalLayout {
                         Text { text: root.t.based-on; font-size: 11px; color: Style.p.mut-fg; }
                         DropdownPicker {
                             compact: true;
+                            label: root.t.based-on;
                             value: root.base-profile-name;
                             options: root.base-profile-choices;
                         }
@@ -186,6 +187,9 @@ export component ProfilesPage inherits VerticalLayout {
                         background: Style.p.solid;
                         border-width: 1px;
                         border-color: item.selected ? Style.p.accent : item-area.has-hover ? Style.p.accent : Style.p.line;
+                        accessible-role: list-item;
+                        accessible-label: item.name + " · " + item.sub;
+                        accessible-action-default => { root.action("pick:" + item.id); }
                         VerticalLayout {
                             padding: 9px;
                             spacing: 3px;
@@ -323,6 +327,7 @@ export component ProfilesPage inherits VerticalLayout {
                         }
                     }
                     DropdownPicker {
+                        label: root.t.cooling-preset;
                         value: root.fan-preset-name;
                         options: root.fan-preset-choices;
                         disabled: root.edit-builtin || !root.online;
@@ -345,6 +350,7 @@ export component ProfilesPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.display-brightness; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
                         RangeSlider {
+                            label: root.t.display-brightness;
                             low: 0;
                             high: 100;
                             value: root.display-val;
@@ -370,6 +376,7 @@ export component ProfilesPage inherits VerticalLayout {
                         Text { text: root.t.brightness-colon; font-size: 13px; color: Style.p.sub; vertical-alignment: center; }
                         RangeSlider {
                             horizontal-stretch: 1;
+                            label: root.t.brightness-colon;
                             bar-width: 220px;
                             low: 0;
                             high: 100;
@@ -396,15 +403,15 @@ export component ProfilesPage inherits VerticalLayout {
                             spacing: 8px;
                             HorizontalLayout {
                                 Text { text: "PL1"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
-                                RangeSlider { low: 5; high: root.pl1-max; value: root.pl1-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:0:" + v); } }
+                                RangeSlider { label: "PL1"; low: 5; high: root.pl1-max; value: root.pl1-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:0:" + v); } }
                             }
                             HorizontalLayout {
                                 Text { text: "PL2"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
-                                RangeSlider { low: 5; high: root.pl2-max; value: root.pl2-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:1:" + v); } }
+                                RangeSlider { label: "PL2"; low: 5; high: root.pl2-max; value: root.pl2-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:1:" + v); } }
                             }
                             HorizontalLayout {
                                 Text { text: "PL4"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
-                                RangeSlider { low: 5; high: root.pl4-max; value: root.pl4-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:2:" + v); } }
+                                RangeSlider { label: "PL4"; low: 5; high: root.pl4-max; value: root.pl4-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:2:" + v); } }
                             }
                         }
 
@@ -428,6 +435,7 @@ export component ProfilesPage inherits VerticalLayout {
                             if root.ctgp-active: HorizontalLayout {
                                 Text { text: "cTGP"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
                                 RangeSlider {
+                                    label: "cTGP";
                                     low: root.ctgp-min;
                                     high: root.ctgp-max;
                                     value: root.ctgp-val;
@@ -449,6 +457,7 @@ export component ProfilesPage inherits VerticalLayout {
                         DropdownPicker {
                             width: 240px;
                             horizontal-stretch: 0;
+                            label: "Governor";
                             value: root.governor-val;
                             options: root.governor-choices;
                             disabled: root.edit-builtin;
@@ -461,6 +470,7 @@ export component ProfilesPage inherits VerticalLayout {
                         DropdownPicker {
                             width: 240px;
                             horizontal-stretch: 0;
+                            label: "EPP";
                             value: root.epp-val;
                             options: root.epp-choices;
                             disabled: root.edit-builtin;
@@ -487,9 +497,9 @@ export component ProfilesPage inherits VerticalLayout {
                         for r in root.cpu-policy-rows: HorizontalLayout {
                             spacing: 6px;
                             Text { text: r.label; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
-                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-ac; options: r.opts-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } }
-                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-tc; options: r.opts-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } }
-                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-bat; options: r.opts-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } }
+                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: r.label + " · AC"; value: r.val-ac; options: r.opts-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } }
+                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: r.label + " · Type-C"; value: r.val-tc; options: r.opts-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } }
+                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: r.label + " · " + root.t.battery-word; value: r.val-bat; options: r.opts-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } }
                         }
                     }
 
@@ -654,12 +664,12 @@ export component ProfilesPage inherits VerticalLayout {
                         HorizontalLayout {
                             spacing: 10px;
                             Text { text: "AC"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
-                            DropdownPicker { horizontal-stretch: 1; value: root.assign-ac; options: root.assign-ac-choices; disabled: !root.online; clicked => { root.action("cycle-state:ac"); } }
+                            DropdownPicker { horizontal-stretch: 1; label: "AC"; value: root.assign-ac; options: root.assign-ac-choices; disabled: !root.online; clicked => { root.action("cycle-state:ac"); } }
                         }
                         HorizontalLayout {
                             spacing: 10px;
                             Text { text: "Type-C"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
-                            DropdownPicker { horizontal-stretch: 1; value: root.assign-tc; options: root.assign-tc-choices; disabled: !root.online; clicked => { root.action("cycle-state:type_c"); } }
+                            DropdownPicker { horizontal-stretch: 1; label: "Type-C"; value: root.assign-tc; options: root.assign-tc-choices; disabled: !root.online; clicked => { root.action("cycle-state:type_c"); } }
                         }
                     }
                     VerticalLayout {
@@ -668,12 +678,12 @@ export component ProfilesPage inherits VerticalLayout {
                         HorizontalLayout {
                             spacing: 10px;
                             Text { text: root.t.battery-word; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
-                            DropdownPicker { horizontal-stretch: 1; value: root.assign-bat; options: root.assign-bat-choices; disabled: !root.online; clicked => { root.action("cycle-state:bat"); } }
+                            DropdownPicker { horizontal-stretch: 1; label: root.t.battery-word; value: root.assign-bat; options: root.assign-bat-choices; disabled: !root.online; clicked => { root.action("cycle-state:bat"); } }
                         }
                         HorizontalLayout {
                             spacing: 10px;
                             Text { text: root.t.ble-word + " · BLE"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
-                            DropdownPicker { horizontal-stretch: 1; value: root.assign-wc; options: root.assign-wc-choices; disabled: !root.online; clicked => { root.action("cycle-state:wc"); } }
+                            DropdownPicker { horizontal-stretch: 1; label: root.t.ble-word + " · BLE"; value: root.assign-wc; options: root.assign-wc-choices; disabled: !root.online; clicked => { root.action("cycle-state:wc"); } }
                         }
                     }
                 }

@@ -95,6 +95,7 @@ export component CoolingPage inherits VerticalLayout {
                 DropdownPicker {
                     width: 240px;
                     horizontal-stretch: 0;
+                    label: root.t.cooling-preset;
                     value: root.current-fan-name + (root.dirty ? " *" : "");
                     options: root.preset-choices;
                     disabled: !root.online;
@@ -193,6 +194,7 @@ export component CoolingPage inherits VerticalLayout {
                 DropdownPicker {
                     width: 170px;
                     horizontal-stretch: 0;
+                    label: root.t.based-on;
                     value: root.fan-base-name;
                     options: root.fan-base-choices;
                     disabled: !root.online;
@@ -249,6 +251,10 @@ export component CoolingPage inherits VerticalLayout {
                     background: Style.p.solid;
                     border-width: root.presets[idx].selected ? 2px : 1px;
                     border-color: root.presets[idx].selected ? Style.p.accent : (root.online && p-area.has-hover) ? Style.p.accent : Style.p.line;
+                    accessible-role: button;
+                    accessible-label: root.presets[idx].name;
+                    accessible-enabled: root.online;
+                    accessible-action-default => { if root.online { root.action("fan:" + root.presets[idx].id); } }
                     VerticalLayout {
                         padding: 14px;
                         spacing: 7px;
@@ -295,6 +301,10 @@ export component CoolingPage inherits VerticalLayout {
                         background: del-area.has-hover ? Style.p.bad.with-alpha(0.16) : transparent;
                         border-width: del-area.has-hover ? 1px : 0px;
                         border-color: Style.p.bad;
+                        accessible-role: button;
+                        accessible-label: root.t.delete-word + " " + root.presets[idx].name;
+                        accessible-enabled: root.online;
+                        accessible-action-default => { if root.online { root.action("delete-fan:" + root.presets[idx].id); } }
                         Icon {
                             x: 5px;
                             y: 5px;
@@ -440,6 +450,7 @@ export component CoolingPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.fan-word; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         RangeSlider {
+                            label: root.t.fan-word;
                             low: 0;
                             high: 100;
                             value: root.wc-fan-val;
