@@ -1807,7 +1807,7 @@ fn fallback_incarnation_id() -> [u8; 16] {
     use std::hash::{BuildHasher, Hasher};
 
     let pid = u64::from(std::process::id());
-    let now_ns = SystemTime::now()
+    let now_ns = RealClock::system_time_now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
@@ -1837,7 +1837,7 @@ impl Clock for RealClock {
     }
 
     fn system_time(&self) -> SystemTime {
-        SystemTime::now()
+        Self::system_time_now()
     }
 
     fn awake_now(&self) -> u64 {
@@ -1879,7 +1879,7 @@ impl MockClock {
         Self {
             state: Mutex::new(MockClockState {
                 now: RealClock::monotonic_now(),
-                system_time: SystemTime::now(),
+                system_time: RealClock::system_time_now(),
                 awake_ns: 0,
                 boot_time_ns: 0,
                 boot_id: [1u8; 16],

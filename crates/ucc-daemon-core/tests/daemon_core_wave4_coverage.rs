@@ -764,8 +764,15 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
         );
         release.wait();
         let _ = blk_t.join();
-        // Brief pause so worker drains aborted tasks and loops back to wait.
-        std::thread::sleep(Duration::from_millis(15));
+        // Wait deterministically until worker drains aborted tasks and loops back to wait.
+        let drain_start = std::time::Instant::now();
+        while arbiter.queued_count(HardwareDomain::SysfsDevice) > 0 {
+            assert!(
+                drain_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for worker to drain aborted tasks"
+            );
+            std::thread::yield_now();
+        }
         arbiter.shutdown_workers();
     }
 }
@@ -1214,7 +1221,14 @@ fn executor_dispatch_leases_and_helpers_coverage() {
                 None,
             ))
         });
-        std::thread::sleep(Duration::from_millis(5));
+        let wait_b = std::time::Instant::now();
+        while exec.idempotency_waiter_count() < 1 {
+            assert!(
+                wait_b.elapsed() < Duration::from_secs(5),
+                "timed out waiting for t_b to enter idempotency wait"
+            );
+            std::thread::yield_now();
+        }
         clock.advance_awake(Duration::from_secs(10));
         let out_b = t_b.join().expect("t_b");
         assert!(matches!(

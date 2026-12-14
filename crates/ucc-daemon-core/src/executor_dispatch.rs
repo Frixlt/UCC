@@ -79,17 +79,25 @@ impl ActionExecutor {
                         }
                         let remaining = std::time::Duration::from_nanos(wait_deadline_ns - now_ns);
                         in_flight.waiters = in_flight.waiters.saturating_add(1);
+                        in_flight.pending_cas = in_flight.pending_cas.saturating_add(1);
                         let (mut next_guard, wait_res) = self
                             .dispatch_cv
                             .wait_timeout(in_flight, remaining)
                             .unwrap_or_else(|e| e.into_inner());
+                        next_guard.pending_cas = next_guard.pending_cas.saturating_sub(1);
                         next_guard.waiters = next_guard.waiters.saturating_sub(1);
                         in_flight = next_guard;
                         if wait_res.timed_out() && in_flight.active_non_cas > 0 {
+                            if in_flight.pending_cas == 0 && in_flight.active_cas_rev.is_none() {
+                                self.dispatch_cv.notify_all();
+                            }
                             return ActionOutcome::Rejected(ActionError::retryable(
                                 ActionErrorCode::DeadlineExceeded,
                                 "action deadline expired while waiting for in-flight mutations before CAS",
                             ));
+                        }
+                        if in_flight.pending_cas == 0 && in_flight.active_cas_rev.is_none() {
+                            self.dispatch_cv.notify_all();
                         }
                         continue;
                     }
@@ -100,7 +108,7 @@ impl ActionExecutor {
                     in_flight.active_cas_rev = Some(exp);
                     break (now_ns, Some(exp));
                 } else {
-                    if in_flight.active_cas_rev.is_some() {
+                    if in_flight.active_cas_rev.is_some() || in_flight.pending_cas > 0 {
                         drop(snap);
                         let now_ns = self.clock.awake_now().as_nanos();
                         if now_ns >= wait_deadline_ns {
@@ -117,7 +125,9 @@ impl ActionExecutor {
                             .unwrap_or_else(|e| e.into_inner());
                         next_guard.waiters = next_guard.waiters.saturating_sub(1);
                         in_flight = next_guard;
-                        if wait_res.timed_out() && in_flight.active_cas_rev.is_some() {
+                        if wait_res.timed_out()
+                            && (in_flight.active_cas_rev.is_some() || in_flight.pending_cas > 0)
+                        {
                             return ActionOutcome::Rejected(ActionError::retryable(
                                 ActionErrorCode::DeadlineExceeded,
                                 "action deadline expired while waiting for in-flight CAS operation",
@@ -145,13 +155,16 @@ impl ActionExecutor {
             lease: env.request.lease,
         };
 
+        let read_only_preview_exempt = env.request.payload.is_read_only_preview_exempt();
         match env.request.payload {
             ActionPayload::Core(cmd @ CoreCommand::SetSensorDataCollectionStatus { enabled }) => {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                if let Some(rej) =
+                    self.check_post_lock_gates(deadline_awake_ns, false, read_only_preview_exempt)
+                {
                     return rej;
                 }
                 let prev_unknown = self.snapshot_unknown_cursor();
@@ -187,7 +200,9 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                if let Some(rej) =
+                    self.check_post_lock_gates(deadline_awake_ns, false, read_only_preview_exempt)
+                {
                     return rej;
                 }
                 let cmd = CoreCommand::SetModeButtonAction {
@@ -229,7 +244,9 @@ impl ActionExecutor {
                     .display_io_lock
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                if let Some(rej) =
+                    self.check_post_lock_gates(deadline_awake_ns, false, read_only_preview_exempt)
+                {
                     return rej;
                 }
                 let prev_unknown = self.snapshot_unknown_cursor();
@@ -265,7 +282,9 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                if let Some(rej) =
+                    self.check_post_lock_gates(deadline_awake_ns, false, read_only_preview_exempt)
+                {
                     return rej;
                 }
                 let prev_unknown = self.snapshot_unknown_cursor();
@@ -301,7 +320,9 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                if let Some(rej) =
+                    self.check_post_lock_gates(deadline_awake_ns, false, read_only_preview_exempt)
+                {
                     return rej;
                 }
                 let prev_unknown = self.snapshot_unknown_cursor();
@@ -440,7 +461,7 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         let (now_ns, cur_active, revoked_profile_bound, overriding_temp_id) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true, false) {
                 return rej;
             }
             let snap = self.state_store.load();

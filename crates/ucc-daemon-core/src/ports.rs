@@ -261,10 +261,10 @@ impl CommandPort for ArbiterCommandPort {
                 limit: self.arbiter.limits().limit_for(priority),
             }),
             Err(ArbiterError::StaleEpoch {
-                issued_epoch,
+                issued_epoch: _,
                 current_epoch,
             }) => Err(DispatchReject::StaleGeneration {
-                expected: issued_epoch,
+                expected: expected_gen,
                 actual: current_epoch,
             }),
             Err(ArbiterError::WorkerStopped { .. } | ArbiterError::DomainPoisoned { .. }) => {

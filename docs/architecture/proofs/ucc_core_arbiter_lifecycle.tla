@@ -276,7 +276,7 @@ WorkerDequeueNonP0(d) ==
                 running_epoch, p0_pending, handoff_slot, q_p0, enqueued_total
              >>
 
-\* Step 2 (Bus Lock + Fence Check): Mirrors execute_sync_inner closure (arbiter.rs:605-670).
+\* Step 2 (Bus Lock + Fence Check): Mirrors execute_sync_inner closure (arbiter.rs:679-742).
 \* Acquires PhysicalConflictSet bus lock, then validates poisoned, shutting_down, epoch,
 \* ownership, p0_latch, and p0_pending[d] (for non-P0).
 WorkerAcquireBusAndCheckFence(d) ==

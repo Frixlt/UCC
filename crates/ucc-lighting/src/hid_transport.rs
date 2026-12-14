@@ -1605,11 +1605,24 @@ impl UniwillHidTransport {
                 }
                 return Err(err);
             }
-            if let Some(logo_active) = logo_written {
-                state.lid_logo_active = logo_active;
+            if level > 0 {
+                if let Some(logo_active) = logo_written {
+                    state.lid_logo_active = logo_active;
+                }
+                state.lightbar_7000_active_zones = updated_front_zones;
+            } else {
+                // Only 0x14 color registers were staged while brightness == 0; no 0x08 apply
+                // illuminated any zone. Never mark zones/logo active when level == 0 so a
+                // subsequent brightness(0) or lid-logo(off) can still emit stop_fx and power off EC.
+                if logo_written == Some(false) {
+                    state.lid_logo_active = false;
+                }
+                if updated_front_zones == 0 {
+                    state.lightbar_7000_active_zones = 0;
+                }
             }
-            state.lightbar_7000_active_zones = updated_front_zones;
-            if !state.lid_logo_active
+            if !any_non_black
+                && !state.lid_logo_active
                 && state.lightbar_7000_active_zones == 0
                 && state.cached_brightness.unwrap_or(0) == 0
             {
@@ -2064,20 +2077,25 @@ impl LightingTransport for UniwillHidTransport {
                             state.base_7000_static_primed = true;
                         }
                     }
-                    state.lightbar_7000_active_zones = if rgb != RgbColor::BLACK {
-                        let mut active_bits = 0u8;
-                        for &zone in &front_zones[..front_len] {
-                            match zone {
-                                Ite7000Zone::Hinge => active_bits |= 0b01,
-                                Ite7000Zone::Base => active_bits |= 0b10,
-                                Ite7000Zone::Logo => {}
+                    if level > 0 {
+                        state.lightbar_7000_active_zones = if rgb != RgbColor::BLACK {
+                            let mut active_bits = 0u8;
+                            for &zone in &front_zones[..front_len] {
+                                match zone {
+                                    Ite7000Zone::Hinge => active_bits |= 0b01,
+                                    Ite7000Zone::Base => active_bits |= 0b10,
+                                    Ite7000Zone::Logo => {}
+                                }
                             }
-                        }
-                        active_bits
-                    } else {
-                        0
-                    };
-                    if !state.lid_logo_active
+                            active_bits
+                        } else {
+                            0
+                        };
+                    } else if rgb == RgbColor::BLACK {
+                        state.lightbar_7000_active_zones = 0;
+                    }
+                    if rgb == RgbColor::BLACK
+                        && !state.lid_logo_active
                         && state.lightbar_7000_active_zones == 0
                         && state.cached_brightness.unwrap_or(0) == 0
                     {

@@ -226,7 +226,7 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         let (handle, prev_snapshot, base_to_preserve, effective, effective_id, profile_changed) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true, false) {
                 return rej;
             }
             let snap = self.state_store.load();
@@ -314,7 +314,7 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         let (now_ns, now_boot, revoked) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true, false) {
                 return rej;
             }
 
@@ -446,7 +446,8 @@ impl ActionExecutor {
             cur_base_profile,
         ) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, is_temp_profile) {
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, is_temp_profile, false)
+            {
                 return rej;
             }
             let snap = self.state_store.load();
@@ -611,7 +612,7 @@ impl ActionExecutor {
         let (now_ns, now_boot, lease_snap) = loop {
             let missing_lock = {
                 let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false, false) {
                     return rej;
                 }
                 let durability_unknown = self.state_store.load().applied.durability_unknown;

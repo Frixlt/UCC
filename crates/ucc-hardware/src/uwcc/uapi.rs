@@ -36,6 +36,7 @@ pub const UWCC_API_VERSION: u32 = 1;
 
 /// Maximum SMRW byte length per ioctl (`UWCC_SMRW_MAX_LEN` in `uapi/uwcc.h`).
 pub const UWCC_SMRW_MAX_LEN: usize = 64;
+pub const UWCC_SMRW_TABLE_LIMIT: usize = 0x0100;
 
 /// Kernel WMI ring buffer capacity (`UWCC_WMI_RING_CAPACITY` in `uapi/uwcc.h`).
 pub const UWCC_WMI_RING_CAPACITY: usize = 64;
@@ -587,6 +588,11 @@ impl UwccTransport for UwccDevice {
                 "SMRW length must be 1..=64 bytes",
             ));
         }
+        if usize::from(req.offset).saturating_add(usize::from(req.len)) > UWCC_SMRW_TABLE_LIMIT {
+            return Err(PlatformError::InvalidArgument(
+                "SMRW offset + len exceeds 0x0100 table limit",
+            ));
+        }
         // SAFETY: `UWCC_IOC_SMRW` expects a valid `*mut UwccSmrw`.
         unsafe { self.ioctl_ptr(UWCC_IOC_SMRW, &mut req)? };
         Ok(req)
@@ -960,6 +966,11 @@ impl UwccTransport for MockUwccTransport {
         if req.len == 0 || usize::from(req.len) > UWCC_SMRW_MAX_LEN {
             return Err(PlatformError::InvalidArgument(
                 "SMRW length must be 1..=64 bytes",
+            ));
+        }
+        if usize::from(req.offset).saturating_add(usize::from(req.len)) > UWCC_SMRW_TABLE_LIMIT {
+            return Err(PlatformError::InvalidArgument(
+                "SMRW offset + len exceeds 0x0100 table limit",
             ));
         }
         if let Some(table) = self

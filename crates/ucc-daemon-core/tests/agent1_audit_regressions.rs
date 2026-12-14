@@ -875,3 +875,210 @@ fn r4_f2_f3_hardware_diagnostics_and_unchanged_base_profile_notify_event_stream(
 
     arbiter.shutdown_workers();
 }
+
+// ============================================================================
+// RC-006: ApplyFanProfiles / RevertFanProfiles commit StateStore transition
+//         (advancing published_revision, cooling_gen, committed_gen & stream)
+// ============================================================================
+#[test]
+fn rc006_apply_and_revert_fan_profiles_commit_revision_and_enforce_cas() {
+    struct OkFanProfilesPort;
+    impl ActionHardwarePort for OkFanProfilesPort {
+        fn execute_domain_command(
+            &self,
+            _cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<serde_json::Value, ActionError> {
+            Ok(serde_json::json!({"applied": true}))
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let event_bus = Arc::new(EventBus::new());
+    let sub = event_bus.subscribe_stream();
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::clone(&event_bus),
+        Arc::new(MockDeterministicClock::new([0x66; 16], 1_000, 1_000, 0)),
+        false,
+        Arc::new(OkFanProfilesPort),
+    );
+
+    let rev0 = store.load().published_revision;
+    let cool0 = store.load().desired.revisions.cooling_gen;
+    let mut env1 = make_env(
+        601,
+        ActionPayload::Core(CoreCommand::ApplyFanProfiles {
+            fan_profiles_json: "{}".to_string(),
+        }),
+        None,
+    );
+    env1.request.expected_revision = Some(rev0);
+    let resp1 = exec.execute(env1);
+    let rev1 = match resp1.outcome {
+        ActionOutcome::Applied { generation, .. } => generation,
+        other => panic!("expected Applied, got {other:?}"),
+    };
+    assert!(
+        rev1 > rev0,
+        "ApplyFanProfiles must advance published_revision"
+    );
+    assert_eq!(store.load().desired.revisions.cooling_gen, cool0 + 1);
+    assert_eq!(
+        *sub.borrow(),
+        rev1,
+        "EventBus stream must be notified with rev1"
+    );
+
+    // Reusing stale rev0 on RevertFanProfiles must now fail with StaleRevision.
+    let mut env_stale = make_env(
+        602,
+        ActionPayload::Core(CoreCommand::RevertFanProfiles),
+        None,
+    );
+    env_stale.request.expected_revision = Some(rev0);
+    let stale = exec.execute(env_stale);
+    assert!(
+        matches!(
+            stale.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::StaleRevision
+        ),
+        "stale CAS after ApplyFanProfiles must fail with StaleRevision, got {:?}",
+        stale.outcome
+    );
+
+    // Current rev1 succeeds on RevertFanProfiles and advances revision again.
+    let mut env2 = make_env(
+        603,
+        ActionPayload::Core(CoreCommand::RevertFanProfiles),
+        None,
+    );
+    env2.request.expected_revision = Some(rev1);
+    let resp2 = exec.execute(env2);
+    let rev2 = match resp2.outcome {
+        ActionOutcome::Applied { generation, .. } => generation,
+        other => panic!("expected Applied, got {other:?}"),
+    };
+    assert!(
+        rev2 > rev1,
+        "RevertFanProfiles must advance published_revision"
+    );
+    assert_eq!(store.load().desired.revisions.cooling_gen, cool0 + 2);
+    assert_eq!(*sub.borrow(), rev2);
+
+    arbiter.shutdown_workers();
+}
+
+// ============================================================================
+// RC-007: Pending CAS blocks new non-CAS admission so CAS cannot be starved
+// ============================================================================
+#[test]
+fn rc007_pending_cas_blocks_new_non_cas_admission() {
+    use std::sync::Barrier;
+
+    struct BlockingBrightnessPort {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+        first_blocked: std::sync::atomic::AtomicBool,
+    }
+    impl ActionHardwarePort for BlockingBrightnessPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            if !self
+                .first_blocked
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.entered.wait();
+                self.release.wait();
+            }
+            Ok(())
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let port = Arc::new(BlockingBrightnessPort {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        first_blocked: std::sync::atomic::AtomicBool::new(false),
+    });
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::new(MockDeterministicClock::new([0x67; 16], 1_000, 1_000, 0)),
+        false,
+        port,
+    ));
+
+    let rev0 = store.load().published_revision;
+    let e1 = Arc::clone(&exec);
+    let t1 = std::thread::spawn(move || {
+        e1.execute(make_env(
+            701,
+            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 30 }),
+            None,
+        ))
+    });
+    entered.wait();
+
+    // Enqueue a CAS waiter while t1 is active.
+    let e_cas = Arc::clone(&exec);
+    let t_cas = std::thread::spawn(move || {
+        let mut env = make_env(
+            702,
+            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 40 }),
+            None,
+        );
+        env.request.expected_revision = Some(rev0);
+        e_cas.execute(env)
+    });
+    let wait_cas = std::time::Instant::now();
+    while exec.dispatch_waiter_count() < 1 {
+        assert!(wait_cas.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+
+    // A newly arriving non-CAS must now queue on dispatch_cv instead of bypassing pending CAS.
+    let e_non_cas = Arc::clone(&exec);
+    let t_non_cas = std::thread::spawn(move || {
+        e_non_cas.execute(make_env(
+            703,
+            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 50 }),
+            None,
+        ))
+    });
+    let wait_non_cas = std::time::Instant::now();
+    while exec.dispatch_waiter_count() < 2 {
+        assert!(
+            wait_non_cas.elapsed() < Duration::from_secs(5),
+            "new non-CAS must wait behind pending CAS instead of starving it"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        exec.active_non_cas_count(),
+        1,
+        "new non-CAS must not enter while CAS is pending"
+    );
+
+    release.wait();
+    let _ = t1.join().unwrap();
+    let _ = t_cas.join().unwrap();
+    let r_non_cas = t_non_cas.join().unwrap();
+    assert!(matches!(r_non_cas.outcome, ActionOutcome::Applied { .. }));
+
+    arbiter.shutdown_workers();
+}

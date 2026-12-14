@@ -346,71 +346,55 @@ fn cpu_worker_rollback_paths_on_write_errors() {
     }
 
     // 4. scaling_min_freq write failure rolls back pstate, freqs, gov, epp, online cores
-    // (scaling_min_freq must remain readable so compute_effective_min_freq_cached attempts write)
+    // (replacing scaling_min_freq on all online cores with directories fails deterministically
+    // under both non-root and root without CAP_DAC_OVERRIDE bypass)
     {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new().expect("tempdir");
         setup_cpu_fixture(tmp.path(), 2, true, false);
         let mut worker = CpuWorker::new(tmp.path());
-        let min_freq_path = tmp.path().join("cpu0/cpufreq/scaling_min_freq");
-        fs::set_permissions(&min_freq_path, fs::Permissions::from_mode(0o444)).expect("chmod");
+        replace_file_with_unwritable_dir(&tmp.path().join("cpu0/cpufreq/scaling_min_freq"));
+        replace_file_with_unwritable_dir(&tmp.path().join("cpu1/cpufreq/scaling_min_freq"));
 
-        if fs::OpenOptions::new()
-            .write(true)
-            .open(&min_freq_path)
-            .is_err()
-        {
-            let mut profile = UccProfile::new("w3-4", "w3-4");
-            profile.cpu.governor = "performance".to_string();
-            profile.cpu.energy_performance_preference = "performance".to_string();
-            profile.cpu.min_freq_khz = Some(2_400_000);
+        let mut profile = UccProfile::new("w3-4", "w3-4");
+        profile.cpu.governor = "performance".to_string();
+        profile.cpu.energy_performance_preference = "performance".to_string();
+        profile.cpu.min_freq_khz = Some(2_400_000);
 
-            let err = worker
-                .apply_cpu_profile(&profile)
-                .expect_err("read-only scaling_min_freq must fail");
-            assert!(err.contains("min frequency"));
-            assert_eq!(
-                fs::read_to_string(tmp.path().join("cpu0/cpufreq/scaling_governor"))
-                    .expect("read gov")
-                    .trim(),
-                "powersave"
-            );
-        }
-        fs::set_permissions(&min_freq_path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let err = worker
+            .apply_cpu_profile(&profile)
+            .expect_err("unwritable scaling_min_freq must fail");
+        assert!(err.contains("min frequency"));
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("cpu0/cpufreq/scaling_governor"))
+                .expect("read gov")
+                .trim(),
+            "powersave"
+        );
     }
 
     // 5. scaling_max_freq write failure rolls back gov and epp
-    // (scaling_max_freq must remain readable so compute_effective_max_freq_cached attempts write)
     {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new().expect("tempdir");
         setup_cpu_fixture(tmp.path(), 2, true, false);
         let mut worker = CpuWorker::new(tmp.path());
-        let max_freq_path = tmp.path().join("cpu0/cpufreq/scaling_max_freq");
-        fs::set_permissions(&max_freq_path, fs::Permissions::from_mode(0o444)).expect("chmod");
+        replace_file_with_unwritable_dir(&tmp.path().join("cpu0/cpufreq/scaling_max_freq"));
+        replace_file_with_unwritable_dir(&tmp.path().join("cpu1/cpufreq/scaling_max_freq"));
 
-        if fs::OpenOptions::new()
-            .write(true)
-            .open(&max_freq_path)
-            .is_err()
-        {
-            let mut profile = UccProfile::new("w3-5", "w3-5");
-            profile.cpu.governor = "performance".to_string();
-            profile.cpu.energy_performance_preference = "performance".to_string();
-            profile.cpu.max_freq_khz = Some(3_000_000);
+        let mut profile = UccProfile::new("w3-5", "w3-5");
+        profile.cpu.governor = "performance".to_string();
+        profile.cpu.energy_performance_preference = "performance".to_string();
+        profile.cpu.max_freq_khz = Some(3_000_000);
 
-            let err = worker
-                .apply_cpu_profile(&profile)
-                .expect_err("read-only scaling_max_freq must fail");
-            assert!(err.contains("max frequency"));
-            assert_eq!(
-                fs::read_to_string(tmp.path().join("cpu0/cpufreq/scaling_governor"))
-                    .expect("read gov")
-                    .trim(),
-                "powersave"
-            );
-        }
-        fs::set_permissions(&max_freq_path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let err = worker
+            .apply_cpu_profile(&profile)
+            .expect_err("unwritable scaling_max_freq must fail");
+        assert!(err.contains("max frequency"));
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("cpu0/cpufreq/scaling_governor"))
+                .expect("read gov")
+                .trim(),
+            "powersave"
+        );
     }
 }
 

@@ -3171,7 +3171,7 @@ impl PlatformBackend for UwccBackend {
                 "ThermalCycleProof cycle_seq saturated at u64::MAX",
             ));
         }
-        if lease.last_proof_cycle_seq == u64::MAX {
+        if lease.last_proof_cycle_seq >= u64::MAX - 1 {
             lease.claimed = false;
             self.deadman_claimed.store(false, Ordering::Release);
             return Err(PlatformError::Unavailable);
@@ -3192,7 +3192,10 @@ impl PlatformBackend for UwccBackend {
         {
             Ok(()) => {
                 lease.last_proof_cycle_seq = proof.cycle_seq();
-                if let Some(next) = lease.next_seq.checked_add(1) {
+                if proof.cycle_seq() >= u64::MAX - 1 {
+                    lease.claimed = false;
+                    self.deadman_claimed.store(false, Ordering::Release);
+                } else if let Some(next) = lease.next_seq.checked_add(1) {
                     lease.next_seq = next;
                 } else {
                     lease.claimed = false;

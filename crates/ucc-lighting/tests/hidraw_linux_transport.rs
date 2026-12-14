@@ -1737,3 +1737,76 @@ fn w16_06_ite7001_lid_logo_off_zone2_restore_error_rolls_back_ec_power() {
         "EC power rail must roll back to false when Zone 2 restore fails after lid-logo off"
     );
 }
+
+#[test]
+fn rc008_048d_7000_zones_and_color_at_zero_brightness_do_not_block_subsequent_ec_power_off() {
+    let mock_7000 = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+        vendor_id: ITE_VENDOR_ID,
+        product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+        path: "/dev/hidraw-rc008".into(),
+    }]));
+    let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let ec_events_hook = Arc::clone(&ec_events);
+    let hook: EcLightbarPowerHook = Arc::new(move |on| {
+        ec_events_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(on);
+        Ok(())
+    });
+    let transport_7000 =
+        UniwillHidTransport::new(Arc::clone(&mock_7000) as _).with_ec_lightbar_power_hook(hook);
+
+    // Establish brightness == 0 (EC rail off).
+    transport_7000
+        .write_lightbar_brightness(0)
+        .expect("bright 0");
+    // Stage 3 non-black zones while brightness == 0 (no 0x08 apply is sent).
+    transport_7000
+        .write_lightbar_zones(&[
+            RgbColor::new(255, 0, 0),
+            RgbColor::new(0, 255, 0),
+            RgbColor::WHITE,
+        ])
+        .expect("stage 3 zones at brightness 0");
+    // Subsequent brightness(0) must still emit stop_fx (0x08 0x05) and power EC rail OFF.
+    mock_7000.clear_reports();
+    ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    transport_7000
+        .write_lightbar_brightness(0)
+        .expect("brightness 0 after staged zones");
+    let reports = mock_7000.recorded_reports();
+    assert!(
+        reports
+            .iter()
+            .any(|(_, r)| r == &vec![0x08, 0x05, 0x00, 0, 0, 0, 0, 0]),
+        "brightness(0) after staging zones at level 0 must emit stop_fx"
+    );
+    assert_eq!(
+        *ec_events.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![false],
+        "EC rail must power off after brightness(0) when zones were only staged at level 0"
+    );
+
+    // Equivalently, staging write_lightbar_color at brightness 0 must not block write_lid_logo(off).
+    transport_7000
+        .write_lightbar_color(RgbColor::new(255, 0, 0))
+        .expect("stage color at brightness 0");
+    mock_7000.clear_reports();
+    ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    transport_7000
+        .write_lid_logo(false, RgbColor::BLACK, 0)
+        .expect("lid logo off after staged color");
+    let reports2 = mock_7000.recorded_reports();
+    assert!(
+        reports2
+            .iter()
+            .any(|(_, r)| r == &vec![0x08, 0x05, 0x00, 0, 0, 0, 0, 0]),
+        "write_lid_logo(off) after staging color at level 0 must emit stop_fx"
+    );
+    assert_eq!(
+        *ec_events.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![false],
+        "EC rail must power off after write_lid_logo(off)"
+    );
+}

@@ -41,6 +41,7 @@ use crate::state::{HardwareHealth, StateSnapshot, StateStore, TransitionStatus};
 #[derive(Default)]
 pub(crate) struct DispatchInFlight {
     pub(crate) active_cas_rev: Option<u64>,
+    pub(crate) pending_cas: usize,
     pub(crate) active_non_cas: usize,
     pub(crate) waiters: usize,
 }
@@ -465,7 +466,7 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         let (cmd_now_ns, cur_active, needs_active_reset, revoked_temp_profiles) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true, false) {
                 return rej;
             }
             let snap = self.state_store.load();

@@ -96,6 +96,7 @@ struct LifecycleInner {
     last_suspend_boot: Option<BootTimestamp>,
     resume_safety_check: Option<ResumeSafetyCheck>,
     resume_preconditions_verified: Option<ResumePreconditions>,
+    shutdown_waiters: usize,
 }
 
 /// Coordinates daemon lifecycle transitions, P0 fencing, and sleep inhibitor release (`C02`, `C03`).
@@ -132,6 +133,7 @@ impl LifecycleCoordinator {
                 last_suspend_boot: None,
                 resume_safety_check: None,
                 resume_preconditions_verified: None,
+                shutdown_waiters: 0,
             }),
             shutdown_cv: Condvar::new(),
         }
@@ -141,6 +143,15 @@ impl LifecycleCoordinator {
     #[must_use]
     pub fn phase(&self) -> LifecycleState {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).phase
+    }
+
+    /// Returns the number of concurrent callers currently waiting for an in-flight shutdown to complete.
+    #[must_use]
+    pub fn shutdown_waiter_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown_waiters
     }
 
     /// Returns whether the sleep inhibitor is currently held.
@@ -616,12 +627,14 @@ impl LifecycleCoordinator {
                 }
             }
             if inner.phase == LifecycleState::ShuttingDown {
+                inner.shutdown_waiters = inner.shutdown_waiters.saturating_add(1);
                 while inner.phase != LifecycleState::Stopped {
                     inner = self
                         .shutdown_cv
                         .wait(inner)
                         .unwrap_or_else(|e| e.into_inner());
                 }
+                inner.shutdown_waiters = inner.shutdown_waiters.saturating_sub(1);
                 if let Some(ref rep) = inner.shutdown_report {
                     return rep.clone();
                 }

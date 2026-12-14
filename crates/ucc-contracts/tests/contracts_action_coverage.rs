@@ -902,3 +902,242 @@ fn remaining_action_happy_paths_and_helpers() {
     let raw = serde_json::to_string(&req).unwrap();
     assert_eq!(ActionRequest::parse_pre_auth(&raw).unwrap(), req);
 }
+
+#[test]
+fn r2_wire_dtos_events_and_commands_serde_roundtrip() {
+    use std::collections::BTreeMap;
+    use ucc_contracts::{
+        ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, CapabilityAvailability,
+        CapabilityConstraints, CapabilityDescriptor, CapabilityDomain, CapabilityId,
+        CapabilitySnapshot, CoreCommand, DiagnosticsFreshnessDto, ExecuteActionResponseDto,
+        GetActiveLeasesResponseDto, GetCapabilitiesResponseDto, GetDiagnosticsResponseDto,
+        InputEdge, LeaseHandle, LeasePriority, LeaseResource, LeaseScope, LifecycleState,
+        OwnershipState, SessionIdentity, SystemEvent, CONTRACT_VERSION,
+    };
+
+    let version = CONTRACT_VERSION;
+
+    // 1. All ActionOutcome variants via ExecuteActionResponseDto
+    let outcomes = vec![
+        ActionOutcome::Applied {
+            generation: 7,
+            data: json!({"ok": true}),
+        },
+        ActionOutcome::Coalesced { superseded_by: 99 },
+        ActionOutcome::Superseded { superseded_by: 100 },
+        ActionOutcome::CancelledBeforeExecution,
+        ActionOutcome::PartiallyApplied {
+            details: json!({"warnings": ["w1"], "rollback_completed": true}),
+        },
+        ActionOutcome::OutcomeUnknown { correlation_id: 42 },
+        ActionOutcome::Rejected(ActionError::retryable(
+            ActionErrorCode::QueueFull,
+            "ec busy",
+        )),
+    ];
+    for (idx, outcome) in outcomes.into_iter().enumerate() {
+        let dto = ExecuteActionResponseDto {
+            contract_version: version,
+            correlation_id: idx as u64 + 1,
+            outcome,
+        };
+        let s = serde_json::to_string(&dto).expect("serialize ExecuteActionResponseDto");
+        let decoded: ExecuteActionResponseDto =
+            serde_json::from_str(&s).expect("deserialize ExecuteActionResponseDto");
+        assert_eq!(decoded, dto);
+    }
+
+    // 2. GetCapabilitiesResponseDto (with CapabilityDescriptor & CapabilitySnapshot)
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "cooling.fan_speed".to_string(),
+        CapabilityDescriptor {
+            id: CapabilityId::new("cooling.fan_speed"),
+            version,
+            domain: CapabilityDomain::Cooling,
+            supported: true,
+            availability: CapabilityAvailability::Available,
+            constraints: CapabilityConstraints::Range {
+                min: 0,
+                max: 100,
+                step: 1,
+                unit: "%".into(),
+            },
+            read_only: false,
+        },
+    );
+    entries.insert(
+        "power.mode".to_string(),
+        CapabilityDescriptor {
+            id: CapabilityId::new("power.mode"),
+            version,
+            domain: CapabilityDomain::Power,
+            supported: true,
+            availability: CapabilityAvailability::Degraded {
+                reason: "ac_only".into(),
+            },
+            constraints: CapabilityConstraints::Enum {
+                values: vec!["balanced".into(), "performance".into()],
+            },
+            read_only: false,
+        },
+    );
+    let caps = GetCapabilitiesResponseDto::from_snapshot(CapabilitySnapshot {
+        contract_version: version,
+        generation: 3,
+        entries,
+    });
+    let caps_json = serde_json::to_string(&caps).expect("serialize GetCapabilitiesResponseDto");
+    let caps_dec: GetCapabilitiesResponseDto =
+        serde_json::from_str(&caps_json).expect("deserialize GetCapabilitiesResponseDto");
+    assert_eq!(caps_dec, caps);
+
+    // 3. GetActiveLeasesResponseDto
+    let leases = GetActiveLeasesResponseDto {
+        contract_version: version,
+        generation: 5,
+        leases: vec![LeaseHandle {
+            lease_id: 11,
+            acquired_seq: 2,
+            resource: LeaseResource::TempProfile,
+            scope: LeaseScope::SessionBound,
+            priority: LeasePriority::User,
+            principal: "uid:1000".into(),
+            session: Some(SessionIdentity {
+                connection_id: ":1.55".into(),
+                generation: 1,
+                principal: "uid:1000".into(),
+            }),
+            acquired_at_awake_ns: 1_000,
+            expires_at_awake_ns: Some(61_000),
+            revoke_on_power_state_change: true,
+            is_active_console: true,
+            payload: json!({"profile_id": "quiet"}),
+        }],
+    };
+    let leases_json = serde_json::to_string(&leases).expect("serialize GetActiveLeasesResponseDto");
+    let leases_dec: GetActiveLeasesResponseDto =
+        serde_json::from_str(&leases_json).expect("deserialize GetActiveLeasesResponseDto");
+    assert_eq!(leases_dec, leases);
+
+    // 4. GetDiagnosticsResponseDto
+    let mut domain_health = BTreeMap::new();
+    domain_health.insert("ec".into(), "healthy".into());
+    let diag = GetDiagnosticsResponseDto {
+        contract_version: version,
+        lifecycle: LifecycleState::Running,
+        ownership: OwnershipState::Claimed(4),
+        thermal_safety: "normal".into(),
+        transition_status: "converged".into(),
+        arbiter_epoch: 4,
+        published_revision: 9,
+        domain_health,
+        active_lease_count: 1,
+        freshness: DiagnosticsFreshnessDto {
+            last_tick_attempt_ns: Some(100),
+            last_valid_temperature_ns: Some(95),
+            last_successful_write_ns: Some(90),
+            last_verified_readback_ns: Some(92),
+            last_device_contact_ns: Some(99),
+        },
+        mode_reapply_pending: false,
+        durability_unknown: false,
+    };
+    let diag_json = serde_json::to_string(&diag).expect("serialize GetDiagnosticsResponseDto");
+    let diag_dec: GetDiagnosticsResponseDto =
+        serde_json::from_str(&diag_json).expect("deserialize GetDiagnosticsResponseDto");
+    assert_eq!(diag_dec, diag);
+
+    // 5. All ActionOrigin variants
+    let origins = vec![
+        ActionOrigin::Dbus {
+            sender: ":1.42".into(),
+            uid: 1000,
+        },
+        ActionOrigin::NamedPipe {
+            principal: r"DESKTOP\alice".into(),
+            sid: "S-1-5-21-1".into(),
+        },
+        ActionOrigin::HardwareKey { code: 0x3A },
+        ActionOrigin::Internal {
+            component: "fan_loop".into(),
+        },
+    ];
+    for origin in origins {
+        let s = serde_json::to_string(&origin).expect("serialize ActionOrigin");
+        let dec: ActionOrigin = serde_json::from_str(&s).expect("deserialize ActionOrigin");
+        assert_eq!(dec, origin);
+    }
+
+    // 6. Representative CoreCommand variants
+    let commands = vec![
+        CoreCommand::SetActiveProfile {
+            profile_id: "default".into(),
+        },
+        CoreCommand::SetTempProfile {
+            profile_id: "quiet".into(),
+        },
+        CoreCommand::ClearTempProfile,
+        CoreCommand::ApplyFanProfiles {
+            fan_profiles_json: "{}".into(),
+        },
+        CoreCommand::RevertFanProfiles,
+        CoreCommand::SetDisplayBrightness { percent: 65 },
+        CoreCommand::SetSensorDataCollectionStatus { enabled: true },
+        CoreCommand::SetModeButtonAction {
+            action: "cycle_profile".into(),
+        },
+    ];
+    for cmd in commands {
+        let s = serde_json::to_string(&cmd).expect("serialize CoreCommand");
+        let dec: CoreCommand = serde_json::from_str(&s).expect("deserialize CoreCommand");
+        assert_eq!(dec, cmd);
+    }
+
+    // 7. All SystemEvent variants
+    let events = vec![
+        SystemEvent::ProfileApplied {
+            profile_id: "default".into(),
+            keyboard_profile_id: "kb1".into(),
+            fan_profile_id: "fan1".into(),
+            generation: 12,
+        },
+        SystemEvent::ModeReapplyPendingChanged { pending: true },
+        SystemEvent::PowerSourceChanged { state: "ac".into() },
+        SystemEvent::PowerPolicyChanged { json: "{}".into() },
+        SystemEvent::PowerDeviceStatusChanged { json: "{}".into() },
+        SystemEvent::LightbarSettingsChanged { json: "{}".into() },
+        SystemEvent::WaterCoolerStatusChanged {
+            status: "connected".into(),
+        },
+        SystemEvent::LidStateChanged { closed: false },
+        SystemEvent::CapabilitySnapshotUpdated { generation: 4 },
+        SystemEvent::ResyncRequired {
+            dropped: 2,
+            snapshot_seq: 19,
+        },
+        SystemEvent::TelemetryStreamTick {
+            published_revision: 9,
+            measured_at_awake_ns: 123_456,
+        },
+        SystemEvent::HardwareKey {
+            seq: 5,
+            device_incarnation: 1,
+            edge: InputEdge::Tap,
+            code: 0x3A,
+            source: "wmi".into(),
+            received_at_awake_ns: 200_000,
+        },
+        SystemEvent::SafetyLatchChanged {
+            thermal_safety: "emergency".into(),
+            lifecycle: LifecycleState::Running,
+            ownership: OwnershipState::Claimed(4),
+            arbiter_epoch: 4,
+        },
+    ];
+    for ev in events {
+        let s = serde_json::to_string(&ev).expect("serialize SystemEvent");
+        let dec: SystemEvent = serde_json::from_str(&s).expect("deserialize SystemEvent");
+        assert_eq!(dec, ev);
+    }
+}

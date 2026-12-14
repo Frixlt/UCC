@@ -629,3 +629,143 @@ fn rev1_p3_cpu_range_parsers_use_bounded_bitset_for_repeated_ranges() {
     assert_eq!(topo_cpus.first(), Some(&0));
     assert_eq!(topo_cpus.last(), Some(&4096));
 }
+
+// ============================================================================
+// RC-009 / R6-2: FanController::tick_cancellable_verified derives effective
+//                Warning/Emergency policy from live temperatures even when
+//                caller passes Normal, blocking deadman heartbeat renewal.
+// ============================================================================
+#[test]
+fn rc009_fan_controller_blocks_deadman_renewal_on_live_warning_and_emergency_temps() {
+    use ucc_hardware::fan_controller::FanController;
+    use ucc_hardware::platform::{PlatformBackend, ThermalPolicyVerdict};
+    use ucc_hardware::uwcc::uapi::{MockUwccTransport, UwccTransportWrite};
+    use ucc_hardware::uwcc::{uwcc_ec_reg, UwccBackend};
+
+    // Positive control: live temps < 80C allow deadman renewal under Normal policy.
+    {
+        let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        transport.set_reg(uwcc_ec_reg::CPU_TEMP_C, 55);
+        transport.set_reg(uwcc_ec_reg::GPU_TEMP_C, 50);
+        let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+        let mut fc = FanController::new(&backend, test_profile(), false);
+        backend.set_fan_speed_percent(0, 50).expect("claim deadman");
+        let hb_before = transport
+            .journal()
+            .iter()
+            .filter(|w| matches!(w, UwccTransportWrite::Heartbeat { .. }))
+            .count();
+        let _ = fc.tick_cancellable_verified(
+            &backend,
+            true,
+            1_000,
+            0,
+            3_000,
+            ThermalPolicyVerdict::Normal,
+            || false,
+        );
+        let hb_after = transport
+            .journal()
+            .iter()
+            .filter(|w| matches!(w, UwccTransportWrite::Heartbeat { .. }))
+            .count();
+        assert_eq!(
+            hb_after,
+            hb_before + 1,
+            "deadman heartbeat must renew when live temps are normal (< 80C)"
+        );
+    }
+
+    // Negative cases: live temp >= 80C (Warning) or >= 90C (Emergency) must block renewal
+    // even when caller passes ThermalPolicyVerdict::Normal.
+    for (temp_c, label) in [(85u8, "Warning >= 80C"), (95u8, "Emergency >= 90C")] {
+        let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        transport.set_reg(uwcc_ec_reg::CPU_TEMP_C, temp_c);
+        transport.set_reg(uwcc_ec_reg::GPU_TEMP_C, 50);
+        let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+        let mut fc = FanController::new(&backend, test_profile(), false);
+
+        backend.set_fan_speed_percent(0, 50).expect("claim deadman");
+        let hb_before = transport
+            .journal()
+            .iter()
+            .filter(|w| matches!(w, UwccTransportWrite::Heartbeat { .. }))
+            .count();
+
+        let _ = fc.tick_cancellable_verified(
+            &backend,
+            true,
+            1_000,
+            0,
+            3_000,
+            ThermalPolicyVerdict::Normal,
+            || false,
+        );
+        let hb_after = transport
+            .journal()
+            .iter()
+            .filter(|w| matches!(w, UwccTransportWrite::Heartbeat { .. }))
+            .count();
+        assert_eq!(
+            hb_after, hb_before,
+            "deadman heartbeat must NOT be renewed during {label} even when caller passes Normal"
+        );
+    }
+}
+
+// ============================================================================
+// RC-010 / R7-1 & R7-2: Deadman cycle_seq u64::MAX-1 saturation clears lease
+//                       and userspace SMRW enforces 0x0100 table limit.
+// ============================================================================
+#[test]
+fn rc010_uwcc_deadman_cycle_seq_saturation_and_smrw_table_limit() {
+    use ucc_hardware::platform::{
+        PlatformBackend, PlatformError, ThermalCycleEvidence, ThermalCycleProof,
+        ThermalPolicyVerdict,
+    };
+    use ucc_hardware::uwcc::uapi::{
+        MockUwccTransport, UwccSmrw, UwccTransport, UWCC_SMRW_TABLE_LIMIT,
+    };
+    use ucc_hardware::uwcc::UwccBackend;
+
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    // R7-2: SMRW offset + len > 0x0100 must fail closed with InvalidArgument.
+    let oob_req = UwccSmrw {
+        offset: (UWCC_SMRW_TABLE_LIMIT - 16) as u16,
+        len: 32,
+        ..UwccSmrw::default()
+    };
+    assert!(matches!(
+        transport.smrw(oob_req),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+    let ok_req = UwccSmrw {
+        offset: (UWCC_SMRW_TABLE_LIMIT - 16) as u16,
+        len: 16,
+        ..UwccSmrw::default()
+    };
+    assert!(transport.smrw(ok_req).is_ok());
+
+    // R7-1: consuming cycle_seq == u64::MAX - 1 must succeed once and immediately release
+    // the local deadman lease flag so it cannot stay stuck claimed.
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    backend.set_fan_speed_percent(0, 50).expect("claim deadman");
+    let gen = backend.deadman_owner_generation().expect("claimed gen");
+    let proof = ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation: gen,
+        cycle_seq: u64::MAX - 1,
+        sample_age_ms: 0,
+        max_sample_age_ms: 3000,
+        policy: ThermalPolicyVerdict::Normal,
+        actuator_readback_verified: true,
+        sensor_fresh: true,
+    })
+    .expect("u64::MAX - 1 proof must be valid");
+    backend
+        .heartbeat_deadman_with_proof(proof)
+        .expect("final cycle_seq heartbeat succeeds");
+    assert!(
+        !backend.is_deadman_lease_claimed(),
+        "deadman lease must be marked unclaimed after consuming cycle_seq == u64::MAX - 1"
+    );
+}

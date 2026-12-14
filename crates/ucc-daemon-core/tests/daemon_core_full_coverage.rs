@@ -523,8 +523,15 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
         let p2 = Arc::clone(&port);
         let t2 = std::thread::spawn(move || c2.shutdown(p2));
 
-        // Brief yield so t2 enters the ShuttingDown wait loop, then release t1
-        std::thread::sleep(Duration::from_millis(15));
+        // Wait deterministically until t2 enters the ShuttingDown wait loop, then release t1
+        let wait_t2 = std::time::Instant::now();
+        while coord.shutdown_waiter_count() < 1 {
+            assert!(
+                wait_t2.elapsed() < Duration::from_secs(5),
+                "timed out waiting for t2 to enter ShuttingDown wait loop"
+            );
+            std::thread::yield_now();
+        }
         release.wait();
 
         let rep1 = t1.join().expect("t1");
@@ -3269,6 +3276,13 @@ fn extra_edge_branches_tx_lease_dispatch_and_sidecar() {
                 "ambiguous",
             ))
         }));
+        struct RestoreDirModeGuard(std::path::PathBuf);
+        impl Drop for RestoreDirModeGuard {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore_guard = RestoreDirModeGuard(ro_dir.clone());
         let out = exec
             .execute(make_action_env(
                 99,
@@ -3280,7 +3294,7 @@ fn extra_edge_branches_tx_lease_dispatch_and_sidecar() {
                 None,
             ))
             .outcome;
-        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(_restore_guard);
         assert!(matches!(out, ActionOutcome::OutcomeUnknown { .. }));
         assert!(ss.load().applied.durability_unknown);
     }
