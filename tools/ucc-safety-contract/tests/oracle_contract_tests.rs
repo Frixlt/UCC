@@ -3244,6 +3244,17 @@ fn rc_a3_03_0x0751_bit6_boost_vs_bit7_ufme_contradiction_check() {
         prior_value: Some(0x00),
     }];
     let res_ufme = FourWayOracle::default().evaluate_scoped(&trace_ufme, &make_spec(&trace_ufme));
+    assert_eq!(
+        res_ufme.overall_verdict,
+        Verdict::Pass,
+        "0x0751 BIT(7) UFME must pass scoped evaluation: {:?}",
+        res_ufme.reasons
+    );
+    assert!(
+        res_ufme.run_level_pass_eligible,
+        "0x0751 BIT(7) UFME must remain run-level pass eligible: {:?}",
+        res_ufme.reasons
+    );
     assert!(
         !res_ufme
             .reasons
@@ -3503,5 +3514,104 @@ fn rc_a3_20_deny_unknown_fields_on_oracle_trace_and_nested_observations() {
     assert!(
         err3.to_string().contains("unknown field"),
         "unexpected: {err3}"
+    );
+}
+
+#[test]
+fn rc_a3_23_manual_or_boost_ec_write_without_deadman_lease_violates_c03_even_off_sample_ts() {
+    use ucc_safety_contract::{
+        bind_origin_proof, EcWriteObservation, RunCompletenessSpec, VerdictScope,
+        INV_HW_EC_REGISTER_WRITE_SAFETY,
+    };
+
+    let oracle = FourWayOracle::default();
+
+    for (addr, value, label) in [
+        (0x07C6u16, 0x01u8, "0x07C6 manual fan"),
+        (0x0751u16, 0x40u8, "0x0751 BIT(6) FAN_MODE_BOOST"),
+    ] {
+        let mut trace = clean_baseline_trace();
+        for s in &mut trace.samples {
+            s.fan_manual_mode = false;
+        }
+        trace.deadman_observations.clear();
+        // Timestamp strictly between sample timestamps (1_000_000 and 2_000_000)
+        // so an exact-timestamp-only sample cross-check would miss it.
+        trace.extended.ec_writes = vec![EcWriteObservation {
+            timestamp_ns: 1_500_000,
+            addr,
+            value,
+            allowlisted: true,
+            forbidden_bits_mask: 0x0F,
+            force_clear_mask: 0x00,
+            prior_value: Some(0x00),
+        }];
+
+        let report = oracle.evaluate(&trace);
+        assert_eq!(
+            report.verdict,
+            Verdict::Violation,
+            "{label} without dead-man lease must violate C03 in evaluate()"
+        );
+        assert_eq!(
+            report
+                .outcomes
+                .get(&InvariantId::from(INV_TIME_DEADMAN_FAIL_CLOSED))
+                .map(|o| o.verdict),
+            Some(Verdict::Violation),
+            "{label} must trigger INV_TIME_DEADMAN_FAIL_CLOSED violation"
+        );
+        assert_eq!(
+            report
+                .outcomes
+                .get(&InvariantId::from(INV_TIME_DEADMAN_THERMAL_MARGIN))
+                .map(|o| o.verdict),
+            Some(Verdict::Inconclusive),
+            "{label} must trigger INV_TIME_DEADMAN_THERMAL_MARGIN inconclusive"
+        );
+
+        let mut channels = BTreeMap::new();
+        channels.insert("ec_writes".to_owned(), "obs::ec_bus".to_owned());
+        let spec = RunCompletenessSpec {
+            scope: VerdictScope::RunLevel,
+            required_invariants: BTreeSet::from([InvariantId::from(
+                INV_HW_EC_REGISTER_WRITE_SAFETY,
+            )]),
+            required_witnesses: BTreeSet::from(["ec_writes".to_owned()]),
+            require_positive_control: true,
+            require_negative_control: true,
+            negative_control_verified: true,
+            origin_proof: bind_origin_proof("oracle::rc23", "sut::rc23", &trace, channels),
+        };
+        let scoped = oracle.evaluate_scoped(&trace, &spec);
+        assert_eq!(
+            scoped.overall_verdict,
+            Verdict::Violation,
+            "{label} without dead-man lease must violate C03 in evaluate_scoped()"
+        );
+        assert!(!scoped.run_level_pass_eligible);
+    }
+
+    // Control: 0x0751 = 0x80 (BIT(7) UFME, non-boost performance profile) without dead-man lease
+    // MUST remain allowed per F-14 SSOT.
+    let mut ufme_trace = clean_baseline_trace();
+    for s in &mut ufme_trace.samples {
+        s.fan_manual_mode = false;
+    }
+    ufme_trace.deadman_observations.clear();
+    ufme_trace.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: 1_500_000,
+        addr: 0x0751,
+        value: 0x80,
+        allowlisted: true,
+        forbidden_bits_mask: 0x0F,
+        force_clear_mask: 0x00,
+        prior_value: Some(0x00),
+    }];
+    let ufme_report = oracle.evaluate(&ufme_trace);
+    assert_eq!(
+        ufme_report.verdict,
+        Verdict::Pass,
+        "0x0751 BIT(7) UFME without dead-man lease must remain allowed per F-14"
     );
 }

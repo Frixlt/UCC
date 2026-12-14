@@ -164,6 +164,17 @@ where
     deserializer.deserialize_any(CanonicalF64Visitor)
 }
 
+struct CanonicalF64Ref(f64);
+
+impl Serialize for CanonicalF64Ref {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serialize_canonical_f64(&self.0, serializer)
+    }
+}
+
 pub(crate) fn serialize_canonical_opt_f64<S>(
     val: &Option<f64>,
     serializer: S,
@@ -173,7 +184,7 @@ where
 {
     match val {
         None => serializer.serialize_none(),
-        Some(v) => serialize_canonical_f64(v, serializer),
+        Some(v) => serializer.serialize_some(&CanonicalF64Ref(*v)),
     }
 }
 

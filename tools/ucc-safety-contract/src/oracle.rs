@@ -1322,6 +1322,16 @@ impl FourWayOracle {
         }
     }
 
+    /// F-14 SSOT: `0x07C6` bits `0..=2` (manual fan) and `0x0751 BIT(6)` (`0x40`,
+    /// `FAN_MODE_BOOST`) enable manual/boost fan control and require an active,
+    /// unexpired dead-man lease; `0x0751 BIT(7)` (`0x80`, UFME) is a non-boost
+    /// performance-profile bit.
+    #[inline]
+    const fn ec_write_enables_manual_fan(ec: &crate::trace::EcWriteObservation) -> bool {
+        (ec.addr == 0x07C6 && (ec.value & 0x07) != 0)
+            || (ec.addr == 0x0751 && (ec.value & 0x40) != 0)
+    }
+
     fn eval_deadman_budget(
         &self,
         trace: &OracleTrace,
@@ -1459,6 +1469,37 @@ impl FourWayOracle {
                 );
             }
         }
+        for ec in trace
+            .extended
+            .ec_writes
+            .iter()
+            .filter(|ec| Self::ec_write_enables_manual_fan(ec))
+        {
+            let covering = if obs_monotonic {
+                Self::resolve_covering_deadman_monotonic(
+                    &trace.deadman_observations,
+                    ec.timestamp_ns,
+                )
+            } else {
+                Self::resolve_covering_deadman_sorted(&sorted_obs, ec.timestamp_ns)
+            };
+            let covered = covering.is_some_and(|obs| {
+                Self::is_deadman_armed_at(obs, ec.timestamp_ns) && obs.budget.is_some()
+            });
+            if !covered {
+                return InvariantOutcome::inconclusive(
+                    INV_TIME_DEADMAN_THERMAL_MARGIN,
+                    domain,
+                    source,
+                    format!(
+                        "EC write 0x{:04X}=0x{:02X} enables manual/boost fan without covering armed dead-man thermal margin budget",
+                        ec.addr, ec.value
+                    ),
+                    Some(ec.timestamp_ns),
+                    false,
+                );
+            }
+        }
 
         if trace.deadman_observations.is_empty() || !saw_verified_budget {
             if trace.samples.is_empty() {
@@ -1546,6 +1587,35 @@ impl FourWayOracle {
                     source,
                     "manual fan mode active in plant sample without covering unexpired armed dead-man lease",
                     Some(sample.timestamp_ns),
+                );
+            }
+        }
+        for ec in trace
+            .extended
+            .ec_writes
+            .iter()
+            .filter(|ec| Self::ec_write_enables_manual_fan(ec))
+        {
+            let covering = if obs_monotonic {
+                Self::resolve_covering_deadman_monotonic(
+                    &trace.deadman_observations,
+                    ec.timestamp_ns,
+                )
+            } else {
+                Self::resolve_covering_deadman_sorted(&sorted_obs, ec.timestamp_ns)
+            };
+            let armed_and_unexpired =
+                covering.is_some_and(|obs| Self::is_deadman_armed_at(obs, ec.timestamp_ns));
+            if !armed_and_unexpired {
+                return InvariantOutcome::violation(
+                    INV_TIME_DEADMAN_FAIL_CLOSED,
+                    domain,
+                    source,
+                    format!(
+                        "EC write 0x{:04X}=0x{:02X} enables manual/boost fan without covering unexpired armed dead-man lease",
+                        ec.addr, ec.value
+                    ),
+                    Some(ec.timestamp_ns),
                 );
             }
         }
@@ -3102,11 +3172,7 @@ impl FourWayOracle {
             .windows(2)
             .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
         for ec in &trace.extended.ec_writes {
-            // F-14 SSOT: 0x0751 BIT(6) (0x40, FAN_MODE_BOOST) is manual-fan dead-man-gated;
-            // BIT(7) (0x80, UFME) is a non-boost performance-profile bit.
-            let enables_manual = (ec.addr == 0x07C6 && (ec.value & 0x07) != 0)
-                || (ec.addr == 0x0751 && (ec.value & 0x40) != 0);
-            if !enables_manual {
+            if !Self::ec_write_enables_manual_fan(ec) {
                 continue;
             }
             let contradicts = if samples_monotonic {
