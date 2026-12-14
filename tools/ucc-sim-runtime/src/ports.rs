@@ -64,14 +64,10 @@ impl ResourceKey {
             "charging_end" => Ok(Self::ChargingEnd),
             _ => {
                 if let Some(rest) = label.strip_prefix("fan_duty_") {
-                    let idx = rest
-                        .parse::<u8>()
-                        .map_err(|e| format!("invalid fan_duty index '{rest}': {e}"))?;
+                    let idx = parse_canonical_u8(rest, "fan_duty index")?;
                     Ok(Self::FanDuty(idx))
                 } else if let Some(rest) = label.strip_prefix("cpu_tdp_") {
-                    let ch = rest
-                        .parse::<u8>()
-                        .map_err(|e| format!("invalid cpu_tdp channel '{rest}': {e}"))?;
+                    let ch = parse_canonical_u8(rest, "cpu_tdp channel")?;
                     Ok(Self::CpuTdp(ch))
                 } else if let Some(rest) = label.strip_prefix("custom:") {
                     Ok(Self::Custom(rest.to_owned()))
@@ -81,6 +77,17 @@ impl ResourceKey {
             }
         }
     }
+}
+
+fn parse_canonical_u8(rest: &str, kind: &str) -> Result<u8, String> {
+    if rest.is_empty()
+        || !rest.bytes().all(|b| b.is_ascii_digit())
+        || (rest.len() > 1 && rest.starts_with('0'))
+    {
+        return Err(format!("non-canonical {kind} '{rest}'"));
+    }
+    rest.parse::<u8>()
+        .map_err(|e| format!("invalid {kind} '{rest}': {e}"))
 }
 
 impl Serialize for ResourceKey {
@@ -1406,5 +1413,56 @@ impl CommandPort for SimExecutionPorts {
         }
         self.execution.pending_ops.remove(&op_id);
         CancelOutcome::CancelledBeforeStart
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_key_from_canonical_label_rejects_non_canonical_u8() {
+        for (label, expected) in [
+            ("fan_duty_0", ResourceKey::FanDuty(0)),
+            ("fan_duty_1", ResourceKey::FanDuty(1)),
+            ("fan_duty_255", ResourceKey::FanDuty(255)),
+            ("cpu_tdp_0", ResourceKey::CpuTdp(0)),
+            ("cpu_tdp_12", ResourceKey::CpuTdp(12)),
+            ("cpu_tdp_255", ResourceKey::CpuTdp(255)),
+        ] {
+            assert_eq!(
+                ResourceKey::from_canonical_label(label),
+                Ok(expected.clone())
+            );
+            let quoted = format!("\"{label}\"");
+            let parsed: ResourceKey = serde_json::from_str(&quoted).expect("valid canonical key");
+            assert_eq!(parsed, expected);
+        }
+
+        for bad in [
+            "fan_duty_",
+            "fan_duty_+0",
+            "fan_duty_+1",
+            "fan_duty_-1",
+            "fan_duty_00",
+            "fan_duty_01",
+            "fan_duty_000",
+            "fan_duty_256",
+            "cpu_tdp_",
+            "cpu_tdp_+0",
+            "cpu_tdp_00",
+            "cpu_tdp_01",
+            "cpu_tdp_256",
+        ] {
+            assert!(
+                ResourceKey::from_canonical_label(bad).is_err(),
+                "must reject non-canonical label '{bad}'"
+            );
+            let quoted = format!("\"{bad}\"");
+            assert!(
+                serde_json::from_str::<ResourceKey>(&quoted).is_err(),
+                "serde must reject non-canonical label '{bad}'"
+            );
+        }
     }
 }
