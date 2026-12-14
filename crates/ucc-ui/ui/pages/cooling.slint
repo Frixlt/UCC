@@ -58,6 +58,8 @@ export component CoolingPage inherits VerticalLayout {
     in property <float> curve-pending-x: 0;
     in property <float> curve-pending-y: 0;
     in property <int> curve-pending-idx: -1;
+    in property <int> fans-min-speed: 20;
+    in property <bool> fans-off-available: true;
     in property <string> selected-point-label;
     in property <bool> can-undo;
     in property <bool> can-redo;
@@ -162,6 +164,8 @@ export component CoolingPage inherits VerticalLayout {
             pending-x: root.curve-pending-x;
             pending-y: root.curve-pending-y;
             pending-idx: root.curve-pending-idx;
+            fans-min-speed: root.fans-min-speed;
+            fans-off-available: root.fans-off-available;
             ctrl-held: root.ctrl-held;
             plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
             action(a) => { root.action(a); }

@@ -264,7 +264,8 @@ impl Desktop {
                         || vm.search.is_some()
                         || vm.confirmation.is_some()
                         || vm.confirm_removal.is_some()
-                        || vm.curve_prompt.is_some())
+                        || vm.curve_prompt.is_some()
+                        || vm.changes_open)
                 {
                     let action = if vm.search.is_some() {
                         "search"

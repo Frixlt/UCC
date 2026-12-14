@@ -178,7 +178,9 @@ impl Client for Mock {
                     "cpuModel":"Intel Core Ultra 9 275HX",
                     "iGpuModel":"Intel Graphics (Arrow Lake)",
                     "dGpuModel":"NVIDIA GeForce RTX 5080 Laptop GPU",
-                    "platformBackend":"uwcc"
+                    "platformBackend":"uwcc",
+                    "fansMinSpeed":20,
+                    "fansOffAvailable":true
                 }),
                 "GetDiagnosticsJSON" => json!({
                     "lifecycle":"Running",

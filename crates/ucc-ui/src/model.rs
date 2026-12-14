@@ -384,6 +384,19 @@ impl Vm {
         out
     }
 
+    pub fn fans_min_speed(&self) -> u8 {
+        self.get("GetSystemInfoJSON")["fansMinSpeed"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v.min(100)).ok())
+            .unwrap_or(20)
+    }
+
+    pub fn fans_off_available(&self) -> bool {
+        self.get("GetSystemInfoJSON")["fansOffAvailable"]
+            .as_bool()
+            .unwrap_or(true)
+    }
+
     pub fn gpu_ctgp_range(&self) -> Option<(i32, i32, i32)> {
         if self.get("GetCTGPAdjustmentSupported") != true
             || self.get("GetNVIDIAPowerCTRLAvailable") != true
@@ -1019,19 +1032,25 @@ impl Vm {
                 self.commit_curve(fan);
             }
         } else {
+            let min_s = self.fans_min_speed();
+            let off_ok = self.fans_off_available();
             let level = if self.channel == 3 {
                 (y.clamp(0., 1.) * 3.).round() as u8
             } else if self.ctrl_held {
                 let raw = y.clamp(0., 1.) * 100.0;
                 if raw > f32::from(old) + 0.4 {
-                    if old == 0 && self.channel < 2 {
-                        25
+                    if old == 0 && self.channel < 2 && min_s > 0 {
+                        min_s
                     } else {
                         ((raw / 5.0).ceil() as u8).saturating_mul(5).min(100)
                     }
                 } else if raw < f32::from(old) - 0.4 {
-                    if old <= 25 && self.channel < 2 {
-                        0
+                    if old <= min_s && self.channel < 2 && min_s > 0 {
+                        if off_ok {
+                            0
+                        } else {
+                            min_s
+                        }
                     } else {
                         ((raw / 5.0).floor() as u8).saturating_mul(5)
                     }
@@ -1062,6 +1081,8 @@ impl Vm {
             .filter(|&i| i < points.len())
             .unwrap_or_else(|| self.selected.min(points.len() - 1));
         let cur = points[idx].1;
+        let min_s = self.fans_min_speed();
+        let off_ok = self.fans_off_available();
         let next_lvl = if self.channel == 3 {
             if dir > 0 {
                 cur.saturating_add(1).min(3)
@@ -1070,26 +1091,34 @@ impl Vm {
             }
         } else if step5 {
             if dir > 0 {
-                if cur == 0 && self.channel < 2 {
-                    25
+                if cur == 0 && self.channel < 2 && min_s > 0 {
+                    min_s
                 } else {
                     ((cur / 5) + 1).saturating_mul(5).min(100)
                 }
-            } else if cur <= 25 && self.channel < 2 {
-                0
+            } else if cur <= min_s && self.channel < 2 && min_s > 0 {
+                if off_ok {
+                    0
+                } else {
+                    min_s
+                }
             } else if cur.is_multiple_of(5) {
                 cur.saturating_sub(5)
             } else {
                 (cur / 5) * 5
             }
         } else if dir > 0 {
-            if cur == 0 && self.channel < 2 {
-                25
+            if cur == 0 && self.channel < 2 && min_s > 0 {
+                min_s
             } else {
                 cur.saturating_add(1).min(100)
             }
-        } else if cur <= 25 && self.channel < 2 {
-            0
+        } else if cur <= min_s && self.channel < 2 && min_s > 0 {
+            if off_ok {
+                0
+            } else {
+                min_s
+            }
         } else {
             cur.saturating_sub(1)
         };
@@ -1213,13 +1242,13 @@ impl Vm {
                 (None, None) => 0,
             };
             let water = self.channel == 2;
-            let mut s = fan_floor(temp, raw, water);
+            let mut s = thermal_floor(temp, raw, water);
             if let Some((_, ls)) = left {
                 s = s.max(ls);
             }
             if let Some((_, rs)) = right {
                 if s > rs {
-                    s = fan_floor(temp, rs, water);
+                    s = thermal_floor(temp, rs, water);
                 }
             }
             s
@@ -1309,7 +1338,7 @@ impl Vm {
                         return false;
                     }
                     let pos = table.partition_point(|p| p.temp < temp);
-                    let s = fan_floor(temp, speed, water);
+                    let s = thermal_floor(temp, speed, water);
                     table.insert(pos, ucc_core::FanPoint::new(temp, s));
                     for (i, p) in table.iter_mut().enumerate() {
                         let target = match i.cmp(&pos) {
@@ -1318,7 +1347,7 @@ impl Vm {
                             std::cmp::Ordering::Greater => p.speed.max(s),
                         };
                         if p.speed != target {
-                            p.speed = fan_floor(p.temp, target, water);
+                            p.speed = thermal_floor(p.temp, target, water);
                         }
                     }
                     if ucc_core::FanCurve::validate_slice(table).is_err() {
@@ -1391,15 +1420,26 @@ impl Vm {
                 };
             }
         } else {
+            let min_s = self.fans_min_speed();
+            let off_ok = self.fans_off_available();
             let table = match self.channel {
                 0 => &mut f.table_cpu,
                 1 => &mut f.table_gpu,
                 _ => &mut f.table_water_cooler_fan,
             };
             let Some(point) = table.get(idx) else { return };
-            // Apply the selected knot's safety limit BEFORE enforcing monotonicity.
+            // Apply the selected knot's hardware minimum deadzone and safety limit BEFORE enforcing monotonicity.
             let water = self.channel == 2;
-            let speed = fan_floor(point.temp, speed, water);
+            let snapped = if !water && min_s > 0 && speed < min_s {
+                if !off_ok || (speed > 0 && !(speed < point.speed && speed < min_s / 2)) {
+                    min_s
+                } else {
+                    0
+                }
+            } else {
+                speed
+            };
+            let speed = thermal_floor(point.temp, snapped, water);
             if point.speed == speed {
                 self.commit_curve(f);
                 return;
@@ -1411,7 +1451,7 @@ impl Vm {
                     std::cmp::Ordering::Greater => p.speed.max(speed),
                 };
                 if p.speed != target {
-                    p.speed = fan_floor(p.temp, target, water);
+                    p.speed = thermal_floor(p.temp, target, water);
                 }
             }
         }
@@ -1432,7 +1472,7 @@ impl Vm {
             || c.cpu
                 .iter()
                 .chain(&c.gpu)
-                .any(|p| p.speed != fan_floor(p.temp, p.speed, false))
+                .any(|p| p.speed != thermal_floor(p.temp, p.speed, false))
         {
             return None;
         }
@@ -1507,14 +1547,30 @@ pub fn fresh_id() -> String {
     )
 }
 
-pub fn fan_floor(t: i32, v: u8, water: bool) -> u8 {
-    let value = if !water && (1..25).contains(&v) {
-        25
-    } else {
-        v.min(100)
-    };
+pub fn thermal_floor(t: i32, v: u8, water: bool) -> u8 {
+    let value = v.min(100);
     if water {
         return value;
     }
     ThermalSafetyPolicy::DEFAULT.apply_emergency_floor(t, t, value.into()) as u8
+}
+
+pub fn hw_fan_floor(t: i32, v: u8, water: bool, min_speed: u8, off_available: bool) -> u8 {
+    let mut value = v.min(100);
+    if water {
+        return value;
+    }
+    if min_speed > 0 && value < min_speed {
+        value = if off_available && (value == 0 || value < min_speed / 2) {
+            0
+        } else {
+            min_speed
+        };
+    }
+    thermal_floor(t, value, false)
+}
+
+#[cfg(test)]
+pub fn fan_floor(t: i32, v: u8, water: bool) -> u8 {
+    hw_fan_floor(t, v, water, 20, true)
 }

@@ -193,6 +193,9 @@ catalog! {
     Reset: "Revert", "Вернуть";
     Safety: "Thermal protection", "Защита от перегрева";
     AirRange: "Air fans · 0 or 25–100%", "Воздушные вентиляторы · 0 или 25–100%";
+    AirRangeOrZero: "Air fans · 0 or {}–100%", "Воздушные вентиляторы · 0 или {}–100%";
+    AirRangeMin: "Air fans · {}–100%", "Воздушные вентиляторы · {}–100%";
+    AirRangeFull: "Air fans · 0–100%", "Воздушные вентиляторы · 0–100%";
     WaterRange: "Liquid fan · 0–100%", "Вентилятор СВО · 0–100%";
     WaterBle: "Water · BLE", "СВО · BLE";
     AutoByCurves: "Auto · curves", "Авто по кривым";

@@ -443,6 +443,8 @@ export component Shell inherits Window {
     in property <string> curve-prompt-title;
     in property <string> curve-prompt-ok;
     in property <string> curve-prompt-cancel;
+    in property <int> fans-min-speed: 20;
+    in property <bool> fans-off-available: true;
     in property <string> selected-point-label;
     in property <bool> can-curve-undo;
     in property <bool> can-curve-redo;
@@ -860,6 +862,74 @@ export component Shell inherits Window {
 
                         Rectangle { horizontal-stretch: 1; }
 
+                        // Fixed top-bar pending-changes indicator (prevents page layout shift)
+                        if root.pending-changes.length > 0: VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                changes-pill := Rectangle {
+                                    height: 30px;
+                                    border-radius: 8px;
+                                    background: root.changes-open
+                                        ? Style.p.accent.with-alpha(0.18)
+                                        : changes-area.has-hover ? Style.p.card : Style.p.solid;
+                                    border-width: 1px;
+                                    border-color: Style.p.accent;
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 9px;
+                                        spacing: 6px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 7px;
+                                                height: 7px;
+                                                border-radius: 3.5px;
+                                                background: Style.p.accent;
+                                            }
+                                        }
+                                        Text {
+                                            text: root.width - root.side-w >= 760px
+                                                ? root.t.pending + " (" + root.pending-changes.length + ")"
+                                                : "" + root.pending-changes.length;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: Style.p.ink;
+                                            vertical-alignment: center;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Icon {
+                                                d: root.changes-open ? Icons.up : Icons.down;
+                                                size: 13px;
+                                                tint: Style.p.accent;
+                                            }
+                                        }
+                                    }
+                                    changes-area := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.action("toggle-changes"); }
+                                        changed has-hover => {
+                                            if self.has-hover && root.width - root.side-w < 760px {
+                                                root.tip-text = root.t.view-changes;
+                                                root.tip-anchor-x = changes-pill.absolute-position.x + changes-pill.width / 2;
+                                                root.tip-anchor-y = changes-pill.absolute-position.y + changes-pill.height + 6px;
+                                                root.tip-below = true;
+                                            } else if !self.has-hover {
+                                                root.tip-text = "";
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.width - root.side-w >= 920px: ActionButton {
+                                    text: root.t.discard-all;
+                                    compact: true;
+                                    clicked => { root.action("discard-all"); }
+                                }
+                            }
+                        }
+
                         // Power source indicator (fixed stretch so it sits beside right-hand controls)
                         HorizontalLayout {
                             horizontal-stretch: 0;
@@ -1063,45 +1133,6 @@ export component Shell inherits Window {
                             }
                         }
 
-                        if root.changes-open && root.pending-changes.length > 0: Rectangle {
-                            border-radius: 10px;
-                            background: Style.p.solid;
-                            border-width: 1px;
-                            border-color: Style.p.accent;
-                            VerticalLayout {
-                                padding: 12px;
-                                spacing: 8px;
-                                for ch in root.pending-changes: HorizontalLayout {
-                                    spacing: 8px;
-                                    Text {
-                                        text: ch.section;
-                                        font-size: 13px;
-                                        font-weight: 600;
-                                        color: Style.p.ink;
-                                        vertical-alignment: center;
-                                    }
-                                    Text {
-                                        text: ch.detail;
-                                        font-size: 12px;
-                                        color: Style.p.sub;
-                                        horizontal-stretch: 1;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    ActionButton {
-                                        text: root.t.go-to;
-                                        compact: true;
-                                        clicked => { root.action(ch.jump-cmd); }
-                                    }
-                                    ActionButton {
-                                        text: root.t.discard;
-                                        compact: true;
-                                        clicked => { root.action(ch.discard-cmd); }
-                                    }
-                                }
-                            }
-                        }
-
                         // Search Overlay View (wrapped to avoid blank 14px gap when hidden)
                         VerticalLayout {
                             spacing: 0px;
@@ -1290,6 +1321,8 @@ export component Shell inherits Window {
                             curve-pending-x: root.curve-pending-x;
                             curve-pending-y: root.curve-pending-y;
                             curve-pending-idx: root.curve-pending-idx;
+                            fans-min-speed: root.fans-min-speed;
+                            fans-off-available: root.fans-off-available;
                             selected-point-label: root.selected-point-label;
                             can-undo: root.can-curve-undo;
                             can-redo: root.can-curve-redo;
@@ -1540,6 +1573,96 @@ export component Shell inherits Window {
         cancel-label: root.curve-prompt-cancel;
         confirmed => { root.action("curve-prompt-confirm"); }
         cancelled => { root.action("curve-prompt-cancel"); }
+    }
+
+    if root.changes-open && root.pending-changes.length > 0: Rectangle {
+        z: 250;
+        width: root.width;
+        height: root.height;
+        background: transparent;
+        TouchArea {
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down {
+                    root.action("toggle-changes");
+                }
+            }
+        }
+        Rectangle {
+            width: min(560px, root.width - root.side-w - 24px);
+            height: min(changes-layout.preferred-height, root.height - 80px);
+            x: clamp(root.width - self.width - root.pad, root.side-w + 12px, root.width - self.width - 8px);
+            y: 58px;
+            border-radius: 12px;
+            background: Style.p.solid.with-alpha(1.0);
+            border-width: 1px;
+            border-color: Style.p.accent;
+            TouchArea {}
+            changes-layout := VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: Style.p.accent;
+                        }
+                    }
+                    Text {
+                        text: root.t.pending + " (" + root.pending-changes.length + ")";
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Style.p.ink;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                    ActionButton {
+                        text: root.t.discard-all;
+                        compact: true;
+                        clicked => { root.action("discard-all"); }
+                    }
+                    ActionButton {
+                        text: "";
+                        icon-d: Icons.close;
+                        compact: true;
+                        flat: true;
+                        clicked => { root.action("toggle-changes"); }
+                    }
+                }
+                Rectangle { height: 1px; background: Style.p.line; }
+                for ch in root.pending-changes: HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: ch.section;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Style.p.ink;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: ch.detail;
+                        font-size: 12px;
+                        color: Style.p.sub;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    ActionButton {
+                        text: root.t.go-to;
+                        compact: true;
+                        clicked => { root.action(ch.jump-cmd); }
+                    }
+                    ActionButton {
+                        text: root.t.discard;
+                        compact: true;
+                        clicked => { root.action(ch.discard-cmd); }
+                    }
+                }
+            }
+        }
     }
 
     if Picker.open: PickerLayer {

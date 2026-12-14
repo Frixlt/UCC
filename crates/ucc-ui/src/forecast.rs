@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Display-only projection in temperature/duty space. One step is one cooling poll.
-use crate::model::fan_floor;
+use crate::model::hw_fan_floor;
 use std::{collections::VecDeque, fmt::Write};
 
 pub type Point = (f32, f32);
 
-pub fn target(points: &[(i32, u8)], temp: f32, water: bool) -> f32 {
+pub fn target(
+    points: &[(i32, u8)],
+    temp: f32,
+    water: bool,
+    min_speed: u8,
+    off_available: bool,
+) -> f32 {
     let Some(&(mut t, mut duty)) = points.first() else {
         return 0.;
     };
@@ -25,10 +31,12 @@ pub fn target(points: &[(i32, u8)], temp: f32, water: bool) -> f32 {
     if water {
         level
     } else {
-        level.max(f32::from(fan_floor(
+        level.max(f32::from(hw_fan_floor(
             temp.floor() as i32,
             u8::from(level > 0.),
             false,
+            min_speed,
+            off_available,
         )))
     }
 }
@@ -53,19 +61,21 @@ fn trend(history: &VecDeque<(i32, f32)>) -> f32 {
 pub fn project(
     points: &[(i32, u8)],
     water: bool,
+    min_speed: u8,
+    off_available: bool,
     history: &VecDeque<(i32, f32)>,
     start: Point,
 ) -> Vec<Point> {
     let (mut temp, mut duty) = start;
     let mut path = vec![start];
     let mut slope = trend(history);
-    let mut gap = target(points, temp, water) - duty;
+    let mut gap = target(points, temp, water, min_speed, off_available) - duty;
     for _ in 0..16 {
         if gap.abs() <= 0.5 {
             break;
         }
         let next = (temp + slope).clamp(20., 100.);
-        let goal = target(points, next, water);
+        let goal = target(points, next, water, min_speed, off_available);
         // Use the same response weight as the historical EWMA. Let the temperature
         // trend decay instead of extrapolating a short ramp across the whole plot.
         if (goal - duty) * gap <= 0. {
@@ -73,7 +83,7 @@ pub fn project(
             let (mut lo, mut hi) = (temp, next);
             for _ in 0..10 {
                 let mid = (lo + hi) * 0.5;
-                if (target(points, mid, water) - duty) * gap > 0. {
+                if (target(points, mid, water, min_speed, off_available) - duty) * gap > 0. {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -88,7 +98,7 @@ pub fn project(
         gap = goal - duty;
         path.push((temp, duty));
     }
-    path.push((temp, target(points, temp, water)));
+    path.push((temp, target(points, temp, water, min_speed, off_available)));
     path
 }
 

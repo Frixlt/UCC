@@ -392,7 +392,14 @@ pub(crate) fn curve_line_hit(
     best <= 12.0
 }
 
-fn curve_readout(knots: ModelRc<CurveKnot>, pump: bool, water: bool, x: f32) -> SharedString {
+fn curve_readout(
+    knots: ModelRc<CurveKnot>,
+    pump: bool,
+    water: bool,
+    min_speed: i32,
+    off_ok: bool,
+    x: f32,
+) -> SharedString {
     let temp = (20. + 80. * x).round() as i32;
     let mut last = (20, 0.);
     for knot in knots.iter() {
@@ -410,7 +417,13 @@ fn curve_readout(knots: ModelRc<CurveKnot>, pump: bool, water: bool, x: f32) -> 
         ["Off", "7 V", "8 V", "11 V"][(last.1 * 3.).round() as usize].to_string()
     } else {
         let requested = (last.1 * 100.).round() as u8;
-        let target = fan_floor(temp, requested, water);
+        let target = hw_fan_floor(
+            temp,
+            requested,
+            water,
+            min_speed.clamp(0, 100) as u8,
+            off_ok,
+        );
         if requested != target {
             format!("{requested}% → {target}%")
         } else {
@@ -1084,22 +1097,12 @@ pub(crate) fn update_pending(ui: &Shell, v: &Vm) {
         });
     }
     let pending_vec = crate::changes::pending(v);
-    if !pending_vec.is_empty() {
-        banners.push(BannerItem {
-            level: 2,
-            text: format!("{} ({})", t(Pending), pending_vec.len()).into(),
-            action_label: t(ViewChanges).into(),
-            action_id: "toggle-changes".into(),
-            secondary_label: t(DiscardAll).into(),
-            secondary_id: "discard-all".into(),
-        });
-    }
+    ui.set_changes_open(v.changes_open && !pending_vec.is_empty());
     set_model(
         ui.get_pending_changes(),
         |m| ui.set_pending_changes(m),
         pending_vec,
     );
-    ui.set_changes_open(v.changes_open && !v.draft.dirty.is_empty());
     set_model(ui.get_banners(), |m| ui.set_banners(m), banners);
 }
 
@@ -2302,11 +2305,23 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         1 => "dGPU",
         _ => t(SensorMax),
     };
+    let min_speed = v.fans_min_speed();
+    let off_available = v.fans_off_available();
+    ui.set_fans_min_speed(i32::from(min_speed));
+    ui.set_fans_off_available(off_available);
     let reading = sensor.map_or_else(|| "—".into(), |temp| format!("{temp} °C"));
     let range = match c {
-        0 | 1 => t(AirRange),
-        2 => t(WaterRange),
-        _ => "",
+        0 | 1 => {
+            if min_speed == 0 {
+                t(AirRangeFull).to_string()
+            } else if off_available {
+                t(AirRangeOrZero).replace("{}", &min_speed.to_string())
+            } else {
+                t(AirRangeMin).replace("{}", &min_speed.to_string())
+            }
+        }
+        2 => t(WaterRange).to_string(),
+        _ => String::new(),
     };
     ui.set_curve_right(
         if range.is_empty() {
@@ -2325,13 +2340,23 @@ fn update_cooling(ui: &Shell, v: &Vm) {
         .zip(actual)
         .zip(v.fan_history.get(c))
         .map(|((temp, duty), history)| {
-            crate::forecast::project(&points, c == 2, history, (temp as f32, duty as f32))
+            crate::forecast::project(
+                &points,
+                c == 2,
+                min_speed,
+                off_available,
+                history,
+                (temp as f32, duty as f32),
+            )
         })
         .unwrap_or_default();
     let end = forecast.last().copied().or_else(|| {
-        sensor
-            .filter(|_| c < 3)
-            .map(|t| (t as f32, crate::forecast::target(&points, t as f32, c == 2)))
+        sensor.filter(|_| c < 3).map(|t| {
+            (
+                t as f32,
+                crate::forecast::target(&points, t as f32, c == 2, min_speed, off_available),
+            )
+        })
     });
     ui.set_curve_forecast_path(crate::forecast::dashed_path(&forecast).into());
     ui.set_curve_target_temp(end.map_or(-1., |(t, _)| t));

@@ -3,7 +3,7 @@
 use crate::{
     ipc::{self, Call, Client, Reply, Route, Update, Work},
     keyboard,
-    model::{fan_floor, groups, lookup_group, CurvePointOp, Feature, Vm, PUMPS},
+    model::{fan_floor, groups, hw_fan_floor, lookup_group, CurvePointOp, Feature, Vm, PUMPS},
     render::{sample, Mock},
     settings::{PowerSource, Preferences, INTERVALS},
     view, Result,
@@ -151,8 +151,13 @@ fn no_forbidden_pump_code_even_at_transport_boundary() -> Result<()> {
 
 #[test]
 fn safe_hw_003_and_water_duty() {
-    for speed in 1..25 {
-        assert_eq!(fan_floor(65, speed, false), 25);
+    for speed in 1..10 {
+        assert_eq!(fan_floor(65, speed, false), 0);
+        assert_eq!(hw_fan_floor(65, speed, false, 20, false), 20);
+        assert_eq!(fan_floor(65, speed, true), speed);
+    }
+    for speed in 10..20 {
+        assert_eq!(fan_floor(65, speed, false), 20);
         assert_eq!(fan_floor(65, speed, true), speed);
     }
     for (temp, min) in [(79, 0), (80, 80), (89, 80), (90, 100), (99, 100)] {
@@ -626,7 +631,7 @@ fn curve_clamp_undo_redo_and_explicit_dropdown_actions() {
     v.command("point:inc");
     assert!(v.message.is_none());
     let second = v.points()[0].1;
-    assert_eq!(second, if first == 0 { 25 } else { first + 1 });
+    assert_eq!(second, if first == 0 { 20 } else { first + 1 });
     v.command("curve-undo");
     assert!(v.message.is_none());
     assert_eq!(v.points()[0].1, first);
@@ -1008,7 +1013,7 @@ fn change_descriptions_follow_edits_and_undo() {
     assert!(crate::changes::pending(&v)[0].detail.contains("65 → 80"));
     let mut v = vm(2, 0);
     v.command("point:inc");
-    assert!(crate::changes::pending(&v)[0].detail.contains("0% → 25%"));
+    assert!(crate::changes::pending(&v)[0].detail.contains("0% → 20%"));
     v.command("curve-undo");
     assert!(crate::changes::pending(&v).is_empty());
     let mut v = vm(3, 0);
@@ -1029,15 +1034,15 @@ fn forecast_single_drag_undo_fan_id_labels_and_safe_floor_drag() {
     for t in [50, 52, 54, 56, 58, 60] {
         rising.push_back((t, 30.));
     }
-    let proj_rise = crate::forecast::project(&pts, false, &rising, (60., 30.));
+    let proj_rise = crate::forecast::project(&pts, false, 20, true, &rising, (60., 30.));
     let end_rise = *proj_rise.last().unwrap();
     assert!(end_rise.0 > 60.);
     assert!(
-        (end_rise.1 - crate::forecast::target(&pts, end_rise.0, false)).abs() < 1.0,
+        (end_rise.1 - crate::forecast::target(&pts, end_rise.0, false, 20, true)).abs() < 1.0,
         "forecast must converge onto target curve: {end_rise:?}"
     );
     let flat: VecDeque<(i32, f32)> = [(55, 30.), (55, 32.), (55, 34.)].into();
-    let proj_flat = crate::forecast::project(&pts, false, &flat, (55., 34.));
+    let proj_flat = crate::forecast::project(&pts, false, 20, true, &flat, (55., 34.));
     assert!((proj_flat.last().unwrap().0 - 55.).abs() < 0.01);
 
     // 2. Single pointer drag produces ONE undo entry; Ctrl+Z undoes whole drag, Ctrl+Y redoes it.
@@ -1267,5 +1272,44 @@ fn curve_point_add_and_delete_on_pump_curve() -> Result<()> {
     assert_eq!(v.points().len(), 1);
     assert!(!v.prompt_delete_curve_point(0, 100.0, 200.0));
     assert!(v.curve_prompt.is_none());
+    Ok(())
+}
+
+#[test]
+fn curve_add_on_legacy_sub_min_segment_stays_on_line_and_applies() -> Result<()> {
+    let mut v = vm(2, 0);
+    let fans = v.draft.fans.as_mut().ok_or("missing fan draft")?;
+    fans.table_cpu = [
+        (0, 10),
+        (40, 10),
+        (50, 20),
+        (60, 30),
+        (70, 50),
+        (80, 80),
+        (85, 100),
+        (100, 100),
+    ]
+    .into_iter()
+    .map(|(t, s)| ucc_core::FanPoint::new(t, s))
+    .collect();
+    assert_eq!(v.fans_min_speed(), 20);
+
+    // Clicking at 45 °C on the (40°->10%, 50°->20%) segment proposes 15% right on the line.
+    let frac45 = (45.0 - 20.0) / 80.0;
+    assert!(v.prompt_add_curve_point(frac45, 100.0, 200.0, 800.0, 300.0));
+    assert_eq!(
+        v.curve_prompt.map(|p| p.op),
+        Some(CurvePointOp::Add {
+            temp: 45,
+            speed: 15,
+        })
+    );
+    assert!(v.confirm_curve_point());
+    let fan = v.draft.fans.as_ref().ok_or("missing fan draft")?;
+    ucc_core::FanCurve::validate_slice(&fan.table_cpu)?;
+    assert_eq!(v.points()[2], (45, 15));
+
+    // Profiles containing legacy <min_speed points can still be temporarily applied.
+    assert!(v.cooling_call(false).is_some());
     Ok(())
 }

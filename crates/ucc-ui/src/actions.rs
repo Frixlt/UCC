@@ -786,14 +786,19 @@ impl Vm {
                     "prev" => self.selected = self.selected.saturating_sub(1),
                     "next" => self.selected = (self.selected + 1).min(points.len() - 1),
                     "inc" => self.set_point(self.selected, speed.saturating_add(1)),
-                    "dec" => self.set_point(
-                        self.selected,
-                        if speed == 25 && self.channel < 2 {
+                    "dec" => {
+                        let min_s = self.fans_min_speed();
+                        let dec = if self.channel < 2
+                            && self.fans_off_available()
+                            && min_s > 0
+                            && speed <= min_s
+                        {
                             0
                         } else {
                             speed.saturating_sub(1)
-                        },
-                    ),
+                        };
+                        self.set_point(self.selected, dec);
+                    }
                     _ => self.set_point(self.selected, PUMPS.get(num()?)?.speed_level()),
                 }
             }
@@ -1163,6 +1168,7 @@ impl Vm {
                 }
                 self.confirmation = None;
                 self.confirm_removal = None;
+                self.changes_open = false;
             }
             "confirm" if self.confirm_removal.is_some() => self.remove_or_restore(false, call)?,
             "confirm" => {
