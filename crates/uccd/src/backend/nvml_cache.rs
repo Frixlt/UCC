@@ -424,6 +424,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.is_domain_poisoned(self.nvidia_power_offset_domain())
             || !self.allows_runtime_mutation()
             || self.is_tx_journal_blocked()
         {
@@ -555,8 +556,9 @@ impl LiveUccdBackend {
 
         // Priority aligned with `read_ctgp_baseline`: sysfs -> platform -> NVML.
         if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {
-            if (!allow_during_shutdown_rollback
-                && !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset))
+            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                || (!allow_during_shutdown_rollback
+                    && !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset))
                 || aborted()
             {
                 return NvmlApplyOutcome::Failed;
@@ -594,59 +596,61 @@ impl LiveUccdBackend {
             return NvmlApplyOutcome::Failed;
         }
 
-        if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
-            if self.is_ec_poisoned() {
-                return NvmlApplyOutcome::Failed;
-            }
-            if min_w > max_w {
-                tracing::warn!(min_w, max_w, "Invalid platform cTGP limits (min_w > max_w)");
-                return NvmlApplyOutcome::Failed;
-            }
-            if (!allow_during_shutdown_rollback
-                && !(0..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset))
-                || (allow_during_shutdown_rollback && offset < 0)
-                || aborted()
-            {
-                return NvmlApplyOutcome::Failed;
-            }
-            let target_w = min_w.saturating_add(offset).clamp(min_w, max_w);
-            let clamped_offset = target_w - min_w;
-            let prev_w = self.platform.read_ctgp_watts().ok();
-            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-            let res = self.platform.set_ctgp_watts(target_w);
-            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-            if res.is_ok() {
-                let verified = match self.platform.read_ctgp_watts() {
-                    Ok(actual_w) => actual_w == target_w,
-                    Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
-                    Err(_) => false,
-                };
-                if verified {
-                    self.lock_mutex(&self.nvml_power_cache).power_offset = Some(clamped_offset);
-                    return NvmlApplyOutcome::Applied(clamped_offset);
+        if !self.is_ec_poisoned() {
+            if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
+                if min_w > max_w {
+                    tracing::warn!(min_w, max_w, "Invalid platform cTGP limits (min_w > max_w)");
+                    return NvmlApplyOutcome::Failed;
                 }
-                if let Some(pw) = prev_w {
-                    if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && !self.is_ec_poisoned()
-                    {
-                        self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                        let _ = self.platform.set_ctgp_watts(pw);
-                        self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                if (!allow_during_shutdown_rollback
+                    && !(0..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset))
+                    || (allow_during_shutdown_rollback && offset < 0)
+                    || aborted()
+                {
+                    return NvmlApplyOutcome::Failed;
+                }
+                let target_w = min_w.saturating_add(offset).clamp(min_w, max_w);
+                let clamped_offset = target_w - min_w;
+                let prev_w = self.platform.read_ctgp_watts().ok();
+                self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                let res = self.platform.set_ctgp_watts(target_w);
+                self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                if res.is_ok() {
+                    let verified = match self.platform.read_ctgp_watts() {
+                        Ok(actual_w) => actual_w == target_w,
+                        Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
+                        Err(_) => false,
+                    };
+                    if verified {
+                        self.lock_mutex(&self.nvml_power_cache).power_offset = Some(clamped_offset);
+                        return NvmlApplyOutcome::Applied(clamped_offset);
+                    }
+                    if let Some(pw) = prev_w {
+                        if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                            && !self.is_ec_poisoned()
+                        {
+                            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                            let _ = self.platform.set_ctgp_watts(pw);
+                            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
                 }
+                tracing::warn!(
+                    offset,
+                    target_w,
+                    min_w,
+                    max_w,
+                    error = ?res.err(),
+                    "Platform cTGP write failed"
+                );
+                return NvmlApplyOutcome::Failed;
             }
-            tracing::warn!(
-                offset,
-                target_w,
-                min_w,
-                max_w,
-                error = ?res.err(),
-                "Platform cTGP write failed"
-            );
-            return NvmlApplyOutcome::Failed;
         }
 
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml) {
+            return NvmlApplyOutcome::Failed;
+        }
         if let Some(nvml) = self.nvml_wrapper() {
             let (dgpu_bdf, immutable_base, epoch_before) = {
                 let latest = self.read_rw(&self.latest_telemetry);

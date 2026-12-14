@@ -333,6 +333,7 @@ impl LiveUccdBackend {
     ) -> Result<(), String> {
         let write_aborted = || {
             self.rollback_aborted()
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
                 || (!allow_during_shutdown_rollback && self.write_aborted_by_shutdown())
         };
         if write_aborted() {
@@ -369,9 +370,10 @@ impl LiveUccdBackend {
             return Ok(());
         }
         if self.rollback_aborted()
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
             || (!allow_during_shutdown_rollback && self.write_aborted_by_shutdown())
         {
-            return Err("Shutdown or suspend in progress".to_string());
+            return Err("Shutdown, suspend, or CPU sysfs poison in progress".to_string());
         }
         let baseline = self.record_in_flight_cpu_baseline(tx_id, path, prev_trimmed);
         self.sysfs
@@ -385,7 +387,9 @@ impl LiveUccdBackend {
     pub(super) fn rollback_cpu_writes(&self, writes: Vec<(PathBuf, String)>) -> bool {
         let mut ok = true;
         let apply_one = |path: PathBuf, prev: String, ok: &mut bool| -> bool {
-            if self.rollback_aborted() {
+            if self.rollback_aborted()
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+            {
                 return false;
             }
             let is_epp =
@@ -398,7 +402,9 @@ impl LiveUccdBackend {
             {
                 return true;
             }
-            if self.rollback_aborted() {
+            if self.rollback_aborted()
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+            {
                 return false;
             }
             self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -552,6 +558,9 @@ impl LiveUccdBackend {
                 fully_applied: true,
                 own_write_seq_bumps: 0,
             });
+        }
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) {
+            return Err(("CPU sysfs domain is poisoned".to_string(), Vec::new()));
         }
         let enabled = self
             .read_rw(&self.settings)

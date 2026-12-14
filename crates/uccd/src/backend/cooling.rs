@@ -1486,14 +1486,18 @@ impl LiveUccdBackend {
                 if !self.shutting_down.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
-                    && !self.is_ble_cooler_poisoned()
                     && self.water_cooler_enabled.load(Ordering::SeqCst)
                 {
                     let watchdog_fenced = self.thermal_watchdog_fenced.load(Ordering::SeqCst);
                     let thermal_blocked = self.facade.is_manual_thermal_override_blocked();
-                    if (!epoch_invalidated() && self.allows_runtime_mutation())
+                    let emergency_temp = !(1..=150).contains(&max_temp)
+                        || max_temp >= ucc_hardware::cooler::OVERHEAT_TRIGGER_TEMP_C;
+                    if (!epoch_invalidated()
+                        && self.allows_runtime_mutation()
+                        && !self.is_ble_cooler_poisoned())
                         || watchdog_fenced
                         || thermal_blocked
+                        || emergency_temp
                     {
                         // R7-P1 #2 / R23-R7-01: While P0 watchdog-fenced or thermally overridden,
                         // force failsafe `0` inside the cooler lock so a concurrent tick can never
@@ -1545,7 +1549,10 @@ impl LiveUccdBackend {
     where
         F: FnOnce(&mut ucc_hardware::CoolerController) -> bool,
     {
-        if self.is_tx_journal_blocked() || self.facade.is_manual_thermal_override_blocked() {
+        if self.is_tx_journal_blocked()
+            || self.is_ble_cooler_poisoned()
+            || self.facade.is_manual_thermal_override_blocked()
+        {
             return false;
         }
         let (prev_fan, was_auto) = {
@@ -1571,6 +1578,7 @@ impl LiveUccdBackend {
             let mut ctrl = self.lock_mutex(&self.cooler_controller);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ble_cooler_poisoned()
                 || !self.allows_runtime_mutation()
                 || self.is_tx_journal_blocked()
                 || self.facade.is_manual_thermal_override_blocked()
@@ -1769,6 +1777,7 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.is_ble_cooler_poisoned()
             || !self.allows_runtime_mutation()
         {
             return;
@@ -1778,6 +1787,7 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.is_ble_cooler_poisoned()
             || !self.allows_runtime_mutation()
         {
             return;
@@ -1896,6 +1906,7 @@ impl LiveUccdBackend {
             |s| {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ble_cooler_poisoned()
                     || !self.allows_runtime_mutation()
                 {
                     return None;
@@ -1908,6 +1919,7 @@ impl LiveUccdBackend {
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ble_cooler_poisoned()
                     || self.is_tx_journal_blocked()
                     || !self.allows_runtime_mutation()
                 {
@@ -2000,6 +2012,7 @@ impl LiveUccdBackend {
             |s| {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ble_cooler_poisoned()
                     || !self.allows_runtime_mutation()
                 {
                     return None;
@@ -2012,6 +2025,7 @@ impl LiveUccdBackend {
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ble_cooler_poisoned()
                     || self.is_tx_journal_blocked()
                     || !self.allows_runtime_mutation()
                 {
@@ -2094,6 +2108,7 @@ impl LiveUccdBackend {
             return false;
         };
         if self.is_tx_journal_blocked()
+            || self.is_ble_cooler_poisoned()
             || (!enabled && self.facade.is_manual_thermal_override_blocked())
         {
             return false;
@@ -2101,6 +2116,7 @@ impl LiveUccdBackend {
         let reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ble_cooler_poisoned()
             || !self.allows_runtime_mutation()
             || self.is_tx_journal_blocked()
             || (!enabled && self.facade.is_manual_thermal_override_blocked())
@@ -2121,6 +2137,7 @@ impl LiveUccdBackend {
             let mut ctrl = self.lock_mutex(&self.cooler_controller);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ble_cooler_poisoned()
                 || !self.allows_runtime_mutation()
                 || self.is_tx_journal_blocked()
                 || (!enabled && self.facade.is_manual_thermal_override_blocked())
@@ -2489,7 +2506,7 @@ impl LiveUccdBackend {
                 self.lock_mutex(&self.fan_controller).set_profile(resolved);
                 self.emit_profile_changed(&updated);
             }
-            if self.water_cooler_enabled.load(Ordering::SeqCst) {
+            if self.water_cooler_enabled.load(Ordering::SeqCst) && !self.is_ble_cooler_poisoned() {
                 let active = self.read_rw(&self.active_profile).clone();
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 self.apply_active_cooler_targets_locked(&mut cooler, &active);
@@ -3351,8 +3368,9 @@ pub async fn run_water_cooler_ble_loop(
         let sleep_dur = if had_activity || active_session.is_some() {
             backoff_idx = 0;
             let base = Duration::from_millis(BLE_BACKOFF_MS[0]);
-            let allow_runtime_sleep =
-                backend.allows_runtime_mutation() && !backend.is_tx_journal_blocked();
+            let allow_runtime_sleep = backend.allows_runtime_mutation()
+                && !backend.is_tx_journal_blocked()
+                && !backend.is_ble_cooler_poisoned();
             if active_session.is_some() {
                 let cooler = backend.lock_mutex(&backend.cooler_controller);
                 let emergency_sleep_allowed = !allow_runtime_sleep

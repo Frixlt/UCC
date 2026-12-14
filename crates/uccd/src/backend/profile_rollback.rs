@@ -483,28 +483,42 @@ impl LiveUccdBackend {
     }
 
     fn defer_facade_partial_degraded(&self) {
-        self.pending_facade_partial_degraded
-            .store(true, Ordering::SeqCst);
+        let epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+        self.pending_facade_partial_degraded_epoch
+            .store(epoch, Ordering::SeqCst);
     }
 
     /// Flushes any deferred `PartialDegraded` `StateStore` commit recorded while holding
-    /// `hw_reconcile_lock` (`W7-04`). Must only be called when `hw_reconcile_lock` is NOT held.
+    /// `hw_reconcile_lock` (`W7-04`, `W8-02`). Must only be called when `hw_reconcile_lock` is NOT held.
     pub(super) fn flush_pending_facade_partial_degraded(&self) {
-        if self
-            .pending_facade_partial_degraded
-            .swap(false, Ordering::SeqCst)
-        {
+        let _flush_guard = self.lock_mutex(&self.facade_partial_degraded_flush_lock);
+        let pending_epoch = self
+            .pending_facade_partial_degraded_epoch
+            .load(Ordering::SeqCst);
+        if pending_epoch == u64::MAX {
+            return;
+        }
+        if self.profile_commit_epoch.load(Ordering::SeqCst) == pending_epoch {
             let _ = self
                 .facade
                 .state_store()
                 .try_commit_transition_result(None, |st| {
-                    st.applied.mode_reapply_pending = true;
-                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
-                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    if self.profile_commit_epoch.load(Ordering::SeqCst) == pending_epoch {
+                        st.applied.mode_reapply_pending = true;
+                        if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                            *st.transition_status =
+                                ucc_daemon_core::TransitionStatus::PartialDegraded;
+                        }
                     }
                     Ok::<_, ()>(())
                 });
         }
+        let _ = self.pending_facade_partial_degraded_epoch.compare_exchange(
+            pending_epoch,
+            u64::MAX,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 
     /// Marks rollback state dirty while `hw_reconcile_lock` is held, deferring the `StateStore`

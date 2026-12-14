@@ -1027,6 +1027,7 @@ impl UccdBackend for LiveUccdBackend {
                 if self
                     .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .is_err()
+                    || self.is_hid_lighting_poisoned()
                 {
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                     return false;
@@ -1074,6 +1075,7 @@ impl UccdBackend for LiveUccdBackend {
                 if self
                     .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .is_err()
+                    || self.is_hid_lighting_poisoned()
                 {
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                     return false;

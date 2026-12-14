@@ -235,7 +235,18 @@ impl LiveUccdBackend {
         };
         let mut durability_unknown = false;
         if changed {
-            if let Err(err) = mgr.save(&candidate) {
+            let save_res = match mgr.save(&candidate) {
+                Ok(saved_path) if self.take_injected_settings_durability_uncertain() => {
+                    Err(ucc_config::ConfigError::DurabilityUncertain {
+                        path: saved_path,
+                        source: std::io::Error::other(
+                            "injected post-rename parent-dir fsync DurabilityUncertain",
+                        ),
+                    })
+                }
+                other => other,
+            };
+            if let Err(err) = save_res {
                 if err.is_durability_uncertain() {
                     tracing::warn!(
                         "update_settings: ConfigManager::save durability uncertain after rename: {err}"
@@ -280,6 +291,10 @@ impl LiveUccdBackend {
                     }
                     io_state.0 = io_state.0.saturating_add(1);
                     drop(io_state);
+                    // W8-01: Latch the atomic fence immediately before `on_commit()` and
+                    // `drop(mgr)` so no callback or concurrent writer observes an unblocked
+                    // journal before the caller flushes `StateStore` outside outer locks.
+                    self.facade.latch_journal_recovery_blocked();
                     durability_unknown = true;
                 } else {
                     tracing::warn!("update_settings: ConfigManager::save failed: {err}");
@@ -2314,28 +2329,32 @@ impl LiveUccdBackend {
             }
         }
         if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0 {
-            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if !self.write_aborted_by_shutdown()
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && self.allows_runtime_mutation()
-                && !self.is_tx_journal_blocked()
-                && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
-                && self.power_devices.revision() == committed_pd_rev
             {
-                let active = self.read_rw(&self.active_profile).clone();
-                let locked_mode = self.current_decision().effective;
-                match self.apply_cpu_settings(&active) {
-                    Ok(res) if res.fully_applied => {
-                        if self.power_devices.revision() == committed_pd_rev {
-                            *self.lock_mutex(&self.cpu_policy_applied_rev) =
-                                Some((committed_pd_rev, locked_mode));
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if !self.write_aborted_by_shutdown()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+                    && self.allows_runtime_mutation()
+                    && !self.is_tx_journal_blocked()
+                    && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
+                    && self.power_devices.revision() == committed_pd_rev
+                {
+                    let active = self.read_rw(&self.active_profile).clone();
+                    let locked_mode = self.current_decision().effective;
+                    match self.apply_cpu_settings(&active) {
+                        Ok(res) if res.fully_applied => {
+                            if self.power_devices.revision() == committed_pd_rev {
+                                *self.lock_mutex(&self.cpu_policy_applied_rev) =
+                                    Some((committed_pd_rev, locked_mode));
+                            }
                         }
-                    }
-                    _ => {
-                        *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                        _ => {
+                            *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                        }
                     }
                 }
             }
+            self.flush_pending_facade_partial_degraded();
         }
         if self.is_tx_journal_blocked() {
             return false;

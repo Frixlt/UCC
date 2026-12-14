@@ -2645,4 +2645,255 @@ fn w6_reconcile_power_state_hid_lighting_arbiter_resume_and_poison_guards() {
         !backend.is_lightbar_animating(),
         "poisoned HidLighting domain must clear is_lightbar_animating()"
     );
+    // W8-04 / R10 P3-2: Direct setters, triggers, and lid transitions must also honor HidLighting poison.
+    assert!(
+        !backend.set_lightbar_settings_json(&anim_cfg.to_string()),
+        "set_lightbar_settings_json must fail when HidLighting is poisoned"
+    );
+    assert!(
+        !backend.set_keyboard_backlight_states_json(
+            r#"[{"mode":0,"brightness":50,"red":255,"green":0,"blue":0}]"#
+        ),
+        "set_keyboard_backlight_states_json must fail when HidLighting is poisoned"
+    );
+    assert!(
+        !backend.trigger_lightbar_animation(true),
+        "trigger_lightbar_animation must fail when HidLighting is poisoned"
+    );
+    assert!(
+        !backend.trigger_lightbar_notification(false),
+        "trigger_lightbar_notification must fail when HidLighting is poisoned"
+    );
+    backend.on_lid_state_changed(true);
+    backend.on_lid_state_changed(false);
+    assert_eq!(
+        lighting.ops().len(),
+        ops_before_poisoned,
+        "poisoned HidLighting domain must issue zero transport ops on setters, triggers, or lid transitions"
+    );
+}
+
+#[test]
+fn w8_domain_poison_ble_cooler_sysfs_cpu_and_ctgp_guards() {
+    use std::path::PathBuf;
+    use ucc_daemon_core::HardwareDomain;
+    use ucc_hardware::Sysfs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let sysfs = Arc::new(MockSysfs::new());
+    let cpu0_gov = PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+    let cpu0_avail =
+        PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors");
+    let cpu0_online = PathBuf::from("/sys/devices/system/cpu/cpu0/online");
+    sysfs.set_file(&cpu0_gov, "powersave\n");
+    sysfs.set_file(&cpu0_avail, "performance powersave\n");
+    sysfs.set_file(&cpu0_online, "1\n");
+    let ctgp_path = tmp.path().join("sys/class/hwmon/hwmon0/ctgp_offset");
+    sysfs.set_file(&ctgp_path, "0\n");
+
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let mut caps = platform.capabilities();
+    caps.device.water_cooler_supported = true;
+    caps.device.number_of_fans = 2;
+    platform.set_capabilities(caps);
+    let lighting = Arc::new(ucc_lighting::MockLightingTransport::new());
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestW8Poison".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
+        lighting_transport: Arc::clone(&lighting) as Arc<dyn ucc_lighting::LightingTransport>,
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+    backend.facade().mark_running(true);
+    assert!(backend.enable_water_cooler(true));
+    backend.set_cooler_connected_state(true);
+    // Drain any initial startup commands.
+    let _ = backend.drain_cooler_commands();
+
+    // 1. Poison BleCooler: manual writes, LED writes, replay, and normal temp ticks are blocked.
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(HardwareDomain::BleCooler);
+    assert!(!backend.set_water_cooler_auto_control(false));
+    assert!(!backend.set_water_cooler_led_color(10, 20, 30, 1));
+    assert!(!backend.turn_off_water_cooler_led());
+    backend.replay_active_cooler_profile();
+    backend.on_lid_state_changed(true);
+    backend.on_lid_state_changed(false);
+    platform.set_fan_temp(0, 50);
+    platform.set_fan_temp(1, 48);
+    let _ = backend.tick_fans_once();
+    assert!(
+        backend.drain_cooler_commands().is_empty(),
+        "poisoned BleCooler must not enqueue normal curve, replay, or LED packets"
+    );
+    // Overheat emergency temperature MUST still enqueue failsafe packet (W8-03).
+    platform.set_fan_temp(0, ucc_hardware::cooler::OVERHEAT_TRIGGER_TEMP_C + 2);
+    platform.set_fan_temp(1, 50);
+    let _ = backend.tick_fans_once();
+    assert!(
+        !backend
+            .drain_cooler_commands_at(std::time::Instant::now() + std::time::Duration::from_secs(1))
+            .is_empty(),
+        "poisoned BleCooler must still preserve emergency overheat failsafe packet generation"
+    );
+
+    // 2. Poison SysfsCpu: validate_and_reapply_cpu_once must not write drifted CPU governor.
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(HardwareDomain::SysfsCpu);
+    sysfs.set_file(&cpu0_gov, "powersave\n");
+    backend.validate_and_reapply_cpu_once();
+    assert_eq!(
+        sysfs.read(&cpu0_gov).unwrap().trim(),
+        "powersave",
+        "poisoned SysfsCpu must not write to scaling_governor during validate_and_reapply_cpu_once"
+    );
+
+    // 3. Poison SysfsDevice: set_nvidia_power_offset must fail and issue zero sysfs writes.
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(HardwareDomain::SysfsDevice);
+    assert!(
+        !backend.set_nvidia_power_offset(10),
+        "set_nvidia_power_offset must fail when SysfsDevice is poisoned"
+    );
+    assert_eq!(
+        sysfs.read(&ctgp_path).unwrap().trim(),
+        "0",
+        "poisoned SysfsDevice must not write sysfs ctgp_offset"
+    );
+}
+
+#[test]
+fn w8_deferred_durability_uncertain_and_backup_recovery_has_persisted_config() {
+    use ucc_hardware::Sysfs;
+
+    // 1. DurabilityUncertain on set_lightbar_settings_json, set_keyboard_backlight_states_json, and delete_profile.
+    for case in ["lightbar", "keyboard", "delete_profile"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("settings.json");
+        let lighting = Arc::new(MockLightingTransport::default());
+        lighting.set_keyboard_caps(Some(KeyboardCapabilities {
+            zones: 1,
+            max_brightness: 255,
+            max_red: 255,
+            max_green: 255,
+            max_blue: 255,
+            led_ids: vec![0],
+        }));
+        lighting.set_lightbar_caps(Some(LightbarCapabilities {
+            zones: 4,
+            max_brightness: 255,
+        }));
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestW8Durability".into(),
+            platform: Arc::new(MockPlatformBackend::uniwill_default()),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::clone(&lighting) as Arc<dyn ucc_lighting::LightingTransport>,
+            config_manager: ConfigManager::with_custom_path(cfg_path),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        backend.activate_hardware();
+        backend.facade().mark_running(true);
+
+        if case == "delete_profile" {
+            let custom = serde_json::json!({
+                "id": "w8_temp_custom",
+                "name": "W8 Temp Custom",
+                "description": "temp"
+            });
+            assert!(backend.save_custom_profile(&custom.to_string()));
+        }
+
+        backend.inject_next_settings_durability_uncertain_for_test();
+        let ok = match case {
+            "lightbar" => backend.set_lightbar_settings_json(
+                &serde_json::json!({
+                    "managed": true,
+                    "power_settings": {
+                        "ac": {
+                            "enabled": true,
+                            "mode": "Rainbow",
+                            "brightness_val": 180,
+                            "color_mode": [255, 128, 0]
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            "keyboard" => backend.set_keyboard_backlight_states_json(
+                r#"[{"mode":0,"brightness":60,"red":10,"green":20,"blue":30}]"#,
+            ),
+            "delete_profile" => backend.delete_custom_profile("w8_temp_custom"),
+            _ => unreachable!(),
+        };
+        assert!(
+            !ok,
+            "case {case}: mutation must return false on DurabilityUncertain"
+        );
+        assert!(
+            backend.facade().is_profile_journal_blocked(),
+            "case {case}: journal_recovery_blocked must be latched on DurabilityUncertain"
+        );
+        assert!(
+            backend.facade().state_store().load().applied.durability_unknown,
+            "case {case}: StateStore durability_unknown must be flushed after releasing outer locks"
+        );
+    }
+
+    // 2. W8-07: Recovering settings from .bak must still set has_persisted_config = true
+    // so persisted global charging thresholds are applied on startup.
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let bak_path = tmp.path().join("settings.json.bak");
+    let mut saved = ucc_config::create_default_settings();
+    saved.charge_end_threshold = Some(80);
+    std::fs::write(&bak_path, serde_json::to_string_pretty(&saved).unwrap()).unwrap();
+    std::fs::write(&cfg_path, "{corrupt json").unwrap();
+
+    let sysfs = Arc::new(MockSysfs::new());
+    let bat_dir = tmp.path().join("sys/class/power_supply/BAT0");
+    sysfs.set_file(bat_dir.join("type"), "Battery\n");
+    let end_thresh = bat_dir.join("charge_control_end_threshold");
+    sysfs.set_file(&end_thresh, "100\n");
+
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestW8BackupRecovery".into(),
+        platform: Arc::new(MockPlatformBackend::uniwill_default()),
+        sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
+        lighting_transport: Arc::new(ucc_lighting::MockLightingTransport::new()),
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+    assert_eq!(
+        sysfs.read(&end_thresh).unwrap().trim(),
+        "80",
+        "W8-07: backup-recovered settings.json.bak must preserve has_persisted_config = true and apply global charge_end_threshold"
+    );
 }

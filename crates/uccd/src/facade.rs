@@ -600,6 +600,15 @@ impl UccdFacade {
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
+    /// Lock-free atomic latch for `journal_recovery_blocked` (`W8-01`).
+    /// Call immediately on `DurabilityUncertain` while holding outer locks, then invoke
+    /// [`Self::mark_journal_durability_unknown`] after releasing outer locks to publish to `StateStore`.
+    pub fn latch_journal_recovery_blocked(&self) {
+        self.atomics
+            .journal_recovery_blocked
+            .store(true, Ordering::Release);
+    }
+
     /// Latches `journal_recovery_blocked` and marks `StateStore` durability unknown when a
     /// live durable journal commit fails (`W2-R2 P2-4`).
     pub fn mark_journal_durability_unknown(&self) {

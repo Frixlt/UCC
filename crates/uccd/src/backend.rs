@@ -666,7 +666,8 @@ pub struct LiveUccdBackend {
     pub(super) lightbar_ctrl: Arc<Mutex<LightbarController>>,
     pub(super) lightbar_animating: AtomicBool,
     pub(super) lightbar_mode_reapply_pending: AtomicBool,
-    pub(super) pending_facade_partial_degraded: AtomicBool,
+    pub(super) pending_facade_partial_degraded_epoch: AtomicU64,
+    pub(super) facade_partial_degraded_flush_lock: Mutex<()>,
     pub(super) lightbar_wake: Arc<(Mutex<u64>, Condvar)>,
     pub(super) telemetry_wake: Arc<(Mutex<u64>, Condvar)>,
     pub(super) power_wake: Arc<(Mutex<u64>, Condvar)>,
@@ -893,15 +894,13 @@ impl LiveUccdBackend {
             Some(cfg) => cfg,
             None => {
                 let read_path = deps.config_manager.resolve_read_path();
-                let has_read_path = read_path.is_some();
-                let (s, rec) = match read_path {
+                match read_path {
                     Some(path) => match ConfigManager::load_with_recovery(&path) {
-                        Ok((s, was_rec)) => (s, was_rec),
-                        Err(_) => (create_default_settings(), true),
+                        Ok((s, was_rec)) => (s, was_rec, true),
+                        Err(_) => (create_default_settings(), true, false),
                     },
-                    None => (create_default_settings(), false),
-                };
-                (s, rec, has_read_path && !rec)
+                    None => (create_default_settings(), false, false),
+                }
             }
         };
 
@@ -1125,7 +1124,8 @@ impl LiveUccdBackend {
             lightbar_ctrl: Arc::new(Mutex::new(lightbar_ctrl)),
             lightbar_animating: AtomicBool::new(false),
             lightbar_mode_reapply_pending: AtomicBool::new(false),
-            pending_facade_partial_degraded: AtomicBool::new(false),
+            pending_facade_partial_degraded_epoch: AtomicU64::new(u64::MAX),
+            facade_partial_degraded_flush_lock: Mutex::new(()),
             lightbar_wake: Arc::new((Mutex::new(0), Condvar::new())),
             telemetry_wake: Arc::new((Mutex::new(0), Condvar::new())),
             power_wake: Arc::new((Mutex::new(0), Condvar::new())),
@@ -1240,15 +1240,13 @@ impl LiveUccdBackend {
         let dmi = DmiInfo::read_from_sysfs(sysfs.as_ref());
         let config_manager = ConfigManager::new();
         let read_path = config_manager.resolve_read_path();
-        let has_read_path = read_path.is_some();
-        let (settings, recovered) = match read_path {
+        let (settings, recovered, has_persisted_config) = match read_path {
             Some(path) => match ConfigManager::load_with_recovery(&path) {
-                Ok((s, was_rec)) => (s, was_rec),
-                Err(_) => (create_default_settings(), true),
+                Ok((s, was_rec)) => (s, was_rec, true),
+                Err(_) => (create_default_settings(), true, false),
             },
-            None => (create_default_settings(), false),
+            None => (create_default_settings(), false, false),
         };
-        let has_persisted_config = has_read_path && !recovered;
         let settings_choice = settings.platform_backend.clone();
         let env_override = std::env::var(ENV_PLATFORM_BACKEND).ok();
         let (platform, uwcc_info) = select_platform_backend_with_info(
@@ -3042,6 +3040,7 @@ impl LiveUccdBackend {
                         && kb.is_available()
                         && !should_abort()
                         && !self.is_ec_poisoned()
+                        && !self.is_hid_lighting_poisoned()
                         && !self.is_tx_journal_blocked()
                     {
                         let _ = kb.apply_states(states);
@@ -3073,7 +3072,10 @@ impl LiveUccdBackend {
                     || self.lightbar_commit_seq.load(Ordering::SeqCst) > 0
                 {
                     // Client already mutated lightbar after activation_pending cleared.
-                } else if self.is_ec_poisoned() || self.is_tx_journal_blocked() {
+                } else if self.is_ec_poisoned()
+                    || self.is_hid_lighting_poisoned()
+                    || self.is_tx_journal_blocked()
+                {
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                 } else {
                     let _ = lb.configure(lb_cfg);
@@ -4038,10 +4040,14 @@ impl LiveUccdBackend {
         self.clear_lightbar_recovery();
         let mut deferred_lightbar_resume = false;
         self.keyboard_resume_pending.store(false, Ordering::SeqCst);
+        if self.is_hid_lighting_poisoned() {
+            self.set_lightbar_animating(false);
+        }
         if !ucc_config::is_read_only_preview()
             && !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
             && !self.is_ec_poisoned()
+            && !self.is_hid_lighting_poisoned()
             && !self.is_tx_journal_blocked()
             && !self.cooler_suspending.load(Ordering::SeqCst)
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch
@@ -4049,6 +4055,7 @@ impl LiveUccdBackend {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown()
                 || self.is_ec_poisoned()
+                || self.is_hid_lighting_poisoned()
                 || !self.allows_runtime_resume_reconcile()
                 || self.is_tx_journal_blocked()
                 || self.cooler_suspending.load(Ordering::SeqCst)
@@ -4058,6 +4065,7 @@ impl LiveUccdBackend {
                 if !self.allows_runtime_resume_reconcile()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
+                    && !self.is_hid_lighting_poisoned()
                     && !self.is_tx_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
@@ -4093,6 +4101,7 @@ impl LiveUccdBackend {
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
+                    && !self.is_hid_lighting_poisoned()
                     && !self.is_tx_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
@@ -4100,6 +4109,7 @@ impl LiveUccdBackend {
                     let mut kb = self.lock_mutex(&self.keyboard_ctrl);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
+                        && !self.is_hid_lighting_poisoned()
                         && self.allows_runtime_resume_reconcile()
                         && !self.is_tx_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -4115,6 +4125,7 @@ impl LiveUccdBackend {
                     } else if !self.allows_runtime_resume_reconcile()
                         && !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
+                        && !self.is_hid_lighting_poisoned()
                         && !self.is_tx_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
@@ -4326,6 +4337,7 @@ impl LiveUccdBackend {
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
+                    && !self.is_hid_lighting_poisoned()
                     && !self.is_tx_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
@@ -4333,6 +4345,7 @@ impl LiveUccdBackend {
                     let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
+                        && !self.is_hid_lighting_poisoned()
                         && self.allows_runtime_resume_reconcile()
                         && !self.is_tx_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -4380,6 +4393,7 @@ impl LiveUccdBackend {
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
+                    && !self.is_hid_lighting_poisoned()
                     && !self.is_tx_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
@@ -4387,6 +4401,7 @@ impl LiveUccdBackend {
                     let mut kb = self.lock_mutex(&self.keyboard_ctrl);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
+                        && !self.is_hid_lighting_poisoned()
                         && self.allows_runtime_resume_reconcile()
                         && !self.is_tx_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -4724,7 +4739,7 @@ impl LiveUccdBackend {
         drop(_p0_in_progress);
         if !skip_hw && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
             let _ = self.restore_cpu_defaults();
-            if !self.is_ec_poisoned() {
+            if !self.is_ec_poisoned() && !self.is_hid_lighting_poisoned() {
                 let _ = self.lock_mutex(&self.lightbar_ctrl).shutdown();
             }
             self.lightbar_animating.store(false, Ordering::SeqCst);

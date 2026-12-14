@@ -416,6 +416,8 @@ impl LiveUccdBackend {
         if self.profile_commit_epoch.load(Ordering::SeqCst) != commit_epoch {
             return;
         }
+        self.pending_facade_partial_degraded_epoch
+            .store(u64::MAX, Ordering::SeqCst);
         let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned();
@@ -4628,6 +4630,7 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
+                    || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
                     || !lifecycle_allows()
                     || self.is_tx_journal_blocked()
                     || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
@@ -4638,6 +4641,7 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
+                    || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
                     || !lifecycle_allows()
                     || self.is_tx_journal_blocked()
                     || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
@@ -5324,6 +5328,10 @@ impl LiveUccdBackend {
     #[doc(hidden)]
     pub fn inject_next_settings_durability_uncertain_for_test(&self) {
         INJECT_NEXT_SETTINGS_DURABILITY_UNCERTAIN.with(|flag| flag.set(true));
+    }
+
+    pub(super) fn take_injected_settings_durability_uncertain(&self) -> bool {
+        INJECT_NEXT_SETTINGS_DURABILITY_UNCERTAIN.with(|flag| flag.replace(false))
     }
 
     fn begin_durable_profile_journal_intent(
