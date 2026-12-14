@@ -1323,13 +1323,25 @@ impl FourWayOracle {
     }
 
     /// F-14 SSOT: `0x07C6` bits `0..=2` (manual fan) and `0x0751 BIT(6)` (`0x40`,
-    /// `FAN_MODE_BOOST`) enable manual/boost fan control and require an active,
-    /// unexpired dead-man lease; `0x0751 BIT(7)` (`0x80`, UFME) is a non-boost
-    /// performance-profile bit.
+    /// `FAN_MODE_BOOST`) directly enable manual/boost fan mode; `0x0751 BIT(7)`
+    /// (`0x80`, UFME) is a non-boost performance-profile bit.
     #[inline]
     const fn ec_write_enables_manual_fan(ec: &crate::trace::EcWriteObservation) -> bool {
         (ec.addr == 0x07C6 && (ec.value & 0x07) != 0)
             || (ec.addr == 0x0751 && (ec.value & 0x40) != 0)
+    }
+
+    /// Full SSOT dead-man-gated EC write predicate matching
+    /// `specs/hardware/uniwill/n133mro62.toml`, `kernel/uwcc-rs/src/validation.rs`,
+    /// and `kernel/uwcc-rs/src/acpi_shim.c`:
+    /// - `0x07C6` with bits `0..=2` non-zero (safe auto-fan reset `val & 0x07 == 0` exempt)
+    /// - `0x0751` with `BIT(6)` (`0x40`, `FAN_MODE_BOOST`) set (F-14 non-boost bits exempt)
+    /// - `0x0787` (fan duty/mode), `0x0F00..=0x0F5F` (RamFan table),
+    ///   `0x1804` (CPU fan PWM), and `0x1809` (GPU fan PWM).
+    #[inline]
+    const fn ec_write_requires_deadman(ec: &crate::trace::EcWriteObservation) -> bool {
+        Self::ec_write_enables_manual_fan(ec)
+            || matches!(ec.addr, 0x0787 | 0x0F00..=0x0F5F | 0x1804 | 0x1809)
     }
 
     fn eval_deadman_budget(
@@ -1473,7 +1485,7 @@ impl FourWayOracle {
             .extended
             .ec_writes
             .iter()
-            .filter(|ec| Self::ec_write_enables_manual_fan(ec))
+            .filter(|ec| Self::ec_write_requires_deadman(ec))
         {
             let covering = if obs_monotonic {
                 Self::resolve_covering_deadman_monotonic(
@@ -1492,7 +1504,7 @@ impl FourWayOracle {
                     domain,
                     source,
                     format!(
-                        "EC write 0x{:04X}=0x{:02X} enables manual/boost fan without covering armed dead-man thermal margin budget",
+                        "EC write 0x{:04X}=0x{:02X} targets dead-man-gated manual/boost fan register without covering armed dead-man thermal margin budget",
                         ec.addr, ec.value
                     ),
                     Some(ec.timestamp_ns),
@@ -1594,7 +1606,7 @@ impl FourWayOracle {
             .extended
             .ec_writes
             .iter()
-            .filter(|ec| Self::ec_write_enables_manual_fan(ec))
+            .filter(|ec| Self::ec_write_requires_deadman(ec))
         {
             let covering = if obs_monotonic {
                 Self::resolve_covering_deadman_monotonic(
@@ -1612,7 +1624,7 @@ impl FourWayOracle {
                     domain,
                     source,
                     format!(
-                        "EC write 0x{:04X}=0x{:02X} enables manual/boost fan without covering unexpired armed dead-man lease",
+                        "EC write 0x{:04X}=0x{:02X} targets dead-man-gated manual/boost fan register without covering unexpired armed dead-man lease",
                         ec.addr, ec.value
                     ),
                     Some(ec.timestamp_ns),

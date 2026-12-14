@@ -3529,6 +3529,11 @@ fn rc_a3_23_manual_or_boost_ec_write_without_deadman_lease_violates_c03_even_off
     for (addr, value, forbidden_bits_mask, label) in [
         (0x07C6u16, 0x01u8, 0xF8u8, "0x07C6 manual fan"),
         (0x0751u16, 0x40u8, 0x0Fu8, "0x0751 BIT(6) FAN_MODE_BOOST"),
+        (0x0787u16, 0x80u8, 0x00u8, "0x0787 manual fan duty/mode"),
+        (0x0F00u16, 0x32u8, 0x00u8, "0x0F00 RamFan table start"),
+        (0x0F5Fu16, 0x01u8, 0x00u8, "0x0F5F RamFan table end"),
+        (0x1804u16, 0x00u8, 0x00u8, "0x1804 CPU fan PWM"),
+        (0x1809u16, 0x00u8, 0x00u8, "0x1809 GPU fan PWM"),
     ] {
         let mut trace = clean_baseline_trace();
         for s in &mut trace.samples {
@@ -3621,5 +3626,27 @@ fn rc_a3_23_manual_or_boost_ec_write_without_deadman_lease_violates_c03_even_off
         ufme_report.verdict,
         Verdict::Pass,
         "0x0751 BIT(7) UFME without dead-man lease must remain allowed per F-14"
+    );
+
+    // Control: 0x07C6 = 0x00 (safe auto-fan reset) without dead-man lease MUST remain allowed.
+    let mut auto_reset_trace = clean_baseline_trace();
+    for s in &mut auto_reset_trace.samples {
+        s.fan_manual_mode = false;
+    }
+    auto_reset_trace.deadman_observations.clear();
+    auto_reset_trace.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: 1_500_000,
+        addr: 0x07C6,
+        value: 0x00,
+        allowlisted: true,
+        forbidden_bits_mask: 0xF8,
+        force_clear_mask: 0x00,
+        prior_value: Some(0x01),
+    }];
+    let auto_reset_report = oracle.evaluate(&auto_reset_trace);
+    assert_eq!(
+        auto_reset_report.verdict,
+        Verdict::Pass,
+        "0x07C6 = 0x00 safe auto-fan reset without dead-man lease must remain allowed"
     );
 }
