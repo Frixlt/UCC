@@ -93,6 +93,7 @@ fn poison_domain(arbiter: &Arc<HardwareArbiter>, domain: HardwareDomain) {
         )
         .expect("warmup");
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let release_guard = common::CondvarReleaseGuard(Arc::clone(&release));
     let r2 = Arc::clone(&release);
     let res = arbiter.execute_sync(
         domain,
@@ -101,18 +102,22 @@ fn poison_domain(arbiter: &Arc<HardwareArbiter>, domain: HardwareDomain) {
         Duration::from_millis(250),
         move |_| {
             let (lock, cv) = &*r2;
-            let mut released = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !*released {
-                released = cv.wait(released).unwrap();
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = cv
+                    .wait_timeout(released, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                released = next;
             }
         },
     );
     assert!(matches!(res, Err(ArbiterError::TimedOut { .. })));
-    {
-        let (lock, cv) = &*release;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
-    }
+    release_guard.release();
     assert_eq!(arbiter.domain_health(domain), HardwareHealth::Poisoned);
 }
 
@@ -508,7 +513,7 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
         impl Drop for BarrierGuard {
             fn drop(&mut self) {
                 if let Some(b) = self.0.take() {
-                    b.wait();
+                    b.release_best_effort();
                 }
             }
         }
@@ -667,7 +672,9 @@ fn lighting_controller_errors_poison_and_phase_superseding() {
         }
         impl Drop for LocalBarrierGuard {
             fn drop(&mut self) {
-                self.release();
+                if let Some(b) = self.0.take() {
+                    b.release_best_effort();
+                }
             }
         }
         for attempt in 0..20u64 {
@@ -993,7 +1000,9 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
         }
         impl Drop for LocalBarrierGuard {
             fn drop(&mut self) {
-                self.release();
+                if let Some(b) = self.0.take() {
+                    b.release_best_effort();
+                }
             }
         }
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();

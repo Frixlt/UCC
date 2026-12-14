@@ -1309,7 +1309,8 @@ impl UniwillHidTransport {
         brightness: u8,
     ) -> Result<(), LightingError> {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_z2_powered = state.lightbar_7001_powered || state.lightbar_7001_zone2_active;
+        let saved_z2_active = state.lightbar_7001_zone2_active;
+        let saved_z2_powered = state.lightbar_7001_powered || saved_z2_active;
         let saved_z2_colors = state.cached_7001_zone2_colors;
         let saved_7000_active_zones = state.lightbar_7000_active_zones;
         let saved_brightness = state.cached_brightness;
@@ -1418,7 +1419,7 @@ impl UniwillHidTransport {
                     return Err(err);
                 }
                 state.lid_logo_active = true;
-                state.lightbar_7001_zone2_active |= saved_z2_powered;
+                state.lightbar_7001_zone2_active |= saved_z2_active;
                 if state.cached_7001_zone2_colors.is_none() {
                     state.cached_7001_zone2_colors = saved_z2_colors;
                 }

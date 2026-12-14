@@ -75,7 +75,7 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
     impl Drop for BarrierGuard {
         fn drop(&mut self) {
             if let Some(b) = self.0.take() {
-                b.wait();
+                b.release_best_effort();
             }
         }
     }

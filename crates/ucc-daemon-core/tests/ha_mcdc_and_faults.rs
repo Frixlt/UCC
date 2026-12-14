@@ -221,7 +221,7 @@ fn ha06_mcdc_d11_timeout_poison_latching_non_ec() {
     impl Drop for ReleaseOnDrop {
         fn drop(&mut self) {
             if let Some(b) = self.0.take() {
-                b.wait();
+                b.release_best_effort();
             }
         }
     }

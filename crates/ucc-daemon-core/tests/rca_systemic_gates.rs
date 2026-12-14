@@ -22,7 +22,7 @@ struct ReleaseOnDrop(Option<Arc<Barrier>>);
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
         if let Some(b) = self.0.take() {
-            b.wait();
+            b.release_best_effort();
         }
     }
 }

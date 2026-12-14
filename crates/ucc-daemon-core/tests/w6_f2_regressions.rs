@@ -1011,7 +1011,7 @@ fn w9_01_shared_ec_acpi_bus_timeout_poisons_conflicting_ec_and_fences_ownership(
     impl Drop for ReleaseGuard {
         fn drop(&mut self) {
             if let Some(b) = self.0.take() {
-                b.wait();
+                b.release_best_effort();
             }
         }
     }
@@ -1353,7 +1353,7 @@ fn w10_05_p0_ec_timeout_in_pending_poisons_shared_ec_acpi_domains() {
     impl Drop for ReleaseGuard {
         fn drop(&mut self) {
             if let Some(b) = self.0.take() {
-                b.wait();
+                b.release_best_effort();
             }
         }
     }
@@ -1678,7 +1678,7 @@ fn w11_03_lighting_arbiter_timeout_syncs_ec_conflict_poison_and_fence_to_state_s
     impl Drop for ReleaseGuard {
         fn drop(&mut self) {
             if let Some(b) = self.0.take() {
-                b.wait();
+                b.release_best_effort();
             }
         }
     }

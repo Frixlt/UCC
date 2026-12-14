@@ -76,7 +76,9 @@ impl BarrierGuard {
 }
 impl Drop for BarrierGuard {
     fn drop(&mut self) {
-        self.release();
+        if let Some(b) = self.0.take() {
+            b.release_best_effort();
+        }
     }
 }
 

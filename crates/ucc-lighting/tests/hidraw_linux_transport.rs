@@ -2408,8 +2408,8 @@ fn rc025_retry_invalidation_preserves_untouched_sibling_state() {
             path: path_a.clone(),
         }]));
         for p in [&path_a, &path_b] {
-            // Topology 0x07 => Hinge + Base + Logo
-            inner.set_feature_response(p, 0xA2, vec![0xA2, 0x07, 0, 0, 0, 0, 0, 0]);
+            // Topology 0x04 => Hinge + Base + Logo (Ite7000ZoneMask::ALL)
+            inner.set_feature_response(p, 0xA2, vec![0xA2, 0x04, 0, 0, 0, 0, 0, 0]);
         }
         let hid = Arc::new(PathSwitchOnceHid {
             inner: Arc::clone(&inner),
@@ -2514,7 +2514,7 @@ fn rc026_failed_retry_and_same_device_detect_preserve_sibling_state() {
             product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
             path: path.clone(),
         }]));
-        inner.set_feature_response(&path, 0xA2, vec![0xA2, 0x07, 0, 0, 0, 0, 0, 0]);
+        inner.set_feature_response(&path, 0xA2, vec![0xA2, 0x04, 0, 0, 0, 0, 0, 0]);
         let hid = Arc::new(FailNHid {
             inner: Arc::clone(&inner),
             fail_remaining: AtomicUsize::new(0),
@@ -2690,7 +2690,32 @@ fn rc028_048d_7001_zero_brightness_staging_and_external_ec_off() {
         assert_eq!(
             events.last().copied(),
             Some(false),
-            "failing write_lid_logo(true) after br=0 staging must roll back EC rail to false; got {events:?}"
+            "failing write_lid_logo(true) after br=0 color staging must roll back EC rail to false; got {events:?}"
+        );
+
+        // Same check for write_lightbar_zones at brightness 0.
+        hid.fail_writes.store(false, Ordering::Release);
+        transport.write_lightbar_brightness(0).expect("br 0 zones");
+        transport
+            .write_lightbar_zones(&[
+                RgbColor::new(255, 0, 0),
+                RgbColor::new(0, 255, 0),
+                RgbColor::new(0, 0, 255),
+                RgbColor::new(255, 255, 0),
+            ])
+            .expect("stage zones at br 0");
+        assert!(transport.detect_lightbar().expect("detect zones").is_some());
+
+        ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        hid.fail_writes.store(true, Ordering::Release);
+        assert!(transport
+            .write_lid_logo(true, RgbColor::WHITE, 200)
+            .is_err());
+        let events = ec_events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            events.last().copied(),
+            Some(false),
+            "failing write_lid_logo(true) after br=0 zones staging must roll back EC rail to false; got {events:?}"
         );
     }
 
@@ -2726,6 +2751,43 @@ fn rc028_048d_7001_zero_brightness_staging_and_external_ec_off() {
                 .iter()
                 .any(|(_, r)| r == &vec![0x08, 0x05, 0x00, 0, 0, 0, 0, 0]),
             "write_lightbar_brightness(0) after external set_lightbar_ec_power(false) must emit stop_fx"
+        );
+        let ec_after = ec_events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            ec_after.iter().all(|&on| !on),
+            "write_lightbar_brightness(0) after external EC rail off must never re-enable 0x0748; got {ec_after:?}"
+        );
+    }
+
+    // 3. RC-030: write_lid_logo(true) on 048D:7001 must not promote hardware lightbar_7001_powered
+    //    into logical lightbar_7001_zone2_active when Zone 2 is dark (staged at br=0).
+    {
+        let inner = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+            path: "/dev/hidraw7001_rc030".to_string(),
+        }]));
+        let transport = UniwillHidTransport::new(Arc::clone(&inner) as _)
+            .with_ec_lightbar_power_hook(Arc::new(|_| Ok(())))
+            .with_ec_lid_logo_hook(Arc::new(|_, _, _| Ok(())));
+
+        transport.write_lightbar_brightness(0).expect("br 0");
+        transport
+            .write_lightbar_color(RgbColor::new(255, 0, 0))
+            .expect("stage color at br 0");
+        transport
+            .write_lid_logo(true, RgbColor::WHITE, 200)
+            .expect("logo on");
+        assert!(transport.detect_lightbar().expect("detect").is_some());
+
+        inner.clear_reports();
+        transport
+            .write_lightbar_color(RgbColor::BLACK)
+            .expect("write black to dark zone 2");
+        let reports = inner.recorded_reports();
+        assert!(
+            !reports.iter().any(|(_, r)| r.len() >= 2 && r[0] == 0x08 && r[1] == 0x22),
+            "write_lightbar_color(BLACK) on dark Zone 2 must not emit spurious 0x08 0x22 apply; got {reports:?}"
         );
     }
 }
