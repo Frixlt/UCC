@@ -4479,6 +4479,7 @@ impl LiveUccdBackend {
             effective_mode
         };
 
+        let mut lb_mode_synced = true;
         if force_apply || effective_changed_for_side_effects {
             let lb_mode = match side_effect_mode {
                 ProfileState::Ac | ProfileState::Wc => LightbarPowerMode::Ac,
@@ -4493,9 +4494,8 @@ impl LiveUccdBackend {
             if hid_poisoned {
                 self.set_lightbar_animating(false);
             } else {
-                let apply_lb_mode = || -> bool {
-                    let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-                    let hard_abort = self.write_aborted_by_shutdown()
+                let compute_hard_abort = || {
+                    self.write_aborted_by_shutdown()
                         || self.is_ec_poisoned()
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_tx_journal_blocked()
@@ -4504,13 +4504,17 @@ impl LiveUccdBackend {
                             self.facade.arbiter().ownership(),
                             ucc_contracts::OwnershipState::Fenced(_)
                                 | ucc_contracts::OwnershipState::Revoking(_)
-                        );
+                        )
+                };
+                let apply_lb_mode = || -> bool {
+                    let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                    let hard_abort = compute_hard_abort();
                     if hard_abort || !lifecycle_allows() {
                         if hard_abort
                             || self.facade.state_store().load().observed.lifecycle
                                 != ucc_contracts::LifecycleState::Resuming
                         {
-                            self.lightbar_animating.store(false, Ordering::SeqCst);
+                            self.set_lightbar_animating(false);
                         }
                         return true;
                     }
@@ -4527,11 +4531,13 @@ impl LiveUccdBackend {
                     self.set_lightbar_animating(lb.is_animating());
                     false
                 };
-                let admitted = if !self.was_hardware_activated()
-                    && matches!(
-                        self.facade.arbiter().ownership(),
-                        ucc_contracts::OwnershipState::Free
-                    ) {
+                let free_admitted = matches!(
+                    self.facade.arbiter().ownership(),
+                    ucc_contracts::OwnershipState::Free
+                ) && !self.facade.arbiter().p0_latch_active()
+                    && (!self.was_hardware_activated()
+                        || (allow_during_resume && self.allows_runtime_resume_reconcile()));
+                let admitted = if free_admitted {
                     true
                 } else {
                     match self.facade.arbiter().execute_sync(
@@ -4550,13 +4556,38 @@ impl LiveUccdBackend {
                         _ => false,
                     }
                 };
-                let aborted = if admitted { apply_lb_mode() } else { false };
-                if aborted {
-                    return applied_profile_now;
+                if admitted {
+                    if apply_lb_mode() {
+                        return applied_profile_now;
+                    }
+                } else {
+                    let hard_abort = compute_hard_abort();
+                    if hard_abort || !lifecycle_allows() {
+                        if hard_abort
+                            || self.facade.state_store().load().observed.lifecycle
+                                != ucc_contracts::LifecycleState::Resuming
+                        {
+                            self.set_lightbar_animating(false);
+                        }
+                        return applied_profile_now;
+                    }
+                    if self
+                        .facade
+                        .arbiter()
+                        .domain_health(ucc_daemon_core::HardwareDomain::HidLighting)
+                        == ucc_daemon_core::HardwareHealth::Poisoned
+                    {
+                        self.set_lightbar_animating(false);
+                    } else {
+                        lb_mode_synced = false;
+                    }
                 }
             }
         }
-        if !defer_temp_transition_side_effects && (force_apply || effective_changed) {
+        if lb_mode_synced
+            && !defer_temp_transition_side_effects
+            && (force_apply || effective_changed)
+        {
             *self.lock_mutex(&self.last_effective_mode) = Some(effective_mode);
         }
 

@@ -602,7 +602,8 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
                         e.resource.0 != "__tx_persisted__"
                             && !matches!(
                                 e.state,
-                                ucc_contracts::WriteState::ConfirmedNotApplied
+                                ucc_contracts::WriteState::NotStarted
+                                    | ucc_contracts::WriteState::ConfirmedNotApplied
                                     | ucc_contracts::WriteState::Compensated
                             )
                     })
@@ -1496,6 +1497,61 @@ mod tests {
             JournalCheckOutcome::Torn(_)
         ));
         let _ = std::fs::remove_file(&p_disp);
+
+        // W6-03: NotStarted entries must be excluded from unresolved resource sets to match
+        // TxJournal::classify_unresolved:
+        // (a) ConfirmedApplied(fan:0) + NotStarted(fan:1) cleared once a later commit covers fan:0.
+        let make_line_res = |tx_id: u64,
+                             op_id: u64,
+                             res: &str,
+                             state: ucc_contracts::WriteState| {
+            let e = ucc_contracts::JournalEntry {
+                op_id: ucc_contracts::OpId(op_id),
+                resource: ucc_contracts::ResourceKey::new(res),
+                expected_resource_rev: 0,
+                baseline_value: ucc_contracts::ResourceValue::U64(0),
+                target_value: ucc_contracts::ResourceValue::U64(50),
+                state,
+            };
+            let ej = serde_json::to_vec(&e).unwrap();
+            let es = std::str::from_utf8(&ej).unwrap();
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&schema_version.to_le_bytes());
+            payload.extend_from_slice(&tx_id.to_le_bytes());
+            payload.extend_from_slice(&b1);
+            payload.extend_from_slice(&ej);
+            let csum = journal_fnv1a_64(&payload);
+            format!(
+                "{{\"schema_version\":{schema_version},\"tx_id\":{tx_id},\"checksum_fnv64\":{csum},\"boot_id\":\"11111111111111111111111111111111\",\"entry\":{es}}}\n"
+            )
+        };
+        let p_not_started_cleared = tmp_dir.join("tx_journal_not_started_cleared.jsonl");
+        let content_ns_cleared = format!(
+            "{}{}{}",
+            make_line_res(10, 1, "fan:0", ucc_contracts::WriteState::ConfirmedApplied),
+            make_line_res(10, 2, "fan:1", ucc_contracts::WriteState::NotStarted),
+            make_line_res(11, 1, "fan:0", ucc_contracts::WriteState::ConfirmedApplied),
+        );
+        std::fs::write(&p_not_started_cleared, content_ns_cleared).unwrap();
+        assert!(matches!(
+            inspect_journal_paths(std::slice::from_ref(&p_not_started_cleared)),
+            JournalCheckOutcome::Clean
+        ));
+        let _ = std::fs::remove_file(&p_not_started_cleared);
+
+        // (b) NotStarted-only tx yields empty res_set -> cannot be silently cleared by later commits.
+        let p_not_started_only = tmp_dir.join("tx_journal_not_started_only.jsonl");
+        let content_ns_only = format!(
+            "{}{}",
+            make_line_res(12, 1, "fan:0", ucc_contracts::WriteState::NotStarted),
+            make_line_res(13, 1, "fan:0", ucc_contracts::WriteState::ConfirmedApplied),
+        );
+        std::fs::write(&p_not_started_only, content_ns_only).unwrap();
+        assert!(matches!(
+            inspect_journal_paths(std::slice::from_ref(&p_not_started_only)),
+            JournalCheckOutcome::Torn(_)
+        ));
+        let _ = std::fs::remove_file(&p_not_started_only);
         let _ = std::fs::remove_dir(&tmp_dir);
 
         let mut tampered = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();

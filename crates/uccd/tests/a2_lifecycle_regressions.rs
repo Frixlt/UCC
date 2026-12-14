@@ -1043,12 +1043,23 @@ fn wmi_system_events_custom_mode_button_resume_charging_and_shutdown_disconnect(
         "MockLightingTransport with lightbar_caps must report lightbar available"
     );
     let lb_mode_key = lb_status["mode"].as_str().expect("lightbar power mode");
+    // Seed a non-null lid_logo so preservation assertions verify real data rather than Null == Null (`W6-04`).
+    assert!(
+        backend.set_lightbar_settings_json(
+            r#"{"lid_logo":{"enabled":true,"brightness":180,"color":[12,34,56]}}"#
+        ),
+        "must configure non-null lid_logo before toggle_lightbar preservation check"
+    );
     let lb_before: serde_json::Value =
         serde_json::from_str(&backend.get_lightbar_settings_json()).expect("lightbar json before");
     let mode_enabled_before = lb_before["power_settings"][lb_mode_key]["enabled"]
         .as_bool()
         .expect("active mode enabled bool");
     let lid_logo_before = lb_before["lid_logo"].clone();
+    assert!(
+        lid_logo_before.is_object(),
+        "lid_logo_before must be a populated JSON object, got {lid_logo_before}"
+    );
     let ops_before_first = lighting.ops().len();
     backend.handle_wmi_system_event(
         "toggle_lightbar",
@@ -2442,5 +2453,126 @@ fn r2_1_resume_preserves_startup_degraded_and_blocks_premature_converged() {
     assert_eq!(
         health_still_ready["startupState"], "ready",
         "cleared startup_degraded must remain ready across subsequent suspend/resume"
+    );
+}
+
+#[test]
+fn w6_reconcile_power_state_hid_lighting_arbiter_resume_and_poison_guards() {
+    use ucc_daemon_core::HardwareDomain;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let sysfs = Arc::new(MockSysfs::new());
+    let ac_online = tmp.path().join("sys/class/power_supply/AC/online");
+    sysfs.set_file(
+        tmp.path().join("sys/class/power_supply/AC/type"),
+        "Mains
+",
+    );
+    sysfs.set_file(
+        &ac_online, "1
+",
+    );
+
+    let lighting = Arc::new(MockLightingTransport::default());
+    lighting.set_lightbar_caps(Some(LightbarCapabilities {
+        zones: 4,
+        max_brightness: 255,
+    }));
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestW6HidLighting".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+        lighting_transport: Arc::clone(&lighting) as Arc<dyn ucc_lighting::LightingTransport>,
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+    backend.facade().mark_running(true);
+    backend.reconcile_power_state(true);
+
+    // Configure managed lightbar profiles for AC and BAT and start an active animation on AC.
+    let anim_cfg = serde_json::json!({
+        "managed": true,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "mode": "Rainbow",
+                "brightness_val": 200,
+                "color_mode": [0, 128, 255]
+            },
+            "bat": {
+                "enabled": true,
+                "mode": "Pulse (stays on)",
+                "brightness_val": 100,
+                "color_mode": [255, 128, 0]
+            }
+        }
+    });
+    assert!(
+        backend.set_lightbar_settings_json(&anim_cfg.to_string()),
+        "valid managed lightbar settings must apply"
+    );
+    assert!(
+        backend.trigger_lightbar_animation(true),
+        "must start lightbar animation before suspend"
+    );
+    assert!(backend.is_lightbar_animating());
+
+    // 1. Healthy HidLighting + resume path (OwnershipState::Free while lifecycle == Resuming):
+    // unplug AC while suspended so post-resume reconcile switches lightbar mode AC -> Bat,
+    // issues HID writes through the resume gate, and syncs `is_lightbar_animating()` to false (`W6-01`/`W5-04`).
+    let epoch = backend.begin_sleep_epoch();
+    backend.on_system_suspend_epoch(epoch);
+    sysfs.set_file(
+        &ac_online, "0
+",
+    );
+    let ops_before_resume = lighting.ops().len();
+    backend.on_system_resume_epoch(epoch);
+    assert!(
+        lighting.ops().len() > ops_before_resume,
+        "post-resume reconcile must apply lightbar power mode through HidLighting gate"
+    );
+    let status_after_resume: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        status_after_resume["mode"].as_str(),
+        Some("bat"),
+        "post-resume reconcile must switch lightbar power mode to bat"
+    );
+    assert!(
+        !backend.is_lightbar_animating(),
+        "reconcile_power_state_checked must sync is_lightbar_animating() to false after mode switch"
+    );
+
+    // 2. Poisoned HidLighting domain must skip lightbar HID writes and clear `is_lightbar_animating()` (`W5-03`/`W6-02`).
+    assert!(backend.trigger_lightbar_animation(true));
+    assert!(backend.is_lightbar_animating());
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(HardwareDomain::HidLighting);
+    sysfs.set_file(
+        &ac_online, "1
+",
+    );
+    let ops_before_poisoned = lighting.ops().len();
+    backend.reconcile_power_state(true);
+    assert_eq!(
+        lighting.ops().len(),
+        ops_before_poisoned,
+        "poisoned HidLighting domain must not issue HID lightbar writes during reconcile"
+    );
+    assert!(
+        !backend.is_lightbar_animating(),
+        "poisoned HidLighting domain must clear is_lightbar_animating()"
     );
 }

@@ -783,16 +783,31 @@ fn lighting_power_lid_ec_poisoned_transport_errors_and_rollback_paths() {
     assert!(backend.on_lid_state_changed(false));
     hook_lighting.set_fail_lightbar_after(None);
 
-    // Persist failure + rollback hardware failure (initial configure succeeds, rollback fails).
+    // Persist failure + rollback hardware failure (initial configure succeeds, rollback fails) (`W5-02`/`W6-05`).
+    let prev_lb_cfg = backend.get_lightbar_settings_json();
     poison_settings_path(tmp.path());
     hook_lighting.set_fail_lightbar_after(Some(2));
     let lb_update = json!({
-        "enabled": true,
-        "mode": "static",
-        "brightness": 150,
-        "color": [10, 20, 30]
+        "managed": true,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "mode": "Rainbow",
+                "brightness_val": 150,
+                "color_mode": [10, 20, 30]
+            }
+        }
     });
     assert!(!backend.set_lightbar_settings_json(&lb_update.to_string()));
+    assert_eq!(
+        backend.get_lightbar_settings_json(),
+        prev_lb_cfg,
+        "persistence failure must restore previous lightbar settings"
+    );
+    assert!(
+        !backend.is_lightbar_animating(),
+        "failed lightbar rollback must clear lightbar_animating"
+    );
     hook_lighting.set_fail_lightbar_after(None);
     restore_settings_path(tmp.path());
 
@@ -829,14 +844,25 @@ fn lighting_power_lid_ec_poisoned_transport_errors_and_rollback_paths() {
         None,
     );
     backend_p.activate_hardware();
+    let prev_lb_passive = backend_p.get_lightbar_settings_json();
     poison_settings_path(tmp_passive.path());
     let lb_passive = json!({
-        "enabled": true,
-        "mode": "static",
-        "brightness": 120,
-        "color": [1, 2, 3]
+        "managed": true,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "mode": "Pulse (stays on)",
+                "brightness_val": 120,
+                "color_mode": [1, 2, 3]
+            }
+        }
     });
     assert!(!backend_p.set_lightbar_settings_json(&lb_passive.to_string()));
+    assert_eq!(
+        backend_p.get_lightbar_settings_json(),
+        prev_lb_passive,
+        "passive persistence failure must restore previous lightbar settings"
+    );
     restore_settings_path(tmp_passive.path());
 }
 

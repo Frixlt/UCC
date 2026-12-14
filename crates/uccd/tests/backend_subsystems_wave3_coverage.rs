@@ -750,19 +750,34 @@ fn lighting_power_lightbar_settings_shutdown_empty_merge_and_persistence_rollbac
     // Empty JSON object has neither front nor lid_logo fields -> rejected.
     assert!(!backend.set_lightbar_settings_json("{}"));
 
-    // Persistence failure with rollback hardware write failing.
+    // Persistence failure with rollback hardware write failing (`W5-02`/`W6-05`).
+    let prev_cfg = backend.get_lightbar_settings_json();
     poison_settings_path(tmp.path());
     fault_lighting.reset_lightbar_counter();
     // Initial configure succeeds on writes 1..=2, rollback fails on subsequent writes.
     fault_lighting.fail_lightbar_on_call(3);
     fault_lighting.fail_lightbar_on_call(4);
     let valid_cfg = json!({
-        "enabled": true,
-        "mode": "static",
-        "brightness": 150,
-        "color": [10, 20, 30]
+        "managed": true,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "mode": "Rainbow",
+                "brightness_val": 150,
+                "color_mode": [10, 20, 30]
+            }
+        }
     });
     assert!(!backend.set_lightbar_settings_json(&valid_cfg.to_string()));
+    assert_eq!(
+        backend.get_lightbar_settings_json(),
+        prev_cfg,
+        "persistence failure must restore previous lightbar settings"
+    );
+    assert!(
+        !backend.is_lightbar_animating(),
+        "failed lightbar rollback must clear lightbar_animating"
+    );
     restore_settings_path(tmp.path());
     fault_lighting.reset_lightbar_counter();
 
@@ -778,8 +793,14 @@ fn lighting_power_lightbar_settings_shutdown_empty_merge_and_persistence_rollbac
     let lighting2 = build_lighting();
     let backend2 = build_backend_with(tmp2.path(), platform2, sysfs, lighting2);
     backend2.activate_hardware();
+    let prev_cfg2 = backend2.get_lightbar_settings_json();
     poison_settings_path(tmp2.path());
     assert!(!backend2.set_lightbar_settings_json(&valid_cfg.to_string()));
+    assert_eq!(
+        backend2.get_lightbar_settings_json(),
+        prev_cfg2,
+        "passive persistence failure must restore previous lightbar settings"
+    );
     restore_settings_path(tmp2.path());
 }
 
