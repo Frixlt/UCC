@@ -514,6 +514,61 @@ pub fn export(dir: &Path) -> Result<()> {
             save(&s, &dir.join("dropdown.png"))?;
             s.click(1005., 187.);
         }
+        if name == "fan" {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let fired = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            let fired_ref = fired.clone();
+            s.ui.on_action(move |cmd| fired_ref.borrow_mut().push(cmd.into()));
+            // Left-click on the curve segment near 62.5 °C / 38% (between 60° and 65° knots).
+            s.click(762., 499.);
+            if let Some(cmd) = fired
+                .borrow()
+                .iter()
+                .rfind(|c| c.starts_with("curve-add-prompt:"))
+                .cloned()
+            {
+                let _ = s.vm.command(&cmd);
+                s.view.update(&s.ui, &s.vm)?;
+                s.draw();
+                s.draw();
+                save(&s, &dir.join("fan-add-prompt.png"))?;
+                let _ = s.vm.command("curve-prompt-cancel");
+                s.view.update(&s.ui, &s.vm)?;
+            }
+            fired.borrow_mut().clear();
+            // Right-click on the 65 °C knot (788.5, 487.0).
+            let pos = slint::LogicalPosition::new(788.5, 487.);
+            for ev in [
+                WindowEvent::PointerMoved { position: pos },
+                WindowEvent::PointerPressed {
+                    position: pos,
+                    button: PointerEventButton::Right,
+                },
+                WindowEvent::PointerReleased {
+                    position: pos,
+                    button: PointerEventButton::Right,
+                },
+            ] {
+                s.ui.window().dispatch_event(ev);
+            }
+            s.draw();
+            if let Some(cmd) = fired
+                .borrow()
+                .iter()
+                .rfind(|c| c.starts_with("curve-del-prompt:"))
+                .cloned()
+            {
+                let _ = s.vm.command(&cmd);
+                s.view.update(&s.ui, &s.vm)?;
+                s.draw();
+                s.draw();
+                save(&s, &dir.join("fan-del-prompt.png"))?;
+                let _ = s.vm.command("curve-prompt-cancel");
+                s.view.update(&s.ui, &s.vm)?;
+                s.draw();
+            }
+            s.ui.on_action(|_| {});
+        }
         if matches!(
             name,
             "monitor" | "threads" | "unified" | "pump" | "overview" | "d3cold" | "fan" | "narrow"

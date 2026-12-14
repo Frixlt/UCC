@@ -521,6 +521,7 @@ export struct Labels {
 
 export global Style {
     pure callback curve-hit([CurveKnot], bool, float, float, float, float) -> int;
+    pure callback curve-line-hit([CurveKnot], bool, bool, float, float, float, float) -> bool;
     pure callback curve-readout([CurveKnot], bool, bool, float) -> string;
     pure callback sample-at([ChartSample], int) -> ChartSample;
     pure callback clock-at(int) -> string;

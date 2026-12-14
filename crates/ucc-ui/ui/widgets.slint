@@ -494,7 +494,7 @@ export component PickerLayer inherits FocusScope {
                         : transparent;
                     HorizontalLayout {
                         padding-left: 8px;
-                        padding-right: 8px;
+                        padding-right: 6px;
                         spacing: 6px;
                         Text {
                             text: opt.title;
@@ -507,10 +507,13 @@ export component PickerLayer inherits FocusScope {
                             horizontal-stretch: 1;
                             overflow: elide;
                         }
-                        if opt.active: Icon {
-                            d: Icons.check;
-                            size: 13px;
-                            tint: Style.p.accent;
+                        if opt.active: VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                d: Icons.check;
+                                size: 13px;
+                                tint: Style.p.accent;
+                            }
                         }
                     }
                     opt-area := TouchArea {
@@ -521,6 +524,118 @@ export component PickerLayer inherits FocusScope {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+export component CurvePromptLayer inherits FocusScope {
+    in property <int> kind: 0;
+    in property <length> anchor-x: 0px;
+    in property <length> anchor-y: 0px;
+    in property <string> title;
+    in property <string> ok-label;
+    in property <string> cancel-label;
+    callback confirmed();
+    callback cancelled();
+
+    private property <length> bubble-w: clamp(max(content.preferred-width, 200px), 200px, min(300px, root.width - 16px));
+    private property <length> bubble-h: content.preferred-height;
+    private property <length> tail-h: 9px;
+    private property <length> gap: 11px;
+    private property <bool> below: root.anchor-y - self.bubble-h - self.tail-h - self.gap < 12px;
+    private property <length> bubble-x: clamp(root.anchor-x - 28px, 8px, root.width - self.bubble-w - 8px);
+    private property <length> bubble-y: self.below
+        ? clamp(root.anchor-y + self.tail-h + self.gap, 8px, root.height - self.bubble-h - 8px)
+        : clamp(root.anchor-y - self.bubble-h - self.tail-h - self.gap, 8px, root.height - self.bubble-h - self.tail-h - 8px);
+    private property <length> tip-offset: clamp(root.anchor-x - self.bubble-x, 16px, self.bubble-w - 20px);
+    private property <color> accent-color: root.kind == 2 ? Style.p.bad : Style.p.accent;
+
+    init => { self.focus(); }
+    key-pressed(event) => {
+        if event.text == Key.Escape || event.text == Key.Tab {
+            root.cancelled();
+            return accept;
+        }
+        if event.text == Key.Return {
+            root.confirmed();
+            return accept;
+        }
+        reject
+    }
+
+    TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.cancelled();
+            }
+        }
+        scroll-event(e) => {
+            root.cancelled();
+            return accept;
+        }
+    }
+
+    bubble := Rectangle {
+        x: root.bubble-x;
+        y: root.bubble-y;
+        width: root.bubble-w;
+        height: root.bubble-h;
+        border-radius: 10px;
+        background: Style.p.solid.with-alpha(1.0);
+        border-width: 1px;
+        border-color: root.accent-color;
+
+        TouchArea {}
+
+        content := VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+            Text {
+                text: root.title;
+                font-size: 12px;
+                font-weight: 600;
+                color: Style.p.ink;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                ActionButton { text: root.cancel-label; compact: true; clicked => { root.cancelled(); } }
+                ActionButton { text: root.ok-label; compact: true; primary: root.kind == 1; danger: root.kind == 2; clicked => { root.confirmed(); } }
+            }
+        }
+
+        Rectangle {
+            x: root.tip-offset - 5px;
+            y: root.below ? -root.tail-h : parent.height - 1px;
+            width: 16px;
+            height: 10px;
+            background: transparent;
+
+            Path {
+                width: 100%;
+                height: 100%;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 16;
+                viewbox-height: 10;
+                fill: Style.p.solid.with-alpha(1.0);
+                stroke: transparent;
+                commands: root.below ? "M0 10 L5 1 L15 10 Z" : "M0 0 L5 9 L15 0 Z";
+            }
+            Path {
+                width: 100%;
+                height: 100%;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 16;
+                viewbox-height: 10;
+                fill: transparent;
+                stroke: root.accent-color;
+                stroke-width: 1.2px;
+                stroke-line-join: round;
+                commands: root.below ? "M0 9.5 L5 0.8 L15 9.5" : "M0 0.5 L5 9.2 L15 0.5";
             }
         }
     }

@@ -34,7 +34,7 @@ import {
     Style,
     ThreadTileData,
 } from "theme.slint";
-import { ActionButton, SegmentedControl, Picker, PickerLayer } from "widgets.slint";
+import { ActionButton, CurvePromptLayer, SegmentedControl, Picker, PickerLayer } from "widgets.slint";
 import { MonitorView, OverviewSummaryView } from "pages/overview.slint";
 import { ProfilesPage } from "pages/profiles.slint";
 import { CoolingPage } from "pages/cooling.slint";
@@ -433,6 +433,16 @@ export component Shell inherits Window {
     in property <string> curve-actual-label;
     in property <string> curve-target-label;
     in property <[CurveKnot]> knots;
+    in property <int> curve-pending-kind: 0;
+    in property <float> curve-pending-x: 0;
+    in property <float> curve-pending-y: 0;
+    in property <int> curve-pending-idx: -1;
+    in property <int> curve-prompt-kind: 0;
+    in property <float> curve-prompt-x: 0;
+    in property <float> curve-prompt-y: 0;
+    in property <string> curve-prompt-title;
+    in property <string> curve-prompt-ok;
+    in property <string> curve-prompt-cancel;
     in property <string> selected-point-label;
     in property <bool> can-curve-undo;
     in property <bool> can-curve-redo;
@@ -1276,6 +1286,10 @@ export component Shell inherits Window {
                             actual-label: root.curve-actual-label;
                             target-label: root.curve-target-label;
                             knots: root.knots;
+                            curve-pending-kind: root.curve-pending-kind;
+                            curve-pending-x: root.curve-pending-x;
+                            curve-pending-y: root.curve-pending-y;
+                            curve-pending-idx: root.curve-pending-idx;
                             selected-point-label: root.selected-point-label;
                             can-undo: root.can-curve-undo;
                             can-redo: root.can-curve-redo;
@@ -1512,6 +1526,20 @@ export component Shell inherits Window {
                 }
             }
         }
+    }
+
+    if root.curve-prompt-kind != 0: CurvePromptLayer {
+        z: 320;
+        width: root.width;
+        height: root.height;
+        kind: root.curve-prompt-kind;
+        anchor-x: root.curve-prompt-x * 1px;
+        anchor-y: root.curve-prompt-y * 1px;
+        title: root.curve-prompt-title;
+        ok-label: root.curve-prompt-ok;
+        cancel-label: root.curve-prompt-cancel;
+        confirmed => { root.action("curve-prompt-confirm"); }
+        cancelled => { root.action("curve-prompt-cancel"); }
     }
 
     if Picker.open: PickerLayer {

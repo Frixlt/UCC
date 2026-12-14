@@ -316,6 +316,82 @@ fn curve_hit(
     }
 }
 
+fn point_segment_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq <= f32::EPSILON {
+        0.0
+    } else {
+        (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+    };
+    let cx = ax + t * dx;
+    let cy = ay + t * dy;
+    (px - cx).hypot(py - cy)
+}
+
+pub(crate) fn curve_line_hit(
+    knots: ModelRc<CurveKnot>,
+    pump: bool,
+    water: bool,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> bool {
+    let count = knots.row_count();
+    if count == 0 || width <= 0.0 || height <= 0.0 {
+        return false;
+    }
+    if curve_hit(knots.clone(), pump, x, y, width, height) != 0 {
+        return false;
+    }
+    let temp = (20.0 + 80.0 * x.clamp(0.0, 1.0)).round() as i32;
+    if knots
+        .iter()
+        .any(|k| k.x > 0.0 && (20.0 + 80.0 * k.x).round() as i32 == temp)
+    {
+        return false;
+    }
+    let px = x * width;
+    let py = y * height;
+    let mut best = f32::INFINITY;
+    if pump {
+        let mut cur_x = 0.0f32;
+        let mut cur_y = (138.0 / 140.0) * height;
+        for k in knots.iter() {
+            let kx = k.x * width;
+            let ky = k.y * height;
+            best = best.min(point_segment_dist(px, py, cur_x, cur_y, kx, cur_y));
+            if (ky - cur_y).abs() > 0.1 {
+                best = best.min(point_segment_dist(px, py, kx, cur_y, kx, ky));
+            }
+            cur_x = kx;
+            cur_y = ky;
+        }
+        best = best.min(point_segment_dist(px, py, cur_x, cur_y, width, cur_y));
+    } else {
+        for i in 0..count.saturating_sub(1) {
+            let Some(k0) = knots.row_data(i) else {
+                continue;
+            };
+            let Some(k1) = knots.row_data(i + 1) else {
+                continue;
+            };
+            let (x0, y0) = (k0.x * width, k0.y * height);
+            let (x1, y1) = (k1.x * width, k1.y * height);
+            if !water && (k0.y - 138.0 / 140.0).abs() < 0.002 && k1.y < 137.0 / 140.0 {
+                best = best
+                    .min(point_segment_dist(px, py, x0, y0, x1, y0))
+                    .min(point_segment_dist(px, py, x1, y0, x1, y1));
+            } else {
+                best = best.min(point_segment_dist(px, py, x0, y0, x1, y1));
+            }
+        }
+    }
+    best <= 12.0
+}
+
 fn curve_readout(knots: ModelRc<CurveKnot>, pump: bool, water: bool, x: f32) -> SharedString {
     let temp = (20. + 80. * x).round() as i32;
     let mut last = (20, 0.);
@@ -719,6 +795,7 @@ impl View {
         let style = ui.global::<Style>();
         if self.english.is_none() {
             style.on_curve_hit(curve_hit);
+            style.on_curve_line_hit(curve_line_hit);
             style.on_curve_readout(curve_readout);
             style.on_sample_at(sample_at);
             style.on_clock_at(|ms| fmt_hms(i64::from(ms)).into());
@@ -815,6 +892,59 @@ impl View {
         ui.set_can_undo_removal(
             v.undo_removal.is_some() && matches!(v.message, Some(Done | Failed | Busy)),
         );
+        if v.online && matches!(v.route, Route(2, 0 | 2)) {
+            if let Some(prompt) = v.curve_prompt {
+                let levels = [t(Off), "7 V", "8 V", "11 V"];
+                let val_str = |speed: u8| {
+                    if v.channel == 3 {
+                        (*levels.get(speed as usize).unwrap_or(&"—")).to_string()
+                    } else {
+                        format!("{speed}%")
+                    }
+                };
+                ui.set_curve_prompt_x(prompt.anchor_x);
+                ui.set_curve_prompt_y(prompt.anchor_y);
+                match prompt.op {
+                    CurvePointOp::Add { temp, speed } => {
+                        let denom = if v.channel == 3 { 3.0 } else { 100.0 };
+                        let val = val_str(speed);
+                        ui.set_curve_prompt_kind(1);
+                        ui.set_curve_pending_kind(1);
+                        ui.set_curve_prompt_title(
+                            format!("{} · {temp} °C · {val}", t(AddPointTitle)).into(),
+                        );
+                        ui.set_curve_prompt_ok(t(AddWord).into());
+                        ui.set_curve_prompt_cancel(t(CancelRemoval).into());
+                        ui.set_curve_pending_x(((temp as f32 - 20.0) / 80.0).clamp(0.0, 1.0));
+                        ui.set_curve_pending_y(
+                            (138.0 - 134.0 * (f32::from(speed) / denom)).clamp(2.0, 138.0) / 140.0,
+                        );
+                        ui.set_curve_pending_idx(-1);
+                    }
+                    CurvePointOp::Delete { index, temp, speed } => {
+                        let val = val_str(speed);
+                        ui.set_curve_prompt_kind(2);
+                        ui.set_curve_pending_kind(2);
+                        ui.set_curve_prompt_title(
+                            format!("{} · {temp} °C · {val}", t(DeletePointTitle)).into(),
+                        );
+                        ui.set_curve_prompt_ok(t(Delete).into());
+                        ui.set_curve_prompt_cancel(t(CancelRemoval).into());
+                        ui.set_curve_pending_x(0.0);
+                        ui.set_curve_pending_y(0.0);
+                        ui.set_curve_pending_idx(index as i32);
+                    }
+                }
+            } else {
+                ui.set_curve_prompt_kind(0);
+                ui.set_curve_pending_kind(0);
+                ui.set_curve_pending_idx(-1);
+            }
+        } else {
+            ui.set_curve_prompt_kind(0);
+            ui.set_curve_pending_kind(0);
+            ui.set_curve_pending_idx(-1);
+        }
         ui.set_toast_text(
             match v.message {
                 Some(Failed) => format!("{} · {}", t(Failed), v.failure),

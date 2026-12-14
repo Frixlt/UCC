@@ -375,6 +375,10 @@ export component CurveEditorCard inherits Card {
     in property <string> hint-text;
     in property <[Choice]> pump-choices;
     in property <[CurveKnot]> knots;
+    in property <int> pending-kind: 0;
+    in property <float> pending-x: 0;
+    in property <float> pending-y: 0;
+    in property <int> pending-idx: -1;
     in property <int> sensor-temp: -1;
     in property <bool> ctrl-held: false;
     callback plot(int, bool, float, float);
@@ -571,15 +575,34 @@ export component CurveEditorCard inherits Card {
                 }
 
                 // Interactive circular handles
-                for k in root.knots: Rectangle {
+                for k[i] in root.knots: Rectangle {
+                    property <bool> doomed: root.pending-kind == 2 && i == root.pending-idx;
                     x: clamp(k.x * parent.width - self.width / 2, 0px, parent.width - self.width);
                     y: clamp(k.y * parent.height - self.height / 2, 0px, parent.height - self.height);
-                    width: k.selected ? 15px : 11px;
+                    width: self.doomed || k.selected ? 15px : 11px;
                     height: self.width;
                     border-radius: self.width / 2;
-                    background: k.selected ? Style.p.accent : Style.p.solid;
+                    background: self.doomed ? Style.p.bad : k.selected ? Style.p.accent : Style.p.solid;
                     border-width: 2px;
-                    border-color: k.selected ? Style.p.warn : Style.p.accent;
+                    border-color: self.doomed ? Style.p.ink : k.selected ? Style.p.warn : Style.p.accent;
+                }
+                if root.pending-kind == 1: Rectangle {
+                    x: clamp(root.pending-x * parent.width - self.width / 2, 0px, parent.width - self.width);
+                    y: clamp(root.pending-y * parent.height - self.height / 2, 0px, parent.height - self.height);
+                    width: 23px;
+                    height: 23px;
+                    border-radius: 11.5px;
+                    background: Style.p.accent.with-alpha(0.26);
+                    Rectangle {
+                        x: 4px;
+                        y: 4px;
+                        width: 15px;
+                        height: 15px;
+                        border-radius: 7.5px;
+                        background: Style.p.accent;
+                        border-width: 2px;
+                        border-color: Style.p.ink;
+                    }
                 }
 
                 if root.sensor-temp >= 20 && root.sensor-temp <= 100: Rectangle {
@@ -612,13 +635,13 @@ export component CurveEditorCard inherits Card {
                     border-width: 2px; border-color: Style.p.warn;
                     background: Style.p.solid;
                 }
-                if drag.has-hover: Rectangle {
+                if drag.has-hover && root.pending-kind == 0: Rectangle {
                     x: min(parent.width - 1px, drag.frac * parent.width);
                     width: 1px;
                     height: 100%;
                     background: Style.p.strong;
                 }
-                if drag.has-hover: ChartTip {
+                if drag.has-hover && root.pending-kind == 0: ChartTip {
                     bounds: root.bounds;
                     origin: plot-box.absolute-position;
                     anchor-x: drag.mouse-x;
@@ -639,9 +662,12 @@ export component CurveEditorCard inherits Card {
                     property <float> frac: clamp(self.mouse-x / max(1px, self.width), 0, 1);
                     property <int> hit: Style.curve-hit(root.knots, root.pump-mode, self.frac,
                         self.mouse-y / max(1px,self.height), self.width / 1px, self.height / 1px);
+                    property <bool> line-hit: !root.readonly && self.hit == 0
+                        && Style.curve-line-hit(root.knots, root.pump-mode, root.water-channel,
+                            self.frac, self.mouse-y / max(1px, self.height), self.width / 1px, self.height / 1px);
                     property <int> grabbed: 0;
                     property <int> target: root.readonly ? 0 : self.pressed ? self.grabbed : self.hit;
-                    mouse-cursor: self.target > 0 ? ns-resize : self.target < 0 ? ew-resize : crosshair;
+                    mouse-cursor: self.target > 0 ? ns-resize : self.target < 0 ? ew-resize : (!self.pressed && self.line-hit) ? pointer : crosshair;
                     pointer-event(e) => {
                         if e.kind == PointerEventKind.down && e.button == PointerEventButton.left && !root.readonly {
                             key-scope.focus();
@@ -652,6 +678,18 @@ export component CurveEditorCard inherits Card {
                                 root.plot(abs(self.grabbed) - 1, self.grabbed < 0,
                                     root.knots[abs(self.grabbed) - 1].x,
                                     (138 - 140 * root.knots[abs(self.grabbed) - 1].y) / 134);
+                            } else if self.line-hit {
+                                root.action("curve-add-prompt:" + self.frac + ":"
+                                    + (plot-box.absolute-position.x / 1px) + ":"
+                                    + (plot-box.absolute-position.y / 1px) + ":"
+                                    + (plot-box.width / 1px) + ":"
+                                    + (plot-box.height / 1px));
+                            }
+                        } else if e.kind == PointerEventKind.down && e.button == PointerEventButton.right && !root.readonly {
+                            if self.hit > 0 {
+                                root.action("curve-del-prompt:" + (self.hit - 1) + ":"
+                                    + ((plot-box.absolute-position.x + root.knots[self.hit - 1].x * plot-box.width) / 1px) + ":"
+                                    + ((plot-box.absolute-position.y + root.knots[self.hit - 1].y * plot-box.height) / 1px));
                             }
                         } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
                             if self.grabbed != 0 { root.action("curve-end"); }

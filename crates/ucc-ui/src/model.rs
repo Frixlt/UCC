@@ -228,6 +228,19 @@ pub fn profile_brightness(p: &UccProfile) -> Option<u8> {
         .and_then(|i| i.try_into().ok())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CurvePointOp {
+    Add { temp: i32, speed: u8 },
+    Delete { index: usize, temp: i32, speed: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurvePointPrompt {
+    pub op: CurvePointOp,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+}
+
 pub struct Vm {
     pub pref: Preferences,
     pub route: Route,
@@ -276,6 +289,7 @@ pub struct Vm {
     pub curve_drag: Option<FanProfile>,
     pub curve_undo: Vec<FanProfile>,
     pub curve_redo: Vec<FanProfile>,
+    pub curve_prompt: Option<CurvePointPrompt>,
     pub ctrl_held: bool,
     pub changes_open: bool,
     pub new_profile_open: bool,
@@ -341,6 +355,7 @@ impl Vm {
             curve_drag: None,
             curve_undo: Vec::new(),
             curve_redo: Vec::new(),
+            curve_prompt: None,
             ctrl_held: false,
             changes_open: false,
             new_profile_open: false,
@@ -481,6 +496,7 @@ impl Vm {
         self.highlight = false;
         self.confirmation = None;
         self.confirm_removal = None;
+        self.curve_prompt = None;
         if r == Route(8, 0) {
             self.has_unread = false;
         }
@@ -610,6 +626,9 @@ impl Vm {
         let mut chart_changed = false;
         self.pending = false;
         self.online = u.connected;
+        if !self.online {
+            self.curve_prompt = None;
+        }
         self.power = match u
             .data
             .get("GetPowerPolicyJSON")
@@ -728,6 +747,7 @@ impl Vm {
                                         && rows.iter().all(|row| row["id"] != f.id)
                                 }) {
                                     self.draft.fans = None;
+                                    self.curve_prompt = None;
                                 }
                             }
                         }
@@ -755,6 +775,7 @@ impl Vm {
                             self.draft.original_fans = self.draft.fans.clone();
                             self.selected = 0;
                             self.curve_drag = None;
+                            self.curve_prompt = None;
                             self.curve_undo.clear();
                             self.curve_redo.clear();
                         }
@@ -851,6 +872,7 @@ impl Vm {
                     self.draft.fans = Some(f);
                     self.selected = 0;
                     self.curve_drag = None;
+                    self.curve_prompt = None;
                     self.curve_undo.clear();
                     self.curve_redo.clear();
                 }
@@ -969,6 +991,7 @@ impl Vm {
         if !self.online || self.route.0 != 2 || !x.is_finite() || !y.is_finite() {
             return;
         }
+        self.curve_prompt = None;
         let Some((_, old)) = self.points().get(idx).copied() else {
             return;
         };
@@ -1028,6 +1051,7 @@ impl Vm {
         if !self.online || self.route.0 != 2 || dir == 0 {
             return;
         }
+        self.curve_prompt = None;
         let step5 = ctrl || self.ctrl_held;
         let points = self.points();
         if points.is_empty() {
@@ -1099,26 +1123,249 @@ impl Vm {
 
     pub fn undo_curve(&mut self) -> bool {
         self.curve_drag = None;
+        self.curve_prompt = None;
         let Some(prev) = self.curve_undo.pop() else {
             return false;
         };
         if let Some(cur) = self.draft.fans.replace(prev) {
             self.curve_redo.push(cur);
         }
+        let len = self.points().len();
+        self.selected = if len > 0 {
+            self.selected.min(len - 1)
+        } else {
+            0
+        };
         self.draft.mark(2);
         true
     }
 
     pub fn redo_curve(&mut self) -> bool {
         self.curve_drag = None;
+        self.curve_prompt = None;
         let Some(next_f) = self.curve_redo.pop() else {
             return false;
         };
         if let Some(cur) = self.draft.fans.replace(next_f) {
             self.curve_undo.push(cur);
         }
+        let len = self.points().len();
+        self.selected = if len > 0 {
+            self.selected.min(len - 1)
+        } else {
+            0
+        };
         self.draft.mark(2);
         true
+    }
+
+    pub fn prompt_add_curve_point(
+        &mut self,
+        frac_x: f32,
+        plot_x: f32,
+        plot_y: f32,
+        plot_w: f32,
+        plot_h: f32,
+    ) -> bool {
+        if !self.online
+            || !matches!(self.route, Route(2, 0 | 2))
+            || self.draft.fans.is_none()
+            || !frac_x.is_finite()
+            || !plot_x.is_finite()
+            || !plot_y.is_finite()
+            || !plot_w.is_finite()
+            || !plot_h.is_finite()
+            || plot_w <= 0.0
+            || plot_h <= 0.0
+        {
+            return false;
+        }
+        let temp = (20.0 + 80.0 * frac_x.clamp(0.0, 1.0)).round() as i32;
+        let points = self.points();
+        if points.is_empty() || points.iter().any(|(t, _)| *t == temp) {
+            return false;
+        }
+        let speed = if self.channel == 3 {
+            let left = points
+                .iter()
+                .rev()
+                .find(|(t, _)| *t < temp)
+                .map_or(0, |(_, s)| *s);
+            let right = points
+                .iter()
+                .find(|(t, _)| *t > temp)
+                .map_or(3, |(_, s)| *s);
+            left.min(right).min(3)
+        } else {
+            let left = points.iter().rev().find(|(t, _)| *t < temp).copied();
+            let right = points.iter().find(|(t, _)| *t > temp).copied();
+            let raw = match (left, right) {
+                (Some((lt, ls)), Some((rt, rs))) => {
+                    if self.channel < 2 && ls == 0 && rs > 0 {
+                        0
+                    } else {
+                        ls + ((f32::from(rs - ls) * (temp - lt) as f32) / (rt - lt) as f32).round()
+                            as u8
+                    }
+                }
+                (Some((_, ls)), None) => ls,
+                (None, Some((_, rs))) => rs,
+                (None, None) => 0,
+            };
+            let water = self.channel == 2;
+            let mut s = fan_floor(temp, raw, water);
+            if let Some((_, ls)) = left {
+                s = s.max(ls);
+            }
+            if let Some((_, rs)) = right {
+                if s > rs {
+                    s = fan_floor(temp, rs, water);
+                }
+            }
+            s
+        };
+        let denom = if self.channel == 3 { 3.0 } else { 100.0 };
+        let kx = ((temp as f32 - 20.0) / 80.0).clamp(0.0, 1.0);
+        let ky = (138.0 - 134.0 * (f32::from(speed) / denom)).clamp(2.0, 138.0) / 140.0;
+        self.curve_prompt = Some(CurvePointPrompt {
+            op: CurvePointOp::Add { temp, speed },
+            anchor_x: plot_x + kx * plot_w,
+            anchor_y: plot_y + ky * plot_h,
+        });
+        true
+    }
+
+    pub fn prompt_delete_curve_point(
+        &mut self,
+        index: usize,
+        anchor_x: f32,
+        anchor_y: f32,
+    ) -> bool {
+        if !self.online
+            || !matches!(self.route, Route(2, 0 | 2))
+            || self.draft.fans.is_none()
+            || !anchor_x.is_finite()
+            || !anchor_y.is_finite()
+        {
+            return false;
+        }
+        let points = self.points();
+        let min_len = if self.channel == 3 { 1 } else { 2 };
+        if points.len() <= min_len {
+            return false;
+        }
+        let Some(&(temp, speed)) = points.get(index) else {
+            return false;
+        };
+        self.selected = index;
+        self.curve_prompt = Some(CurvePointPrompt {
+            op: CurvePointOp::Delete { index, temp, speed },
+            anchor_x,
+            anchor_y,
+        });
+        true
+    }
+
+    pub fn confirm_curve_point(&mut self) -> bool {
+        let Some(prompt) = self.curve_prompt.take() else {
+            return false;
+        };
+        let Some(mut f) = self.draft.fans.clone() else {
+            return false;
+        };
+        self.curve_drag = None;
+        match prompt.op {
+            CurvePointOp::Add { temp, speed } => {
+                if self.channel == 3 {
+                    if f.table_pump.iter().any(|p| p.temp == temp) {
+                        return false;
+                    }
+                    let pos = f.table_pump.partition_point(|p| p.temp < temp);
+                    let s = speed.min(3);
+                    f.table_pump.insert(pos, ucc_core::PumpPoint::new(temp, s));
+                    for (i, p) in f.table_pump.iter_mut().enumerate() {
+                        p.speed = if i < pos {
+                            p.speed.min(s)
+                        } else if i > pos {
+                            p.speed.max(s)
+                        } else {
+                            s
+                        };
+                    }
+                    if ucc_core::PumpPoint::validate_slice(&f.table_pump).is_err() {
+                        return false;
+                    }
+                    self.selected = pos;
+                    self.commit_curve(f);
+                    true
+                } else {
+                    let water = self.channel == 2;
+                    let table = match self.channel {
+                        0 => &mut f.table_cpu,
+                        1 => &mut f.table_gpu,
+                        _ => &mut f.table_water_cooler_fan,
+                    };
+                    if table.iter().any(|p| p.temp == temp) {
+                        return false;
+                    }
+                    let pos = table.partition_point(|p| p.temp < temp);
+                    let s = fan_floor(temp, speed, water);
+                    table.insert(pos, ucc_core::FanPoint::new(temp, s));
+                    for (i, p) in table.iter_mut().enumerate() {
+                        let target = match i.cmp(&pos) {
+                            std::cmp::Ordering::Less => p.speed.min(s),
+                            std::cmp::Ordering::Equal => s,
+                            std::cmp::Ordering::Greater => p.speed.max(s),
+                        };
+                        if p.speed != target {
+                            p.speed = fan_floor(p.temp, target, water);
+                        }
+                    }
+                    if ucc_core::FanCurve::validate_slice(table).is_err() {
+                        return false;
+                    }
+                    self.selected = pos;
+                    self.commit_curve(f);
+                    true
+                }
+            }
+            CurvePointOp::Delete { index, temp, .. } => {
+                if self.channel == 3 {
+                    if f.table_pump.len() <= 1
+                        || f.table_pump.get(index).is_none_or(|p| p.temp != temp)
+                    {
+                        return false;
+                    }
+                    f.table_pump.remove(index);
+                    if ucc_core::PumpPoint::validate_slice(&f.table_pump).is_err() {
+                        return false;
+                    }
+                    self.selected = self.selected.min(f.table_pump.len() - 1);
+                    self.commit_curve(f);
+                    true
+                } else {
+                    let table = match self.channel {
+                        0 => &mut f.table_cpu,
+                        1 => &mut f.table_gpu,
+                        _ => &mut f.table_water_cooler_fan,
+                    };
+                    if table.len() <= 2 || table.get(index).is_none_or(|p| p.temp != temp) {
+                        return false;
+                    }
+                    table.remove(index);
+                    if ucc_core::FanCurve::validate_slice(table).is_err() {
+                        return false;
+                    }
+                    self.selected = self.selected.min(table.len() - 1);
+                    self.commit_curve(f);
+                    true
+                }
+            }
+        }
+    }
+
+    pub fn cancel_curve_point(&mut self) -> bool {
+        self.curve_prompt.take().is_some()
     }
 
     pub fn set_point(&mut self, idx: usize, speed: u8) {

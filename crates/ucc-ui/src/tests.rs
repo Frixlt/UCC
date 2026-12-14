@@ -3,7 +3,7 @@
 use crate::{
     ipc::{self, Call, Client, Reply, Route, Update, Work},
     keyboard,
-    model::{fan_floor, groups, lookup_group, Feature, Vm, PUMPS},
+    model::{fan_floor, groups, lookup_group, CurvePointOp, Feature, Vm, PUMPS},
     render::{sample, Mock},
     settings::{PowerSource, Preferences, INTERVALS},
     view, Result,
@@ -1078,4 +1078,194 @@ fn forecast_single_drag_undo_fan_id_labels_and_safe_floor_drag() {
     assert_eq!(after[idx80].1, 80);
     assert_eq!(after[idx80 - 1].1, before[idx80 - 1].1);
     assert_eq!(after[idx80 - 2].1, before[idx80 - 2].1);
+}
+
+#[test]
+fn curve_point_add_confirm_cancel_and_undo() -> Result<()> {
+    let mut v = vm(2, 0);
+    let initial = v.points();
+    // 62°C sits cleanly between 60°C and 65°C in the Balanced curve.
+    let frac62 = (62.0 - 20.0) / 80.0;
+    assert!(v
+        .command(&format!("curve-add-prompt:{frac62}:100:200:800:300"))
+        .is_none());
+    assert!(matches!(
+        v.curve_prompt.map(|p| p.op),
+        Some(CurvePointOp::Add { temp: 62, .. })
+    ));
+    assert_eq!(v.points().len(), initial.len());
+
+    // Cancelling leaves points unchanged.
+    assert!(v.command("curve-prompt-cancel").is_none());
+    assert!(v.curve_prompt.is_none());
+    assert_eq!(v.points(), initial);
+
+    // Re-open and confirm insertion.
+    assert!(v.prompt_add_curve_point(frac62, 100.0, 200.0, 800.0, 300.0));
+    let expected_speed = match v.curve_prompt.map(|p| p.op) {
+        Some(CurvePointOp::Add { speed, .. }) => speed,
+        other => return Err(format!("unexpected prompt state: {other:?}").into()),
+    };
+    assert!(v.command("curve-prompt-confirm").is_none());
+    assert!(v.curve_prompt.is_none());
+    let added = v.points();
+    assert_eq!(added.len(), initial.len() + 1);
+    let pos = added
+        .iter()
+        .position(|&(t, _)| t == 62)
+        .ok_or("missing inserted 62°C point")?;
+    assert_eq!(added[pos].1, expected_speed);
+    assert_eq!(added[pos].1, fan_floor(62, added[pos].1, false));
+    assert_eq!(v.selected, pos);
+    assert!(v.draft.dirty.contains(&2));
+    let fan = v.draft.fans.as_ref().ok_or("missing fan draft")?;
+    ucc_core::FanCurve::validate_slice(&fan.table_cpu)?;
+
+    // Duplicate temperature (62°C already present) is rejected.
+    assert!(!v.prompt_add_curve_point(frac62, 100.0, 200.0, 800.0, 300.0));
+    assert!(v.curve_prompt.is_none());
+
+    // Undo / redo restores exact point count and curve.
+    assert!(v.command("curve-undo").is_none());
+    assert_eq!(v.points(), initial);
+    assert!(v.command("curve-redo").is_none());
+    assert_eq!(v.points(), added);
+
+    // Clicking curve-line-hit hits the line between knots, not on knots themselves.
+    let knots = [
+        ucc_ui::CurveKnot {
+            x: 0.0,
+            y: 138.0 / 140.0,
+            selected: false,
+        },
+        ucc_ui::CurveKnot {
+            x: 0.5,
+            y: (138.0 - 134.0 * 0.5) / 140.0,
+            selected: false,
+        },
+        ucc_ui::CurveKnot {
+            x: 1.0,
+            y: 4.0 / 140.0,
+            selected: false,
+        },
+    ];
+    let knots_rc: slint::ModelRc<ucc_ui::CurveKnot> =
+        std::rc::Rc::new(slint::VecModel::from(knots.to_vec())).into();
+    // Midpoint between 60°C (0.5) and 100°C (1.0) -> x=0.75 (80°C), halfway in y
+    let mid_y = ((138.0 - 134.0 * 0.5) / 140.0 + 4.0 / 140.0) * 0.5;
+    assert!(view::curve_line_hit(
+        knots_rc.clone(),
+        false,
+        false,
+        0.75,
+        mid_y,
+        800.0,
+        300.0
+    ));
+    // Directly on knot 1 (x=0.5) -> false (handled by knot drag/right-click)
+    assert!(!view::curve_line_hit(
+        knots_rc,
+        false,
+        false,
+        0.5,
+        (138.0 - 134.0 * 0.5) / 140.0,
+        800.0,
+        300.0,
+    ));
+    Ok(())
+}
+
+#[test]
+fn curve_point_delete_confirm_cancel_min_guard_and_undo() -> Result<()> {
+    let mut v = vm(2, 0);
+    let initial = v.points();
+    let idx = 5;
+    let (target_t, target_s) = initial[idx];
+
+    // Right-click knot -> shows Delete prompt without modifying curve.
+    assert!(v
+        .command(&format!("curve-del-prompt:{idx}:350:420"))
+        .is_none());
+    assert_eq!(v.selected, idx);
+    assert!(matches!(
+        v.curve_prompt.map(|p| p.op),
+        Some(CurvePointOp::Delete {
+            index,
+            temp,
+            speed,
+        }) if index == idx && temp == target_t && speed == target_s
+    ));
+    assert_eq!(v.points(), initial);
+
+    // Generic cancel (backdrop/Escape) closes prompt without deleting.
+    assert!(v.command("cancel").is_none());
+    assert!(v.curve_prompt.is_none());
+    assert_eq!(v.points(), initial);
+
+    // Re-open and confirm deletion.
+    assert!(v.prompt_delete_curve_point(idx, 350.0, 420.0));
+    assert!(v.command("curve-prompt-confirm").is_none());
+    assert!(v.curve_prompt.is_none());
+    let deleted = v.points();
+    assert_eq!(deleted.len(), initial.len() - 1);
+    assert!(!deleted.iter().any(|&(t, _)| t == target_t));
+    assert!(v.draft.dirty.contains(&2));
+
+    // Undo restores the deleted point cleanly.
+    assert!(v.command("curve-undo").is_none());
+    assert_eq!(v.points(), initial);
+
+    // Delete down to 2 points; further deletion is refused.
+    while v.points().len() > 2 {
+        let len = v.points().len();
+        assert!(v.prompt_delete_curve_point(len - 2, 300.0, 300.0));
+        assert!(v.confirm_curve_point());
+    }
+    assert_eq!(v.points().len(), 2);
+    assert!(!v.prompt_delete_curve_point(0, 100.0, 300.0));
+    assert!(v.curve_prompt.is_none());
+    Ok(())
+}
+
+#[test]
+fn curve_point_add_and_delete_on_pump_curve() -> Result<()> {
+    let mut v = vm(2, 2);
+    assert_eq!(v.channel, 3);
+    let initial = v.points();
+    // Choose a temperature missing from the pump curve.
+    let missing_t = (25..=95)
+        .find(|t| !initial.iter().any(|&(pt, _)| pt == *t))
+        .ok_or("no free pump temperature")?;
+    let frac = (missing_t as f32 - 20.0) / 80.0;
+    assert!(v.prompt_add_curve_point(frac, 100.0, 200.0, 800.0, 250.0));
+    assert!(matches!(
+        v.curve_prompt.map(|p| p.op),
+        Some(CurvePointOp::Add { temp, .. }) if temp == missing_t
+    ));
+    assert!(v.confirm_curve_point());
+    let after_add = v.points();
+    assert_eq!(after_add.len(), initial.len() + 1);
+    let fan = v.draft.fans.as_ref().ok_or("missing fan draft")?;
+    ucc_core::PumpPoint::validate_slice(&fan.table_pump)?;
+
+    // Delete that newly added point, then undo.
+    let del_idx = after_add
+        .iter()
+        .position(|&(t, _)| t == missing_t)
+        .ok_or("missing added pump point")?;
+    assert!(v.prompt_delete_curve_point(del_idx, 300.0, 350.0));
+    assert!(v.confirm_curve_point());
+    assert_eq!(v.points(), initial);
+    assert!(v.undo_curve());
+    assert_eq!(v.points(), after_add);
+
+    // Minimum 1 point guard on pump curve.
+    while v.points().len() > 1 {
+        assert!(v.prompt_delete_curve_point(0, 100.0, 200.0));
+        assert!(v.confirm_curve_point());
+    }
+    assert_eq!(v.points().len(), 1);
+    assert!(!v.prompt_delete_curve_point(0, 100.0, 200.0));
+    assert!(v.curve_prompt.is_none());
+    Ok(())
 }

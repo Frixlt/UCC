@@ -54,6 +54,10 @@ export component CoolingPage inherits VerticalLayout {
     in property <string> actual-label;
     in property <string> target-label;
     in property <[CurveKnot]> knots;
+    in property <int> curve-pending-kind: 0;
+    in property <float> curve-pending-x: 0;
+    in property <float> curve-pending-y: 0;
+    in property <int> curve-pending-idx: -1;
     in property <string> selected-point-label;
     in property <bool> can-undo;
     in property <bool> can-redo;
@@ -154,6 +158,10 @@ export component CoolingPage inherits VerticalLayout {
             redo-label: root.t.redo-word;
             hint-text: root.t.curve-hint-short;
             knots: root.knots;
+            pending-kind: root.curve-pending-kind;
+            pending-x: root.curve-pending-x;
+            pending-y: root.curve-pending-y;
+            pending-idx: root.curve-pending-idx;
             ctrl-held: root.ctrl-held;
             plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
             action(a) => { root.action(a); }
@@ -248,7 +256,10 @@ export component CoolingPage inherits VerticalLayout {
                                 overflow: elide;
                                 vertical-alignment: center;
                             }
-                            if root.presets[idx].selected: Icon { d: Icons.check; size: 16px; tint: Style.p.accent; }
+                            if root.presets[idx].selected: VerticalLayout {
+                                alignment: center;
+                                Icon { d: Icons.check; size: 16px; tint: Style.p.accent; }
+                            }
                             Rectangle { width: 24px; height: 24px; }
                         }
                         MiniCurvePreview {
@@ -394,6 +405,10 @@ export component CoolingPage inherits VerticalLayout {
                 hint-text: root.t.pump-curve-note;
                 pump-choices: root.wc-pump-choices;
                 knots: root.knots;
+                pending-kind: root.curve-pending-kind;
+                pending-x: root.curve-pending-x;
+                pending-y: root.curve-pending-y;
+                pending-idx: root.curve-pending-idx;
                 plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
                 action(a) => { root.action(a); }
             }

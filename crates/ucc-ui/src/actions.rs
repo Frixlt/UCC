@@ -45,6 +45,14 @@ impl Vm {
         if self.confirm_removal.is_some() && !matches!(cmd, "cancel" | "confirm") {
             self.confirm_removal = None;
         }
+        if self.curve_prompt.is_some()
+            && !matches!(
+                cmd,
+                "cancel" | "curve-prompt-confirm" | "curve-prompt-cancel"
+            )
+        {
+            self.curve_prompt = None;
+        }
         if !matches!(cmd, "undo-removal" | "confirm") {
             self.undo_removal = None;
         }
@@ -808,6 +816,34 @@ impl Vm {
                 let ctrl = parts.next() == Some("1");
                 self.wheel_curve(point_idx, dir, ctrl);
             }
+            "curve-add-prompt" => {
+                let mut parts = arg.split(':');
+                let frac_x = parts.next()?.parse::<f32>().ok()?;
+                let plot_x = parts.next()?.parse::<f32>().ok()?;
+                let plot_y = parts.next()?.parse::<f32>().ok()?;
+                let plot_w = parts.next()?.parse::<f32>().ok()?;
+                let plot_h = parts.next()?.parse::<f32>().ok()?;
+                if !self.prompt_add_curve_point(frac_x, plot_x, plot_y, plot_w, plot_h) {
+                    return None;
+                }
+            }
+            "curve-del-prompt" => {
+                let mut parts = arg.split(':');
+                let point_idx = parts.next()?.parse::<usize>().ok()?;
+                let anchor_x = parts.next()?.parse::<f32>().ok()?;
+                let anchor_y = parts.next()?.parse::<f32>().ok()?;
+                if !self.prompt_delete_curve_point(point_idx, anchor_x, anchor_y) {
+                    return None;
+                }
+            }
+            "curve-prompt-confirm" => {
+                if !self.confirm_curve_point() {
+                    return None;
+                }
+            }
+            "curve-prompt-cancel" => {
+                self.cancel_curve_point();
+            }
             "set-fan-base" => self.new_fan_base = arg.to_string(),
             "create-fan" => {
                 let name = self.draft.value("fan-name").trim().to_string();
@@ -1121,6 +1157,10 @@ impl Vm {
             }
             "stop" | "mux" => self.confirmation = Some(cmd.into()),
             "cancel" => {
+                if self.curve_prompt.is_some() {
+                    self.cancel_curve_point();
+                    return Some(());
+                }
                 self.confirmation = None;
                 self.confirm_removal = None;
             }

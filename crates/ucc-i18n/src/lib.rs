@@ -127,6 +127,9 @@ catalog! {
     ConfirmHideProfile: "Hide built-in profile “{}”?", "Скрыть встроенный профиль «{}»?";
     ConfirmDeleteProfile: "Delete profile “{}”?", "Удалить профиль «{}»?";
     CancelRemoval: "Cancel", "Отмена";
+    AddWord: "Add", "Добавить";
+    AddPointTitle: "Add point", "Добавить точку";
+    DeletePointTitle: "Delete point", "Удалить точку";
     Cores: "CPU cores", "Ядра CPU";
     PrivateL2: "P-cores · Private L2", "P-cores · Отдельный L2";
     SharedL2: "E-cores · Shared L2 per four cores", "E-cores · Общий L2 на четыре ядра";
@@ -220,7 +223,7 @@ catalog! {
     BacklightPreview: "Preview", "Предпросмотр";
     UndoWord: "Undo", "Отменить";
     RedoWord: "Redo", "Повторить";
-    CurveHintShort: "Drag knots · Wheel ±1% · Ctrl ±5% · ←→↑↓ · Ctrl+Z/Y", "Тяните узлы · Колесо ±1% · Ctrl ±5% · ←→↑↓ · Ctrl+Z/Y";
+    CurveHintShort: "Drag knots · Click curve: +point · Right-click knot: delete · Wheel ±1% · Ctrl ±5% · Ctrl+Z/Y", "Тяните узлы · Клик по линии: +точка · ПКМ по узлу: удалить · Колесо ±1% · Ctrl ±5% · Ctrl+Z/Y";
     ActualWord: "Actual", "Актуально";
     TargetForecastWord: "Forecast", "Прогноз";
     TargetWord: "Target", "Цель";
