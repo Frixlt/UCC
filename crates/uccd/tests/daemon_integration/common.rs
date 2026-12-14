@@ -183,11 +183,34 @@ pub(crate) async fn session_conn() -> zbus::Connection {
         .unwrap()
 }
 
+static TEST_TRACING_INIT: std::sync::Once = std::sync::Once::new();
+
+pub(crate) fn init_test_tracing() {
+    TEST_TRACING_INIT.call_once(|| {
+        let trace_on = std::env::var_os("UCC_TEST_TRACE").is_some();
+        let rust_log_on = std::env::var_os("RUST_LOG").is_some();
+        if !trace_on && !rust_log_on {
+            return;
+        }
+        let filter = if rust_log_on {
+            tracing_subscriber::EnvFilter::from_default_env()
+        } else {
+            tracing_subscriber::EnvFilter::new("uccd=debug,ucc_dbus=debug")
+        };
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .with_target(true)
+            .try_init();
+    });
+}
+
 pub(crate) async fn start_runtime(
     backend: Arc<LiveUccdBackend>,
     name: &str,
     workers: bool,
 ) -> DaemonRuntime {
+    init_test_tracing();
     DaemonRuntime::start_on_connection(
         session_conn().await,
         name,

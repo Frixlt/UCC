@@ -680,7 +680,25 @@ impl DaemonRuntime {
 
         // Subscribe to NameOwnerChanged BEFORE exporting D-Bus objects or acquiring bus names
         // so any client that acquires a SessionBound lease or power request during startup
-        // cannot disconnect before the bus match rule is installed.
+        // cannot disconnect before the bus match rule is installed. Start draining immediately
+        // so zbus's bounded broadcast channel cannot backpressure and stall the socket reader
+        // while subsequent startup stages are running.
+        let (stop_tx, stop_rx) = watch::channel(false);
+        struct EarlyTaskGuard(Option<JoinHandle<()>>);
+        impl EarlyTaskGuard {
+            fn take(&mut self) -> Option<JoinHandle<()>> {
+                self.0.take()
+            }
+        }
+        impl Drop for EarlyTaskGuard {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
+                }
+            }
+        }
+
+        debug!(bus_name = %bus_name, "Daemon startup: subscribing to NameOwnerChanged");
         let early_noc_stream = match zbus::fdo::DBusProxy::new(&connection).await {
             Err(err) => {
                 warn!("Failed to create DBusProxy for NameOwnerChanged watcher: {err}");
@@ -699,7 +717,36 @@ impl DaemonRuntime {
                 Ok(stream) => Some(stream),
             },
         };
+        let mut early_noc_guard = EarlyTaskGuard(early_noc_stream.map(|noc_stream| {
+            let b_noc = Arc::clone(&backend);
+            let mut rx_noc_stop = stop_rx.clone();
+            tokio::spawn(async move {
+                let mut noc_stream = std::pin::pin!(noc_stream);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = rx_noc_stop.changed() => break,
+                        maybe_msg = std::future::poll_fn(|cx| noc_stream.as_mut().poll_next(cx)) => {
+                            let Some(msg) = maybe_msg else { break; };
+                            if let Ok(args) = msg.args() {
+                                let name = args.name.as_str();
+                                let old_owner = args.old_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
+                                let new_owner = args.new_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
+                                if name.starts_with(':')
+                                    && name == old_owner
+                                    && new_owner.is_empty()
+                                    && b_noc.record_dbus_client_disconnected(old_owner)
+                                {
+                                    b_noc.notify_disconnect_reconcile();
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        }));
 
+        debug!(bus_name = %bus_name, "Daemon startup: registering D-Bus service objects");
         if let Err(err) = register_uccd_service(&connection, Arc::clone(&backend), authorizer).await
         {
             backend.set_activation_pending(false);
@@ -719,6 +766,7 @@ impl DaemonRuntime {
             }
         }
 
+        debug!(bus_name = %bus_name, "Daemon startup: requesting primary bus name");
         tokio::select! {
             biased;
             _ = &mut shutdown_fut => {
@@ -776,6 +824,7 @@ impl DaemonRuntime {
 
         // Wait until EVERY timed-out predecessor cleanup + in-flight hardware op on this bus_name
         // settles before touching hardware (`M8-HANDOFF-02`, `03`, `M8-LIFE-02`).
+        debug!(bus_name = %bus_name, "Daemon startup: waiting for predecessor shutdown");
         let inherited_cpu_defaults = tokio::select! {
             biased;
             _ = &mut shutdown_fut => {
@@ -858,10 +907,12 @@ impl DaemonRuntime {
             }
         }
 
-        let (stop_tx, stop_rx) = watch::channel(false);
         let worker_stop = Arc::new((Mutex::new(false), Condvar::new()));
         let mut wmi_action_queue: Option<WmiActionQueue> = None;
         let mut tasks = Vec::new();
+        if let Some(handle) = early_noc_guard.take() {
+            tasks.push(handle);
+        }
         let mut os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)> = Vec::new();
 
         // Always dispatch D-Bus signals emitted by backend methods (even when periodic workers are off).
@@ -917,36 +968,6 @@ impl DaemonRuntime {
                 }
             }
         }));
-
-        // Drain the NameOwnerChanged stream subscribed before object export (`M8-RECHECK-10`, `M8-LIFE-01`).
-        if let Some(noc_stream) = early_noc_stream {
-            let b_noc = Arc::clone(&backend);
-            let mut rx_noc_stop = stop_rx.clone();
-            tasks.push(tokio::spawn(async move {
-                let mut noc_stream = std::pin::pin!(noc_stream);
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = rx_noc_stop.changed() => break,
-                        maybe_msg = std::future::poll_fn(|cx| noc_stream.as_mut().poll_next(cx)) => {
-                            let Some(msg) = maybe_msg else { break; };
-                            if let Ok(args) = msg.args() {
-                                let name = args.name.as_str();
-                                let old_owner = args.old_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
-                                let new_owner = args.new_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
-                                if name.starts_with(':')
-                                    && name == old_owner
-                                    && new_owner.is_empty()
-                                    && b_noc.record_dbus_client_disconnected(old_owner)
-                                {
-                                    b_noc.notify_disconnect_reconcile();
-                                }
-                            }
-                        }
-                    }
-                }
-            }));
-        }
 
         #[cfg(target_os = "linux")]
         let mut wmi_shutdown_efd: Option<Arc<nix::sys::eventfd::EventFd>> = None;
@@ -1769,6 +1790,7 @@ impl DaemonRuntime {
     /// `bus_name`, and runs hardware teardown on a detached OS thread strictly within `timeout`
     /// so even `tokio::runtime::Runtime` drop is bounded (`M8-RECHECK-02`, `M8-LIFE-01`, `02`).
     pub async fn shutdown(self, timeout: Duration) {
+        debug!(bus_name = %self.bus_name, ?timeout, "Daemon shutdown started");
         let deadline =
             tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + timeout;
         self.backend.begin_shutdown();
