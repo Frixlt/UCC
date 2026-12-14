@@ -1624,9 +1624,6 @@ impl DaemonRuntime {
                             #[cfg(target_os = "linux")]
                             let mut wmi_poll_pair = wmi_poll_pair;
                             use ucc_hardware::uwcc::wmi_events::wmi_code;
-                            const WMI_FAN_BOOST_AUTO_OFF_AA: u32 = 0x00AA;
-                            const WMI_FAN_BOOST_AUTO_OFF_AC: u32 = 0x00AC;
-                            const WMI_DGPU_THERMAL_LATCH: u32 = 0x00C8;
                             const ERR_LOG_INTERVAL: Duration = Duration::from_secs(30);
                             const THERMAL_WARN_INTERVAL: Duration = Duration::from_secs(60);
                             const WIN_LOCK_DEDUP_WINDOW: Duration = Duration::from_millis(400);
@@ -1778,6 +1775,7 @@ impl DaemonRuntime {
                                                 evt.code,
                                                 wmi_code::OSD_CAPSLOCK
                                                     | wmi_code::OSD_NUMLOCK
+                                                    | wmi_code::OSD_SCROLLLOCK
                                                     | wmi_code::OSD_STATUS_D1
                                             ) {
                                                 continue;
@@ -1800,7 +1798,7 @@ impl DaemonRuntime {
                                                 }
                                                 continue;
                                             }
-                                            if evt.code == WMI_DGPU_THERMAL_LATCH {
+                                            if evt.code == wmi_code::SC_THERMAL_PROTECT {
                                                 if let Some(suppressed) = dgpu_thermal_warn_limiter
                                                     .record_event(wmi_backend.clock.as_ref())
                                                 {
@@ -1819,7 +1817,8 @@ impl DaemonRuntime {
                                             }
                                             // Route system EC events off the 50ms polling thread.
                                             let system_action: Option<&'static str> = match evt.code {
-                                                wmi_code::DC_ADAPTER_CHANGED => {
+                                                wmi_code::DC_ADAPTER_CHANGED
+                                                | wmi_code::PD_WARNING_OR_AC_CHG => {
                                                     if last_dc_adapter_trigger.is_some_and(|t| {
                                                         wmi_backend.clock.elapsed_since(t) < DC_ADAPTER_DEBOUNCE_WINDOW
                                                     }) {
@@ -1828,13 +1827,16 @@ impl DaemonRuntime {
                                                     last_dc_adapter_trigger = Some(wmi_backend.clock.now());
                                                     Some("dc_adapter_changed")
                                                 }
-                                                WMI_FAN_BOOST_AUTO_OFF_AA
-                                                | WMI_FAN_BOOST_AUTO_OFF_AC => {
+                                                wmi_code::MY_FAN_OVER_TEMP
+                                                | wmi_code::MY_BAT_HP_OFF => {
                                                     Some("sync_fan_boost_from_ec")
                                                 }
                                                 wmi_code::EV_SAFETY => Some("sync_ec_safety"),
                                                 wmi_code::FN_LOCK_TOGGLE => {
                                                     Some("sync_fn_lock_from_ec")
+                                                }
+                                                wmi_code::LIGHTBAR_TOGGLE => {
+                                                    Some("toggle_lightbar")
                                                 }
                                                 wmi_code::EV_HWOC => Some("sync_wc_pwup"),
                                                 _ => None,

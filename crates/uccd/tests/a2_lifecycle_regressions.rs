@@ -1028,6 +1028,33 @@ fn wmi_system_events_custom_mode_button_resume_charging_and_shutdown_disconnect(
         level: 1,
     }));
 
+    // 3b. WMI 0x00AF (toggle_lightbar) flips active power mode's enabled flag and marks managed.
+    let lb_status: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_status_json()).expect("lightbar status json");
+    let lb_mode_key = lb_status["mode"].as_str().expect("lightbar power mode");
+    let lb_before: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_settings_json()).expect("lightbar json before");
+    let mode_enabled_before = lb_before["power_settings"][lb_mode_key]["enabled"]
+        .as_bool()
+        .expect("active mode enabled bool");
+    backend.handle_wmi_system_event(
+        "toggle_lightbar",
+        ucc_hardware::UwccWmiEvent {
+            code: ucc_hardware::uwcc::wmi_events::wmi_code::LIGHTBAR_TOGGLE,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        None,
+    );
+    let lb_after: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_settings_json()).expect("lightbar json after");
+    assert_eq!(lb_after["managed"].as_bool(), Some(true));
+    assert_eq!(
+        lb_after["power_settings"][lb_mode_key]["enabled"].as_bool(),
+        Some(!mode_enabled_before),
+        "WMI 0x00AF toggle_lightbar must flip active power mode's enabled state"
+    );
+
     // 4. Custom ODM profile enables firmware mode_button fallback cycling.
     let mut custom_prof = ucc_config::default_high_performance_profile();
     custom_prof.id = "custom_odm_test".to_string();

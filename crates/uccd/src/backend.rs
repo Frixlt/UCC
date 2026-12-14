@@ -1708,8 +1708,8 @@ impl LiveUccdBackend {
         }
     }
 
-    /// Handles system-level WMI EC events off the 50ms polling thread (`0x00AB`, `0x00AA`/`0x00AC`,
-    /// `0x00B8`, `0x00BB`, `0x00C2`).
+    /// Handles system-level WMI EC events off the 50ms polling thread (`0x00AB`/`0x00C7`,
+    /// `0x00AA`/`0x00AC`, `0x00AF`, `0x00B8`, `0x00BB`, `0x00C2`).
     pub fn handle_wmi_system_event(
         &self,
         kind: &str,
@@ -1804,6 +1804,59 @@ impl LiveUccdBackend {
                             err
                         );
                     }
+                }
+            }
+            "toggle_lightbar" => {
+                if self
+                    .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+                    .is_err()
+                {
+                    return;
+                }
+                let (mode_key, new_enabled, payload_json) = {
+                    let lb = self.lock_mutex(&self.lightbar_ctrl);
+                    let status = lb.status_json();
+                    let mode_key = match status.get("mode").and_then(|v| v.as_str()) {
+                        Some("type_c") => "type_c",
+                        Some("bat") => "bat",
+                        _ => "ac",
+                    };
+                    let mut cfg = lb.settings().clone();
+                    cfg.managed = true;
+                    let profile = match mode_key {
+                        "type_c" => &mut cfg.type_c,
+                        "bat" => &mut cfg.bat,
+                        _ => &mut cfg.ac,
+                    };
+                    profile.enabled = !profile.enabled;
+                    let new_enabled = profile.enabled;
+                    let mut json_val = cfg.to_json();
+                    if let Some(obj) = json_val.as_object_mut() {
+                        obj.remove("lid_logo");
+                    }
+                    (mode_key, new_enabled, json_val.to_string())
+                };
+                let ok = self
+                    .run_arbited_write(
+                        ucc_daemon_core::HardwareDomain::HidLighting,
+                        ucc_daemon_core::ArbiterPriority::P2Interactive,
+                        || self.set_lightbar_settings_json_impl(&payload_json),
+                    )
+                    .unwrap_or(false);
+                if ok {
+                    self.client_mutated_lightbar.store(true, Ordering::SeqCst);
+                    tracing::info!(
+                        code = format_args!("0x{:04x}", raw_evt.code),
+                        power_mode = mode_key,
+                        enabled = new_enabled,
+                        "Toggled chassis lightbar via EC WMI 0x00AF"
+                    );
+                } else {
+                    tracing::debug!(
+                        code = format_args!("0x{:04x}", raw_evt.code),
+                        power_mode = mode_key,
+                        "Chassis lightbar toggle via EC WMI 0x00AF skipped or failed"
+                    );
                 }
             }
             "sync_wc_pwup" => {
