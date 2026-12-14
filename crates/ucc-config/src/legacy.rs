@@ -782,7 +782,22 @@ fn validate_legacy_profile_pump_safety(
     profile_id: &str,
     val: &serde_json::Value,
 ) -> Result<(), ConfigError> {
-    let Some(fan) = val.get("fan") else {
+    let parsed_string;
+    let effective = match val {
+        serde_json::Value::String(raw) => {
+            parsed_string = serde_json::from_str::<serde_json::Value>(raw).map_err(|e| {
+                ConfigError::Validation(format!("Invalid profiles.{profile_id} JSON string: {e}"))
+            })?;
+            &parsed_string
+        }
+        other => other,
+    };
+    let Some(obj) = effective.as_object() else {
+        return Err(ConfigError::Validation(format!(
+            "Invalid profiles.{profile_id}: expected JSON object or JSON string encoding a JSON object"
+        )));
+    };
+    let Some(fan) = obj.get("fan") else {
         return Ok(());
     };
     if fan.is_null() {
