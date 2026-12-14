@@ -518,6 +518,11 @@ impl WindowsWmiEcBackend {
             return Ok(cached as u8);
         }
         let val = self.transport.read_ec_byte(uwcc_ec_reg::PROJECT_ID)?;
+        // Never cache 0xFF (unmapped EC register / transient bus-fault sentinel), which would
+        // permanently poison chassis 0x1A detection for the backend's lifetime.
+        if val == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         self.project_id_cache
             .store(u16::from(val), Ordering::Release);
         Ok(val)
@@ -542,6 +547,11 @@ impl WindowsWmiEcBackend {
             2 => Ok(true),
             _ => {
                 let raw = self.transport.read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)?;
+                // Never cache 0xFF (transient EC bus-fault sentinel), which would permanently
+                // latch pl4_doubled = true and halve programmed PL4 watts.
+                if raw == u8::MAX {
+                    return Err(PlatformError::Unavailable);
+                }
                 let doubled = (raw & ec_reg::CUSTOM_MODE_PL4D_BIT) != 0;
                 self.pl4_doubled
                     .store(if doubled { 2 } else { 1 }, Ordering::Release);
@@ -1102,6 +1112,11 @@ impl PlatformBackend for WindowsWmiEcBackend {
             legacy_reg
         };
         let raw = self.transport.read_ec_byte(reg)?;
+        // 0xFF is an unmapped-register / EC bus-fault sentinel (valid EC duty is 0..=200);
+        // never clamp it to Ok(100).
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         Ok(((u16::from(raw) * 100) / 200).min(100) as u8)
     }
 
@@ -2812,5 +2827,39 @@ mod tests {
         assert_eq!(transport.get_reg(ec_reg::DB_TPP_TARGET), Some(0x00));
         assert_eq!(transport.get_reg(ec_reg::DYNAMIC_BOOST_WATTS), Some(5));
         transport.set_fail_read_reg(None);
+    }
+
+    #[test]
+    fn rc041_rc042_windows_wmi_rejects_0xff_on_project_id_pl4_and_fan_readback() {
+        let transport = Arc::new(MockWmiEcTransport::new(true));
+        transport.set_reg(uwcc_ec_reg::PROJECT_ID, u8::MAX);
+        transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, u8::MAX);
+        let backend =
+            WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+
+        // Transient 0xFF must return Unavailable without poisoning project_id_cache or pl4_doubled.
+        assert!(matches!(
+            backend.is_chassis_0x1a(),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            backend.is_pl4_doubled(),
+            Err(PlatformError::Unavailable)
+        ));
+
+        // Once EC recovers, subsequent reads must observe the true 0x1A / PL4D=false state.
+        transport.set_reg(uwcc_ec_reg::PROJECT_ID, CHASSIS_PROJECT_0X1A_BYTE);
+        transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, 0x00);
+        assert!(backend.is_chassis_0x1a().unwrap());
+        assert!(!backend.is_pl4_doubled().unwrap());
+
+        // 0xFF fan duty must fail closed instead of clamping to Ok(100).
+        transport.set_reg(uwcc_ec_reg::CPU_FAN_DUTY_READ, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::GPU_FAN_DUTY_READ, 120);
+        assert!(matches!(
+            backend.read_fan_speed_percent(0),
+            Err(PlatformError::Unavailable)
+        ));
+        assert_eq!(backend.read_fan_speed_percent(1).unwrap(), 60);
     }
 }

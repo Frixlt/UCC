@@ -567,15 +567,17 @@ impl UwccBackend {
         }
         let has_ec = api_version_valid && (info.flags & UWCC_FLAG_HAS_EC) != 0;
         // Read-only hardware PL4 scaling bit (0x0727 BIT(7)): NEVER write BIT(7).
+        // Reject 0xFF (unmapped EC register / bus-fault sentinel) fail-closed.
         let pl4_doubled = has_ec
             && transport
                 .ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)
-                .is_ok_and(|v| (v & uwcc_ec_reg::CUSTOM_MODE_PL4D_BIT) != 0);
+                .is_ok_and(|v| v != u8::MAX && (v & uwcc_ec_reg::CUSTOM_MODE_PL4D_BIT) != 0);
         // EC 0x078E BIT(6) advertises native RamFan 1.5 table support (0x0F00..=0x0F5F).
+        // Reject 0xFF (unmapped EC register / bus-fault sentinel) fail-closed.
         let ramfan_supported = has_ec
             && transport
                 .ec_read(uwcc_ec_reg::FAN_CTRL_CAPS)
-                .is_ok_and(|v| (v & uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT) != 0);
+                .is_ok_and(|v| v != u8::MAX && (v & uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT) != 0);
 
         let smrw_limits = if api_version_valid {
             probe_smrw_limits(
@@ -1019,7 +1021,7 @@ impl UwccBackend {
     pub fn read_lid_logo_ec(&self) -> Result<(bool, u8, u8, u8, u8), PlatformError> {
         self.require_ec()?;
         let ab = self.transport.ec_read(uwcc_ec_reg::LOGO_BRIGHTNESS)?;
-        if (ab & uwcc_ec_reg::LOGO_EXISTS_BIT) == 0 {
+        if ab == u8::MAX || (ab & uwcc_ec_reg::LOGO_EXISTS_BIT) == 0 {
             return Err(PlatformError::Unsupported(
                 "Lid logo EC hardware not present",
             ));
@@ -1755,6 +1757,11 @@ impl PlatformBackend for UwccBackend {
             }
         };
         let raw = self.transport.ec_read(reg)?;
+        // 0xFF is an unmapped-register / EC bus-fault sentinel (valid EC duty is 0..=200);
+        // never clamp it to Ok(100), which would falsify UCC-02 dead-man readback verification.
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         Ok(ec_duty_to_percent(raw))
     }
 
@@ -2874,7 +2881,7 @@ impl PlatformBackend for UwccBackend {
         }
         self.transport
             .ec_read(uwcc_ec_reg::LOGO_BRIGHTNESS)
-            .is_ok_and(|val| (val & uwcc_ec_reg::LOGO_EXISTS_BIT) != 0)
+            .is_ok_and(|val| val != u8::MAX && (val & uwcc_ec_reg::LOGO_EXISTS_BIT) != 0)
     }
 
     fn set_lid_logo_ec(
@@ -2888,7 +2895,7 @@ impl PlatformBackend for UwccBackend {
         self.require_ec()?;
         let ec_guard = self.lock_ec_rmw();
         let prev_ab = self.transport.ec_read(uwcc_ec_reg::LOGO_BRIGHTNESS)?;
-        if (prev_ab & uwcc_ec_reg::LOGO_EXISTS_BIT) == 0 {
+        if prev_ab == u8::MAX || (prev_ab & uwcc_ec_reg::LOGO_EXISTS_BIT) == 0 {
             return Err(PlatformError::Unsupported(
                 "Lid logo EC hardware not present",
             ));
@@ -4373,5 +4380,42 @@ mod tests {
             [None, None],
             "reset_ramfan_to_rom_table must clear stale manual_fan_targets after disarming 0x07C6"
         );
+    }
+
+    #[test]
+    fn rc040_rc041_uwcc_rejects_0xff_bus_fault_sentinels_on_caps_logo_and_fan_readback() {
+        let t = Arc::new(MockUwccTransport::new());
+        t.set_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE, u8::MAX);
+        t.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, u8::MAX);
+        t.set_reg(uwcc_ec_reg::LOGO_BRIGHTNESS, u8::MAX);
+        t.set_reg(uwcc_ec_reg::CPU_FAN_DUTY_READ, u8::MAX);
+        t.set_reg(uwcc_ec_reg::GPU_FAN_DUTY_READ, 100);
+        let b = UwccBackend::new(Arc::clone(&t) as _, None, None);
+
+        assert!(
+            !b.pl4_doubled,
+            "0xFF on 0x0727 must not latch pl4_doubled = true"
+        );
+        assert!(
+            !b.ramfan_supported,
+            "0xFF on 0x078E must not latch ramfan_supported = true"
+        );
+        assert!(
+            !b.has_lid_logo_ec(),
+            "0xFF on 0x07AB must not report lid logo hardware present"
+        );
+        assert!(matches!(
+            b.read_lid_logo_ec(),
+            Err(PlatformError::Unsupported(_))
+        ));
+        assert!(matches!(
+            b.set_lid_logo_ec(true, 255, 255, 255, 255),
+            Err(PlatformError::Unsupported(_))
+        ));
+        assert!(matches!(
+            b.read_fan_speed_percent(0),
+            Err(PlatformError::Unavailable)
+        ));
+        assert_eq!(b.read_fan_speed_percent(1).unwrap(), 50);
     }
 }
