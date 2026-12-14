@@ -67,6 +67,14 @@ pub const DBUS_PATH_ALT: &str = "/de/uniwill/uccd";
 pub const DBUS_INTERFACE: &str = "com.uniwill.uccd";
 pub const DBUS_INTERFACE_ALT: &str = "de.uniwill.uccd";
 
+fn is_dbus_access_denied(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied"
+    )
+}
+
 /// Helper to register both primary and legacy interfaces on the D-Bus connection.
 pub async fn register_uccd_service<B: UccdBackend>(
     connection: &zbus::Connection,
@@ -105,9 +113,16 @@ pub async fn register_uccd_service<B: UccdBackend>(
     // so callers (and request_name in uccd) never race a dropped first method call.
     if let Some(unique_name) = connection.unique_name().map(|n| n.to_owned()) {
         tokio::task::yield_now().await;
-        for _ in 0..40 {
+        let mut ping_ok = false;
+        for attempt in 0..24 {
+            let per_attempt = match attempt {
+                0..=3 => std::time::Duration::from_millis(25),
+                4..=9 => std::time::Duration::from_millis(50),
+                10..=17 => std::time::Duration::from_millis(100),
+                _ => std::time::Duration::from_millis(250),
+            };
             match tokio::time::timeout(
-                std::time::Duration::from_millis(25),
+                per_attempt,
                 connection.call_method(
                     Some(unique_name.as_str()),
                     DBUS_PATH,
@@ -118,11 +133,59 @@ pub async fn register_uccd_service<B: UccdBackend>(
             )
             .await
             {
-                Ok(Ok(_)) => break,
+                Ok(Ok(_)) => {
+                    ping_ok = true;
+                    break;
+                }
+                Ok(Err(err)) if is_dbus_access_denied(&err) => {
+                    // System bus default policy denies MethodCall to an un-aliased unique name
+                    // before request_name(). The round-trip to dbus-daemon + yield_now() lets
+                    // zbus's local ObjectServer task finish registering its MethodCall rule.
+                    tokio::task::yield_now().await;
+                    ping_ok = true;
+                    break;
+                }
                 Ok(Err(_)) | Err(_) => continue,
             }
+        }
+        if !ping_ok {
+            return Err(zbus::Error::Failure(
+                "zbus ObjectServer did not respond to Ping readiness probe".to_string(),
+            ));
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_dbus_access_denied;
+
+    #[test]
+    fn is_dbus_access_denied_matches_only_access_denied() {
+        let denied = zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.AccessDenied")
+                .unwrap(),
+            None,
+            zbus::Message::method_call("/", "Ping")
+                .unwrap()
+                .build(&())
+                .unwrap(),
+        );
+        assert!(is_dbus_access_denied(&denied));
+
+        let no_reply = zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.NoReply").unwrap(),
+            None,
+            zbus::Message::method_call("/", "Ping")
+                .unwrap()
+                .build(&())
+                .unwrap(),
+        );
+        assert!(!is_dbus_access_denied(&no_reply));
+        assert!(!is_dbus_access_denied(&zbus::Error::Failure(
+            "other".into()
+        )));
+    }
 }

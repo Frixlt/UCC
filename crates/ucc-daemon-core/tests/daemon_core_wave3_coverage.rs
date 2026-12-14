@@ -1227,6 +1227,10 @@ impl ActionHardwarePort for GatedActionPort {
         Ok(())
     }
 
+    fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+        Ok(())
+    }
+
     fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
         if let Some(cb) = self.on_apply_temp.lock().unwrap().as_ref() {
             cb();
@@ -1241,10 +1245,6 @@ impl ActionHardwarePort for GatedActionPort {
         if let Some(err) = self.clear_temp_err.lock().unwrap().clone() {
             return Err(err);
         }
-        Ok(())
-    }
-
-    fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
         Ok(())
     }
 

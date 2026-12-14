@@ -23,9 +23,9 @@ fn find_binary_named(env_var: &str, name: &str, fallbacks: &[&str]) -> Option<Pa
                     path = %p.display(),
                     "Ignoring non-absolute explicit binary override path"
                 );
-            } else if is_executable_file(&p) {
-                return Some(p);
+                return None;
             }
+            return is_executable_file(&p).then_some(p);
         }
     }
 
@@ -628,5 +628,12 @@ mod tests {
             .expect_err("non-ServiceUnknown D-Bus error must return Err instead of spawning");
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn explicit_nonexistent_gui_bin_fails_closed_without_system_fallback() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let _bin_guard = EnvGuard::set("UCC_GUI_BIN", "/nonexistent/ucc-gui-test-override");
+        assert_eq!(find_gui_binary(), None);
     }
 }

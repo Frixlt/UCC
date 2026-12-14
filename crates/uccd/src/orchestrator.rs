@@ -911,6 +911,7 @@ impl DaemonRuntime {
         // cannot disconnect before the bus match rule is installed. Start draining the stream
         // immediately so >64 bus signals during startup cannot fill zbus's bounded queue and
         // stall socket-reader for subsequent NameHasOwner / RequestName calls.
+        debug!(bus_name = %bus_name, "Daemon startup: subscribing to NameOwnerChanged");
         let early_noc_stream = match zbus::fdo::DBusProxy::new(&connection).await {
             Err(err) => {
                 warn!("Failed to create DBusProxy for NameOwnerChanged watcher: {err}");
@@ -943,6 +944,7 @@ impl DaemonRuntime {
             tokio::task::yield_now().await;
         }
 
+        debug!(bus_name = %bus_name, "Daemon startup: registering D-Bus service objects");
         if let Err(err) = register_uccd_service(&connection, Arc::clone(&backend), authorizer).await
         {
             backend.set_activation_pending(false);
@@ -962,6 +964,7 @@ impl DaemonRuntime {
             }
         }
 
+        debug!(bus_name = %bus_name, "Daemon startup: requesting primary bus name");
         tokio::select! {
             biased;
             _ = &mut shutdown_fut => {
@@ -1019,6 +1022,7 @@ impl DaemonRuntime {
 
         // Wait until EVERY timed-out predecessor cleanup + in-flight hardware op on this bus_name
         // settles before touching hardware (`M8-HANDOFF-02`, `03`, `M8-LIFE-02`).
+        debug!(bus_name = %bus_name, "Daemon startup: waiting for predecessor shutdown");
         let inherited_cpu_defaults = tokio::select! {
             biased;
             _ = &mut shutdown_fut => {
@@ -2047,6 +2051,7 @@ impl DaemonRuntime {
     /// `bus_name`, and runs hardware teardown on a detached OS thread strictly within `timeout`
     /// so even `tokio::runtime::Runtime` drop is bounded (`M8-RECHECK-02`, `M8-LIFE-01`, `02`).
     pub async fn shutdown(self, timeout: Duration) {
+        debug!(bus_name = %self.bus_name, ?timeout, "Daemon shutdown started");
         let deadline =
             tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + timeout;
         self.backend.begin_shutdown();

@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Bundled license texts, origin attributions, and Cargo workspace package inventory.
+
+const LICENSE_TXT: &str = include_str!("../../../LICENSE");
+const COPYING_TXT: &str = include_str!("../../../COPYING");
+const THIRD_PARTY_TXT: &str = include_str!("../../../THIRD_PARTY.md");
+const PROJECT_ORIGINS_TXT: &str = include_str!("../../../PROJECT_ORIGINS.md");
+const CARGO_LOCK: &str = include_str!("../Cargo.lock");
+
+const UWCC_NOTICE: &str = "\
+uwcc-rs Linux Kernel Module: GPL-2.0-only\n\
+kernel/uwcc-rs/src/uwcc_rs.rs, acpi_shim.c, validation.rs\n\n\
+UAPI IOCTL header: GPL-2.0-only WITH Linux-syscall-note\n\
+Separate kernel package; userspace suite license (GPL-3.0-or-later) does not relabel external kernel drivers.";
+
+pub struct DocEntry {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub summary: &'static str,
+    pub body: &'static str,
+    pub is_markdown: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocBlock {
+    pub kind: i32,
+    pub text: String,
+    pub col2: String,
+    pub col3: String,
+}
+
+pub struct PkgEntry {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub license: &'static str,
+}
+
+pub fn license_docs() -> Vec<DocEntry> {
+    vec![
+        DocEntry {
+            id: "license",
+            title: "LICENSE",
+            summary: "GPL-3.0-or-later · © 2026 Frixit",
+            body: LICENSE_TXT,
+            is_markdown: false,
+        },
+        DocEntry {
+            id: "copying",
+            title: "GNU GPL v3 · COPYING",
+            summary: "Full GNU General Public License v3 text",
+            body: COPYING_TXT,
+            is_markdown: false,
+        },
+        DocEntry {
+            id: "uwcc",
+            title: "uwcc-rs · GPL-2.0-only & Linux-syscall-note",
+            summary: "Kernel driver and UAPI licensing boundary",
+            body: UWCC_NOTICE,
+            is_markdown: false,
+        },
+        DocEntry {
+            id: "third_party",
+            title: "THIRD_PARTY.md",
+            summary: "Slint · ICU4X · BlueZ · systemd · Polkit · NVML · TUXEDO",
+            body: THIRD_PARTY_TXT,
+            is_markdown: true,
+        },
+    ]
+}
+
+pub fn credit_docs() -> Vec<DocEntry> {
+    vec![
+        DocEntry {
+            id: "origins",
+            title: "PROJECT_ORIGINS.md",
+            summary: "Provenance, source snapshots and attribution",
+            body: PROJECT_ORIGINS_TXT,
+            is_markdown: true,
+        },
+        DocEntry {
+            id: "third_party",
+            title: "THIRD_PARTY.md",
+            summary: "Open-source acknowledgements and dependencies",
+            body: THIRD_PARTY_TXT,
+            is_markdown: true,
+        },
+    ]
+}
+
+fn known_license(name: &str) -> &'static str {
+    if name.starts_with("ucc-") || name == "uccd" || name == "xtask" {
+        return "GPL-3.0-or-later";
+    }
+    if name.starts_with("i-slint-") || name == "slint" || name == "slint-build" {
+        return "GPL-3.0-only / Royalty-free";
+    }
+    if name.starts_with("icu_")
+        || name == "litemap"
+        || name == "tinystr"
+        || name == "writeable"
+        || name == "yoke"
+        || name == "zerofrom"
+        || name == "zerovec"
+    {
+        return "Unicode-3.0";
+    }
+    if name == "ksni" {
+        return "Unlicense / Apache-2.0";
+    }
+    if name == "windows" || name == "windows-sys" || name.starts_with("windows-") {
+        return "MIT OR Apache-2.0";
+    }
+    if name == "nvml-wrapper" || name == "nvml-wrapper-sys" {
+        return "MIT OR Apache-2.0";
+    }
+    if name == "r-efi" {
+        return "MIT OR Apache-2.0 OR LGPL-2.1-or-later";
+    }
+    "MIT / Apache-2.0"
+}
+
+pub fn all_packages() -> Vec<PkgEntry> {
+    let mut out = Vec::new();
+    let mut name: Option<&str> = None;
+    let mut version: Option<&str> = None;
+    for raw in CARGO_LOCK.lines() {
+        let line = raw.trim();
+        if line == "[[package]]" {
+            if let (Some(n), Some(v)) = (name.take(), version.take()) {
+                out.push(PkgEntry {
+                    name: n,
+                    version: v,
+                    license: known_license(n),
+                });
+            }
+            name = None;
+            version = None;
+        } else if let Some(rest) = line.strip_prefix("name = \"") {
+            name = rest.strip_suffix('"');
+        } else if let Some(rest) = line.strip_prefix("version = \"") {
+            version = rest.strip_suffix('"');
+        }
+    }
+    if let (Some(n), Some(v)) = (name, version) {
+        out.push(PkgEntry {
+            name: n,
+            version: v,
+            license: known_license(n),
+        });
+    }
+    out
+}
+
+pub fn packages(query: &str) -> (usize, Vec<PkgEntry>) {
+    let all = all_packages();
+    let total = all.len();
+    let q = query.trim().to_ascii_lowercase();
+    let filtered = if q.is_empty() {
+        all
+    } else {
+        all.into_iter()
+            .filter(|p| {
+                p.name.to_ascii_lowercase().contains(&q)
+                    || p.version.to_ascii_lowercase().contains(&q)
+                    || p.license.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    };
+    (total, filtered)
+}
+
+fn clean_inline_md(s: &str) -> String {
+    let mut links_resolved = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        links_resolved.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find(']') {
+            let after_close = &after_open[close + 1..];
+            if let Some(after_paren) = after_close.strip_prefix('(') {
+                if let Some(end_paren) = after_paren.find(')') {
+                    let label = &after_open[..close];
+                    let target = after_paren[..end_paren].trim();
+                    links_resolved.push_str(label);
+                    if target.starts_with("http://") || target.starts_with("https://") {
+                        links_resolved.push_str(" (");
+                        links_resolved.push_str(target);
+                        links_resolved.push(')');
+                    }
+                    rest = &after_paren[end_paren + 1..];
+                    continue;
+                }
+            }
+        }
+        links_resolved.push('[');
+        rest = after_open;
+    }
+    links_resolved.push_str(rest);
+    links_resolved
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+}
+
+fn doc_block(kind: i32, text: impl Into<String>) -> DocBlock {
+    DocBlock {
+        kind,
+        text: text.into(),
+        col2: String::new(),
+        col3: String::new(),
+    }
+}
+
+fn is_table_divider(cells: &[&str]) -> bool {
+    !cells.is_empty()
+        && cells
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+}
+
+pub fn parse_doc_blocks(body: &str, is_markdown: bool) -> Vec<DocBlock> {
+    let mut out = Vec::new();
+    if !is_markdown {
+        let mut para = Vec::new();
+        let flush_plain = |buf: &mut Vec<String>, dest: &mut Vec<DocBlock>| {
+            if !buf.is_empty() {
+                dest.push(doc_block(0, buf.join("\n")));
+                buf.clear();
+            }
+        };
+        for raw in body.lines() {
+            if raw.trim().is_empty() {
+                flush_plain(&mut para, &mut out);
+            } else {
+                para.push(raw.to_string());
+            }
+        }
+        flush_plain(&mut para, &mut out);
+        return out;
+    }
+
+    let mut para = Vec::new();
+    let mut code = Vec::new();
+    let mut in_code = false;
+    let mut in_table = false;
+    let flush_para = |buf: &mut Vec<String>, dest: &mut Vec<DocBlock>| {
+        if !buf.is_empty() {
+            dest.push(doc_block(0, buf.join(" ")));
+            buf.clear();
+        }
+    };
+
+    for raw in body.lines() {
+        let t = raw.trim();
+        if t.starts_with("```") {
+            flush_para(&mut para, &mut out);
+            in_table = false;
+            if in_code {
+                if !code.is_empty() {
+                    out.push(doc_block(5, code.join("\n")));
+                    code.clear();
+                }
+                in_code = false;
+            } else {
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code.push(raw.to_string());
+            continue;
+        }
+        if t.is_empty() {
+            flush_para(&mut para, &mut out);
+            in_table = false;
+            continue;
+        }
+        if (t == "---" || t == "***" || t == "___")
+            && t.chars().all(|c| c == t.chars().next().unwrap_or('-'))
+        {
+            flush_para(&mut para, &mut out);
+            in_table = false;
+            out.push(doc_block(6, ""));
+            continue;
+        }
+        if let Some(h) = t.strip_prefix("### ") {
+            flush_para(&mut para, &mut out);
+            in_table = false;
+            out.push(doc_block(3, clean_inline_md(h.trim())));
+            continue;
+        }
+        if let Some(h) = t.strip_prefix("## ") {
+            flush_para(&mut para, &mut out);
+            in_table = false;
+            out.push(doc_block(2, clean_inline_md(h.trim())));
+            continue;
+        }
+        if let Some(h) = t.strip_prefix("# ") {
+            flush_para(&mut para, &mut out);
+            in_table = false;
+            out.push(doc_block(1, clean_inline_md(h.trim())));
+            continue;
+        }
+        if t.starts_with('|') && t.ends_with('|') && t.len() >= 2 {
+            flush_para(&mut para, &mut out);
+            let inner = &t[1..t.len() - 1];
+            let raw_cells: Vec<&str> = inner.split('|').map(|c| c.trim()).collect();
+            if is_table_divider(&raw_cells) {
+                continue;
+            }
+            let c1 = raw_cells
+                .first()
+                .copied()
+                .map(clean_inline_md)
+                .unwrap_or_default();
+            let c2 = raw_cells
+                .get(1)
+                .copied()
+                .map(clean_inline_md)
+                .unwrap_or_default();
+            let c3 = if raw_cells.len() > 2 {
+                raw_cells[2..]
+                    .iter()
+                    .map(|c| clean_inline_md(c))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            } else {
+                String::new()
+            };
+            let kind = if !in_table { 7 } else { 8 };
+            in_table = true;
+            out.push(DocBlock {
+                kind,
+                text: c1,
+                col2: c2,
+                col3: c3,
+            });
+            continue;
+        }
+        in_table = false;
+        if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            flush_para(&mut para, &mut out);
+            out.push(doc_block(4, clean_inline_md(item.trim())));
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("> ") {
+            para.push(clean_inline_md(rest.trim()));
+        } else {
+            para.push(clean_inline_md(t));
+        }
+    }
+    flush_para(&mut para, &mut out);
+    if !code.is_empty() {
+        out.push(doc_block(5, code.join("\n")));
+    }
+    out
+}
+
+pub fn open_doc_blocks(id: &str) -> Vec<DocBlock> {
+    if id.is_empty() {
+        return Vec::new();
+    }
+    license_docs()
+        .into_iter()
+        .chain(credit_docs())
+        .find(|d| d.id == id)
+        .map(|d| parse_doc_blocks(d.body, d.is_markdown))
+        .unwrap_or_default()
+}
