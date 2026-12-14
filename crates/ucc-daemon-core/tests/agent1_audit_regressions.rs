@@ -1075,10 +1075,104 @@ fn rc007_pending_cas_blocks_new_non_cas_admission() {
     );
 
     release.wait();
-    let _ = t1.join().unwrap();
-    let _ = t_cas.join().unwrap();
+    let r1 = t1.join().unwrap();
+    assert!(matches!(r1.outcome, ActionOutcome::Applied { .. }));
+    let r_cas = t_cas.join().unwrap();
+    assert!(
+        matches!(
+            r_cas.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::StaleRevision
+        ),
+        "CAS waiter must see StaleRevision after t1 advanced revision, got {:?}",
+        r_cas.outcome
+    );
     let r_non_cas = t_non_cas.join().unwrap();
     assert!(matches!(r_non_cas.outcome, ActionOutcome::Applied { .. }));
+
+    arbiter.shutdown_workers();
+}
+
+// ============================================================================
+// RC-011: ApplyProfile & pass-through CoreCommands commit StateStore revision
+//         and stale CAS fails fast without waiting on in-flight non-CAS.
+// ============================================================================
+#[test]
+fn rc011_apply_profile_and_passthrough_commit_revision_and_fast_fail_stale_cas() {
+    struct OkPort;
+    impl ActionHardwarePort for OkPort {
+        fn execute_domain_command(
+            &self,
+            _cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<serde_json::Value, ActionError> {
+            Ok(serde_json::json!({"ok": true}))
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::new(MockDeterministicClock::new([0x68; 16], 1_000, 1_000, 0)),
+        false,
+        Arc::new(OkPort),
+    );
+
+    let rev0 = store.load().published_revision;
+    let resp_apply = exec.execute(make_env(
+        801,
+        ActionPayload::Core(CoreCommand::ApplyProfile {
+            profile_json: r#"{"name":"Quiet"}"#.into(),
+        }),
+        None,
+    ));
+    let rev1 = match resp_apply.outcome {
+        ActionOutcome::Applied { generation, .. } => generation,
+        other => panic!("expected Applied for ApplyProfile, got {other:?}"),
+    };
+    assert!(rev1 > rev0, "ApplyProfile must advance published_revision");
+
+    let resp_pass = exec.execute(make_env(
+        802,
+        ActionPayload::Core(CoreCommand::SetChargeThresholds {
+            start_percent: 40,
+            end_percent: 80,
+        }),
+        None,
+    ));
+    let rev2 = match resp_pass.outcome {
+        ActionOutcome::Applied { generation, .. } => generation,
+        other => panic!("expected Applied for SetChargeThresholds, got {other:?}"),
+    };
+    assert!(
+        rev2 > rev1,
+        "pass-through CoreCommand must advance published_revision"
+    );
+    assert!(store.load().desired.revisions.charging_gen >= 1);
+
+    // Stale CAS with rev0 must immediately fail with StaleRevision.
+    let mut env_stale = make_env(
+        803,
+        ActionPayload::Core(CoreCommand::SetChargeThresholds {
+            start_percent: 50,
+            end_percent: 90,
+        }),
+        None,
+    );
+    env_stale.request.expected_revision = Some(rev0);
+    let stale = exec.execute(env_stale);
+    assert!(matches!(
+        stale.outcome,
+        ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::StaleRevision
+    ));
 
     arbiter.shutdown_workers();
 }

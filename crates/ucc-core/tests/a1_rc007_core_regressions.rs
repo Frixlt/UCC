@@ -323,14 +323,33 @@ fn w7_03_pump_point_serde_rejects_forbidden_v12_level() {
         PumpPoint::new(50, 3)
     );
 
+    let err_fp = serde_json::from_str::<FanProfile>(
+        r#"{"id":"bad","name":"bad","tableCPU":[],"tableGPU":[],"tablePump":[{"temp":50,"speed":4}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_fp.contains("3"),
+        "expected pump speed error, got {err_fp}"
+    );
     assert!(serde_json::from_str::<FanProfile>(
-        r#"{"name":"bad","tableCPU":[],"tableGPU":[],"tablePump":[{"temp":50,"speed":4}]}"#
+        r#"{"id":"ok","name":"ok","tableCPU":[],"tableGPU":[],"tablePump":[{"temp":50,"speed":3}]}"#,
     )
-    .is_err());
+    .is_ok());
+
+    let err_tc = serde_json::from_str::<TemporaryFanCurves>(
+        r#"{"cpu":[],"gpu":[],"water_cooler_fan":[],"pump":[{"temp":50,"speed":4}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_tc.contains("3"),
+        "expected pump speed error, got {err_tc}"
+    );
     assert!(serde_json::from_str::<TemporaryFanCurves>(
-        r#"{"cpu":[],"gpu":[],"pump":[{"temp":50,"speed":4}]}"#
+        r#"{"cpu":[],"gpu":[],"water_cooler_fan":[],"pump":[{"temp":50,"speed":3}]}"#,
     )
-    .is_err());
+    .is_ok());
 }
 
 #[test]
@@ -343,14 +362,33 @@ fn w16_11_fan_point_serde_rejects_speed_over_100_and_slice_clamps() {
         serde_json::from_str::<FanPoint>(r#"{"temp":50,"speed":100}"#).unwrap(),
         FanPoint::new(50, 100)
     );
+    let err_fp = serde_json::from_str::<FanProfile>(
+        r#"{"id":"bad","name":"bad","tableCPU":[{"temp":50,"speed":150}],"tableGPU":[],"tablePump":[]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_fp.contains("100"),
+        "expected fan speed error, got {err_fp}"
+    );
     assert!(serde_json::from_str::<FanProfile>(
-        r#"{"name":"bad","tableCPU":[{"temp":50,"speed":150}],"tableGPU":[],"tablePump":[]}"#
+        r#"{"id":"ok","name":"ok","tableCPU":[{"temp":50,"speed":100}],"tableGPU":[],"tablePump":[]}"#,
     )
-    .is_err());
+    .is_ok());
+
+    let err_tc = serde_json::from_str::<TemporaryFanCurves>(
+        r#"{"cpu":[{"temp":50,"speed":120}],"gpu":[],"water_cooler_fan":[],"pump":[]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_tc.contains("100"),
+        "expected fan speed error, got {err_tc}"
+    );
     assert!(serde_json::from_str::<TemporaryFanCurves>(
-        r#"{"cpu":[{"temp":50,"speed":120}],"gpu":[],"pump":[]}"#
+        r#"{"cpu":[{"temp":50,"speed":100}],"gpu":[],"water_cooler_fan":[],"pump":[]}"#,
     )
-    .is_err());
+    .is_ok());
 
     // Programmatically constructed out-of-range FanPoint must still clamp to 100%.
     let raw = [

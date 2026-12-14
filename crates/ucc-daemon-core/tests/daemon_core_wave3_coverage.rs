@@ -938,7 +938,12 @@ fn arbiter_queue_aborted_pruning_p3_eviction_starvation_and_handoff_replacement(
                 |_| 77u32,
             )
         });
+        let wait_start = std::time::Instant::now();
         while arbiter.queued_len(HardwareDomain::SysfsCpu, ArbiterPriority::P2Interactive) == 0 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for P2 enqueue"
+            );
             std::thread::yield_now();
         }
         release.wait();
@@ -977,7 +982,12 @@ fn arbiter_queue_aborted_pruning_p3_eviction_starvation_and_handoff_replacement(
                 |_| 1u32,
             )
         });
+        let wait_start = std::time::Instant::now();
         while arbiter.queued_len(HardwareDomain::SysfsCpu, ArbiterPriority::P3Periodic) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for P3 enqueue"
+            );
             std::thread::yield_now();
         }
 
@@ -1038,7 +1048,12 @@ fn arbiter_queue_aborted_pruning_p3_eviction_starvation_and_handoff_replacement(
                 )
             }));
         }
+        let wait_start = std::time::Instant::now();
         while arbiter.queued_len(HardwareDomain::SysfsCpu, ArbiterPriority::P2Interactive) < 9 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for 9 P2 enqueues"
+            );
             std::thread::yield_now();
         }
         let a_p3 = Arc::clone(&arbiter);
@@ -1054,7 +1069,12 @@ fn arbiter_queue_aborted_pruning_p3_eviction_starvation_and_handoff_replacement(
                 },
             )
         });
+        let wait_start = std::time::Instant::now();
         while arbiter.queued_len(HardwareDomain::SysfsCpu, ArbiterPriority::P3Periodic) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for P3 enqueue"
+            );
             std::thread::yield_now();
         }
         release.wait();
@@ -1145,7 +1165,12 @@ fn arbiter_queue_aborted_pruning_p3_eviction_starvation_and_handoff_replacement(
         let h1 = std::thread::spawn(move || {
             a_h1.execute_lifecycle_handoff(HardwareDomain::Ec, Duration::from_secs(2), |_| 1u32)
         });
+        let wait_start = std::time::Instant::now();
         while arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for P0 enqueue"
+            );
             std::thread::yield_now();
         }
 

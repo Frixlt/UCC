@@ -3192,14 +3192,11 @@ impl PlatformBackend for UwccBackend {
         {
             Ok(()) => {
                 lease.last_proof_cycle_seq = proof.cycle_seq();
-                if proof.cycle_seq() >= u64::MAX - 1 {
+                if proof.cycle_seq() >= u64::MAX - 1 || lease.next_seq >= u64::MAX - 1 {
                     lease.claimed = false;
                     self.deadman_claimed.store(false, Ordering::Release);
-                } else if let Some(next) = lease.next_seq.checked_add(1) {
-                    lease.next_seq = next;
                 } else {
-                    lease.claimed = false;
-                    self.deadman_claimed.store(false, Ordering::Release);
+                    lease.next_seq += 1;
                 }
                 Ok(())
             }
@@ -3229,8 +3226,8 @@ impl PlatformBackend for UwccBackend {
             .send_fan_heartbeat(lease.next_seq, lease.owner_generation, 0)
         {
             Ok(()) => {
-                if let Some(next) = lease.next_seq.checked_add(1) {
-                    lease.next_seq = next;
+                if lease.next_seq < u64::MAX - 1 {
+                    lease.next_seq += 1;
                 } else {
                     lease.claimed = false;
                     self.deadman_claimed.store(false, Ordering::Release);

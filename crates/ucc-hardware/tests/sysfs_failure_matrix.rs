@@ -212,7 +212,7 @@ fn test_matrix_permission_denied() {
         let dir_path = harness.root.resolve(rel_path).expect("resolve path");
         fs::create_dir_all(&dir_path).expect("create dir node");
         let node = SysfsNode::<String>::new(&harness.root, rel_path);
-        assert!(matches!(node.read(), Err(SysfsError::Io { .. })));
+        assert!(matches!(node.read(), Err(SysfsError::PermissionDenied(_))));
         assert!(matches!(
             node.write(&"powersave".to_string()),
             Err(SysfsError::Io { .. })

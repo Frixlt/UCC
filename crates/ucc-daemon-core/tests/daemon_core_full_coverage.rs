@@ -954,12 +954,13 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
         let tok_q = tok.clone();
         let t_queued =
             std::thread::spawn(move || p_q.dispatch(make_cmd(50, OffloadLane::Misc), tok_q));
-        for _ in 0..2_000 {
-            if arbiter.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P2Interactive) >= 1
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        let wait_start = std::time::Instant::now();
+        while arbiter.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P2Interactive) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for SysfsDevice P2 enqueue"
+            );
+            std::thread::yield_now();
         }
 
         // Third concurrent P2 dispatch hits QueueFull -> Backpressure

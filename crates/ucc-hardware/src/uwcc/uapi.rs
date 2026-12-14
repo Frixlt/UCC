@@ -417,9 +417,9 @@ pub trait UwccTransport: Send + Sync {
                 "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token",
             ));
         }
-        if seq == u64::MAX {
+        if seq == 0 || seq == u64::MAX {
             return Err(PlatformError::InvalidArgument(
-                "Dead-man heartbeat seq must be < u64::MAX",
+                "Dead-man heartbeat seq must be in 1..u64::MAX",
             ));
         }
         if timeout_ms != 0 && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&timeout_ms) {
@@ -778,6 +778,7 @@ pub struct MockUwccTransport {
     fail_writes: AtomicBool,
     fail_heartbeat_enotty: AtomicBool,
     deadman_generation: AtomicU64,
+    deadman_last_seq: AtomicU64,
     info: Mutex<UwccInfo>,
     regs: Mutex<BTreeMap<u16, u8>>,
     smrw_table: Mutex<BTreeMap<u16, [u8; UWCC_SMRW_MAX_LEN]>>,
@@ -800,6 +801,7 @@ impl MockUwccTransport {
             fail_writes: AtomicBool::new(false),
             fail_heartbeat_enotty: AtomicBool::new(false),
             deadman_generation: AtomicU64::new(0),
+            deadman_last_seq: AtomicU64::new(0),
             info: Mutex::new(UwccInfo {
                 api_version: UWCC_API_VERSION,
                 project_id: super::CHASSIS_PROJECT_0X1A,
@@ -1091,14 +1093,49 @@ impl UwccTransport for MockUwccTransport {
                 .ok_or(PlatformError::InvalidArgument(
                     "Dead-man kernel lease token exhausted",
                 ))?;
+            self.deadman_last_seq.store(0, Ordering::Release);
             req.owner_generation = issued;
-        } else if req.owner_generation == 0
-            || req.owner_generation == u64::MAX
-            || req.seq == u64::MAX
-        {
-            return Err(PlatformError::InvalidArgument(
-                "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token and seq < u64::MAX",
-            ));
+        } else {
+            if req.owner_generation == 0
+                || req.owner_generation == u64::MAX
+                || req.seq == 0
+                || req.seq == u64::MAX
+            {
+                return Err(PlatformError::InvalidArgument(
+                    "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token and seq in 1..u64::MAX",
+                ));
+            }
+            let active_gen = self.deadman_generation.load(Ordering::Acquire);
+            if active_gen != 0 && req.owner_generation != active_gen {
+                #[cfg(unix)]
+                let source = std::io::Error::from_raw_os_error(libc::ESTALE);
+                #[cfg(not(unix))]
+                let source = std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "stale dead-man owner_generation",
+                );
+                return Err(PlatformError::Io {
+                    context: "MockUwccTransport::heartbeat",
+                    source,
+                });
+            }
+            let mut prev_seq = self.deadman_last_seq.load(Ordering::Acquire);
+            loop {
+                if req.seq <= prev_seq {
+                    return Err(PlatformError::InvalidArgument(
+                        "Dead-man heartbeat seq must strictly increase",
+                    ));
+                }
+                match self.deadman_last_seq.compare_exchange(
+                    prev_seq,
+                    req.seq,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => prev_seq = actual,
+                }
+            }
         }
         self.journal
             .lock()

@@ -769,3 +769,52 @@ fn rc010_uwcc_deadman_cycle_seq_saturation_and_smrw_table_limit() {
         "deadman lease must be marked unclaimed after consuming cycle_seq == u64::MAX - 1"
     );
 }
+
+// ============================================================================
+// RC-013: send_fan_heartbeat rejects seq==0 & replay; MockPlatformBackend
+//         mirrors u64::MAX - 1 deadman saturation release.
+// ============================================================================
+#[test]
+fn rc013_heartbeat_seq_validation_and_mock_deadman_saturation_parity() {
+    use ucc_hardware::platform::{
+        MockPlatformBackend, PlatformBackend, PlatformCapabilities, PlatformError,
+        ThermalCycleEvidence, ThermalCycleProof, ThermalPolicyVerdict,
+    };
+    use ucc_hardware::uwcc::uapi::{MockUwccTransport, UwccTransport};
+
+    // 1. R7-5: send_fan_heartbeat rejects seq == 0 and non-increasing seq.
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let gen = transport.claim_fan_owner(0).expect("claim");
+    assert!(matches!(
+        transport.send_fan_heartbeat(0, gen, 0),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+    assert!(transport.send_fan_heartbeat(1, gen, 0).is_ok());
+    assert!(matches!(
+        transport.send_fan_heartbeat(1, gen, 0),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+
+    // 2. R6-03 / R10-02: MockPlatformBackend releases deadman lease at cycle_seq == u64::MAX - 1.
+    let mut caps = PlatformCapabilities::default();
+    caps.device.number_of_fans = 2;
+    let mock = MockPlatformBackend::new(caps);
+    mock.set_mock_deadman_lease_claimed(true);
+    let mgen = mock.deadman_owner_generation().expect("mock gen");
+    let proof = ThermalCycleProof::issue_verified(ThermalCycleEvidence {
+        owner_generation: mgen,
+        cycle_seq: u64::MAX - 1,
+        sample_age_ms: 0,
+        max_sample_age_ms: 3000,
+        policy: ThermalPolicyVerdict::Normal,
+        actuator_readback_verified: true,
+        sensor_fresh: true,
+    })
+    .expect("valid max-1 proof");
+    mock.heartbeat_deadman_with_proof(proof)
+        .expect("final proof succeeds");
+    assert!(
+        !mock.is_deadman_lease_claimed(),
+        "MockPlatformBackend must release deadman lease after cycle_seq == u64::MAX - 1"
+    );
+}

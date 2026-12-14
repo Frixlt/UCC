@@ -1810,3 +1810,63 @@ fn rc008_048d_7000_zones_and_color_at_zero_brightness_do_not_block_subsequent_ec
         "EC rail must power off after write_lid_logo(off)"
     );
 }
+
+#[test]
+fn rc012_048d_7000_zones_at_zero_brightness_preserves_independent_lid_logo_active() {
+    let mock_7000 = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+        vendor_id: ITE_VENDOR_ID,
+        product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+        path: "/dev/hidraw-rc012".into(),
+    }]));
+    let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let ec_events_hook = Arc::clone(&ec_events);
+    let hook: EcLightbarPowerHook = Arc::new(move |on| {
+        ec_events_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(on);
+        Ok(())
+    });
+    let transport_7000 =
+        UniwillHidTransport::new(Arc::clone(&mock_7000) as _).with_ec_lightbar_power_hook(hook);
+
+    // Light up the lid logo independently, then set front brightness to 0.
+    transport_7000
+        .write_lid_logo_color(RgbColor::WHITE)
+        .expect("lid logo on");
+    transport_7000
+        .write_lightbar_brightness(0)
+        .expect("front brightness 0 while logo active");
+
+    // Stage 3 zones with Logo = BLACK while front brightness == 0 (no 0x08 sent).
+    // Must NOT clear lid_logo_active.
+    transport_7000
+        .write_lightbar_zones(&[
+            RgbColor::new(255, 0, 0),
+            RgbColor::new(0, 255, 0),
+            RgbColor::BLACK,
+        ])
+        .expect("stage zones with black logo at level 0");
+
+    // A subsequent brightness(0) must NOT emit stop_fx (0x08 0x05) or cut EC rail
+    // because the lid logo is still physically lit.
+    mock_7000.clear_reports();
+    ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    transport_7000
+        .write_lightbar_brightness(0)
+        .expect("brightness 0 must preserve lit lid logo");
+    let reports = mock_7000.recorded_reports();
+    assert!(
+        !reports
+            .iter()
+            .any(|(_, r)| r == &vec![0x08, 0x05, 0x00, 0, 0, 0, 0, 0]),
+        "brightness(0) must not emit stop_fx while lid logo remains active"
+    );
+    assert!(
+        ec_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "EC rail must stay powered while lid logo remains active"
+    );
+}

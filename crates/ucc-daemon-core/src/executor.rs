@@ -256,6 +256,11 @@ impl ActionExecutor {
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                 st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
                 active_changed = true;
+            } else if hw_applied && !has_temp_lease {
+                st.desired.revisions.profile_gen =
+                    st.desired.revisions.profile_gen.saturating_add(1);
+                st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
             }
             if hw_applied && !has_temp_lease {
                 self.degraded_resources
@@ -517,29 +522,26 @@ impl ActionExecutor {
                     .lease_manager
                     .effective_lease_dual(&LeaseResource::TempProfile, post_ns, post_boot)
                     .is_none();
-                if needs_active_reset && no_temp_lease {
-                    let mut new_active = String::new();
-                    let (rev, _) = self.state_store.commit_transition(|st| {
-                        if st.desired.active_profile_id == cur_active {
-                            st.desired.active_profile_id = st.desired.base_profile_id.clone();
-                        }
-                        if st.desired.active_profile_id == st.desired.base_profile_id {
-                            self.degraded_resources
-                                .fetch_and(!DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
-                        }
-                        new_active = st.desired.active_profile_id.clone();
-                        st.desired.revisions.profile_gen =
-                            st.desired.revisions.profile_gen.saturating_add(1);
-                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
-                    });
-                    self.publish_profile_applied(new_active, rev);
-                } else if !needs_active_reset && no_temp_lease {
-                    let snap = self.state_store.load();
-                    if snap.desired.active_profile_id == snap.desired.base_profile_id {
+                let mut new_active = String::new();
+                let (rev, _) = self.state_store.commit_transition(|st| {
+                    if needs_active_reset
+                        && no_temp_lease
+                        && st.desired.active_profile_id == cur_active
+                    {
+                        st.desired.active_profile_id = st.desired.base_profile_id.clone();
+                    }
+                    if no_temp_lease && st.desired.active_profile_id == st.desired.base_profile_id {
                         self.degraded_resources
                             .fetch_and(!DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
                     }
+                    new_active = st.desired.active_profile_id.clone();
+                    st.desired.revisions.profile_gen =
+                        st.desired.revisions.profile_gen.saturating_add(1);
+                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
+                });
+                if needs_active_reset && no_temp_lease {
+                    self.publish_profile_applied(new_active, rev);
                 }
                 drop(_profile_io);
                 let fan_degraded = self

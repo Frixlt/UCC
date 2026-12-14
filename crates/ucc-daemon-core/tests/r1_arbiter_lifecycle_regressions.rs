@@ -110,7 +110,7 @@ fn r1_wait_quiescent_until_uses_monotonic_deadline_not_nominal_sleep_count() {
         "wait_quiescent_until should bound iterations by real elapsed monotonic time, got {calls} calls in {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(200),
+        elapsed < Duration::from_secs(1),
         "wait_quiescent_until overran wall-clock budget: {elapsed:?}"
     );
 

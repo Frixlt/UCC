@@ -478,12 +478,13 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
         let disp_t = std::thread::spawn(move || {
             p2.dispatch(effect_cmd(3, OffloadLane::Display), auth_token(active_ep))
         });
-        for _ in 0..2_000 {
-            if arbiter.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P2Interactive) >= 1
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        let wait_start = std::time::Instant::now();
+        while arbiter.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P2Interactive) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for SysfsDevice P2 enqueue"
+            );
+            std::thread::yield_now();
         }
 
         // Engage P0 fence so epoch advances while disp_t is queued.
@@ -652,11 +653,13 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
                 |_tok| 99u8,
             )
         });
-        for _ in 0..2000 {
-            if arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) >= 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        let wait_start = std::time::Instant::now();
+        while arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for EC P0 enqueue"
+            );
+            std::thread::yield_now();
         }
 
         let a_sd1 = Arc::clone(&arbiter);
@@ -1723,12 +1726,14 @@ fn controllers_lease_state_event_bus_and_telemetry_coverage() {
         let cool_ref = Arc::new(cooling);
         let c2 = Arc::clone(&cool_ref);
         let pump_t =
-            std::thread::spawn(move || c2.set_water_cooler_pump_voltage(11, 2_000, |_v| Ok(())));
-        for _ in 0..2000 {
-            if arbiter.queued_len(HardwareDomain::BleCooler, ArbiterPriority::P2Interactive) >= 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::spawn(move || c2.set_water_cooler_pump_voltage(2, 2_000, |_v| Ok(())));
+        let wait_start = std::time::Instant::now();
+        while arbiter.queued_len(HardwareDomain::BleCooler, ArbiterPriority::P2Interactive) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for BleCooler P2 enqueue"
+            );
+            std::thread::yield_now();
         }
         let _ = arbiter.engage_p0_fence(OwnershipState::Revoking(0));
         release.wait();

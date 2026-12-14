@@ -1069,30 +1069,198 @@ fn r2_wire_dtos_events_and_commands_serde_roundtrip() {
         assert_eq!(dec, origin);
     }
 
-    // 6. Representative CoreCommand variants
+    // 6. All 34 CoreCommand variants wrapped in ActionPayload::Core & ActionRequest
     let commands = vec![
         CoreCommand::SetActiveProfile {
             profile_id: "default".into(),
+        },
+        CoreCommand::ApplyProfile {
+            profile_json: r#"{"name":"Quiet"}"#.into(),
         },
         CoreCommand::SetTempProfile {
             profile_id: "quiet".into(),
         },
         CoreCommand::ClearTempProfile,
+        CoreCommand::AddCustomProfile {
+            profile_json: r#"{"name":"Custom1"}"#.into(),
+        },
+        CoreCommand::SaveCustomProfile {
+            profile_json: r#"{"name":"Custom1"}"#.into(),
+        },
+        CoreCommand::UpdateCustomProfile {
+            profile_json: r#"{"name":"Custom1"}"#.into(),
+        },
+        CoreCommand::DeleteCustomProfile {
+            profile_id: "custom1".into(),
+        },
+        CoreCommand::SetManualPowerMode {
+            mode: "balanced".into(),
+        },
+        CoreCommand::SetStateMap {
+            state_key: "ac".into(),
+            profile_id: "default".into(),
+        },
+        CoreCommand::SetBatchStateMap {
+            entries: vec![
+                ("ac".into(), "default".into()),
+                ("bat".into(), "quiet".into()),
+            ],
+        },
+        CoreCommand::SetModeButtonAction {
+            action: "cycle_profile".into(),
+        },
         CoreCommand::ApplyFanProfiles {
             fan_profiles_json: "{}".into(),
         },
         CoreCommand::RevertFanProfiles,
+        CoreCommand::SetNvidiaPowerOffset { offset_watts: 10 },
         CoreCommand::SetDisplayBrightness { percent: 65 },
+        CoreCommand::SetWebcam { enabled: true },
+        CoreCommand::SetFnLockStatus { enabled: false },
+        CoreCommand::SetMuxBootMode { mode: 1 },
+        CoreCommand::SetChargeThresholds {
+            start_percent: 40,
+            end_percent: 80,
+        },
+        CoreCommand::SetChargeProfile {
+            profile: "stationary".into(),
+        },
+        CoreCommand::SetPowerDeviceSettings {
+            settings_json: "{}".into(),
+        },
+        CoreCommand::SetKeyboardBacklightStates {
+            states_json: "{}".into(),
+        },
+        CoreCommand::SetLightbarSettings {
+            settings_json: "{}".into(),
+        },
+        CoreCommand::SetWaterCoolerFanSpeed { percent: 50 },
+        CoreCommand::SetWaterCoolerPumpVoltage { voltage_code: 2 },
+        CoreCommand::SetWaterCoolerAutoControl { enabled: true },
+        CoreCommand::EnableWaterCooler { enabled: true },
         CoreCommand::SetSensorDataCollectionStatus { enabled: true },
-        CoreCommand::SetModeButtonAction {
-            action: "cycle_profile".into(),
+        CoreCommand::AcquireLease {
+            resource: LeaseResource::TempProfile,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(5_000),
+            payload: json!({"profile_id": "quiet"}),
+        },
+        CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: None,
+            payload: json!({"cpu": []}),
+        },
+        CoreCommand::AcquireLease {
+            resource: LeaseResource::PowerInhibit,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(1_000),
+            payload: json!({}),
+        },
+        CoreCommand::AcquireLease {
+            resource: LeaseResource::Custom("vendor.boost".into()),
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(2_000),
+            payload: json!({"level": 1}),
+        },
+        CoreCommand::ReleaseLease { lease_id: 77 },
+        CoreCommand::RegisterPowerRequest {
+            app_id: "org.example.app".into(),
+            mode: "performance".into(),
+            ttl_ms: Some(10_000),
+        },
+        CoreCommand::UnregisterPowerRequest {
+            app_id: "org.example.app".into(),
+        },
+        CoreCommand::ManagePluginReserved {
+            plugin_id: "ext".into(),
         },
     ];
     for cmd in commands {
-        let s = serde_json::to_string(&cmd).expect("serialize CoreCommand");
-        let dec: CoreCommand = serde_json::from_str(&s).expect("deserialize CoreCommand");
-        assert_eq!(dec, cmd);
+        let payload = ActionPayload::Core(cmd);
+        let req = ActionRequest {
+            id: payload.action_id(),
+            schema_version: version,
+            idempotency_key: Some("k-roundtrip".into()),
+            expected_revision: Some(3),
+            deadline_ms: Some(5_000),
+            payload: payload.clone(),
+            lease: None,
+        };
+        let sp = serde_json::to_string(&payload).expect("serialize ActionPayload");
+        let dp: ActionPayload = serde_json::from_str(&sp).expect("deserialize ActionPayload");
+        assert_eq!(dp, payload);
+        let sr = serde_json::to_string(&req).expect("serialize ActionRequest");
+        let dr: ActionRequest = serde_json::from_str(&sr).expect("deserialize ActionRequest");
+        assert_eq!(dr, req);
     }
+
+    // 6b. ActionEnvelope, LeaseRequest, InputEdge::{Tap,Press,Release}, and #[serde(other)] fallbacks
+    let envelope = ucc_contracts::ActionEnvelope {
+        correlation_id: 909,
+        request: ActionRequest {
+            id: ActionId::new("core.profile.clear_temp"),
+            schema_version: version,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::ClearTempProfile),
+            lease: None,
+        },
+        origin: ActionOrigin::Dbus {
+            sender: ":1.99".into(),
+            uid: 1000,
+        },
+        auth: ucc_contracts::AuthContext {
+            principal: ucc_contracts::CallerPrincipal::unix_uid(1000, Some(":1.99".into())),
+            granted: PrivilegeLevel::Control,
+            trust_zone: ucc_contracts::TrustZone::Zone3UserSession,
+        },
+        session: Some(SessionIdentity {
+            connection_id: ":1.99".into(),
+            generation: 2,
+            principal: "uid:1000".into(),
+        }),
+    };
+    let env_json = serde_json::to_string(&envelope).expect("serialize ActionEnvelope");
+    let env_dec: ucc_contracts::ActionEnvelope =
+        serde_json::from_str(&env_json).expect("deserialize ActionEnvelope");
+    assert_eq!(env_dec, envelope);
+
+    let lease_req = ucc_contracts::LeaseRequest {
+        resource: LeaseResource::Custom("vendor.custom".into()),
+        scope: LeaseScope::SessionBound,
+        priority: LeasePriority::User,
+        principal: ucc_contracts::CallerPrincipal::unix_uid(1000, Some(":1.99".into())),
+        session: Some(SessionIdentity {
+            connection_id: ":1.99".into(),
+            generation: 2,
+            principal: "uid:1000".into(),
+        }),
+        ttl_ms: Some(30_000),
+        revoke_on_power_state_change: true,
+        is_active_console: true,
+        payload: json!({"mode": "boost"}),
+    };
+    let lr_json = serde_json::to_string(&lease_req).expect("serialize LeaseRequest");
+    let lr_dec: ucc_contracts::LeaseRequest =
+        serde_json::from_str(&lr_json).expect("deserialize LeaseRequest");
+    assert_eq!(lr_dec, lease_req);
+
+    for edge in [InputEdge::Tap, InputEdge::Press, InputEdge::Release] {
+        let es = serde_json::to_string(&edge).expect("serialize InputEdge");
+        let ed: InputEdge = serde_json::from_str(&es).expect("deserialize InputEdge");
+        assert_eq!(ed, edge);
+    }
+
+    assert_eq!(
+        serde_json::from_str::<ActionErrorCode>(r#""future_v2_code""#).unwrap(),
+        ActionErrorCode::Unknown
+    );
+    assert_eq!(
+        serde_json::from_str::<CapabilityDomain>(r#""future_domain""#).unwrap(),
+        CapabilityDomain::Unknown
+    );
 
     // 7. All SystemEvent variants
     let events = vec![

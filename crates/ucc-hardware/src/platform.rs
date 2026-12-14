@@ -1804,6 +1804,10 @@ impl PlatformBackend for MockPlatformBackend {
         }
         let mut prev = self.last_proof_cycle_seq.load(Ordering::SeqCst);
         loop {
+            if prev >= u64::MAX - 1 {
+                self.deadman_lease_claimed.store(false, Ordering::SeqCst);
+                return Err(PlatformError::Unavailable);
+            }
             if seq <= prev {
                 return Err(PlatformError::InvalidArgument(
                     "ThermalCycleProof cycle_seq replay or out-of-order",
@@ -1820,6 +1824,9 @@ impl PlatformBackend for MockPlatformBackend {
             }
         }
         self.heartbeat_count.fetch_add(1, Ordering::SeqCst);
+        if seq >= u64::MAX - 1 {
+            self.deadman_lease_claimed.store(false, Ordering::SeqCst);
+        }
         Ok(())
     }
 

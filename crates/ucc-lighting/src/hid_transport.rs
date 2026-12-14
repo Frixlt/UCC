@@ -1610,16 +1610,11 @@ impl UniwillHidTransport {
                     state.lid_logo_active = logo_active;
                 }
                 state.lightbar_7000_active_zones = updated_front_zones;
-            } else {
-                // Only 0x14 color registers were staged while brightness == 0; no 0x08 apply
-                // illuminated any zone. Never mark zones/logo active when level == 0 so a
-                // subsequent brightness(0) or lid-logo(off) can still emit stop_fx and power off EC.
-                if logo_written == Some(false) {
-                    state.lid_logo_active = false;
-                }
-                if updated_front_zones == 0 {
-                    state.lightbar_7000_active_zones = 0;
-                }
+            } else if updated_front_zones == 0 {
+                // Only 0x14 color registers were staged while brightness == 0; no 0x08 apply/off
+                // packet was transmitted, so never mark front zones active or clear an
+                // independently lit lid logo.
+                state.lightbar_7000_active_zones = 0;
             }
             if !any_non_black
                 && !state.lid_logo_active
