@@ -77,6 +77,20 @@ const HIDIOCGRAWINFO: u32 = (IOC_READ << 30)
     | (HIDRAW_IOC_MAGIC << 8)
     | HIDRAW_NR_GRAWINFO;
 
+/// Returns the safe inter-packet pause required after sending an ITE HID feature report
+/// (clean-room `HIDManager.WriteFeature` timing: 100 ms for `0x14` flash save, 20 ms for
+/// effect/palette/power commands `0x08`/`0x14`/`0x1A`, 1 ms for frame rows and read queries).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn hidraw_post_feature_delay(report: &[u8]) -> std::time::Duration {
+    if report.first() == Some(&0x14) && report.get(7) == Some(&0x01) {
+        std::time::Duration::from_millis(100)
+    } else if matches!(report.first(), Some(0x08 | 0x14 | 0x1A)) {
+        std::time::Duration::from_millis(20)
+    } else {
+        std::time::Duration::from_millis(1)
+    }
+}
+
 /// Computes Linux `HIDIOCSFEATURE(len)` (`_IOC(_IOC_WRITE|_IOC_READ, 'H', 0x06, len)`).
 pub const fn hidiocsfeature_request(len: usize) -> Option<u32> {
     if len == 0 || len > HIDRAW_MAX_FEATURE_REPORT_LEN {
@@ -759,7 +773,7 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 }
                 return Err(LightingError::Io(err));
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(hidraw_post_feature_delay(report));
             Ok(())
         })
     }
@@ -1107,5 +1121,33 @@ mod tests {
             vec!["hidraw0".to_string()],
             "equivalent paths must share a single normalized cache key"
         );
+    }
+
+    #[test]
+    fn hidraw_post_feature_delay_matches_oem_pacing() {
+        use std::time::Duration;
+
+        assert_eq!(
+            hidraw_post_feature_delay(&[0x14, 0x02, 0x01, 255, 0, 0, 0, 0x01]),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            hidraw_post_feature_delay(&[0x14, 0x02, 0x01, 255, 0, 0, 0, 0x00]),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            hidraw_post_feature_delay(&[0x08, 0x22, 0x01, 0x01, 100, 0x01, 0, 0]),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            hidraw_post_feature_delay(&[0x1A, 0x02, 0x01, 0x04, 0, 0, 0, 0x01]),
+            Duration::from_millis(20)
+        );
+        for cmd in [0x16u8, 0x12, 0x26, 0x80, 0x88, 0xA2] {
+            assert_eq!(
+                hidraw_post_feature_delay(&[cmd, 0, 0, 0, 0, 0, 0, 0]),
+                Duration::from_millis(1)
+            );
+        }
     }
 }

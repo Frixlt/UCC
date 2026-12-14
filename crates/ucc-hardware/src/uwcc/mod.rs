@@ -214,9 +214,35 @@ pub mod uwcc_ec_reg {
     pub const PROJECT_ID: u16 = 0x0740;
     /// `BIT(2)` of `0x0741`: EC activation handshake request (EC clears BIT(2) upon ACK).
     pub const AP_OEM_ACTIVATION_ACK_BIT: u8 = 1 << 2;
+    /// `BIT(3)` of `0x0741`: `ITE_KBD_EFFECT_REACTIVE` EC keystroke forwarding enable.
+    pub const KBD_REACTIVE_BIT: u8 = 1 << 3;
     /// `0x07C6` (`EC_ADDR_AP_OEM_6`): `BIT(2)` (`ENABLE_UNIVERSAL_FAN_CTRL`) latches RamFan 1.5 tables.
     pub const AP_OEM_6: u16 = 0x07C6;
     pub const AP_OEM_6_UNIVERSAL_FAN_BIT: u8 = 1 << 2;
+
+    /// AC adapter detected voltage in `0.1 V` units (`0x0448`, RO, e.g. `200` = `20.0 V`).
+    pub const ADAPTER_VOLTAGE_DECI_V: u16 = 0x0448;
+    /// AC adapter current/power rating register (`0x0449`, RO).
+    pub const ADAPTER_CURRENT_RATING: u16 = 0x0449;
+    /// AC adapter type & turbo capability flags (`0x049F`, RO).
+    pub const ADAPTER_STATUS_TYPE: u16 = 0x049F;
+    pub const ADAPTER_TURBO_SUPPORT_BIT: u8 = 0x02;
+    pub const ADAPTER_TYPE_MASK: u8 = 0x78;
+
+    /// USB-C PD high-power / EPR state register (`0x07AC`, RO, `ECVER >= 0x86`).
+    pub const PD_HIGH_POWER_EPR: u16 = 0x07AC;
+    pub const PD_EPR_ACTIVE_BIT: u8 = 0x01;
+    /// DC barrel + Type-C PD connection status register (`0x07CC`).
+    pub const PD_PORT_STATUS: u16 = 0x07CC;
+    pub const PD_DC_CONNECTED_BIT: u8 = 0x01;
+    pub const PD_TYPEC_ACTIVE_MASK: u8 = 0x36;
+    /// Negotiated USB-C PD port 1/2 power limits in Watts (`0x07CD` / `0x07CE`, RO).
+    pub const PD_PORT1_WATTS: u16 = 0x07CD;
+    pub const PD_PORT2_WATTS: u16 = 0x07CE;
+
+    /// LED diode vendor identification registers (`0x073D` / `0x0742`, RO).
+    pub const LED_VENDOR_73D: u16 = 0x073D;
+    pub const LED_VENDOR_742: u16 = 0x0742;
 
     /// EC capability register (`0x078E` `EC_ADDR_FAN_CTRL`): `BIT(6)` = `RamFan 1.5` capable
     /// (gates whether `0x07A7..=0x07A9` are Turbo ceilings or Battery Saver limits).
@@ -1005,6 +1031,53 @@ impl UwccBackend {
         Ok((brightness > 0, r, g, b, brightness))
     }
 
+    /// Reads DC barrel and USB-C PD power adapter capabilities from EC telemetry registers.
+    pub fn read_power_adapter_info(&self) -> Result<PowerAdapterInfo, PlatformError> {
+        self.require_ec()?;
+        let raw_049f = self.transport.ec_read(uwcc_ec_reg::ADAPTER_STATUS_TYPE)?;
+        let raw_0448 = self
+            .transport
+            .ec_read(uwcc_ec_reg::ADAPTER_VOLTAGE_DECI_V)?;
+        let raw_07cc = self.transport.ec_read(uwcc_ec_reg::PD_PORT_STATUS)?;
+        let dc_connected = if (raw_07cc & 0x0F) != 0 {
+            (raw_07cc & uwcc_ec_reg::PD_DC_CONNECTED_BIT) != 0
+        } else {
+            (self.transport.ec_read(0x0490).unwrap_or(0) & 0x01) != 0
+        };
+        let usb_pd_connected = (raw_07cc & uwcc_ec_reg::PD_TYPEC_ACTIVE_MASK) != 0;
+        let pd1 = self.transport.ec_read(uwcc_ec_reg::PD_PORT1_WATTS)?;
+        let pd2 = self.transport.ec_read(uwcc_ec_reg::PD_PORT2_WATTS)?;
+        let pd_max = pd1.max(pd2);
+        let epr_active = (self
+            .transport
+            .ec_read(uwcc_ec_reg::PD_HIGH_POWER_EPR)
+            .unwrap_or(0)
+            & uwcc_ec_reg::PD_EPR_ACTIVE_BIT)
+            != 0;
+        Ok(PowerAdapterInfo {
+            dc_connected,
+            usb_pd_connected,
+            dc_watts: dc_connected
+                .then(|| decode_dc_adapter_watts(raw_049f))
+                .flatten(),
+            usb_pd_watts: (usb_pd_connected && pd_max > 0).then(|| u16::from(pd_max)),
+            voltage_mv: decode_adapter_voltage_mv(raw_0448),
+            epr_active,
+            turbo_supported: (raw_049f & uwcc_ec_reg::ADAPTER_TURBO_SUPPORT_BIT) != 0,
+        })
+    }
+
+    /// Enables or disables EC keystroke forwarding (`0x0741 BIT(3)`, `ITE_KBD_EFFECT_REACTIVE`)
+    /// for ITE 8291 reactive lighting presets, preserving `AP_EXIST` (`BIT(0)`) via masked RMW.
+    pub fn set_keyboard_reactive_forwarding(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.require_ec()?;
+        if enabled {
+            self.rmw_ec_bits(uwcc_ec_reg::AP_OEM, uwcc_ec_reg::KBD_REACTIVE_BIT, 0)
+        } else {
+            self.rmw_ec_bits(uwcc_ec_reg::AP_OEM, 0, uwcc_ec_reg::KBD_REACTIVE_BIT)
+        }
+    }
+
     fn require_available(&self) -> Result<(), PlatformError> {
         if !self.transport.is_available() {
             return Err(PlatformError::Unavailable);
@@ -1503,6 +1576,70 @@ fn probe_smrw_limits(
     }
 
     fallback_default()
+}
+
+/// Decoded AC barrel and USB-C PD power adapter capabilities reported by EC RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerAdapterInfo {
+    pub dc_connected: bool,
+    pub usb_pd_connected: bool,
+    pub dc_watts: Option<u16>,
+    pub usb_pd_watts: Option<u16>,
+    pub voltage_mv: Option<u32>,
+    pub epr_active: bool,
+    pub turbo_supported: bool,
+}
+
+/// Decodes DC barrel adapter wattage (`40..=420 W`) from `EC[0x049F] & 0x78`.
+pub fn decode_dc_adapter_watts(raw_049f: u8) -> Option<u16> {
+    match raw_049f & uwcc_ec_reg::ADAPTER_TYPE_MASK {
+        0x00 => Some(330),
+        0x08 => Some(230),
+        0x10 => Some(180),
+        0x18 => Some(150),
+        0x20 => Some(120),
+        0x28 => Some(90),
+        0x30 => Some(65),
+        0x38 => Some(40),
+        0x40 => Some(280),
+        0x48 => Some(210),
+        0x50 => Some(250),
+        0x58 => Some(420),
+        0x60 => Some(240),
+        _ => None,
+    }
+}
+
+/// Decodes EC adapter voltage register `0x0448` (`0.1 V` units) into millivolts.
+pub fn decode_adapter_voltage_mv(raw_0448: u8) -> Option<u32> {
+    if raw_0448 >= 50 {
+        Some(u32::from(raw_0448) * 100)
+    } else {
+        None
+    }
+}
+
+/// Maps raw EC BIOS project registers (`0x074D`, `0x074C`, `0x07CA`) to the canonical
+/// 74-case `BIOS_PROJECT_ID` enum value (including permutations `28..=30`, gap `41..=63`,
+/// and `-22` shift for `64..=73`).
+pub fn decode_bios_project_id(raw_074d: u8, raw_074c: u8, raw_07ca: u8) -> u8 {
+    let raw = if raw_074d > 0 {
+        raw_074d
+    } else if (raw_07ca & 1) != 0 {
+        raw_074c & 0x3F
+    } else {
+        raw_074c & 0x0F
+    };
+    match raw {
+        0..=27 => raw + 1,
+        28 => 0x1E,
+        29 => 0x1F,
+        30 => 0x1D,
+        31..=40 => raw + 1,
+        41..=63 => 0,
+        64..=73 => raw - 22,
+        _ => 0,
+    }
 }
 
 /// Combines tachometer high/low bytes into RPM with sane upper bound validation.
@@ -3909,5 +4046,81 @@ mod tests {
         let legacy_backend = UwccBackend::new(legacy_transport as _, None, None);
         assert_eq!(legacy_backend.capabilities().device.fans_min_speed, 20);
         assert!(legacy_backend.capabilities().device.fans_off_available);
+    }
+
+    #[test]
+    fn decodes_power_adapter_watts_voltage_bios_project_id_and_reactive_kbd_bit() {
+        let cases = [
+            (0x00, Some(330)),
+            (0x08, Some(230)),
+            (0x10, Some(180)),
+            (0x18, Some(150)),
+            (0x20, Some(120)),
+            (0x28, Some(90)),
+            (0x30, Some(65)),
+            (0x38, Some(40)),
+            (0x40, Some(280)),
+            (0x48, Some(210)),
+            (0x50, Some(250)),
+            (0x58, Some(420)),
+            (0x60, Some(240)),
+            (0x68, None),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(decode_dc_adapter_watts(raw), expected);
+            assert_eq!(decode_dc_adapter_watts(raw | 0x87), expected);
+        }
+
+        assert_eq!(decode_adapter_voltage_mv(0xC8), Some(20_000));
+        assert_eq!(decode_adapter_voltage_mv(0xBE), Some(19_000));
+        assert_eq!(decode_adapter_voltage_mv(0), None);
+
+        assert_eq!(decode_bios_project_id(0x06, 0, 0), 0x07); // IDY
+        assert_eq!(decode_bios_project_id(0x0B, 0, 0), 0x0C); // IDZ
+        assert_eq!(decode_bios_project_id(0x19, 0, 0), 0x1A); // IDF
+        assert_eq!(decode_bios_project_id(28, 0, 0), 0x1E);
+        assert_eq!(decode_bios_project_id(29, 0, 0), 0x1F);
+        assert_eq!(decode_bios_project_id(30, 0, 0), 0x1D);
+        assert_eq!(decode_bios_project_id(40, 0, 0), 0x29);
+        assert_eq!(decode_bios_project_id(50, 0, 0), 0);
+        assert_eq!(decode_bios_project_id(64, 0, 0), 0x2A);
+        assert_eq!(decode_bios_project_id(73, 0, 0), 0x33);
+        assert_eq!(decode_bios_project_id(0, 0x5A, 0x01), 0x1B);
+        assert_eq!(decode_bios_project_id(0, 0x5A, 0x00), 0x0B);
+
+        let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        transport.set_reg(uwcc_ec_reg::ADAPTER_STATUS_TYPE, 0x5A); // 420W (0x58) + Turbo BIT(1)
+        transport.set_reg(uwcc_ec_reg::ADAPTER_VOLTAGE_DECI_V, 200);
+        transport.set_reg(uwcc_ec_reg::PD_PORT_STATUS, 0x05); // DC BIT(0) + Type-C BIT(2)
+        transport.set_reg(uwcc_ec_reg::PD_PORT1_WATTS, 100);
+        transport.set_reg(uwcc_ec_reg::PD_PORT2_WATTS, 140);
+        transport.set_reg(uwcc_ec_reg::PD_HIGH_POWER_EPR, 0x01);
+        transport.set_reg(uwcc_ec_reg::AP_OEM, 0x01);
+
+        let backend = UwccBackend::new(transport.clone() as _, None, None);
+        let info = backend
+            .read_power_adapter_info()
+            .expect("adapter telemetry");
+        assert_eq!(
+            info,
+            PowerAdapterInfo {
+                dc_connected: true,
+                usb_pd_connected: true,
+                dc_watts: Some(420),
+                usb_pd_watts: Some(140),
+                voltage_mv: Some(20_000),
+                epr_active: true,
+                turbo_supported: true,
+            }
+        );
+
+        backend
+            .set_keyboard_reactive_forwarding(true)
+            .expect("enable reactive bit");
+        assert_eq!(transport.get_reg(uwcc_ec_reg::AP_OEM), Some(0x09));
+        backend
+            .set_keyboard_reactive_forwarding(false)
+            .expect("disable reactive bit");
+        assert_eq!(transport.get_reg(uwcc_ec_reg::AP_OEM), Some(0x01));
     }
 }
