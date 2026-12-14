@@ -96,7 +96,8 @@ export component PeripheralsPage inherits VerticalLayout {
 
                         accessible-role: button;
                         accessible-label: tile.title;
-                        accessible-action-default => { root.action(tile.id); }
+                        accessible-enabled: tile.id != "";
+                        accessible-action-default => { if tile.id != "" { root.action(tile.id); } }
 
                         Text {
                             text: tile.title;
@@ -407,24 +408,33 @@ export component PeripheralsPage inherits VerticalLayout {
                         }
                     }
                     Rectangle {
-                        height: 36px;
                         border-radius: 8px;
                         background: Style.p.window;
                         border-width: 1px;
                         border-color: Style.p.line;
-                        Rectangle {
-                            x: 3px;
-                            y: 3px;
-                            height: parent.height - 6px;
-                            width: (parent.width - 6px) * root.level-val / max(1, root.max-level);
-                            border-radius: 6px;
-                            background: root.current-color.with-alpha(clamp(root.level-val / max(1, root.max-level), 0.15, 1.0));
-                        }
-                        HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            Text { text: root.t.backlight-preview; font-size: 12px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
-                            Text { text: root.current-hex + " · " + root.level-val + " / " + root.max-level; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: root.t.backlight-preview; font-size: 12px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                                Text { text: root.current-hex + " · " + root.level-val + " / " + root.max-level; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
+                            }
+                            Rectangle {
+                                height: 10px;
+                                border-radius: 5px;
+                                background: Style.p.solid;
+                                border-width: 1px;
+                                border-color: Style.p.line;
+                                Rectangle {
+                                    x: 1px;
+                                    y: 1px;
+                                    height: parent.height - 2px;
+                                    width: max(0px, (parent.width - 2px) * root.level-val / max(1, root.max-level));
+                                    border-radius: 4px;
+                                    background: root.current-color.with-alpha(clamp(root.level-val / max(1, root.max-level), 0.15, 1.0));
+                                }
+                            }
                         }
                     }
                     Rectangle { height: 1px; background: Style.p.line; }

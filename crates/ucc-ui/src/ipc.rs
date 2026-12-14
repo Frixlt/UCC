@@ -170,6 +170,7 @@ pub struct Work {
 }
 #[derive(Default)]
 pub struct Update {
+    pub origin_hub: Option<usize>,
     pub data: Data,
     pub light_form: Option<String>,
     pub removed: Option<Removal>,
@@ -183,18 +184,21 @@ pub struct Update {
 pub fn collect(client: &mut impl Client, w: Work) -> Update {
     use Call::Read;
     let mut out = Update {
+        origin_hub: Some(w.route.0),
         version: w.version,
         ..Default::default()
     };
     if let Some(req) = w.write {
         out.result = Some(req.checked(client).map(|v| {
-            if matches!(
-                req,
-                Call::Text(
-                    "SetKeyboardBacklightStatesJSON" | "SetLightbarSettingsJSON",
-                    ..
+            if w.route.0 == 4
+                && matches!(
+                    req,
+                    Call::Text(
+                        "SetKeyboardBacklightStatesJSON" | "SetLightbarSettingsJSON",
+                        ..
+                    )
                 )
-            ) {
+            {
                 out.light_form = Some(format!("{}-{}", w.route.1, w.light_mode));
             }
             if let Call::Catalog { item, restore } = &req {
@@ -363,12 +367,14 @@ pub fn sleeping(data: &Data) -> bool {
         Some("suspended" | "D3cold")
     )
 }
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, Default)]
 pub struct CpuStatSnapshot {
     pub total: Option<(u64, u64)>,
     pub cores: BTreeMap<usize, (u64, u64)>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
     let mut total = None;
     let mut cores = BTreeMap::new();
@@ -397,6 +403,7 @@ pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
     CpuStatSnapshot { total, cores }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn cpu_load_percent(prev: Option<(u64, u64)>, cur: (u64, u64)) -> i32 {
     let pct = match prev {
         Some((pb, pt)) if cur.1 > pt => {
@@ -415,6 +422,7 @@ pub fn cpu_load_percent(prev: Option<(u64, u64)>, cur: (u64, u64)) -> i32 {
     pct as i32
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn compute_cpu_load_json(
     prev: Option<&CpuStatSnapshot>,
     text: &str,

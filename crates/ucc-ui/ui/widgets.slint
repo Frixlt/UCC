@@ -258,6 +258,7 @@ export component RangeSlider inherits Rectangle {
     accessible-value-minimum: root.low;
     accessible-value-maximum: root.high;
     accessible-value: root.value;
+    accessible-enabled: !root.disabled;
 
     HorizontalLayout {
         spacing: 10px;

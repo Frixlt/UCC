@@ -248,7 +248,7 @@ export component CoolingPage inherits VerticalLayout {
                     border-radius: 12px;
                     background: Style.p.solid;
                     border-width: root.presets[idx].selected ? 2px : 1px;
-                    border-color: root.presets[idx].selected ? Style.p.accent : p-area.has-hover ? Style.p.accent : Style.p.line;
+                    border-color: root.presets[idx].selected ? Style.p.accent : (root.online && p-area.has-hover) ? Style.p.accent : Style.p.line;
                     VerticalLayout {
                         padding: 14px;
                         spacing: 7px;
@@ -282,7 +282,8 @@ export component CoolingPage inherits VerticalLayout {
                         }
                     }
                     p-area := TouchArea {
-                        mouse-cursor: pointer;
+                        enabled: root.online;
+                        mouse-cursor: root.online ? pointer : default;
                         clicked => { root.action("fan:" + root.presets[idx].id); }
                     }
                     del-btn := Rectangle {

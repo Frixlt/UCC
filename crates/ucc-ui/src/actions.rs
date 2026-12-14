@@ -412,7 +412,12 @@ impl Vm {
                     }
                     self.draft.mark(1)
                 }
-                self.draft.load_profile(p);
+                self.draft.load_profile_with(
+                    p,
+                    self.data
+                        .get("GetCustomKeyboardProfilesJSON")
+                        .unwrap_or(&Value::Null),
+                );
             }
             "new-profile-toggle" => {
                 self.new_profile_open = !self.new_profile_open;
@@ -456,6 +461,10 @@ impl Vm {
                     .insert("new-profile-name".into(), format!("{base_name} +"));
             }
             "create-profile" => {
+                if self.pending {
+                    self.message = Some(Busy);
+                    return Some(());
+                }
                 if self.draft.dirty.contains(&1) {
                     self.message = Some(Protect);
                     return None;
@@ -485,7 +494,6 @@ impl Vm {
                 ucc_dbus::validate_profile_json(&s).ok()?;
                 self.new_profile_open = false;
                 self.draft.fields.remove("new-profile-name");
-                self.draft.load_profile(p);
                 *call = Some(Call::Profile {
                     method: "SaveCustomProfile",
                     json: s,

@@ -29,7 +29,8 @@ License: GPL-2.0-only with Linux-syscall-note exception
 Comment: Userspace ABI header shared between `uwcc-rs` kernel module and userspace clients.
 
 Files: third_party/softbuffer/*
-Copyright: 2022-2025 softbuffer contributors
+Copyright: 2022 Kirill Chibisov
+ 2022-2025 softbuffer contributors
 License: MIT or Apache-2.0
 Comment: Vendored softbuffer 0.4.8 patched for ucc-ui Wayland/X11 software surface support.
 

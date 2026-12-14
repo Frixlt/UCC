@@ -122,25 +122,18 @@ impl<'ast> Visit<'ast> for IsolationV<'_> {
     fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
         fn has_std_fs(t: &syn::UseTree, after_std: bool) -> bool {
             match t {
-                syn::UseTree::Path(p) => {
-                    let s = p.ident.to_string();
-                    (after_std && s == "fs") || has_std_fs(&p.tree, s == "std")
-                }
-                syn::UseTree::Name(n) => after_std && n.ident == "fs",
-                syn::UseTree::Rename(r) => after_std && r.ident == "fs",
+                syn::UseTree::Path(p) => { let r = p.ident.to_string(); let s = unraw_ident(&r); (after_std && s == "fs") || has_std_fs(&p.tree, s == "std") }
+                syn::UseTree::Name(n) => after_std && unraw_ident(&n.ident.to_string()) == "fs",
+                syn::UseTree::Rename(r) => after_std && unraw_ident(&r.ident.to_string()) == "fs",
                 syn::UseTree::Group(g) => g.items.iter().any(|x| has_std_fs(x, after_std)),
                 syn::UseTree::Glob(_) => false,
             }
         }
-        if has_std_fs(&u.tree, false) {
-            self.1.push(format!("{}:{}: forbidden `std::fs`", self.0, u.span().start().line));
-        }
+        if has_std_fs(&u.tree, false) { self.1.push(format!("{}:{}: forbidden `std::fs`", self.0, u.span().start().line)); }
         visit::visit_item_use(self, u);
     }
     fn visit_path(&mut self, p: &'ast syn::Path) {
-        if path_segs(p).windows(2).any(|w| w == ["std", "fs"]) {
-            self.1.push(format!("{}:{}: forbidden `std::fs`", self.0, p.span().start().line));
-        }
+        if path_segs(p).windows(2).any(|w| w == ["std", "fs"]) { self.1.push(format!("{}:{}: forbidden `std::fs`", self.0, p.span().start().line)); }
         visit::visit_path(self, p);
     }
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
@@ -171,7 +164,7 @@ impl IsolationV<'_> {
                         self.1.push(format!("{}:{ln}: forbidden `{raw}!`", self.0));
                     }
                     if s == "std" && matches!((toks.get(i + 1), toks.get(i + 2), toks.get(i + 3)),
-                        (Some(T::Punct(a)), Some(T::Punct(b)), Some(T::Ident(n))) if a.as_char() == ':' && b.as_char() == ':' && n == "fs") {
+                        (Some(T::Punct(a)), Some(T::Punct(b)), Some(T::Ident(n))) if a.as_char() == ':' && b.as_char() == ':' && unraw_ident(&n.to_string()) == "fs") {
                         self.1.push(format!("{}:{ln}: forbidden `std::fs`", self.0));
                     }
                 }

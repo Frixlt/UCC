@@ -29,7 +29,7 @@ fn profile(v: &Vm) -> Vec<String> {
         return vec![];
     };
     let mut before = Draft::default();
-    before.load_profile(base.clone());
+    before.load_profile_with(base.clone(), v.get("GetCustomKeyboardProfilesJSON"));
     let mut out = vec![];
     for (key, label) in [
         ("name", v.t(ProfileName)),

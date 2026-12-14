@@ -270,7 +270,8 @@ impl Preferences {
                     self.theme = ["dark", "light", "hcdark", "hclight"]
                         .iter()
                         .position(|v| *v == value)
-                        .unwrap_or_default() as i32
+                        .unwrap_or_default() as i32;
+                    self.theme_auto = false;
                 }
                 ("animations" | "animationsenabled", "true" | "false") => {
                     self.motion = if value == "false" { 0 } else { 2 }
