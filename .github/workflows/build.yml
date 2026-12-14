@@ -250,7 +250,7 @@ jobs:
     needs: [changes]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
         if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
