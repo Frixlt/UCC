@@ -1880,4 +1880,60 @@ mod tests {
         assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_TRIGGER), 64);
         assert!(!events.is_empty());
     }
+
+    #[test]
+    fn tier1_charge_start_07d0_validation_and_tier0_hysteresis_parity() {
+        let mut t0 = Tier0EcModel::new();
+        let mut t1 = Tier1EcModel::new();
+
+        // Orphaned start > 0 with end == 0 must fail closed on Tier 1 just like Tier 0.
+        assert!(t1
+            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 50, 1_000)
+            .is_err());
+        assert!(t1
+            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 19, 1_000)
+            .is_err());
+        assert!(t1
+            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 96, 1_000)
+            .is_err());
+
+        // Set 0x07B9 = 80%, then verify SAFE-HW-008 >= 5% hysteresis on 0x07D0.
+        t0.set_charge_end_threshold(80).unwrap();
+        t1.write_host_reg(ec_reg::CHARGE_CTRL, 80, 2_000).unwrap();
+        assert!(t1
+            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 80, 2_100)
+            .is_err());
+        assert!(t1
+            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 76, 2_200)
+            .is_err());
+        t0.set_charge_start_threshold(75).unwrap();
+        t1.write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 75, 2_300)
+            .unwrap();
+        assert_eq!(t0.observe(), t1.observe());
+
+        // Lower 0x07D0 to 60%; lowering 0x07B9 below start + 5% (64, 60, 0) must fail closed.
+        t0.set_charge_start_threshold(60).unwrap();
+        t1.write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 60, 2_400)
+            .unwrap();
+        assert!(t1.write_host_reg(ec_reg::CHARGE_CTRL, 64, 2_500).is_err());
+        assert!(t1.write_host_reg(ec_reg::CHARGE_CTRL, 60, 2_600).is_err());
+        assert!(t1.write_host_reg(ec_reg::CHARGE_CTRL, 0, 2_700).is_err());
+        assert_eq!(t0.observe(), t1.observe());
+
+        // Verify Tier 0 vs Tier 1 observe() parity across the 60%..80% hysteresis band.
+        for soc in [55u8, 70, 80, 70, 61, 60, 75, 80] {
+            t0.set_battery_soc(soc);
+            t1.set_ec_battery_soc(soc);
+            assert_eq!(t0.observe(), t1.observe(), "parity mismatch at SoC={soc}%");
+        }
+
+        // Disabling 0x07D0 = 0 restores direct 0x07B9 threshold check.
+        t0.set_charge_start_threshold(0).unwrap();
+        t1.write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 0, 3_000)
+            .unwrap();
+        t0.set_battery_soc(79);
+        t1.set_ec_battery_soc(79);
+        assert_eq!(t0.observe(), t1.observe());
+        assert!(!t1.observe().charging.limit_reached);
+    }
 }
