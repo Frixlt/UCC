@@ -168,20 +168,22 @@ impl LiveUccdBackend {
             if shutdown_aborted() {
                 return false;
             }
-            cooler.apply_manual_profile_targets(
-                profile.fan.manual_fan_speed,
-                profile.fan.manual_pump_voltage,
-            );
-            cooler.set_mode(if profile.fan.auto_control_wc {
-                ucc_hardware::CoolerMode::Auto
-            } else {
-                ucc_hardware::CoolerMode::Manual
-            });
-            if shutdown_aborted() {
-                device_ok = false;
-                self.set_mode_reapply_pending(true);
-            } else {
-                self.apply_active_cooler_targets_locked(&mut cooler, profile);
+            if !self.is_ble_cooler_poisoned() {
+                cooler.apply_manual_profile_targets(
+                    profile.fan.manual_fan_speed,
+                    profile.fan.manual_pump_voltage,
+                );
+                cooler.set_mode(if profile.fan.auto_control_wc {
+                    ucc_hardware::CoolerMode::Auto
+                } else {
+                    ucc_hardware::CoolerMode::Manual
+                });
+                if shutdown_aborted() {
+                    device_ok = false;
+                    self.set_mode_reapply_pending(true);
+                } else {
+                    self.apply_active_cooler_targets_locked(&mut cooler, profile);
+                }
             }
         }
         device_ok
@@ -4281,6 +4283,7 @@ impl LiveUccdBackend {
                         }
                     }
                 }
+                let pre_apply_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
                 match self.apply_profile_txn_with_resume(
                     &target_profile,
                     prev_state_was_some || state_changed || effective_profile_changed,
@@ -4409,21 +4412,27 @@ impl LiveUccdBackend {
                         self.set_mode_reapply_pending(true);
                     }
                     ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
-                        *self.lock_mutex(&self.last_applied_profile_state) = None;
-                        self.set_mode_reapply_pending(true);
-                        let _ =
-                            self.facade
-                                .state_store()
-                                .try_commit_transition_result(None, |st| {
-                                    st.applied.mode_reapply_pending = true;
-                                    if *st.transition_status
-                                        != ucc_daemon_core::TransitionStatus::Unknown
+                        if self.profile_commit_epoch.load(Ordering::SeqCst) == pre_apply_epoch {
+                            *self.lock_mutex(&self.last_applied_profile_state) = None;
+                            self.set_mode_reapply_pending(true);
+                            let _ = self.facade.state_store().try_commit_transition_result(
+                                None,
+                                |st| {
+                                    if self.profile_commit_epoch.load(Ordering::SeqCst)
+                                        == pre_apply_epoch
                                     {
-                                        *st.transition_status =
-                                            ucc_daemon_core::TransitionStatus::PartialDegraded;
+                                        st.applied.mode_reapply_pending = true;
+                                        if *st.transition_status
+                                            != ucc_daemon_core::TransitionStatus::Unknown
+                                        {
+                                            *st.transition_status =
+                                                ucc_daemon_core::TransitionStatus::PartialDegraded;
+                                        }
                                     }
                                     Ok::<_, ()>(())
-                                });
+                                },
+                            );
+                        }
                         let cur_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
                         let mut slot = self.lock_mutex(&self.reconcile_backoff);
                         let prev_failures = slot

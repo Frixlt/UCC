@@ -780,7 +780,10 @@ impl UccdBackend for LiveUccdBackend {
 
     fn get_keyboard_backlight_control_supported(&self) -> bool {
         let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-        if !ctrl.is_available() {
+        if !ctrl.is_available()
+            && !self.is_hid_lighting_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
             let _ = ctrl.init();
         }
         ctrl.is_available()
@@ -804,6 +807,7 @@ impl UccdBackend for LiveUccdBackend {
                 if self
                     .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .is_err()
+                    || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
                 {
                     return false;
                 }
@@ -1923,7 +1927,11 @@ impl UccdBackend for LiveUccdBackend {
 
     fn get_keyboard_backlight_states_json(&self) -> String {
         let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-        if ctrl.current_states().is_empty() && ctrl.is_available() {
+        if ctrl.current_states().is_empty()
+            && ctrl.is_available()
+            && !self.is_hid_lighting_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
             ctrl.hydrate_from_hardware();
         }
         ctrl.current_states_json()
@@ -2528,6 +2536,10 @@ impl UccdBackend for LiveUccdBackend {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
                 .map_err(str::to_string)?;
+            if self.is_domain_poisoned(domain) {
+                return Err("Hardware domain is poisoned".to_string());
+            }
+            let durability_unknown;
             if let Some(path) = path {
                 let prev_val = self
                     .sysfs
@@ -2537,34 +2549,43 @@ impl UccdBackend for LiveUccdBackend {
                     .filter(|s| !s.is_empty());
                 self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .map_err(str::to_string)?;
+                if self.is_domain_poisoned(domain) {
+                    return Err("Hardware domain is poisoned".to_string());
+                }
                 self.sysfs
                     .write(&path, if status { "1" } else { "0" })
                     .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
-                let persisted = self
-                    .update_settings(|s| {
+                let (persisted_opt, dur_unknown) = self.update_settings_with_commit_deferred(
+                    |s| {
                         s.fn_lock_enabled = Some(status);
                         Some(())
-                    })
-                    .is_some();
-                if !persisted {
-                    let rollback_failed = if self.rollback_aborted() {
-                        true
-                    } else if let Some(prev) = prev_val {
-                        if let Err(err) = self.sysfs.write(&path, &prev) {
-                            tracing::warn!(
-                                path = %path.display(),
-                                prev,
-                                error = %err,
-                                "set_fn_lock_status: failed rolling back sysfs value"
-                            );
+                    },
+                    || {},
+                );
+                durability_unknown = dur_unknown;
+                if persisted_opt.is_none() {
+                    let rollback_failed =
+                        if self.rollback_aborted() || self.is_domain_poisoned(domain) {
                             true
+                        } else if let Some(prev) = prev_val {
+                            if let Err(err) = self.sysfs.write(&path, &prev) {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    prev,
+                                    error = %err,
+                                    "set_fn_lock_status: failed rolling back sysfs value"
+                                );
+                                true
+                            } else {
+                                false
+                            }
                         } else {
-                            false
-                        }
-                    } else {
-                        true
-                    };
+                            true
+                        };
                     drop(_reconcile_guard);
+                    if durability_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
                     if rollback_failed
                         && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                         && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -2585,36 +2606,45 @@ impl UccdBackend for LiveUccdBackend {
                 let prev_val = self.platform.read_fn_lock().ok();
                 self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .map_err(str::to_string)?;
+                if self.is_domain_poisoned(domain) {
+                    return Err("Hardware domain is poisoned".to_string());
+                }
                 self.platform.set_fn_lock(status).map_err(|e| match e {
                     ucc_hardware::PlatformError::Unsupported(_) => {
                         "Fn-Lock control is not supported on this device".to_string()
                     }
                     other => format!("Failed to write Fn-Lock status: {other}"),
                 })?;
-                let persisted = self
-                    .update_settings(|s| {
+                let (persisted_opt, dur_unknown) = self.update_settings_with_commit_deferred(
+                    |s| {
                         s.fn_lock_enabled = Some(status);
                         Some(())
-                    })
-                    .is_some();
-                if !persisted {
-                    let rollback_failed = if self.rollback_aborted() {
-                        true
-                    } else if let Some(prev) = prev_val {
-                        if let Err(err) = self.platform.set_fn_lock(prev) {
-                            tracing::warn!(
-                                prev,
-                                error = %err,
-                                "set_fn_lock_status: failed rolling back platform fn_lock value"
-                            );
+                    },
+                    || {},
+                );
+                durability_unknown = dur_unknown;
+                if persisted_opt.is_none() {
+                    let rollback_failed =
+                        if self.rollback_aborted() || self.is_domain_poisoned(domain) {
                             true
+                        } else if let Some(prev) = prev_val {
+                            if let Err(err) = self.platform.set_fn_lock(prev) {
+                                tracing::warn!(
+                                    prev,
+                                    error = %err,
+                                    "set_fn_lock_status: failed rolling back platform fn_lock value"
+                                );
+                                true
+                            } else {
+                                false
+                            }
                         } else {
-                            false
-                        }
-                    } else {
-                        true
-                    };
+                            true
+                        };
                     drop(_reconcile_guard);
+                    if durability_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
                     if rollback_failed
                         && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                         && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -2631,6 +2661,10 @@ impl UccdBackend for LiveUccdBackend {
                     return Err("Failed to persist Fn-Lock status".to_string());
                 }
                 self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
+            }
+            drop(_reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
             }
             if self.is_tx_journal_blocked() {
                 return Err("Fn-Lock settings durability uncertain".to_string());
@@ -2830,18 +2864,24 @@ impl UccdBackend for LiveUccdBackend {
                 if self
                     .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .is_err()
+                    || self.is_ble_cooler_poisoned()
                 {
                     return false;
                 }
-                let persisted = self.persist_active_profile_and_settings(
-                    |s| {
-                        s.water_cooler_enabled = Some(enable);
-                    },
-                    |prof| {
-                        prof.fan.enable_water_cooler = enable;
-                    },
-                );
+                let (persisted, durability_unknown) = self
+                    .persist_active_profile_and_settings_deferred(
+                        |s| {
+                            s.water_cooler_enabled = Some(enable);
+                        },
+                        |prof| {
+                            prof.fan.enable_water_cooler = enable;
+                        },
+                    );
                 if !persisted {
+                    drop(_reconcile_guard);
+                    if durability_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
                     return false;
                 }
                 self.water_cooler_user_disabled
@@ -2854,6 +2894,10 @@ impl UccdBackend for LiveUccdBackend {
                     (prev, active.clone())
                 };
                 self.sync_latest_committed_profile(&updated);
+                drop(_reconcile_guard);
+                if durability_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
                 if self.is_tx_journal_blocked() {
                     return false;
                 }

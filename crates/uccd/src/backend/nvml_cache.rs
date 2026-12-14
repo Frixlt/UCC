@@ -395,10 +395,11 @@ impl LiveUccdBackend {
         if !self.capabilities.device.ctgp_supported {
             return false;
         }
-        if self.nvidia_ctgp_sysfs_path().is_some()
-            || (!self.is_ec_poisoned() && self.platform.read_ctgp_limits().is_some())
-        {
+        if self.nvidia_ctgp_sysfs_path().is_some() {
             return true;
+        }
+        if self.platform.read_ctgp_limits().is_some() {
+            return !self.is_ec_poisoned();
         }
         if self.nvml_wrapper().is_some() {
             return self
@@ -440,7 +441,7 @@ impl LiveUccdBackend {
             } else {
                 None
             };
-        let persisted = self.persist_active_profile_and_settings(
+        let (persisted, durability_unknown) = self.persist_active_profile_and_settings_deferred(
             |_| {},
             |prof| {
                 prof.nvidia_ctgp_offset = target_profile_offset;
@@ -466,6 +467,9 @@ impl LiveUccdBackend {
                 }
             }
             drop(_reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
+            }
             if !restored
                 && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                 && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -501,6 +505,9 @@ impl LiveUccdBackend {
             }
         }
         drop(_reconcile_guard);
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
         if self.is_tx_journal_blocked() {
             return false;
         }
@@ -586,6 +593,7 @@ impl LiveUccdBackend {
                     if prev != offset
                         && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                         && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
                     {
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                         let _ = self.sysfs.write(&ctgp_path, &prev.to_string());
@@ -596,56 +604,57 @@ impl LiveUccdBackend {
             return NvmlApplyOutcome::Failed;
         }
 
-        if !self.is_ec_poisoned() {
-            if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
-                if min_w > max_w {
-                    tracing::warn!(min_w, max_w, "Invalid platform cTGP limits (min_w > max_w)");
-                    return NvmlApplyOutcome::Failed;
-                }
-                if (!allow_during_shutdown_rollback
-                    && !(0..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset))
-                    || (allow_during_shutdown_rollback && offset < 0)
-                    || aborted()
-                {
-                    return NvmlApplyOutcome::Failed;
-                }
-                let target_w = min_w.saturating_add(offset).clamp(min_w, max_w);
-                let clamped_offset = target_w - min_w;
-                let prev_w = self.platform.read_ctgp_watts().ok();
-                self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                let res = self.platform.set_ctgp_watts(target_w);
-                self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                if res.is_ok() {
-                    let verified = match self.platform.read_ctgp_watts() {
-                        Ok(actual_w) => actual_w == target_w,
-                        Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
-                        Err(_) => false,
-                    };
-                    if verified {
-                        self.lock_mutex(&self.nvml_power_cache).power_offset = Some(clamped_offset);
-                        return NvmlApplyOutcome::Applied(clamped_offset);
-                    }
-                    if let Some(pw) = prev_w {
-                        if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                            && !self.cooler_suspending.load(Ordering::SeqCst)
-                            && !self.is_ec_poisoned()
-                        {
-                            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                            let _ = self.platform.set_ctgp_watts(pw);
-                            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                }
-                tracing::warn!(
-                    offset,
-                    target_w,
-                    min_w,
-                    max_w,
-                    error = ?res.err(),
-                    "Platform cTGP write failed"
-                );
+        if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
+            if self.is_ec_poisoned() {
                 return NvmlApplyOutcome::Failed;
             }
+            if min_w > max_w {
+                tracing::warn!(min_w, max_w, "Invalid platform cTGP limits (min_w > max_w)");
+                return NvmlApplyOutcome::Failed;
+            }
+            if (!allow_during_shutdown_rollback
+                && !(0..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset))
+                || (allow_during_shutdown_rollback && offset < 0)
+                || aborted()
+            {
+                return NvmlApplyOutcome::Failed;
+            }
+            let target_w = min_w.saturating_add(offset).clamp(min_w, max_w);
+            let clamped_offset = target_w - min_w;
+            let prev_w = self.platform.read_ctgp_watts().ok();
+            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+            let res = self.platform.set_ctgp_watts(target_w);
+            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+            if res.is_ok() {
+                let verified = match self.platform.read_ctgp_watts() {
+                    Ok(actual_w) => actual_w == target_w,
+                    Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
+                    Err(_) => false,
+                };
+                if verified {
+                    self.lock_mutex(&self.nvml_power_cache).power_offset = Some(clamped_offset);
+                    return NvmlApplyOutcome::Applied(clamped_offset);
+                }
+                if let Some(pw) = prev_w {
+                    if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.is_ec_poisoned()
+                    {
+                        self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                        let _ = self.platform.set_ctgp_watts(pw);
+                        self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            tracing::warn!(
+                offset,
+                target_w,
+                min_w,
+                max_w,
+                error = ?res.err(),
+                "Platform cTGP write failed"
+            );
+            return NvmlApplyOutcome::Failed;
         }
 
         if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml) {
@@ -747,6 +756,9 @@ impl LiveUccdBackend {
                                 if let Some(pmw) = prev_mw {
                                     if !self.shutdown_wait_expired.load(Ordering::SeqCst)
                                         && !self.cooler_suspending.load(Ordering::SeqCst)
+                                        && !self.is_domain_poisoned(
+                                            ucc_daemon_core::HardwareDomain::Nvml,
+                                        )
                                     {
                                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                                         let _ = nvml.set_power_limit_by_bdf(bdf, pmw);
@@ -773,6 +785,9 @@ impl LiveUccdBackend {
         }
         // Priority aligned with `set_nvidia_power_offset_internal`: sysfs -> platform -> NVML.
         if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {
+            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+                return self.lock_mutex(&self.nvml_power_cache).power_offset;
+            }
             return self
                 .sysfs
                 .read(&ctgp_path)
@@ -794,31 +809,35 @@ impl LiveUccdBackend {
             }
             return self.lock_mutex(&self.nvml_power_cache).power_offset;
         }
-        if let Some(nvml) = self.nvml_wrapper() {
-            let dgpu_bdf = self
-                .read_rw(&self.latest_telemetry)
-                .as_ref()
-                .and_then(|s| s.dgpu.as_ref().and_then(|d| d.bdf.clone()));
-            if let Some(ref bdf) = dgpu_bdf {
-                let status_path = self
-                    .sys_root
-                    .join("sys/bus/pci/devices")
-                    .join(bdf)
-                    .join("power/runtime_status");
-                let dgpu_active = self
-                    .sysfs
-                    .read(&status_path)
-                    .map(|status| status.trim() == "active")
-                    .unwrap_or(true);
-                if dgpu_active {
-                    if let Ok(Some(cur_mw)) = nvml.get_power_limit_by_bdf(bdf) {
-                        let stored_base = self
-                            .lock_mutex(&self.nvml_power_cache)
-                            .default_power_limit_w
-                            .as_ref()
-                            .and_then(|(sb, w)| if sb == bdf { Some(*w) } else { None });
-                        if let Some(base_w) = stored_base {
-                            return Some(((cur_mw as f64 / 1000.0) - base_w).round() as i32);
+        if !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml)
+            && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
+            if let Some(nvml) = self.nvml_wrapper() {
+                let dgpu_bdf = self
+                    .read_rw(&self.latest_telemetry)
+                    .as_ref()
+                    .and_then(|s| s.dgpu.as_ref().and_then(|d| d.bdf.clone()));
+                if let Some(ref bdf) = dgpu_bdf {
+                    let status_path = self
+                        .sys_root
+                        .join("sys/bus/pci/devices")
+                        .join(bdf)
+                        .join("power/runtime_status");
+                    let dgpu_active = self
+                        .sysfs
+                        .read(&status_path)
+                        .map(|status| status.trim() == "active")
+                        .unwrap_or(true);
+                    if dgpu_active {
+                        if let Ok(Some(cur_mw)) = nvml.get_power_limit_by_bdf(bdf) {
+                            let stored_base = self
+                                .lock_mutex(&self.nvml_power_cache)
+                                .default_power_limit_w
+                                .as_ref()
+                                .and_then(|(sb, w)| if sb == bdf { Some(*w) } else { None });
+                            if let Some(base_w) = stored_base {
+                                return Some(((cur_mw as f64 / 1000.0) - base_w).round() as i32);
+                            }
                         }
                     }
                 }

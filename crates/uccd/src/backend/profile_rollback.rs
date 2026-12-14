@@ -484,8 +484,26 @@ impl LiveUccdBackend {
 
     fn defer_facade_partial_degraded(&self) {
         let epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
-        self.pending_facade_partial_degraded_epoch
-            .store(epoch, Ordering::SeqCst);
+        let mut cur = self
+            .pending_facade_partial_degraded_epoch
+            .load(Ordering::SeqCst);
+        loop {
+            if self.profile_commit_epoch.load(Ordering::SeqCst) != epoch {
+                return;
+            }
+            if cur != u64::MAX && cur >= epoch {
+                return;
+            }
+            match self.pending_facade_partial_degraded_epoch.compare_exchange(
+                cur,
+                epoch,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(next) => cur = next,
+            }
+        }
     }
 
     /// Flushes any deferred `PartialDegraded` `StateStore` commit recorded while holding

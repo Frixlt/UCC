@@ -342,21 +342,42 @@ impl LiveUccdBackend {
         mutate_global: impl FnOnce(&mut UccSettings),
         mutate_profile: impl FnOnce(&mut UccProfile),
     ) -> bool {
-        self.update_settings(|s| {
-            if self.cooler_suspending.load(Ordering::SeqCst) || !self.allows_runtime_mutation() {
-                return None;
-            }
-            mutate_global(s);
-            let is_temp = self.read_rw(&self.temp_profile_name).is_some();
-            if !is_temp {
-                let active_id = self.read_rw(&self.active_profile).id.clone();
-                if let Some(prof) = s.profiles.get_mut(&active_id) {
-                    mutate_profile(prof);
+        let (ok, durability_unknown) =
+            self.persist_active_profile_and_settings_deferred(mutate_global, mutate_profile);
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
+        ok
+    }
+
+    /// Variant of `persist_active_profile_and_settings` safe to call while holding
+    /// `hw_reconcile_lock`. Returns `(persisted, durability_unknown)`; the caller must invoke
+    /// `self.facade.mark_journal_durability_unknown()` after dropping `hw_reconcile_lock` when
+    /// `durability_unknown` is `true`.
+    pub(super) fn persist_active_profile_and_settings_deferred(
+        &self,
+        mutate_global: impl FnOnce(&mut UccSettings),
+        mutate_profile: impl FnOnce(&mut UccProfile),
+    ) -> (bool, bool) {
+        let (res, durability_unknown) = self.update_settings_with_commit_deferred(
+            |s| {
+                if self.cooler_suspending.load(Ordering::SeqCst) || !self.allows_runtime_mutation()
+                {
+                    return None;
                 }
-            }
-            Some(())
-        })
-        .is_some()
+                mutate_global(s);
+                let is_temp = self.read_rw(&self.temp_profile_name).is_some();
+                if !is_temp {
+                    let active_id = self.read_rw(&self.active_profile).id.clone();
+                    if let Some(prof) = s.profiles.get_mut(&active_id) {
+                        mutate_profile(prof);
+                    }
+                }
+                Some(())
+            },
+            || {},
+        );
+        (res.is_some(), durability_unknown)
     }
 
     pub(super) fn set_mode_reapply_pending(&self, pending: bool) {
@@ -606,7 +627,10 @@ impl LiveUccdBackend {
         };
         if ok && !blanked_under_lid {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if !self.rollback_aborted() && !self.is_hid_lighting_poisoned() {
+            if !self.rollback_aborted()
+                && !self.is_hid_lighting_poisoned()
+                && !self.is_ec_poisoned()
+            {
                 lb.keyboard_changed();
             }
         }
@@ -733,7 +757,7 @@ impl LiveUccdBackend {
         let (captured_snap, blanked_under_lid, hw_res) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             let lifecycle_blocked = if allow_during_shutdown_rollback {
-                self.rollback_aborted() || self.is_hid_lighting_poisoned()
+                self.rollback_aborted() || self.is_hid_lighting_poisoned() || self.is_ec_poisoned()
             } else if allow_during_resume {
                 self.write_aborted_by_shutdown()
                     || self.is_ec_poisoned()
@@ -805,7 +829,7 @@ impl LiveUccdBackend {
         if !blanked_under_lid {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             let lb_blocked = if allow_during_shutdown_rollback {
-                self.rollback_aborted() || self.is_hid_lighting_poisoned()
+                self.rollback_aborted() || self.is_hid_lighting_poisoned() || self.is_ec_poisoned()
             } else if allow_during_resume {
                 self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
@@ -2243,6 +2267,7 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
             || self.is_tx_journal_blocked()
             || !self.allows_runtime_resume_reconcile()
         {
@@ -2315,6 +2340,7 @@ impl LiveUccdBackend {
         if !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
             && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
             && self.allows_runtime_mutation()
             && !self.is_tx_journal_blocked()
             && self.power_devices.revision() == committed_pd_rev

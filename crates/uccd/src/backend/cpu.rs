@@ -733,6 +733,7 @@ impl LiveUccdBackend {
                 if apply_epp {
                     managed_paths.insert(epp_path.clone());
                     if self.rollback_aborted()
+                        || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
                         || (!allow_during_shutdown_rollback && self.write_aborted_by_shutdown())
                     {
                         if gov_changed {
@@ -745,6 +746,8 @@ impl LiveUccdBackend {
                     match self.sysfs.read(&epp_path) {
                         Ok(prev_epp) => {
                             if self.rollback_aborted()
+                                || self
+                                    .is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
                                 || (!allow_during_shutdown_rollback
                                     && self.write_aborted_by_shutdown())
                             {
@@ -1008,7 +1011,9 @@ impl LiveUccdBackend {
                     if self.shutdown_wait_expired.load(Ordering::SeqCst) {
                         return Err((err, Vec::new()));
                     }
-                    if !self.rollback_aborted() {
+                    if !self.rollback_aborted()
+                        && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+                    {
                         self.sync_active_profile_from_hw_readback();
                     }
                     self.mark_rollback_dirty_if_live_abort_locked();
@@ -1020,7 +1025,9 @@ impl LiveUccdBackend {
 
     #[must_use]
     pub(super) fn write_sysfs_if_changed(&self, path: &Path, target: &str) -> bool {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        {
             return false;
         }
         if self
@@ -1054,7 +1061,9 @@ impl LiveUccdBackend {
 
     #[must_use]
     fn write_sysfs_if_changed_allow_ebusy(&self, path: &Path, target: &str) -> bool {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        {
             return false;
         }
         if self
@@ -1100,7 +1109,9 @@ impl LiveUccdBackend {
 
     #[must_use]
     pub(super) fn apply_cpu_defaults_snapshot(&self, defaults: &CpuDefaultsSnapshot) -> bool {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        {
             return false;
         }
         let mut all_ok = true;
@@ -1255,7 +1266,9 @@ impl LiveUccdBackend {
 
     #[must_use]
     pub(super) fn restore_cpu_defaults(&self) -> bool {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        {
             return false;
         }
         let Some(defaults) = self.lock_mutex(&self.initial_cpu_defaults).clone() else {

@@ -2675,21 +2675,27 @@ fn w6_reconcile_power_state_hid_lighting_arbiter_resume_and_poison_guards() {
 
 #[test]
 fn w8_domain_poison_ble_cooler_sysfs_cpu_and_ctgp_guards() {
-    use std::path::PathBuf;
     use ucc_daemon_core::HardwareDomain;
     use ucc_hardware::Sysfs;
 
     let tmp = tempfile::tempdir().unwrap();
     let cfg_path = tmp.path().join("settings.json");
     let sysfs = Arc::new(MockSysfs::new());
-    let cpu0_gov = PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
-    let cpu0_avail =
-        PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors");
-    let cpu0_online = PathBuf::from("/sys/devices/system/cpu/cpu0/online");
+    let cpu_online_root = tmp.path().join("sys/devices/system/cpu/online");
+    let cpu0_gov = tmp
+        .path()
+        .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+    let cpu0_avail = tmp
+        .path()
+        .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors");
+    let cpu0_online = tmp.path().join("sys/devices/system/cpu/cpu0/online");
+    sysfs.set_file(&cpu_online_root, "0\n");
     sysfs.set_file(&cpu0_gov, "powersave\n");
     sysfs.set_file(&cpu0_avail, "performance powersave\n");
     sysfs.set_file(&cpu0_online, "1\n");
-    let ctgp_path = tmp.path().join("sys/class/hwmon/hwmon0/ctgp_offset");
+    let ctgp_path = tmp
+        .path()
+        .join("sys/devices/platform/tuxedo_nvidia_power_ctrl/ctgp_offset");
     sysfs.set_file(&ctgp_path, "0\n");
 
     let platform = Arc::new(MockPlatformBackend::uniwill_default());
@@ -2748,7 +2754,22 @@ fn w8_domain_poison_ble_cooler_sysfs_cpu_and_ctgp_guards() {
         "poisoned BleCooler must still preserve emergency overheat failsafe packet generation"
     );
 
-    // 2. Poison SysfsCpu: validate_and_reapply_cpu_once must not write drifted CPU governor.
+    // 2. SysfsCpu: first prove validate_and_reapply_cpu_once reapplies drifted governor while healthy.
+    let mut perf_profile: ucc_core::UccProfile =
+        serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    perf_profile.id = "w8_perf_cpu_test".to_string();
+    perf_profile.name = "W8 Perf CPU Test".to_string();
+    perf_profile.cpu.governor = "performance".to_string();
+    assert!(backend.save_custom_profile(&serde_json::to_string(&perf_profile).unwrap()));
+    assert!(backend.set_active_profile("w8_perf_cpu_test"));
+    sysfs.set_file(&cpu0_gov, "powersave\n");
+    backend.validate_and_reapply_cpu_once();
+    assert_eq!(
+        sysfs.read(&cpu0_gov).unwrap().trim(),
+        "performance",
+        "healthy SysfsCpu must reapply drifted scaling_governor"
+    );
+    // Now poison SysfsCpu: validate_and_reapply_cpu_once must not write drifted CPU governor.
     backend
         .facade()
         .arbiter()
@@ -2761,7 +2782,17 @@ fn w8_domain_poison_ble_cooler_sysfs_cpu_and_ctgp_guards() {
         "poisoned SysfsCpu must not write to scaling_governor during validate_and_reapply_cpu_once"
     );
 
-    // 3. Poison SysfsDevice: set_nvidia_power_offset must fail and issue zero sysfs writes.
+    // 3. SysfsDevice: first prove set_nvidia_power_offset writes sysfs ctgp_offset while healthy.
+    assert!(
+        backend.set_nvidia_power_offset(5),
+        "healthy SysfsDevice must allow set_nvidia_power_offset"
+    );
+    assert_eq!(
+        sysfs.read(&ctgp_path).unwrap().trim(),
+        "5",
+        "healthy SysfsDevice must write sysfs ctgp_offset"
+    );
+    // Now poison SysfsDevice: set_nvidia_power_offset must fail and issue zero sysfs writes.
     backend
         .facade()
         .arbiter()
@@ -2772,7 +2803,7 @@ fn w8_domain_poison_ble_cooler_sysfs_cpu_and_ctgp_guards() {
     );
     assert_eq!(
         sysfs.read(&ctgp_path).unwrap().trim(),
-        "0",
+        "5",
         "poisoned SysfsDevice must not write sysfs ctgp_offset"
     );
 }
