@@ -62,7 +62,7 @@ catalog! {
     SearchHint: "Setting, page or profile", "Настройка, раздел или профиль";
     Shortcut: "Search shortcut", "Сочетание для поиска";
     Press: "Press a shortcut", "Нажмите сочетание";
-    ResetShortcut: "Reset to Ctrl+Space", "Сбросить на Ctrl+Space";
+    ResetShortcut: "Reset to Ctrl+K", "Сбросить на Ctrl+K";
     Lang: "Interface language", "Язык интерфейса";
     FindLang: "Find a language", "Найти язык";
     LangNotFound: "No matching languages", "Язык не найден";
@@ -75,7 +75,7 @@ catalog! {
     RefreshRate: "Refresh", "Обновление";
     Pause: "Pause", "Пауза";
     Resume: "Resume", "Продолжить";
-    LiveState: "● Live", "● Live";
+    LiveState: "● Live", "● В эфире";
     PausedState: "Paused", "Пауза";
     Fast: "250 ms when focused", "250 мс в фокусе";
     History: "History", "История";
@@ -390,6 +390,32 @@ catalog! {
     ThanksNoteMaster: "Upstream UCC-Revorked fork and Mechrevo hardware research", "Исходный форк UCC-Revorked и исследование оборудования Mechrevo";
     ThanksNanomatters: "Original Uniwill Control Center project", "Первоначальный проект Uniwill Control Center";
     ThanksTuxedo: "Reference IO interface and driver UAPI (GPL)", "Референсный IO-интерфейс и драйвер UAPI (GPL)";
+    PowerWatts: "Power · W", "Мощность · W";
+    ClockMhz: "Clock · MHz", "Частота · MHz";
+    CpuFanPct: "CPU Fan %", "Вентилятор CPU %";
+    DgpuFanPct: "dGPU Fan %", "Вентилятор dGPU %";
+    BasicMode: "Basic", "Базовый";
+    ProMode: "Pro", "Профи";
+    DisplayMux: "Display MUX", "Мультиплексор дисплея (MUX)";
+    InputExt: "Input / PenSample", "Ввод / PenSample";
+    AutomationExt: "Automation / Dry-Run", "Автоматизация / Dry-Run";
+    WipBadge: "WIP", "В разработке";
+    StopGraceLabel: "SIGTERM → 3 s → SIGKILL", "SIGTERM → 3 с → SIGKILL";
+    BuildWord: "Build", "Сборка";
+    KernelDriverLabel: "Linux Kernel Driver", "Драйвер ядра Linux";
+    LicensesBanner: "UCC Userspace Suite · GNU GPL v3.0 or later  |  uwcc-rs · GNU GPL v2.0 only", "Пользовательский пакет UCC · GNU GPL v3.0+  |  uwcc-rs · GNU GPL v2.0";
+    DriverMissing: "missing", "отсутствует";
+    DocCopyingSummary: "Full GNU General Public License v3 text", "Полный текст GNU General Public License v3";
+    DocUwccSummary: "Kernel driver and UAPI licensing boundary", "Граница лицензий драйвера ядра и UAPI";
+    DocOriginsSummary: "Provenance, source snapshots and attribution", "Происхождение, исходные снимки и атрибуция";
+    DocThirdPartySummary: "Open-source acknowledgements and dependencies", "Благодарности open-source и зависимости";
+    LeaseResTempProfile: "Temporary profile", "Временный профиль";
+    LeaseResTempFanCurves: "Temporary fan curves", "Временные кривые вентиляторов";
+    LeaseResPowerInhibit: "Power inhibit", "Блокировка смены питания";
+    LeasePrioPlugin: "Plugin", "Плагин";
+    LeasePrioUser: "User", "Пользователь";
+    LeaseScopeSession: "Session", "Сессия";
+    LeaseScopeProfile: "Profile / explicit", "Профиль / явно";
 }
 
 #[cfg(test)]

@@ -271,14 +271,15 @@ export component PowerPage inherits VerticalLayout {
                     spacing: 8px;
                     Text { text: root.t.devices-list; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                     ActionButton { text: root.t.rescan; compact: true; disabled: !root.online; clicked => { root.action("scan"); } }
-                    if root.dirty: ActionButton { text: root.t.apply; primary: true; compact: true; clicked => { root.action("save-policy"); } }
+                    if root.dirty: ActionButton { text: root.t.discard; compact: true; clicked => { root.action("discard"); } }
+                    if root.dirty: ActionButton { text: root.t.apply; primary: true; compact: true; disabled: !root.online; clicked => { root.action("save-policy"); } }
                 }
                 HorizontalLayout {
                     spacing: 8px;
                     Text { text: ""; horizontal-stretch: 1; }
                     Text { text: "AC"; width: 132px; horizontal-stretch: 0; font-size: 12px; font-weight: 600; color: Style.p.sub; }
                     Text { text: "Type-C"; width: 132px; horizontal-stretch: 0; font-size: 12px; font-weight: 600; color: Style.p.sub; }
-                    Text { text: "BAT"; width: 132px; horizontal-stretch: 0; font-size: 12px; font-weight: 600; color: Style.p.sub; }
+                    Text { text: root.t.battery-word; width: 132px; horizontal-stretch: 0; font-size: 12px; font-weight: 600; color: Style.p.sub; }
                 }
                 Rectangle { height: 1px; background: Style.p.line; }
                 for dev in root.device-rows: HorizontalLayout {
@@ -321,7 +322,7 @@ export component PowerPage inherits VerticalLayout {
                         vertical-alignment: center;
                     }
                     Badge {
-                        text: root.dgpu-sleeping ? "D3cold · " + root.t.asleep : "Active";
+                        text: root.dgpu-sleeping ? "D3cold · " + root.t.asleep : root.t.active-word;
                         tone: root.dgpu-sleeping ? 0 : 5;
                     }
                 }
@@ -341,7 +342,7 @@ export component PowerPage inherits VerticalLayout {
             HorizontalLayout {
                 padding: 14px;
                 spacing: 10px;
-                Text { text: "SIGTERM → 3 s → SIGKILL · " + root.confirm-stop-label; font-size: 13px; font-weight: 600; color: Style.p.warn; horizontal-stretch: 1; vertical-alignment: center; }
+                Text { text: root.t.stop-grace-label + " · " + root.confirm-stop-label; font-size: 13px; font-weight: 600; color: Style.p.warn; horizontal-stretch: 1; vertical-alignment: center; }
                 ActionButton { text: root.t.apply; primary: true; compact: true; clicked => { root.action("confirm"); } }
                 ActionButton { text: root.t.back; compact: true; clicked => { root.action("cancel"); } }
             }

@@ -276,6 +276,7 @@ impl Vm {
             }
             "home-boost" => {
                 if self.fan_boost {
+                    self.fan_boost_pending = Some(true);
                     self.fan_boost = false;
                     *call = Some(Call::Read("RevertFanProfiles"));
                 } else {
@@ -303,6 +304,7 @@ impl Vm {
                         "tablePump": f.table_pump,
                     })
                     .to_string();
+                    self.fan_boost_pending = Some(false);
                     self.fan_boost = true;
                     *call = Some(Call::Text("ApplyFanProfiles", "fanProfilesJson", json));
                 }
@@ -321,9 +323,19 @@ impl Vm {
                 .and_then(|v| v["brightness"].as_u64())
                 .unwrap_or(0)
                     > 0;
-                let target_level: u8 = if currently_on { 0 } else { 150 };
+                let caps = self.get("GetKeyboardBacklightCapabilitiesJSON");
+                let cap = |key: &str| caps[key].as_u64().map(|n| n.min(255) as u8).unwrap_or(255);
+                let max_b = cap("maxBrightness").max(1);
+                let target_level: u8 = if currently_on {
+                    0
+                } else {
+                    150u8.min(max_b).max(1)
+                };
+                let red = 102u8.min(cap("maxRed"));
+                let green = 238u8.min(cap("maxGreen"));
+                let blue = 209u8.min(cap("maxBlue"));
                 let states: Vec<_> = (0..zones)
-                    .map(|_| ucc_core::KeyboardBacklightState::new(target_level, 102, 238, 209))
+                    .map(|_| ucc_core::KeyboardBacklightState::new(target_level, red, green, blue))
                     .collect();
                 *call = Some(Call::Text(
                     "SetKeyboardBacklightStatesJSON",
@@ -761,29 +773,36 @@ impl Vm {
                     self.message = Some(Protect);
                     return None;
                 }
-                let names: Vec<String> = self
+                let entries: Vec<(&serde_json::Value, String)> = self
                     .fan_catalog()
                     .filter_map(|f| {
-                        f["id"]
+                        let key = f["id"]
                             .as_str()
-                            .or_else(|| f["name"].as_str())
-                            .map(String::from)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| f["name"].as_str().filter(|s| !s.is_empty()))?;
+                        Some((f, key.to_string()))
                     })
                     .collect();
-                if names.is_empty() {
+                if entries.is_empty() {
                     return None;
                 }
                 let cur = self
                     .draft
                     .fans
                     .as_ref()
-                    .map(|f| f.name.as_str())
+                    .map(|f| {
+                        if !f.id.is_empty() && f.id != "draft" {
+                            f.id.as_str()
+                        } else {
+                            f.name.as_str()
+                        }
+                    })
                     .unwrap_or_default();
-                let i = names
+                let i = entries
                     .iter()
-                    .position(|n| n == cur)
-                    .map_or(0, |i| (i + 1) % names.len());
-                *call = Some(Call::Fan(names[i].clone()));
+                    .position(|(entry, key)| key == cur || self.fan_same(entry, cur))
+                    .map_or(0, |i| (i + 1) % entries.len());
+                *call = Some(Call::Fan(entries[i].1.clone()));
             }
             "channel" => {
                 self.channel = num()?.min(2);
@@ -1333,6 +1352,12 @@ impl Vm {
             "sv-pick" => {
                 let (xs, ys) = idx()?;
                 let (nx, ny) = (xs.parse::<f32>().ok()?, ys.parse::<f32>().ok()?);
+                if let Some([cr, cg, cb]) = keyboard::parse_rgb(&keyboard::current(self).0) {
+                    let (h, s, val) = crate::color_wheel::rgb_to_hsv(cr, cg, cb);
+                    if s > 0.01 && val > 0.01 {
+                        self.picker_hue = h;
+                    }
+                }
                 let [r, g, b] = crate::color_wheel::pick_sv(nx, ny, self.picker_hue)?;
                 let suffix = keyboard::suffix(self);
                 self.draft

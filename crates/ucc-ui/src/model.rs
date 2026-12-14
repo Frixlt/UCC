@@ -267,6 +267,7 @@ pub struct Vm {
     pub about_tab: usize,
     pub has_unread: bool,
     pub fan_boost: bool,
+    pub(crate) fan_boost_pending: Option<bool>,
     pub message: Option<M>,
     pub failure: String,
     pub history: VecDeque<Value>,
@@ -336,6 +337,7 @@ impl Vm {
             about_tab: 0,
             has_unread: false,
             fan_boost: false,
+            fan_boost_pending: None,
             message: None,
             failure: String::new(),
             history: VecDeque::new(),
@@ -703,6 +705,8 @@ impl Vm {
             self.cpu_avg_load = None;
             self.cpu_load_time = 0;
             self.battery_history.clear();
+            self.fan_boost = false;
+            self.fan_boost_pending = None;
         }
         if let Some(load) = u.data.get("session").and_then(|s| s.get("cpuLoad")) {
             let avg = load["avg"].as_i64().map(|v| v.clamp(0, 100) as i32);
@@ -835,13 +839,17 @@ impl Vm {
                         }
                     }
                     if n == "ApplyFanProfiles" {
-                        // Sync fan_boost if triggered via home boost
+                        self.fan_boost_pending = None;
                     } else if n == "RevertFanProfiles" {
                         self.fan_boost = false;
+                        self.fan_boost_pending = None;
                     }
                     self.events.push_front(n);
                 }
                 Err(e) => {
+                    if let Some(prev) = self.fan_boost_pending.take() {
+                        self.fan_boost = prev;
+                    }
                     self.failure = e.chars().take(100).collect();
                     self.message = Some(M::Failed);
                     self.events.push_front(self.failure.clone());
@@ -870,6 +878,9 @@ impl Vm {
             }
         }
         self.data.append(&mut u.data);
+        if self.data.get("HasTemporaryFanCurves") == Some(&Value::Bool(false)) {
+            self.fan_boost = false;
+        }
         if let Some(item) = u.removed {
             self.after_removal(item);
         }
@@ -1276,8 +1287,11 @@ impl Vm {
                     if self.channel < 2 && self.fans_min_speed() > 0 && ls == 0 && rs > 0 {
                         0
                     } else {
-                        ls + ((f32::from(rs - ls) * (temp - lt) as f32) / (rt - lt) as f32).round()
-                            as u8
+                        (f32::from(ls)
+                            + (f32::from(rs) - f32::from(ls)) * (temp - lt) as f32
+                                / (rt - lt) as f32)
+                            .round()
+                            .clamp(0.0, 100.0) as u8
                     }
                 }
                 (Some((_, ls)), None) => ls,

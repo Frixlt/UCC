@@ -6,6 +6,7 @@ use crate::{
     settings::HUBS,
 };
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use ucc_i18n::Message::*;
 use ucc_ui::PendingChangeItem;
 
@@ -106,13 +107,19 @@ fn cooling(v: &Vm) -> Vec<String> {
             &b.table_water_cooler_fan,
         ),
     ] {
-        for (x, y) in old.iter().zip(new) {
-            delta(
-                &mut out,
-                &format!("{name} {} °C", y.temp),
-                &format!("{}%", x.speed),
-                &format!("{}%", y.speed),
-            );
+        let old_map: BTreeMap<i32, u8> = old.iter().map(|p| (p.temp, p.speed)).collect();
+        let new_map: BTreeMap<i32, u8> = new.iter().map(|p| (p.temp, p.speed)).collect();
+        let temps: BTreeSet<i32> = old_map.keys().chain(new_map.keys()).copied().collect();
+        for temp in temps {
+            let before = old_map
+                .get(&temp)
+                .map(|s| format!("{s}%"))
+                .unwrap_or_default();
+            let after = new_map
+                .get(&temp)
+                .map(|s| format!("{s}%"))
+                .unwrap_or_default();
+            delta(&mut out, &format!("{name} {temp} °C"), &before, &after);
         }
     }
     let voltage = |level: u8| {
@@ -121,13 +128,13 @@ fn cooling(v: &Vm) -> Vec<String> {
             .copied()
             .unwrap_or("—")
     };
-    for (x, y) in a.table_pump.iter().zip(&b.table_pump) {
-        delta(
-            &mut out,
-            v.t(Pump),
-            &format!("{} °C · {}", x.temp, voltage(x.speed)),
-            &format!("{} °C · {}", y.temp, voltage(y.speed)),
-        );
+    let old_pump: BTreeMap<i32, u8> = a.table_pump.iter().map(|p| (p.temp, p.speed)).collect();
+    let new_pump: BTreeMap<i32, u8> = b.table_pump.iter().map(|p| (p.temp, p.speed)).collect();
+    let pump_temps: BTreeSet<i32> = old_pump.keys().chain(new_pump.keys()).copied().collect();
+    for temp in pump_temps {
+        let before = old_pump.get(&temp).map(|&s| voltage(s)).unwrap_or_default();
+        let after = new_pump.get(&temp).map(|&s| voltage(s)).unwrap_or_default();
+        delta(&mut out, &format!("{} {temp} °C", v.t(Pump)), before, after);
     }
     out
 }

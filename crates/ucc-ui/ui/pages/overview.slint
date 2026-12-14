@@ -545,7 +545,7 @@ export component MonitorView inherits VerticalLayout {
                     toggled => { root.action("fast"); }
                 }
                 if !root.narrow: Badge {
-                    text: !root.online ? root.t.offline : root.paused ? root.t.pause : "● Live";
+                    text: !root.online ? root.t.offline : root.paused ? root.t.paused-state : root.t.live-state;
                     tone: !root.online ? 3 : root.paused ? 3 : 2;
                 }
                 ActionButton {

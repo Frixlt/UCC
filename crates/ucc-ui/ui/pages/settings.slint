@@ -210,7 +210,7 @@ export component SettingsPage inherits VerticalLayout {
                         icon-d: Icons.search;
                         clicked => { root.action("record"); }
                     }
-                    if root.shortcut != "Ctrl+Space": ActionButton {
+                    if root.shortcut != "Ctrl+K": ActionButton {
                         text: root.t.reset;
                         compact: true;
                         clicked => { root.action("default-key"); }
@@ -494,7 +494,7 @@ export component SettingsPage inherits VerticalLayout {
                 padding: 18px;
                 spacing: 10px;
                 HorizontalLayout {
-                    Text { text: "Display MUX"; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    Text { text: root.t.display-mux; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                     if !root.mux-writable: Badge { text: "BIOS / EC"; tone: 3; }
                     if root.mux-writable && root.mux-choices.length > 0: SegmentedControl {
                         items: root.mux-choices;

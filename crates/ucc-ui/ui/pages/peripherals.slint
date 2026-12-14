@@ -34,10 +34,6 @@ export component PeripheralsPage inherits VerticalLayout {
     in property <int> level-val;
     in property <int> max-level;
     in property <[ColorSwatchItem]> custom-swatches;
-    in property <bool> wheel-open;
-    in property <image> wheel-image;
-    in property <float> wheel-x;
-    in property <float> wheel-y;
     in property <image> sv-image;
     in property <image> hue-image;
     in property <float> sv-x;
@@ -220,7 +216,7 @@ export component PeripheralsPage inherits VerticalLayout {
 
                             color-popup := PopupWindow {
                                 x: 0px;
-                                y: -214px;
+                                y: preview-box.absolute-position.y < 222px ? parent.height + 8px : -214px;
                                 width: 248px;
                                 height: 206px;
                                 close-policy: close-on-click-outside;

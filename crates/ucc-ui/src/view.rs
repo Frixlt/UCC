@@ -399,14 +399,16 @@ fn curve_readout(
     min_speed: i32,
     off_ok: bool,
     x: f32,
+    off_label: SharedString,
 ) -> SharedString {
+    let x = x.clamp(0.0, 1.0);
     let temp = (20. + 80. * x).round() as i32;
     let mut last = (20, 0.);
     for knot in knots.iter() {
         let t = (20. + 80. * knot.x).round() as i32;
         let level = ((138. - knot.y * 140.) / 134.).clamp(0., 1.);
         if temp < t {
-            if !pump && t > last.0 {
+            if !pump && (water || min_speed == 0 || last.1 > 0.) && t > last.0 {
                 last.1 += (level - last.1) * (temp - last.0) as f32 / (t - last.0) as f32;
             }
             break;
@@ -414,7 +416,7 @@ fn curve_readout(
         last = (t, level);
     }
     let val = if pump {
-        ["Off", "7 V", "8 V", "11 V"][(last.1 * 3.).round() as usize].to_string()
+        [off_label.as_str(), "7 V", "8 V", "11 V"][(last.1 * 3.).round() as usize].to_string()
     } else {
         let requested = (last.1 * 100.).round() as u8;
         let target = hw_fan_floor(
@@ -754,7 +756,6 @@ pub struct View {
     tokens: Value,
     pub backend: &'static str,
     wave: threads::Wave,
-    wheel_cache: Option<(u8, slint::Image)>,
     hue_cache: Option<slint::Image>,
     sv_cache: Option<(u16, slint::Image)>,
     english: Option<bool>,
@@ -766,7 +767,6 @@ impl View {
             tokens: style::tokens()?,
             backend,
             wave: threads::Wave::default(),
-            wheel_cache: None,
             hue_cache: None,
             sv_cache: None,
             english: None,
@@ -827,7 +827,8 @@ impl View {
         ui.set_modular(p.modular);
         ui.set_english(p.english);
         ui.set_online(v.online);
-        ui.set_dirty(!v.draft.dirty.is_empty());
+        ui.set_dirty(is_hub_dirty(v));
+        ui.set_ui_version(env!("CARGO_PKG_VERSION").into());
         ui.set_is_utility(v.is_utility_route());
         ui.set_search(v.search.is_some());
         ui.set_hub(h as i32);
@@ -974,11 +975,34 @@ impl View {
         .map(|dto| {
             dto.leases
                 .into_iter()
-                .map(|l| LeaseRowData {
-                    resource: format!("{:?}", l.resource).into(),
-                    priority: format!("{:?}", l.priority).into(),
-                    principal: l.principal.into(),
-                    scope: format!("{:?}", l.scope).into(),
+                .map(|l| {
+                    let resource: SharedString = match l.resource {
+                        ucc_contracts::LeaseResource::TempProfile => t(LeaseResTempProfile).into(),
+                        ucc_contracts::LeaseResource::TempFanCurves => {
+                            t(LeaseResTempFanCurves).into()
+                        }
+                        ucc_contracts::LeaseResource::PowerInhibit => {
+                            t(LeaseResPowerInhibit).into()
+                        }
+                        ucc_contracts::LeaseResource::Custom(s) => s.into(),
+                    };
+                    let priority = match l.priority {
+                        ucc_contracts::LeasePriority::Plugin => t(LeasePrioPlugin),
+                        ucc_contracts::LeasePriority::Auto => t(Automatic),
+                        ucc_contracts::LeasePriority::User => t(LeasePrioUser),
+                        ucc_contracts::LeasePriority::HardwareKey => t(Hotkey),
+                        ucc_contracts::LeasePriority::Safety => t(Safety),
+                    };
+                    let scope = match l.scope {
+                        ucc_contracts::LeaseScope::SessionBound => t(LeaseScopeSession),
+                        ucc_contracts::LeaseScope::ExplicitOrProfileBound => t(LeaseScopeProfile),
+                    };
+                    LeaseRowData {
+                        resource,
+                        priority: priority.into(),
+                        principal: l.principal.into(),
+                        scope: scope.into(),
+                    }
                 })
                 .collect()
         })
@@ -1390,7 +1414,8 @@ fn update_overview(ui: &Shell, v: &Vm) {
         .and_then(|s| s["brightness"].as_u64())
         .unwrap_or(0);
         ui.set_rgb_on(kb_lvl > 0);
-        ui.set_rgb_summary(format!("RGB · {kb_lvl}/255").into());
+        let kb_max = crate::keyboard::max_brightness(v);
+        ui.set_rgb_summary(format!("RGB · {kb_lvl}/{kb_max}").into());
         ui.set_display_brightness(disp.min(100) as i32);
     } else {
         // Tab 1: Monitor
@@ -1440,12 +1465,12 @@ fn update_overview(ui: &Shell, v: &Vm) {
 
         let mut series_defs = vec![
             (0usize, "0", "CPU °C", 0, 0, false),
-            (1, "1", "CPU Fan %", 0, 0, false),
+            (1, "1", t(CpuFanPct), 0, 0, false),
             (2, "2", "CPU W", 0, 0, false),
             (3, "3", "CPU MHz", 0, 0, false),
             (10, "10", t(CpuLoad), 0, 0, false),
             (4, "4", "dGPU °C", 1, 1, true),
-            (5, "5", "dGPU Fan %", 1, 1, true),
+            (5, "5", t(DgpuFanPct), 1, 1, true),
             (6, "6", "dGPU W", 1, 1, true),
             (7, "7", "dGPU MHz", 1, 1, true),
             (8, "8", "VRAM MHz", 1, 2, true),
@@ -1576,8 +1601,8 @@ fn update_overview(ui: &Shell, v: &Vm) {
             let groups_spec = [
                 (t(Thermals).to_string(), vec![0, 4], 105.0),
                 (format!("{} · %", t(Fans)), vec![1, 5], 100.0),
-                ("Power · W".to_string(), vec![2, 6], 200.0),
-                ("Clock · MHz".to_string(), vec![3, 7, 8], 6000.0),
+                (t(PowerWatts).to_string(), vec![2, 6], 200.0),
+                (t(ClockMhz).to_string(), vec![3, 7, 8], 6000.0),
                 (format!("{} · %", t(LoadWord)), vec![10], 100.0),
             ];
             for (gtitle, gids, scale) in groups_spec {
@@ -1756,7 +1781,7 @@ fn update_profiles(ui: &Shell, v: &Vm) {
         .iter()
         .find(|p| p["id"].as_str() == Some(base_id))
         .map(|p| string(&p["name"]))
-        .unwrap_or_else(|| "Default".into());
+        .unwrap_or_else(|| t(DefaultOpt).into());
     ui.set_profile_new_open(v.new_profile_open);
     ui.set_profile_new_name(v.draft.value("new-profile-name").into());
     ui.set_profile_base_name(base_name.into());
@@ -2263,7 +2288,21 @@ fn update_cooling(ui: &Shell, v: &Vm) {
     let points = v.points();
     if points.is_empty() {
         ui.set_curve_has_selected(false);
+        ui.set_curve_path(Default::default());
+        ui.set_curve_forecast_path(Default::default());
+        ui.set_curve_trail_path(Default::default());
+        set_model(ui.get_curve_trail(), |m| ui.set_curve_trail(m), vec![]);
         set_model(ui.get_knots(), |m| ui.set_knots(m), vec![]);
+        let (prefix, active) = if v.route.1 == 2 && wc_auto {
+            ("step", usize::MAX)
+        } else {
+            ("pump", manual_lvl)
+        };
+        set_model(
+            ui.get_wc_pump_choices(),
+            |m| ui.set_wc_pump_choices(m),
+            choices(&levels, prefix, active),
+        );
         return;
     }
 
@@ -2503,7 +2542,7 @@ fn update_power(ui: &Shell, v: &Vm) {
         ui.set_charge_from_val(cur.clamp(min, max));
         let quick: Vec<Choice> = [40, 60, 70, 80]
             .into_iter()
-            .filter(|&p| p >= min && p <= max)
+            .filter(|p| start_avail.contains(p))
             .map(|p| choice(format!("{p}%"), format!("charge:from:{p}"), p == cur))
             .collect();
         set_model(
@@ -2539,7 +2578,7 @@ fn update_power(ui: &Shell, v: &Vm) {
         ui.set_charge_to_val(cur.clamp(min, max));
         let quick: Vec<Choice> = [60, 80, 90, 100]
             .into_iter()
-            .filter(|&p| p >= min && p <= max)
+            .filter(|p| end_avail.contains(p))
             .map(|p| choice(format!("{p}%"), format!("charge:to:{p}"), p == cur))
             .collect();
         set_model(
@@ -2712,24 +2751,7 @@ fn update_peripherals(view: &mut View, ui: &Shell, v: &Vm) {
         |m| ui.set_custom_swatches(m),
         custom_swatches,
     );
-    ui.set_color_wheel_open(v.color_wheel_open);
     let (h, s, val) = color_wheel::rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
-    let wheel_val = if val < 0.15 { 1.0 } else { val };
-    let (wx, wy) = color_wheel::marker_pos(rgb[0], rgb[1], rgb[2]);
-    ui.set_color_wheel_x(wx);
-    ui.set_color_wheel_y(wy);
-    if v.color_wheel_open {
-        let q = (wheel_val * 20.0).round().clamp(3.0, 20.0) as u8;
-        let img = match &view.wheel_cache {
-            Some((cached_q, cached_img)) if *cached_q == q => cached_img.clone(),
-            _ => {
-                let img = color_wheel::wheel_image(f32::from(q) / 20.0);
-                view.wheel_cache = Some((q, img.clone()));
-                img
-            }
-        };
-        ui.set_color_wheel_image(img);
-    }
 
     let display_hue = if s > 0.01 && val > 0.01 {
         h
@@ -2947,21 +2969,13 @@ fn update_settings(ui: &Shell, v: &Vm, backend: &str, opaque: bool, side_eff: i3
     ui.set_tint_idx(p.tint);
     ui.set_blur_idx(if backend.is_empty() { 2 } else { p.blur_mode });
     ui.set_compositor_name(backend.into());
-    let c_eff = if opaque || p.theme >= 2 {
+    let c_eff = if opaque {
         100
     } else {
         (p.window + [5, 10, 15, 100][p.density.clamp(0, 3) as usize]).min(100)
     };
-    let w_eff = if opaque || p.theme >= 2 {
-        100
-    } else {
-        p.window
-    };
-    let s_eff = if opaque || p.theme >= 2 {
-        100
-    } else {
-        side_eff
-    };
+    let w_eff = if opaque { 100 } else { p.window };
+    let s_eff = if opaque { 100 } else { side_eff };
     ui.set_effective_alpha(format!("{w_eff}% / {s_eff}% / {c_eff}%").into());
 
     // Experimental MUX & Hotkeys
@@ -3175,14 +3189,20 @@ fn update_diagnostics(ui: &Shell, v: &Vm) {
     set_model(ui.get_service_rows(), |m| ui.set_service_rows(m), svc_rows);
 
     ui.set_about_tab(v.about_tab as i32);
+    let svc_ver = v
+        .get("UccdVersion")
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    ui.set_about_service_version(svc_ver.into());
     ui.set_about_build_commit(build_commit_label().into());
     ui.set_diag_model(model.into());
     ui.set_diag_cpu(cpu_name.into());
     ui.set_diag_igpu(igpu_name.into());
     ui.set_diag_gpu(gpu_name.into());
-    ui.set_diag_driver(if drv_ok { drv_name } else { "missing" }.into());
+    ui.set_diag_driver(if drv_ok { drv_name } else { t(DriverMissing) }.into());
 
-    let lic_docs: Vec<AboutDocItem> = about_docs::license_docs()
+    let lic_docs: Vec<AboutDocItem> = about_docs::license_docs(v.lang())
         .into_iter()
         .map(|d| AboutDocItem {
             id: d.id.into(),
@@ -3197,7 +3217,7 @@ fn update_diagnostics(ui: &Shell, v: &Vm) {
         |m| ui.set_about_license_docs(m),
         lic_docs,
     );
-    let cr_docs: Vec<AboutDocItem> = about_docs::credit_docs()
+    let cr_docs: Vec<AboutDocItem> = about_docs::credit_docs(v.lang())
         .into_iter()
         .map(|d| AboutDocItem {
             id: d.id.into(),
@@ -3242,6 +3262,10 @@ fn update_diagnostics(ui: &Shell, v: &Vm) {
         |m| ui.set_about_open_doc_blocks(m),
         open_blocks,
     );
+}
+
+pub(crate) fn is_hub_dirty(v: &Vm) -> bool {
+    v.draft.dirty.contains(&v.route.0)
 }
 
 pub(crate) fn format_build_commit(

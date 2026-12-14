@@ -256,25 +256,23 @@ pub fn run_phase3_check(repo_root: &Path) -> Value {
         "uccd_facade_complexity": g3, "tools_workspace_hygiene": g4, "requirements_traceability_present": g5,
     })
 }
+#[rustfmt::skip]
+fn has_forbid_unsafe(attrs: &[syn::Attribute]) -> bool {
+    let parse = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+    attrs.iter().any(|a| matches!(&a.meta, syn::Meta::List(l) if l.path.is_ident("forbid")
+        && l.parse_args_with(parse).is_ok_and(|p| p.iter().any(|m| matches!(m, syn::Meta::Path(x) if x.is_ident("unsafe_code"))))))
+}
 fn check_tools_hygiene(repo_root: &Path) -> Value {
     let tools = repo_root.join("tools");
     let (files, mut v) = match ac::collect_rs_files_sorted(&tools) {
         Ok(f) => (f, vec![]),
         Err(e) => (vec![], vec![e]),
     };
+    #[rustfmt::skip]
     let cargo_ok = crate::load_toml(&tools.join("Cargo.toml")).is_ok_and(|d| {
-        let c = d
-            .get("workspace")
-            .and_then(|i| i.get("lints"))
-            .and_then(|l| l.get("clippy"));
-        let it = c.and_then(|c| {
-            c.get("disallowed_types")
-                .or_else(|| c.get("disallowed-types"))
-        });
-        matches!(
-            it.and_then(|x| x.as_str().or_else(|| x.get("level")?.as_str())),
-            Some("deny" | "forbid")
-        )
+        let c = d.get("workspace").and_then(|i| i.get("lints")).and_then(|l| l.get("clippy"));
+        let it = c.and_then(|c| c.get("disallowed_types").or_else(|| c.get("disallowed-types")));
+        matches!(it.and_then(|x| x.as_str().or_else(|| x.get("level")?.as_str())), Some("deny" | "forbid"))
     });
     if !cargo_ok {
         v.push("tools/Cargo.toml: missing disallowed_types".into());
@@ -292,16 +290,18 @@ fn check_tools_hygiene(repo_root: &Path) -> Value {
     if !clippy_ok {
         v.push("tools/clippy.toml: must disallow HashMap/HashSet".into());
     }
-    for mdir in crate::resolve_workspace_member_dirs(&tools).unwrap_or_default() {
-        let ok = crate::load_toml(&mdir.join("Cargo.toml"))
-            .ok()
-            .and_then(|d| d.get("lints")?.get("workspace")?.as_bool())
-            == Some(true);
-        if !ok {
-            v.push(format!(
-                "{}/Cargo.toml: missing lints.workspace = true",
-                ac::to_repo_rel(repo_root, &mdir)
-            ));
+    match crate::resolve_workspace_member_dirs(&tools) {
+        Err(e) => v.push(e),
+        Ok(dirs) => {
+            for mdir in dirs {
+                let ok = crate::load_toml(&mdir.join("Cargo.toml"))
+                    .ok()
+                    .and_then(|d| d.get("lints")?.get("workspace")?.as_bool());
+                if ok != Some(true) {
+                    let r = ac::to_repo_rel(repo_root, &mdir);
+                    v.push(format!("{r}/Cargo.toml: missing lints.workspace = true"));
+                }
+            }
         }
     }
     for f in &files {
@@ -312,15 +312,17 @@ fn check_tools_hygiene(repo_root: &Path) -> Value {
                 if c.lines().next() != Some("// SPDX-License-Identifier: GPL-3.0-or-later") {
                     v.push(format!("{rel}: missing SPDX"));
                 }
-                if matches!(
-                    f.file_name().and_then(|n| n.to_str()),
-                    Some("lib.rs" | "main.rs")
-                ) && !c.contains("#![forbid(unsafe_code)]")
-                {
-                    v.push(format!("{rel}: missing #![forbid(unsafe_code)]"));
-                }
-                if syn::parse_file(&c).is_err() {
-                    v.push(format!("{rel}: parse failed"));
+                let nm = f.file_name().and_then(|n| n.to_str());
+                let is_root = matches!(nm, Some("lib.rs" | "main.rs"))
+                    || rel
+                        .rsplit_once("/src/bin/")
+                        .is_some_and(|(_, t)| !t.contains('/'));
+                match syn::parse_file(&preprocess_rust_source(&c)) {
+                    Err(_) => v.push(format!("{rel}: parse failed")),
+                    Ok(ast) if is_root && !has_forbid_unsafe(&ast.attrs) => {
+                        v.push(format!("{rel}: missing #![forbid(unsafe_code)]"));
+                    }
+                    Ok(_) => {}
                 }
             }
         }

@@ -30,7 +30,7 @@ fn live_repo_gates_and_cli_contracts_pass() {
     let root = repo_root();
 
     let versions = release::check_versions_in_root(&root).unwrap();
-    assert_eq!(versions.len(), 10);
+    assert_eq!(versions.len(), 12);
 
     let arch = arch_check::run_arch_check(&root);
     assert_eq!(arch["passed"], true, "{arch}");
@@ -73,7 +73,7 @@ fn live_repo_gates_and_cli_contracts_pass() {
         String::from_utf8_lossy(&out.stderr)
     );
     let pj: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(pj["versions_matched"], 10);
+    assert_eq!(pj["versions_matched"], 12);
     assert_eq!(pj["importer_self_test"], true);
     assert!(pj["sbom_components"].as_u64().unwrap() > 0);
 }
@@ -96,6 +96,21 @@ fn clock_hygiene_and_safety_contract_catch_real_violations() {
 
     let bad_manifest = "[package]\nname = \"ucc-safety-contract\"\n[dependencies]\nucc-hardware = { path = \"../../crates/ucc-hardware\" }\n";
     assert!(!arch_check::check_safety_contract_manifest_content(bad_manifest).is_empty());
+}
+
+#[test]
+fn octal_and_hex_o_nofollow_gate_rejects_hex_literal() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("crates/demo/src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("lib.rs"),
+        "const H: i32 = 0x0002_0000;\n#[cfg(test)]\nmod t { const OK: i32 = 0x0002_0000; }\n",
+    )
+    .unwrap();
+    let rep = arch_check::check_no_hardcoded_o_nofollow_octal(dir.path());
+    assert_eq!(rep["passed"], false);
+    assert_eq!(rep["violations"].as_array().unwrap().len(), 1);
 }
 
 struct MockRunner {

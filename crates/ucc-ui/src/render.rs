@@ -977,7 +977,7 @@ fn chart_interaction(s: &mut Studio, clicked: &std::cell::RefCell<String>) -> Re
     let drag = Rc::new(std::cell::RefCell::new(Vec::new()));
     let record = drag.clone();
     s.ui.on_plot(move |idx, horizontal, x, y| record.borrow_mut().push((idx, horizontal, x, y)));
-    for (y, horizontal) in [(498., false), (538., true)] {
+    for (y, horizontal) in [(506., false), (538., true)] {
         let position = LogicalPosition::new(738., y);
         let button = PointerEventButton::Left;
         drag.borrow_mut().clear();

@@ -254,6 +254,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetAvailableEPPs",
             ]),
             2 => gets.extend([
+                "GetSystemInfoJSON",
                 "GetProfilesJSON",
                 "GetFanProfileNames",
                 "GetCustomFanProfilesJSON",
@@ -383,7 +384,7 @@ pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
         if nums.len() < 4 {
             continue;
         }
-        let sum: u64 = nums.iter().copied().sum();
+        let sum: u64 = nums.iter().copied().fold(0u64, u64::saturating_add);
         let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
         let busy = sum.saturating_sub(idle);
         let suffix = &tag[3..];
@@ -399,12 +400,16 @@ pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
 pub fn cpu_load_percent(prev: Option<(u64, u64)>, cur: (u64, u64)) -> i32 {
     let pct = match prev {
         Some((pb, pt)) if cur.1 > pt => {
-            let db = cur.0.saturating_sub(pb);
-            let dt = cur.1 - pt;
+            let db = u128::from(cur.0.saturating_sub(pb));
+            let dt = u128::from(cur.1 - pt);
             ((db * 100 + dt / 2) / dt).min(100)
         }
         Some(_) => 0,
-        None if cur.1 > 0 => ((cur.0 * 100 + cur.1 / 2) / cur.1).min(100),
+        None if cur.1 > 0 => {
+            let busy = u128::from(cur.0);
+            let total = u128::from(cur.1);
+            ((busy * 100 + total / 2) / total).min(100)
+        }
         None => 0,
     };
     pct as i32
@@ -528,8 +533,13 @@ impl Live {
         run().map_err(|e| e.to_string())
     }
     pub fn fallback(&self) -> Option<bool> {
+        let conn = zbus::blocking::connection::Builder::system()
+            .ok()?
+            .method_timeout(std::time::Duration::from_secs(3))
+            .build()
+            .ok()?;
         let p = zbus::blocking::Proxy::new(
-            &zbus::blocking::Connection::system().ok()?,
+            &conn,
             "org.freedesktop.UPower",
             "/org/freedesktop/UPower",
             "org.freedesktop.UPower",

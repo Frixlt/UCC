@@ -475,18 +475,21 @@ fn pump_curve_uses_orthogonal_steps_and_no_diagonal_lines() {
 #[test]
 fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
     let proxy = include_str!("../../ucc-dbus/src/proxy.rs");
+    let interface = include_str!("../../ucc-dbus/src/interface.rs");
+    assert_eq!(interface.matches("impl_uccd_methods!(").count(), 2);
     let mut methods = std::collections::BTreeSet::new();
     for file in [
         include_str!("ipc.rs"),
         include_str!("model.rs"),
         include_str!("actions.rs"),
         include_str!("keyboard.rs"),
+        include_str!("removal.rs"),
     ] {
         for token in file.split('"').skip(1).step_by(2) {
             if token.chars().all(|c| c.is_ascii_alphanumeric())
                 && [
                     "Get", "Set", "Is", "Scan", "Uccd", "Has", "Enable", "Apply", "Revert",
-                    "Update", "Save",
+                    "Update", "Save", "Delete", "ODM",
                 ]
                 .iter()
                 .any(|p| token.starts_with(p))
@@ -495,7 +498,12 @@ fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
                 assert_eq!(
                     proxy.matches(&format!("name = \"{token}\"")).count(),
                     2,
-                    "{token}"
+                    "proxy: {token}"
+                );
+                assert_eq!(
+                    interface.matches(&format!("name = \"{token}\"")).count(),
+                    1,
+                    "interface: {token}"
                 );
             }
         }
@@ -598,8 +606,8 @@ fn color_wheel_swatches_and_calibrated_layout() {
     let (h, s, val) = crate::color_wheel::rgb_to_hsv(r, g, b);
     assert!((h - 168.0).abs() < 4.0 && s > 0.5 && val > 0.85);
     assert!(crate::color_wheel::pick_at(0.7, 0.3, 0.9).is_some());
-    let wheel_sz = crate::color_wheel::wheel_image(1.0).size();
-    assert_eq!((wheel_sz.width, wheel_sz.height), (168, 168));
+    let sv_sz = crate::color_wheel::sv_square_image(168.0).size();
+    assert_eq!((sv_sz.width, sv_sz.height), (128, 80));
 
     let mut v = vm(4, 0);
     v.command("toggle-wheel");
@@ -862,8 +870,8 @@ fn hardware_limits_ctgp_wheel_snap_dashboard_and_hsv_popover() -> Result<()> {
     // About Cargo.lock package inventory & search filter + Markdown doc parser
     let (total, filtered) = crate::about_docs::packages("slint");
     assert!(total > 20 && !filtered.is_empty());
-    assert!(!crate::about_docs::license_docs().is_empty());
-    assert!(!crate::about_docs::credit_docs().is_empty());
+    assert!(!crate::about_docs::license_docs(ucc_i18n::Language::En).is_empty());
+    assert!(!crate::about_docs::credit_docs(ucc_i18n::Language::En).is_empty());
     let md_blocks = crate::about_docs::open_doc_blocks("third_party");
     assert!(md_blocks.iter().any(|b| b.kind == 1));
     assert!(md_blocks.iter().any(|b| b.kind == 2));
@@ -1565,4 +1573,111 @@ fn renderer_change_and_dgpu_battery_trigger_restart_prompt() {
     });
     assert_eq!(v.power, PowerSource::Ac);
     assert_eq!(v.pending_renderer_restart(), None);
+}
+
+#[test]
+fn hub2_reconnect_fetches_system_info_json() {
+    let mut m = Mock::default();
+    let work = Work {
+        light_mode: 0,
+        route: Route(2, 0),
+        full: true,
+        write: None,
+        since: 0,
+        version: 0,
+    };
+    let update = ipc::collect(&mut m, work);
+    assert!(update.connected);
+    assert!(update.data.contains_key("GetSystemInfoJSON"));
+    assert!(m
+        .calls
+        .iter()
+        .any(|c| matches!(c, Call::Read("GetSystemInfoJSON"))));
+}
+
+#[test]
+fn non_monotonic_curve_prompt_add_does_not_panic() {
+    let mut v = vm(2, 0);
+    if let Some(fans) = v.draft.fans.as_mut() {
+        fans.table_cpu = vec![
+            ucc_core::FanPoint::new(20, 20),
+            ucc_core::FanPoint::new(60, 50),
+            ucc_core::FanPoint::new(40, 60),
+            ucc_core::FanPoint::new(90, 100),
+        ];
+    }
+    let _ = v.prompt_add_curve_point(0.5, 100.0, 200.0, 800.0, 300.0);
+}
+
+#[test]
+fn cycle_fan_preset_advances_through_catalog() {
+    let mut v = vm(2, 0);
+    let first = v.command("cycle-fan-preset");
+    let Some(Call::Fan(name1)) = first else {
+        panic!("expected Call::Fan from cycle-fan-preset");
+    };
+    if let Some(fans) = v.draft.fans.as_mut() {
+        fans.id = name1.clone();
+        fans.name = name1.clone();
+    }
+    let second = v.command("cycle-fan-preset");
+    let Some(Call::Fan(name2)) = second else {
+        panic!("expected second Call::Fan from cycle-fan-preset");
+    };
+    assert_ne!(name1, name2);
+}
+
+#[test]
+fn changes_cooling_reports_added_and_deleted_knots() {
+    let mut v = vm(2, 0);
+    assert!(crate::changes::pending(&v).iter().all(|item| item.hub != 2));
+
+    // Add a knot between existing 5°C steps (e.g. 52°C)
+    let frac = (52.0 - 20.0) / 80.0;
+    assert!(v.prompt_add_curve_point(frac, 100.0, 200.0, 800.0, 300.0));
+    assert!(v.confirm_curve_point());
+    assert!(crate::changes::pending(&v).iter().any(|item| item.hub == 2));
+
+    // Delete that interior knot and verify changes::pending still reflects delta cleanly
+    let mut v2 = vm(2, 0);
+    assert!(v2.prompt_delete_curve_point(2, 200.0, 200.0));
+    assert!(v2.confirm_curve_point());
+    assert!(crate::changes::pending(&v2)
+        .iter()
+        .any(|item| item.hub == 2));
+}
+
+#[test]
+fn parse_rgb_rejects_signed_hex() {
+    assert_eq!(keyboard::parse_rgb("+12345"), None);
+    assert_eq!(keyboard::parse_rgb("#+12345"), None);
+    assert_eq!(keyboard::parse_rgb("-12345"), None);
+    assert_eq!(keyboard::parse_rgb("#112233"), Some([0x11, 0x22, 0x33]));
+}
+
+#[test]
+fn per_hub_dirty_state_is_isolated() {
+    let mut v = vm(1, 0);
+    assert!(!view::is_hub_dirty(&v));
+    v.edit("name", "Isolated".into());
+    assert!(view::is_hub_dirty(&v));
+    v.route = Route(2, 0);
+    assert!(!view::is_hub_dirty(&v));
+    v.route = Route(3, 0);
+    assert!(!view::is_hub_dirty(&v));
+    v.route = Route(1, 0);
+    assert!(view::is_hub_dirty(&v));
+}
+
+#[test]
+fn mock_profile_pump_curve_has_no_v12_code() -> Result<()> {
+    let mut m = Mock::default();
+    let reply = m.call(&Call::Read("GetActiveProfileJSON"));
+    let profile: ucc_core::UccProfile = serde_json::from_value(reply?)?;
+    assert!(!profile.fan.table_pump.is_empty());
+    assert!(
+        profile.fan.table_pump.iter().all(|pt| pt.speed <= 3),
+        "mock pump curve must stay within safe UccProfile levels 0..=3"
+    );
+    Ok(())
 }

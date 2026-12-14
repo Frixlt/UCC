@@ -294,7 +294,9 @@ export component Shell inherits Window {
     in property <string> power: "AC";
     in property <string> connection: "Connected";
     in property <string> active-profile-short: "";
-    in property <string> shortcut: "Ctrl+Space";
+    in property <string> shortcut: "Ctrl+K";
+    in property <string> ui-version;
+    in property <string> about-service-version;
     in property <string> search-label: "Search";
     in property <string> heading: "Overview";
     in property <[Choice]> tabs;
@@ -509,10 +511,6 @@ export component Shell inherits Window {
     in property <int> light-level;
     in property <int> light-max;
     in property <[ColorSwatchItem]> custom-swatches;
-    in property <bool> color-wheel-open;
-    in property <image> color-wheel-image;
-    in property <float> color-wheel-x;
-    in property <float> color-wheel-y;
     in property <image> sv-image;
     in property <image> hue-image;
     in property <float> sv-x;
@@ -572,7 +570,6 @@ export component Shell inherits Window {
     in property <int> sensor-temp: -1;
     callback plot(int, bool, float, float);
     callback received();
-    callback copy-steam();
     public function focus-search() { search-overlay.focus-box(); }
     public function clear-search() { search-overlay.clear-box(); }
     public function top() { scroller.content-y = 0px; }
@@ -646,7 +643,7 @@ export component Shell inherits Window {
                             vertical-alignment: center;
                         }
                         if !root.rail: Text {
-                            text: "1.3 β";
+                            text: root.ui-version;
                             font-size: 10px;
                             color: Style.p.mut-fg;
                             vertical-alignment: center;
@@ -1290,12 +1287,12 @@ export component Shell inherits Window {
                             gate-status: root.gate-status;
                             action(a) => { root.action(a); }
                             edit(k, v) => { root.edit(k, v); }
-                            hovered-tip(on, txt, ax, ay) => {
+                            hovered-tip(on, txt, ax, ay, below) => {
                                 if on {
                                     root.tip-text = txt;
                                     root.tip-anchor-x = ax;
                                     root.tip-anchor-y = ay;
-                                    root.tip-below = false;
+                                    root.tip-below = below;
                                 } else {
                                     root.tip-text = "";
                                 }
@@ -1417,10 +1414,6 @@ export component Shell inherits Window {
                             level-val: root.light-level;
                             max-level: root.light-max;
                             custom-swatches: root.custom-swatches;
-                            wheel-open: root.color-wheel-open;
-                            wheel-image: root.color-wheel-image;
-                            wheel-x: root.color-wheel-x;
-                            wheel-y: root.color-wheel-y;
                             sv-image: root.sv-image;
                             hue-image: root.hue-image;
                             sv-x: root.sv-x;
@@ -1481,6 +1474,8 @@ export component Shell inherits Window {
                             service-rows: root.service-rows;
                             leases: root.leases;
                             about-tab: root.about-tab;
+                            ui-version: root.ui-version;
+                            service-version-text: root.about-service-version;
                             build-commit: root.about-build-commit;
                             model-name: root.diag-model;
                             cpu-name: root.diag-cpu;
@@ -1606,18 +1601,19 @@ export component Shell inherits Window {
         }
         Rectangle {
             width: min(560px, root.width - root.side-w - 24px);
-            height: min(changes-layout.preferred-height, root.height - 80px);
+            height: min(changes-header.preferred-height + changes-list-layout.preferred-height + 49px, root.height - 80px);
             x: clamp(root.width - self.width - root.pad, root.side-w + 12px, root.width - self.width - 8px);
             y: 58px;
             border-radius: 12px;
             background: Style.p.solid.with-alpha(1.0);
             border-width: 1px;
             border-color: Style.p.accent;
+            clip: true;
             TouchArea {}
             changes-layout := VerticalLayout {
                 padding: 14px;
                 spacing: 10px;
-                HorizontalLayout {
+                changes-header := HorizontalLayout {
                     spacing: 8px;
                     VerticalLayout {
                         alignment: center;
@@ -1650,32 +1646,43 @@ export component Shell inherits Window {
                     }
                 }
                 Rectangle { height: 1px; background: Style.p.line; }
-                for ch in root.pending-changes: HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: ch.section;
-                        font-size: 13px;
-                        font-weight: 600;
-                        color: Style.p.ink;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        text: ch.detail;
-                        font-size: 12px;
-                        color: Style.p.sub;
-                        horizontal-stretch: 1;
-                        vertical-alignment: center;
-                        wrap: word-wrap;
-                    }
-                    ActionButton {
-                        text: root.t.go-to;
-                        compact: true;
-                        clicked => { root.action(ch.jump-cmd); }
-                    }
-                    ActionButton {
-                        text: root.t.discard;
-                        compact: true;
-                        clicked => { root.action(ch.discard-cmd); }
+                changes-scroll := Flickable {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    content-height: changes-list-layout.preferred-height;
+                    changes-list-layout := VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: changes-scroll.width;
+                        spacing: 10px;
+                        for ch in root.pending-changes: HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: ch.section;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: Style.p.ink;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: ch.detail;
+                                font-size: 12px;
+                                color: Style.p.sub;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            ActionButton {
+                                text: root.t.go-to;
+                                compact: true;
+                                clicked => { root.action(ch.jump-cmd); }
+                            }
+                            ActionButton {
+                                text: root.t.discard;
+                                compact: true;
+                                clicked => { root.action(ch.discard-cmd); }
+                            }
+                        }
                     }
                 }
             }

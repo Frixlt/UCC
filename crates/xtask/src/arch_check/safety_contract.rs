@@ -176,20 +176,24 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Value {
     {
         violations.push("tools/ucc-safety-contract/build.rs is forbidden".into());
     }
-    if let Ok(doc) = crate::load_toml(&repo_root.join("tools/Cargo.toml")) {
-        let root = doc.as_table();
-        for bad in ["patch", "replace"] {
-            if root.contains_key(bad) {
-                violations.push(format!("tools/Cargo.toml: forbidden `{bad}` section"));
+    match crate::load_toml(&repo_root.join("tools/Cargo.toml")) {
+        Err(e) => violations.push(format!("tools/Cargo.toml: {e}")),
+        Ok(doc) => {
+            let root = doc.as_table();
+            for bad in ["patch", "replace"] {
+                if root.contains_key(bad) {
+                    violations.push(format!("tools/Cargo.toml: forbidden `{bad}` section"));
+                }
             }
-        }
-        let ws = root.get("workspace").and_then(TomlItem::as_table_like);
-        let deps = ws
-            .and_then(|w| w.get("dependencies"))
-            .and_then(TomlItem::as_table_like);
-        for (name, it) in deps.into_iter().flat_map(|d| d.iter()) {
-            if ALLOWED_DEPS.contains(&name.trim()) && has_redirect(it) {
-                violations.push(format!("tools/Cargo.toml: dep `{name}` redirect forbidden"));
+            let deps = root
+                .get("workspace")
+                .and_then(TomlItem::as_table_like)
+                .and_then(|w| w.get("dependencies"))
+                .and_then(TomlItem::as_table_like);
+            for (name, it) in deps.into_iter().flat_map(|d| d.iter()) {
+                if ALLOWED_DEPS.contains(&name.trim()) && has_redirect(it) {
+                    violations.push(format!("tools/Cargo.toml: dep `{name}` redirect forbidden"));
+                }
             }
         }
     }

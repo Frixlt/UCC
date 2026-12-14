@@ -164,19 +164,19 @@ export component ExtensionsPage inherits Card {
                 HorizontalLayout {
                     Text {
                         text: root.tab == 0 ? "M17 · " + root.t.hubs[5]
-                            : root.tab == 1 ? "M18 · Input / PenSample"
-                            : "M19 · Automation / Dry-Run";
+                            : root.tab == 1 ? "M18 · " + root.t.input-ext
+                            : "M19 · " + root.t.automation-ext;
                         font-size: 18px;
                         font-weight: 600;
                         color: Style.p.ink;
                         horizontal-stretch: 1;
                     }
-                    Badge { text: "WIP"; tone: 3; }
+                    Badge { text: root.t.extensions-20; tone: 3; }
                 }
-                Text { text: "WIP · " + root.t.coming-v2; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+                Text { text: root.t.extensions-20 + " · " + root.t.coming-v2; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
                 Rectangle { height: 1px; background: Style.p.line; }
                 Text {
-                    text: "WIP · " + (root.tab == 0 ? "M17" : root.tab == 1 ? "M18" : "M19") + " · v2.0 · " + root.t.coming-hint;
+                    text: root.t.extensions-20 + " · " + (root.tab == 0 ? "M17" : root.tab == 1 ? "M18" : "M19") + " · v2.0 · " + root.t.coming-hint;
                     font-size: 12px;
                     color: Style.p.mut-fg;
                 }
@@ -194,6 +194,8 @@ export component DiagnosticsPage inherits VerticalLayout {
     in property <[LeaseRowData]> leases;
 
     in property <int> about-tab;
+    in property <string> ui-version;
+    in property <string> service-version-text;
     in property <string> build-commit;
     in property <string> model-name;
     in property <string> cpu-name;
@@ -317,7 +319,7 @@ export component DiagnosticsPage inherits VerticalLayout {
                     horizontal-stretch: 1;
                     spacing: 2px;
                     Text { text: "Uniwill Control Center"; font-size: 18px; font-weight: 600; color: Style.p.ink; }
-                    Text { text: "UCC · Frixlt/UCC · © 2026 Frixit · 1.2.0 / 1.3 β"; font-size: 12px; color: Style.p.mut-fg; }
+                    Text { text: "UCC · Frixlt/UCC · © 2026 Frixit · " + root.ui-version; font-size: 12px; color: Style.p.mut-fg; }
                 }
                 SegmentedControl {
                     compact: true;
@@ -336,10 +338,10 @@ export component DiagnosticsPage inherits VerticalLayout {
             // Overview subtab
             if root.about-tab == 0: VerticalLayout {
                 spacing: 10px;
-                HorizontalLayout { Text { text: root.t.service-version; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "1.2.0 · Frixlt/UCC"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
-                if root.build-commit != "": HorizontalLayout { Text { text: "Build"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.build-commit; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
+                HorizontalLayout { Text { text: root.t.service-version; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.service-version-text + " · Frixlt/UCC"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
+                if root.build-commit != "": HorizontalLayout { Text { text: root.t.build-word; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.build-commit; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
                 HorizontalLayout { Text { text: "UI"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "Rust · Slint 1.19 · GPL-3.0-or-later"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
-                HorizontalLayout { Text { text: "uwcc-rs"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: "Linux Kernel Driver · GPL-2.0-only (" + root.driver-status + ")"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
+                HorizontalLayout { Text { text: "uwcc-rs"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.t.kernel-driver-label + " · GPL-2.0-only (" + root.driver-status + ")"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
                 HorizontalLayout { Text { text: root.t.model-word; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.model-name != "" ? root.model-name : "—"; font-size: 13px; font-weight: 600; color: Style.p.ink; } }
                 HorizontalLayout { Text { text: "CPU"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.cpu-name != "" ? root.cpu-name : "—"; font-size: 13px; color: Style.p.ink; } }
                 if root.igpu-name != "": HorizontalLayout { Text { text: "iGPU"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; } Text { text: root.igpu-name; font-size: 13px; color: Style.p.ink; } }
@@ -352,7 +354,7 @@ export component DiagnosticsPage inherits VerticalLayout {
             // Licenses subtab (expandable bundled LICENSE / COPYING / uwcc-rs / THIRD_PARTY.md)
             if root.about-tab == 1: VerticalLayout {
                 spacing: 10px;
-                Text { text: "UCC Userspace Suite · GNU GPL v3.0 or later  |  uwcc-rs · GNU GPL v2.0 only"; font-size: 13px; font-weight: 600; color: Style.p.ink; wrap: word-wrap; }
+                Text { text: root.t.licenses-banner; font-size: 13px; font-weight: 600; color: Style.p.ink; wrap: word-wrap; }
                 for doc in root.license-docs: Rectangle {
                     border-radius: 8px;
                     background: Style.p.solid;
@@ -596,7 +598,7 @@ export component SearchOverlayView inherits Card {
         Rectangle { height: 1px; background: Style.p.line; }
 
         if root.hits.length == 0: Text {
-            text: root.t.lang-not-found;
+            text: root.t.no-results;
             font-size: 13px;
             color: Style.p.mut-fg;
         }

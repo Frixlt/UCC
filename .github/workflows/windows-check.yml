@@ -139,6 +139,7 @@ jobs:
           workspaces: |
             . -> target
             tools -> tools/target
+            crates/ucc-ui -> crates/ucc-ui/target
       # Intentional Linux-only exclusions (tracked in #46):
       # - ucc-desktop / ucc-session-agent: Linux-only XDG/SNI/systemd user session binaries.
       - name: Clippy on Windows MSVC (portable core, IPC, contracts, daemon-core, hardware, lighting, uccd, CLI)
@@ -162,6 +163,12 @@ jobs:
         run: |
           cargo clippy --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --locked --no-fail-fast
+      - name: Clippy & test Slint UI crate on Windows MSVC
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        shell: bash
+        run: |
+          cargo clippy --manifest-path crates/ucc-ui/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path crates/ucc-ui/Cargo.toml --locked --no-fail-fast
       - name: Smoke-test Windows ucc-stand-ui deliverables (TUI & GUI export)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash

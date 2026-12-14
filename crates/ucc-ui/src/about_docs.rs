@@ -35,7 +35,8 @@ pub struct PkgEntry {
     pub license: &'static str,
 }
 
-pub fn license_docs() -> Vec<DocEntry> {
+pub fn license_docs(lang: ucc_i18n::Language) -> Vec<DocEntry> {
+    use ucc_i18n::Message::*;
     vec![
         DocEntry {
             id: "license",
@@ -47,14 +48,14 @@ pub fn license_docs() -> Vec<DocEntry> {
         DocEntry {
             id: "copying",
             title: "GNU GPL v3 · COPYING",
-            summary: "Full GNU General Public License v3 text",
+            summary: lang.text(DocCopyingSummary),
             body: COPYING_TXT,
             is_markdown: false,
         },
         DocEntry {
             id: "uwcc",
             title: "uwcc-rs · GPL-2.0-only & Linux-syscall-note",
-            summary: "Kernel driver and UAPI licensing boundary",
+            summary: lang.text(DocUwccSummary),
             body: UWCC_NOTICE,
             is_markdown: false,
         },
@@ -68,19 +69,20 @@ pub fn license_docs() -> Vec<DocEntry> {
     ]
 }
 
-pub fn credit_docs() -> Vec<DocEntry> {
+pub fn credit_docs(lang: ucc_i18n::Language) -> Vec<DocEntry> {
+    use ucc_i18n::Message::*;
     vec![
         DocEntry {
             id: "origins",
             title: "PROJECT_ORIGINS.md",
-            summary: "Provenance, source snapshots and attribution",
+            summary: lang.text(DocOriginsSummary),
             body: PROJECT_ORIGINS_TXT,
             is_markdown: true,
         },
         DocEntry {
             id: "third_party",
             title: "THIRD_PARTY.md",
-            summary: "Open-source acknowledgements and dependencies",
+            summary: lang.text(DocThirdPartySummary),
             body: THIRD_PARTY_TXT,
             is_markdown: true,
         },
@@ -360,9 +362,9 @@ pub fn open_doc_blocks(id: &str) -> Vec<DocBlock> {
     if id.is_empty() {
         return Vec::new();
     }
-    license_docs()
+    license_docs(ucc_i18n::Language::En)
         .into_iter()
-        .chain(credit_docs())
+        .chain(credit_docs(ucc_i18n::Language::En))
         .find(|d| d.id == id)
         .map(|d| parse_doc_blocks(d.body, d.is_markdown))
         .unwrap_or_default()

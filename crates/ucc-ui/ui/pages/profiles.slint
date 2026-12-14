@@ -101,7 +101,7 @@ export component ProfilesPage inherits VerticalLayout {
 
     callback action(string);
     callback edit(string, string);
-    callback hovered-tip(bool, string, length, length);
+    callback hovered-tip(bool, string, length, length, bool);
 
     spacing: 14px;
 
@@ -127,7 +127,7 @@ export component ProfilesPage inherits VerticalLayout {
                     disabled: !root.online;
                     clicked => { root.action("new-profile-toggle"); }
                     hovered(on) => {
-                        root.hovered-tip(on, root.t.new-profile, self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 6px);
+                        root.hovered-tip(on, root.t.new-profile, self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 6px, true);
                     }
                 }
                 if root.new-profile-open: Rectangle {
@@ -162,7 +162,7 @@ export component ProfilesPage inherits VerticalLayout {
                                 primary: true;
                                 compact: true;
                                 horizontal-stretch: 1;
-                                disabled: root.new-profile-name == "";
+                                disabled: !root.online || root.new-profile-name == "";
                                 clicked => { root.action("create-profile"); }
                             }
                         }
@@ -207,7 +207,7 @@ export component ProfilesPage inherits VerticalLayout {
                             mouse-cursor: pointer;
                             clicked => { root.action("pick:" + item.id); }
                             changed has-hover => {
-                                root.hovered-tip(self.has-hover, item.name + " · " + item.sub, parent.absolute-position.x + parent.width + 8px, parent.absolute-position.y + parent.height / 2);
+                                root.hovered-tip(self.has-hover, item.name + " · " + item.sub, parent.absolute-position.x + parent.width + 8px, parent.absolute-position.y + parent.height / 2, false);
                             }
                         }
                     }
@@ -302,8 +302,8 @@ export component ProfilesPage inherits VerticalLayout {
                         SegmentedControl {
                             compact: true;
                             items: [
-                                { title: "Basic", id: "pro:0", active: !root.pro-mode, disabled: false, danger: false, tip: "" },
-                                { title: "Pro", id: "pro:1", active: root.pro-mode, disabled: false, danger: false, tip: "" },
+                                { title: root.t.basic-mode, id: "pro:0", active: !root.pro-mode, disabled: false, danger: false, tip: "" },
+                                { title: root.t.pro-mode, id: "pro:1", active: root.pro-mode, disabled: false, danger: false, tip: "" },
                             ];
                             selected(id) => { root.action(id); }
                         }

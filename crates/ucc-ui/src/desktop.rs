@@ -115,11 +115,13 @@ impl Desktop {
         self.focused.get() && !self.covered.get()
     }
     fn paint(&self, ui: &Shell) {
-        let vm = self.vm.borrow();
-        let mut view = self.view.borrow_mut();
-        if let Err(e) = view.update(ui, &vm) {
-            eprintln!("{e}");
-            return;
+        {
+            let vm = self.vm.borrow();
+            let mut view = self.view.borrow_mut();
+            if let Err(e) = view.update(ui, &vm) {
+                eprintln!("{e}");
+                return;
+            }
         }
         let glass = !ui.get_opaque();
         if self.blur.get() != Some(glass) {
@@ -127,12 +129,21 @@ impl Desktop {
                 win.set_transparent(glass);
                 win.set_blur(glass);
                 #[cfg(windows)]
-                if !ucc_ui::dwm::backdrop(win, glass) && glass {
-                    view.backend = "";
-                    let _ = view.update(ui, &vm);
+                {
+                    !ucc_ui::dwm::backdrop(win, glass) && glass
+                }
+                #[cfg(not(windows))]
+                {
+                    false
                 }
             });
-            self.blur.set(applied.map(|_| glass))
+            self.blur.set(applied.map(|_| glass));
+            if applied == Some(true) {
+                let vm = self.vm.borrow();
+                let mut view = self.view.borrow_mut();
+                view.backend = "";
+                let _ = view.update(ui, &vm);
+            }
         }
     }
     fn request(&self, full: bool, write: Option<ipc::Call>) {
@@ -473,6 +484,36 @@ fn detect_igpu_available() -> bool {
     false
 }
 
+fn detect_on_battery_sync() -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+        let mut discharging = false;
+        let mut offline_mains = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(scope) = std::fs::read_to_string(path.join("scope")) {
+                if scope.trim().eq_ignore_ascii_case("device") {
+                    continue;
+                }
+            }
+            if let Ok(online) = std::fs::read_to_string(path.join("online")) {
+                match online.trim() {
+                    "1" => return false,
+                    "0" => offline_mains = true,
+                    _ => {}
+                }
+            }
+            if let Ok(status) = std::fs::read_to_string(path.join("status")) {
+                if status.trim().eq_ignore_ascii_case("discharging") {
+                    discharging = true;
+                }
+            }
+        }
+        return discharging || offline_mains;
+    }
+    false
+}
+
 pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()> {
     let preferences = if mock {
         Preferences::default()
@@ -482,9 +523,13 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     let system_dark = detect_system_dark();
     let eff_theme = preferences.effective_theme(system_dark);
     let glass = !compositor().is_empty() && !preferences.opaque && eff_theme < 2;
-    let on_battery = !mock && live.backup_power().unwrap_or(false);
     let has_igpu = detect_igpu_available();
     let has_gpu_backend = cfg!(feature = "gpu-femtovg");
+    let on_battery = !mock
+        && has_gpu_backend
+        && preferences.renderer_mode == 2
+        && preferences.renderer_battery_eco
+        && detect_on_battery_sync();
     let (chosen_renderer, active_label) = resolve_renderer(
         preferences.renderer_mode,
         preferences.renderer_battery_eco,

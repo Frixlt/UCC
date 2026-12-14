@@ -160,6 +160,7 @@ export component CoolingPage inherits VerticalLayout {
             can-redo: root.can-redo;
             undo-label: root.t.undo-word;
             redo-label: root.t.redo-word;
+            off-label: root.t.off;
             hint-text: root.t.curve-hint-short;
             knots: root.knots;
             pending-kind: root.curve-pending-kind;
@@ -331,7 +332,7 @@ export component CoolingPage inherits VerticalLayout {
             dense: true;
             HorizontalLayout {
                 padding: 18px;
-                Text { text: "Watercool BLE"; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                Text { text: root.t.water-ble; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
                 Badge { text: root.t.unsupported; tone: 3; }
             }
         }
@@ -356,7 +357,7 @@ export component CoolingPage inherits VerticalLayout {
                                 tint: Style.p.accent;
                             }
                         }
-                        Text { text: "Watercool BLE"; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        Text { text: root.t.water-ble; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         Badge {
                             text: root.wc-connected ? root.t.connected : root.t.offline;
                             tone: root.wc-connected ? 2 : 3;
@@ -409,6 +410,7 @@ export component CoolingPage inherits VerticalLayout {
                 can-redo: root.can-redo;
                 undo-label: root.t.undo-word;
                 redo-label: root.t.redo-word;
+                off-label: root.t.off;
                 hint-text: root.t.pump-curve-note;
                 pump-choices: root.wc-pump-choices;
                 knots: root.knots;

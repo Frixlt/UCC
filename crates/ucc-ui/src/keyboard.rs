@@ -152,8 +152,9 @@ pub fn current(v: &Vm) -> (String, String) {
 }
 
 pub fn parse_rgb(s: &str) -> Option<[u8; 3]> {
-    let s = s.trim().trim_start_matches('#');
-    if s.len() != 6 {
+    let s = s.trim();
+    let s = s.strip_prefix('#').unwrap_or(s);
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let [_, r, g, b] = u32::from_str_radix(s, 16).ok()?.to_be_bytes();

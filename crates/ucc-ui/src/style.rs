@@ -157,7 +157,6 @@ pub fn labels(lang: Language) -> Labels {
         render_dgpu: t(RenderDgpu),
         render_battery_eco: t(RenderBatteryEco),
         render_battery_hint: t(RenderBatteryHint),
-        render_restart_label: t(RenderRestartHint),
         pkg_search_hint: t(PkgSearchHint),
         source_code: t(SourceCode),
         service_version: t(ServiceVersion),
@@ -239,16 +238,28 @@ pub fn labels(lang: Language) -> Labels {
         thanks_notemaster: t(ThanksNoteMaster),
         thanks_nanomatters: t(ThanksNanomatters),
         thanks_tuxedo: t(ThanksTuxedo),
-        extensions_20: "WIP".into(),
+        extensions_20: t(WipBadge),
+        no_results: t(NoResults),
+        live_state: t(LiveState),
+        paused_state: t(PausedState),
+        active_word: t(ActiveWord),
+        water_ble: t(WaterBle),
+        basic_mode: t(BasicMode),
+        pro_mode: t(ProMode),
+        display_mux: t(DisplayMux),
+        input_ext: t(InputExt),
+        automation_ext: t(AutomationExt),
+        stop_grace_label: t(StopGraceLabel),
+        build_word: t(BuildWord),
+        kernel_driver_label: t(KernelDriverLabel),
+        licenses_banner: t(LicensesBanner),
     }
 }
 
 pub const THEMES: [&str; 4] = ["dark", "light", "hcDark", "hcLight"];
 
 pub fn tokens() -> Result<Value> {
-    Ok(serde_json::from_str(include_str!(
-        "../../../docs/design/v2-phase-a/tokens.json"
-    ))?)
+    Ok(serde_json::from_str(include_str!("../ui/tokens.json"))?)
 }
 
 fn mix_rgb(base: Color, accent: Color, t: f32) -> Color {

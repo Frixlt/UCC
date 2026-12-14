@@ -172,18 +172,18 @@ pub(crate) fn collect_cfg_test_only_files(_root: &Path, rs_files: &[PathBuf]) ->
 struct OctalV<'a>(&'a str, &'a mut Vec<String>);
 impl OctalV<'_> {
     fn check(&mut self, s: &str, line: usize) {
-        let oct = s.starts_with("0o") || s.starts_with("0O");
-        let val = oct.then(|| {
+        let oct = matches!(s.as_bytes().get(..2), Some(b"0o" | b"0O"));
+        let hex =
+            self.0.starts_with("crates/") && matches!(s.as_bytes().get(..2), Some(b"0x" | b"0X"));
+        let val = (oct || hex).then(|| {
             syn::parse_str::<LitInt>(s)
                 .ok()?
                 .base10_parse::<u128>()
                 .ok()
         });
         if val.flatten() == Some(131_072) {
-            self.1.push(format!(
-                "{}:{line}: hardcoded octal O_NOFOLLOW `{s}`",
-                self.0
-            ));
+            self.1
+                .push(format!("{}:{line}: hardcoded O_NOFOLLOW `{s}`", self.0));
         }
     }
     fn walk(&mut self, ts: TokenStream) {

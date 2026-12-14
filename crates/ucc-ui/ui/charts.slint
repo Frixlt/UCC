@@ -373,6 +373,7 @@ export component CurveEditorCard inherits Card {
     in property <bool> can-redo: false;
     in property <string> undo-label: "Undo";
     in property <string> redo-label: "Redo";
+    in property <string> off-label: "Off";
     in property <string> hint-text;
     in property <[Choice]> pump-choices;
     in property <[CurveKnot]> knots;
@@ -466,7 +467,7 @@ export component CurveEditorCard inherits Card {
                 if root.pump-mode: Text { text: "11 V"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
                 if root.pump-mode: Text { text: "8 V"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
                 if root.pump-mode: Text { text: "7 V"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
-                if root.pump-mode: Text { text: "Off"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                if root.pump-mode: Text { text: root.off-label; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
 
                 if !root.pump-mode: Text { text: "100%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
                 if !root.pump-mode: Text { text: "75%"; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; }
@@ -650,7 +651,7 @@ export component CurveEditorCard inherits Card {
                     height: 28px;
                     Text {
                         text: Style.curve-readout(root.knots, root.pump-mode, root.water-channel,
-                            root.fans-min-speed, root.fans-off-available, drag.frac);
+                            root.fans-min-speed, root.fans-off-available, drag.frac, root.off-label);
                         font-size: 12px;
                         color: Style.p.ink;
                         horizontal-alignment: center;
