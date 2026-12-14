@@ -67,6 +67,14 @@ pub const DBUS_PATH_ALT: &str = "/de/uniwill/uccd";
 pub const DBUS_INTERFACE: &str = "com.uniwill.uccd";
 pub const DBUS_INTERFACE_ALT: &str = "de.uniwill.uccd";
 
+fn is_dbus_access_denied(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied"
+    )
+}
+
 /// Helper to register both primary and legacy interfaces on the D-Bus connection.
 pub async fn register_uccd_service<B: UccdBackend>(
     connection: &zbus::Connection,
@@ -129,6 +137,14 @@ pub async fn register_uccd_service<B: UccdBackend>(
                     ping_ok = true;
                     break;
                 }
+                Ok(Err(err)) if is_dbus_access_denied(&err) => {
+                    // System bus default policy denies MethodCall to an un-aliased unique name
+                    // before request_name(). The round-trip to dbus-daemon + yield_now() lets
+                    // zbus's local ObjectServer task finish registering its MethodCall rule.
+                    tokio::task::yield_now().await;
+                    ping_ok = true;
+                    break;
+                }
                 Ok(Err(_)) | Err(_) => continue,
             }
         }
@@ -140,4 +156,36 @@ pub async fn register_uccd_service<B: UccdBackend>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_dbus_access_denied;
+
+    #[test]
+    fn is_dbus_access_denied_matches_only_access_denied() {
+        let denied = zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.AccessDenied")
+                .unwrap(),
+            None,
+            zbus::Message::method_call("/", "Ping")
+                .unwrap()
+                .build(&())
+                .unwrap(),
+        );
+        assert!(is_dbus_access_denied(&denied));
+
+        let no_reply = zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.NoReply").unwrap(),
+            None,
+            zbus::Message::method_call("/", "Ping")
+                .unwrap()
+                .build(&())
+                .unwrap(),
+        );
+        assert!(!is_dbus_access_denied(&no_reply));
+        assert!(!is_dbus_access_denied(&zbus::Error::Failure(
+            "other".into()
+        )));
+    }
 }
