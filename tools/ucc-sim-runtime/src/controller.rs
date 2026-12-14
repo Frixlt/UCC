@@ -160,11 +160,13 @@ pub struct ControllerState {
     pub next_tx_id: u64,
     pub health: ControllerHealth,
     pub thermal_state: ThermalSafetyState,
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub desired_state: BTreeMap<ResourceKey, ResourceValue>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub drifted_resources: std::collections::BTreeSet<ResourceKey>,
     pub last_tx_entries: Vec<JournalEntry>,
     pub last_tx_outcome: Option<TxOutcome>,
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub active_boot_leases: BTreeMap<String, OpDeadline>,
     pub sleep_count: u64,
     pub resume_count: u64,

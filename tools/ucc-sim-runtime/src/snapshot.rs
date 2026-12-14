@@ -54,7 +54,9 @@ pub struct SnapshotInspection {
 pub struct SessionState {
     pub seed: u64,
     pub scenario_id: String,
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub active_principals: BTreeMap<String, u64>,
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub rng_streams: BTreeMap<String, DetRng>,
 }
 
@@ -69,6 +71,7 @@ pub struct OracleState {
         deserialize_with = "crate::math::deserialize_canonical_f64"
     )]
     pub observed_max_temp_c: f64,
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub invariant_outcomes: BTreeMap<String, String>,
 }
 
@@ -482,5 +485,58 @@ mod tests {
             },
         );
         assert!(snap_ambient_desync.validate_complete().is_err());
+    }
+
+    #[test]
+    fn rc_a3_14_duplicate_json_keys_rejected_across_runtime_maps() {
+        let rt = SimRuntime::new(42, "dup-key-test");
+        let base_json = serde_json::to_string(&rt.snapshot()).expect("serialize snapshot");
+
+        // 1. SessionState::active_principals duplicate key
+        let mut v: serde_json::Value = serde_json::from_str(&base_json).expect("parse");
+        v["session_state"]["active_principals"] = serde_json::json!({});
+        let raw = serde_json::to_string(&v).expect("stringify");
+        let dup = raw.replace(
+            r#""active_principals":{}"#,
+            r#""active_principals":{"gui":1,"gui":2}"#,
+        );
+        let err = super::WorldSnapshot::from_json(&dup)
+            .expect_err("duplicate active_principals key must fail closed");
+        assert!(err.contains("duplicate key"), "unexpected error: {err}");
+
+        // 2. OracleState::invariant_outcomes duplicate key
+        let mut v2: serde_json::Value = serde_json::from_str(&base_json).expect("parse");
+        v2["oracle_state"]["invariant_outcomes"] = serde_json::json!({});
+        let raw2 = serde_json::to_string(&v2).expect("stringify");
+        let dup2 = raw2.replace(
+            r#""invariant_outcomes":{}"#,
+            r#""invariant_outcomes":{"SAFE-HW-001":"Violation","SAFE-HW-001":"Pass"}"#,
+        );
+        let err2 = super::WorldSnapshot::from_json(&dup2)
+            .expect_err("duplicate invariant_outcomes key must fail closed");
+        assert!(err2.contains("duplicate key"), "unexpected error: {err2}");
+
+        // 3. SchedulerState::source_seqs duplicate key
+        let mut v3: serde_json::Value = serde_json::from_str(&base_json).expect("parse");
+        v3["scheduler_state"]["source_seqs"] = serde_json::json!({});
+        let raw3 = serde_json::to_string(&v3).expect("stringify");
+        let dup3 = raw3.replace(r#""source_seqs":{}"#, r#""source_seqs":{"1":10,"1":20}"#);
+        let err3 = super::WorldSnapshot::from_json(&dup3)
+            .expect_err("duplicate source_seqs key must fail closed");
+        assert!(err3.contains("duplicate key"), "unexpected error: {err3}");
+
+        // 4. DifferentialReport::cohort_counts duplicate key
+        let cohort_key = serde_json::to_string(&crate::diff_runner::DiffCohort::ExactMatch)
+            .expect("serialize DiffCohort");
+        let dup_diff = format!(
+            r#"{{"results":[],"cohort_counts":{{{k}:1,{k}:2}},"passed":true}}"#,
+            k = cohort_key
+        );
+        let err4 = serde_json::from_str::<crate::diff_runner::DifferentialReport>(&dup_diff)
+            .expect_err("duplicate cohort_counts key must fail closed");
+        assert!(
+            err4.to_string().contains("duplicate key"),
+            "unexpected error: {err4}"
+        );
     }
 }

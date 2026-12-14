@@ -265,6 +265,7 @@ pub struct ResourceSlot {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HardwareState {
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub resources: BTreeMap<ResourceKey, ResourceSlot>,
     #[serde(
         serialize_with = "crate::math::serialize_canonical_f64",
@@ -390,6 +391,7 @@ pub struct ExecutionState {
     pub ownership: OwnershipState,
     pub next_op_id: u64,
     pub max_in_flight: usize,
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub pending_ops: BTreeMap<u64, PendingOp>,
 }
 

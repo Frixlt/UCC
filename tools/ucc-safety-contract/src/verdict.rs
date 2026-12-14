@@ -215,8 +215,10 @@ pub struct OracleReport {
     /// Aggregated 5-outcome verdict across all 4 domains.
     pub verdict: Verdict,
     /// Per-domain aggregated verdict across all 4 orthogonal oracle channels.
+    #[serde(deserialize_with = "crate::trace::deserialize_unique_btreemap")]
     pub domain_verdicts: BTreeMap<SafetyDomain, Verdict>,
     /// Per-invariant outcome map (strictly `BTreeMap` for deterministic canonical ordering).
+    #[serde(deserialize_with = "crate::trace::deserialize_unique_btreemap")]
     pub outcomes: BTreeMap<InvariantId, InvariantOutcome>,
     /// Ordered list of all violated invariant IDs.
     pub violations: Vec<InvariantId>,

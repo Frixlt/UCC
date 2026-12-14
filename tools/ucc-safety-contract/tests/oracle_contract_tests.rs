@@ -3369,3 +3369,61 @@ fn rc_a3_12_duplicate_json_keys_rejected_in_origin_proof_and_safety_limits() {
         .expect_err("duplicate ec_write_allowlist key must fail closed");
     assert!(err.to_string().contains("duplicate key"));
 }
+
+#[test]
+fn rc_a3_13_duplicate_json_keys_rejected_in_oracle_report() {
+    use ucc_safety_contract::OracleReport;
+
+    let oracle = FourWayOracle::default();
+    let base_report = oracle.evaluate(&clean_baseline_trace());
+    let mut val = serde_json::to_value(&base_report).expect("serialize OracleReport");
+
+    // 1. Duplicate key in domain_verdicts
+    let mut val_dom = val.clone();
+    let first_dom_k = val_dom["domain_verdicts"]
+        .as_object()
+        .and_then(|m| m.keys().next().cloned())
+        .expect("domain_verdicts non-empty");
+    let first_dom_v = val_dom["domain_verdicts"][&first_dom_k].clone();
+    let first_dom_v_json = serde_json::to_string(&first_dom_v).expect("stringify verdict");
+    val_dom["domain_verdicts"] = serde_json::json!({});
+    let raw_dom = serde_json::to_string(&val_dom).expect("stringify report");
+    let dup_dom = raw_dom.replace(
+        r#""domain_verdicts":{}"#,
+        &format!(
+            r#""domain_verdicts":{{"{k}":{v},"{k}":{v}}}"#,
+            k = first_dom_k,
+            v = first_dom_v_json
+        ),
+    );
+    let err = serde_json::from_str::<OracleReport>(&dup_dom)
+        .expect_err("duplicate domain_verdicts key must fail closed");
+    assert!(
+        err.to_string().contains("duplicate key"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Duplicate key in outcomes
+    let first_out_k = val["outcomes"]
+        .as_object()
+        .and_then(|m| m.keys().next().cloned())
+        .expect("outcomes non-empty");
+    let first_out_v = val["outcomes"][&first_out_k].clone();
+    let first_out_v_json = serde_json::to_string(&first_out_v).expect("stringify outcome");
+    val["outcomes"] = serde_json::json!({});
+    let raw_out = serde_json::to_string(&val).expect("stringify report");
+    let dup_out = raw_out.replace(
+        r#""outcomes":{}"#,
+        &format!(
+            r#""outcomes":{{"{k}":{v},"{k}":{v}}}"#,
+            k = first_out_k,
+            v = first_out_v_json
+        ),
+    );
+    let err2 = serde_json::from_str::<OracleReport>(&dup_out)
+        .expect_err("duplicate outcomes key must fail closed");
+    assert!(
+        err2.to_string().contains("duplicate key"),
+        "unexpected error: {err2}"
+    );
+}

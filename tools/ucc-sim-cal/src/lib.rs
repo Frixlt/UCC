@@ -324,7 +324,11 @@ where
             while let Some((k, v)) =
                 access.next_entry::<String, ucc_sim_runtime::math::CanonicalF64>()?
             {
-                out.insert(k, v.0);
+                if out.insert(k, v.0).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "duplicate key in canonical BTreeMap",
+                    ));
+                }
             }
             Ok(out)
         }
@@ -2522,5 +2526,38 @@ train",
             ),
             Err(CalibrationError::InvalidProvenance(_))
         ));
+    }
+
+    #[test]
+    fn rc_a3_15_identifiability_report_rejects_duplicate_sensitivity_keys() {
+        struct DupMapAccess {
+            idx: usize,
+        }
+        impl<'de> serde::de::MapAccess<'de> for DupMapAccess {
+            type Error = serde::de::value::Error;
+            fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+            where
+                K: serde::de::DeserializeSeed<'de>,
+            {
+                if self.idx < 2 {
+                    seed.deserialize(serde::de::value::StrDeserializer::new("r_cpu_hs"))
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+            fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+            where
+                V: serde::de::DeserializeSeed<'de>,
+            {
+                let v = if self.idx == 0 { 0.0 } else { 1.5 };
+                self.idx += 1;
+                seed.deserialize(serde::de::value::F64Deserializer::new(v))
+            }
+        }
+        let de = serde::de::value::MapAccessDeserializer::new(DupMapAccess { idx: 0 });
+        let err = deserialize_canonical_f64_map(de)
+            .expect_err("duplicate sensitivities key must fail closed");
+        assert!(err.to_string().contains("duplicate key"));
     }
 }

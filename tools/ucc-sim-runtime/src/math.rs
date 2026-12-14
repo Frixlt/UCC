@@ -4,7 +4,9 @@
 //! Avoids platform `libm`/glibc ULP drift and hardware FMA contraction so Mode A
 //! simulations produce bit-identical `WorldSnapshot` digests across `x86_64` and `aarch64`.
 
+use std::collections::BTreeMap;
 use std::io;
+use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +111,47 @@ where
 {
     let opt = Option::<CanonicalF64>::deserialize(deserializer)?;
     Ok(opt.map(|c| c.0))
+}
+
+/// Deserializes a `BTreeMap` while failing closed on duplicate keys (no silent last-key-wins overwrite).
+pub fn deserialize_unique_btreemap<'de, D, K, V>(
+    deserializer: D,
+) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct UniqueBTreeMapVisitor<K, V>(PhantomData<fn() -> (K, V)>);
+
+    impl<'de, K, V> serde::de::Visitor<'de> for UniqueBTreeMapVisitor<K, V>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+    {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map with unique keys")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = access.next_entry::<K, V>()? {
+                if map.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "duplicate key in canonical BTreeMap",
+                    ));
+                }
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueBTreeMapVisitor(PhantomData))
 }
 
 /// Exact multiplication by `2^k` using IEEE-754 exponent bit construction.

@@ -136,6 +136,7 @@ pub struct ModeBProcessReport {
     pub transport: String,
     pub server_pid: u32,
     pub spawned_pids: Vec<u32>,
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub per_worker_committed: BTreeMap<usize, usize>,
     pub total_committed_ops: usize,
     pub abrupt_disconnect_cleanups: usize,

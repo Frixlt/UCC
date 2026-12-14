@@ -581,13 +581,21 @@ fn apply_production_domain_command(
             }))
         }
         CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
-            let profiles: BTreeMap<String, FanProfile> = serde_json::from_str(fan_profiles_json)
-                .map_err(|err| {
-                    ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        format!("invalid fan_profiles_json: {err}"),
-                    )
-                })?;
+            #[derive(Deserialize)]
+            #[serde(transparent)]
+            struct UniqueFanProfiles(
+                #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
+                BTreeMap<String, FanProfile>,
+            );
+            let profiles: BTreeMap<String, FanProfile> =
+                serde_json::from_str::<UniqueFanProfiles>(fan_profiles_json)
+                    .map(|wrapped| wrapped.0)
+                    .map_err(|err| {
+                        ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            format!("invalid fan_profiles_json: {err}"),
+                        )
+                    })?;
             if profiles.is_empty() {
                 return Err(ActionError::non_retryable(
                     ActionErrorCode::ValidationError,

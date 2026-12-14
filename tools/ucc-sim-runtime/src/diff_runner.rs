@@ -90,6 +90,7 @@ pub struct ScenarioDiffResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DifferentialReport {
     pub results: Vec<ScenarioDiffResult>,
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub cohort_counts: BTreeMap<DiffCohort, usize>,
     pub passed: bool,
 }
