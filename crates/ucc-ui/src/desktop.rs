@@ -453,7 +453,8 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     );
     #[cfg(target_os = "linux")]
     if active_label == "iGPU" {
-        std::env::set_var("DRI_PRIME", "0");
+        std::env::remove_var("DRI_PRIME");
+        std::env::remove_var("__NV_PRIME_RENDER_OFFLOAD");
         std::env::set_var("__GLX_VENDOR_LIBRARY_NAME", "mesa");
         let mesa_egl = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
         if std::path::Path::new(mesa_egl).exists() {
