@@ -222,6 +222,8 @@ pub mod uwcc_ec_reg {
 
     /// AC adapter detected voltage in `0.1 V` units (`0x0448`, RO, e.g. `200` = `20.0 V`).
     pub const ADAPTER_VOLTAGE_DECI_V: u16 = 0x0448;
+    /// EC AC/DC power source status (`BIT(0)` = AC/DC adapter present).
+    pub const POWER_SOURCE_STATUS: u16 = 0x0490;
     /// AC adapter current/power rating register (`0x0449`, RO).
     pub const ADAPTER_CURRENT_RATING: u16 = 0x0449;
     /// AC adapter type & turbo capability flags (`0x049F`, RO).
@@ -1044,21 +1046,25 @@ impl UwccBackend {
             .transport
             .ec_read(uwcc_ec_reg::ADAPTER_VOLTAGE_DECI_V)?;
         let raw_07cc = self.transport.ec_read(uwcc_ec_reg::PD_PORT_STATUS)?;
-        let dc_connected = if (raw_07cc & 0x0F) != 0 {
-            (raw_07cc & uwcc_ec_reg::PD_DC_CONNECTED_BIT) != 0
+        let eff_07cc = if raw_07cc == u8::MAX { 0 } else { raw_07cc };
+        let dc_connected = if (eff_07cc & 0x0F) != 0 {
+            (eff_07cc & uwcc_ec_reg::PD_DC_CONNECTED_BIT) != 0
         } else {
-            (self.transport.ec_read(0x0490).unwrap_or(0) & 0x01) != 0
+            let raw_0490 = self.transport.ec_read(uwcc_ec_reg::POWER_SOURCE_STATUS)?;
+            raw_0490 != u8::MAX && (raw_0490 & 0x01) != 0
         };
-        let usb_pd_connected = (raw_07cc & uwcc_ec_reg::PD_TYPEC_ACTIVE_MASK) != 0;
-        let pd1 = self.transport.ec_read(uwcc_ec_reg::PD_PORT1_WATTS)?;
-        let pd2 = self.transport.ec_read(uwcc_ec_reg::PD_PORT2_WATTS)?;
+        let usb_pd_connected = (eff_07cc & uwcc_ec_reg::PD_TYPEC_ACTIVE_MASK) != 0;
+        let sanitize_pd_watts = |v: u8| if v == u8::MAX || v > 240 { 0 } else { v };
+        let pd1 = sanitize_pd_watts(self.transport.ec_read(uwcc_ec_reg::PD_PORT1_WATTS)?);
+        let pd2 = sanitize_pd_watts(self.transport.ec_read(uwcc_ec_reg::PD_PORT2_WATTS)?);
         let pd_max = pd1.max(pd2);
-        let epr_active = (self
+        let raw_07ac = self
             .transport
             .ec_read(uwcc_ec_reg::PD_HIGH_POWER_EPR)
-            .unwrap_or(0)
-            & uwcc_ec_reg::PD_EPR_ACTIVE_BIT)
-            != 0;
+            .unwrap_or(0);
+        let epr_active = usb_pd_connected
+            && raw_07ac != u8::MAX
+            && (raw_07ac & uwcc_ec_reg::PD_EPR_ACTIVE_BIT) != 0;
         Ok(PowerAdapterInfo {
             dc_connected,
             usb_pd_connected,
@@ -1068,8 +1074,22 @@ impl UwccBackend {
             usb_pd_watts: (usb_pd_connected && pd_max > 0).then(|| u16::from(pd_max)),
             voltage_mv: decode_adapter_voltage_mv(raw_0448),
             epr_active,
-            turbo_supported: (raw_049f & uwcc_ec_reg::ADAPTER_TURBO_SUPPORT_BIT) != 0,
+            turbo_supported: raw_049f != u8::MAX
+                && (raw_049f & uwcc_ec_reg::ADAPTER_TURBO_SUPPORT_BIT) != 0,
         })
+    }
+
+    /// Resets RamFan 1.5 EC RAM (`0x0F00..=0x0F5F`) to a factory ROM profile (`1..=7`) under
+    /// dead-man lease gating and the canonical `manual_fan_targets -> ramfan.state -> ec_rmw_lock`
+    /// lock hierarchy.
+    pub fn reset_ramfan_to_rom_table(&self, profile_id: u8) -> Result<(), PlatformError> {
+        self.require_ec()?;
+        self.ensure_deadman_claimed()?;
+        let _targets = self
+            .manual_fan_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.ramfan.reset_to_rom_table_controller(profile_id)
     }
 
     /// Enables or disables EC keystroke forwarding (`0x0741 BIT(3)`, `ITE_KBD_EFFECT_REACTIVE`)
@@ -1621,8 +1641,9 @@ pub fn decode_dc_adapter_watts(raw_049f: u8) -> Option<u16> {
 }
 
 /// Decodes EC adapter voltage register `0x0448` (`0.1 V` units) into millivolts.
+/// Rejects `0xFF` (`u8::MAX`) unmapped/bus-fault sentinel values.
 pub fn decode_adapter_voltage_mv(raw_0448: u8) -> Option<u32> {
-    if raw_0448 >= 50 {
+    if (50..u8::MAX).contains(&raw_0448) {
         Some(u32::from(raw_0448) * 100)
     } else {
         None
@@ -1631,9 +1652,10 @@ pub fn decode_adapter_voltage_mv(raw_0448: u8) -> Option<u32> {
 
 /// Maps raw EC BIOS project registers (`0x074D`, `0x074C`, `0x07CA`) to the canonical
 /// 74-case `BIOS_PROJECT_ID` enum value (including permutations `28..=30`, gap `41..=63`,
-/// and `-22` shift for `64..=73`).
+/// and `-22` shift for `64..=73`). Treats `0x00` and `0xFF` on `0x074D` as unmapped so
+/// older EC firmware falls back to `0x074C`/`0x07CA`.
 pub fn decode_bios_project_id(raw_074d: u8, raw_074c: u8, raw_07ca: u8) -> u8 {
-    let raw = if raw_074d > 0 {
+    let raw = if raw_074d > 0 && raw_074d != u8::MAX {
         raw_074d
     } else if (raw_07ca & 1) != 0 {
         raw_074c & 0x3F
@@ -4212,5 +4234,39 @@ mod tests {
             .set_keyboard_reactive_forwarding(false)
             .expect("disable reactive bit");
         assert_eq!(transport.get_reg(uwcc_ec_reg::AP_OEM), Some(0x01));
+    }
+
+    #[test]
+    fn rc033_power_adapter_and_bios_project_id_reject_0xff_sentinels() {
+        assert_eq!(decode_adapter_voltage_mv(u8::MAX), None);
+        assert_eq!(decode_bios_project_id(u8::MAX, 0x02, 0x00), 3);
+
+        let transport = Arc::new(MockUwccTransport::new());
+        transport.set_reg(uwcc_ec_reg::ADAPTER_STATUS_TYPE, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::ADAPTER_VOLTAGE_DECI_V, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::PD_PORT_STATUS, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::POWER_SOURCE_STATUS, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::PD_PORT1_WATTS, 100);
+        transport.set_reg(uwcc_ec_reg::PD_PORT2_WATTS, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::PD_HIGH_POWER_EPR, u8::MAX);
+
+        let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+        let info = backend
+            .read_power_adapter_info()
+            .expect("read adapter info");
+        assert!(!info.dc_connected);
+        assert!(!info.usb_pd_connected);
+        assert_eq!(info.dc_watts, None);
+        assert_eq!(info.usb_pd_watts, None);
+        assert_eq!(info.voltage_mv, None);
+        assert!(!info.epr_active);
+        assert!(!info.turbo_supported);
+
+        // Valid USB-C PD on port 1 with unmapped 0xFF on port 2 must report 100 W, not 255 W.
+        transport.set_reg(uwcc_ec_reg::PD_PORT_STATUS, 0x02);
+        let info_pd = backend.read_power_adapter_info().expect("read pd info");
+        assert!(info_pd.usb_pd_connected);
+        assert_eq!(info_pd.usb_pd_watts, Some(100));
+        assert!(!info_pd.epr_active);
     }
 }

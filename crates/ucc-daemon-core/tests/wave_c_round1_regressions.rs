@@ -295,20 +295,7 @@ fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
     let count = independent_domains.len();
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    struct CondvarReleaseGuard(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
-    impl CondvarReleaseGuard {
-        fn release(&self) {
-            let (lock, cvar) = &*self.0;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            cvar.notify_all();
-        }
-    }
-    impl Drop for CondvarReleaseGuard {
-        fn drop(&mut self) {
-            self.release();
-        }
-    }
-    let release_guard = CondvarReleaseGuard(Arc::clone(&release));
+    let release_guard = common::CondvarReleaseGuard(Arc::clone(&release));
     let mut handles = Vec::new();
     for dom in independent_domains {
         let a = Arc::clone(&arb);
@@ -323,9 +310,17 @@ fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
                 move |_| {
                     let _ = e_tx.send(());
                     let (lock, cvar) = &*r;
+                    let deadline = Instant::now() + Duration::from_secs(10);
                     let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*released {
-                        released = cvar.wait(released).unwrap_or_else(|e| e.into_inner());
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (next, _) = cvar
+                            .wait_timeout(released, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        released = next;
                     }
                 },
             );

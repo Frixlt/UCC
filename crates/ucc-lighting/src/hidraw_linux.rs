@@ -80,7 +80,10 @@ const HIDIOCGRAWINFO: u32 = (IOC_READ << 30)
 /// Returns the safe inter-packet pause required after sending an ITE HID feature report
 /// (clean-room `HIDManager.WriteFeature` timing: 100 ms for `0x14` flash save, 20 ms for
 /// effect/palette/power commands `0x08`/`0x14`/`0x1A`, 1 ms for frame rows and read queries).
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
 pub(crate) fn hidraw_post_feature_delay(report: &[u8]) -> std::time::Duration {
     if report.first() == Some(&0x14) && report.get(7) == Some(&0x01) {
         std::time::Duration::from_millis(100)

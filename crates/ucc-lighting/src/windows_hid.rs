@@ -1162,7 +1162,10 @@ mod win_hid_ffi {
                 if ok == 0 {
                     return Err(LightingError::Io(std::io::Error::last_os_error()));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                // `report[0]` is the leading Windows HID Report ID (`0x00`); pass the unframed
+                // ITE payload (`report[1..]`) to match Linux OEM post-feature pacing.
+                let payload = report.get(1..).unwrap_or(&[]);
+                std::thread::sleep(crate::hidraw_linux::hidraw_post_feature_delay(payload));
                 Ok(())
             })
         }

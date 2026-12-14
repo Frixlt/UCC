@@ -280,7 +280,7 @@ pub trait UinputEmitter: Send + Sync {
     fn emit_key_click(&self, keycode: u16) -> Result<(), PlatformError>;
 
     /// Translates and emits a semantic [`UwccHotkeyEvent`]. Returns `Ok(true)` if a key
-    /// was emitted, or `Ok(false)` for unmapped [`UwccHotkeyEvent::Unknown`] events.
+    /// was emitted, or `Ok(false)` for unmapped events (`Unknown`, `LightbarToggle`).
     fn emit_hotkey(&self, event: UwccHotkeyEvent) -> Result<bool, PlatformError> {
         match hotkey_to_linux_keycode(event) {
             Some(code) => {

@@ -490,7 +490,7 @@ impl RamFanController {
     /// Validates and uploads a 16-level CPU & GPU curve into the 96-byte `RamFan 1.5` EC RAM
     /// region (`0x0F00..=0x0F5F`):
     /// 1. RMW `0x07C6 BIT(2) = 0` (disarm table latch while updating);
-    /// 2. RMW `0x07C5 BIT(7) = 1` (independent CPU/GPU tables);
+    /// 2. RMW `0x07C5 BIT(7)` according to `curve.table_mode` (`Split` = 1, `Unified` = 0);
     /// 3. Write CPU and GPU `UpT`, `DownT[1..16]`, and `Duty` bytes (diff-cached);
     /// 4. Verify `EC[0x0F00] != 0 || EC[0x0F01] != 0` and `EC[0x0F30] != 0 || EC[0x0F31] != 0`;
     /// 5. RMW `0x07C6 BIT(2) = 1` (latch custom RAM table).
@@ -635,8 +635,11 @@ impl RamFanController {
     }
 
     /// Triggers the 3-byte EC ROM-table reload handshake (`[0x0F5D..=0x0F5F] = [0xFD, 0xC9, profile_id]`)
-    /// and waits bounded cycles until EC firmware clears the handshake bytes after copying the
-    /// factory 96-byte table.
+    /// and waits up to ~500 ms until EC firmware overwrites BOTH handshake magic bytes
+    /// (`EC[0x0F5D] != 0xFD && EC[0x0F5E] != 0xC9`) after copying the factory 96-byte table.
+    ///
+    /// Restores the prior `0x0F5D..=0x0F5F` bytes (best-effort) on partial write error or timeout
+    /// so out-of-range magic values (`0xFD`, `0xC9`) are never left stranded in EC RAM.
     pub fn reset_to_rom_table(
         transport: &dyn UwccTransport,
         profile_id: u8,
@@ -649,20 +652,74 @@ impl RamFanController {
                 "RamFan 1.5 ROM profile ID must be 1..=7",
             ));
         }
+        let prev_m0 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC0).ok();
+        let prev_m1 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC1).ok();
+        let prev_prof = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_PROFILE).ok();
+
+        let restore_prev = |wrote_m0: bool, wrote_m1: bool, wrote_prof: bool| {
+            if wrote_prof {
+                if let Some(v) = prev_prof {
+                    let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_PROFILE, v);
+                }
+            }
+            if wrote_m1 {
+                if let Some(v) = prev_m1 {
+                    let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC1, v);
+                }
+            }
+            if wrote_m0 {
+                if let Some(v) = prev_m0 {
+                    let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC0, v);
+                }
+            }
+        };
+
         transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC0, RAMFAN_HANDSHAKE_MAGIC0)?;
-        transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC1, RAMFAN_HANDSHAKE_MAGIC1)?;
-        transport.ec_write(RAMFAN_HANDSHAKE_ADDR_PROFILE, profile_id)?;
-        for attempt in 0..20 {
+        if let Err(err) = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC1, RAMFAN_HANDSHAKE_MAGIC1)
+        {
+            restore_prev(true, false, false);
+            return Err(err);
+        }
+        if let Err(err) = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_PROFILE, profile_id) {
+            restore_prev(true, true, false);
+            return Err(err);
+        }
+        // Fast-poll 5 x 1ms for instant/mock EC ack, then 50 x 10ms (~505ms total) for IT5571
+        // firmware thermal ticks (100-500ms).
+        for attempt in 0..55u8 {
             let m0 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC0)?;
             let m1 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC1)?;
-            if m0 != RAMFAN_HANDSHAKE_MAGIC0 || m1 != RAMFAN_HANDSHAKE_MAGIC1 {
+            if m0 != RAMFAN_HANDSHAKE_MAGIC0 && m1 != RAMFAN_HANDSHAKE_MAGIC1 {
                 return Ok(());
             }
-            if attempt < 19 {
+            if attempt < 5 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
+            } else if attempt < 54 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+        restore_prev(true, true, true);
         Err(PlatformError::Unavailable)
+    }
+
+    /// Controller-synchronized ROM-table reload: acquires `state`, disarms `0x07C6 BIT(2)` so
+    /// live GPU duty slots are never read while `[0xFD, 0xC9, profile_id]` is staged, invalidates
+    /// cached `applied_tables`, and executes [`Self::reset_to_rom_table`].
+    pub fn reset_to_rom_table_controller(&self, profile_id: u8) -> Result<(), PlatformError> {
+        let mut state = self.lock_state();
+        if !self.transport.is_available() {
+            return Err(PlatformError::Unavailable);
+        }
+        if !(1..=7).contains(&profile_id) {
+            return Err(PlatformError::InvalidArgument(
+                "RamFan 1.5 ROM profile ID must be 1..=7",
+            ));
+        }
+        self.rmw_ec_bits(reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL)?;
+        state.custom_active = false;
+        state.applied_tables = None;
+        state.applied_table_mode = None;
+        Self::reset_to_rom_table(self.transport.as_ref(), profile_id)
     }
 
     /// Clears `0x07C6 BIT(2)` and `0x0751 BIT(6)` via RMW, restoring EC firmware automatic
@@ -805,6 +862,84 @@ mod tests {
         assert_eq!(
             transport.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE),
             Some(100)
+        );
+    }
+
+    #[test]
+    fn rc032_reset_to_rom_table_requires_both_magic_bytes_and_invalidates_controller_cache() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        struct StagedClearTransport {
+            inner: MockUwccTransport,
+            m0_reads: AtomicU8,
+        }
+
+        impl UwccTransport for StagedClearTransport {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn get_info(&self) -> Result<crate::uwcc::uapi::UwccInfo, PlatformError> {
+                self.inner.get_info()
+            }
+            fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+                if addr == RAMFAN_HANDSHAKE_ADDR_MAGIC0 {
+                    let n = self.m0_reads.fetch_add(1, Ordering::AcqRel);
+                    // On poll 1: only MAGIC0 cleared, MAGIC1 still 0xC9 -> must NOT return yet.
+                    // On poll 2: MAGIC1 also clears -> handshake completes.
+                    if n == 1 {
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0, 75);
+                    } else if n >= 2 {
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 85);
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE, 95);
+                    }
+                }
+                self.inner.ec_read(addr)
+            }
+            fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+                self.inner.ec_write(addr, val)
+            }
+            fn smrw(
+                &self,
+                req: crate::uwcc::uapi::UwccSmrw,
+            ) -> Result<crate::uwcc::uapi::UwccSmrw, PlatformError> {
+                self.inner.smrw(req)
+            }
+            fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+                self.inner.pwup(enable, level)
+            }
+            fn poll_event(&self) -> Result<Option<crate::uwcc::uapi::UwccWmiEvent>, PlatformError> {
+                self.inner.poll_event()
+            }
+        }
+
+        let transport = Arc::new(StagedClearTransport {
+            inner: MockUwccTransport::new(),
+            m0_reads: AtomicU8::new(0),
+        });
+        let ctrl = RamFanController::new(Arc::clone(&transport) as _);
+        let curve = RamFanCurve::balanced_default();
+        ctrl.apply_curve(&curve).expect("initial apply_curve");
+        assert_ne!(
+            transport.inner.get_reg(reg::AP_OEM_6).unwrap_or(0) & flags::ENABLE_UNIVERSAL_FAN_CTRL,
+            0
+        );
+
+        ctrl.reset_to_rom_table_controller(2)
+            .expect("controller ROM reload");
+        // Must have disarmed 0x07C6 BIT(2) and waited until BOTH MAGIC0 and MAGIC1 cleared.
+        assert_eq!(
+            transport.inner.get_reg(reg::AP_OEM_6).unwrap_or(0) & flags::ENABLE_UNIVERSAL_FAN_CTRL,
+            0
+        );
+        assert_eq!(
+            transport.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1),
+            Some(85)
+        );
+        // Subsequent apply_curve with same curve must not short-circuit on stale cache.
+        ctrl.apply_curve(&curve).expect("re-apply after ROM reload");
+        assert_ne!(
+            transport.inner.get_reg(reg::AP_OEM_6).unwrap_or(0) & flags::ENABLE_UNIVERSAL_FAN_CTRL,
+            0
         );
     }
 }

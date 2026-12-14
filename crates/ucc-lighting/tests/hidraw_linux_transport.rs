@@ -2761,14 +2761,25 @@ fn rc028_048d_7001_zero_brightness_staging_and_external_ec_off() {
 
     // 3. RC-030: write_lid_logo(true) on 048D:7001 must not promote hardware lightbar_7001_powered
     //    into logical lightbar_7001_zone2_active when Zone 2 is dark (staged at br=0).
+    //    After turning the lid logo off and failing a subsequent write_lid_logo(true), EC rail
+    //    must roll back to false (would stay leaked ON if lightbar_7001_zone2_active were true).
     {
         let inner = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
             vendor_id: ITE_VENDOR_ID,
             product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
             path: "/dev/hidraw7001_rc030".to_string(),
         }]));
-        let transport = UniwillHidTransport::new(Arc::clone(&inner) as _)
-            .with_ec_lightbar_power_hook(Arc::new(|_| Ok(())))
+        let hid = Arc::new(ToggleFailHid {
+            inner: Arc::clone(&inner),
+            fail_writes: AtomicBool::new(false),
+        });
+        let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let ec_hook = Arc::clone(&ec_events);
+        let transport = UniwillHidTransport::new(Arc::clone(&hid) as _)
+            .with_ec_lightbar_power_hook(Arc::new(move |on| {
+                ec_hook.lock().unwrap_or_else(|e| e.into_inner()).push(on);
+                Ok(())
+            }))
             .with_ec_lid_logo_hook(Arc::new(|_, _, _| Ok(())));
 
         transport.write_lightbar_brightness(0).expect("br 0");
@@ -2779,15 +2790,20 @@ fn rc028_048d_7001_zero_brightness_staging_and_external_ec_off() {
             .write_lid_logo(true, RgbColor::WHITE, 200)
             .expect("logo on");
         assert!(transport.detect_lightbar().expect("detect").is_some());
-
-        inner.clear_reports();
         transport
-            .write_lightbar_color(RgbColor::BLACK)
-            .expect("write black to dark zone 2");
-        let reports = inner.recorded_reports();
-        assert!(
-            !reports.iter().any(|(_, r)| r.len() >= 2 && r[0] == 0x08 && r[1] == 0x22),
-            "write_lightbar_color(BLACK) on dark Zone 2 must not emit spurious 0x08 0x22 apply; got {reports:?}"
+            .write_lid_logo(false, RgbColor::BLACK, 0)
+            .expect("logo off");
+
+        ec_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        hid.fail_writes.store(true, Ordering::Release);
+        assert!(transport
+            .write_lid_logo(true, RgbColor::WHITE, 200)
+            .is_err());
+        let events = ec_events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            events.last().copied(),
+            Some(false),
+            "failing write_lid_logo(true) after dark-Zone-2 logo cycle must roll back EC rail to false; got {events:?}"
         );
     }
 }

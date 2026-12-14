@@ -1393,7 +1393,12 @@ impl UniwillHidTransport {
     }
 
     /// Queries ITE firmware version (`0x80` SetFeature -> GetFeature, returning `[Ver_High, Ver_Low, Ver_Test, Ver_Customer]`).
+    ///
+    /// Acquires `keyboard` -> `lightbar` in canonical order so the two-step SetFeature/GetFeature
+    /// transaction cannot interleave with concurrent writes on the same HID device.
     pub fn query_ite_fw_version(&self, path: &str) -> Result<[u8; 4], LightingError> {
+        let _kbd_guard = self.keyboard.lock().unwrap_or_else(|e| e.into_inner());
+        let _lb_guard = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
         let probe = [0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         self.hid.send_feature_report(path, &probe)?;
         let resp = self.hid.get_feature_report(path, 8)?;
@@ -1407,7 +1412,12 @@ impl UniwillHidTransport {
     }
 
     /// Queries the current ITE controller effect packet (`0x88` SetFeature -> GetFeature).
+    ///
+    /// Acquires `keyboard` -> `lightbar` in canonical order so the two-step SetFeature/GetFeature
+    /// transaction cannot interleave with concurrent writes on the same HID device.
     pub fn query_ite_current_effect(&self, path: &str) -> Result<[u8; 8], LightingError> {
+        let _kbd_guard = self.keyboard.lock().unwrap_or_else(|e| e.into_inner());
+        let _lb_guard = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
         let probe = [0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         self.hid.send_feature_report(path, &probe)?;
         let resp = self.hid.get_feature_report(path, 8)?;
