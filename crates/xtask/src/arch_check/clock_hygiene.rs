@@ -21,17 +21,20 @@ pub(crate) fn check_clock_hygiene_with(repo_root: &Path, cached: Option<&[Parsed
         if !dir.is_dir() {
             return g(n, json!([]), Some(format!("Missing `{target}`")));
         }
+        let regular =
+            |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink());
         let owned;
-        let entries: Vec<&ParsedRs> = match cached {
-            Some(all) => all.iter().filter(|(p, _)| p.starts_with(&dir)).collect(),
-            None => {
-                let Ok(rs_files) = collect_rs_files_sorted(&dir) else {
-                    return g(n, json!([]), Some(format!("Scan `{target}` failed")));
-                };
-                owned = parse_prod_rs_files(&rs_files);
-                owned.iter().collect()
-            }
-        };
+        let entries: Vec<&ParsedRs> =
+            match cached.filter(|_| regular(&dir) && dir.parent().is_none_or(regular)) {
+                Some(all) => all.iter().filter(|(p, _)| p.starts_with(&dir)).collect(),
+                None => {
+                    let Ok(rs_files) = collect_rs_files_sorted(&dir) else {
+                        return g(n, json!([]), Some(format!("Scan `{target}` failed")));
+                    };
+                    owned = parse_prod_rs_files(&rs_files);
+                    owned.iter().collect()
+                }
+            };
         for (p, res) in entries {
             let rel = to_repo_rel(repo_root, p);
             let (clean, file) = match res {

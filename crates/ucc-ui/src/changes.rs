@@ -190,7 +190,7 @@ pub fn reconcile(v: &mut Vm) {
         v.draft.dirty.remove(&1);
     }
     if v.draft.dirty.contains(&3) && v.draft.policy.is_some() && policy(v).is_empty() {
-        v.draft.dirty.remove(&3);
+        v.restore(3);
     }
     if v.draft.dirty.contains(&4) && v.route.0 == 4 {
         let key = keyboard::suffix(v);
