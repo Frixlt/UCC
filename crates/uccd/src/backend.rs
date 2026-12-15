@@ -900,7 +900,14 @@ impl LiveUccdBackend {
                 match read_path {
                     Some(path) => match ConfigManager::load_with_recovery(&path) {
                         Ok((s, was_rec)) => (s, was_rec, true),
-                        Err(_) => (create_default_settings(), true, false),
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                error = %err,
+                                "Failed to load persisted config; falling back to default settings"
+                            );
+                            (create_default_settings(), true, false)
+                        }
                     },
                     None => (create_default_settings(), false, false),
                 }
@@ -1249,7 +1256,14 @@ impl LiveUccdBackend {
         let (settings, recovered, has_persisted_config) = match read_path {
             Some(path) => match ConfigManager::load_with_recovery(&path) {
                 Ok((s, was_rec)) => (s, was_rec, true),
-                Err(_) => (create_default_settings(), true, false),
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "Failed to load persisted config; falling back to default settings"
+                    );
+                    (create_default_settings(), true, false)
+                }
             },
             None => (create_default_settings(), false, false),
         };
