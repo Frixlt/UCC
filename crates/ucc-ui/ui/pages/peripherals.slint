@@ -67,7 +67,11 @@ export component PeripheralsPage inherits VerticalLayout {
                     value: root.fx.current;
                     options: root.fx.catalog;
                 }
-                if root.tab == 0 && !root.compact-card: Rectangle { width: 1px; height: 22px; background: Style.p.line; }
+                if root.tab == 0 && !root.compact-card: VerticalLayout {
+                    alignment: center;
+                    width: 1px;
+                    Rectangle { width: 1px; height: 20px; background: Style.p.line; }
+                }
                 if root.tab == 0 && !root.compact-card: DropdownPicker {
                     horizontal-stretch: 1;
                     compact: true;
@@ -157,10 +161,14 @@ export component PeripheralsPage inherits VerticalLayout {
                         padding-right: 8px;
                         spacing: 6px;
                         alignment: center;
-                        HorizontalLayout {
-                            spacing: 2px;
+                        VerticalLayout {
+                            alignment: center;
                             width: 25px;
-                            for c in p.tones: Rectangle { width: 7px; height: 12px; border-radius: 2px; background: c; }
+                            HorizontalLayout {
+                                height: 12px;
+                                spacing: 2px;
+                                for c in p.tones: Rectangle { width: 7px; height: 12px; border-radius: 2px; background: c; }
+                            }
                         }
                         Text {
                             text: p.name;
@@ -183,12 +191,16 @@ export component PeripheralsPage inherits VerticalLayout {
                     for d[i] in ["→","←","↑","↓","◎","⇌"]: ActionButton { text: d; compact: true; chosen: i == root.fx.dir; clicked => { root.action("fx-dir:" + i); } }
                     Rectangle { horizontal-stretch: 1; }
                     if !root.compact-card: ActionButton { compact: true; text: root.fx.cycle ? root.t.fx-palette : root.t.fx-single; chosen: root.fx.cycle; clicked => { root.action("fx-cycle"); } }
-                    if !root.compact-card: HorizontalLayout {
-                        spacing: 5px;
-                        for c[i] in root.fx.colors: Rectangle {
-                            width: 22px; height: 22px; border-radius: 6px; background: c;
-                            border-color: root.fx.slot == i || s.has-hover ? Style.p.ink : Style.p.strong; border-width: 1px;
-                            s := TouchArea { mouse-cursor: pointer; clicked => { root.action("fx-slot:" + i); } }
+                    if !root.compact-card: VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            height: 22px;
+                            spacing: 5px;
+                            for c[i] in root.fx.colors: Rectangle {
+                                width: 22px; height: 22px; border-radius: 6px; background: c;
+                                border-color: root.fx.slot == i || s.has-hover ? Style.p.ink : Style.p.strong; border-width: 1px;
+                                s := TouchArea { mouse-cursor: pointer; clicked => { root.action("fx-slot:" + i); } }
+                            }
                         }
                     }
                     if !root.compact-card && root.tab == 0: ActionButton { text: root.t.freeze-fx; compact: true; clicked => { root.action("fx-static"); } }
@@ -196,10 +208,17 @@ export component PeripheralsPage inherits VerticalLayout {
                 if root.compact-card: HorizontalLayout {
                     spacing: 6px;
                     ActionButton { compact: true; text: root.fx.cycle ? root.t.fx-palette : root.t.fx-single; chosen: root.fx.cycle; clicked => { root.action("fx-cycle"); } }
-                    for c[i] in root.fx.colors: Rectangle {
-                        width: 22px; height: 22px; border-radius: 6px; background: c;
-                        border-color: root.fx.slot == i || sc.has-hover ? Style.p.ink : Style.p.strong; border-width: 1px;
-                        sc := TouchArea { mouse-cursor: pointer; clicked => { root.action("fx-slot:" + i); } }
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            height: 22px;
+                            spacing: 5px;
+                            for c[i] in root.fx.colors: Rectangle {
+                                width: 22px; height: 22px; border-radius: 6px; background: c;
+                                border-color: root.fx.slot == i || sc.has-hover ? Style.p.ink : Style.p.strong; border-width: 1px;
+                                sc := TouchArea { mouse-cursor: pointer; clicked => { root.action("fx-slot:" + i); } }
+                            }
+                        }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     if root.tab == 0: ActionButton { text: root.t.freeze-fx; compact: true; clicked => { root.action("fx-static"); } }
