@@ -509,12 +509,14 @@ fn named_pipe_worker_pool_saturation_drops_pre_identified_keyed_and_unidentified
     );
     c5.first_read_gate = Some(gate.clone());
 
-    let (c6, o6) = ScriptedPipeConn::new(
+    let (mut c6, o6) = ScriptedPipeConn::new(
         Some(CallerIdentity::privileged("SY")),
         None,
         CallerIdentity::privileged("SY"),
         vec![ping_frame(6)],
     );
+    let c6_dropped = Arc::new(AtomicBool::new(false));
+    c6.on_drop = Some(Arc::clone(&c6_dropped));
 
     let transport = ScriptedTransport::new(vec![c1, c2, c3, c4, c5, c6]);
     let accepted = transport.accepted_count();
@@ -528,11 +530,15 @@ fn named_pipe_worker_pool_saturation_drops_pre_identified_keyed_and_unidentified
     let gate_release = gate.clone();
     let releaser = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while accepted.load(Ordering::SeqCst) < 6 && std::time::Instant::now() < deadline {
+        while (accepted.load(Ordering::SeqCst) < 6 || !c6_dropped.load(Ordering::SeqCst))
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
-        // Wait for the final connection (c6) to hit its 35ms acquire timeout before releasing.
-        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            c6_dropped.load(Ordering::SeqCst),
+            "c6 must hit its 35ms acquire timeout and be dropped before releasing gate"
+        );
         gate_release.release();
     });
 
