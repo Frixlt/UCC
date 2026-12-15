@@ -46,11 +46,11 @@ fn row(items: &[HomeModuleData]) -> HomeRow {
     }
 }
 
-fn layout(modules: &[HomeModuleData]) -> Vec<HomeRow> {
+fn layout(modules: &[HomeModuleData], has_leases: bool) -> Vec<HomeRow> {
     let mut rows = vec![];
     let mut visible: &[HomeModuleData] = &modules
         .iter()
-        .filter(|m| m.visible)
+        .filter(|m| m.visible && (m.id != i32::from(HOME_LEASES) || has_leases))
         .cloned()
         .collect::<Vec<_>>();
     while let Some(first) = visible.first() {
@@ -67,6 +67,17 @@ fn layout(modules: &[HomeModuleData]) -> Vec<HomeRow> {
         visible = &visible[n..];
     }
     rows
+}
+
+fn rows_match(current: &slint::ModelRc<HomeRow>, next: &[HomeRow]) -> bool {
+    current.row_count() == next.len()
+        && current.iter().zip(next).all(|(a, b)| {
+            a.cells.row_count() == b.cells.row_count()
+                && a.cells
+                    .iter()
+                    .zip(b.cells.iter())
+                    .all(|(ca, cb)| ca.id == cb.id && (ca.fraction - cb.fraction).abs() < 1e-5)
+        })
 }
 
 pub(super) fn update(ui: &Shell, v: &Vm) {
@@ -103,8 +114,12 @@ pub(super) fn update(ui: &Shell, v: &Vm) {
             })
         })
         .collect();
+    let has_leases = ui.get_leases().row_count() > 0;
+    let rows = layout(&modules, has_leases);
+    if !rows_match(&ui.get_home_rows(), &rows) {
+        ui.set_home_rows(list(rows));
+    }
     if !ui.get_home_modules().iter().eq(modules.iter().cloned()) {
-        ui.set_home_rows(list(layout(&modules)));
         ui.set_home_modules(list(modules));
     }
 }
@@ -124,19 +139,32 @@ mod tests {
                 columns: i32::from(columns(id)),
                 ..Default::default()
             });
-        assert_eq!(layout(&tiles).len(), 2);
+        assert_eq!(layout(&tiles, false).len(), 2);
         tiles[1].size = 2;
         tiles[3].size = 2;
-        let rows = layout(&tiles);
+        let rows = layout(&tiles, false);
         assert_eq!(rows.len(), 4);
         for row in rows {
             assert!((row.cells.iter().map(|c| c.fraction).sum::<f32>() - 1.).abs() < 0.0001);
         }
         tiles[2].visible = false;
-        assert_eq!(layout(&tiles).len(), 3);
+        assert_eq!(layout(&tiles, false).len(), 3);
         for card in &mut tiles {
             card.visible = false;
         }
-        assert!(layout(&tiles).is_empty());
+        assert!(layout(&tiles, false).is_empty());
+    }
+
+    #[test]
+    fn empty_leases_module_is_omitted_from_layout_rows() {
+        let tiles = [HOME_CPU, HOME_LEASES].map(|id| HomeModuleData {
+            id: i32::from(id),
+            visible: true,
+            size: 1,
+            columns: i32::from(columns(id)),
+            ..Default::default()
+        });
+        assert_eq!(layout(&tiles, false).len(), 1);
+        assert_eq!(layout(&tiles, true).len(), 2);
     }
 }

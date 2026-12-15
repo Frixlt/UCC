@@ -606,6 +606,7 @@ export component Shell inherits Window {
     public function top() { scroller.content-y = 0px; }
     public function set-scroll-y(y: length) { scroller.content-y = y; }
     out property <length> scroll-y: scroller.content-y;
+    out property <length> scroll-max: max(0px, body-stack.height - scroller.visible-height);
     changed curve-prompt-kind => { if root.curve-prompt-kind == 0 { CurvePromptAnchor.live = false; } }
 
     property <string> tip-text: "";
@@ -1110,39 +1111,65 @@ export component Shell inherits Window {
                         height: self.preferred-height;
                         padding-left: root.pad;
                         padding-right: root.pad - 8px;
-                        padding-top: 16px;
-                        padding-bottom: 24px;
+                        padding-top: 12px;
+                        padding-bottom: 10px;
                         spacing: 14px;
 
-                        // .head: Page title + Back button + right Segmented subtabs
-                        HorizontalLayout {
-                            spacing: 12px;
-                            if root.is-utility || root.search: ActionButton {
-                                text: "";
-                                flat: true;
-                                compact: true;
-                                icon-d: Icons.back;
-                                clicked => { root.action("back"); }
+                        // .head + Search Overlay (wrapped so hidden search contributes 0px gap)
+                        VerticalLayout {
+                            spacing: 0px;
+                            padding: 0px;
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                if root.is-utility || root.search: ActionButton {
+                                    text: "";
+                                    flat: true;
+                                    compact: true;
+                                    icon-d: Icons.back;
+                                    clicked => { root.action("back"); }
+                                }
+                                Text {
+                                    text: root.heading;
+                                    font-size: root.compact ? 20px : 24px;
+                                    font-weight: 600;
+                                    color: Style.p.ink;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                if !root.search && !root.lab.open && root.hub == 0 && root.tab == 0: ActionButton {
+                                    text: root.t.edit-dashboard;
+                                    chosen: root.home-editing;
+                                    compact: true;
+                                    icon-d: Icons.system;
+                                    clicked => { root.action("home-edit"); }
+                                }
+                                if !root.search && root.tabs.length > 0 && !(root.hub == 7 && root.tab == 1): SegmentedControl {
+                                    compact: root.compact;
+                                    items: root.tabs;
+                                    selected(id) => { root.action(id); }
+                                }
                             }
-                            Text {
-                                text: root.heading;
-                                font-size: root.compact ? 20px : 24px;
-                                font-weight: 600;
-                                color: Style.p.ink;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            if !root.search && !root.lab.open && root.hub == 0 && root.tab == 0: ActionButton {
-                                text: root.t.edit-dashboard;
-                                chosen: root.home-editing;
-                                compact: true;
-                                icon-d: Icons.system;
-                                clicked => { root.action("home-edit"); }
-                            }
-                            if !root.search && root.tabs.length > 0 && !(root.hub == 7 && root.tab == 1): SegmentedControl {
-                                compact: root.compact;
-                                items: root.tabs;
-                                selected(id) => { root.action(id); }
+
+                            if root.search: Rectangle { height: 14px; background: transparent; }
+
+                            Rectangle {
+                                clip: true;
+                                visible: root.search;
+                                height: root.search ? search-overlay.preferred-height : 0px;
+                                search-overlay := SearchOverlayView {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: self.preferred-height;
+                                    t: root.t;
+                                    query <=> root.search-query;
+                                    search-group: root.search-group;
+                                    found-label: root.search-found-label;
+                                    hits: root.search-hits;
+                                    edited(s) => { root.edit("search", s); }
+                                    action(a) => { root.action(a); }
+                                }
                             }
                         }
 
@@ -1187,24 +1214,6 @@ export component Shell inherits Window {
                                     clicked => { root.action(b.secondary-id); }
                                 }
                             }
-                        }
-
-                        // Search Overlay View (wrapped to avoid blank 14px gap when hidden)
-                        VerticalLayout {
-                            spacing: 0px;
-                            padding: 0px;
-                            search-overlay := SearchOverlayView {
-                                visible: root.search;
-                                height: root.search ? self.preferred-height : 0px;
-                                t: root.t;
-                                query <=> root.search-query;
-                                search-group: root.search-group;
-                                found-label: root.search-found-label;
-                                hits: root.search-hits;
-                                edited(s) => { root.edit("search", s); }
-                                action(a) => { root.action(a); }
-                            }
-                            if root.search: Rectangle { height: 14px; background: transparent; }
                         }
 
                         // Active Hub Pages

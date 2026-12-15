@@ -696,6 +696,19 @@ pub fn bench() -> Result<()> {
 fn dirty_strip() -> Result<()> {
     use slint::Model;
     let mut s = Studio::new()?;
+    let orig_leases = s.vm.get("GetActiveLeasesJSON").clone();
+    s.vm.data
+        .insert("GetActiveLeasesJSON", json!({"leases": []}));
+    s.view.update(&s.ui, &s.vm)?;
+    s.draw();
+    s.draw();
+    assert!(
+        s.ui.get_scroll_max() <= 0.5,
+        "default overview at 1200x780 should not scroll, overflow={}",
+        s.ui.get_scroll_max()
+    );
+    s.vm.data.insert("GetActiveLeasesJSON", orig_leases);
+    s.view.update(&s.ui, &s.vm)?;
     s.draw();
     s.draw();
     s.ui.set_phase(719);
@@ -756,9 +769,9 @@ fn dirty_strip() -> Result<()> {
     s.ui.on_action(move |cmd| *record.borrow_mut() = cmd.to_string());
     use slint::platform::{PointerEventButton, WindowEvent};
     for (x, y, expected) in [
-        (592., 332., "overview-gpu"),
-        (625., 332., "overview-gpu"),
-        (860., 482., "hub:9"),
+        (592., 314., "overview-gpu"),
+        (625., 314., "overview-gpu"),
+        (860., 464., "hub:9"),
         (97., 301., "hub:9"),
         (1148., 34., "language"),
         (100., 205., "hub:1"),
@@ -777,12 +790,12 @@ fn dirty_strip() -> Result<()> {
     s.view.update(&s.ui, &s.vm)?;
     s.draw();
     let button = PointerEventButton::Left;
-    let position = slint::LogicalPosition::new(280., 261.);
+    let position = slint::LogicalPosition::new(280., 243.);
     s.ui.window()
         .dispatch_event(WindowEvent::PointerMoved { position });
     s.ui.window()
         .dispatch_event(WindowEvent::PointerPressed { position, button });
-    let position = slint::LogicalPosition::new(280., 349.);
+    let position = slint::LogicalPosition::new(280., 331.);
     s.ui.window()
         .dispatch_event(WindowEvent::PointerMoved { position });
     s.ui.window()
@@ -804,12 +817,12 @@ fn dirty_strip() -> Result<()> {
     s.draw();
     for _ in 0..3 {
         clicked.borrow_mut().clear();
-        s.click(1005., 187.);
-        s.click(1005., 223.);
+        s.click(1005., 169.);
+        s.click(1005., 205.);
         assert_eq!(clicked.borrow().as_str(), "set-fan-base:Silent");
     }
-    s.click(1005., 187.);
-    s.click(1005., 187.);
+    s.click(1005., 169.);
+    s.click(1005., 169.);
     // Escape closes the layer without choosing an item. Arrows and Return
     // must operate the next open list after repeated pointer dismissals.
     clicked.borrow_mut().clear();
@@ -820,14 +833,14 @@ fn dirty_strip() -> Result<()> {
             .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
         s.draw();
     };
-    s.click(1005., 187.);
+    s.click(1005., 169.);
     key(&mut s, slint::platform::Key::Escape);
     assert!(clicked.borrow().is_empty());
-    s.click(1005., 187.);
+    s.click(1005., 169.);
     key(&mut s, slint::platform::Key::DownArrow);
     key(&mut s, slint::platform::Key::Return);
     assert_eq!(clicked.borrow().as_str(), "set-fan-base:Silent");
-    s.click(529., 277.);
+    s.click(529., 259.);
     assert_eq!(clicked.borrow().as_str(), "delete-fan:Silent");
     s.vm.command(&clicked.borrow());
     s.view.update(&s.ui, &s.vm)?;
@@ -857,8 +870,8 @@ fn dirty_strip() -> Result<()> {
     s.ui.invoke_top();
     s.draw();
     s.draw();
-    s.click(1100., 568.);
-    s.click(1100., 530.);
+    s.click(1100., 550.);
+    s.click(1100., 512.);
     assert_eq!(clicked.borrow().as_str(), "set-fan:Freezy");
     curve_prompt_scroll_and_anchor(&mut s)?;
     Ok(())
@@ -893,7 +906,7 @@ fn curve_prompt_scroll_and_anchor(s: &mut Studio) -> Result<()> {
     s.ui.on_action(move |cmd| record.borrow_mut().push(cmd.into()));
 
     let mut prompt_cmd = None;
-    for y in (440..=540).step_by(2) {
+    for y in (422..=522).step_by(2) {
         fired.borrow_mut().clear();
         s.click(762., y as f32);
         if let Some(cmd) = fired
@@ -960,7 +973,7 @@ fn curve_prompt_scroll_and_anchor(s: &mut Studio) -> Result<()> {
 
     // Grabbing an existing knot focuses key-scope without scrolling the viewport.
     let mut knot_grabbed = false;
-    for y in (460..=515).step_by(2) {
+    for y in (442..=497).step_by(2) {
         fired.borrow_mut().clear();
         let pos = LogicalPosition::new(788.5, y as f32);
         for ev in [
@@ -1014,10 +1027,10 @@ fn chart_interaction(s: &mut Studio, clicked: &std::cell::RefCell<String>) -> Re
     let baseline = s.pixels.clone();
     for (x, start) in [(525, 537), (1145, 967)] {
         s.ui.window().dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(x as f32, 408.),
+            position: LogicalPosition::new(x as f32, 390.),
         });
         s.draw();
-        let changed = (340..461)
+        let changed = (322..443)
             .flat_map(|y| (start..start + 166).map(move |x| y * 1200 + x))
             .filter(|&i| s.pixels[i].red != baseline[i].red)
             .count();
@@ -1030,7 +1043,7 @@ fn chart_interaction(s: &mut Studio, clicked: &std::cell::RefCell<String>) -> Re
     for x in [675., 990.] {
         hover.borrow_mut().clear();
         s.ui.window().dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(x, 408.),
+            position: LogicalPosition::new(x, 390.),
         });
         s.draw();
         let readings = hover.borrow().clone();
@@ -1045,12 +1058,12 @@ fn chart_interaction(s: &mut Studio, clicked: &std::cell::RefCell<String>) -> Re
     s.draw();
     assert!(hover.borrow().contains(&readouts[1]));
     for (x, y, expected, count) in [
-        (310., 334., "monitor-series:0", 6),
-        (380., 176., "monitor-mode:1", 1),
-        (381., 715., "monitor-none", 0),
-        (290., 715., "monitor-all", 1),
-        (456., 176., "monitor-mode:2", 1),
-        (309., 176., "monitor-mode:0", 6),
+        (310., 316., "monitor-series:0", 6),
+        (380., 158., "monitor-mode:1", 1),
+        (381., 697., "monitor-none", 0),
+        (290., 697., "monitor-all", 1),
+        (456., 158., "monitor-mode:2", 1),
+        (309., 158., "monitor-mode:0", 6),
     ] {
         clicked.borrow_mut().clear();
         let position = LogicalPosition::new(x, y);
@@ -1086,7 +1099,7 @@ fn chart_interaction(s: &mut Studio, clicked: &std::cell::RefCell<String>) -> Re
     let drag = Rc::new(std::cell::RefCell::new(Vec::new()));
     let record = drag.clone();
     s.ui.on_plot(move |idx, horizontal, x, y| record.borrow_mut().push((idx, horizontal, x, y)));
-    for (y, horizontal) in [(498., false), (538., true)] {
+    for (y, horizontal) in [(480., false), (520., true)] {
         let position = LogicalPosition::new(738., y);
         let button = PointerEventButton::Left;
         drag.borrow_mut().clear();
@@ -1125,18 +1138,18 @@ fn manual_slider_interaction(s: &mut Studio) -> Result<()> {
     let record = commands.clone();
     s.ui.on_action(move |cmd| record.borrow_mut().push(cmd.to_string()));
     let button = PointerEventButton::Left;
-    let position = LogicalPosition::new(1030., 444.);
+    let position = LogicalPosition::new(1030., 426.);
     s.ui.window()
         .dispatch_event(WindowEvent::PointerMoved { position });
     s.ui.window()
         .dispatch_event(WindowEvent::PointerPressed { position, button });
     for x in 1031..1060 {
-        let position = LogicalPosition::new(x as f32, 444.);
+        let position = LogicalPosition::new(x as f32, 426.);
         s.ui.window()
             .dispatch_event(WindowEvent::PointerMoved { position });
     }
     assert!(commands.borrow().is_empty());
-    let position = LogicalPosition::new(1110., 444.);
+    let position = LogicalPosition::new(1110., 426.);
     s.ui.window()
         .dispatch_event(WindowEvent::PointerReleased { position, button });
     assert_eq!(&*commands.borrow(), &["water-pct:100"]);
