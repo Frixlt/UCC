@@ -3002,21 +3002,21 @@ mod tests {
             }
         }
 
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("dbus-daemon must be installed");
-        let stdout = child.stdout.take().expect("stdout");
+        let mut bus = PrivateBus {
+            child: Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed"),
+            address: String::new(),
+        };
+        let stdout = bus.child.stdout.take().expect("stdout");
         let mut line = String::new();
         BufReader::new(stdout)
             .read_line(&mut line)
             .expect("read dbus address");
-        let bus = PrivateBus {
-            child,
-            address: line.trim().to_string(),
-        };
+        bus.address = line.trim().to_string();
 
         struct MockModernUccd {
             temp_curves: Arc<AtomicBool>,
@@ -3282,18 +3282,19 @@ mod tests {
             }
         }
 
-        let mut dbus = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn dbus-daemon");
+        let mut bus_guard = BusGuard(
+            Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn dbus-daemon"),
+        );
         let mut line = String::new();
-        BufReader::new(dbus.stdout.take().unwrap())
+        BufReader::new(bus_guard.0.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
         let addr = line.trim().to_string();
-        let _bus_guard = BusGuard(dbus);
 
         let locked = Arc::new(AtomicBool::new(false));
         let fail_default_probe = Arc::new(AtomicBool::new(false));

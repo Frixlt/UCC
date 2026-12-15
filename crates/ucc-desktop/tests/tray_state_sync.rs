@@ -96,18 +96,23 @@ async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
 
     impl DbusDaemonGuard {
         fn spawn() -> Self {
-            let mut child = std::process::Command::new("dbus-daemon")
+            let child = std::process::Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("dbus-daemon required");
-            let mut reader = BufReader::new(child.stdout.take().unwrap());
+            let mut daemon = Self {
+                child,
+                address: String::new(),
+            };
+            let mut reader = BufReader::new(daemon.child.stdout.take().unwrap());
             let mut addr = String::new();
             reader.read_line(&mut addr).unwrap();
             let address = addr.trim().to_string();
             assert!(!address.is_empty(), "empty dbus-daemon address");
-            Self { child, address }
+            daemon.address = address;
+            daemon
         }
     }
 

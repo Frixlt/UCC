@@ -138,18 +138,19 @@ async fn v2_p2_15_notifications_dbus_calls_are_behaviorally_time_bounded() {
         }
     }
 
-    let mut dbus = StdCommand::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn private dbus-daemon");
+    let mut dbus_guard = ChildGuard(
+        StdCommand::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn private dbus-daemon"),
+    );
     let mut bus_addr = String::new();
-    BufReader::new(dbus.stdout.take().unwrap())
+    BufReader::new(dbus_guard.0.stdout.take().unwrap())
         .read_line(&mut bus_addr)
         .unwrap();
     let bus_addr = bus_addr.trim().to_string();
-    let _dbus_guard = ChildGuard(dbus);
 
     let addr: zbus::Address = bus_addr.parse().expect("valid dbus address");
     let _server = zbus::connection::Builder::address(addr.clone())

@@ -438,11 +438,6 @@ impl LiveUccdBackend {
         false
     }
 
-    #[allow(dead_code)]
-    pub(super) fn set_nvidia_power_offset_impl(&self, offset: i32) -> bool {
-        self.set_nvidia_power_offset_impl_for_domain(offset, None)
-    }
-
     pub(super) fn set_nvidia_power_offset_impl_for_domain(
         &self,
         offset: i32,
@@ -553,12 +548,6 @@ impl LiveUccdBackend {
             self.facade.mark_journal_durability_unknown();
         }
         !self.is_tx_journal_blocked()
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn set_nvidia_power_offset_internal(&self, offset: i32) -> bool {
-        self.set_nvidia_power_offset_internal_checked(offset, false)
-            .is_some()
     }
 
     pub(super) fn set_nvidia_power_offset_internal_checked(

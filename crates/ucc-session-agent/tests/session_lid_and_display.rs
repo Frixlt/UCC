@@ -126,18 +126,19 @@ async fn r10_initial_dbus_monitor_spawn_failure_schedules_restart() {
     std::fs::create_dir_all(&drm_dir).unwrap();
     std::fs::create_dir_all(&bin_dir).unwrap();
 
-    let mut dbus = StdCommand::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn private dbus-daemon");
+    let mut dbus_guard = ChildGuard(
+        StdCommand::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn private dbus-daemon"),
+    );
     let mut bus_addr = String::new();
-    BufReader::new(dbus.stdout.take().unwrap())
+    BufReader::new(dbus_guard.0.stdout.take().unwrap())
         .read_line(&mut bus_addr)
         .unwrap();
     let bus_addr = bus_addr.trim().to_string();
-    let _dbus_guard = ChildGuard(dbus);
     let _monitor_guard = PidGuard(monitor_pid_file.clone());
 
     // Start agent with PATH pointing only to an empty directory so initial spawn_monitor() fails.

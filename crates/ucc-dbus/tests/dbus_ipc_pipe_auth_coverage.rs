@@ -1415,13 +1415,17 @@ mod dbus_and_auth_tests {
 
     impl PrivateDbusDaemon {
         fn spawn() -> Self {
-            let mut child = Command::new("dbus-daemon")
+            let child = Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("dbus-daemon must be installed");
-            let stdout = child.stdout.take().expect("piped stdout");
+            let mut daemon = Self {
+                child,
+                address: String::new(),
+            };
+            let stdout = daemon.child.stdout.take().expect("piped stdout");
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
             reader
@@ -1429,7 +1433,8 @@ mod dbus_and_auth_tests {
                 .expect("read dbus-daemon address");
             let address = line.trim().to_string();
             assert!(!address.is_empty());
-            Self { child, address }
+            daemon.address = address;
+            daemon
         }
     }
 

@@ -19,13 +19,17 @@ struct PrivateDbusDaemon {
 
 impl PrivateDbusDaemon {
     fn start() -> Self {
-        let mut child = Command::new("dbus-daemon")
+        let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn private dbus-daemon");
-        let stdout = child.stdout.take().expect("dbus-daemon stdout");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("dbus-daemon stdout");
         let mut line = String::new();
         BufReader::new(stdout)
             .read_line(&mut line)
@@ -35,7 +39,8 @@ impl PrivateDbusDaemon {
             !address.is_empty(),
             "private dbus-daemon printed empty address"
         );
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 

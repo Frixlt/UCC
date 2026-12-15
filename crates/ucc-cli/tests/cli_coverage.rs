@@ -723,7 +723,7 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
                     "10",
                 ])
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("spawn ucc-cli run"),
         );

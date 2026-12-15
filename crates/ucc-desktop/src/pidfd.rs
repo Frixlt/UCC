@@ -349,11 +349,20 @@ mod tests {
         let proc_dir = tmp_root.join("proc");
         std::fs::create_dir_all(&proc_dir).expect("create mock proc");
 
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn sleep");
-        let child_pid = i64::from(child.id());
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = ChildGuard(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep"),
+        );
+        let child_pid = i64::from(child.0.id());
 
         let child_proc = proc_dir.join(child_pid.to_string());
         std::fs::create_dir_all(child_proc.join("fd")).expect("create mock fd dir");
@@ -385,7 +394,7 @@ mod tests {
             }])
             .await;
 
-        let _ = child.wait();
+        let _ = child.0.wait();
         let _ = std::fs::remove_dir_all(&tmp_root);
 
         assert_eq!(report.terminated, 1);

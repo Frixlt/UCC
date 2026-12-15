@@ -104,20 +104,21 @@ async fn r09_preview_tray_fallback_must_not_launch_production_gui_and_reaps_chil
         }
     }
 
-    let mut dbus = std::process::Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn private dbus-daemon");
+    let mut bus_guard = PrivateBusGuard(
+        std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn private dbus-daemon"),
+    );
     let mut addr = String::new();
     std::io::BufRead::read_line(
-        &mut std::io::BufReader::new(dbus.stdout.take().unwrap()),
+        &mut std::io::BufReader::new(bus_guard.0.stdout.take().unwrap()),
         &mut addr,
     )
     .expect("read dbus address");
     let addr = addr.trim().to_string();
-    let _bus_guard = PrivateBusGuard(dbus);
 
     let _read_only_env = EnvVarGuard::remove("UCC_READ_ONLY_PREVIEW");
     let _preview_bin_env = EnvVarGuard::remove("UCC_GUI_PREVIEW_BIN");

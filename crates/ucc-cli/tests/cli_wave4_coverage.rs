@@ -514,8 +514,8 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
                 "--",
                 "/bin/true",
             ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     );
@@ -551,8 +551,8 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
                 "--",
                 "/bin/true",
             ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     );
@@ -581,7 +581,7 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
             cli_command_on_bus(&daemon.address, &svc)
                 .args(["run", "--", "/bin/sh", "-c", "echo ready; exec sleep 30"])
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stderr(Stdio::null())
                 .spawn()
                 .unwrap(),
         );

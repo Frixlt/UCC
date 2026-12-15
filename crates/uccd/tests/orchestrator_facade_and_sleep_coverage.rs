@@ -1794,15 +1794,21 @@ fn ucc_sleep_cli_preview_and_usage_error_paths() {
         "unexpected stderr: {stderr_ro}"
     );
 
-    // 2. Non-root / invalid arguments exit non-zero with usage error (no systemctl or EC I/O).
-    for args in [
+    // 2. Invalid arguments always exit non-zero with usage error (no systemctl or EC I/O).
+    let mut usage_cases: Vec<&[&str]> = vec![
         &[][..],
         &["--help"][..],
         &["invalid"][..],
         &["prepare", "extra"][..],
-        &["prepare"][..],
-        &["resume"][..],
-    ] {
+    ];
+    // Only test valid subcommands without isolation when running as non-root; as root,
+    // ucc-sleep passes the euid == 0 gate and would touch real /sys, systemctl, and /run/ucc.
+    #[cfg(unix)]
+    if !nix::unistd::geteuid().is_root() {
+        usage_cases.push(&["prepare"][..]);
+        usage_cases.push(&["resume"][..]);
+    }
+    for args in usage_cases {
         let out = std::process::Command::new(bin)
             .env_remove("UCC_READ_ONLY_PREVIEW")
             .args(args)

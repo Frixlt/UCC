@@ -74,29 +74,35 @@ struct ChildGuard {
 
 impl ChildGuard {
     fn spawn_ignoring_sigterm(fake_nvidia_device: &Path) -> Self {
-        let mut child = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "exec 3< \"$1\"; trap '' TERM; printf 'READY\\n'; read -r _",
-                "_",
-                fake_nvidia_device
-                    .to_str()
-                    .expect("temp path must be valid UTF-8"),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn /bin/sh child");
+        let mut guard = Self {
+            child: Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "exec 3< \"$1\"; trap '' TERM; printf 'READY\\n'; read -r _",
+                    "_",
+                    fake_nvidia_device
+                        .to_str()
+                        .expect("temp path must be valid UTF-8"),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("failed to spawn /bin/sh child"),
+        };
 
-        let stdout = child.stdout.take().expect("child stdout must be piped");
+        let stdout = guard
+            .child
+            .stdout
+            .take()
+            .expect("child stdout must be piped");
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         reader
             .read_line(&mut line)
             .expect("failed waiting for child READY signal");
         assert_eq!(line.trim(), "READY", "child did not reach READY state");
-        Self { child }
+        guard
     }
 
     fn pid(&self) -> i64 {
