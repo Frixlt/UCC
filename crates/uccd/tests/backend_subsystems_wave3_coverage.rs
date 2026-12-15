@@ -438,10 +438,7 @@ impl Sysfs for Wave3Sysfs {
             .iter()
             .any(|s| p_str.ends_with(s))
         {
-            #[cfg(unix)]
             return Err(io::Error::from_raw_os_error(nix::libc::EBUSY));
-            #[cfg(not(unix))]
-            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "EBUSY"));
         }
         {
             let mut once = self.fail_write_once_suffixes.lock().unwrap();
@@ -474,8 +471,6 @@ impl Sysfs for Wave3Sysfs {
 }
 
 /// Configurable `PlatformBackend` wrapper for MUX, cTGP, UWCC hooks, and barriers.
-type CtgpLimitsHook = Box<dyn Fn() + Send + Sync>;
-
 struct Wave3Platform {
     inner: Arc<MockPlatformBackend>,
     kind_override: Option<PlatformBackendKind>,
@@ -484,7 +479,6 @@ struct Wave3Platform {
     mux_boot_writes: Mutex<Vec<MuxBootMode>>,
     ctgp_limits: Mutex<Option<(i32, i32)>>,
     ctgp_watts: Mutex<Option<i32>>,
-    ctgp_limits_hook: Mutex<Option<CtgpLimitsHook>>,
     perf_profile_barrier: Mutex<Option<Arc<Barrier>>>,
 }
 
@@ -498,7 +492,6 @@ impl Wave3Platform {
             mux_boot_writes: Mutex::new(Vec::new()),
             ctgp_limits: Mutex::new(None),
             ctgp_watts: Mutex::new(None),
-            ctgp_limits_hook: Mutex::new(None),
             perf_profile_barrier: Mutex::new(None),
         }
     }
@@ -527,11 +520,6 @@ impl Wave3Platform {
 
     fn set_ctgp_watts(&self, watts: Option<i32>) {
         *self.ctgp_watts.lock().unwrap() = watts;
-    }
-
-    #[allow(dead_code)]
-    fn set_ctgp_limits_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
-        *self.ctgp_limits_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     fn set_perf_profile_barrier(&self, barrier: Option<Arc<Barrier>>) {
@@ -626,9 +614,6 @@ impl PlatformBackend for Wave3Platform {
         Ok(())
     }
     fn read_ctgp_limits(&self) -> Option<(i32, i32)> {
-        if let Some(hook) = self.ctgp_limits_hook.lock().unwrap().take() {
-            hook();
-        }
         *self.ctgp_limits.lock().unwrap()
     }
     fn read_ctgp_watts(&self) -> Result<i32, PlatformError> {

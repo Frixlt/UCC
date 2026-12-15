@@ -622,16 +622,12 @@ async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
 
     let state_dir = tmp.path().join("sleep-state");
     fs::create_dir_all(&state_dir).unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let state_path = state_dir.join("sleep-state.json");
-    #[cfg(unix)]
     let uid = nix::unistd::geteuid().as_raw();
-    #[cfg(not(unix))]
-    let uid = 0u32;
 
     // Run blocking D-Bus capture + SleepStateStore transitions on a blocking thread so the
     // tokio server serving `bus_name` stays responsive.

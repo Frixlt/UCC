@@ -129,6 +129,7 @@ fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::
     // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor.
     let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
+    // SAFETY: `libc::stat` is a C POD struct for which all-zero bytes is a valid bit pattern.
     let mut st: nix::libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir_fd` is open and `st` is a valid writable `stat` buffer.
     if unsafe { nix::libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
@@ -156,6 +157,7 @@ fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::
         if unsafe { nix::libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `libc::stat` is a C POD struct for which all-zero bytes is a valid bit pattern.
         let mut refreshed: nix::libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `dir_fd` is open and `refreshed` is a valid writable `stat` buffer.
         if unsafe { nix::libc::fstat(dir_fd.as_raw_fd(), &mut refreshed) } != 0 {
@@ -212,6 +214,7 @@ fn open_verified_existing_private_dir(
     }
     // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor.
     let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: `libc::stat` is a C POD struct for which all-zero bytes is a valid bit pattern.
     let mut st: nix::libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir_fd` is open and `st` is a valid writable `stat` buffer.
     if unsafe { nix::libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
@@ -262,6 +265,7 @@ fn acquire_single_instance_lock_in(
 ) -> io::Result<Option<std::fs::File>> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    // SAFETY: `geteuid` takes no pointers and is always safe to call.
     let euid = unsafe { nix::libc::geteuid() };
 
     let (lock_path, file) = match xdg_runtime_dir
@@ -303,6 +307,7 @@ fn acquire_single_instance_lock_in(
         ));
     }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    // SAFETY: `file` is a valid open file descriptor and `LOCK_EX | LOCK_NB` are valid `flock` flags.
     let rc = unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
     if rc == 0 {
         Ok(Some(file))
@@ -536,6 +541,88 @@ struct SessionState {
     lid_cmd_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+const MAX_DESKTOP_CONF_BYTES: u64 = 64 * 1024;
+
+fn desktop_settings_conf_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(xdg);
+        if base.is_absolute() {
+            return Some(base.join("UniwillControlCenter").join("desktop.conf"));
+        }
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let base = PathBuf::from(home);
+    if !base.is_absolute() {
+        return None;
+    }
+    Some(
+        base.join(".config")
+            .join("UniwillControlCenter")
+            .join("desktop.conf"),
+    )
+}
+
+fn parse_refresh_rate_notifications_ini(content: &str) -> bool {
+    let mut in_general = true;
+    let mut enabled = true;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = &line[1..line.len() - 1];
+            in_general = section.trim().eq_ignore_ascii_case("general");
+            continue;
+        }
+        if !in_general {
+            continue;
+        }
+        let Some((key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "refreshRateNotifications" {
+            continue;
+        }
+        let val = raw_val.trim().trim_matches('"').trim();
+        if val.eq_ignore_ascii_case("false") || val == "0" {
+            enabled = false;
+        } else if val.eq_ignore_ascii_case("true") || val == "1" {
+            enabled = true;
+        }
+    }
+    enabled
+}
+
+fn read_refresh_rate_notifications_pref(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return true;
+    };
+    if !meta.is_file() {
+        return true;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return true;
+    };
+    let mut buf = Vec::new();
+    if std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_DESKTOP_CONF_BYTES),
+        &mut buf,
+    )
+    .is_err()
+    {
+        return true;
+    }
+    let content = String::from_utf8_lossy(&buf);
+    parse_refresh_rate_notifications_ini(&content)
+}
+
+fn refresh_rate_notifications_enabled() -> bool {
+    desktop_settings_conf_path()
+        .map(|path| read_refresh_rate_notifications_pref(&path))
+        .unwrap_or(true)
+}
+
 impl SessionState {
     async fn invalidate_pending_refresh(
         &mut self,
@@ -551,11 +638,18 @@ impl SessionState {
         }
     }
 
+    fn refresh_offers_enabled(&self) -> bool {
+        self.requested_hz > 0 || refresh_rate_notifications_enabled()
+    }
+
     fn schedule_refresh_check(
         &mut self,
         comp_tx: &tokio::sync::mpsc::UnboundedSender<CompositorEvent>,
     ) {
         if self.backend == RefreshBackend::Unsupported {
+            return;
+        }
+        if !self.refresh_offers_enabled() && self.pending_refresh.is_none() {
             return;
         }
         if self.refresh_task.as_ref().is_some_and(|h| !h.is_finished()) {
@@ -616,6 +710,23 @@ impl SessionState {
         notif: Option<&NotificationsProxy<'_>>,
         shutdown_rx: Option<&watch::Receiver<bool>>,
     ) {
+        let offers_enabled = self.refresh_offers_enabled();
+        self.apply_compositor_config_for_refresh_with_pref(cfg, notif, shutdown_rx, offers_enabled)
+            .await;
+    }
+
+    async fn apply_compositor_config_for_refresh_with_pref(
+        &mut self,
+        cfg: Option<Value>,
+        notif: Option<&NotificationsProxy<'_>>,
+        shutdown_rx: Option<&watch::Receiver<bool>>,
+        offers_enabled: bool,
+    ) {
+        if !offers_enabled {
+            self.invalidate_pending_refresh(notif, shutdown_rx, true)
+                .await;
+            return;
+        }
         let Some(cfg) = cfg else {
             self.invalidate_pending_refresh(notif, shutdown_rx, true)
                 .await;
@@ -3464,5 +3575,97 @@ mod tests {
             crate::MAX_HEALTH_POLL_MS
         );
         assert_eq!(crate::parse_health_poll_ms(Some("10")), 10_000);
+    }
+
+    #[test]
+    fn parse_refresh_rate_notifications_ini_handles_sections_and_values() {
+        assert!(crate::parse_refresh_rate_notifications_ini(""));
+        assert!(crate::parse_refresh_rate_notifications_ini(
+            "[General]\nstartMinimized=true\n"
+        ));
+        assert!(!crate::parse_refresh_rate_notifications_ini(
+            "[General]\nrefreshRateNotifications=false\n"
+        ));
+        assert!(!crate::parse_refresh_rate_notifications_ini(
+            "refreshRateNotifications = 0\n"
+        ));
+        assert!(!crate::parse_refresh_rate_notifications_ini(
+            "[general]\nrefreshRateNotifications=\"FALSE\"\n"
+        ));
+        assert!(crate::parse_refresh_rate_notifications_ini(
+            "[Other]\nrefreshRateNotifications=false\n"
+        ));
+        assert!(crate::parse_refresh_rate_notifications_ini(
+            "[General]\nrefreshRateNotifications=false\nrefreshRateNotifications=true\n"
+        ));
+    }
+
+    #[test]
+    fn read_refresh_rate_notifications_pref_reads_conf_and_defaults_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("desktop.conf");
+        assert!(crate::read_refresh_rate_notifications_pref(&conf));
+
+        std::fs::write(&conf, "[General]\nrefreshRateNotifications=false\n").unwrap();
+        assert!(!crate::read_refresh_rate_notifications_pref(&conf));
+
+        std::fs::write(&conf, "[General]\nrefreshRateNotifications=true\n").unwrap();
+        assert!(crate::read_refresh_rate_notifications_pref(&conf));
+    }
+
+    #[tokio::test]
+    async fn apply_compositor_config_invalidates_pending_refresh_when_offers_disabled() {
+        let drm_dir = tempfile::tempdir().unwrap();
+        let connector = drm_dir.path().join("card0-eDP-1");
+        std::fs::create_dir_all(&connector).unwrap();
+        std::fs::write(connector.join("status"), "connected\n").unwrap();
+
+        let cfg = serde_json::json!({
+            "outputs": [{
+                "name": "eDP-1",
+                "connected": true,
+                "enabled": true,
+                "currentModeId": "1",
+                "modes": [
+                    { "id": "1", "size": { "width": 2560, "height": 1600 }, "refreshRate": 165.0 },
+                    { "id": "2", "size": { "width": 2560, "height": 1600 }, "refreshRate": 60.0 }
+                ]
+            }]
+        });
+
+        let expected_plan = crate::RefreshAdvisor::plan(&cfg, "bat", drm_dir.path(), 60)
+            .expect("config must produce a refresh plan");
+        let mut state = crate::SessionState {
+            backend: crate::RefreshBackend::Kde,
+            drm_root: drm_dir.path().to_path_buf(),
+            policy_source: "bat".to_string(),
+            policy_mode: Some("bat".to_string()),
+            lightbar_notify: None,
+            requested_hz: 60,
+            pending_refresh: Some((77, expected_plan.clone())),
+            last_notified_refresh: Some((
+                expected_plan.output.clone(),
+                expected_plan.target_mode.clone(),
+            )),
+            refresh_task: None,
+            refresh_gen: 0,
+            refresh_queued: false,
+            lid_task: None,
+            lid_gen: 0,
+            lid_cmd_task: None,
+        };
+
+        state
+            .apply_compositor_config_for_refresh_with_pref(Some(cfg), None, None, false)
+            .await;
+
+        assert!(
+            state.pending_refresh.is_none(),
+            "pending_refresh must be invalidated when refreshRateNotifications is disabled"
+        );
+        assert!(
+            state.last_notified_refresh.is_none(),
+            "last_notified_refresh must be cleared when refreshRateNotifications is disabled"
+        );
     }
 }

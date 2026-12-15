@@ -196,6 +196,7 @@ impl SessionReader {
 
     /// Inspects `/proc/<pid>` ownership, state, start_time (field 19 after `')'`), and comm.
     pub fn process_identity(&self, pid: i64) -> Option<ProcessIdentity> {
+        // SAFETY: `geteuid` takes no pointers and is always safe to call.
         let euid = unsafe { nix::libc::geteuid() };
         let self_pid = i64::from(std::process::id());
         if euid == 0 || pid <= 1 || pid == self_pid {
@@ -435,6 +436,7 @@ impl SessionReader {
         let mut truncated = false;
         let mut processes_sampled = include_processes;
         if include_processes && (any_active || any_unknown) {
+            // SAFETY: `geteuid` takes no pointers and is always safe to call.
             let euid = unsafe { nix::libc::geteuid() };
             if euid == 0 {
                 processes_sampled = false;

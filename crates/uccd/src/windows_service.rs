@@ -1337,6 +1337,8 @@ mod win32_scm {
             };
 
             let wide_name = encode_wide(&config.service_name);
+            // SAFETY: `wide_name` is a NUL-terminated UTF-16 string, `service_ctrl_handler` matches
+            // `LPHANDLER_FUNCTION_EX`, and `lpContext` is NULL.
             let raw_handle = unsafe {
                 RegisterServiceCtrlHandlerExW(
                     wide_name.as_ptr(),

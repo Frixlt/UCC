@@ -59,6 +59,7 @@ impl ProcessTerminator {
         let Ok(raw_pid) = nix::libc::pid_t::try_from(pid) else {
             return Err(format!("PID {pid}: invalid PID"));
         };
+        // SAFETY: `SYS_pidfd_open` takes a validated `pid_t` and flags `0`; negative return is checked below.
         let raw = unsafe {
             nix::libc::syscall(nix::libc::SYS_pidfd_open, raw_pid, 0 as nix::libc::c_uint)
         };
@@ -71,6 +72,7 @@ impl ProcessTerminator {
     }
 
     fn pidfd_send_signal(fd: &OwnedFd, sig: i32) -> std::io::Result<()> {
+        // SAFETY: `fd` is a valid open pidfd, `info` is NULL (permitted by `pidfd_send_signal`), and `flags` is 0.
         let rc = unsafe {
             nix::libc::syscall(
                 nix::libc::SYS_pidfd_send_signal,
@@ -93,6 +95,7 @@ impl ProcessTerminator {
             events: nix::libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid writable `pollfd` element and `nfds` is 1.
         let rc = unsafe { nix::libc::poll(&mut pfd, 1, 0) };
         rc > 0 && (pfd.revents & nix::libc::POLLIN) != 0
     }
@@ -102,6 +105,7 @@ impl ProcessTerminator {
         if targets.is_empty() {
             return report;
         }
+        // SAFETY: `geteuid` takes no pointers and is always safe to call.
         let euid = unsafe { nix::libc::geteuid() };
         if euid == 0 {
             report

@@ -1856,13 +1856,9 @@ impl SleepOperations for MockSleepOps {
 #[test]
 fn ucc_sleep_temp_dir_state_store_and_handoff_paths() {
     let tmp = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
     let uid = nix::unistd::geteuid().as_raw();
-    #[cfg(not(unix))]
-    let uid = 0u32;
     let state_dir = tmp.path().join("sleep-state");
     fs::create_dir_all(&state_dir).unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
