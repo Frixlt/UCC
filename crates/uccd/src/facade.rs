@@ -1293,6 +1293,7 @@ impl UccdFacade {
             base_profile_id,
             mode_reapply_pending,
             None,
+            None,
             false,
         )
     }
@@ -1309,6 +1310,7 @@ impl UccdFacade {
             target_id,
             base_profile_id,
             mode_reapply_pending,
+            None,
             None,
             true,
         )
@@ -1327,6 +1329,27 @@ impl UccdFacade {
             base_profile_id,
             mode_reapply_pending,
             commit_epoch_guard,
+            None,
+            true,
+        )
+    }
+
+    /// Epoch- and `base_profile_sync_seq`-guarded variant of
+    /// `commit_reconciled_legacy_temp_profile_with_pending` (`W23-01`).
+    pub fn commit_reconciled_legacy_temp_profile_with_guards(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+        base_sync_seq_guard: Option<(&AtomicU64, u64)>,
+    ) -> bool {
+        self.commit_reconciled_temp_profile_inner(
+            target_id,
+            base_profile_id,
+            mode_reapply_pending,
+            commit_epoch_guard,
+            base_sync_seq_guard,
             true,
         )
     }
@@ -1345,6 +1368,27 @@ impl UccdFacade {
             base_profile_id,
             mode_reapply_pending,
             commit_epoch_guard,
+            None,
+            false,
+        )
+    }
+
+    /// Epoch- and `base_profile_sync_seq`-guarded variant of
+    /// `commit_reconciled_temp_profile_with_pending` (`W23-01`).
+    pub fn commit_reconciled_temp_profile_with_guards(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+        base_sync_seq_guard: Option<(&AtomicU64, u64)>,
+    ) -> bool {
+        self.commit_reconciled_temp_profile_inner(
+            target_id,
+            base_profile_id,
+            mode_reapply_pending,
+            commit_epoch_guard,
+            base_sync_seq_guard,
             false,
         )
     }
@@ -1355,6 +1399,7 @@ impl UccdFacade {
         base_profile_id: &str,
         mode_reapply_pending: bool,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
+        base_sync_seq_guard: Option<(&AtomicU64, u64)>,
         allow_legacy_temp: bool,
     ) -> bool {
         if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
@@ -1364,8 +1409,11 @@ impl UccdFacade {
         }
         let expected_committed = (!target_id.is_empty()).then_some(target_id);
         let snap = self.state_store.load();
-        let base_stale =
-            !base_profile_id.is_empty() && snap.desired.base_profile_id != base_profile_id;
+        let snap_allow_base_update = base_sync_seq_guard
+            .is_none_or(|(seq_src, expected_seq)| seq_src.load(Ordering::SeqCst) == expected_seq);
+        let base_stale = snap_allow_base_update
+            && !base_profile_id.is_empty()
+            && snap.desired.base_profile_id != base_profile_id;
         let committed_stale = snap.applied.committed_profile_id.as_deref() != expected_committed;
         let snap_effective_pending = mode_reapply_pending
             || snap.applied.durability_unknown
@@ -1409,8 +1457,12 @@ impl UccdFacade {
                 || self.is_profile_journal_blocked();
             let active_changed = st.desired.active_profile_id != target_id
                 || st.applied.mode_reapply_pending != effective_pending;
-            let base_changed =
-                !base_profile_id.is_empty() && st.desired.base_profile_id != base_profile_id;
+            let allow_base_update = base_sync_seq_guard.is_none_or(|(seq_src, expected_seq)| {
+                seq_src.load(Ordering::SeqCst) == expected_seq
+            });
+            let base_changed = allow_base_update
+                && !base_profile_id.is_empty()
+                && st.desired.base_profile_id != base_profile_id;
             let committed_changed =
                 st.applied.committed_profile_id.as_deref() != expected_committed;
             let can_converge_status = !effective_pending

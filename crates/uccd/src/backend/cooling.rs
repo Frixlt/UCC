@@ -1747,19 +1747,25 @@ impl LiveUccdBackend {
             return temp;
         }
         if self.capabilities.device.number_of_fans > 0 {
-            if !self.is_ec_poisoned() && !self.cooler_suspending.load(Ordering::SeqCst) {
-                let cpu_live = self.platform.read_fan_temp(0).ok().filter(|t| *t >= 1);
-                if cpu_live.is_none() {
+            let ec_blocked = || {
+                self.write_aborted_by_shutdown()
+                    || self.is_ec_poisoned()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+            };
+            if !ec_blocked() {
+                let Some(mut max_temp) = self.platform.read_fan_temp(0).ok().filter(|t| *t >= 1)
+                else {
                     return 0;
+                };
+                for i in 1..self.capabilities.device.number_of_fans {
+                    if ec_blocked() {
+                        return 0;
+                    }
+                    if let Some(t) = self.platform.read_fan_temp(i).ok().filter(|t| *t >= 1) {
+                        max_temp = max_temp.max(t);
+                    }
                 }
-                if let Some(live_temp) = (1..self.capabilities.device.number_of_fans)
-                    .filter_map(|i| self.platform.read_fan_temp(i).ok())
-                    .filter(|t| *t >= 1)
-                    .chain(cpu_live)
-                    .max()
-                {
-                    return live_temp;
-                }
+                return max_temp;
             }
             return 0;
         }
@@ -2284,16 +2290,18 @@ impl LiveUccdBackend {
             }
             return false;
         }
+        let updated = updated.expect("applied branch always populates updated profile");
+        if !durability_unknown && !self.is_tx_journal_blocked() {
+            self.emit_profile_changed(&updated);
+            if changed {
+                self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
+                    status: if enabled { "auto" } else { "manual" }.to_string(),
+                });
+            }
+        }
         drop(reconcile_guard);
         if durability_unknown {
             self.facade.mark_journal_durability_unknown();
-        }
-        let updated = updated.expect("applied branch always populates updated profile");
-        self.emit_profile_changed(&updated);
-        if changed {
-            self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
-                status: if enabled { "auto" } else { "manual" }.to_string(),
-            });
         }
         !self.is_tx_journal_blocked()
     }

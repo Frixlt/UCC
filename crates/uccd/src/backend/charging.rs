@@ -2748,6 +2748,11 @@ impl LiveUccdBackend {
                         if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
                             return (None, Some(reason));
                         }
+                        if self.cooler_suspending.load(Ordering::SeqCst)
+                            || self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        {
+                            return (None, None);
+                        }
                         if start_sup != end_sup {
                             let (rb_path, rb_val, peer_ok) = if !start_sup {
                                 let cur_end = self
@@ -2772,6 +2777,15 @@ impl LiveUccdBackend {
                                     cur_start.is_some_and(|cs| cs < prev_end),
                                 )
                             };
+                            if self.cooler_suspending.load(Ordering::SeqCst)
+                                || self.shutdown_wait_expired.load(Ordering::SeqCst)
+                            {
+                                return (None, None);
+                            }
+                            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                            {
+                                return (None, Some(reason));
+                            }
                             let already_at_prev = self
                                 .sysfs
                                 .read(rb_path)
@@ -2782,13 +2796,7 @@ impl LiveUccdBackend {
                                 || (peer_ok
                                     && !self.cooler_suspending.load(Ordering::SeqCst)
                                     && !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                                    && self.write_charging_u8_checked(rb_path, rb_val, true)
-                                    && self
-                                        .sysfs
-                                        .read(rb_path)
-                                        .ok()
-                                        .and_then(|v| v.trim().parse::<u8>().ok())
-                                        == Some(rb_val));
+                                    && self.write_charging_u8_checked(rb_path, rb_val, true));
                             return if restored
                                 || self.shutdown_wait_expired.load(Ordering::SeqCst)
                                 || self.cooler_suspending.load(Ordering::SeqCst)
@@ -2867,6 +2875,10 @@ impl LiveUccdBackend {
                                 degraded_rollback = Some(
                                     "superseded charge threshold rollback aborted by SysfsDevice poison",
                                 );
+                            } else if self.cooler_suspending.load(Ordering::SeqCst)
+                                || self.shutdown_wait_expired.load(Ordering::SeqCst)
+                            {
+                                // Suspend or shutdown wait expired: skip sysfs rollback I/O.
                             } else if start_sup != end_sup {
                                 let (rb_path, rb_val, peer_ok) = if !start_sup {
                                     let cur_end = self
@@ -2908,12 +2920,6 @@ impl LiveUccdBackend {
                                         && !self.cooler_suspending.load(Ordering::SeqCst)
                                         && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                                         && self.write_charging_u8_checked(rb_path, rb_val, true)
-                                        && self
-                                            .sysfs
-                                            .read(rb_path)
-                                            .ok()
-                                            .and_then(|v| v.trim().parse::<u8>().ok())
-                                            == Some(rb_val)
                                 };
                                 if !restored
                                     && !self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -3682,7 +3688,15 @@ impl LiveUccdBackend {
         restore_end_first: bool,
         allow_during_shutdown_rollback: bool,
     ) -> bool {
-        if self.cooler_suspending.load(Ordering::SeqCst)
+        let shutdown_blocked = || {
+            if allow_during_shutdown_rollback {
+                self.shutdown_wait_expired.load(Ordering::SeqCst)
+            } else {
+                self.write_aborted_by_shutdown()
+            }
+        };
+        if shutdown_blocked()
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
         {
             return false;
@@ -3712,7 +3726,12 @@ impl LiveUccdBackend {
                 self.write_charging_u8_checked(end_path, prev_end, allow_during_shutdown_rollback),
             )
         };
-        if !a_ok || !b_ok || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        if !a_ok
+            || !b_ok
+            || shutdown_blocked()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return false;
         }
         let obs_start = self

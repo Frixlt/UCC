@@ -2971,18 +2971,29 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn capture_initial_tdp_defaults(&self) {
-        if !self.platform.is_available()
-            || self.capabilities.tdp_channels == 0
-            || self.is_ec_poisoned()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-        {
+        let ec_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+        };
+        if !self.platform.is_available() || self.capabilities.tdp_channels == 0 || ec_blocked() {
             return;
         }
         let mut slot = self.lock_mutex(&self.initial_tdp_defaults);
         if slot.is_none() {
-            let defaults = (0..self.capabilities.tdp_channels)
-                .map(|i| self.platform.read_tdp(i).ok())
-                .collect();
+            if ec_blocked() {
+                return;
+            }
+            let mut defaults = Vec::with_capacity(self.capabilities.tdp_channels);
+            for i in 0..self.capabilities.tdp_channels {
+                if ec_blocked() {
+                    return;
+                }
+                defaults.push(self.platform.read_tdp(i).ok());
+            }
+            if ec_blocked() {
+                return;
+            }
             *slot = Some(defaults);
         }
     }
@@ -3069,16 +3080,27 @@ impl LiveUccdBackend {
             let mut temps = Vec::with_capacity(num_fans);
             let mut speeds = Vec::with_capacity(num_fans);
             let mut rpms = Vec::with_capacity(num_fans);
-            for i in 0..num_fans {
-                if self.write_aborted_by_shutdown()
+            let ec_blocked = || {
+                self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
-                {
+            };
+            for i in 0..num_fans {
+                if ec_blocked() {
                     return;
                 }
                 temps.push(self.platform.read_fan_temp(i).ok());
+                if ec_blocked() {
+                    return;
+                }
                 speeds.push(self.platform.read_fan_speed_percent(i).ok());
+                if ec_blocked() {
+                    return;
+                }
                 rpms.push(self.platform.read_fan_rpm(i).ok());
+            }
+            if ec_blocked() {
+                return;
             }
             *self.write_rw(&self.latest_fan_rpms) = rpms;
             *self.write_rw(&self.latest_fans) = Some(FanTickSnapshot {
@@ -3926,6 +3948,13 @@ impl LiveUccdBackend {
                     return false;
                 }
                 let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                let base_sync_seq = self.base_profile_sync_seq.load(Ordering::SeqCst);
+                let live_base_id = self.base_profile_id_for_current_power_state();
+                let effective_base_id = if live_base_id.is_empty() {
+                    base_id.to_string()
+                } else {
+                    live_base_id
+                };
                 if self.is_vendor_unsupported()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
@@ -3938,14 +3967,13 @@ impl LiveUccdBackend {
                     || self.is_ec_poisoned()
                     || self.is_tx_journal_blocked();
                 drop(_reconcile_guard);
-                let committed = self
-                    .facade
-                    .commit_reconciled_temp_profile_with_pending_at_epoch(
-                        &cur_target,
-                        base_id,
-                        reapply_pending,
-                        Some((&self.profile_commit_epoch, commit_epoch)),
-                    );
+                let committed = self.facade.commit_reconciled_temp_profile_with_guards(
+                    &cur_target,
+                    &effective_base_id,
+                    reapply_pending,
+                    Some((&self.profile_commit_epoch, commit_epoch)),
+                    Some((&self.base_profile_sync_seq, base_sync_seq)),
+                );
                 if committed {
                     return true;
                 }

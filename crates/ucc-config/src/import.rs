@@ -812,6 +812,7 @@ pub fn merge_tcc(
             }
         }
         Some(Value::Array(explicit_fans)) => {
+            let mut seen_explicit_ids = std::collections::BTreeSet::new();
             for v in explicit_fans {
                 let entry_obj = require_object(v, "Invalid customFanProfiles array entry")?;
                 let id = entry_obj
@@ -824,7 +825,7 @@ pub fn merge_tcc(
                             "Missing id in customFanProfiles array entry".to_string(),
                         )
                     })?;
-                if custom_fans.contains_key(id) {
+                if !seen_explicit_ids.insert(id.to_string()) {
                     return Err(ConfigError::Validation(format!(
                         "Duplicate customFanProfiles entry id '{id}'"
                     )));

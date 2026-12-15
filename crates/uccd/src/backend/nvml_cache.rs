@@ -623,11 +623,7 @@ impl LiveUccdBackend {
             arbitrated_domain,
             None | Some(ucc_daemon_core::HardwareDomain::Nvml)
         );
-        if allow_sysfs
-            && self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
-            && (arbitrated_domain == Some(ucc_daemon_core::HardwareDomain::SysfsDevice)
-                || !allow_ec)
-        {
+        if allow_sysfs && self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
             return NvmlApplyOutcome::Failed;
         }
         if allow_sysfs && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {

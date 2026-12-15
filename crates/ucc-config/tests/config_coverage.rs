@@ -159,6 +159,55 @@ fn merge_tcc_explicit_profiles_custom_fans_and_safety_validation() {
     .expect("valid customFanProfiles array with json string");
     assert_eq!(merged_fans["customFanProfiles"]["arr_fan"]["id"], "arr_fan");
 
+    // W23-12: Explicit array-form customFanProfiles entry may override a TCC-derived
+    // `frixit-tcc-<id>` entry, while duplicate explicit IDs in the array are still rejected.
+    let tcc_custom_fan_profiles = json!([
+        {
+            "id": "tcc_prof_1",
+            "name": "TCC Profile",
+            "fan": {
+                "fanProfile": "Custom",
+                "customFanCurve": {
+                    "tableCPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 70}],
+                    "tableGPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 70}]
+                }
+            }
+        }
+    ]);
+    let (merged_override, _) = merge_tcc(
+        &json!({
+            "customFanProfiles": [
+                {
+                    "id": "frixit-tcc-tcc_prof_1",
+                    "name": "Explicit UCC Override",
+                    "json": {"manualFanSpeed": 65, "manualPumpVoltage": 3}
+                }
+            ]
+        }),
+        &empty_tcc,
+        &tcc_custom_fan_profiles,
+        &presets,
+    )
+    .expect("explicit array-form entry should override TCC-derived frixit-tcc-<id>");
+    assert_eq!(
+        merged_override["customFanProfiles"]["frixit-tcc-tcc_prof_1"]["name"],
+        "Explicit UCC Override"
+    );
+    assert!(matches!(
+        merge_tcc(
+            &json!({
+                "customFanProfiles": [
+                    {"id": "dup_fan", "name": "A", "json": {"manualFanSpeed": 40}},
+                    {"id": "dup_fan", "name": "B", "json": {"manualFanSpeed": 50}}
+                ]
+            }),
+            &empty_tcc,
+            &empty_profiles,
+            &presets,
+        ),
+        Err(ConfigError::Validation(msg)) if msg.contains("Duplicate customFanProfiles entry id 'dup_fan'")
+    ));
+
     // 4. Pump & fan safety validation error branches via merge_tcc
     let bad_fans: Vec<Value> = vec![
         json!({"manualPumpVoltage": 1}),

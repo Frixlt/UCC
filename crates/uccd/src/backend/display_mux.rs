@@ -625,6 +625,7 @@ impl LiveUccdBackend {
                                     Self::read_connector_edid_bytes(&entry.join("edid"))
                                 {
                                     let mux_state = if !not_internal
+                                        && !self.write_aborted_by_shutdown()
                                         && !self.is_ec_poisoned()
                                         && !self.cooler_suspending.load(Ordering::SeqCst)
                                     {

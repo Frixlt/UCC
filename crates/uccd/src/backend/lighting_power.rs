@@ -158,7 +158,8 @@ pub fn select_lighting_transport_with_platform(
 
 impl LiveUccdBackend {
     pub(super) fn discover_fn_lock_path(&self) -> Option<PathBuf> {
-        if self.cooler_suspending.load(Ordering::SeqCst)
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
         {
             return None;
@@ -520,6 +521,9 @@ impl LiveUccdBackend {
         } else {
             Self::detect_physical_power_source_for(&self.sysfs, &self.sys_root)
         };
+        if sysfs_blocked() {
+            return *self.lock_mutex(&self.last_physical_power_source);
+        }
         *self.lock_mutex(&self.last_physical_power_source) = observed;
         observed
     }

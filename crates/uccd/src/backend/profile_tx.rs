@@ -421,8 +421,20 @@ impl LiveUccdBackend {
         if self.profile_commit_epoch.load(Ordering::SeqCst) != commit_epoch {
             return;
         }
-        self.pending_facade_partial_degraded_epoch
-            .store(u64::MAX, Ordering::SeqCst);
+        let mut cur = self
+            .pending_facade_partial_degraded_epoch
+            .load(Ordering::SeqCst);
+        while cur != u64::MAX && cur <= commit_epoch {
+            match self.pending_facade_partial_degraded_epoch.compare_exchange(
+                cur,
+                u64::MAX,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
         let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
@@ -4215,12 +4227,7 @@ impl LiveUccdBackend {
             if self.profile_commit_epoch.load(Ordering::SeqCst) == new_epoch {
                 let pre_exec_base_sync_seq = self.base_profile_sync_seq.load(Ordering::SeqCst);
                 let pre_exec_base_id = if pre_exec_base_sync_seq != pre_tx_base_sync_seq {
-                    self.facade
-                        .state_store()
-                        .load()
-                        .desired
-                        .base_profile_id
-                        .clone()
+                    self.base_profile_id_for_current_power_state()
                 } else {
                     pre_tx_snap.desired.base_profile_id.clone()
                 };
@@ -4793,6 +4800,7 @@ impl LiveUccdBackend {
                                     failed_profile: target_profile.clone(),
                                 });
                             }
+                            let base_sync_seq = self.base_profile_sync_seq.load(Ordering::SeqCst);
                             let base_id = if retry_legacy_temp_profile {
                                 self.base_profile_id_for_decision(&dec_now)
                             } else {
@@ -4807,20 +4815,21 @@ impl LiveUccdBackend {
                             drop(_pub_guard);
                             let _ = if retry_legacy_temp_profile {
                                 self.facade
-                                    .commit_reconciled_legacy_temp_profile_with_pending_at_epoch(
+                                    .commit_reconciled_legacy_temp_profile_with_guards(
                                         &target_profile.id,
                                         &base_id,
                                         reapply_pending,
                                         Some((&self.profile_commit_epoch, commit_epoch)),
+                                        Some((&self.base_profile_sync_seq, base_sync_seq)),
                                     )
                             } else {
-                                self.facade
-                                    .commit_reconciled_temp_profile_with_pending_at_epoch(
-                                        &target_profile.id,
-                                        &base_id,
-                                        reapply_pending,
-                                        Some((&self.profile_commit_epoch, commit_epoch)),
-                                    )
+                                self.facade.commit_reconciled_temp_profile_with_guards(
+                                    &target_profile.id,
+                                    &base_id,
+                                    reapply_pending,
+                                    Some((&self.profile_commit_epoch, commit_epoch)),
+                                    Some((&self.base_profile_sync_seq, base_sync_seq)),
+                                )
                             };
                             if should_mark_reconciled
                                 && !self.write_aborted_by_shutdown()

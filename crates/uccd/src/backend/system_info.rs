@@ -399,6 +399,51 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_system_info_json_impl(&self) -> String {
+        let fallback_info;
+        let info = if let Some(cached) = self.cached_system_info.get() {
+            cached
+        } else {
+            let sysfs_blocked = || {
+                self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            };
+            let probed = if sysfs_blocked() {
+                None
+            } else if let Some(_op_guard) = self.enter_worker_hw_op() {
+                if sysfs_blocked() {
+                    None
+                } else {
+                    Some(self.cached_system_info.get_or_init(|| {
+                        let sv = self.read_dmi_field("sys_vendor");
+                        let bv = self.read_dmi_field("board_vendor");
+                        let bn = self.read_dmi_field("board_name");
+                        let sku = self.read_dmi_field("product_sku");
+                        let mfg = classify_manufacturer(&sv, &bv);
+                        let cpu = self.read_cpu_model();
+                        let (igpu, dgpu) = self.detect_pci_gpus();
+                        (sv, bv, bn, sku, mfg, cpu, igpu, dgpu)
+                    }))
+                }
+            } else {
+                None
+            };
+            if let Some(cached) = probed {
+                cached
+            } else {
+                fallback_info = (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    classify_manufacturer("", ""),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                );
+                &fallback_info
+            }
+        };
         let (
             sys_vendor,
             board_vendor,
@@ -408,16 +453,7 @@ impl LiveUccdBackend {
             cpu_model,
             pci_igpu,
             pci_dgpu,
-        ) = self.cached_system_info.get_or_init(|| {
-            let sv = self.read_dmi_field("sys_vendor");
-            let bv = self.read_dmi_field("board_vendor");
-            let bn = self.read_dmi_field("board_name");
-            let sku = self.read_dmi_field("product_sku");
-            let mfg = classify_manufacturer(&sv, &bv);
-            let cpu = self.read_cpu_model();
-            let (igpu, dgpu) = self.detect_pci_gpus();
-            (sv, bv, bn, sku, mfg, cpu, igpu, dgpu)
-        });
+        ) = info;
 
         let (fallback_dgpu, fallback_igpu) = if pci_dgpu.is_empty() || pci_igpu.is_empty() {
             let guard = self.read_rw(&self.latest_telemetry);
