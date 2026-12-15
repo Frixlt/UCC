@@ -481,7 +481,8 @@ impl LiveUccdBackend {
             },
         );
         if !persisted {
-            let restored = self.restore_ctgp_baseline(prev_hw_offset, None);
+            let restored =
+                self.restore_ctgp_baseline_for_domain(prev_hw_offset, None, arbitrated_domain);
             {
                 let mut baselines = self.lock_mutex(&self.in_flight_ctgp_baselines);
                 *self.lock_mutex(&self.last_direct_ctgp_offset) =
@@ -960,6 +961,15 @@ impl LiveUccdBackend {
         prev: Option<i32>,
         start_epoch: Option<u64>,
     ) -> bool {
+        self.restore_ctgp_baseline_for_domain(prev, start_epoch, None)
+    }
+
+    pub(super) fn restore_ctgp_baseline_for_domain(
+        &self,
+        prev: Option<i32>,
+        start_epoch: Option<u64>,
+        arbitrated_domain: Option<ucc_daemon_core::HardwareDomain>,
+    ) -> bool {
         let superseded =
             start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
         if self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -971,7 +981,11 @@ impl LiveUccdBackend {
         let Some(prev_offset) = prev else {
             return false;
         };
-        self.set_nvidia_power_offset_internal_checked(prev_offset, true)
-            .is_some()
+        self.set_nvidia_power_offset_internal_checked_for_domain(
+            prev_offset,
+            true,
+            arbitrated_domain,
+        )
+        .is_some()
     }
 }

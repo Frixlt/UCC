@@ -2524,31 +2524,35 @@ impl LiveUccdBackend {
             );
         }
         if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0 {
-            {
-                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-                if !self.write_aborted_by_shutdown()
-                    && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
-                    && self.allows_runtime_mutation()
-                    && !self.is_tx_journal_blocked()
-                    && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
-                    && self.power_devices.revision() == committed_pd_rev
-                {
-                    let active = self.read_rw(&self.active_profile).clone();
-                    let locked_mode = self.current_decision().effective;
-                    match self.apply_cpu_settings(&active) {
-                        Ok(res) if res.fully_applied => {
-                            if self.power_devices.revision() == committed_pd_rev {
-                                *self.lock_mutex(&self.cpu_policy_applied_rev) =
-                                    Some((committed_pd_rev, locked_mode));
+            let _ = self.run_arbited_write(
+                ucc_daemon_core::HardwareDomain::SysfsCpu,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                || {
+                    let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                    if !self.write_aborted_by_shutdown()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+                        && self.allows_runtime_mutation()
+                        && !self.is_tx_journal_blocked()
+                        && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
+                        && self.power_devices.revision() == committed_pd_rev
+                    {
+                        let active = self.read_rw(&self.active_profile).clone();
+                        let locked_mode = self.current_decision().effective;
+                        match self.apply_cpu_settings(&active) {
+                            Ok(res) if res.fully_applied => {
+                                if self.power_devices.revision() == committed_pd_rev {
+                                    *self.lock_mutex(&self.cpu_policy_applied_rev) =
+                                        Some((committed_pd_rev, locked_mode));
+                                }
+                            }
+                            _ => {
+                                *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
                             }
                         }
-                        _ => {
-                            *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
-                        }
                     }
-                }
-            }
+                },
+            );
             self.flush_pending_facade_partial_degraded();
         }
         if self.is_tx_journal_blocked() {

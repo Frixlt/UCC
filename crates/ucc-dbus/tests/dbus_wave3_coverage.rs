@@ -513,6 +513,7 @@ mod unix_dbus_tests {
         blocked_count: AtomicUsize,
         entered: Arc<Notify>,
         gate: Mutex<Option<Gate>>,
+        executed_senders: Mutex<Vec<String>>,
     }
 
     impl GatedDisplayBackend {
@@ -522,6 +523,7 @@ mod unix_dbus_tests {
                 blocked_count: AtomicUsize::new(0),
                 entered: Arc::new(Notify::new()),
                 gate: Mutex::new(None),
+                executed_senders: Mutex::new(Vec::new()),
             }
         }
 
@@ -554,11 +556,15 @@ mod unix_dbus_tests {
         fn execute_action_json(
             &self,
             _request_json: &str,
-            _caller: &str,
+            caller: &str,
             _uid: Option<u32>,
             _granted: PrivilegeLevel,
             _is_named_pipe: bool,
         ) -> String {
+            self.executed_senders
+                .lock()
+                .unwrap()
+                .push(caller.to_string());
             let should_block = {
                 let mut rem = self.remaining_to_block.lock().unwrap();
                 if *rem > 0 {
@@ -817,6 +823,7 @@ mod unix_dbus_tests {
                 .execute_action_json(&display_req_no_dl)
                 .await
                 .expect("warm client2");
+            backend.executed_senders.lock().unwrap().clear();
 
             let gate = backend.arm_n(DISPLAY_PERMITS);
             let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
@@ -849,6 +856,16 @@ mod unix_dbus_tests {
             }
             let _ = h2.await;
             tokio::time::sleep(Duration::from_millis(30)).await;
+            let executed = backend.executed_senders.lock().unwrap();
+            assert_eq!(
+                executed.len(),
+                DISPLAY_PERMITS,
+                "Subcase E: only the {DISPLAY_PERMITS} active blockers should execute in backend, got {executed:?}"
+            );
+            assert!(
+                !executed.iter().any(|s| s == &client2_unique),
+                "Subcase E: disconnected client2 ({client2_unique}) must NOT execute in backend after deadline expiry"
+            );
         }
 
         drop(server_conn);

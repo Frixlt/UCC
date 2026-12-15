@@ -1269,7 +1269,7 @@ impl LiveUccdBackend {
             let mut fresh_auto_confirmed_epoch: Option<u64> = None;
             if !self.is_vendor_unsupported()
                 && !ucc_config::is_read_only_preview()
-                && !self.shutting_down.load(Ordering::SeqCst)
+                && !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
                 && !self.facade.is_manual_thermal_override_blocked()
@@ -1277,22 +1277,31 @@ impl LiveUccdBackend {
                     || !self.watchdog_auto_verified.load(Ordering::SeqCst))
             {
                 let recovery_epoch = self.sleep_epoch.load(Ordering::SeqCst);
-                let confirmed = match self
-                    .lock_mutex(&self.fan_controller)
-                    .restore_auto(self.platform.as_ref())
-                {
-                    Ok(()) => true,
-                    Err(ucc_hardware::PlatformError::Unsupported(_))
-                        if !self.capabilities.device.fan_control =>
+                let confirmed = {
+                    let mut fc = self.lock_mutex(&self.fan_controller);
+                    if self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || self.is_ec_poisoned()
+                        || self.facade.is_manual_thermal_override_blocked()
+                        || self.sleep_epoch.load(Ordering::SeqCst) != recovery_epoch
                     {
-                        true
-                    }
-                    Err(err) => {
-                        warn!(
-                            %err,
-                            "Thermal/resume safety recovery failed confirming set_fans_auto(); keeping fence active"
-                        );
                         false
+                    } else {
+                        match fc.restore_auto(self.platform.as_ref()) {
+                            Ok(()) => true,
+                            Err(ucc_hardware::PlatformError::Unsupported(_))
+                                if !self.capabilities.device.fan_control =>
+                            {
+                                true
+                            }
+                            Err(err) => {
+                                warn!(
+                                    %err,
+                                    "Thermal/resume safety recovery failed confirming set_fans_auto(); keeping fence active"
+                                );
+                                false
+                            }
+                        }
                     }
                 };
                 if confirmed {

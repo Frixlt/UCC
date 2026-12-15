@@ -2623,6 +2623,18 @@ impl LiveUccdBackend {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
+    pub fn is_cooler_suspending(&self) -> bool {
+        self.cooler_suspending.load(Ordering::SeqCst)
+    }
+
+    pub fn is_telemetry_poll_blocked(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+    }
+
     /// Records whether startup hardware activation timed out (`TA-04`, `R6-P1`).
     pub fn mark_startup_degraded(&self, degraded: bool) {
         self.startup_degraded.store(degraded, Ordering::SeqCst);
@@ -3049,9 +3061,11 @@ impl LiveUccdBackend {
     /// AFTER exclusive D-Bus name ownership. Runs strictly passive when `DeviceVendor::Unsupported`.
     pub fn activate_hardware(&self) {
         let total_started = self.clock.now();
+        let start_sleep_epoch = self.sleep_epoch.load(Ordering::SeqCst);
         let should_abort = || {
             self.shutting_down.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.sleep_epoch.load(Ordering::SeqCst) != start_sleep_epoch
         };
         if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
             if should_abort() {
@@ -3972,9 +3986,7 @@ impl LiveUccdBackend {
                 dgpu: None,
             }
         };
-        if self.shutting_down.load(Ordering::SeqCst)
-            || !self.sensor_data_collection.load(Ordering::SeqCst)
-        {
+        if self.is_telemetry_poll_blocked() || !self.sensor_data_collection.load(Ordering::SeqCst) {
             return fallback_snap();
         }
         if self
@@ -4004,7 +4016,9 @@ impl LiveUccdBackend {
         let mut collector = self.lock_mutex(&self.telemetry);
         let mut snap = collector.poll(now, ts);
         drop(collector);
-        if self.shutting_down.load(Ordering::SeqCst) {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
             return snap;
         }
         self.record_nvidia_baseline_if_needed(&snap, cache_epoch);
@@ -4729,6 +4743,9 @@ impl LiveUccdBackend {
                     if applied_profile {
                         self.reconcile_temp_fan_curves_leases();
                         if !self.is_vendor_unsupported()
+                            && !self.write_aborted_by_shutdown()
+                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                            && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                             && !self.facade.needs_temp_fan_curves_reconcile()
                             && self.facade.mark_reconciled().is_ok()
                         {

@@ -556,7 +556,10 @@ impl LiveUccdBackend {
                 }
             }
         }
-        if emit_signal {
+        if emit_signal
+            && self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
+            && !self.is_tx_journal_blocked()
+        {
             self.emit_profile_changed(committed_profile);
         }
     }
@@ -5403,7 +5406,7 @@ impl LiveUccdBackend {
                 }
             }
             let mut base_changed = false;
-            let mut pending_base_sync: Option<String> = None;
+            let mut pending_base_sync: Option<(String, u64)> = None;
             let (removed_name, durability_unknown) = self.update_settings_with_commit_deferred(
                 |s| {
                     let removed = s.profiles.remove(profile_id)?;
@@ -5424,7 +5427,10 @@ impl LiveUccdBackend {
                             || pre_snap.desired.active_profile_id
                                 != pre_snap.desired.base_profile_id;
                     if base_changed && has_active_override && !self.is_tx_journal_blocked() {
-                        pending_base_sync = Some(next_base);
+                        pending_base_sync = Some((
+                            next_base,
+                            self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1,
+                        ));
                     }
                 },
             );
@@ -5453,9 +5459,8 @@ impl LiveUccdBackend {
                     Some(removed_name.as_str()),
                 );
                 let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
-                let sync_seq = self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
                 drop(_guard);
-                if let Some(next_base) = pending_base_sync {
+                if let Some((next_base, sync_seq)) = pending_base_sync {
                     if !self.is_tx_journal_blocked() {
                         let _ =
                             self.facade

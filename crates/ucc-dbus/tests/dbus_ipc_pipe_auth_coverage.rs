@@ -599,6 +599,7 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
         vec![ping_frame(2)],
     );
     let transport2 = ScriptedTransport::new(vec![s1, s2]);
+    let accepted2 = transport2.accepted_count();
     let server2 =
         Arc::new(
             NamedPipeServer::new(transport2, Arc::new(DefaultUccdBackend::new()))
@@ -606,14 +607,25 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
         );
     let srv2 = Arc::clone(&server2);
     let g2 = gate2.clone();
+    let acc2 = Arc::clone(&accepted2);
     let killer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(40));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while acc2.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            acc2.load(Ordering::SeqCst) >= 2,
+            "s2 must be accepted and queued in worker-permit acquire before shutdown"
+        );
+        // Yield briefly so the accept loop enters acquire_worker_permit for s2.
+        std::thread::sleep(Duration::from_millis(10));
         srv2.request_shutdown();
         g2.release();
     });
     let stats2 = server2.run_until_shutdown().unwrap();
     killer.join().unwrap();
-    assert!(stats2.connections_served <= 1);
+    assert_eq!(accepted2.load(Ordering::SeqCst), 2);
+    assert_eq!(stats2.connections_served, 1);
     assert!(so2.lock().unwrap().is_empty());
 }
 
@@ -2761,12 +2773,29 @@ mod dbus_and_auth_tests {
         tokio::time::timeout(Duration::from_secs(2), auth_entered_fut)
             .await
             .expect("GatedAuthorizer must enter Control auth for eph_pre");
+        let wait_unowned = |conn: zbus::Connection, unique: String| async move {
+            let dbus_proxy = zbus::fdo::DBusProxy::new(&conn).await.unwrap();
+            let bus_name = zbus::names::BusName::try_from(unique.as_str()).unwrap();
+            let dl = Instant::now() + Duration::from_secs(2);
+            while dbus_proxy
+                .name_has_owner(bus_name.clone())
+                .await
+                .unwrap_or(true)
+                && Instant::now() < dl
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                !dbus_proxy.name_has_owner(bus_name).await.unwrap_or(true),
+                "caller {unique} must be unowned on bus after disconnect"
+            );
+        };
         h_pre.abort();
-        drop(eph_pre);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = eph_pre.close().await;
+        wait_unowned(_srv_pre.clone(), eph_pre_sender.clone()).await;
         auth_released.store(true, Ordering::SeqCst);
         auth_gate.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
         {
             let executed_pre = backend_pre.executed_actions.lock().unwrap();
             assert!(
@@ -2813,19 +2842,25 @@ mod dbus_and_auth_tests {
 
             let disp_req =
                 make_action_request_json(CoreCommand::SetDisplayBrightness { percent: 50 }, None);
-            let action_entered_fut = backend.action_entered.notified();
-            tokio::pin!(action_entered_fut);
-            action_entered_fut.as_mut().enable();
             let mut blockers = Vec::new();
             for _ in 0..4 {
                 let p = holder_proxy.clone();
                 let r = disp_req.clone();
                 blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
             }
-            tokio::time::timeout(Duration::from_secs(2), action_entered_fut)
-                .await
-                .expect("Display lane blocker must enter backend");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = backend.action_entered.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if backend.action_entered_count.load(Ordering::SeqCst) >= 4 {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("all 4 Display lane blockers must enter backend");
 
             // Ephemeral caller queues on the saturated Display lane, waits > 35ms, then disconnects.
             let eph_q = Builder::address(daemon.address.as_str())
@@ -2849,10 +2884,10 @@ mod dbus_and_auth_tests {
             let h_q = tokio::spawn(async move {
                 let _ = eph_proxy.execute_action_json(&q_req).await;
             });
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
             h_q.abort();
-            drop(eph_q);
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = eph_q.close().await;
+            wait_unowned(_srv_q.clone(), eph_q_sender.clone()).await;
 
             // Release blockers so the queued call wakes up and runs sender_is_alive_with_timeout!
             backend.action_released.store(true, Ordering::SeqCst);

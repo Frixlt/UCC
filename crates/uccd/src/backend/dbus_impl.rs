@@ -554,7 +554,9 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
-        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
+        let ec_blocked = self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown();
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
@@ -564,7 +566,11 @@ impl UccdBackend for LiveUccdBackend {
                     None
                 } else {
                     drop(rpms);
-                    self.platform.read_fan_rpm(0).ok()
+                    if let Some(_op_guard) = self.enter_hardware_op() {
+                        self.platform.read_fan_rpm(0).ok()
+                    } else {
+                        None
+                    }
                 }
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
@@ -572,6 +578,9 @@ impl UccdBackend for LiveUccdBackend {
         if ec_blocked {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        };
         let temp = self.platform.read_fan_temp(0).unwrap_or(-1);
         let speed = self
             .platform
@@ -594,7 +603,9 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
-        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
+        let ec_blocked = self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown();
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
@@ -604,7 +615,11 @@ impl UccdBackend for LiveUccdBackend {
                     None
                 } else {
                     drop(rpms);
-                    self.platform.read_fan_rpm(1).ok()
+                    if let Some(_op_guard) = self.enter_hardware_op() {
+                        self.platform.read_fan_rpm(1).ok()
+                    } else {
+                        None
+                    }
                 }
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
@@ -612,6 +627,9 @@ impl UccdBackend for LiveUccdBackend {
         if ec_blocked {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        };
         let temp = self.platform.read_fan_temp(1).unwrap_or(-1);
         let speed = self
             .platform
@@ -634,7 +652,9 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
-        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
+        let ec_blocked = self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown();
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
@@ -644,7 +664,11 @@ impl UccdBackend for LiveUccdBackend {
                     None
                 } else {
                     drop(rpms);
-                    self.platform.read_fan_rpm(2).ok()
+                    if let Some(_op_guard) = self.enter_hardware_op() {
+                        self.platform.read_fan_rpm(2).ok()
+                    } else {
+                        None
+                    }
                 }
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
@@ -652,6 +676,9 @@ impl UccdBackend for LiveUccdBackend {
         if ec_blocked {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        };
         let temp = self.platform.read_fan_temp(2).unwrap_or(-1);
         let speed = self
             .platform
@@ -788,6 +815,7 @@ impl UccdBackend for LiveUccdBackend {
                     *base = enabled;
                 }
             }
+            let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
             drop(_reconcile_guard);
             if durability_unknown {
                 self.facade.mark_journal_durability_unknown();
@@ -795,7 +823,10 @@ impl UccdBackend for LiveUccdBackend {
             if self.is_tx_journal_blocked() {
                 return false;
             }
-            if changed {
+            if changed
+                && self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
+                && !self.is_tx_journal_blocked()
+            {
                 self.emit_profile_changed(&updated);
             }
             true
@@ -984,13 +1015,7 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let ok = self
-            .run_arbited_write(
-                HardwareDomain::SysfsCpu,
-                ArbiterPriority::P2Interactive,
-                || self.set_power_device_settings_json_impl(json_str),
-            )
-            .unwrap_or(false);
+        let ok = self.set_power_device_settings_json_impl(json_str);
         if ok {
             self.client_mutated_power_devices
                 .store(true, Ordering::SeqCst);
@@ -2063,8 +2088,11 @@ impl UccdBackend for LiveUccdBackend {
             && !self.is_hid_lighting_poisoned()
             && !self.is_ec_poisoned()
             && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.write_aborted_by_shutdown()
         {
-            ctrl.hydrate_from_hardware();
+            if let Some(_op_guard) = self.enter_hardware_op() {
+                ctrl.hydrate_from_hardware();
+            }
         }
         ctrl.current_states_json()
     }
@@ -2343,9 +2371,10 @@ impl UccdBackend for LiveUccdBackend {
                 return false;
             }
             let Some((avail_path, current_path)) = paths else {
-                if self
-                    .check_mutation_gate(MutationGatePolicy::PreLock)
-                    .is_err()
+                if domain != HardwareDomain::Ec
+                    || self
+                        .check_mutation_gate(MutationGatePolicy::PreLock)
+                        .is_err()
                 {
                     return false;
                 }
@@ -3105,6 +3134,7 @@ impl UccdBackend for LiveUccdBackend {
                     (prev, active.clone())
                 };
                 self.sync_latest_committed_profile(&updated);
+                let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
                 drop(_reconcile_guard);
                 if durability_unknown {
                     self.facade.mark_journal_durability_unknown();
@@ -3112,7 +3142,10 @@ impl UccdBackend for LiveUccdBackend {
                 if self.is_tx_journal_blocked() {
                     return false;
                 }
-                if prev_profile_enabled != enable {
+                if prev_profile_enabled != enable
+                    && self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
+                    && !self.is_tx_journal_blocked()
+                {
                     self.emit_profile_changed(&updated);
                 }
                 if prev_enabled != enable {
@@ -4578,6 +4611,7 @@ impl LiveUccdBackend {
                 return None;
             }
             s.state_map.insert(state_key.clone(), live_prof.id.clone());
+            self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst);
             Some(live_prof.id)
         });
         if let Some(err) = validation_err {

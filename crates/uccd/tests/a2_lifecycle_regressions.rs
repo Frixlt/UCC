@@ -5078,3 +5078,125 @@ fn w18_journal_unknown_ctgp_and_charging_arbiter_regressions() {
         );
     }
 }
+
+#[test]
+fn w20_02_poll_telemetry_once_respects_suspend_and_domain_poison() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rapl_dir = tmp.path().join("sys/class/powercap/intel-rapl:0");
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(
+        rapl_dir.join("name"),
+        "package-0
+",
+    );
+    sysfs.set_file(
+        rapl_dir.join("max_energy_range_uj"),
+        "262143328850
+",
+    );
+    sysfs.set_file(
+        rapl_dir.join("energy_uj"),
+        "10000000
+",
+    );
+
+    let clock = Arc::new(MockClock::new());
+    let (backend, _platform) = build_test_backend_with_clock(
+        tmp.path(),
+        default_uniwill_caps(),
+        Arc::clone(&sysfs),
+        Some(Arc::clone(&clock)),
+    );
+
+    let s0 = backend.poll_telemetry_once();
+    assert!(s0.cpu.power_w.is_none());
+
+    clock.advance(std::time::Duration::from_millis(25));
+    sysfs.set_file(
+        rapl_dir.join("energy_uj"),
+        "10500000
+",
+    );
+    let s1 = backend.poll_telemetry_once();
+    assert!(
+        s1.cpu.power_w.is_some(),
+        "pre-suspend telemetry poll must produce a valid CPU power sample"
+    );
+
+    // During suspend, poll_telemetry_once must not poll live sysfs and must return cached fallback.
+    backend.on_system_suspend();
+    assert!(
+        backend.is_cooler_suspending(),
+        "is_cooler_suspending() must be true after on_system_suspend()"
+    );
+    assert!(
+        backend.is_telemetry_poll_blocked(),
+        "is_telemetry_poll_blocked() must be true during suspend"
+    );
+    clock.advance(std::time::Duration::from_millis(25));
+    sysfs.set_file(
+        rapl_dir.join("energy_uj"),
+        "15500000
+",
+    );
+    let s_susp = backend.poll_telemetry_once();
+    assert_eq!(
+        s_susp.timestamp_ms, s1.timestamp_ms,
+        "W20-02: poll_telemetry_once during suspend must return cached snapshot without polling"
+    );
+    assert_eq!(s_susp.cpu.power_w, s1.cpu.power_w);
+
+    // After resume, poisoning SysfsCpu must also block live telemetry polling.
+    backend.on_system_resume();
+    assert!(!backend.is_cooler_suspending());
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu);
+    assert!(
+        backend.is_telemetry_poll_blocked(),
+        "is_telemetry_poll_blocked() must be true when SysfsCpu is poisoned"
+    );
+    let s_poison = backend.poll_telemetry_once();
+    assert_eq!(
+        s_poison.timestamp_ms, s1.timestamp_ms,
+        "W20-02: poll_telemetry_once with poisoned SysfsCpu must return cached snapshot"
+    );
+}
+
+#[test]
+fn w20_07_and_w20_08_domain_isolation_for_charging_and_power_devices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, platform) =
+        build_test_backend_with_clock(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs), None);
+    backend.activate_hardware();
+    backend.facade().mark_running(true);
+
+    // W20-08: Poisoning SysfsCpu must NOT block set_power_device_settings_json (SysfsDevice).
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu);
+    let current_pd = backend.get_power_device_settings_json();
+    assert!(
+        backend.set_power_device_settings_json(&current_pd),
+        "W20-08: SysfsCpu poison must not block SysfsDevice power-device settings update"
+    );
+
+    // W20-07: Poisoning SysfsDevice must fail closed for set_charging_profile without EC fallback.
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
+    let before_ec_cp = platform.read_charging_profile().ok();
+    assert!(
+        !backend.set_charging_profile("stationary"),
+        "W20-07: poisoned SysfsDevice must reject set_charging_profile"
+    );
+    let after_ec_cp = platform.read_charging_profile().ok();
+    assert_eq!(
+        before_ec_cp, after_ec_cp,
+        "W20-07: poisoned SysfsDevice must not fall through to EC charging profile write"
+    );
+}

@@ -825,10 +825,13 @@ pub fn run_named_pipe_server_lifecycle<T: NamedPipeTransport>(
 /// loop in `orchestrator.rs`), updating `latest_telemetry`, monitor `history`, lazy
 /// NVML attach / cTGP reapply, and facade thermal samples (`R15-R2-01`).
 fn poll_windows_telemetry_tick(backend: &LiveUccdBackend) {
-    if !backend.get_sensor_data_collection_status() {
+    if !backend.get_sensor_data_collection_status() || backend.is_telemetry_poll_blocked() {
         return;
     }
     let snap = backend.poll_telemetry_once();
+    if backend.is_telemetry_poll_blocked() {
+        return;
+    }
     let cpu_temp = snap.cpu.temp_c;
     let igpu_temp = snap
         .igpu

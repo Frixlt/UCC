@@ -1231,7 +1231,9 @@ impl DaemonRuntime {
                                 break;
                             }
                         }
-                        if !tel_backend.get_sensor_data_collection_status() {
+                        if !tel_backend.get_sensor_data_collection_status()
+                            || tel_backend.is_telemetry_poll_blocked()
+                        {
                             continue;
                         }
                         let Some(_op_guard) = tel_backend.enter_worker_hw_op() else {
@@ -1240,6 +1242,9 @@ impl DaemonRuntime {
                         if let Err(payload) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let snap = tel_backend.poll_telemetry_once();
+                                if tel_backend.is_telemetry_poll_blocked() {
+                                    return;
+                                }
                                 let cpu_temp = snap.cpu.temp_c;
                                 let igpu_temp = snap
                                     .igpu
