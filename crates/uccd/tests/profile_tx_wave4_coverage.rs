@@ -867,7 +867,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             facade.pending_expired_temp_profile_target(PROFILE_ID_OFFICE),
             Some(PROFILE_ID_QUIET.to_string())
         );
-        let _ = facade.pending_power_change_temp_profile_target(PROFILE_ID_OFFICE);
+        assert_eq!(
+            facade.pending_power_change_temp_profile_target(PROFILE_ID_OFFICE),
+            None
+        );
     }
 
     // B. commit_reconciled_temp_profile_with_pending_at_epoch status-only branch (lines 965-974).
@@ -976,7 +979,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         });
         wait_caller_started(&caller_started, &gate, "C1 caller");
         // StateStore's internal std::sync::Mutex has no pre-lock hook; brief yield lets caller block on it.
-        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..8 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
         gate.release();
         holder.join().unwrap();
         assert!(!caller.join().unwrap());
@@ -1017,7 +1023,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         });
         wait_caller_started(&caller2_started, &gate2, "C2 caller");
         // StateStore's internal std::sync::Mutex has no pre-lock hook; brief yield lets caller block on it.
-        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..8 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
         gate2.release();
         holder2.join().unwrap();
         assert!(!caller2.join().unwrap());
@@ -1050,7 +1059,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         });
         wait_caller_started(&caller3_started, &gate3, "C3 caller");
         // StateStore's internal std::sync::Mutex has no pre-lock hook; brief yield lets caller block on it.
-        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..8 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
         gate3.release();
         holder3.join().unwrap();
         assert_eq!(caller3.join().unwrap(), (false, false));
@@ -1746,6 +1758,10 @@ fn phase1_and_phase2_remaining_aborts_supersedes_and_temp_finalize() {
         // has mode_reapply_pending true? No, commit clears it unless cooler_suspending/ec_poisoned
         // or mode_reapply_pending is latched. Verify clean recovery.
         assert!(rig.backend.set_temp_profile(PROFILE_ID_OFFICE));
+        assert_eq!(
+            rig.backend.facade().state_store().load().transition_status,
+            TransitionStatus::Converged
+        );
     }
 }
 
@@ -2366,7 +2382,10 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
         }
         assert!(waiter_done_p2.load(Ordering::SeqCst));
         // Wait for Thread B to finish its KB Phase 2 call and park on `hw_reconcile_lock` (std::sync::Mutex has no pre-lock hook).
-        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..8 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
 
         // Release Thread A to finish rollback (bumping kb/cpu/charging/brightness seqs) and drop
         // `hw_reconcile_lock`, arming the exact Phase 3 hook for Thread B right before release.

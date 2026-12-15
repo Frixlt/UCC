@@ -574,7 +574,13 @@ async fn m8_review_persistence_statemap_fan_profiles_signals_and_hardware_probin
         std::future::poll_fn(|cx| signals.as_mut().poll_next(cx)),
     )
     .await;
-    assert!(matches!(sig, Ok(Some(_))));
+    let sig_msg = sig
+        .expect("timed out waiting for ProfileChanged")
+        .expect("ProfileChanged stream ended");
+    assert_eq!(
+        sig_msg.args().unwrap().profile_id,
+        default_quiet_profile().id
+    );
 
     // SaveCustomFanProfile persists across restart with {id, name, json}
     let id = "review-fan-id";
@@ -802,10 +808,8 @@ async fn r8_untested_dbus_methods_and_signals() {
     .expect("timed out waiting for PowerPolicyChanged")
     .expect("PowerPolicyChanged stream ended");
     let pp_val: serde_json::Value = serde_json::from_str(&pp_msg.args().unwrap().json).unwrap();
-    assert!(
-        pp_val.is_object(),
-        "PowerPolicyChanged payload must be a JSON object"
-    );
+    assert_eq!(pp_val["profile_state"], "power_bat");
+    assert_eq!(pp_val["real_power_source"], "bat");
 
     // WaterCoolerStatusChanged via EnableWaterCooler toggle.
     let target_wc = !proxy.is_water_cooler_enabled().await.unwrap();

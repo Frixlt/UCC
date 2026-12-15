@@ -1099,7 +1099,10 @@ fn charging_direct_u8_write_fail_settings_fail_and_journal_block_under_lock() {
             b2.set_charge_start_threshold(50)
         });
         t2_ready.wait();
-        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..8 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1186,7 +1189,10 @@ fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
             b2.set_charge_type("Custom")
         });
         t2_ready.wait();
-        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..8 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1229,7 +1235,10 @@ fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
                         b_sup.set_charge_type("Fast")
                     });
                     sup_ready.wait();
-                    std::thread::sleep(Duration::from_millis(15));
+                    for _ in 0..8 {
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                     b_clone.mark_suspending_immediate();
                     *sup_handle_c.lock().unwrap() = Some(handle);
                 }
@@ -1297,7 +1306,10 @@ fn charging_platform_profile_journal_block_under_lock_and_reconcile_ec_poisoned(
             b2.set_charging_profile("stationary")
         });
         t2_ready.wait();
-        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..8 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1374,7 +1386,10 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
             )
         });
         t2_ready.wait();
-        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..8 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1438,7 +1453,10 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
                             b_e.set_charge_end_threshold(85)
                         });
                         sup_ready.wait();
-                        std::thread::sleep(Duration::from_millis(25));
+                        for _ in 0..8 {
+                            std::thread::yield_now();
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
                         sup_handles_c.lock().unwrap().push(h1);
                         sup_handles_c.lock().unwrap().push(h2);
                     }
@@ -1542,9 +1560,28 @@ fn dbus_arbited_reentry_mismatch_pmsc_blocked_and_fan_data_ec_blocked() {
         let f0 = backend.get_fan_data_cpu();
         let f1 = backend.get_fan_data_gpu1();
         let f2 = backend.get_fan_data_gpu2();
-        assert!(f0.contains_key("temp"));
-        assert!(f1.contains_key("temp"));
-        assert!(f2.contains_key("temp"));
+        let sample_data = |map: &HashMap<String, zbus::zvariant::OwnedValue>, key: &str| {
+            map.get(key)
+                .and_then(|v| v.try_clone().ok())
+                .and_then(|v| HashMap::<String, zbus::zvariant::OwnedValue>::try_from(v).ok())
+                .and_then(|inner| inner.get("data").and_then(|d| i32::try_from(d).ok()))
+        };
+        for (label, map) in [("cpu", &f0), ("gpu1", &f1), ("gpu2", &f2)] {
+            assert!(
+                sample_data(map, "temp").is_some_and(|t| t >= 0),
+                "{label} cached fan temp should be non-negative when EC is poisoned"
+            );
+            assert!(
+                sample_data(map, "speed").is_some_and(|s| s >= 0),
+                "{label} cached fan speed should be non-negative when EC is poisoned"
+            );
+            if map.contains_key("realRpm") {
+                assert!(
+                    sample_data(map, "realRpm").is_some_and(|r| r >= 0),
+                    "{label} cached fan realRpm should be non-negative"
+                );
+            }
+        }
 
         // read_pmsc_mode_label returns None when EC poisoned (L143).
         let cpu_pwr_json = backend.get_cpu_power_values_json();
@@ -1671,7 +1708,10 @@ fn dbus_webcam_brightness_lightbar_wc_under_lock_gates_and_rollback_errors() {
             b_wc.enable_water_cooler(false)
         });
         ready.wait();
-        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..8 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
         release.wait();
 
         let _ = t1.join().unwrap();
