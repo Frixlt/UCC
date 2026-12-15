@@ -61,7 +61,7 @@ pub fn string(v: &Value) -> String {
     }
 }
 
-/// Groups CPU logical IDs by `(core_type, l2_id)` sorted numerically (P0..P7, then E L2 #8..#11).
+/// Groups CPU logical IDs by `(core_type, l2_id)` sorted by core rank and lowest logical core ID.
 pub fn groups(topology: &Value) -> Vec<(String, Vec<u32>)> {
     let mut map = BTreeMap::<(u8, u64, String), Vec<u32>>::new();
     for row in array(topology) {
@@ -78,19 +78,24 @@ pub fn groups(topology: &Value) -> Vec<(String, Vec<u32>)> {
             .get("l2Id")
             .or_else(|| row.get("l2CacheId"))
             .and_then(Value::as_u64);
-        let key = match l2 {
-            Some(cache) => format!("{kind} · L2 {cache}"),
-            None => kind.to_string(),
+        let (bucket, key) = match l2 {
+            Some(cache) => (cache, format!("{kind} · L2 {cache}")),
+            None if kind == "P" => (u64::from(id), kind.to_string()),
+            None => (u64::MAX, kind.to_string()),
         };
-        map.entry((rank, l2.unwrap_or(u64::from(id)), key))
-            .or_default()
-            .push(id);
+        map.entry((rank, bucket, key)).or_default().push(id);
     }
-    map.into_iter()
-        .map(|((_, _, label), mut ids)| {
+    let mut grouped: Vec<_> = map
+        .into_iter()
+        .map(|((rank, _, label), mut ids)| {
             ids.sort_unstable();
-            (label, ids)
+            (rank, label, ids)
         })
+        .collect();
+    grouped.sort_by_key(|(rank, _, ids)| (*rank, ids.first().copied().unwrap_or(u32::MAX)));
+    grouped
+        .into_iter()
+        .map(|(_, label, ids)| (label, ids))
         .collect()
 }
 
@@ -1667,7 +1672,9 @@ impl Vm {
                     .collect()
             }
             _ => {
-                let group = if let Some(row) = lookup_group(&map, key) {
+                let group = if let Some(group_key) = key.strip_prefix("group:") {
+                    lookup_group(&map, group_key).cloned()?
+                } else if let Some(row) = lookup_group(&map, key) {
                     row.clone()
                 } else {
                     vec![key.parse().ok()?]

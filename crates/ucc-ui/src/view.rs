@@ -1922,9 +1922,9 @@ fn update_profiles(ui: &Shell, v: &Vm) {
             if ids.len() == 1 && gname.starts_with('P') {
                 let id = ids[0];
                 let l2 = gname
-                    .rsplit_once(' ')
+                    .split_once("L2 ")
                     .and_then(|(_, n)| n.parse::<i32>().ok())
-                    .unwrap_or(id as i32);
+                    .unwrap_or(-1);
                 p_cores.push(CoreSingleData {
                     id: id as i32,
                     l2,
@@ -1946,7 +1946,7 @@ fn update_profiles(ui: &Shell, v: &Vm) {
                     title: gname.replace("L2 ", "L2 #").into(),
                     ratio: format!("{cluster_on}/{}", ids.len()).into(),
                     toggle_label: t(if all_on { ClearAll } else { SelectAll }).into(),
-                    toggle_cmd: format!("core:{gname}").into(),
+                    toggle_cmd: format!("core:group:{gname}").into(),
                     all_on,
                     cores: list(cores),
                 });

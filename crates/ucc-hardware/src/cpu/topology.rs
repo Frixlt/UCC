@@ -21,6 +21,9 @@ pub struct CpuInfo {
     pub physical_core: u32,
     /// Sibling threads from topology/thread_siblings_list
     pub siblings: String,
+    /// L2 cache ID from sysfs cache/index*/id (or first CPU in shared_cpu_list)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub l2_id: Option<u32>,
 }
 
 /// Discovers and tracks CPU topology from sysfs.
@@ -43,6 +46,7 @@ struct CachedCoreInfo {
     core_type: String,
     physical_core: Option<u32>,
     siblings: String,
+    l2_id: Option<u32>,
     probed: bool,
 }
 
@@ -115,6 +119,8 @@ impl CpuTopology {
             } else {
                 None
             };
+            let need_l2 = online && self.cache.get(&id).is_none_or(|c| c.l2_id.is_none());
+            let probed_l2 = if need_l2 { self.probe_l2_id(id) } else { None };
 
             let core_id_val = if online {
                 self.read_node(&format!("cpu{id}/topology/core_id"))
@@ -148,6 +154,9 @@ impl CpuTopology {
                     cached.core_type = t;
                     cached.probed = true;
                 }
+                if let Some(l2) = probed_l2 {
+                    cached.l2_id = Some(l2);
+                }
             }
 
             let core_type = if cached.core_type.is_empty() {
@@ -171,6 +180,7 @@ impl CpuTopology {
                 core_type,
                 physical_core,
                 siblings,
+                l2_id: cached.l2_id,
             });
         }
 
@@ -181,6 +191,30 @@ impl CpuTopology {
     fn read_id_list(&self, filename: &str) -> Option<Vec<u32>> {
         let content = self.read_node(filename).ok()?;
         Some(parse_cpu_range_list(&content))
+    }
+
+    fn probe_l2_id(&self, id: u32) -> Option<u32> {
+        for index in 0..=6 {
+            let Ok(level) = self.read_node(&format!("cpu{id}/cache/index{index}/level")) else {
+                continue;
+            };
+            if level.trim() != "2" {
+                continue;
+            }
+            if let Ok(raw_id) = self.read_node(&format!("cpu{id}/cache/index{index}/id")) {
+                if let Ok(parsed) = raw_id.trim().parse::<u32>() {
+                    return Some(parsed);
+                }
+            }
+            if let Ok(shared) =
+                self.read_node(&format!("cpu{id}/cache/index{index}/shared_cpu_list"))
+            {
+                if let Some(first) = parse_cpu_range_list(&shared).into_iter().next() {
+                    return Some(first);
+                }
+            }
+        }
+        None
     }
 
     /// Probe core type (P or E) for an online core using CPUID leaf 0x1A with an affinity guard.
@@ -344,5 +378,62 @@ mod w11_04_tests {
             infos[1].physical_core, 0,
             "SMT sibling cpu1 of physical core 0 must report physical_core == 0 even when unprobed"
         );
+    }
+
+    #[test]
+    fn reads_l2_id_and_preserves_it_when_core_goes_offline() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::write(root.join("present"), "0-1,8-11\n").unwrap();
+        for (cpu, l2, shared) in [
+            (0u32, Some(0u32), "0"),
+            (1, Some(1), "1"),
+            (8, Some(2), "8-11"),
+            (9, Some(2), "8-11"),
+            (10, Some(2), "8-11"),
+            (11, None, "8-11"),
+        ] {
+            let dir = root.join(format!("cpu{cpu}"));
+            std::fs::create_dir_all(dir.join("topology")).unwrap();
+            std::fs::create_dir_all(dir.join("cache/index2")).unwrap();
+            if cpu != 0 {
+                std::fs::write(dir.join("online"), "1\n").unwrap();
+            }
+            std::fs::write(dir.join("topology/core_id"), format!("{cpu}\n")).unwrap();
+            std::fs::write(
+                dir.join("topology/thread_siblings_list"),
+                format!("{cpu}\n"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("cache/index2/level"), "2\n").unwrap();
+            std::fs::write(
+                dir.join("cache/index2/shared_cpu_list"),
+                format!("{shared}\n"),
+            )
+            .unwrap();
+            if let Some(l2_id) = l2 {
+                std::fs::write(dir.join("cache/index2/id"), format!("{l2_id}\n")).unwrap();
+            }
+        }
+
+        let mut topo = CpuTopology::new(root);
+        let infos = topo.read();
+        let l2_map: std::collections::BTreeMap<u32, Option<u32>> =
+            infos.iter().map(|c| (c.id, c.l2_id)).collect();
+        assert_eq!(l2_map[&0], Some(0));
+        assert_eq!(l2_map[&1], Some(1));
+        assert_eq!(l2_map[&8], Some(2));
+        assert_eq!(l2_map[&9], Some(2));
+        assert_eq!(l2_map[&10], Some(2));
+        assert_eq!(l2_map[&11], Some(8));
+
+        let serialized = serde_json::to_value(&infos).unwrap();
+        assert_eq!(serialized[2]["l2Id"], serde_json::json!(2));
+
+        std::fs::write(root.join("cpu9/online"), "0\n").unwrap();
+        let infos_after = topo.read();
+        let cpu9 = infos_after.iter().find(|c| c.id == 9).unwrap();
+        assert!(!cpu9.online);
+        assert_eq!(cpu9.l2_id, Some(2));
     }
 }

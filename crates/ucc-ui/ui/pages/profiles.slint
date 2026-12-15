@@ -663,7 +663,7 @@ export component ProfilesPage inherits VerticalLayout {
                         if idx < root.p-cores.length: ActionButton {
                             width: 100%;
                             height: 100%;
-                            text: (root.p-cores[idx].enabled ? "✓ " : "○ ") + "P" + root.p-cores[idx].id + "   ·   L2 #" + root.p-cores[idx].l2;
+                            text: (root.p-cores[idx].enabled ? "✓ " : "○ ") + "P" + root.p-cores[idx].id + (root.p-cores[idx].l2 >= 0 ? "   ·   L2 #" + root.p-cores[idx].l2 : "");
                             chosen: root.p-cores[idx].enabled;
                             disabled: root.p-cores[idx].locked || !root.online;
                             clicked => { root.action("core:" + root.p-cores[idx].id); }

@@ -172,14 +172,45 @@ impl LiveUccdBackend {
                     }
                     probed
                 };
-                json!({
+                let l2_id = if online {
+                    (0..=6).find_map(|index| {
+                        let cache_dir = dir.join(format!("cache/index{index}"));
+                        let level = self.sysfs.read(&cache_dir.join("level")).ok()?;
+                        if level.trim() != "2" {
+                            return None;
+                        }
+                        if let Some(parsed) = self
+                            .sysfs
+                            .read(&cache_dir.join("id"))
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                        {
+                            return Some(parsed);
+                        }
+                        self.sysfs
+                            .read(&cache_dir.join("shared_cpu_list"))
+                            .ok()
+                            .and_then(|s| {
+                                ucc_hardware::cpu::parse_cpu_range_list(&s)
+                                    .into_iter()
+                                    .next()
+                            })
+                    })
+                } else {
+                    None
+                };
+                let mut row = json!({
                     "id": id,
                     "online": online,
                     "hotpluggable": hotpluggable,
                     "type": core_type,
                     "physicalCore": physical_core,
                     "siblings": siblings,
-                })
+                });
+                if let Some(l2) = l2_id {
+                    row["l2Id"] = json!(l2);
+                }
+                row
             })
             .collect();
         serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string())

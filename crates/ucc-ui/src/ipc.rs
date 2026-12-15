@@ -472,12 +472,100 @@ pub fn compute_cpu_load_json(
     (snap, val)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn first_cpu_in_list(spec: &str) -> Option<u64> {
+    spec.split(',')
+        .filter_map(|part| part.trim().split('-').next()?.trim().parse::<u64>().ok())
+        .min()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_cpu_l2_ids(cpu_root: &std::path::Path) -> BTreeMap<u32, u64> {
+    let mut map = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(cpu_root) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(cpu_id) = name.strip_prefix("cpu").and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let cache_base = entry.path().join("cache");
+        for index in 0..=6 {
+            let dir = cache_base.join(format!("index{index}"));
+            let Ok(level) = std::fs::read_to_string(dir.join("level")) else {
+                continue;
+            };
+            if level.trim() != "2" {
+                continue;
+            }
+            let l2_id = std::fs::read_to_string(dir.join("id"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or_else(|| {
+                    std::fs::read_to_string(dir.join("shared_cpu_list"))
+                        .ok()
+                        .and_then(|s| first_cpu_in_list(&s))
+                });
+            if let Some(id) = l2_id {
+                map.insert(cpu_id, id);
+                break;
+            }
+        }
+    }
+    map
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn enrich_topology_l2_json(
+    raw: &str,
+    cache: &mut BTreeMap<u32, u64>,
+    cpu_root: &std::path::Path,
+) -> Option<String> {
+    let mut rows = serde_json::from_str::<Vec<Value>>(raw).ok()?;
+    let missing_any = rows
+        .iter()
+        .any(|r| r.is_object() && r.get("l2Id").is_none() && r.get("l2CacheId").is_none());
+    if !missing_any {
+        return None;
+    }
+    if cache.is_empty() {
+        *cache = read_cpu_l2_ids(cpu_root);
+    }
+    if cache.is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    for row in &mut rows {
+        let Some(obj) = row.as_object_mut() else {
+            continue;
+        };
+        if obj.contains_key("l2Id") || obj.contains_key("l2CacheId") {
+            continue;
+        }
+        if let Some(l2) = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(|id| cache.get(&id).copied())
+        {
+            obj.insert("l2Id".into(), json!(l2));
+            changed = true;
+        }
+    }
+    changed.then(|| Value::Array(rows).to_string())
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 pub struct Live {
     bus: Option<zbus::blocking::Connection>,
     alt: bool,
     cpu_prev: Option<CpuStatSnapshot>,
+    l2_cache: BTreeMap<u32, u64>,
 }
 #[cfg(target_os = "linux")]
 impl Live {
@@ -626,6 +714,17 @@ impl Client for Live {
             v = self.query(q);
             if v.is_err() {
                 self.bus = None;
+            }
+        }
+        if matches!(q, Call::Read("GetCpuTopologyJSON")) {
+            if let Ok(Value::String(ref raw)) = v {
+                if let Some(enriched) = enrich_topology_l2_json(
+                    raw,
+                    &mut self.l2_cache,
+                    std::path::Path::new("/sys/devices/system/cpu"),
+                ) {
+                    v = Ok(Value::String(enriched));
+                }
             }
         }
         v
