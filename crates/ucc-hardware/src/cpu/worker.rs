@@ -5,11 +5,23 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tracing::{debug, info, warn};
-use ucc_core::UccProfile;
+use ucc_core::{ProfileCpu, UccProfile};
 
 pub const MAX_REAPPLY_ATTEMPTS: u32 = 3;
 
 const CORE_FREQ_CACHE_REFRESH_TICKS: u32 = 20;
+
+#[inline]
+fn effective_freq_targets(cpu: &ProfileCpu) -> (Option<i64>, Option<i64>) {
+    (
+        cpu.min_freq_khz
+            .map(i64::from)
+            .or_else(|| cpu.min_freq_sentinel.map(i64::from)),
+        cpu.max_freq_khz
+            .map(i64::from)
+            .or_else(|| cpu.max_freq_sentinel.map(i64::from)),
+    )
+}
 
 #[derive(Debug, Default, Clone)]
 struct CoreFreqCacheState {
@@ -189,10 +201,12 @@ impl CpuWorker {
             }
         };
 
+        let (req_min_freq, req_max_freq) = effective_freq_targets(cpu);
+
         // 3. Reset frequency bounds on selected cores to avoid clamp conflicts
         let mut freq_snapshots =
             std::collections::HashMap::with_capacity(self.cpu_ctrl.cores.len());
-        if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
+        if req_min_freq.is_some() || req_max_freq.is_some() {
             let _ = self.cpu_ctrl.set_governor_scaling_min_frequency_cached(
                 None,
                 cpu.no_turbo,
@@ -311,37 +325,51 @@ impl CpuWorker {
         }
 
         // 6. Write requested scaling frequencies
-        if let Err(e) = self.cpu_ctrl.set_governor_scaling_min_frequency_cached(
-            cpu.min_freq_khz.map(|f| f as i64),
-            cpu.no_turbo,
-            &mut freq_snapshots,
-        ) {
-            rollback_pstate(&self.cpu_ctrl);
-            rollback_freqs(&self.cpu_ctrl);
+        let rollback_on_freq_err = |ctrl: &CpuController| {
+            rollback_pstate(ctrl);
+            rollback_freqs(ctrl);
             if let Some(ref g) = prev_gov {
-                let _ = self.cpu_ctrl.set_governor(Some(g));
+                let _ = ctrl.set_governor(Some(g));
             }
             if let Some(ref epp) = prev_epp {
-                let _ = self.cpu_ctrl.set_energy_performance_preference(Some(epp));
+                let _ = ctrl.set_energy_performance_preference(Some(epp));
             }
-            rollback_online_cores(&self.cpu_ctrl);
-            return Err(format!("Failed to set scaling min frequency: {e}"));
-        }
-        if let Err(e) = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
-            cpu.max_freq_khz.map(|f| f as i64),
-            cpu.no_turbo,
-            &mut freq_snapshots,
-        ) {
-            rollback_pstate(&self.cpu_ctrl);
-            rollback_freqs(&self.cpu_ctrl);
-            if let Some(ref g) = prev_gov {
-                let _ = self.cpu_ctrl.set_governor(Some(g));
+            rollback_online_cores(ctrl);
+        };
+        if req_min_freq == Some(-2) && req_max_freq.is_some() {
+            if let Err(e) = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
+                req_max_freq,
+                cpu.no_turbo,
+                &mut freq_snapshots,
+            ) {
+                rollback_on_freq_err(&self.cpu_ctrl);
+                return Err(format!("Failed to set scaling max frequency: {e}"));
             }
-            if let Some(ref epp) = prev_epp {
-                let _ = self.cpu_ctrl.set_energy_performance_preference(Some(epp));
+            if let Err(e) = self.cpu_ctrl.set_governor_scaling_min_frequency_cached(
+                req_min_freq,
+                cpu.no_turbo,
+                &mut freq_snapshots,
+            ) {
+                rollback_on_freq_err(&self.cpu_ctrl);
+                return Err(format!("Failed to set scaling min frequency: {e}"));
             }
-            rollback_online_cores(&self.cpu_ctrl);
-            return Err(format!("Failed to set scaling max frequency: {e}"));
+        } else {
+            if let Err(e) = self.cpu_ctrl.set_governor_scaling_min_frequency_cached(
+                req_min_freq,
+                cpu.no_turbo,
+                &mut freq_snapshots,
+            ) {
+                rollback_on_freq_err(&self.cpu_ctrl);
+                return Err(format!("Failed to set scaling min frequency: {e}"));
+            }
+            if let Err(e) = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
+                req_max_freq,
+                cpu.no_turbo,
+                &mut freq_snapshots,
+            ) {
+                rollback_on_freq_err(&self.cpu_ctrl);
+                return Err(format!("Failed to set scaling max frequency: {e}"));
+            }
         }
 
         // 7. Ensure turbo settings remain applied after frequency bounds writes
@@ -430,10 +458,9 @@ impl CpuWorker {
 
     fn validate_cpu_freq_inner(&self, profile: &UccProfile) -> bool {
         let cpu = &profile.cpu;
+        let (req_min_freq, req_max_freq) = effective_freq_targets(cpu);
 
-        if self.cpu_ctrl.cores.is_empty()
-            && (cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some())
-        {
+        if self.cpu_ctrl.cores.is_empty() && (req_min_freq.is_some() || req_max_freq.is_some()) {
             return false;
         }
 
@@ -480,7 +507,7 @@ impl CpuWorker {
         let mut acpi_fallback: Option<bool> = None;
         let check_no_turbo_base_cap = cur_no_turbo.is_none() && cpu.no_turbo;
         let check_freqs =
-            cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() || check_no_turbo_base_cap;
+            req_min_freq.is_some() || req_max_freq.is_some() || check_no_turbo_base_cap;
         let mut freq_cache = check_freqs.then(|| {
             self.core_freq_cache
                 .0
@@ -567,10 +594,10 @@ impl CpuWorker {
                     .entry((core.core_index, no_turbo))
                     .or_insert_with(|| CoreFreqSnapshot::read(core, no_turbo));
 
-                if let Some(req_min) = cpu.min_freq_khz {
+                if let Some(req_min) = req_min_freq {
                     let expected_min = self.cpu_ctrl.compute_effective_min_freq_cached(
                         snapshot,
-                        Some(req_min as i64),
+                        Some(req_min),
                         scaling_min,
                         scaling_max,
                     );
@@ -586,7 +613,7 @@ impl CpuWorker {
                     }
                 }
 
-                let check_max = cpu.max_freq_khz.is_some()
+                let check_max = req_max_freq.is_some()
                     || (check_no_turbo_base_cap
                         && snapshot.effective_hw_max.is_some()
                         && snapshot.cpuinfo_max.is_some()
@@ -611,7 +638,7 @@ impl CpuWorker {
                     };
                     let expected_max = self.cpu_ctrl.compute_effective_max_freq_cached(
                         snapshot,
-                        cpu.max_freq_khz.map(|f| f as i64),
+                        req_max_freq,
                         acpi_fb,
                         scaling_min,
                         scaling_max,
@@ -636,7 +663,7 @@ impl CpuWorker {
             {
                 let expected_boost = if cpu.no_turbo {
                     false
-                } else if let Some(req) = cpu.max_freq_khz {
+                } else if let Some(req) = req_max_freq {
                     let driver = cached_driver.or_else(|| first_core.read_scaling_driver());
                     if driver.as_deref() == Some("acpi-cpufreq") {
                         let max_avail = if let Some(ref mut cache) = freq_cache {
@@ -657,7 +684,7 @@ impl CpuWorker {
                                 .and_then(|v| v.iter().copied().max())
                                 .unwrap_or(max_freq)
                         };
-                        (req as i64) > max_avail as i64
+                        req > max_avail as i64
                     } else {
                         true
                     }
@@ -829,5 +856,154 @@ mod tests {
             "2500000"
         );
         assert!(worker.validate_cpu_freq(&profile));
+    }
+
+    fn setup_single_core_sysfs(
+        driver: &str,
+        with_boost: bool,
+        avail_freqs: Option<&str>,
+    ) -> TempDir {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path();
+
+        fs::write(root.join("present"), "0").unwrap();
+        fs::write(root.join("possible"), "0").unwrap();
+        fs::write(root.join("online"), "0").unwrap();
+
+        if with_boost {
+            let global_cpufreq = root.join("cpufreq");
+            fs::create_dir_all(&global_cpufreq).unwrap();
+            fs::write(global_cpufreq.join("boost"), "1").unwrap();
+        }
+
+        let cpu0 = root.join("cpu0");
+        let topo0 = cpu0.join("topology");
+        let cpufreq0 = cpu0.join("cpufreq");
+        fs::create_dir_all(&topo0).unwrap();
+        fs::create_dir_all(&cpufreq0).unwrap();
+        fs::write(topo0.join("core_id"), "0").unwrap();
+        fs::write(topo0.join("thread_siblings_list"), "0").unwrap();
+        fs::write(cpufreq0.join("scaling_driver"), driver).unwrap();
+        fs::write(cpufreq0.join("cpuinfo_min_freq"), "800000").unwrap();
+        fs::write(cpufreq0.join("cpuinfo_max_freq"), "4500000").unwrap();
+        fs::write(cpufreq0.join("scaling_min_freq"), "800000").unwrap();
+        fs::write(cpufreq0.join("scaling_max_freq"), "4500000").unwrap();
+        fs::write(cpufreq0.join("scaling_governor"), "powersave").unwrap();
+        fs::write(
+            cpufreq0.join("scaling_available_governors"),
+            "powersave performance",
+        )
+        .unwrap();
+        if let Some(freqs) = avail_freqs {
+            fs::write(cpufreq0.join("scaling_available_frequencies"), freqs).unwrap();
+        }
+        temp
+    }
+
+    #[test]
+    fn rc049_max_freq_sentinel_reduced_applied_and_validated() {
+        let temp = setup_single_core_sysfs(
+            "amd-pstate-epp",
+            false,
+            Some("800000 1800000 2800000 3800000 4500000"),
+        );
+        let cpufreq0 = temp.path().join("cpu0/cpufreq");
+        let mut worker = CpuWorker::new(temp.path());
+
+        let mut profile = UccProfile::new("sentinel-max", "Sentinel Max");
+        profile.cpu.governor = "powersave".to_string();
+        profile.cpu.max_freq_sentinel = Some(-1);
+
+        worker
+            .apply_cpu_profile(&profile)
+            .expect("apply_cpu_profile with max_freq_sentinel=-1 should succeed");
+        assert_eq!(
+            fs::read_to_string(cpufreq0.join("scaling_max_freq"))
+                .unwrap()
+                .trim(),
+            "2800000"
+        );
+        assert!(worker.validate_cpu_freq(&profile));
+
+        // Simulate external drift back to full hardware max
+        fs::write(cpufreq0.join("scaling_max_freq"), "4500000").unwrap();
+        assert!(
+            !worker.validate_cpu_freq(&profile),
+            "drift away from max_freq_sentinel=-1 target must be detected"
+        );
+    }
+
+    #[test]
+    fn rc049_max_freq_sentinel_acpi_disables_boost_and_detects_drift() {
+        let temp = setup_single_core_sysfs("acpi-cpufreq", true, Some("800000 2000000 3200000"));
+        let boost_path = temp.path().join("cpufreq/boost");
+        let mut worker = CpuWorker::new(temp.path());
+
+        let mut profile = UccProfile::new("sentinel-acpi", "Sentinel ACPI");
+        profile.cpu.governor = "powersave".to_string();
+        profile.cpu.max_freq_sentinel = Some(-1);
+
+        worker
+            .apply_cpu_profile(&profile)
+            .expect("apply_cpu_profile with acpi-cpufreq max_freq_sentinel=-1 should succeed");
+        assert_eq!(worker.cpu_ctrl.read_boost(), Some(false));
+        assert!(worker.validate_cpu_freq(&profile));
+
+        // Simulate external drift re-enabling cpufreq/boost
+        fs::write(&boost_path, "1").unwrap();
+        assert!(
+            !worker.validate_cpu_freq(&profile),
+            "boost drift under acpi-cpufreq max_freq_sentinel=-1 must be detected"
+        );
+    }
+
+    #[test]
+    fn rc049_min_freq_sentinel_max_as_min_applied_and_validated() {
+        let temp = setup_single_core_sysfs("amd-pstate-epp", false, None);
+        let cpufreq0 = temp.path().join("cpu0/cpufreq");
+        let mut worker = CpuWorker::new(temp.path());
+
+        // Case 1: min_freq_sentinel = -2 alone pins scaling_min_freq to hardware max
+        let mut profile_full = UccProfile::new("sentinel-min-full", "Sentinel Min Full");
+        profile_full.cpu.governor = "powersave".to_string();
+        profile_full.cpu.min_freq_sentinel = Some(-2);
+
+        worker
+            .apply_cpu_profile(&profile_full)
+            .expect("apply_cpu_profile with min_freq_sentinel=-2 should succeed");
+        assert_eq!(
+            fs::read_to_string(cpufreq0.join("scaling_min_freq"))
+                .unwrap()
+                .trim(),
+            "4500000"
+        );
+        assert!(worker.validate_cpu_freq(&profile_full));
+
+        // External drift back to hardware min must be detected
+        fs::write(cpufreq0.join("scaling_min_freq"), "800000").unwrap();
+        assert!(!worker.validate_cpu_freq(&profile_full));
+
+        // Case 2: min_freq_sentinel = -2 paired with max_freq_khz pins both to max_freq_khz
+        let mut profile_paired = UccProfile::new("sentinel-min-paired", "Sentinel Min Paired");
+        profile_paired.cpu.governor = "powersave".to_string();
+        profile_paired.cpu.min_freq_sentinel = Some(-2);
+        profile_paired.cpu.max_freq_khz = Some(3_000_000);
+
+        worker
+            .apply_cpu_profile(&profile_paired)
+            .expect("apply_cpu_profile with min_freq_sentinel=-2 + max_freq_khz should succeed");
+        assert_eq!(
+            fs::read_to_string(cpufreq0.join("scaling_min_freq"))
+                .unwrap()
+                .trim(),
+            "3000000"
+        );
+        assert_eq!(
+            fs::read_to_string(cpufreq0.join("scaling_max_freq"))
+                .unwrap()
+                .trim(),
+            "3000000"
+        );
+        assert!(worker.validate_cpu_freq(&profile_paired));
     }
 }
