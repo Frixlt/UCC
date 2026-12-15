@@ -18,10 +18,6 @@
 
 namespace ucc {
 namespace {
-const QStringList &modeKeys() {
-  static const QStringList keys = {QStringLiteral("ac"), QStringLiteral("type_c"), QStringLiteral("bat")};
-  return keys;
-}
 const QStringList &modeLabels() {
   static const QStringList labels = {QStringLiteral("AC"), QStringLiteral("Type-C"), QStringLiteral("Battery")};
   return labels;

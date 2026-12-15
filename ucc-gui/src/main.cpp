@@ -171,7 +171,10 @@ int main( int argc, char *argv[] )
   ucc::MainWindow window;
   if (startMinimized) {
     auto *bus = QDBusConnection::sessionBus().interface();
-    if (bus && bus->isServiceRegistered("com.uniwill.UccDesktopTray").value()) {
+    const QString trayService = ucc::readOnlyPreview
+        ? QStringLiteral("com.uniwill.UccDesktopTrayPreview")
+        : QStringLiteral("com.uniwill.UccDesktopTray");
+    if (bus && bus->isServiceRegistered(trayService).value()) {
       window.show();
       app.processEvents();
       window.hide();

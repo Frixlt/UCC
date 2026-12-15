@@ -16,10 +16,6 @@
 #include <QWheelEvent>
 namespace ucc {
 namespace {
-const QStringList &modeKeys() {
-  static const QStringList keys = {QStringLiteral("ac"), QStringLiteral("type_c"), QStringLiteral("bat")};
-  return keys;
-}
 const QStringList &animationNames() {
   static const QStringList names = {
     QStringLiteral("Pulse (stays on)"), QStringLiteral("Pulse (stays off)"),

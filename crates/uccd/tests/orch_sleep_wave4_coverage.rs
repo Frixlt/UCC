@@ -1536,8 +1536,8 @@ fi
 exec dbus-run-session -- "$DRIVER_SCRIPT"
 "#;
 
-    let out = Command::new("unshare")
-        .args(["-r", "-m", "sh", "-c", wrapper])
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-r", "-m", "sh", "-c", wrapper])
         .env_remove("UCC_READ_ONLY_PREVIEW")
         .env("FAKE_SYSTEMCTL", &fake_systemctl)
         .env("FAKE_RUN_DIR", &run_dir)
@@ -1551,8 +1551,8 @@ exec dbus-run-session -- "$DRIVER_SCRIPT"
         .env("UCC_SLEEP_BIN", sleep_bin)
         .env("UCCD_BIN", uccd_bin)
         .env("DRIVER_SCRIPT", &driver)
-        .env("UCC_PLATFORM_BACKEND", "unsupported")
-        .output()
+        .env("UCC_PLATFORM_BACKEND", "unsupported");
+    let out = common::run_output_with_timeout(cmd, Duration::from_secs(30))
         .expect("run ucc-sleep isolated namespace matrix");
 
     assert!(

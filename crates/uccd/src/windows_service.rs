@@ -838,18 +838,6 @@ impl Drop for BackendShutdownGuard<'_> {
     }
 }
 
-/// Activates hardware on `backend`, serves `server` until its shutdown flag is set or its
-/// transport drains, and guarantees `backend.shutdown()` on exit (normal, error, or panic).
-///
-/// Per-client disconnect cleanup (`UccdBackend::on_client_disconnected`) is enforced by
-/// [`NamedPipeServer::run_until_shutdown`] on EOF, error, timeout, or shutdown.
-pub fn run_named_pipe_server_lifecycle<T: NamedPipeTransport>(
-    server: &NamedPipeServer<T>,
-    backend: &LiveUccdBackend,
-) -> Result<ServerStats, NamedPipeError> {
-    run_named_pipe_server_lifecycle_with_readiness(server, backend, || {})
-}
-
 /// Runs one periodic telemetry poll on Windows (matching the Unix `uccd-worker-tel`
 /// loop in `orchestrator.rs`), updating `latest_telemetry`, monitor `history`, lazy
 /// NVML attach / cTGP reapply, and facade thermal samples (`R15-R2-01`).

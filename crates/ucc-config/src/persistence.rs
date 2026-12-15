@@ -101,9 +101,9 @@ impl Drop for TempFileGuard {
 }
 
 #[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 #[cfg(any(windows, test))]
 fn classify_windows_dir_sync_error(parent: &Path, err: std::io::Error) -> std::io::Result<()> {
@@ -252,7 +252,7 @@ pub(crate) mod windows_io {
 }
 
 /// Returns `true` if `meta` describes a symlink or (on Windows) a reparse point.
-pub(crate) fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
+pub fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;

@@ -36,7 +36,7 @@ pub(super) fn default_aquaris_config_path() -> std::path::PathBuf {
         std::path::PathBuf::from(AQUARIS_CONFIG_PATH)
     }
 }
-pub(super) const MAX_CUSTOM_FAN_PROFILES: usize = 64;
+use super::MAX_CUSTOM_PROFILES as MAX_CUSTOM_FAN_PROFILES;
 const WC_CONNECT_DEBOUNCE: Duration = Duration::from_secs(3);
 const WC_DISCONNECT_DEBOUNCE: Duration = Duration::from_secs(10);
 const BLE_DISCOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -590,16 +590,13 @@ pub fn load_saved_cooler_config(path: &Path) -> Option<SavedCoolerConfig> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        opts.custom_flags(ucc_config::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        if ucc_config::is_reparse_point_or_symlink(&meta) {
             return None;
         }
     }

@@ -16,9 +16,6 @@ use std::path::{Path, PathBuf};
 /// Standard system-wide settings path.
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/ucc/settings";
 
-/// Alternate system-wide settings path (with .json extension).
-pub const SYSTEM_CONFIG_JSON_PATH: &str = "/etc/ucc/settings.json";
-
 /// Relative path under user config directory.
 pub const USER_CONFIG_REL_PATH: &str = "ucc/settings";
 

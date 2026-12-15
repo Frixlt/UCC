@@ -23,23 +23,16 @@ use zbus::Connection;
 const TRAY_DBUS_SERVICE: &str = "com.uniwill.UccDesktopTray";
 const TRAY_PREVIEW_DBUS_SERVICE: &str = "com.uniwill.UccDesktopTrayPreview";
 const ACTION_CHANNEL_CAPACITY: usize = 32;
-const MAX_CONCURRENT_READ_RPCS: usize = 6;
-const MIN_RPC_TIMEOUT_MS: u64 = 50;
-const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
-const DEFAULT_READ_RPC_TIMEOUT: Duration = Duration::from_secs(12);
-const DEFAULT_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+use ucc_dbus::{
+    install_shutdown_watch as shared_install_shutdown_watch, parse_clamped_timeout_ms,
+    DEFAULT_READ_RPC_TIMEOUT, DEFAULT_WRITE_RPC_TIMEOUT, MAX_CONCURRENT_READ_RPCS,
+};
+#[cfg(test)]
+use ucc_dbus::{MAX_RPC_TIMEOUT_MS, MIN_RPC_TIMEOUT_MS};
+
 const CONNECTED_REFRESH_PERIOD: Duration = Duration::from_secs(60);
 const DISCONNECTED_REFRESH_PERIOD: Duration = Duration::from_secs(5);
 const MAX_FAN_CURVES_JSON: &str = r#"{"cpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"gpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"waterCoolerFan":[{"temp":20,"speed":100},{"temp":100,"speed":100}]}"#;
-
-fn parse_clamped_timeout_ms(raw: Option<&str>, default: Duration) -> Duration {
-    if let Some(raw) = raw {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS));
-        }
-    }
-    default
-}
 
 fn rpc_timeout_duration() -> Duration {
     static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
@@ -76,67 +69,7 @@ fn install_shutdown_watch() -> (
     watch::Receiver<bool>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (tx, rx) = watch::channel(false);
-    let signal_tx = tx.clone();
-    let mut sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-    {
-        Ok(s) => Some(s),
-        Err(err) => {
-            warn!("Failed to install SIGINT handler: {err}");
-            None
-        }
-    };
-    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    {
-        Ok(s) => Some(s),
-        Err(err) => {
-            warn!("Failed to install SIGTERM handler: {err}");
-            None
-        }
-    };
-    let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            warn!("Failed to install SIGHUP handler: {err}");
-            None
-        }
-    };
-    let handle = tokio::spawn(async move {
-        let sigint_fut = async {
-            match sigint.as_mut() {
-                Some(s) => {
-                    s.recv().await;
-                    info!("Received SIGINT, closing tray");
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let sigterm_fut = async {
-            match sigterm.as_mut() {
-                Some(s) => {
-                    s.recv().await;
-                    info!("Received SIGTERM, closing tray");
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let sighup_fut = async {
-            match sighup.as_mut() {
-                Some(s) => {
-                    s.recv().await;
-                    info!("Received SIGHUP, closing tray");
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::select! {
-            _ = sigint_fut => {}
-            _ = sigterm_fut => {}
-            _ = sighup_fut => {}
-        }
-        signal_tx.send_replace(true);
-    });
-    (tx, rx, handle)
+    shared_install_shutdown_watch("ucc-desktop")
 }
 
 enum RpcError {

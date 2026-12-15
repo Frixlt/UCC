@@ -31,10 +31,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const DEFAULT_SLEEP_STATE_PATH: &str = "/run/ucc/sleep-state.json";
 const MAX_SLEEP_SNAPSHOT_BYTES: u64 = 4096;
 
+#[cfg(not(unix))]
+use ucc_config::is_reparse_point_or_symlink;
 #[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+use ucc_config::FILE_FLAG_OPEN_REPARSE_POINT;
 
 /// Returns the platform-appropriate default sleep snapshot path.
 ///
@@ -42,20 +42,6 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 /// and `%ProgramData%\ucc-rusted\run\sleep-state.json` on Windows.
 pub fn default_sleep_state_path() -> PathBuf {
     ucc_config::default_runtime_dir().join("sleep-state.json")
-}
-
-#[cfg(not(unix))]
-fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
 }
 
 /// Walks existing ancestor components of `dir` on Windows and rejects any

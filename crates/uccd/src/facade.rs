@@ -769,13 +769,6 @@ impl UccdFacade {
         }
     }
 
-    /// Returns the current D-Bus `NameOwnerChanged` watcher state (`UCC-27`, `R4-P3`).
-    #[must_use]
-    pub fn dbus_watcher_state(&self) -> DbusWatcherState {
-        let packed = self.atomics.dbus_watcher_state_epoch.load(Ordering::SeqCst);
-        DbusWatcherState::from_u8((packed & 0b11) as u8)
-    }
-
     /// Returns the current D-Bus watcher state paired with its monotonic transition epoch (`R7`, `R4-P3`).
     #[must_use]
     pub fn dbus_watcher_state_and_epoch(&self) -> (DbusWatcherState, u64) {

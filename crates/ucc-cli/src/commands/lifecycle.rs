@@ -285,11 +285,6 @@ const fn unix_read_nofollow_flags() -> i32 {
     libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY
 }
 
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
 fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let file = {
@@ -304,7 +299,8 @@ fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Resul
         {
             use std::os::windows::fs::OpenOptionsExt;
             let mut opts = std::fs::OpenOptions::new();
-            opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            opts.read(true)
+                .custom_flags(ucc_config::FILE_FLAG_OPEN_REPARSE_POINT);
             opts.open(path)?
         }
         #[cfg(not(any(unix, windows)))]
@@ -315,10 +311,7 @@ fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Resul
     let meta = file.metadata()?;
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || meta.file_type().is_symlink()
-        {
+        if ucc_config::is_reparse_point_or_symlink(&meta) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(

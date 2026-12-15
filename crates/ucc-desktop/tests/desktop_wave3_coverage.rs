@@ -342,13 +342,27 @@ fn tray_startup_times_out_connecting_to_stalled_session_bus() {
     });
 
     let bus_addr = format!("unix:path={}", sock_path.display());
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
         .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
         .env("UCCD_DBUS_SESSION", "1")
         .env("UCC_DBUS_TIMEOUT_MS", "200")
         .env("UCC_DBUS_WRITE_TIMEOUT_MS", "200")
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("spawn ucc-desktop-tray");
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while child.try_wait().expect("poll ucc-desktop-tray").is_none() {
+        if std::time::Instant::now() >= wait_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("ucc-desktop-tray timed out on stalled session bus");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child
+        .wait_with_output()
+        .expect("collect ucc-desktop-tray output");
 
     stop.store(true, Ordering::SeqCst);
     let _ = accept_thread.join();

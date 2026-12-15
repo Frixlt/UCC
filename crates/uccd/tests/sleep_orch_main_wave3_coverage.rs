@@ -412,18 +412,16 @@ fn ucc_sleep_cli_preview_and_non_root_arg_validation() {
 #[cfg(target_os = "linux")]
 #[test]
 fn ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot() {
-    let unshare_ok = Command::new("unshare")
-        .args([
-            "-r",
-            "-m",
-            "sh",
-            "-c",
-            "mount -t tmpfs tmpfs /run && ([ ! -d /sys/devices ] || mount -t tmpfs tmpfs /sys/devices)",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let mut unshare_probe = Command::new("unshare");
+    unshare_probe.args([
+        "-r",
+        "-m",
+        "sh",
+        "-c",
+        "mount -t tmpfs tmpfs /run && ([ ! -d /sys/devices ] || mount -t tmpfs tmpfs /sys/devices)",
+    ]);
+    let unshare_ok = common::run_output_with_timeout(unshare_probe, Duration::from_secs(10))
+        .is_ok_and(|o| o.status.success());
     if !unshare_ok {
         assert!(
             !common::require_userns_tests(),
@@ -444,13 +442,13 @@ fn ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot() {
         &["bogus"][..],
         &["prepare", "extra"][..],
     ] {
-        let out = Command::new("unshare")
-            .arg("-r")
+        let mut cmd = Command::new("unshare");
+        cmd.arg("-r")
             .arg(bin)
             .args(args)
             .env("UCC_PLATFORM_BACKEND", "unsupported")
-            .env_remove("UCC_READ_ONLY_PREVIEW")
-            .output()
+            .env_remove("UCC_READ_ONLY_PREVIEW");
+        let out = common::run_output_with_timeout(cmd, Duration::from_secs(15))
             .expect("spawn ucc-sleep under unshare -r");
         assert!(!out.status.success(), "expected failure for {args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -471,12 +469,12 @@ if [ -d /sys/devices ]; then
 fi
 exec "$UCC_SLEEP_BIN" resume
 "#;
-    let out = Command::new("unshare")
-        .args(["-r", "-m", "sh", "-c", resume_script])
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-r", "-m", "sh", "-c", resume_script])
         .env("UCC_SLEEP_BIN", bin)
         .env("UCC_PLATFORM_BACKEND", "unsupported")
-        .env_remove("UCC_READ_ONLY_PREVIEW")
-        .output()
+        .env_remove("UCC_READ_ONLY_PREVIEW");
+    let out = common::run_output_with_timeout(cmd, Duration::from_secs(15))
         .expect("spawn ucc-sleep resume under unshare -r -m");
     assert!(
         out.status.success(),
@@ -705,10 +703,10 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     let bin = env!("CARGO_BIN_EXE_uccd");
 
     for flag in ["-h", "--help"] {
-        let out = Command::new(bin)
-            .arg(flag)
-            .output()
-            .expect("run uccd --help");
+        let mut cmd = Command::new(bin);
+        cmd.arg(flag);
+        let out =
+            common::run_output_with_timeout(cmd, Duration::from_secs(15)).expect("run uccd --help");
         assert!(out.status.success());
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("Usage:"));
@@ -718,9 +716,9 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     }
 
     for flag in ["-v", "--version"] {
-        let out = Command::new(bin)
-            .arg(flag)
-            .output()
+        let mut cmd = Command::new(bin);
+        cmd.arg(flag);
+        let out = common::run_output_with_timeout(cmd, Duration::from_secs(15))
             .expect("run uccd --version");
         assert!(out.status.success());
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -728,9 +726,9 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
         assert!(stdout.contains(env!("CARGO_PKG_VERSION")));
     }
 
-    let out_bad = Command::new(bin)
-        .arg("--invalid-wave3-flag")
-        .output()
+    let mut cmd_bad = Command::new(bin);
+    cmd_bad.arg("--invalid-wave3-flag");
+    let out_bad = common::run_output_with_timeout(cmd_bad, Duration::from_secs(15))
         .expect("run uccd with invalid flag");
     assert!(!out_bad.status.success());
     let stderr_bad = String::from_utf8_lossy(&out_bad.stderr);
@@ -749,15 +747,15 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
         return;
     };
     let tmp_dbg = tempfile::tempdir().unwrap();
-    let out_dbg = cmd_dbg
+    cmd_dbg
         .args(["--debug", "--start"])
         .env("XDG_RUNTIME_DIR", tmp_dbg.path())
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
             "unix:path=/nonexistent/uccd_wave3_dbg.sock",
         )
-        .env_remove("UCC_ALLOW_SESSION_BUS")
-        .output()
+        .env_remove("UCC_ALLOW_SESSION_BUS");
+    let out_dbg = common::run_output_with_timeout(cmd_dbg, Duration::from_secs(15))
         .expect("run uccd --debug --start");
     assert!(!out_dbg.status.success());
     let stderr_dbg = String::from_utf8_lossy(&out_dbg.stderr);
@@ -771,15 +769,15 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     let tmp_lock = tempfile::tempdir().unwrap();
     let pid_file = tmp_lock.path().join("uccd.pid");
     let _held = PidLock::acquire(&pid_file).expect("acquire test PidLock");
-    let out_lock = cmd_lock
+    cmd_lock
         .arg("--start")
         .env("XDG_RUNTIME_DIR", tmp_lock.path())
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
             "unix:path=/nonexistent/uccd_wave3_lock.sock",
         )
-        .env_remove("UCC_ALLOW_SESSION_BUS")
-        .output()
+        .env_remove("UCC_ALLOW_SESSION_BUS");
+    let out_lock = common::run_output_with_timeout(cmd_lock, Duration::from_secs(15))
         .expect("run uccd while PID lock held");
     assert!(!out_lock.status.success());
     let combined_lock = format!(
@@ -812,10 +810,10 @@ fn host_run_has_uccd_pid_or_is_writable() -> (bool, bool) {
 fn unshare_ro_run_supported() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
-        Command::new("unshare")
-            .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
-            .status()
-            .is_ok_and(|s| s.success())
+        let mut cmd = Command::new("unshare");
+        cmd.args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"]);
+        common::run_output_with_timeout(cmd, Duration::from_secs(10))
+            .is_ok_and(|o| o.status.success())
     })
 }
 
@@ -895,11 +893,9 @@ fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
     let bin = env!("CARGO_BIN_EXE_uccd");
     let run_stop = |dir: &Path| -> Option<std::process::Output> {
         let mut cmd = uccd_cmd_isolated_run_no_dbus(bin)?;
+        cmd.arg("--stop").env("XDG_RUNTIME_DIR", dir);
         Some(
-            cmd.arg("--stop")
-                .env("XDG_RUNTIME_DIR", dir)
-                .output()
-                .expect("run uccd --stop"),
+            common::run_output_with_timeout(cmd, Duration::from_secs(15)).expect("run uccd --stop"),
         )
     };
     let tmp = tempfile::tempdir().unwrap();

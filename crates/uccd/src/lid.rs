@@ -66,10 +66,6 @@ impl LidSourceAction {
             _ => None,
         }
     }
-
-    pub fn requires_inhibitor(self) -> bool {
-        self != Self::Suspend
-    }
 }
 
 /// Multi-source lid switch policy parsed from `powerDevices["lid"]`.
@@ -162,10 +158,6 @@ impl LidController {
 
     pub fn config(&self) -> LidPolicyConfig {
         self.config
-    }
-
-    pub fn set_config(&mut self, config: LidPolicyConfig) {
-        self.config = config;
     }
 
     /// Updates tracked physical AC online state whenever the power source changes so

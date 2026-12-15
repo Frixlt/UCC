@@ -1355,7 +1355,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                 while let Ok(worker_id) = done_rx.try_recv() {
                     if let Some(handle) = workers.remove(&worker_id) {
                         if let Err(err) = handle.join() {
-                            tracing::error!(?err, "Named pipe worker thread panicked");
+                            tracing::error!(panic = %crate::format_panic_payload(err), "Named pipe worker thread panicked");
                         }
                     }
                 }
@@ -1524,7 +1524,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                 Ok(worker_id) => {
                     if let Some(handle) = active_workers.remove(&worker_id) {
                         if let Err(err) = handle.join() {
-                            tracing::error!(?err, "Named pipe worker thread panicked");
+                            tracing::error!(panic = %crate::format_panic_payload(err), "Named pipe worker thread panicked");
                         }
                     }
                 }
@@ -1533,7 +1533,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                     reap_completed(&done_rx, &mut active_workers);
                     for (_, handle) in active_workers.drain() {
                         if let Err(err) = handle.join() {
-                            tracing::error!(?err, "Named pipe worker thread panicked");
+                            tracing::error!(panic = %crate::format_panic_payload(err), "Named pipe worker thread panicked");
                         }
                     }
                     break;
@@ -3292,13 +3292,6 @@ mod win32 {
                 "CreateFileW failed for '{}' (Win32 error {last_err})",
                 pipe_path
             )))
-        }
-
-        /// Overrides the maximum response frame size accepted by this client (defaults to
-        /// [`MAX_IPC_RESPONSE_BYTES`]).
-        pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
-            self.max_response_bytes = max_bytes.max(1);
-            self
         }
 
         /// Sends one framed [`IpcRequest`] and reads the framed [`IpcResponse`] using

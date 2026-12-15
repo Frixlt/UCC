@@ -6,7 +6,7 @@ use super::{DbusSignalEvent, LiveUccdBackend};
 use crate::lid::{parse_lid_policy_from_json, LidSourcePolicy, WakeupPolicy};
 use serde_json::Value;
 
-pub(super) const MAX_CUSTOM_KEYBOARD_PROFILES: usize = 64;
+use super::MAX_CUSTOM_PROFILES as MAX_CUSTOM_KEYBOARD_PROFILES;
 
 pub(super) type KeyboardRollbackSnapshot = (
     ucc_lighting::KeyboardHardwareSnapshot,

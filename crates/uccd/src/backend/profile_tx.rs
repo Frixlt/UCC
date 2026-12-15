@@ -15,7 +15,7 @@ use ucc_core::{ProfileState, UccProfile};
 use ucc_hardware::PlatformError;
 use ucc_lighting::LightbarPowerMode;
 
-const MAX_CUSTOM_PROFILES: usize = 64;
+use super::MAX_CUSTOM_PROFILES;
 const MAX_PROFILE_JSON_BYTES: usize = 1024 * 1024;
 const RECONCILE_FAIL_BASE_BACKOFF_MS: u64 = 1_000;
 const RECONCILE_FAIL_MAX_BACKOFF_MS: u64 = 30_000;

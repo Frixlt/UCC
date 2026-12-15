@@ -15,6 +15,8 @@ mod profile_rollback;
 mod profile_tx;
 mod system_info;
 
+pub(super) const MAX_CUSTOM_PROFILES: usize = 64;
+
 pub use crate::facade::DbusWatcherState;
 pub use cooling::{build_default_custom_fan_catalog, run_water_cooler_ble_loop};
 pub use lighting_power::{
@@ -3032,14 +3034,6 @@ impl LiveUccdBackend {
         Some(HardwareOpGuard {
             pair: Arc::clone(&self.in_flight_ops_wait),
         })
-    }
-
-    pub fn wait_in_flight_hw_ops(&self) {
-        let (lock, cvar) = &*self.in_flight_ops_wait;
-        let mut count = self.lock_mutex(lock);
-        while *count > 0 {
-            count = cvar.wait(count).unwrap_or_else(|e| e.into_inner());
-        }
     }
 
     /// Waits for in-flight hardware operations until `deadline`, returning `true` if all

@@ -794,7 +794,7 @@ fn facade_m16_dispatch_channel_closed_and_worker_dropped_return_retryable_error(
     {
         let (tx, rx) = mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
-            let env: M16HardwareEnvelope = rx.recv().unwrap();
+            let env: M16HardwareEnvelope = rx.recv_timeout(Duration::from_secs(10)).unwrap();
             drop(env.reply);
         });
         let _guard = ScopedM16DispatchGuard::enter(tx);

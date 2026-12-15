@@ -60,6 +60,97 @@ pub const CHARGE_START_THRESHOLD_RANGE: std::ops::RangeInclusive<i32> =
 pub const CHARGE_END_THRESHOLD_RANGE: std::ops::RangeInclusive<i32> =
     (ucc_core::CHARGE_END_THRESHOLD_MIN as i32)..=(ucc_core::CHARGE_END_THRESHOLD_MAX as i32);
 
+pub const MIN_RPC_TIMEOUT_MS: u64 = 50;
+pub const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_READ_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+pub const DEFAULT_WRITE_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+pub const MAX_CONCURRENT_READ_RPCS: usize = 6;
+
+pub fn parse_clamped_timeout_ms(
+    raw: Option<&str>,
+    default: std::time::Duration,
+) -> std::time::Duration {
+    if let Some(raw) = raw {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return std::time::Duration::from_millis(
+                ms.clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS),
+            );
+        }
+    }
+    default
+}
+
+#[cfg(unix)]
+pub fn install_shutdown_watch(
+    component: &'static str,
+) -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::watch::Receiver<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let signal_tx = tx.clone();
+    let mut sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+    {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::warn!("Failed to install SIGINT handler: {err}");
+            None
+        }
+    };
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::warn!("Failed to install SIGTERM handler: {err}");
+            None
+        }
+    };
+    let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::warn!("Failed to install SIGHUP handler: {err}");
+            None
+        }
+    };
+    let handle = tokio::spawn(async move {
+        let sigint_fut = async {
+            match sigint.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    tracing::info!("Received SIGINT, shutting down {component}");
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let sigterm_fut = async {
+            match sigterm.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    tracing::info!("Received SIGTERM, shutting down {component}");
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let sighup_fut = async {
+            match sighup.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    tracing::info!("Received SIGHUP, shutting down {component}");
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = sigint_fut => {}
+            _ = sigterm_fut => {}
+            _ = sighup_fut => {}
+        }
+        signal_tx.send_replace(true);
+    });
+    (tx, rx, handle)
+}
+
 pub const DBUS_SERVICE: &str = "com.uniwill.uccd";
 pub const DBUS_SERVICE_ALT: &str = "de.uniwill.uccd";
 pub const DBUS_PATH: &str = "/com/uniwill/uccd";

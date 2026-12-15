@@ -22,7 +22,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH};
 use ucc_session_agent::{
     DriverAlertAction, DriverAlertState, LidDisplayHandler, NotificationMonitorParser,
@@ -965,16 +965,17 @@ impl SessionState {
     }
 }
 
-const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
+#[cfg(test)]
+use ucc_dbus::MAX_RPC_TIMEOUT_MS;
+use ucc_dbus::{
+    install_shutdown_watch as shared_install_shutdown_watch, parse_clamped_timeout_ms,
+    DEFAULT_READ_RPC_TIMEOUT, DEFAULT_WRITE_RPC_TIMEOUT,
+};
+
 const MAX_HEALTH_POLL_MS: u64 = 3_600_000;
 
 fn parse_rpc_timeout_duration(raw: Option<&str>) -> Duration {
-    if let Some(raw) = raw {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.clamp(50, MAX_RPC_TIMEOUT_MS));
-        }
-    }
-    Duration::from_secs(12)
+    parse_clamped_timeout_ms(raw, DEFAULT_READ_RPC_TIMEOUT)
 }
 
 fn rpc_timeout_duration() -> Duration {
@@ -985,12 +986,7 @@ fn rpc_timeout_duration() -> Duration {
 }
 
 fn parse_write_rpc_timeout_duration(raw: Option<&str>) -> Duration {
-    if let Some(raw) = raw {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.clamp(50, MAX_RPC_TIMEOUT_MS));
-        }
-    }
-    Duration::from_secs(45)
+    parse_clamped_timeout_ms(raw, DEFAULT_WRITE_RPC_TIMEOUT)
 }
 
 fn parse_health_poll_ms(raw: Option<&str>) -> u64 {
@@ -1008,67 +1004,7 @@ fn write_rpc_timeout_duration() -> Duration {
 }
 
 fn install_shutdown_watch() -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
-    let (tx, rx) = watch::channel(false);
-    // Register SIGINT/SIGTERM/SIGHUP handlers synchronously before spawning the background task
-    // and before acquiring the single-instance lock.
-    let mut sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-    {
-        Ok(s) => Some(s),
-        Err(err) => {
-            warn!("Failed to install SIGINT handler: {err}");
-            None
-        }
-    };
-    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    {
-        Ok(s) => Some(s),
-        Err(err) => {
-            warn!("Failed to install SIGTERM handler: {err}");
-            None
-        }
-    };
-    let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            warn!("Failed to install SIGHUP handler: {err}");
-            None
-        }
-    };
-    let task = tokio::spawn(async move {
-        let sigint_fut = async {
-            match sigint.as_mut() {
-                Some(s) => {
-                    s.recv().await;
-                    info!("Shutting down ucc-session-agent (SIGINT)");
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let sigterm_fut = async {
-            match sigterm.as_mut() {
-                Some(s) => {
-                    s.recv().await;
-                    info!("Shutting down ucc-session-agent (SIGTERM)");
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let sighup_fut = async {
-            match sighup.as_mut() {
-                Some(s) => {
-                    s.recv().await;
-                    info!("Shutting down ucc-session-agent (SIGHUP)");
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::select! {
-            _ = sigint_fut => {}
-            _ = sigterm_fut => {}
-            _ = sighup_fut => {}
-        }
-        tx.send_replace(true);
-    });
+    let (_tx, rx, task) = shared_install_shutdown_watch("ucc-session-agent");
     (rx, task)
 }
 
@@ -1402,7 +1338,9 @@ async fn main() {
                         parser.set_own_bus_name(c.unique_name().map(|n| n.as_str().to_string()));
                         session_conn = Some(c);
                     }
-                    Some(Err(_)) => {}
+                    Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to connect to session bus for notifications");
+                    }
                 }
             }
             let mut connected = false;
@@ -1426,17 +1364,26 @@ async fn main() {
                         let a_stream = match action_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to notification ActionInvoked signal");
+                                None
+                            }
                         };
                         let c_stream = match closed_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to notification NotificationClosed signal");
+                                None
+                            }
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to notification owner_changed signal");
+                                None
+                            }
                         };
                         if a_stream.is_some() && c_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -1456,13 +1403,16 @@ async fn main() {
                                     notif_connected_at = Some(Instant::now());
                                     connected = true;
                                 }
-                                Some(Err(_)) => {}
+                                Some(Err(err)) => {
+                                    debug!(error = ?err, "Failed to resolve notifications service owner");
+                                }
                             }
                         } else {
                             drop_conn = true;
                         }
                     }
                     Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to build Notifications D-Bus proxy");
                         if !err.is_access_denied() {
                             drop_conn = true;
                         }
@@ -1548,7 +1498,9 @@ async fn main() {
                                 );
                                 session_conn = Some(c);
                             }
-                            Some(Err(_)) => {}
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to connect to session bus for lid monitoring");
+                            }
                         }
                     }
                     lid_conn = session_conn.clone();
@@ -1558,7 +1510,9 @@ async fn main() {
                         Some(Ok(c)) => {
                             lid_conn = Some(c);
                         }
-                        Some(Err(_)) => {}
+                        Some(Err(err)) => {
+                            debug!(error = ?err, "Failed to connect to system bus for lid monitoring");
+                        }
                     }
                 }
             }
