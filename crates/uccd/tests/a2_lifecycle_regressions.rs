@@ -3931,7 +3931,7 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
         assert_eq!(
             deferred_report.outcome,
             ucc_contracts::TxOutcome::Committed,
-            "failed post-preflight applies must not advance latest_profile_gen above committed predecessor"
+            "failed post-preflight applies must not advance latest_profile_gen above committed predecessor: {deferred_report:?}"
         );
 
         // Exhaustion latch must short-circuit `set_active_profile` fail-closed without
@@ -4024,14 +4024,57 @@ fn w14_w15_suspend_fan_restore_durability_and_arbiter_regressions() {
         );
     }
 
-    // 2. W14-02 & W14-08/W15-08: Temporary fan profile override is restored on
-    //    `on_system_suspend()`, and suspended/cooler_suspending state blocks PreLock
-    //    charging setters fail-closed.
+    // 2. W14-02, W14-08/W15-08, W16-07/08/10/11: Temporary fan profile override is restored on
+    //    `on_system_suspend()`, and suspended / SysfsDevice-poisoned state fails closed for
+    //    charging & display getters and PreLock charging setters (verified against live baseline).
     {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let (b, _platform) = build_test_backend(tmp.path());
+        let sysfs = Arc::new(MockSysfs::new());
+        let cp_dir = tmp
+            .path()
+            .join("sys/devices/platform/tuxedo_keyboard/charging_profile");
+        sysfs.set_file(
+            cp_dir.join("charging_profiles_available"),
+            "high_capacity balanced stationary\n",
+        );
+        sysfs.set_file(cp_dir.join("charging_profile"), "high_capacity\n");
+        let prio_dir = tmp
+            .path()
+            .join("sys/devices/platform/tuxedo_keyboard/charging_priority");
+        sysfs.set_file(
+            prio_dir.join("charging_priorities_available"),
+            "charge_battery performance\n",
+        );
+        sysfs.set_file(prio_dir.join("charging_priority"), "charge_battery\n");
+        let bat_dir = tmp.path().join("sys/class/power_supply/BAT0");
+        sysfs.set_file(bat_dir.join("type"), "Battery\n");
+        sysfs.set_file(bat_dir.join("charge_control_start_threshold"), "40\n");
+        sysfs.set_file(bat_dir.join("charge_control_end_threshold"), "90\n");
+        sysfs.set_file(bat_dir.join("charge_type"), "Standard\n");
+        let bl_dir = tmp.path().join("sys/class/backlight/intel_backlight");
+        sysfs.set_file(bl_dir.join("max_brightness"), "1000\n");
+        sysfs.set_file(bl_dir.join("brightness"), "600\n");
+
+        let (b, _platform) = build_test_backend_with(tmp.path(), default_uniwill_caps(), sysfs);
         b.activate_hardware();
         b.facade().mark_running(true);
+
+        // Positive healthy baselines so suspend/poison assertions below are non-vacuous.
+        assert!(b.get_charging_profiles_available().contains("balanced"));
+        assert_eq!(b.get_current_charging_profile(), "high_capacity");
+        assert!(b
+            .get_charging_priorities_available()
+            .contains("performance"));
+        assert_eq!(b.get_current_charging_priority(), "charge_battery");
+        assert_eq!(b.get_charge_start_threshold(), 40);
+        assert_eq!(b.get_charge_end_threshold(), 90);
+        assert_eq!(b.get_charge_type(), "Standard");
+        assert_eq!(b.get_display_brightness(), 60);
+        assert!(b.set_charging_profile("balanced"));
+        assert!(b.set_charging_priority("performance"));
+        assert!(b.set_charge_start_threshold(50));
+        assert!(b.set_charge_end_threshold(80));
+        assert!(b.set_charge_type("Adaptive"));
 
         let before_json: serde_json::Value =
             serde_json::from_str(&b.get_active_profile_json()).expect("active profile json");
@@ -4067,20 +4110,91 @@ fn w14_w15_suspend_fan_restore_durability_and_arbiter_regressions() {
             Some(orig_fp.as_str()),
             "on_system_suspend must restore original active_profile.fan.fan_profile"
         );
-        // While suspended, PreLock charging setters must fail closed.
-        assert!(!b.set_charging_profile("balanced"));
-        assert!(!b.set_charge_start_threshold(50));
-        assert!(!b.set_charge_end_threshold(80));
+        // While suspended, charging/display getters and PreLock setters must fail closed.
+        assert_eq!(b.get_charging_profiles_available(), "[]");
+        assert_eq!(b.get_current_charging_profile(), "");
+        assert_eq!(b.get_charging_priorities_available(), "[]");
+        assert_eq!(b.get_current_charging_priority(), "");
+        assert_eq!(b.get_charge_start_threshold(), -1);
+        assert_eq!(b.get_charge_end_threshold(), -1);
+        assert_eq!(b.get_charge_type(), "");
+        assert_eq!(b.get_display_brightness(), -1);
+        assert!(!b.set_charging_profile("high_capacity"));
+        assert!(!b.set_charging_priority("charge_battery"));
+        assert!(!b.set_charge_start_threshold(45));
+        assert!(!b.set_charge_end_threshold(85));
+        assert!(!b.set_charge_type("Standard"));
+
+        // After resume, poisoning SysfsDevice must also fail closed for getters and setters.
+        b.on_system_resume();
+        assert_eq!(b.get_current_charging_profile(), "balanced");
+        b.facade()
+            .arbiter()
+            .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
+        assert_eq!(b.get_charging_profiles_available(), "[]");
+        assert_eq!(b.get_current_charging_profile(), "");
+        assert_eq!(b.get_charging_priorities_available(), "[]");
+        assert_eq!(b.get_current_charging_priority(), "");
+        assert_eq!(b.get_charge_start_threshold(), -1);
+        assert_eq!(b.get_charge_end_threshold(), -1);
+        assert_eq!(b.get_charge_type(), "");
+        assert_eq!(b.get_display_brightness(), -1);
+        assert!(!b.set_charging_profile("high_capacity"));
+        assert!(!b.set_charging_priority("charge_battery"));
+        assert!(!b.set_charge_type("Standard"));
     }
 
     // 3. W14-03 & W15-02: Arbited EC WMI paths (`sync_fan_state_from_ec`,
-    //    `handle_wmi_system_event("dc_adapter_changed")`) are blocked when
-    //    `HardwareDomain::Ec` is poisoned.
+    //    `handle_wmi_system_event("dc_adapter_changed")`) succeed when healthy and are blocked
+    //    when `HardwareDomain::Ec` is poisoned.
     {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let (b, platform) = build_test_backend(tmp.path());
+        let cfg_path = tmp.path().join("settings.json");
+        let mut settings = ucc_config::create_default_settings();
+        settings
+            .extra
+            .insert("usbSleepCharging".to_string(), serde_json::json!(true));
+        ConfigManager::with_custom_path(cfg_path.clone())
+            .save(&settings)
+            .expect("save settings with usbSleepCharging");
+
+        let platform = Arc::new(MockPlatformBackend::uniwill_default());
+        platform.set_mock_usb_sleep_charging(false);
+        let b = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestEcPoisonWmi".into(),
+            platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(cfg_path),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
         b.activate_hardware();
         b.facade().mark_running(true);
+
+        // Positive baseline: healthy dc_adapter_changed restores usbSleepCharging.
+        b.handle_wmi_system_event(
+            "dc_adapter_changed",
+            ucc_hardware::UwccWmiEvent {
+                code: ucc_hardware::uwcc::wmi_events::wmi_code::DC_ADAPTER_CHANGED,
+                timestamp_ns: 0,
+                payload: 0,
+            },
+            None,
+        );
+        assert_eq!(
+            platform.read_usb_sleep_charging().ok(),
+            Some(true),
+            "healthy baseline: dc_adapter_changed must restore usbSleepCharging"
+        );
+
+        // Poison Ec domain: subsequent sync_fan_state_from_ec and dc_adapter_changed must not write.
+        platform.set_mock_usb_sleep_charging(false);
         b.facade()
             .arbiter()
             .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::Ec);
@@ -4089,16 +4203,220 @@ fn w14_w15_suspend_fan_restore_durability_and_arbiter_regressions() {
         b.handle_wmi_system_event(
             "dc_adapter_changed",
             ucc_hardware::UwccWmiEvent {
-                code: 0x00AB,
+                code: ucc_hardware::uwcc::wmi_events::wmi_code::DC_ADAPTER_CHANGED,
                 timestamp_ns: 0,
                 payload: 0,
             },
             None,
         );
         assert_eq!(
+            platform.read_usb_sleep_charging().ok(),
+            Some(false),
+            "poisoned Ec domain must block usbSleepCharging restore on dc_adapter_changed"
+        );
+        assert_eq!(
             platform.journal().len(),
             journal_before,
             "poisoned Ec domain must block arbited EC writes in sync_fan_state_from_ec and dc_adapter_changed"
+        );
+    }
+}
+
+#[test]
+fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
+    // 1. W16-12: M16 TempFanCurves lease transition (Lease A with fanProfileId + gpu curve ->
+    //    higher-priority Lease B with only cpu curve) must NOT bleed Lease A's fanProfileId or
+    //    gpu curve into Lease B.
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (b, _platform) = build_test_backend(tmp.path());
+        b.activate_hardware();
+        b.facade().mark_running(false);
+
+        let before_json: serde_json::Value =
+            serde_json::from_str(&b.get_active_profile_json()).expect("active profile json");
+        let orig_fp = before_json["fan"]["fanProfile"]
+            .as_str()
+            .expect("orig fanProfile")
+            .to_string();
+        let lease_a_fp = if orig_fp.eq_ignore_ascii_case("fan-silent")
+            || orig_fp.eq_ignore_ascii_case("Silent")
+        {
+            "fan-balanced"
+        } else {
+            "fan-silent"
+        };
+
+        let lease_a_payload = serde_json::json!({
+            "fan_profiles_json": serde_json::json!({
+                "fanProfileId": lease_a_fp,
+                "gpu": [
+                    { "temp": 40, "speed": 77 },
+                    { "temp": 85, "speed": 99 }
+                ]
+            }).to_string()
+        });
+        let _lease_a = b
+            .facade()
+            .lease_manager()
+            .acquire_with_deadline(
+                ucc_contracts::LeaseRequest {
+                    resource: ucc_contracts::LeaseResource::TempFanCurves,
+                    scope: ucc_contracts::LeaseScope::ExplicitOrProfileBound,
+                    priority: ucc_contracts::LeasePriority::User,
+                    principal: ucc_contracts::CallerPrincipal::unix_uid(
+                        1000,
+                        Some(":1.w16-a".to_string()),
+                    ),
+                    session: None,
+                    ttl_ms: Some(30_000),
+                    revoke_on_power_state_change: false,
+                    is_active_console: true,
+                    payload: lease_a_payload,
+                },
+                b.facade()
+                    .clock()
+                    .awake_now()
+                    .as_nanos()
+                    .saturating_add(30_000_000_000),
+                ucc_core::clock::BootTimestamp::new([0; 16], 0),
+                false,
+            )
+            .expect("acquire Lease A");
+        b.reconcile_temp_fan_curves_leases();
+        assert!(b.has_temporary_fan_curves());
+        let during_a: serde_json::Value =
+            serde_json::from_str(&b.get_active_profile_json()).expect("active profile during A");
+        assert_eq!(during_a["fan"]["fanProfile"].as_str(), Some(lease_a_fp));
+
+        // Acquire higher-priority Lease B specifying ONLY cpu curve (no fanProfileId, no gpu).
+        let lease_b_payload = serde_json::json!({
+            "fan_profiles_json": serde_json::json!({
+                "cpu": [
+                    { "temp": 40, "speed": 55 },
+                    { "temp": 85, "speed": 95 }
+                ]
+            }).to_string()
+        });
+        let _lease_b = b
+            .facade()
+            .lease_manager()
+            .acquire_with_deadline(
+                ucc_contracts::LeaseRequest {
+                    resource: ucc_contracts::LeaseResource::TempFanCurves,
+                    scope: ucc_contracts::LeaseScope::ExplicitOrProfileBound,
+                    priority: ucc_contracts::LeasePriority::Safety,
+                    principal: ucc_contracts::CallerPrincipal::unix_uid(
+                        1000,
+                        Some(":1.w16-b".to_string()),
+                    ),
+                    session: None,
+                    ttl_ms: Some(30_000),
+                    revoke_on_power_state_change: false,
+                    is_active_console: true,
+                    payload: lease_b_payload,
+                },
+                b.facade()
+                    .clock()
+                    .awake_now()
+                    .as_nanos()
+                    .saturating_add(30_000_000_000),
+                ucc_core::clock::BootTimestamp::new([0; 16], 0),
+                false,
+            )
+            .expect("acquire Lease B");
+        b.reconcile_temp_fan_curves_leases();
+        let during_b: serde_json::Value =
+            serde_json::from_str(&b.get_active_profile_json()).expect("active profile during B");
+        assert_eq!(
+            during_b["fan"]["fanProfile"].as_str(),
+            Some(orig_fp.as_str()),
+            "W16-12: Lease B without fanProfileId must restore saved base fanProfile instead of keeping Lease A's fanProfileId"
+        );
+
+        // 2. W16-13: Surviving TempFanCurves lease is immediately re-applied inside
+        //    `on_system_resume()` before `mark_reconciled()`, without requiring a separate
+        //    `reconcile_temp_fan_curves_leases()` call.
+        b.on_system_suspend();
+        assert!(b.facade().needs_temp_fan_curves_reconcile());
+        b.on_system_resume();
+        assert!(
+            !b.facade().needs_temp_fan_curves_reconcile(),
+            "W16-13: on_system_resume must immediately reconcile surviving TempFanCurves leases"
+        );
+        assert!(
+            b.has_temporary_fan_curves(),
+            "W16-13: surviving TempFanCurves lease must be active on fan_controller after resume"
+        );
+        assert_eq!(
+            b.facade().state_store().snapshot().transition_status,
+            ucc_daemon_core::TransitionStatus::Converged,
+            "W16-13: StateStore must reach Converged on resume with surviving TempFanCurves lease"
+        );
+    }
+
+    // 3. W16-06 & W16-05: Cross-domain `run_arbited_write` (SysfsCpu outer -> SysfsDevice inner)
+    //    inside `set_power_device_settings_json` succeeds when both domains are healthy and
+    //    cleanly blocks the inner SysfsDevice write when SysfsDevice is poisoned.
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (b, _platform) = build_test_backend(tmp.path());
+        b.activate_hardware();
+        b.facade().mark_running(true);
+        let pd_json = b.get_power_device_settings_json();
+        assert!(
+            b.set_power_device_settings_json(&pd_json),
+            "W16-06: cross-domain set_power_device_settings_json must succeed when healthy"
+        );
+        b.facade()
+            .arbiter()
+            .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
+        assert!(
+            b.set_power_device_settings_json(&pd_json),
+            "W16-06/W16-05: SysfsCpu outer path still completes while SysfsDevice inner apply is skipped when SysfsDevice is poisoned"
+        );
+    }
+
+    // 4. W15-05: `restore_fn_lock_from_settings` skips sysfs fn_lock writes when `SysfsDevice`
+    //    is poisoned (verified against healthy baseline).
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sysfs = Arc::new(MockSysfs::new());
+        let fn_lock_path = tmp.path().join("sys/devices/platform/uniwill/fn_lock");
+        sysfs.set_file(&fn_lock_path, "0");
+        let (b, _platform) =
+            build_test_backend_with(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs));
+        b.activate_hardware();
+        b.facade().mark_running(false);
+
+        b.set_fn_lock_status(true)
+            .expect("persist fnLockEnabled=true");
+        assert_eq!(
+            sysfs.read(&fn_lock_path).ok().as_deref().map(str::trim),
+            Some("1")
+        );
+
+        // Healthy baseline: resume restores sysfs fn_lock from "0" -> "1".
+        b.on_system_suspend();
+        sysfs.set_file(&fn_lock_path, "0");
+        b.on_system_resume();
+        assert_eq!(
+            sysfs.read(&fn_lock_path).ok().as_deref().map(str::trim),
+            Some("1"),
+            "healthy baseline: on_system_resume must restore sysfs fn_lock"
+        );
+
+        // Poison SysfsDevice: subsequent resume must NOT touch sysfs fn_lock.
+        b.on_system_suspend();
+        sysfs.set_file(&fn_lock_path, "0");
+        b.facade()
+            .arbiter()
+            .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
+        b.on_system_resume();
+        assert_eq!(
+            sysfs.read(&fn_lock_path).ok().as_deref().map(str::trim),
+            Some("0"),
+            "W15-05: poisoned SysfsDevice must block sysfs fn_lock write on resume"
         );
     }
 }

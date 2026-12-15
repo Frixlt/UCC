@@ -4140,6 +4140,7 @@ impl LiveUccdBackend {
             let fan_device_state_clean = fan_device_clean
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
+                && !self.is_tx_journal_blocked()
                 && txn_lifecycle_ok();
             if !fan_device_state_clean {
                 *self.lock_mutex(&self.last_applied_profile_state) = None;
@@ -4553,17 +4554,39 @@ impl LiveUccdBackend {
                     }
                 }
                 let pre_apply_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
-                match self.apply_profile_txn_with_resume(
-                    &target_profile,
-                    prev_state_was_some || state_changed || effective_profile_changed,
-                    None,
-                    None,
-                    None,
-                    has_expected_stored.then_some(&target_profile),
-                    None,
-                    temp_op.clone(),
-                    allow_during_resume,
-                ) {
+                let apply_outcome = if self.facade.allows_claimed_runtime_mutation().is_some() {
+                    self.run_arbited_write(
+                        ucc_daemon_core::HardwareDomain::Ec,
+                        ucc_daemon_core::ArbiterPriority::P2Interactive,
+                        || {
+                            self.apply_profile_txn_with_resume(
+                                &target_profile,
+                                prev_state_was_some || state_changed || effective_profile_changed,
+                                None,
+                                None,
+                                None,
+                                has_expected_stored.then_some(&target_profile),
+                                None,
+                                temp_op.clone(),
+                                allow_during_resume,
+                            )
+                        },
+                    )
+                    .unwrap_or(ApplyOutcome::Failed)
+                } else {
+                    self.apply_profile_txn_with_resume(
+                        &target_profile,
+                        prev_state_was_some || state_changed || effective_profile_changed,
+                        None,
+                        None,
+                        None,
+                        has_expected_stored.then_some(&target_profile),
+                        None,
+                        temp_op.clone(),
+                        allow_during_resume,
+                    )
+                };
+                match apply_outcome {
                     ApplyOutcome::Committed => {
                         let _pub_guard = self.lock_mutex(&self.hw_reconcile_lock);
                         if self.expire_due_power_requests() {
@@ -4898,12 +4921,43 @@ impl LiveUccdBackend {
                     *self.lock_mutex(&self.last_power_device_revision) =
                         prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
                 } else {
-                    self.power_devices.apply(side_effect_mode.mode_name());
-                    *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
-                    if prev_pd_rev.is_some() && (pd_changed || effective_changed_for_side_effects) {
-                        self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
-                            json: self.power_devices.status().to_string(),
-                        });
+                    let apply_pd = || {
+                        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                        if self.write_aborted_by_shutdown()
+                            || self.cooler_suspending.load(Ordering::SeqCst)
+                            || self.is_ec_poisoned()
+                            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                            || !lifecycle_allows()
+                            || self.is_tx_journal_blocked()
+                        {
+                            *self.lock_mutex(&self.last_power_device_revision) =
+                                prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
+                            return;
+                        }
+                        self.power_devices.apply(side_effect_mode.mode_name());
+                        *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
+                        if prev_pd_rev.is_some()
+                            && (pd_changed || effective_changed_for_side_effects)
+                        {
+                            self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
+                                json: self.power_devices.status().to_string(),
+                            });
+                        }
+                    };
+                    if self.facade.allows_claimed_runtime_mutation().is_some() {
+                        if self
+                            .run_arbited_write(
+                                ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                                apply_pd,
+                            )
+                            .is_none()
+                        {
+                            *self.lock_mutex(&self.last_power_device_revision) =
+                                prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
+                        }
+                    } else {
+                        apply_pd();
                     }
                 }
             }
@@ -4918,34 +4972,49 @@ impl LiveUccdBackend {
                 {
                     return applied_profile_now;
                 }
-                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-                if self.write_aborted_by_shutdown()
-                    || self.cooler_suspending.load(Ordering::SeqCst)
-                    || self.is_ec_poisoned()
-                    || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
-                    || !lifecycle_allows()
-                    || self.is_tx_journal_blocked()
-                    || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
-                {
-                    return applied_profile_now;
-                }
-                let latest_pd_rev = self.power_devices.revision();
-                if latest_pd_rev == pd_rev
-                    && *self.lock_mutex(&self.cpu_policy_applied_rev)
-                        != Some((pd_rev, side_effect_mode))
-                {
-                    let current_active = self.read_rw(&self.active_profile).clone();
-                    match self.apply_cpu_settings(&current_active) {
-                        Ok(res) if res.fully_applied => {
-                            *self.lock_mutex(&self.cpu_policy_applied_rev) =
-                                Some((pd_rev, side_effect_mode));
-                        }
-                        _ => {
-                            *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                let apply_cpu = || {
+                    let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                    if self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || self.is_ec_poisoned()
+                        || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+                        || !lifecycle_allows()
+                        || self.is_tx_journal_blocked()
+                        || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
+                    {
+                        return false;
+                    }
+                    let latest_pd_rev = self.power_devices.revision();
+                    if latest_pd_rev == pd_rev
+                        && *self.lock_mutex(&self.cpu_policy_applied_rev)
+                            != Some((pd_rev, side_effect_mode))
+                    {
+                        let current_active = self.read_rw(&self.active_profile).clone();
+                        match self.apply_cpu_settings(&current_active) {
+                            Ok(res) if res.fully_applied => {
+                                *self.lock_mutex(&self.cpu_policy_applied_rev) =
+                                    Some((pd_rev, side_effect_mode));
+                            }
+                            _ => {
+                                *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                            }
                         }
                     }
+                    true
+                };
+                let ran_cpu = if self.facade.allows_claimed_runtime_mutation().is_some() {
+                    self.run_arbited_write(
+                        ucc_daemon_core::HardwareDomain::SysfsCpu,
+                        ucc_daemon_core::ArbiterPriority::P2Interactive,
+                        apply_cpu,
+                    )
+                    .unwrap_or(false)
+                } else {
+                    apply_cpu()
+                };
+                if !ran_cpu {
+                    return applied_profile_now;
                 }
-                drop(_reconcile_guard);
                 self.flush_pending_facade_partial_degraded();
             }
         }

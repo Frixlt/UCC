@@ -145,7 +145,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_display_brightness_impl(&self) -> i32 {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return -1;
         }
         let Some((dev, max_val)) = self.discover_backlight_device() else {
@@ -450,7 +452,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_display_modes_json_impl(&self) -> String {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return EMPTY_DISPLAY_MODES_JSON.to_string();
         }
         let drm_dir = self.sys_root.join("sys/class/drm");
@@ -881,7 +885,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_force_yuv420_output_switch_available_impl(&self) -> bool {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return false;
         }
         let targets = self.configured_ycbcr_targets();
@@ -1101,7 +1107,35 @@ impl LiveUccdBackend {
             }
         }
 
-        match self.platform.set_mux_boot_mode(parsed) {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.allows_runtime_mutation()
+            || self.is_tx_journal_blocked()
+        {
+            return false;
+        }
+        let Some(ec_res) = self
+            .run_arbited_write(
+                ucc_daemon_core::HardwareDomain::Ec,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                || {
+                    if self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || self.is_ec_poisoned()
+                        || !self.allows_runtime_mutation()
+                        || self.is_tx_journal_blocked()
+                    {
+                        return None;
+                    }
+                    Some(self.platform.set_mux_boot_mode(parsed))
+                },
+            )
+            .flatten()
+        else {
+            return false;
+        };
+        match ec_res {
             Ok(()) => {
                 {
                     let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);

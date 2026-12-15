@@ -1420,7 +1420,8 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
 
 #[test]
 fn dbus_arbited_reentry_mismatch_pmsc_blocked_and_fan_data_ec_blocked() {
-    // 1. Re-entrant run_arbited_write on a different domain returns None (dbus_impl.rs L52).
+    // 1. Re-entrant run_arbited_write on a different, poisoned domain fails closed via
+    //    that domain's health check without breaking or deadlocking the outer Ec write (W16-06).
     {
         let tmp = tempfile::tempdir().unwrap();
         let sysfs = Arc::new(MockSysfs::new());
@@ -1430,6 +1431,10 @@ fn dbus_arbited_reentry_mismatch_pmsc_blocked_and_fan_data_ec_blocked() {
         let hook_p = Arc::new(HookPlatformBackend::new(inner_p));
         let backend = build_backend_with(tmp.path(), hook_p.clone(), sysfs, build_lighting());
         backend.activate_hardware();
+        backend
+            .facade()
+            .arbiter()
+            .mark_domain_poisoned(HardwareDomain::SysfsDevice);
 
         let b_reenter = Arc::clone(&backend);
         let nested_ok = Arc::new(AtomicBool::new(true));
@@ -1442,7 +1447,7 @@ fn dbus_arbited_reentry_mismatch_pmsc_blocked_and_fan_data_ec_blocked() {
         assert!(backend.set_webcam(false));
         assert!(
             !nested_ok.load(Ordering::SeqCst),
-            "cross-domain re-entrant arbited write must be rejected"
+            "cross-domain re-entrant arbited write on a poisoned inner domain must fail closed"
         );
     }
 

@@ -2457,10 +2457,25 @@ impl LiveUccdBackend {
                 return false;
             }
             let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
-            let mut curves = self.resolve_base_temporary_fan_curves_locked(
-                temp_guard.take(),
-                resolved_named.as_ref(),
-            );
+            let restored_profile = if !clear_applied_lease && resolved_named.is_none() {
+                self.lock_mutex(&self.temporary_saved_fan_profile_id)
+                    .take()
+                    .map(|prev_fp_id| {
+                        let mut active = self.write_rw(&self.active_profile);
+                        active.fan.fan_profile = prev_fp_id;
+                        active.clone()
+                    })
+            } else {
+                None
+            };
+            let base_existing = if clear_applied_lease {
+                temp_guard.take()
+            } else {
+                let _ = temp_guard.take();
+                None
+            };
+            let mut curves = self
+                .resolve_base_temporary_fan_curves_locked(base_existing, resolved_named.as_ref());
             if any_curve {
                 if let Some(cpu) = dto.cpu.filter(|v| !v.is_empty()) {
                     curves.cpu = cpu;
@@ -2494,6 +2509,8 @@ impl LiveUccdBackend {
                     active.fan.fan_profile = fp.id;
                     active.clone()
                 };
+                self.emit_profile_changed(&updated);
+            } else if let Some(updated) = restored_profile {
                 self.emit_profile_changed(&updated);
             }
             drop(temp_guard);

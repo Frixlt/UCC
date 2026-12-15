@@ -146,7 +146,9 @@ pub(super) struct ChargingSkipMask {
 
 impl LiveUccdBackend {
     pub(super) fn charging_profile_paths(&self) -> Option<(PathBuf, PathBuf)> {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return None;
         }
         let base = self
@@ -162,7 +164,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn charging_priority_paths(&self) -> Option<(PathBuf, PathBuf)> {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return None;
         }
         let base = self
@@ -182,7 +186,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn discover_battery_dir(&self) -> Option<PathBuf> {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return None;
         }
         let ps_dir = self.sys_root.join("sys/class/power_supply");

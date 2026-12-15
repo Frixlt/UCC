@@ -46,33 +46,34 @@ impl LiveUccdBackend {
         priority: ArbiterPriority,
         op: impl FnOnce() -> T,
     ) -> Option<T> {
-        if let Some((active_domain, admitted_epoch)) = IN_ARBITED_WRITE.with(std::cell::Cell::get) {
-            if active_domain != domain
-                || self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned
-            {
-                return None;
-            }
-            let still_admitted = match admitted_epoch {
-                Some(epoch) => {
-                    if self.was_hardware_activated() {
-                        self.facade.allows_claimed_runtime_mutation() == Some(epoch)
-                    } else {
-                        matches!(
-                            self.facade.arbiter().ownership_and_epoch(),
-                            (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == epoch
-                        ) && !self.facade.arbiter().p0_latch_active()
-                            && self.facade.allows_mutation()
-                    }
+        let prev_slot = IN_ARBITED_WRITE.with(std::cell::Cell::get);
+        if let Some((active_domain, admitted_epoch)) = prev_slot {
+            if active_domain == domain {
+                if self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned {
+                    return None;
                 }
-                None => !self.was_hardware_activated() && self.facade.allows_mutation(),
-            };
-            return still_admitted.then(op);
+                let still_admitted = match admitted_epoch {
+                    Some(epoch) => {
+                        if self.was_hardware_activated() {
+                            self.facade.allows_claimed_runtime_mutation() == Some(epoch)
+                        } else {
+                            matches!(
+                                self.facade.arbiter().ownership_and_epoch(),
+                                (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == epoch
+                            ) && !self.facade.arbiter().p0_latch_active()
+                                && self.facade.allows_mutation()
+                        }
+                    }
+                    None => !self.was_hardware_activated() && self.facade.allows_mutation(),
+                };
+                return still_admitted.then(op);
+            }
         }
 
-        struct ReentrancyGuard;
+        struct ReentrancyGuard(Option<(HardwareDomain, Option<u64>)>);
         impl Drop for ReentrancyGuard {
             fn drop(&mut self) {
-                IN_ARBITED_WRITE.with(|slot| slot.set(None));
+                IN_ARBITED_WRITE.with(|slot| slot.set(self.0));
             }
         }
 
@@ -86,7 +87,7 @@ impl LiveUccdBackend {
             )
         {
             IN_ARBITED_WRITE.with(|slot| slot.set(Some((domain, None))));
-            let _reentrancy_guard = ReentrancyGuard;
+            let _reentrancy_guard = ReentrancyGuard(prev_slot);
             return self.allows_runtime_mutation().then(op);
         }
 
@@ -111,7 +112,7 @@ impl LiveUccdBackend {
                     return None;
                 }
                 IN_ARBITED_WRITE.with(|slot| slot.set(Some((domain, Some(admitted_epoch)))));
-                let _reentrancy_guard = ReentrancyGuard;
+                let _reentrancy_guard = ReentrancyGuard(prev_slot);
                 Some(op())
             }
             _ => None,
@@ -2179,9 +2180,17 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_charging_profiles_available(&self) -> String {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        {
+            return "[]".to_string();
+        }
         if let Some((avail_path, _)) = self.charging_profile_paths() {
             let tokens = self.read_whitespace_tokens(&avail_path);
             return serde_json::to_string(&tokens).unwrap_or_else(|_| "[]".to_string());
+        }
+        if self.is_ec_poisoned() {
+            return "[]".to_string();
         }
         let tokens = self.platform.charging_profiles_available();
         serde_json::to_string(&tokens).unwrap_or_else(|_| "[]".to_string())
@@ -2250,6 +2259,13 @@ impl UccdBackend for LiveUccdBackend {
                 };
                 return self.commit_platform_charging_profile(desc, &prev_hw);
             };
+            if self
+                .check_mutation_gate(MutationGatePolicy::PreLock)
+                .is_err()
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+            {
+                return false;
+            }
             let avail = self.read_whitespace_tokens(&avail_path);
             if !avail.iter().any(|p| p == desc) {
                 return false;
@@ -2306,6 +2322,13 @@ impl UccdBackend for LiveUccdBackend {
                 };
                 let desc = priority_descriptor.trim();
                 if desc.is_empty() {
+                    return false;
+                }
+                if self
+                    .check_mutation_gate(MutationGatePolicy::PreLock)
+                    .is_err()
+                    || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+                {
                     return false;
                 }
                 let Some((avail_path, current_path)) = self.charging_priority_paths() else {
@@ -2510,6 +2533,13 @@ impl UccdBackend for LiveUccdBackend {
                     || !trimmed
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+                {
+                    return false;
+                }
+                if self
+                    .check_mutation_gate(MutationGatePolicy::PreLock)
+                    .is_err()
+                    || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
                 {
                     return false;
                 }
@@ -3713,7 +3743,9 @@ impl UccdBackend for LiveUccdBackend {
             }
         }
         if deferred_watcher_mismatch_reconcile_power && !self.write_aborted_by_shutdown() {
-            self.reconcile_power_state(false);
+            if let Some(_op_guard) = self.enter_hardware_op() {
+                self.reconcile_power_state(false);
+            }
         }
         if (deferred_watcher_mismatch_reconcile_leases || deferred_watcher_mismatch_reconcile_power)
             && !self.write_aborted_by_shutdown()
@@ -3730,7 +3762,9 @@ impl UccdBackend for LiveUccdBackend {
         {
             let (_revoked_leases, revoked_power) = self.revoke_caller_session_state(caller);
             if revoked_power && !self.write_aborted_by_shutdown() {
-                self.reconcile_power_state(false);
+                if let Some(_op_guard) = self.enter_hardware_op() {
+                    self.reconcile_power_state(false);
+                }
             }
             if !self.write_aborted_by_shutdown() {
                 self.reconcile_expired_temp_profile_leases();
