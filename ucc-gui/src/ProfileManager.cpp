@@ -399,7 +399,10 @@ void ProfileManager::updateProfiles( bool forceRefresh )
   {
     qWarning() << "Failed to get active profile:" << e.what();
   }
-  catch ( ... ) {}
+  catch ( ... )
+  {
+    qWarning() << "Failed to get active profile: unknown exception";
+  }
 
   const bool allowActiveIdUpdate = forceRefresh || m_activeProfileId.isEmpty();
   applyActiveProfileState( hasActiveProfileJson, activeProfileJsonStr, allowActiveIdUpdate, true );

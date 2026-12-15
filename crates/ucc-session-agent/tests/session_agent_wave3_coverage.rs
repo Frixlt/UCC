@@ -431,16 +431,26 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         .env("UCC_DBUS_TIMEOUT_MS", "400")
         .env("UCC_DBUS_WRITE_TIMEOUT_MS", "200")
         .env("UCC_HEALTH_POLL_MS", "500")
+        .env("RUST_LOG", "ucc_session_agent=debug")
         .env("PATH", &path_env)
         .env_remove("XDG_CURRENT_DESKTOP")
         .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
         .env_remove("KDE_SESSION_VERSION")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .expect("spawn ucc-session-agent");
+    let stdout = agent.stdout.take().expect("piped agent stdout");
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt;
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = log_tx.send(line);
+        }
+    });
 
     // Wait for initial seed to complete.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
@@ -468,6 +478,10 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
     {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        uccd_state.lock().unwrap().lightbar_settings_calls > lb_calls_before,
+        "timed out waiting for uncached GetLightbarSettingsJSON call"
+    );
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
         uccd_state.lock().unwrap().lb_notify_calls,
@@ -563,11 +577,29 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         .interface::<_, MockUccd>("/com/uniwill/uccd")
         .await
         .expect("uccd iface");
+    while log_rx.try_recv().is_ok() {}
     MockUccd::lightbar_settings_changed(iface.signal_emitter(), enabled_lb_json.to_string())
         .await
         .expect("emit LightbarSettingsChanged");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let sig_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut applied_signal = false;
+    while tokio::time::Instant::now() < sig_deadline {
+        let rem = sig_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, log_rx.recv()).await {
+            Ok(Some(line)) if line.contains("Applied LightbarSettingsChanged") => {
+                applied_signal = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        applied_signal,
+        "timed out waiting for Applied LightbarSettingsChanged log"
+    );
 
+    let lb_calls_before_cached = uccd_state.lock().unwrap().lightbar_settings_calls;
     let anim_before = uccd_state.lock().unwrap().lb_anim_calls;
     append_external_notify_event(&feed_path, 106);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -577,6 +609,11 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(uccd_state.lock().unwrap().lb_anim_calls > anim_before);
+    assert_eq!(
+        uccd_state.lock().unwrap().lightbar_settings_calls,
+        lb_calls_before_cached,
+        "event 106 should use cached lightbar settings after LightbarSettingsChanged"
+    );
 
     let status = terminate_agent(&mut agent).await;
     assert!(status.success(), "agent should exit cleanly on SIGTERM");

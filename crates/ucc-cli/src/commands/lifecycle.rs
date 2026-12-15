@@ -43,8 +43,9 @@ fn resolve_config_manager(custom_path: Option<&PathBuf>) -> ConfigManager {
 
 /// Executes `ucc-cli export` without requiring a live D-Bus connection.
 pub fn run_export(args: &ExportArgs, json_mode: bool) -> Result<(), i32> {
+    let mgr = resolve_config_manager(args.config.as_ref());
     if let Some(custom_path) = args.config.as_ref() {
-        if !custom_path.exists() {
+        if mgr.resolve_read_path().is_none() {
             return Err(err_json(
                 &format!("Configuration file not found: {}", custom_path.display()),
                 json_mode,
@@ -52,7 +53,6 @@ pub fn run_export(args: &ExportArgs, json_mode: bool) -> Result<(), i32> {
             ));
         }
     }
-    let mgr = resolve_config_manager(args.config.as_ref());
     let settings = match mgr.load() {
         Ok(s) => s,
         Err(err) => {
@@ -666,6 +666,8 @@ fn check_scoped_journal(custom_config: Option<&PathBuf>, live_target: bool) -> J
                 sys_dir.join("run").join("tx_journal.json"),
             ]
         };
+        #[cfg(not(any(unix, windows)))]
+        let sys_paths: [PathBuf; 0] = [];
         for sys_path in sys_paths {
             if !candidates.contains(&sys_path) {
                 candidates.push(sys_path);
@@ -703,17 +705,24 @@ fn resolve_downgrade_guard(
     }
     if live_target {
         #[cfg(unix)]
-        let sys_floor = PathBuf::from("/var/lib/ucc").join(ucc_config::REVOCATION_FLOOR_FILENAME);
+        let sys_floor =
+            Some(PathBuf::from("/var/lib/ucc").join(ucc_config::REVOCATION_FLOOR_FILENAME));
         #[cfg(windows)]
-        let sys_floor = ucc_config::default_system_settings_path()
-            .parent()
-            .map(|d| d.join(ucc_config::REVOCATION_FLOOR_FILENAME))
-            .unwrap_or_else(|| {
-                PathBuf::from(r"C:\ProgramData\ucc-rusted")
-                    .join(ucc_config::REVOCATION_FLOOR_FILENAME)
-            });
-        if !floor_candidates.contains(&sys_floor) {
-            floor_candidates.push(sys_floor);
+        let sys_floor = Some(
+            ucc_config::default_system_settings_path()
+                .parent()
+                .map(|d| d.join(ucc_config::REVOCATION_FLOOR_FILENAME))
+                .unwrap_or_else(|| {
+                    PathBuf::from(r"C:\ProgramData\ucc-rusted")
+                        .join(ucc_config::REVOCATION_FLOOR_FILENAME)
+                }),
+        );
+        #[cfg(not(any(unix, windows)))]
+        let sys_floor: Option<PathBuf> = None;
+        if let Some(sys_floor) = sys_floor {
+            if !floor_candidates.contains(&sys_floor) {
+                floor_candidates.push(sys_floor);
+            }
         }
     }
 
@@ -1397,10 +1406,23 @@ mod tests {
         bad_hex.boot_id = Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".to_string());
         assert!(verify_journal_checksum(&bad_hex).is_none());
 
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         // Regression: mismatched boot_id within same tx_id must be flagged as Torn.
-        let tmp_dir =
-            std::env::temp_dir().join(format!("ucc_cli_journal_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&tmp_dir);
+        let tmp_guard = TempDirGuard(std::env::temp_dir().join(format!(
+            "ucc_cli_journal_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )));
+        let tmp_dir = &tmp_guard.0;
+        let _ = std::fs::create_dir_all(tmp_dir);
         let make_line = |tx_id: u64,
                          boot_bytes: [u8; 16],
                          boot_hex: &str,
@@ -1552,7 +1574,6 @@ mod tests {
             JournalCheckOutcome::Torn(_)
         ));
         let _ = std::fs::remove_file(&p_not_started_only);
-        let _ = std::fs::remove_dir(&tmp_dir);
 
         let mut tampered = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
         tampered.boot_id = Some("ffffffffffffffffffffffffffffffff".to_string());

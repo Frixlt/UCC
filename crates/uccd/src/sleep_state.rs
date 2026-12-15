@@ -532,9 +532,14 @@ impl SleepStateStore {
             }
             match opts.open(&candidate) {
                 Ok(file) => {
-                    let meta = file
-                        .metadata()
-                        .map_err(|_| "Cannot stat private sleep snapshot".to_string())?;
+                    let meta = match file.metadata() {
+                        Ok(meta) => meta,
+                        Err(_) => {
+                            drop(file);
+                            let _ = fs::remove_file(&candidate);
+                            return Err("Cannot stat private sleep snapshot".to_string());
+                        }
+                    };
                     if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
                         drop(file);
                         let _ = fs::remove_file(&candidate);

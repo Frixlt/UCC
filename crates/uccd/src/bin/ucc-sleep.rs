@@ -346,7 +346,12 @@ mod unix_impl {
         if args[1] == "prepare" {
             let (wake_only, platform_choice) = load_sleep_config();
             let wakeup_res = WakeupPolicy::default().apply(wake_only, &RealSysfs);
-            tracing::debug!(?wakeup_res, "Applied wakeup policy before sleep");
+            if wakeup_res.failed > 0 {
+                super::write_stderr_line(&format!(
+                    "ucc-sleep: warning: wakeup policy before sleep had {} failure(s) (enabled={}, disabled={})",
+                    wakeup_res.failed, wakeup_res.enabled, wakeup_res.disabled
+                ));
+            }
             prepare_sleep_with_ec_handoff(&store, &ops, || {
                 restore_platform_safe_sleep_state(platform_choice.as_deref());
             })

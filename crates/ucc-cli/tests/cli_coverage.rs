@@ -743,7 +743,10 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
             .status()
             .expect("kill -TERM");
         assert!(kill_status.success());
-        let exit = child.0.wait().expect("wait child");
+        let exit = tokio::task::spawn_blocking(move || child.0.wait())
+            .await
+            .expect("join wait child")
+            .expect("wait child");
         assert_eq!(exit.code(), Some(143));
         let calls = backend.set_profile_calls.lock().unwrap().clone();
         assert!(

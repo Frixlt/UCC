@@ -62,7 +62,7 @@ pub enum IpcTransportKind {
 }
 
 impl IpcTransportKind {
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     pub const fn host_default() -> Self {
         Self::Dbus
     }

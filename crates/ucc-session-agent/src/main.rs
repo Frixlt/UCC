@@ -321,12 +321,36 @@ fn acquire_single_instance_lock_in(
     }
 }
 
+fn preferred_private_lock_fallback_root() -> PathBuf {
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        if std::fs::create_dir_all(&state_home).is_ok() {
+            return state_home;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let state_dir = home.join(".local").join("state");
+        if std::fs::create_dir_all(&state_dir).is_ok() {
+            return state_dir;
+        }
+    }
+    std::env::temp_dir()
+}
+
 fn acquire_single_instance_lock() -> io::Result<Option<std::fs::File>> {
     let xdg = std::env::var("XDG_RUNTIME_DIR")
         .ok()
         .filter(|dir| !dir.trim().is_empty())
         .map(PathBuf::from);
-    acquire_single_instance_lock_in(xdg.as_deref(), &std::env::temp_dir())
+    let fallback_root = preferred_private_lock_fallback_root();
+    acquire_single_instance_lock_in(xdg.as_deref(), &fallback_root)
 }
 
 async fn connect_uccd(

@@ -7,6 +7,7 @@ void shutdown();
 bool isEnabled();
 bool setEnabled(bool enabled);
 QString directory();
+bool ensureDirectoryReady(QString *errorOut = nullptr);
 QString currentFile();
 QString lastError();
 inline constexpr qint64 maxFileBytes = 5 * 1024 * 1024;

@@ -15,7 +15,7 @@ pub enum PathPlatform {
 }
 
 impl PathPlatform {
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     pub const fn host() -> Self {
         Self::Unix
     }

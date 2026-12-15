@@ -2076,12 +2076,10 @@ pub(crate) mod tests {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
 
-        let temp_dir = std::env::temp_dir().join(format!("ucc_test_atomic_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&temp_dir);
-        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
 
-        let target_file = temp_dir.join("test_settings.json");
-        let bak_file = temp_dir.join("test_settings.json.bak");
+        let target_file = temp_dir.path().join("test_settings.json");
+        let bak_file = temp_dir.path().join("test_settings.json.bak");
 
         // First write - creates file, no backup yet
         write_atomic(&target_file, b"{\"version\": 1}").expect("first write");
@@ -2102,8 +2100,7 @@ pub(crate) mod tests {
         );
         assert_eq!(fs::read_to_string(&bak_file).unwrap(), "{\"version\": 1}");
 
-        // Clean up
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(temp_dir);
     }
 
     #[test]
@@ -2113,8 +2110,8 @@ pub(crate) mod tests {
         let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, Some("1"));
         assert!(is_read_only_preview());
 
-        let temp_dir = std::env::temp_dir().join(format!("ucc_test_prev_{}", std::process::id()));
-        let target_file = temp_dir.join("should_not_exist.json");
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let target_file = temp_dir.path().join("should_not_exist.json");
 
         let res = write_atomic(&target_file, b"forbidden write");
         assert!(matches!(res, Err(ConfigError::ReadOnlyPreview)));

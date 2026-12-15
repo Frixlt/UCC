@@ -423,12 +423,16 @@ async fn tray_open_gui_outer_timeout_keeps_tray_responsive() {
 
     click_menu_item(&client_conn, &sni_name, open_id).await;
 
-    // Wait past the 2.2s outer timeout (hits main.rs:1962) and verify GUI was called and tray stays responsive.
-    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let invoke_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while gui_calls.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < invoke_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         gui_calls.load(Ordering::SeqCst) >= 1,
         "stalling GUI D-Bus service should have been invoked"
     );
+    // Wait past the 2.2s outer timeout (hits main.rs:1962) after GUI invocation is confirmed.
+    tokio::time::sleep(Duration::from_millis(2400)).await;
     let after_labels = fetch_menu_labels(&client_conn, &sni_name).await;
     assert!(
         after_labels.iter().any(|(_, l)| l.contains("Office")),

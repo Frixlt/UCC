@@ -363,23 +363,27 @@ impl PowerEventDispatcher {
         let (lock, cvar) = &*self.queue;
         match kind {
             PowerEventKind::Suspend => {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closed {
+                    return None;
+                }
                 let epoch = self.backend.begin_sleep_epoch();
                 self.backend.mark_suspending_immediate();
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if !state.closed {
-                    state.sleep = Some(PendingSleepTask::Suspend { epoch });
-                    cvar.notify_all();
-                    return Some(epoch);
-                }
-                None
+                state.sleep = Some(PendingSleepTask::Suspend { epoch });
+                cvar.notify_all();
+                Some(epoch)
             }
             PowerEventKind::ResumeAutomatic | PowerEventKind::ResumeSuspend => {
-                let epoch = self.backend.begin_sleep_epoch();
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if !state.closed {
-                    state.sleep = Some(PendingSleepTask::Resume { epoch });
-                    cvar.notify_all();
+                if state.closed {
+                    return None;
                 }
+                let epoch = self.backend.begin_sleep_epoch();
+                if let Some(PendingSleepTask::Suspend { epoch: superseded }) = state.sleep {
+                    state.completed_suspend_epoch = state.completed_suspend_epoch.max(superseded);
+                }
+                state.sleep = Some(PendingSleepTask::Resume { epoch });
+                cvar.notify_all();
                 None
             }
             PowerEventKind::PowerStatusChange => {
@@ -409,7 +413,10 @@ impl PowerEventDispatcher {
         let (lock, cvar) = queue;
         let deadline = backend.clock.now() + timeout;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !state.closed && state.completed_suspend_epoch < epoch {
+        while !state.closed
+            && state.completed_suspend_epoch < epoch
+            && backend.sleep_epoch.load(Ordering::SeqCst) <= epoch
+        {
             let now = backend.clock.now();
             if now >= deadline {
                 tracing::warn!(
@@ -424,7 +431,11 @@ impl PowerEventDispatcher {
                 .wait_timeout(state, wait_dur)
                 .unwrap_or_else(|e| e.into_inner());
             state = guard;
-            if wait_res.timed_out() && !state.closed && state.completed_suspend_epoch < epoch {
+            if wait_res.timed_out()
+                && !state.closed
+                && state.completed_suspend_epoch < epoch
+                && backend.sleep_epoch.load(Ordering::SeqCst) <= epoch
+            {
                 tracing::warn!(
                     epoch,
                     timeout_ms = timeout.as_millis() as u64,
@@ -1384,10 +1395,20 @@ mod win32_scm {
             });
 
             let exit_code = match runner {
-                Some(run_fn) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Some(run_fn) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_fn(stop_flag, mark_ready)
-                }))
-                .unwrap_or(1),
+                })) {
+                    Ok(code) => code,
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("non-string panic payload");
+                        tracing::error!("Windows SCM service runner panicked: {msg}");
+                        1
+                    }
+                },
                 None => 0,
             };
 

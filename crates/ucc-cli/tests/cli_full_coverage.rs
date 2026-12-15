@@ -972,7 +972,10 @@ async fn profile_command_error_paths_and_signal_interrupts() {
                 .status()
                 .expect("kill signal");
             assert!(ks.success());
-            let status = child.0.wait().expect("wait profile set");
+            let status = tokio::task::spawn_blocking(move || child.0.wait())
+                .await
+                .expect("join wait profile set")
+                .expect("wait profile set");
             assert_eq!(status.code(), Some(expected_code));
         }
 

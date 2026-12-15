@@ -256,11 +256,18 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BusNameOwnerLookup {
+    Owned(String),
+    NoOwner,
+    Error,
+}
+
 async fn resolve_bus_name_owner(
     conn: &Connection,
     dest: zbus::names::BusName<'_>,
     shutdown_rx: &watch::Receiver<bool>,
-) -> Option<Result<String, ()>> {
+) -> Option<BusNameOwnerLookup> {
     let dbus_proxy = match run_rpc_raw_with_timeout_or_shutdown(
         shutdown_rx,
         rpc_timeout_duration(),
@@ -272,7 +279,7 @@ async fn resolve_bus_name_owner(
     {
         None => return None,
         Some(Ok(p)) => p,
-        Some(Err(_)) => return Some(Err(())),
+        Some(Err(_)) => return Some(BusNameOwnerLookup::Error),
     };
     if *shutdown_rx.borrow() {
         return None;
@@ -283,8 +290,9 @@ async fn resolve_bus_name_owner(
         _ = stop_rx.wait_for(|&stop| stop) => None,
         res = tokio::time::timeout(rpc_timeout_duration(), dbus_proxy.get_name_owner(dest)) => {
             match res {
-                Ok(Ok(owner)) => Some(Ok(owner.as_str().to_string())),
-                Ok(Err(_)) | Err(_) => Some(Err(())),
+                Ok(Ok(owner)) => Some(BusNameOwnerLookup::Owned(owner.as_str().to_string())),
+                Ok(Err(zbus::fdo::Error::NameHasNoOwner(_))) => Some(BusNameOwnerLookup::NoOwner),
+                Ok(Err(_)) | Err(_) => Some(BusNameOwnerLookup::Error),
             }
         }
     }
@@ -1490,6 +1498,7 @@ async fn main() {
     let mut wc_stream = None;
     let mut owner_stream = None;
     let mut uccd_owner: Option<String> = None;
+    let mut owner_lookup_pending = false;
     let mut snapshot_cache = SnapshotCache::default();
 
     macro_rules! subscribe_uccd_signals {
@@ -1580,10 +1589,16 @@ async fn main() {
                         .await
                         {
                             None => $on_shutdown,
-                            Some(Ok(owner)) => {
+                            Some(BusNameOwnerLookup::Owned(owner)) => {
                                 uccd_owner = Some(owner);
+                                owner_lookup_pending = false;
                             }
-                            Some(Err(())) => {}
+                            Some(BusNameOwnerLookup::NoOwner) => {
+                                owner_lookup_pending = false;
+                            }
+                            Some(BusNameOwnerLookup::Error) => {
+                                owner_lookup_pending = true;
+                            }
                         }
                     }
                 }
@@ -1616,7 +1631,10 @@ async fn main() {
     let (mut connected, mut state) = match conn_pair.as_ref() {
         Some((_, proxy)) => {
             match fetch_snapshot(proxy, &read_sem, &shutdown_rx, &mut snapshot_cache).await {
-                Ok(snap) => (true, snap),
+                Ok(snap) => {
+                    owner_lookup_pending = false;
+                    (true, snap)
+                }
                 Err(SnapshotError::Shutdown) => return,
                 Err(SnapshotError::Unauthorized) => {
                     warn!("Initial uccd snapshot incomplete or unauthorized; waiting for authorization");
@@ -1625,6 +1643,7 @@ async fn main() {
                 Err(SnapshotError::ServiceAbsent(err)) => {
                     warn!("Initial uccd service absent on healthy D-Bus connection: {err}");
                     uccd_owner = None;
+                    owner_lookup_pending = false;
                     snapshot_cache.clear();
                     (false, DaemonSnapshot::default())
                 }
@@ -1635,6 +1654,7 @@ async fn main() {
                     wc_stream = None;
                     owner_stream = None;
                     uccd_owner = None;
+                    owner_lookup_pending = false;
                     snapshot_cache.clear();
                     (false, DaemonSnapshot::default())
                 }
@@ -1728,6 +1748,7 @@ async fn main() {
             }
             write_tasks.abort_all().await;
             uccd_owner = None;
+            owner_lookup_pending = false;
             snapshot_cache.clear();
             slow_refresh = false;
             refresh = make_refresh_interval(false);
@@ -2096,6 +2117,7 @@ async fn main() {
                         mark_service_absent!("uccd D-Bus owner disappeared");
                     }
                     Some(Some(new_owner)) => {
+                        owner_lookup_pending = false;
                         let new_name = new_owner.as_str();
                         if uccd_owner.is_none() {
                             uccd_owner = Some(new_name.to_string());
@@ -2145,9 +2167,34 @@ async fn main() {
                     if let Some((ref conn, ref proxy)) = conn_pair {
                         subscribe_uccd_signals!(conn, proxy, break);
                     }
+                } else if !connected && uccd_owner.is_none() && owner_lookup_pending {
+                    if let Some((ref conn, ref proxy)) = conn_pair {
+                        match resolve_bus_name_owner(
+                            conn,
+                            proxy.inner().destination().clone(),
+                            &shutdown_rx,
+                        )
+                        .await
+                        {
+                            None => break,
+                            Some(BusNameOwnerLookup::Owned(owner)) => {
+                                uccd_owner = Some(owner);
+                                owner_lookup_pending = false;
+                            }
+                            Some(BusNameOwnerLookup::NoOwner) => {
+                                owner_lookup_pending = false;
+                            }
+                            Some(BusNameOwnerLookup::Error) => {
+                                owner_lookup_pending = true;
+                            }
+                        }
+                    }
                 }
                 if conn_pair.is_some()
-                    && (connected || uccd_owner.is_some() || owner_stream.is_none())
+                    && (connected
+                        || uccd_owner.is_some()
+                        || owner_stream.is_none()
+                        || owner_lookup_pending)
                 {
                     refresh_from_proxy!();
                 }
