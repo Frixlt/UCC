@@ -1033,7 +1033,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
                 .env("XDG_CONFIG_HOME", tmp.path())
                 .env("HOME", tmp.path())
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
+                .stderr(Stdio::null())
                 .spawn()
                 .expect("spawn uccd --start"),
         );
@@ -1134,7 +1134,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
                         .env("XDG_CONFIG_HOME", tmp.path())
                         .env("HOME", tmp.path())
                         .stdout(Stdio::null())
-                        .stderr(Stdio::piped())
+                        .stderr(Stdio::null())
                         .spawn()
                         .expect("spawn uccd against private dbus-daemon"),
                 );

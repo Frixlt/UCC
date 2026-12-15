@@ -1653,7 +1653,7 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
             .env("XDG_CONFIG_HOME", tmp1.path())
             .env("HOME", tmp1.path())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .expect("spawn first uccd instance"),
     );

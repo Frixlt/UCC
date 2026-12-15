@@ -1771,6 +1771,7 @@ async fn orchestrator_alias_already_owned_and_login1_upower_signals() {
 // SECTION 8: bin/ucc-sleep.rs CLI & temp-dir sleep_state coverage
 // ===========================================================================
 
+#[cfg(unix)]
 #[test]
 fn ucc_sleep_cli_preview_and_usage_error_paths() {
     let bin = env!("CARGO_BIN_EXE_ucc-sleep");
