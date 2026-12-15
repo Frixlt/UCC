@@ -704,3 +704,88 @@ async fn m8_review_disconnected_client_power_request_is_evicted() {
     assert_eq!(client.get_power_state().await.unwrap(), "power_bat");
     runtime.shutdown(Duration::from_secs(1)).await;
 }
+
+#[tokio::test]
+async fn r8_untested_dbus_methods_and_signals() {
+    let root = tempfile::tempdir().unwrap();
+    write_distinct_power_profiles(root.path());
+    let (backend, _platform, sysfs, _lighting) = build_test_backend(root.path());
+    let name = unique_bus_name("com.tuxedocomputers.uccd.test.r8cov");
+    let rt = start_runtime(backend, name, true).await;
+    let client_conn = session_conn().await;
+    let proxy = uccd_proxy(&client_conn, name).await;
+
+    // 1. All 11 previously untested Uccd D-Bus RPC methods.
+    let version = proxy.uccd_version().await.unwrap();
+    assert!(!version.trim().is_empty(), "UccdVersion must be non-empty");
+
+    let power_dev_status: serde_json::Value =
+        serde_json::from_str(&proxy.get_power_device_status_json().await.unwrap()).unwrap();
+    assert!(power_dev_status.is_array() || power_dev_status.is_object());
+
+    let default_prof: serde_json::Value =
+        serde_json::from_str(&proxy.get_default_values_profile_json().await.unwrap()).unwrap();
+    assert!(default_prof.get("name").is_some());
+
+    let kb_caps: serde_json::Value = serde_json::from_str(
+        &proxy
+            .get_keyboard_backlight_capabilities_json()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(kb_caps["zones"], 1);
+
+    assert_eq!(proxy.get_fans_min_speed().await.unwrap(), 20);
+    assert!(proxy.get_fans_off_available().await.unwrap());
+    let _max_nv_limit = proxy.get_nvidia_power_ctrl_max_power_limit().await.unwrap();
+    let _wc_avail = proxy.get_water_cooler_available().await.unwrap();
+    assert!(proxy.get_water_cooler_supported().await.unwrap());
+    assert!(proxy.get_ctgp_adjustment_supported().await.unwrap());
+    assert!(proxy.get_hwp_dynamic_boost_supported().await.unwrap());
+
+    // 2. All 3 previously untested D-Bus signals:
+    //    LightbarSettingsChanged, PowerStateChanged, PowerPolicyChanged.
+    let mut sig_lightbar = std::pin::pin!(proxy.receive_lightbar_settings_changed().await.unwrap());
+    let mut sig_power_state = std::pin::pin!(proxy.receive_power_state_changed().await.unwrap());
+    let mut sig_power_policy = std::pin::pin!(proxy.receive_power_policy_changed().await.unwrap());
+
+    let lb_json = proxy.get_lightbar_settings_json().await.unwrap();
+    assert!(proxy.set_lightbar_settings_json(&lb_json).await.unwrap());
+    let lb_evt = tokio::time::timeout(
+        Duration::from_secs(2),
+        std::future::poll_fn(|cx| sig_lightbar.as_mut().poll_next(cx)),
+    )
+    .await;
+    assert!(
+        matches!(lb_evt, Ok(Some(_))),
+        "expected LightbarSettingsChanged signal after SetLightbarSettingsJSON"
+    );
+
+    // Ensure power_policy baseline is initialized, then switch AC -> BAT to trigger
+    // PowerStateChanged and PowerPolicyChanged.
+    let _ = proxy.get_power_policy_json().await.unwrap();
+    set_battery_files(&sysfs, root.path());
+
+    let ps_evt = tokio::time::timeout(
+        Duration::from_secs(3),
+        std::future::poll_fn(|cx| sig_power_state.as_mut().poll_next(cx)),
+    )
+    .await;
+    assert!(
+        matches!(ps_evt, Ok(Some(_))),
+        "expected PowerStateChanged signal after AC -> BAT transition"
+    );
+
+    let pp_evt = tokio::time::timeout(
+        Duration::from_secs(3),
+        std::future::poll_fn(|cx| sig_power_policy.as_mut().poll_next(cx)),
+    )
+    .await;
+    assert!(
+        matches!(pp_evt, Ok(Some(_))),
+        "expected PowerPolicyChanged signal after AC -> BAT transition"
+    );
+
+    rt.shutdown(Duration::from_secs(1)).await;
+}

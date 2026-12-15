@@ -40,8 +40,10 @@ use uccd::{LidPolicyConfig, LiveUccdBackend, UccdDependencies};
 // ============================================================================
 
 type HookFn = Box<dyn FnOnce() + Send>;
+type HookUntilFn = Box<dyn FnMut() -> bool + Send>;
 type TdpHookFn = Box<dyn FnOnce(usize, i32) + Send>;
 type SysfsHookFn = Box<dyn FnOnce(&Path, &str) + Send>;
+type SysfsHookUntilFn = Box<dyn FnMut(&Path, &str) -> bool + Send>;
 
 fn io_err(msg: &'static str) -> PlatformError {
     PlatformError::Io {
@@ -341,6 +343,7 @@ struct Wave4Sysfs {
     fail_write_substrs: Mutex<Vec<String>>,
     fail_read_substr: Mutex<Option<String>>,
     write_hooks: Mutex<HashMap<String, SysfsHookFn>>,
+    write_hooks_until: Mutex<Vec<(String, SysfsHookUntilFn)>>,
     read_hooks: Mutex<HashMap<String, HookFn>>,
 }
 
@@ -351,6 +354,7 @@ impl Wave4Sysfs {
             fail_write_substrs: Mutex::new(Vec::new()),
             fail_read_substr: Mutex::new(None),
             write_hooks: Mutex::new(HashMap::new()),
+            write_hooks_until: Mutex::new(Vec::new()),
             read_hooks: Mutex::new(HashMap::new()),
         })
     }
@@ -381,6 +385,17 @@ impl Wave4Sysfs {
             .insert(substr.to_string(), Box::new(f));
     }
 
+    fn on_write_matching_until(
+        &self,
+        substr: &str,
+        f: impl FnMut(&Path, &str) -> bool + Send + 'static,
+    ) {
+        self.write_hooks_until
+            .lock()
+            .unwrap()
+            .push((substr.to_string(), Box::new(f)));
+    }
+
     fn on_read_matching(&self, substr: &str, f: impl FnOnce() + Send + 'static) {
         self.read_hooks
             .lock()
@@ -392,6 +407,7 @@ impl Wave4Sysfs {
         self.set_fail_write(None);
         self.set_fail_read(None);
         self.write_hooks.lock().unwrap().clear();
+        self.write_hooks_until.lock().unwrap().clear();
         self.read_hooks.lock().unwrap().clear();
     }
 }
@@ -427,6 +443,31 @@ impl Sysfs for Wave4Sysfs {
         if let Some(f) = hook {
             f(path, content);
         }
+        let matching_until = {
+            let mut list = self.write_hooks_until.lock().unwrap();
+            let mut matched = Vec::new();
+            let mut rest = Vec::with_capacity(list.len());
+            for (pat, f) in list.drain(..) {
+                if p_str.contains(pat.as_str()) {
+                    matched.push((pat, f));
+                } else {
+                    rest.push((pat, f));
+                }
+            }
+            *list = rest;
+            matched
+        };
+        if !matching_until.is_empty() {
+            let mut keep = Vec::new();
+            for (pat, mut f) in matching_until {
+                if !f(path, content) {
+                    keep.push((pat, f));
+                }
+            }
+            if !keep.is_empty() {
+                self.write_hooks_until.lock().unwrap().extend(keep);
+            }
+        }
         let matched = self
             .fail_write_substrs
             .lock()
@@ -455,6 +496,7 @@ struct Wave4Lighting {
     inner: Arc<MockLightingTransport>,
     fail_kb_write: AtomicBool,
     on_kb_write: Mutex<Option<HookFn>>,
+    on_kb_write_until: Mutex<Option<HookUntilFn>>,
     on_kb_read: Mutex<Option<HookFn>>,
 }
 
@@ -464,6 +506,7 @@ impl Wave4Lighting {
             inner,
             fail_kb_write: AtomicBool::new(false),
             on_kb_write: Mutex::new(None),
+            on_kb_write_until: Mutex::new(None),
             on_kb_read: Mutex::new(None),
         })
     }
@@ -471,6 +514,7 @@ impl Wave4Lighting {
     fn reset_faults(&self) {
         self.fail_kb_write.store(false, Ordering::SeqCst);
         *self.on_kb_write.lock().unwrap() = None;
+        *self.on_kb_write_until.lock().unwrap() = None;
         *self.on_kb_read.lock().unwrap() = None;
     }
 }
@@ -496,6 +540,15 @@ impl LightingTransport for Wave4Lighting {
         let hook = self.on_kb_write.lock().unwrap().take();
         if let Some(f) = hook {
             f();
+        }
+        let hook_until = self.on_kb_write_until.lock().unwrap().take();
+        if let Some(mut f) = hook_until {
+            if !f() {
+                let mut slot = self.on_kb_write_until.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(f);
+                }
+            }
         }
         if self.fail_kb_write.load(Ordering::SeqCst) {
             return Err(LightingError::WriteFailed(
@@ -922,6 +975,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             )
         });
         wait_caller_started(&caller_started, &gate, "C1 caller");
+        // StateStore's internal std::sync::Mutex has no pre-lock hook; brief yield lets caller block on it.
         std::thread::sleep(Duration::from_millis(25));
         gate.release();
         holder.join().unwrap();
@@ -962,6 +1016,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             )
         });
         wait_caller_started(&caller2_started, &gate2, "C2 caller");
+        // StateStore's internal std::sync::Mutex has no pre-lock hook; brief yield lets caller block on it.
         std::thread::sleep(Duration::from_millis(25));
         gate2.release();
         holder2.join().unwrap();
@@ -994,6 +1049,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             )
         });
         wait_caller_started(&caller3_started, &gate3, "C3 caller");
+        // StateStore's internal std::sync::Mutex has no pre-lock hook; brief yield lets caller block on it.
         std::thread::sleep(Duration::from_millis(25));
         gate3.release();
         holder3.join().unwrap();
@@ -2230,7 +2286,7 @@ fn phase3_persistence_state_map_delete_reconcile_and_journal_edges() {
 
 #[test]
 fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum ContentionMode {
         AbortAtEntry,     // 1677
         KbReverifyOk,     // 1922, 1930
@@ -2309,12 +2365,20 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(waiter_done_p2.load(Ordering::SeqCst));
-        // Wait for Thread B to finish its KB Phase 2 call and park on `hw_reconcile_lock`.
+        // Wait for Thread B to finish its KB Phase 2 call and park on `hw_reconcile_lock` (std::sync::Mutex has no pre-lock hook).
         std::thread::sleep(Duration::from_millis(25));
 
         // Release Thread A to finish rollback (bumping kb/cpu/charging/brightness seqs) and drop
         // `hw_reconcile_lock`, arming the exact Phase 3 hook for Thread B right before release.
         let b_arm = Arc::clone(&rig.backend);
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let expect_hook_fired = matches!(
+            mode,
+            ContentionMode::AbortAfterKb
+                | ContentionMode::AbortAfterCharge
+                | ContentionMode::AbortAfterCpu
+                | ContentionMode::AbortAfterBright
+        );
         match mode {
             ContentionMode::AbortAtEntry => {
                 // Poison EC while Thread A finishes; Thread B hits line 1677 on Phase 3 entry!
@@ -2332,36 +2396,56 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
             }
             ContentionMode::AbortAfterKb => {
                 let tid = Arc::clone(&b_tid);
-                *rig.lighting.on_kb_write.lock().unwrap() = Some(Box::new(move || {
+                let fired = Arc::clone(&hook_fired);
+                *rig.lighting.on_kb_write_until.lock().unwrap() = Some(Box::new(move || {
                     if tid.get().copied() == Some(std::thread::current().id()) {
                         poison_ec(&b_arm);
+                        fired.store(true, Ordering::SeqCst);
+                        true
+                    } else {
+                        false
                     }
                 }));
             }
             ContentionMode::AbortAfterCharge => {
                 let tid = Arc::clone(&b_tid);
+                let fired = Arc::clone(&hook_fired);
                 rig.sysfs
-                    .on_write_matching("charge_control_end_threshold", move |_, _| {
+                    .on_write_matching_until("charge_control_end_threshold", move |_, _| {
                         if tid.get().copied() == Some(std::thread::current().id()) {
                             poison_ec(&b_arm);
+                            fired.store(true, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
                         }
                     });
             }
             ContentionMode::AbortAfterCpu => {
                 let tid = Arc::clone(&b_tid);
+                let fired = Arc::clone(&hook_fired);
                 rig.sysfs
-                    .on_write_matching("energy_performance_preference", move |_, _| {
+                    .on_write_matching_until("energy_performance_preference", move |_, _| {
                         if tid.get().copied() == Some(std::thread::current().id()) {
                             poison_ec(&b_arm);
+                            fired.store(true, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
                         }
                     });
             }
             ContentionMode::AbortAfterBright => {
                 let tid = Arc::clone(&b_tid);
+                let fired = Arc::clone(&hook_fired);
                 rig.sysfs
-                    .on_write_matching("intel_backlight/brightness", move |_, _| {
+                    .on_write_matching_until("intel_backlight/brightness", move |_, _| {
                         if tid.get().copied() == Some(std::thread::current().id()) {
                             poison_ec(&b_arm);
+                            fired.store(true, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
                         }
                     });
             }
@@ -2371,6 +2455,12 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
         let res_a = h_a.join().unwrap();
         let res_b = h_b.join().unwrap();
         assert!(!res_a, "Thread A must fail after profile_gen supersession");
+        if expect_hook_fired {
+            assert!(
+                hook_fired.load(Ordering::SeqCst),
+                "Thread B must have fired Phase 3 abort hook for {mode:?}"
+            );
+        }
         if matches!(mode, ContentionMode::KbReverifyOk) {
             // Thread A advanced tx_engine profile_gen to 999_999, so Thread B's Phase 3
             // reverifications (1922, 1930) all execute before Phase 3 commit is superseded.

@@ -255,11 +255,12 @@ fn exec_core_cmd(
 }
 
 type WriteHookFn = Box<dyn Fn(&str) -> Option<io::Error> + Send + Sync>;
+type SharedWriteHookFn = Arc<dyn Fn(&str) -> Option<io::Error> + Send + Sync>;
 
 struct HookSysfs {
     inner: Arc<MockSysfs>,
     fail_reads: Mutex<HashSet<PathBuf>>,
-    on_write: Mutex<HashMap<PathBuf, WriteHookFn>>,
+    on_write: Mutex<HashMap<PathBuf, SharedWriteHookFn>>,
 }
 
 impl HookSysfs {
@@ -283,7 +284,7 @@ impl HookSysfs {
     fn set_write_hook(&self, path: PathBuf, hook: Option<WriteHookFn>) {
         let mut guard = self.on_write.lock().unwrap();
         if let Some(h) = hook {
-            guard.insert(path, h);
+            guard.insert(path, Arc::from(h));
         } else {
             guard.remove(&path);
         }
@@ -302,10 +303,8 @@ impl Sysfs for HookSysfs {
     }
 
     fn write(&self, path: &Path, value: &str) -> io::Result<()> {
-        let err = {
-            let guard = self.on_write.lock().unwrap();
-            guard.get(path).and_then(|h| h(value))
-        };
+        let hook = self.on_write.lock().unwrap().get(path).cloned();
+        let err = hook.and_then(|h| h(value));
         if let Some(e) = err {
             return Err(e);
         }
@@ -908,6 +907,7 @@ fn charging_apply_for_profile_rollback_and_unmanaged_baseline_restore() {
         prof_b.name = "Chg B".into();
         prof_b.charging.start_threshold = None;
         prof_b.charging.end_threshold = None;
+        prof_b.display.brightness = 75;
         assert!(backend.save_custom_profile(&serde_json::to_string(&prof_b).unwrap()));
 
         assert!(backend.set_active_profile(&prof_b.id));
@@ -931,34 +931,48 @@ fn charging_apply_for_profile_rollback_and_unmanaged_baseline_restore() {
             })),
         );
 
+        let t2_entered_p2 = Arc::new(AtomicBool::new(false));
+        let t2_entered_p2_c = Arc::clone(&t2_entered_p2);
+        let armed_for_t2 = Arc::new(AtomicBool::new(false));
+        let armed_for_t2_c = Arc::clone(&armed_for_t2);
+        hook_sysfs.set_write_hook(
+            tmp.path()
+                .join("sys/class/backlight/intel_backlight/brightness"),
+            Some(Box::new(move |_| {
+                if armed_for_t2_c.load(Ordering::SeqCst) {
+                    t2_entered_p2_c.store(true, Ordering::SeqCst);
+                }
+                None
+            })),
+        );
         let b1 = Arc::clone(&backend);
         let id_a = prof_a.id.clone();
         let t1 = std::thread::spawn(move || b1.set_active_profile(&id_a));
 
         entered.wait();
+        armed_for_t2.store(true, Ordering::SeqCst);
         let b2 = Arc::clone(&backend);
         let id_b = prof_b.id.clone();
-        let t2_started = Arc::new(AtomicBool::new(false));
-        let t2_started_c = Arc::clone(&t2_started);
-        let t2 = std::thread::spawn(move || {
-            t2_started_c.store(true, Ordering::Release);
-            b2.set_active_profile(&id_b)
-        });
-        while !t2_started.load(Ordering::Acquire) {
-            std::thread::yield_now();
+        let t2 = std::thread::spawn(move || b2.set_active_profile(&id_b));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !t2_entered_p2.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for superseding profile B to enter Phase 2 while profile A is paused"
+            );
+            std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(20));
         release.wait();
 
-        let r1 = t1.join().unwrap();
+        let _r1 = t1.join().unwrap();
         let r2 = t2.join().unwrap();
         assert!(
             fired.load(Ordering::SeqCst),
             "write hook must have paused profile A so profile B could supersede it"
         );
         assert!(
-            r1 || r2,
-            "at least one concurrent set_active_profile call must succeed"
+            r2,
+            "superseding profile B set_active_profile call must succeed"
         );
         let final_profile: Value =
             serde_json::from_str(&backend.get_active_profile_json()).unwrap();
@@ -975,22 +989,8 @@ fn charging_apply_for_profile_rollback_and_unmanaged_baseline_restore() {
                     .join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
             )
             .unwrap();
-        if r2 && !r1 {
-            assert_eq!(final_id, prof_b.id);
-            assert_eq!((cur_start.as_str(), cur_end.as_str()), ("40", "95"));
-        } else if r1 && !r2 {
-            assert_eq!(final_id, prof_a.id);
-            assert_eq!((cur_start.as_str(), cur_end.as_str()), ("60", "80"));
-        } else {
-            assert!(
-                final_id == prof_a.id || final_id == prof_b.id,
-                "unexpected final active profile id: {final_id}"
-            );
-            assert!(
-                (cur_start.as_str(), cur_end.as_str()) == ("40", "95")
-                    || (cur_start.as_str(), cur_end.as_str()) == ("60", "80")
-            );
-        }
+        assert_eq!(final_id, prof_b.id);
+        assert_eq!((cur_start.as_str(), cur_end.as_str()), ("40", "80"));
     }
 }
 
