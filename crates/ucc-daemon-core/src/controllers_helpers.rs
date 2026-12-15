@@ -101,9 +101,6 @@ pub(crate) fn commit_sequenced<F>(
 where
     F: FnOnce(&mut StateTransition<'_>),
 {
-    if seq <= committed_seq.load(Ordering::Acquire) {
-        return state_store.load().published_revision;
-    }
     match state_store.try_commit_transition_result(None, |st| {
         if seq <= committed_seq.load(Ordering::Acquire) {
             return Err(());
