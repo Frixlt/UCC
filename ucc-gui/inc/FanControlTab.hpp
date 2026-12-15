@@ -83,9 +83,6 @@ public:
   /** Start/stop water cooler polling based on enable state. */
   void updateWaterCoolerPolling();
 
-  QString currentFanProfile() const { return m_currentFanProfile; }
-  void setCurrentFanProfile( const QString &name ) { m_currentFanProfile = name; }
-
   /** Reload combo items from daemon + custom store. */
   void reloadFanProfiles();
 
@@ -153,7 +150,6 @@ private:
   QPushButton *m_copyFanProfileButton = nullptr;
   QPushButton *m_removeFanProfileButton = nullptr;
   QStringList m_builtinFanProfiles;
-  QString m_currentFanProfile;
 
   // Fan curve editors
   FanCurveEditorWidget *m_cpuFanCurveEditor = nullptr;

@@ -37,12 +37,6 @@ impl LidDisplayHandler {
         }
     }
 
-    pub fn policy_changed(&mut self, json: &str) {
-        if let Ok(val) = serde_json::from_str::<Value>(json) {
-            self.policy_value_changed(&val);
-        }
-    }
-
     pub fn device_settings_changed(&mut self, json: &str) {
         if let Ok(val) = serde_json::from_str::<Value>(json) {
             self.lid_config = val

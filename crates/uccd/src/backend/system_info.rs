@@ -118,6 +118,16 @@ impl LiveUccdBackend {
     fn lookup_pci_ids_in_file(path: &str, vendor: u32, device: u32) -> Option<String> {
         use std::io::{BufRead as _, Read as _};
         const MAX_PCI_IDS_BYTES: u64 = 4 * 1024 * 1024;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY | nix::libc::O_CLOEXEC)
+                .open(path)
+                .ok()?
+        };
+        #[cfg(not(unix))]
         let file = std::fs::File::open(path).ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;
@@ -634,6 +644,15 @@ impl LiveUccdBackend {
         if let Some(bin) = MODINFO_BINS.into_iter().find(|p| Path::new(p).is_file()) {
             match std::process::Command::new(bin)
                 .args(["-k", kernel, "-F", "srcversion", module_name])
+                .env_remove("LD_PRELOAD")
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("LD_AUDIT")
+                .env(
+                    "PATH",
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                )
+                .env("LANG", "C")
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -697,42 +716,12 @@ impl LiveUccdBackend {
                     // Only collect stdout when the child exited normally, and bound the wait so a
                     // grandchild holding the pipe fd open cannot block forever on `handle.join()`.
                     let stdout_bytes = if exit_status.is_some() {
-                        match reader {
-                            Some((handle, rx)) => match rx.recv_timeout(READER_DRAIN_TIMEOUT) {
-                                Ok(bytes) => {
-                                    if let Err(err) = handle.join() {
-                                        tracing::warn!(
-                                            ?err,
-                                            "modinfo stdout reader thread panicked"
-                                        );
-                                    }
-                                    Some(bytes)
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                    aborted = true;
-                                    tracing::warn!(
-                                        "Timed out draining modinfo stdout reader thread; detaching"
-                                    );
-                                    None
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                    aborted = true;
-                                    if let Err(err) = handle.join() {
-                                        tracing::warn!(
-                                            ?err,
-                                            "modinfo stdout reader thread panicked"
-                                        );
-                                    } else {
-                                        tracing::warn!("modinfo stdout reader thread disconnected unexpectedly");
-                                    }
-                                    None
-                                }
-                            },
-                            None => {
-                                aborted = true;
-                                None
-                            }
+                        let drained =
+                            super::drain_reader_thread("modinfo", reader, READER_DRAIN_TIMEOUT);
+                        if drained.is_none() {
+                            aborted = true;
                         }
+                        drained
                     } else {
                         drop(reader);
                         None

@@ -67,13 +67,24 @@ inline bool importDesktopPreferences(const QString &path, QString &error) {
   }
   QSettings desktop("UniwillControlCenter", "desktop"),
       appearance("UniwillControlCenter", "appearance");
+  const bool hadDesktop = desktop.contains("startMinimized");
+  const QVariant prevDesktop = desktop.value("startMinimized");
   desktop.setValue("startMinimized", settings["startMinimized"].toBool());
+  desktop.sync();
+  if (desktop.status() != QSettings::NoError) {
+    error = "Could not save desktop preferences";
+    return false;
+  }
   appearance.setValue("themeMode",
                       theme == "light" ? 0 : theme == "dark" ? 1 : 2);
-  desktop.sync();
   appearance.sync();
-  if (desktop.status() != QSettings::NoError ||
-      appearance.status() != QSettings::NoError) {
+  if (appearance.status() != QSettings::NoError) {
+    if (hadDesktop) {
+      desktop.setValue("startMinimized", prevDesktop);
+    } else {
+      desktop.remove("startMinimized");
+    }
+    desktop.sync();
     error = "Could not save desktop preferences";
     return false;
   }

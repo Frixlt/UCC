@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
-use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH, DBUS_SERVICE};
+use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH};
 use ucc_desktop::{
     activate_or_launch_gui, spawn_tray_bounded_with_quit, update_fan_auto,
     update_water_cooler_state, TrayAction,
@@ -57,13 +57,7 @@ fn write_rpc_timeout_duration() -> Duration {
     })
 }
 
-fn parse_env_bool(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
+use ucc_dbus::parse_env_bool;
 
 fn parse_preview_env(preview_env: Option<&str>) -> bool {
     preview_env.and_then(parse_env_bool).unwrap_or(false)
@@ -73,17 +67,15 @@ fn resolve_uccd_dbus_target(
     service_env: Option<&str>,
     session_env: Option<&str>,
 ) -> (String, bool) {
-    let custom_service = service_env
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let explicit_session = session_env.and_then(parse_env_bool);
-    let use_session = explicit_session.unwrap_or(custom_service.is_some());
-    let service_name = custom_service.unwrap_or_else(|| DBUS_SERVICE.to_string());
-    (service_name, use_session)
+    let target = ucc_dbus::resolve_dbus_target(service_env, session_env);
+    (target.service_name, target.use_session)
 }
 
-fn install_shutdown_watch() -> (watch::Sender<bool>, watch::Receiver<bool>) {
+fn install_shutdown_watch() -> (
+    watch::Sender<bool>,
+    watch::Receiver<bool>,
+    tokio::task::JoinHandle<()>,
+) {
     let (tx, rx) = watch::channel(false);
     let signal_tx = tx.clone();
     let mut sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
@@ -109,7 +101,7 @@ fn install_shutdown_watch() -> (watch::Sender<bool>, watch::Receiver<bool>) {
             None
         }
     };
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let sigint_fut = async {
             match sigint.as_mut() {
                 Some(s) => {
@@ -144,7 +136,7 @@ fn install_shutdown_watch() -> (watch::Sender<bool>, watch::Receiver<bool>) {
         }
         signal_tx.send_replace(true);
     });
-    (tx, rx)
+    (tx, rx, handle)
 }
 
 enum RpcError {
@@ -1408,7 +1400,7 @@ async fn main() {
 
     tracing_subscriber::fmt::init();
 
-    let (shutdown_tx, shutdown_rx) = install_shutdown_watch();
+    let (shutdown_tx, shutdown_rx, shutdown_task) = install_shutdown_watch();
 
     let preview = ucc_config::is_read_only_preview()
         || args.iter().any(|a| a == "--preview")
@@ -1423,7 +1415,15 @@ async fn main() {
     let mut session_stop_rx = shutdown_rx.clone();
     let singleton_conn = tokio::select! {
         biased;
-        _ = session_stop_rx.wait_for(|&stop| stop) => return,
+        _ = session_stop_rx.wait_for(|&stop| stop) => {
+            shutdown_task.abort();
+            if let Err(err) = shutdown_task.await {
+                if err.is_panic() {
+                    warn!(error = %err, "Shutdown signal watch task panicked");
+                }
+            }
+            return;
+        }
         res = tokio::time::timeout(startup_timeout, Connection::session()) => match res {
             Ok(Ok(c)) => c,
             Ok(Err(err)) => {
@@ -2142,8 +2142,16 @@ async fn main() {
                     conn_pair = tokio::select! {
                         biased;
                         _ = inner_stop_rx.wait_for(|&stop| stop) => break,
-                        res = tokio::time::timeout(rpc_timeout_duration(), connect_uccd()) => {
-                            res.ok().and_then(Result::ok)
+                        res = tokio::time::timeout(rpc_timeout_duration(), connect_uccd()) => match res {
+                            Ok(Ok(pair)) => Some(pair),
+                            Ok(Err(err)) => {
+                                tracing::debug!(error = %err, "Failed to reconnect to uccd");
+                                None
+                            }
+                            Err(_) => {
+                                tracing::debug!("Timed out reconnecting to uccd");
+                                None
+                            }
                         }
                     };
                     if let Some((ref conn, ref proxy)) = conn_pair {
@@ -2378,6 +2386,12 @@ async fn main() {
         .is_err()
     {
         warn!("Timed out waiting for tray handle shutdown");
+    }
+    shutdown_task.abort();
+    if let Err(err) = shutdown_task.await {
+        if err.is_panic() {
+            warn!(error = %err, "Shutdown signal watch task panicked");
+        }
     }
 }
 

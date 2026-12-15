@@ -23,25 +23,15 @@ mod unix_impl {
         SleepOperations, SleepState, SleepStateStore, WakeupPolicy, ENV_PLATFORM_BACKEND,
     };
 
-    fn parse_env_bool(raw: &str) -> Option<bool> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Some(true),
-            "0" | "false" | "no" | "off" => Some(false),
-            _ => None,
-        }
-    }
-
     fn resolve_dbus_targets(
         service_env: Option<&str>,
         session_env: Option<&str>,
     ) -> (bool, Vec<(String, &'static str, &'static str)>) {
+        let target = ucc_dbus::resolve_dbus_target(service_env, session_env);
         let custom_service = service_env
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let use_session = session_env
-            .and_then(parse_env_bool)
-            .unwrap_or(custom_service.is_some());
         let targets = match custom_service {
             Some(svc) if svc == DBUS_SERVICE_ALT => vec![
                 (svc.clone(), DBUS_PATH_ALT, DBUS_INTERFACE_ALT),
@@ -57,7 +47,7 @@ mod unix_impl {
                 ),
             ],
         };
-        (use_session, targets)
+        (target.use_session, targets)
     }
     const MAX_CHILD_OUTPUT_BYTES: u64 = 1024 * 1024;
 

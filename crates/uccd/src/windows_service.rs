@@ -1223,9 +1223,7 @@ mod win32_scm {
         fn GetLastError() -> u32;
     }
 
-    fn encode_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
+    use ucc_dbus::encode_wide;
 
     /// Real Win32 [`ServiceStatusReporter`] backed by `advapi32::SetServiceStatus`
     /// with a late-bound atomic handle so `slot.lifecycle` can be published before

@@ -385,7 +385,7 @@ void UccdClient::connectToDaemon()
 void UccdClient::onServiceRegistered( const QString &service )
 {
   Q_UNUSED( service )
-  qInfo() << "[UccdClient] uccd appeared on the system bus — reconnecting";
+  qInfo().noquote() << QStringLiteral("[UccdClient] uccd appeared on the %1 bus — reconnecting").arg(m_useSessionBus ? QStringLiteral("session") : QStringLiteral("system"));
   const bool wasConnected = isConnected();
   connectToDaemon();
   if ( !( !wasConnected && m_connected ) )
@@ -395,7 +395,7 @@ void UccdClient::onServiceRegistered( const QString &service )
 void UccdClient::onServiceUnregistered( const QString &service )
 {
   Q_UNUSED( service )
-  qWarning() << "[UccdClient] uccd disappeared from the system bus";
+  qWarning().noquote() << QStringLiteral("[UccdClient] uccd disappeared from the %1 bus").arg(m_useSessionBus ? QStringLiteral("session") : QStringLiteral("system"));
   m_connected = false;
   m_destination.clear();
   m_interface.reset();

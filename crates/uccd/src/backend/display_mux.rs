@@ -1274,6 +1274,17 @@ impl LiveUccdBackend {
             let mut prime_cmd_failed = false;
             match std::process::Command::new(cmd)
                 .arg("query")
+                .env_remove("LD_PRELOAD")
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("LD_AUDIT")
+                .env_remove("PYTHONPATH")
+                .env_remove("PYTHONHOME")
+                .env(
+                    "PATH",
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                )
+                .env("LANG", "C")
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -1336,42 +1347,15 @@ impl LiveUccdBackend {
                     // Only collect stdout when the child exited normally, and bound the wait so a
                     // grandchild holding the pipe fd open cannot block forever on `handle.join()`.
                     let stdout_bytes = if exit_status.is_some() {
-                        match reader {
-                            Some((handle, rx)) => match rx.recv_timeout(READER_DRAIN_TIMEOUT) {
-                                Ok(bytes) => {
-                                    if let Err(err) = handle.join() {
-                                        tracing::warn!(
-                                            ?err,
-                                            "prime-select stdout reader thread panicked"
-                                        );
-                                    }
-                                    Some(bytes)
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                    prime_cmd_failed = true;
-                                    tracing::warn!(
-                                        "Timed out draining prime-select stdout reader thread; detaching"
-                                    );
-                                    None
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                    prime_cmd_failed = true;
-                                    if let Err(err) = handle.join() {
-                                        tracing::warn!(
-                                            ?err,
-                                            "prime-select stdout reader thread panicked"
-                                        );
-                                    } else {
-                                        tracing::warn!("prime-select stdout reader thread disconnected unexpectedly");
-                                    }
-                                    None
-                                }
-                            },
-                            None => {
-                                prime_cmd_failed = true;
-                                None
-                            }
+                        let drained = super::drain_reader_thread(
+                            "prime-select",
+                            reader,
+                            READER_DRAIN_TIMEOUT,
+                        );
+                        if drained.is_none() {
+                            prime_cmd_failed = true;
                         }
+                        drained
                     } else {
                         drop(reader);
                         None

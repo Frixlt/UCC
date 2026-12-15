@@ -357,11 +357,15 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
     );
 
     // 3. Invalid BusName -> rejected with exit code 2 before NameHasOwner
-    let invalid_name_out = cli_async_command_on_bus(&daemon.address, "not valid bus name!")
-        .arg("status")
-        .output()
-        .await
-        .expect("run with invalid bus name");
+    let invalid_name_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, "not valid bus name!")
+            .arg("status")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run with invalid bus name");
     assert_eq!(invalid_name_out.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&invalid_name_out.stderr).contains("Invalid D-Bus service name")
@@ -831,14 +835,19 @@ async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_repor
     // Lowering end (100 -> 80) and raising end (80 -> 90) must both succeed without calling SetChargeStartThreshold.
     let exe = env!("CARGO_BIN_EXE_ucc-cli");
     for (s, e, expected) in [("40", "80", 80), ("60", "90", 90)] {
-        let out = tokio::process::Command::new(exe)
-            .args(["charging", "set-thresholds", s, e])
-            .env("DBUS_SESSION_BUS_ADDRESS", &addr)
-            .env("UCCD_DBUS_SESSION", "1")
-            .env("UCCD_DBUS_SERVICE", &svc)
-            .output()
-            .await
-            .unwrap();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(exe)
+                .args(["charging", "set-thresholds", s, e])
+                .env("DBUS_SESSION_BUS_ADDRESS", &addr)
+                .env("UCCD_DBUS_SESSION", "1")
+                .env("UCCD_DBUS_SERVICE", &svc)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("ucc-cli command timed out")
+        .unwrap();
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -850,14 +859,19 @@ async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_repor
     assert_eq!(start_writes.load(Ordering::SeqCst), 0);
 
     // charging status --json must report available=true and endThreshold=90 even with empty charging profiles.
-    let status_out = tokio::process::Command::new(exe)
-        .args(["--json", "charging", "status"])
-        .env("DBUS_SESSION_BUS_ADDRESS", &addr)
-        .env("UCCD_DBUS_SESSION", "1")
-        .env("UCCD_DBUS_SERVICE", &svc)
-        .output()
-        .await
-        .unwrap();
+    let status_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(exe)
+            .args(["--json", "charging", "status"])
+            .env("DBUS_SESSION_BUS_ADDRESS", &addr)
+            .env("UCCD_DBUS_SESSION", "1")
+            .env("UCCD_DBUS_SERVICE", &svc)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .unwrap();
     assert_eq!(status_out.status.code(), Some(0));
     let parsed: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(parsed["available"], serde_json::json!(true));

@@ -5851,8 +5851,10 @@ impl DurableProfileJournalGuard<'_> {
             if io_state.0 == 0
                 && !self.facade.is_profile_journal_blocked()
                 && !ucc_config::is_read_only_preview()
-                && std::fs::metadata(self.journal.path())
-                    .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
+                && std::fs::symlink_metadata(self.journal.path())
+                    .map(|m| {
+                        m.is_file() && m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2
+                    })
                     .unwrap_or(false)
             {
                 if let Ok(r) = self.journal.replay_and_recover() {

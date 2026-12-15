@@ -83,9 +83,9 @@ fn parse_custom_fan_profile_only(id: &str, outer_name: &str, raw: &Value) -> Opt
     let raw_obj = raw.as_object()?;
     let id_trimmed = id.trim();
     if id_trimmed.is_empty()
-        || id_trimmed.len() > 128
+        || !ucc_dbus::is_valid_profile_label(id_trimmed)
         || id.chars().any(char::is_control)
-        || outer_name.trim().len() > 128
+        || !ucc_dbus::is_valid_profile_label(outer_name.trim())
         || outer_name.chars().any(char::is_control)
     {
         return None;
@@ -2696,9 +2696,8 @@ impl LiveUccdBackend {
         }
         let id = id.trim();
         if id.is_empty()
-            || id.len() > 128
-            || id.chars().any(char::is_control)
-            || name.trim().len() > 128
+            || !ucc_dbus::is_valid_profile_label(id)
+            || !ucc_dbus::is_valid_profile_label(name.trim())
             || name.chars().any(char::is_control)
             || json_str.trim().is_empty()
         {
@@ -3074,12 +3073,7 @@ async fn sync_wc_power_and_targets(
     let b = Arc::clone(backend);
     let res = tokio::select! {
         biased;
-        changed = stop_rx.changed() => {
-            if changed.is_err() || *stop_rx.borrow() {
-                return;
-            }
-            return;
-        }
+        _ = stop_rx.wait_for(|&stopped| stopped) => return,
         r = tokio::time::timeout(
             Duration::from_secs(10),
             crate::orchestrator::run_detached_blocking("uccd-wc-sync", move || {
@@ -3109,12 +3103,7 @@ async fn sync_wc_pwup_blocking(
     let b = Arc::clone(backend);
     let res = tokio::select! {
         biased;
-        changed = stop_rx.changed() => {
-            if changed.is_err() || *stop_rx.borrow() {
-                return;
-            }
-            return;
-        }
+        _ = stop_rx.wait_for(|&stopped| stopped) => return,
         r = tokio::time::timeout(
             Duration::from_secs(10),
             crate::orchestrator::run_detached_blocking("uccd-wc-pwup", move || {

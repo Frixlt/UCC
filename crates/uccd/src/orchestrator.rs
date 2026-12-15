@@ -243,13 +243,7 @@ async fn wait_for_predecessor_shutdown(
     }
 }
 
-fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "panic payload".to_string())
-}
+use ucc_dbus::format_panic_payload;
 
 pub async fn run_detached_blocking_value<F, T>(thread_name: &'static str, f: F) -> Result<T, String>
 where

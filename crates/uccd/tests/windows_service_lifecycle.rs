@@ -915,7 +915,13 @@ fn ucc_18_windows_stop_triggers_begin_shutdown_and_p0_before_hung_ipc_worker_exi
                 let (lock, cvar) = &*self.release;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !*guard {
-                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    let (next_guard, wait_res) = cvar
+                        .wait_timeout(guard, std::time::Duration::from_secs(10))
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                    if wait_res.timed_out() && !*guard {
+                        panic!("BlockingIpcBackend::get_device_name timed out waiting for release");
+                    }
                 }
             }
             let name = self.inner.get_device_name();

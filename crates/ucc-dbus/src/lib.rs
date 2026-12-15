@@ -67,6 +67,77 @@ pub const DBUS_PATH_ALT: &str = "/de/uniwill/uccd";
 pub const DBUS_INTERFACE: &str = "com.uniwill.uccd";
 pub const DBUS_INTERFACE_ALT: &str = "de.uniwill.uccd";
 
+/// Parse an explicit boolean environment variable (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`).
+/// Unrecognized or empty values return `None`.
+pub fn parse_env_bool(val: &str) -> Option<bool> {
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolved D-Bus service name and bus selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbusTarget {
+    pub service_name: String,
+    pub use_session: bool,
+}
+
+/// Resolve D-Bus service name and bus from optional `UCCD_DBUS_SERVICE` and `UCCD_DBUS_SESSION` values.
+///
+/// - `UCCD_DBUS_SERVICE` is trimmed and empty values are ignored (falling back to `DBUS_SERVICE`).
+/// - An explicit `UCCD_DBUS_SESSION` boolean (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`)
+///   overrides the default `custom_service.is_some()` bus selection.
+pub fn resolve_dbus_target(service_env: Option<&str>, session_env: Option<&str>) -> DbusTarget {
+    let custom_service = service_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let session_override = session_env.and_then(parse_env_bool);
+    let use_session = session_override.unwrap_or(custom_service.is_some());
+    let service_name = custom_service.unwrap_or_else(|| DBUS_SERVICE.to_string());
+    DbusTarget {
+        service_name,
+        use_session,
+    }
+}
+
+/// Format a `std::thread::JoinHandle` panic payload into a concise diagnostic string.
+pub fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic payload".to_string())
+}
+
+/// Validate that a profile ID or name is at most 128 bytes and contains no control characters.
+pub fn is_valid_profile_label(s: &str) -> bool {
+    s.len() <= 128 && !s.chars().any(char::is_control)
+}
+
+/// Encode a UTF-8 string as a NUL-terminated UTF-16 `Vec<u16>` for Win32 wide APIs.
+#[cfg(windows)]
+pub fn encode_wide(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
+}
+
 /// Returns `true` if `err` is a D-Bus or Polkit authorization failure.
 pub fn is_access_denied(err: &zbus::Error) -> bool {
     match err {

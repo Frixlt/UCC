@@ -1930,9 +1930,7 @@ mod win32 {
         fn GetSidSubAuthority(p_sid: *const c_void, n_sub_authority: u32) -> *mut u32;
     }
 
-    fn encode_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
+    use crate::encode_wide;
 
     /// RAII wrapper ensuring Win32 `HANDLE` values are always closed on drop.
     struct Win32Handle(*mut c_void);

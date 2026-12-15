@@ -129,14 +129,6 @@ pub struct Win32IpcProxy {
 }
 
 impl Win32IpcProxy {
-    pub fn from_client(client: Win32NamedPipeClient) -> Self {
-        Self {
-            client: Arc::new(Mutex::new(Some(client))),
-            pipe_path: None,
-            next_id: Arc::new(AtomicU64::new(1)),
-        }
-    }
-
     pub fn from_client_with_path(
         client: Win32NamedPipeClient,
         pipe_path: impl Into<String>,

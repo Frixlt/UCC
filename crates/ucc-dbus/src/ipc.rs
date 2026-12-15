@@ -1614,13 +1614,13 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            if id.len() > 128 || id.chars().any(char::is_control) {
+            if !crate::is_valid_profile_label(id) {
                 return IpcResponse::failure(req.id, "invalid or oversized 'id'");
             }
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if name.len() > 128 || name.chars().any(char::is_control) {
+            if !crate::is_valid_profile_label(name) {
                 return IpcResponse::failure(req.id, "invalid or oversized 'name'");
             }
             let Some(json_str) = str_param(p, "json") else {
@@ -1652,13 +1652,13 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            if id.len() > 128 || id.chars().any(char::is_control) {
+            if !crate::is_valid_profile_label(id) {
                 return IpcResponse::failure(req.id, "invalid or oversized 'id'");
             }
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if name.len() > 128 || name.chars().any(char::is_control) {
+            if !crate::is_valid_profile_label(name) {
                 return IpcResponse::failure(req.id, "invalid or oversized 'name'");
             }
             let Some(json_str) = str_param(p, "json") else {

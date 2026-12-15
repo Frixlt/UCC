@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
-use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH, DBUS_SERVICE};
+use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH};
 use ucc_session_agent::{
     DriverAlertAction, DriverAlertState, LidDisplayHandler, NotificationMonitorParser,
     PowerSourceAlertState, RefreshAdvisor, RefreshBackend, RefreshPlan,
@@ -57,26 +57,14 @@ impl ExponentialBackoff {
     }
 }
 
-fn parse_env_bool_value(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
+use ucc_dbus::parse_env_bool as parse_env_bool_value;
 
 fn resolve_uccd_dbus_target(
     custom_service: Option<&str>,
     session_flag: Option<&str>,
 ) -> (String, bool) {
-    let trimmed_service = custom_service.map(str::trim).filter(|s| !s.is_empty());
-    let use_session = session_flag
-        .and_then(parse_env_bool_value)
-        .unwrap_or(trimmed_service.is_some());
-    let service_name = trimmed_service
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| DBUS_SERVICE.to_string());
-    (service_name, use_session)
+    let target = ucc_dbus::resolve_dbus_target(custom_service, session_flag);
+    (target.service_name, target.use_session)
 }
 
 fn use_session_bus_for_lid(flag: Option<&str>) -> bool {
@@ -3166,6 +3154,11 @@ async fn main() {
         }
     }
     shutdown_task.abort();
+    if let Err(err) = shutdown_task.await {
+        if err.is_panic() {
+            warn!("Shutdown signal watch task panicked: {err}");
+        }
+    }
 }
 
 #[cfg(test)]

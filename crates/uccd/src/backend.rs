@@ -54,9 +54,36 @@ pub const ENV_PLATFORM_BACKEND: &str = "UCC_PLATFORM_BACKEND";
 /// Linux `<linux/input-event-codes.h>` keycode for `KEY_F14`.
 pub const LINUX_KEY_F14: u16 = 184;
 
-/// Returns true if `action` is a supported `0x00B0` mode-button action.
-pub fn is_valid_mode_button_action(action: &str) -> bool {
-    ucc_core::VALID_MODE_BUTTON_ACTIONS.contains(&action)
+/// Drains a bounded stdout reader thread up to `timeout`, logging panics or timeouts.
+pub(crate) fn drain_reader_thread(
+    label: &str,
+    reader: Option<(
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+    )>,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    let (handle, rx) = reader?;
+    match rx.recv_timeout(timeout) {
+        Ok(bytes) => {
+            if let Err(err) = handle.join() {
+                tracing::warn!(?err, "{label} stdout reader thread panicked");
+            }
+            Some(bytes)
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            tracing::warn!("Timed out draining {label} stdout reader thread; detaching");
+            None
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(err) = handle.join() {
+                tracing::warn!(?err, "{label} stdout reader thread panicked");
+            } else {
+                tracing::warn!("{label} stdout reader thread disconnected unexpectedly");
+            }
+            None
+        }
+    }
 }
 
 /// Joins an OS worker thread up to `deadline` without spawning auxiliary threads.
@@ -1655,7 +1682,7 @@ impl LiveUccdBackend {
         }
         if key_id == "mode_button" {
             let legacy = &settings.experimental.mode_button_0x00b0_action;
-            if is_valid_mode_button_action(legacy) {
+            if ucc_dbus::is_valid_mode_button_action(legacy) {
                 return legacy.clone();
             }
             return "firmware".to_string();

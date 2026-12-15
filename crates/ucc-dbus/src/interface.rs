@@ -500,13 +500,7 @@ impl OffloadWorkerPool {
     }
 }
 
-fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "panic payload".to_string())
-}
+use crate::format_panic_payload;
 
 async fn offload_or_impl<B, F, G, R>(
     backend: &Arc<B>,
@@ -2659,10 +2653,8 @@ macro_rules! impl_uccd_methods {
                 name: &str,
                 json: &str,
             ) -> bool {
-                if id.len() > 128
-                    || name.len() > 128
-                    || id.chars().any(char::is_control)
-                    || name.chars().any(char::is_control)
+                if !crate::is_valid_profile_label(id)
+                    || !crate::is_valid_profile_label(name)
                     || !payload_within_limit("SaveCustomKeyboardProfile", json)
                 {
                     return false;
@@ -2743,10 +2735,8 @@ macro_rules! impl_uccd_methods {
                 name: &str,
                 json: &str,
             ) -> bool {
-                if id.len() > 128
-                    || name.len() > 128
-                    || id.chars().any(char::is_control)
-                    || name.chars().any(char::is_control)
+                if !crate::is_valid_profile_label(id)
+                    || !crate::is_valid_profile_label(name)
                     || !payload_within_limit("SaveCustomFanProfile", json)
                 {
                     return false;

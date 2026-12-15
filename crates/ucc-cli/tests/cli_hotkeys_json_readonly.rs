@@ -284,11 +284,16 @@ async fn live_hotkeys_list_and_set_human_and_json() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_commands_and_version_emit_valid_json_when_json_flag_set() {
     // 1. version --json (offline)
-    let ver_out = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
-        .args(["version", "--json"])
-        .output()
-        .await
-        .expect("run ucc-cli version --json");
+    let ver_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
+            .args(["version", "--json"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli version --json");
     assert!(ver_out.status.success(), "{ver_out:?}");
     let ver_val: Value =
         serde_json::from_slice(&ver_out.stdout).expect("version --json must emit valid JSON");
@@ -352,21 +357,29 @@ async fn read_only_preview_blocks_writes_in_text_and_json_while_allowing_reads()
         .unwrap();
 
     // Read command must still succeed under UCC_READ_ONLY_PREVIEW=1
-    let read_out = cli_async_command_on_bus(&daemon.address, &svc)
-        .args(["hotkeys", "list", "--json"])
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .output()
-        .await
-        .expect("run read command");
+    let read_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &svc)
+            .args(["hotkeys", "list", "--json"])
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run read command");
     assert!(read_out.status.success(), "{read_out:?}");
 
     // Write command in text mode must fail with clear stderr
-    let text_write = cli_async_command_on_bus(&daemon.address, &svc)
-        .args(["profile", "set", "balanced"])
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .output()
-        .await
-        .expect("run write command text");
+    let text_write = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &svc)
+            .args(["profile", "set", "balanced"])
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run write command text");
     assert!(!text_write.status.success());
     let stderr = String::from_utf8_lossy(&text_write.stderr);
     assert!(
@@ -375,12 +388,16 @@ async fn read_only_preview_blocks_writes_in_text_and_json_while_allowing_reads()
     );
 
     // Write command in --json mode must fail AND emit valid JSON
-    let json_write = cli_async_command_on_bus(&daemon.address, &svc)
-        .args(["hotkeys", "set", "fn_f2", "lock_screen", "--json"])
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .output()
-        .await
-        .expect("run write command json");
+    let json_write = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &svc)
+            .args(["hotkeys", "set", "fn_f2", "lock_screen", "--json"])
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run write command json");
     assert!(!json_write.status.success());
     let val: Value = serde_json::from_slice(&json_write.stdout)
         .expect("read-only error in --json mode must output valid JSON");
@@ -494,11 +511,16 @@ async fn json_errors_for_writes_clap_and_dbus_connect() {
         &["nonexistent_cmd", "--json"][..],
         &["fan", "apply", "{not-json", "-j"][..],
     ] {
-        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
-            .args(args)
-            .output()
-            .await
-            .expect("run clap error with json");
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("ucc-cli command timed out")
+        .expect("run clap error with json");
         assert_eq!(out.status.code(), Some(1), "args={args:?}");
         let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
             panic!(
@@ -512,11 +534,15 @@ async fn json_errors_for_writes_clap_and_dbus_connect() {
 
     // 2. D-Bus connection failure with --json emits {"ok":false,"error":"..."} and exits 2
     let daemon = PrivateDbusDaemon::spawn().await;
-    let offline = cli_async_command_on_bus(&daemon.address, "com.uniwill.uccd.offline_json_test")
-        .args(["profile", "set", "balanced", "--json"])
-        .output()
-        .await
-        .expect("run offline json");
+    let offline = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, "com.uniwill.uccd.offline_json_test")
+            .args(["profile", "set", "balanced", "--json"])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run offline json");
     assert_eq!(offline.status.code(), Some(2));
     let off_val: Value = serde_json::from_slice(&offline.stdout)
         .expect("D-Bus connect error in --json mode must emit valid JSON");
@@ -616,12 +642,16 @@ async fn read_only_preview_blocks_cpu_mutations() {
         &["cpu", "epp", "power", "--json"][..],
         &["cpu", "frequency", "800", "2500", "--json"][..],
     ] {
-        let out = cli_async_command_on_bus(&daemon.address, &svc)
-            .args(args)
-            .env("UCC_READ_ONLY_PREVIEW", "1")
-            .output()
-            .await
-            .expect("run cpu mutation under read-only preview");
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            cli_async_command_on_bus(&daemon.address, &svc)
+                .args(args)
+                .env("UCC_READ_ONLY_PREVIEW", "1")
+                .output(),
+        )
+        .await
+        .expect("ucc-cli command timed out")
+        .expect("run cpu mutation under read-only preview");
         assert!(!out.status.success(), "args={args:?}");
         let val: Value = serde_json::from_slice(&out.stdout)
             .expect("cpu mutation under read-only preview must emit valid JSON");

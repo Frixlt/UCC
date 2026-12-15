@@ -285,56 +285,72 @@ async fn lib_read_only_mode_gates_mutating_run_and_import_and_allows_non_mutatin
     .expect("export valid bundle");
 
     // 1. `UCC_READ_ONLY=1` blocks `run --profile ...` (`lib.rs:88` -> true)
-    let out = cli_async_command_on_bus(&daemon.address, &svc)
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .args([
-            "run",
-            "--profile",
-            "__ucc_default_performance__",
-            "--",
-            "/bin/true",
-        ])
-        .output()
-        .await
-        .unwrap();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &svc)
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .args([
+                "run",
+                "--profile",
+                "__ucc_default_performance__",
+                "--",
+                "/bin/true",
+            ])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
     // 2. `UCC_READ_ONLY=1` allows `run -- /bin/true` without `--profile` (`lib.rs:88` -> false)
-    let out = cli_async_command_on_bus(&daemon.address, &svc)
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .args(["run", "--", "/bin/true"])
-        .output()
-        .await
-        .unwrap();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &svc)
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .args(["run", "--", "/bin/true"])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .unwrap();
     assert_eq!(out.status.code(), Some(0));
 
     // 3. `UCC_READ_ONLY=1` blocks `import` without `--dry-run` (`lib.rs:89` -> true)
-    let out = cli_async_command_on_bus(&daemon.address, &svc)
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .args([
-            "import",
-            bundle_path.to_str().unwrap(),
-            "--config",
-            out_cfg.to_str().unwrap(),
-        ])
-        .output()
-        .await
-        .unwrap();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &svc)
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .args([
+                "import",
+                bundle_path.to_str().unwrap(),
+                "--config",
+                out_cfg.to_str().unwrap(),
+            ])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
     // 4. `UCC_READ_ONLY=1` allows `import --dry-run` (`lib.rs:89` -> false)
-    let out = cli_async_command_on_bus(&daemon.address, &svc)
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .args([
-            "import",
-            bundle_path.to_str().unwrap(),
-            "--config",
-            out_cfg.to_str().unwrap(),
-            "--dry-run",
-        ])
-        .output()
-        .await
-        .unwrap();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &svc)
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .args([
+                "import",
+                bundle_path.to_str().unwrap(),
+                "--config",
+                out_cfg.to_str().unwrap(),
+                "--dry-run",
+            ])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .unwrap();
     assert_eq!(out.status.code(), Some(0));
 }
 

@@ -96,8 +96,12 @@ impl SessionReader {
     fn open_telemetry_file(path: &Path) -> std::io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt as _;
         let mut opts = fs::OpenOptions::new();
-        opts.read(true)
-            .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+        opts.read(true).custom_flags(
+            nix::libc::O_NONBLOCK
+                | nix::libc::O_CLOEXEC
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_NOCTTY,
+        );
         opts.open(path)
     }
 
@@ -118,6 +122,9 @@ impl SessionReader {
         let Ok(file) = Self::open_telemetry_file(path) else {
             return "";
         };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return "";
+        }
         if file
             .take(MAX_TELEMETRY_READ_BYTES)
             .read_to_string(buf)
@@ -216,8 +223,25 @@ impl SessionReader {
         };
 
         // SAFETY: c_path is a valid NUL-terminated path.
-        let dir_ptr = unsafe { nix::libc::opendir(c_path.as_ptr()) };
+        let fd = unsafe {
+            nix::libc::open(
+                c_path.as_ptr(),
+                nix::libc::O_RDONLY
+                    | nix::libc::O_DIRECTORY
+                    | nix::libc::O_NOFOLLOW
+                    | nix::libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: fd is a valid open directory descriptor; fdopendir takes ownership on success.
+        let dir_ptr = unsafe { nix::libc::fdopendir(fd) };
         if dir_ptr.is_null() {
+            // SAFETY: fdopendir failed so fd is still owned by us.
+            unsafe {
+                nix::libc::close(fd);
+            }
             return false;
         }
         let _guard = DirGuard(dir_ptr);

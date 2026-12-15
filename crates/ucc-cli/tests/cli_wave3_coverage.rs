@@ -537,18 +537,22 @@ async fn cli_json_version_and_read_only_guards_for_import_and_run() {
     }
 
     // UCC_READ_ONLY=1 blocks `import` (without --dry-run) (lib.rs:223).
-    let import_out = cli_async_command_on_bus(&bus.address, &svc)
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .args([
-            "--json",
-            "import",
-            bundle_path.to_str().unwrap(),
-            "--config",
-            cfg_path.to_str().unwrap(),
-        ])
-        .output()
-        .await
-        .expect("spawn import");
+    let import_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&bus.address, &svc)
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .args([
+                "--json",
+                "import",
+                bundle_path.to_str().unwrap(),
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("spawn import");
     assert_eq!(import_out.status.code(), Some(1));
     let import_stderr = String::from_utf8_lossy(&import_out.stderr);
     let import_stdout = String::from_utf8_lossy(&import_out.stdout);
@@ -558,12 +562,16 @@ async fn cli_json_version_and_read_only_guards_for_import_and_run() {
     );
 
     // UCC_READ_ONLY=1 blocks `run --profile <p>` (lib.rs:233).
-    let run_out = cli_async_command_on_bus(&bus.address, &svc)
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .args(["--json", "run", "--profile", "office", "--", "true"])
-        .output()
-        .await
-        .expect("spawn run");
+    let run_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&bus.address, &svc)
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .args(["--json", "run", "--profile", "office", "--", "true"])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("spawn run");
     assert_eq!(run_out.status.code(), Some(1));
     let run_stderr = String::from_utf8_lossy(&run_out.stderr);
     let run_stdout = String::from_utf8_lossy(&run_out.stdout);

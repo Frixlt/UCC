@@ -562,7 +562,7 @@ impl LiveUccdBackend {
         let kb_profile_id = match obj.get("keyboardProfileId") {
             Some(v) => {
                 let s = v.as_str()?.trim();
-                if s.len() > 128 || s.chars().any(char::is_control) {
+                if !ucc_dbus::is_valid_profile_label(s) {
                     return None;
                 }
                 (!s.is_empty()).then(|| s.to_string())
@@ -1923,9 +1923,8 @@ impl LiveUccdBackend {
         }
         let trimmed_id = id.trim();
         if trimmed_id.is_empty()
-            || trimmed_id.len() > 128
-            || trimmed_id.chars().any(char::is_control)
-            || name.trim().len() > 128
+            || !ucc_dbus::is_valid_profile_label(trimmed_id)
+            || !ucc_dbus::is_valid_profile_label(name.trim())
             || name.chars().any(char::is_control)
         {
             return false;
