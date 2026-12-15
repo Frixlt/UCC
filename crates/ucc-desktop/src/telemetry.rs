@@ -94,13 +94,10 @@ impl SessionReader {
     }
 
     fn open_telemetry_file(path: &Path) -> std::io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
         let mut opts = fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
-        }
+        opts.read(true)
+            .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
         opts.open(path)
     }
 
@@ -654,18 +651,15 @@ mod tests {
         assert_eq!(trimmed.len(), 64 * 1024);
 
         // 2. FIFO with no writer must return immediately without blocking.
-        #[cfg(unix)]
-        {
-            let fifo_path = root.path().join("telemetry.fifo");
-            nix::unistd::mkfifo(&fifo_path, nix::sys::stat::Mode::S_IRWXU).unwrap();
-            let started = std::time::Instant::now();
-            let fifo_out = SessionReader::read_trimmed(&fifo_path);
-            assert!(fifo_out.is_empty());
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
-                "reading FIFO blocked unexpectedly: {:?}",
-                started.elapsed()
-            );
-        }
+        let fifo_path = root.path().join("telemetry.fifo");
+        nix::unistd::mkfifo(&fifo_path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let started = std::time::Instant::now();
+        let fifo_out = SessionReader::read_trimmed(&fifo_path);
+        assert!(fifo_out.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "reading FIFO blocked unexpectedly: {:?}",
+            started.elapsed()
+        );
     }
 }

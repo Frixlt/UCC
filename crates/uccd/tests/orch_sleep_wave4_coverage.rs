@@ -593,20 +593,25 @@ struct PrivateDbusDaemon {
 #[cfg(unix)]
 impl PrivateDbusDaemon {
     fn spawn() -> Self {
-        let mut child = std::process::Command::new("dbus-daemon")
+        let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("dbus-daemon must be installed to run private D-Bus daemon tests");
-        let stdout = child.stdout.take().expect("piped stdout");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("piped stdout");
         let mut reader = std::io::BufReader::new(stdout);
         let mut line = String::new();
         std::io::BufRead::read_line(&mut reader, &mut line)
             .expect("failed reading dbus-daemon address");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 
     async fn connect(&self) -> zbus::Connection {

@@ -86,78 +86,61 @@ fn resolve_uccd_dbus_target(
 fn install_shutdown_watch() -> (watch::Sender<bool>, watch::Receiver<bool>) {
     let (tx, rx) = watch::channel(false);
     let signal_tx = tx.clone();
-    #[cfg(unix)]
-    let (mut sigint, mut sigterm, mut sighup) = {
-        let sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-        {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGINT handler: {err}");
-                None
-            }
-        };
-        let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGTERM handler: {err}");
-                None
-            }
-        };
-        let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGHUP handler: {err}");
-                None
-            }
-        };
-        (sigint, sigterm, sighup)
+    let mut sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+    {
+        Ok(s) => Some(s),
+        Err(err) => {
+            warn!("Failed to install SIGINT handler: {err}");
+            None
+        }
+    };
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        Ok(s) => Some(s),
+        Err(err) => {
+            warn!("Failed to install SIGTERM handler: {err}");
+            None
+        }
+    };
+    let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            warn!("Failed to install SIGHUP handler: {err}");
+            None
+        }
     };
     tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            let sigint_fut = async {
-                match sigint.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Received SIGINT, closing tray");
-                    }
-                    None => std::future::pending::<()>().await,
+        let sigint_fut = async {
+            match sigint.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    info!("Received SIGINT, closing tray");
                 }
-            };
-            let sigterm_fut = async {
-                match sigterm.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Received SIGTERM, closing tray");
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let sighup_fut = async {
-                match sighup.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Received SIGHUP, closing tray");
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            tokio::select! {
-                _ = sigint_fut => {}
-                _ = sigterm_fut => {}
-                _ = sighup_fut => {}
+                None => std::future::pending::<()>().await,
             }
-        }
-        #[cfg(not(unix))]
-        {
-            match tokio::signal::ctrl_c().await {
-                Ok(()) => info!("Received SIGINT, closing tray"),
-                Err(err) => {
-                    warn!("SIGINT listener failed: {err}");
-                    std::future::pending::<()>().await;
+        };
+        let sigterm_fut = async {
+            match sigterm.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    info!("Received SIGTERM, closing tray");
                 }
+                None => std::future::pending::<()>().await,
             }
+        };
+        let sighup_fut = async {
+            match sighup.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    info!("Received SIGHUP, closing tray");
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = sigint_fut => {}
+            _ = sigterm_fut => {}
+            _ = sighup_fut => {}
         }
         signal_tx.send_replace(true);
     });
@@ -2205,7 +2188,7 @@ async fn main() {
                             warn!("Ignoring SelectProfile in preview mode");
                             continue;
                         }
-                        let Some((_, ref proxy)) = conn_pair else {
+                        let Some((_, ref proxy)) = (if connected { conn_pair.as_ref() } else { None }) else {
                             warn!("Ignoring SelectProfile while uccd is disconnected");
                             continue;
                         };
@@ -2227,7 +2210,7 @@ async fn main() {
                             warn!("Ignoring ToggleFanAuto in preview mode");
                             continue;
                         }
-                        let Some((_, ref proxy)) = conn_pair else {
+                        let Some((_, ref proxy)) = (if connected { conn_pair.as_ref() } else { None }) else {
                             warn!("Ignoring ToggleFanAuto while uccd is disconnected");
                             continue;
                         };
@@ -2264,7 +2247,7 @@ async fn main() {
                             warn!("Ignoring ToggleWaterCooler on unsupported hardware");
                             continue;
                         }
-                        let Some((_, ref proxy)) = conn_pair else {
+                        let Some((_, ref proxy)) = (if connected { conn_pair.as_ref() } else { None }) else {
                             warn!("Ignoring ToggleWaterCooler while uccd is disconnected");
                             continue;
                         };
