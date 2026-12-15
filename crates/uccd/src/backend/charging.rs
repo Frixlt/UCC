@@ -888,11 +888,15 @@ impl LiveUccdBackend {
                                 + 1,
                         );
                         if has_inflight_prof || live_prof.as_deref() != Some(desc) {
-                            if (if allow_during_shutdown_rollback {
-                                self.shutdown_wait_expired.load(Ordering::SeqCst)
-                            } else {
-                                self.write_aborted_by_shutdown()
-                            }) || self.cooler_suspending.load(Ordering::SeqCst)
+                            let shutdown_aborted = || {
+                                if allow_during_shutdown_rollback {
+                                    self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                } else {
+                                    self.write_aborted_by_shutdown()
+                                }
+                            };
+                            if shutdown_aborted()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
                                 || self.is_ec_poisoned()
                             {
                                 return Err(Box::new(rb));
@@ -915,7 +919,7 @@ impl LiveUccdBackend {
                             rb.wrote_profile = true;
                             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                             let ok = self.platform.set_charging_profile(desc).is_ok()
-                                && !self.write_aborted_by_shutdown()
+                                && !shutdown_aborted()
                                 && !self.cooler_suspending.load(Ordering::SeqCst)
                                 && !self.is_ec_poisoned()
                                 && self.platform.read_charging_profile().ok().as_deref()

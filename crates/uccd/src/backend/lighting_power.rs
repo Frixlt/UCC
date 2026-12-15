@@ -635,29 +635,31 @@ impl LiveUccdBackend {
         start_epoch: Option<u64>,
         expected_seq: Option<u64>,
     ) -> KeyboardRollbackOutcome {
-        let superseded = start_epoch
-            .is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e)
-            || expected_seq.is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq);
-        if self.is_ec_poisoned() || self.is_hid_lighting_poisoned() {
-            return KeyboardRollbackOutcome::HardwareFailed;
-        }
-        if superseded {
+        let is_superseded = || {
+            start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e)
+                || expected_seq
+                    .is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq)
+        };
+        if is_superseded() {
             return KeyboardRollbackOutcome::Superseded;
         }
         if self.rollback_aborted() {
             return KeyboardRollbackOutcome::Aborted;
         }
+        if self.is_ec_poisoned() || self.is_hid_lighting_poisoned() {
+            return KeyboardRollbackOutcome::HardwareFailed;
+        }
         let blank_kb = self.effective_lid_lighting_policy().0;
         let (ok, blanked_under_lid) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if self.is_ec_poisoned() || self.is_hid_lighting_poisoned() {
-                return KeyboardRollbackOutcome::HardwareFailed;
-            }
-            if expected_seq.is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq) {
+            if is_superseded() {
                 return KeyboardRollbackOutcome::Superseded;
             }
             if self.rollback_aborted() {
                 return KeyboardRollbackOutcome::Aborted;
+            }
+            if self.is_ec_poisoned() || self.is_hid_lighting_poisoned() {
+                return KeyboardRollbackOutcome::HardwareFailed;
             }
             self.apply_keyboard_rollback_locked(&mut ctrl, snap, blank_kb)
         };
@@ -1827,7 +1829,7 @@ impl LiveUccdBackend {
                 let mut rollback_hw_failed = false;
                 if let (Some(snap), Some(seq)) = (prev_kb, my_seq) {
                     match self.restore_keyboard_rollback_if_seq(snap.clone(), seq) {
-                        KeyboardRollbackOutcome::Restored | KeyboardRollbackOutcome::Superseded => {
+                        KeyboardRollbackOutcome::Restored => {
                             for (_, existing) in
                                 self.lock_mutex(&self.in_flight_kb_baselines).iter_mut()
                             {
@@ -1836,6 +1838,7 @@ impl LiveUccdBackend {
                             *self.lock_mutex(&self.last_direct_kb_snapshot) = Some(snap);
                             self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
                         }
+                        KeyboardRollbackOutcome::Superseded => {}
                         KeyboardRollbackOutcome::HardwareFailed
                         | KeyboardRollbackOutcome::Aborted => {
                             rollback_hw_failed = true;

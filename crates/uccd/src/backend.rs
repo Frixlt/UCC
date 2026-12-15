@@ -3913,21 +3913,22 @@ impl LiveUccdBackend {
             return false;
         }
         let mut cur_target = target_id.to_string();
+        let mut cur_base_id = base_id.to_string();
         for _attempt in 0..2 {
             let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
             // Check live effective TempProfile lease to avoid TOCTOU clobbering a concurrent
             // SetTempProfile/AcquireLease AND to avoid calling `set_temp_profile("")` when a
-            // surviving lease happens to match `base_id` (which would recurse into
+            // surviving lease happens to match `cur_base_id` (which would recurse into
             // `reconcile_power_state_checked(true)`).
             let active_lease = self.facade.active_temp_profile_lease_target();
-            let active_target_now = active_lease.clone().unwrap_or_else(|| base_id.to_string());
+            let active_target_now = active_lease.clone().unwrap_or_else(|| cur_base_id.clone());
             if active_target_now != cur_target {
                 return false;
             }
             let (expected_active_id, ok) =
-                if active_lease.is_none() && (cur_target.is_empty() || cur_target == base_id) {
+                if active_lease.is_none() && (cur_target.is_empty() || cur_target == cur_base_id) {
                     (
-                        base_id.to_string(),
+                        cur_base_id.clone(),
                         self.set_temp_profile_with_resume("", allow_during_resume),
                     )
                 } else {
@@ -3954,7 +3955,7 @@ impl LiveUccdBackend {
                 let base_sync_seq = self.base_profile_sync_seq.load(Ordering::SeqCst);
                 let live_base_id = self.base_profile_id_for_current_power_state();
                 let effective_base_id = if live_base_id.is_empty() {
-                    base_id.to_string()
+                    cur_base_id.clone()
                 } else {
                     live_base_id
                 };
@@ -3981,14 +3982,20 @@ impl LiveUccdBackend {
                 if committed {
                     return true;
                 }
-                // If a concurrent M16 action changed the effective lease while we were writing
-                // hardware, converge hardware to the newer effective lease target on retry.
+                // If a concurrent M16 action changed the effective lease or base profile while
+                // we were writing hardware, converge hardware to the newer target on retry.
+                let refreshed_base = self.base_profile_id_for_current_power_state();
+                cur_base_id = if refreshed_base.is_empty() {
+                    effective_base_id
+                } else {
+                    refreshed_base
+                };
                 let latest = self
                     .facade
                     .active_temp_profile_lease_target()
-                    .unwrap_or_else(|| base_id.to_string());
+                    .unwrap_or_else(|| cur_base_id.clone());
                 if latest == cur_target {
-                    return true;
+                    return self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch;
                 }
                 cur_target = latest;
                 continue;

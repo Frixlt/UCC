@@ -343,6 +343,7 @@ struct Wave3Sysfs {
     ebusy_write_suffixes: Mutex<Vec<String>>,
     fail_write_suffixes: Mutex<Vec<String>>,
     fail_write_once_suffixes: Mutex<Vec<String>>,
+    fail_write_after_n: Mutex<Vec<(String, usize, usize)>>,
     on_read_hook: Mutex<Option<(String, SysfsHook)>>,
 }
 
@@ -353,8 +354,16 @@ impl Wave3Sysfs {
             ebusy_write_suffixes: Mutex::new(Vec::new()),
             fail_write_suffixes: Mutex::new(Vec::new()),
             fail_write_once_suffixes: Mutex::new(Vec::new()),
+            fail_write_after_n: Mutex::new(Vec::new()),
             on_read_hook: Mutex::new(None),
         }
+    }
+
+    fn set_fail_write_after_n(&self, suffix: &str, allow_first: usize) {
+        self.fail_write_after_n
+            .lock()
+            .unwrap()
+            .push((suffix.to_string(), allow_first, 0));
     }
 
     fn set_ebusy_suffix(&self, suffix: &str) {
@@ -382,6 +391,7 @@ impl Wave3Sysfs {
         self.ebusy_write_suffixes.lock().unwrap().clear();
         self.fail_write_suffixes.lock().unwrap().clear();
         self.fail_write_once_suffixes.lock().unwrap().clear();
+        self.fail_write_after_n.lock().unwrap().clear();
         *self.on_read_hook.lock().unwrap() = None;
     }
 
@@ -410,6 +420,17 @@ impl Sysfs for Wave3Sysfs {
 
     fn write(&self, path: &Path, value: &str) -> io::Result<()> {
         let p_str = path.to_string_lossy();
+        {
+            let mut rules = self.fail_write_after_n.lock().unwrap();
+            for (suffix, allow_first, count) in rules.iter_mut() {
+                if p_str.ends_with(suffix.as_str()) {
+                    *count += 1;
+                    if *count > *allow_first {
+                        return Err(io::Error::other("injected write failure after N"));
+                    }
+                }
+            }
+        }
         if self
             .ebusy_write_suffixes
             .lock()
@@ -1296,46 +1317,79 @@ fn cpu_validate_and_reapply_once_covers_gates_online_list_fallback_and_rollback(
     );
 
     // 4. Reapply fails AND rollback fails -> triggers `sync_active_profile_from_hw_readback()`.
-    mock_sysfs.set_file(
-        tmp.path()
-            .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-        "powersave",
-    );
-    mock_sysfs.set_file(
-        tmp.path()
-            .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"),
-        "3000000",
-    );
+    let gov_path = tmp
+        .path()
+        .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+    let max_freq_path = tmp
+        .path()
+        .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq");
+    mock_sysfs.set_file(&gov_path, "powersave");
+    mock_sysfs.set_file(&max_freq_path, "3000000");
     fault_sysfs.set_fail_write_suffix("scaling_max_freq");
-    // Also fail rollback of `scaling_governor` so `rollback_cpu_writes` returns false.
-    let gov_writes = Arc::new(AtomicUsize::new(0));
-    let _ = gov_writes;
-    fault_sysfs.set_fail_write_suffix("scaling_governor");
+    // Allow forward write to `scaling_governor`, then fail its rollback write so
+    // `rollback_cpu_writes` returns false and triggers `sync_active_profile_from_hw_readback()`.
+    fault_sysfs.set_fail_write_after_n("scaling_governor", 1);
     backend.validate_and_reapply_cpu_once();
+    assert_eq!(
+        mock_sysfs.read(&gov_path).unwrap().trim(),
+        "performance",
+        "forward governor write should have succeeded while rollback write failed"
+    );
+    assert_eq!(
+        mock_sysfs.read(&max_freq_path).unwrap().trim(),
+        "3000000",
+        "injected scaling_max_freq failure should leave max_freq unchanged"
+    );
     fault_sysfs.clear_faults();
 
     // 5. Reapply fails while `cooler_suspending` flips true mid-apply -> hits lines 801-808.
+    // Re-apply profile first to reset `cpu_reapply_attempts` (exhausted by subcases 2-4)
+    // and ensure EPP is configured so the read hook fires deterministically mid-apply.
+    perf.cpu.energy_performance_preference = "performance".into();
+    assert!(backend.apply_profile(&serde_json::to_string(&perf).unwrap()));
+    mock_sysfs.set_file(&gov_path, "powersave");
     mock_sysfs.set_file(
         tmp.path()
-            .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-        "powersave",
+            .join("sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
+        "balance_performance",
     );
+    let hook_fired = Arc::new(AtomicBool::new(false));
+    let hook_fired_c = hook_fired.clone();
     let backend_hook = backend.clone();
     fault_sysfs.set_on_read_hook("energy_performance_preference", move |_| {
+        hook_fired_c.store(true, Ordering::SeqCst);
         backend_hook.mark_suspending_immediate();
     });
     backend.validate_and_reapply_cpu_once();
+    assert!(
+        hook_fired.load(Ordering::SeqCst),
+        "EPP read hook must fire mid-reapply to trigger suspend abort"
+    );
+    assert!(
+        !backend.set_webcam(false),
+        "suspend fence triggered mid-apply must remain active"
+    );
 
     // 6. Gate checks when journal blocked or mutation disallowed.
     let tmp2 = tempfile::tempdir().unwrap();
     let sysfs2 = Arc::new(MockSysfs::new());
     seed_basic_sysfs(tmp2.path(), &sysfs2);
+    let gov_path2 = tmp2
+        .path()
+        .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
     let platform2 = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
     seed_platform_defaults(&platform2);
-    let backend2 = build_backend_with(tmp2.path(), platform2, sysfs2, build_lighting());
+    let backend2 = build_backend_with(tmp2.path(), platform2, sysfs2.clone(), build_lighting());
     backend2.activate_hardware();
+    assert!(backend2.apply_profile(&serde_json::to_string(&perf).unwrap()));
+    sysfs2.set_file(&gov_path2, "powersave");
     backend2.facade().mark_journal_durability_unknown();
     backend2.validate_and_reapply_cpu_once();
+    assert_eq!(
+        sysfs2.read(&gov_path2).unwrap().trim(),
+        "powersave",
+        "drifted scaling_governor must not be rewritten while journal durability is unknown"
+    );
 }
 
 // ===========================================================================

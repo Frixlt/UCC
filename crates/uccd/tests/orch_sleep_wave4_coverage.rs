@@ -987,6 +987,7 @@ async fn orchestrator_worker_panic_isolation_power_coalescing_and_disconnect_sto
 struct Wave4MockLogin1 {
     lid_closed: AtomicBool,
     inhibit_calls: Arc<AtomicUsize>,
+    inhibit_rx: Arc<Mutex<Option<std::fs::File>>>,
 }
 
 #[cfg(unix)]
@@ -1006,8 +1007,9 @@ impl Wave4MockLogin1 {
         _mode: &str,
     ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
         self.inhibit_calls.fetch_add(1, Ordering::SeqCst);
-        let (r, _w) = nix::unistd::pipe().map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        Ok(zbus::zvariant::OwnedFd::from(r))
+        let (r, w) = nix::unistd::pipe().map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        *self.inhibit_rx.lock().unwrap() = Some(std::fs::File::from(r));
+        Ok(zbus::zvariant::OwnedFd::from(w))
     }
 
     #[zbus(property)]
@@ -1041,6 +1043,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
     // while keeping P0 fence active.
     {
         let case_a_inhibit_calls = Arc::new(AtomicUsize::new(0));
+        let case_a_inhibit_rx: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
         let login_conn = daemon.connect().await;
         login_conn
             .object_server()
@@ -1049,6 +1052,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
                 Wave4MockLogin1 {
                     lid_closed: AtomicBool::new(false),
                     inhibit_calls: case_a_inhibit_calls.clone(),
+                    inhibit_rx: case_a_inhibit_rx.clone(),
                 },
             )
             .await
@@ -1087,10 +1091,9 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
             TimeoutRestore(uccd::orchestrator::set_suspend_teardown_timeout_ms_for_test(120));
 
         let fans_auto_started = Arc::new(Notify::new());
+        let fans_auto_gate: ReleaseGate = Arc::new((Mutex::new(false), Condvar::new()));
         *h.platform.on_set_fans_auto_notify.lock().unwrap() = Some(fans_auto_started.clone());
-        h.platform
-            .delay_set_fans_auto_ms
-            .store(350, Ordering::SeqCst);
+        *h.platform.set_fans_auto_release.lock().unwrap() = Some(fans_auto_gate.clone());
 
         let iface_ref = login_conn
             .object_server()
@@ -1104,13 +1107,39 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         tokio::time::timeout(Duration::from_secs(2), fans_auto_started.notified())
             .await
             .expect("timed out waiting for fans_auto_started notification");
-        // Wait past the configured 120ms PrepareForSleep teardown timeout.
-        tokio::time::sleep(Duration::from_millis(220)).await;
-        h.platform.delay_set_fans_auto_ms.store(0, Ordering::SeqCst);
+        // Wait deterministically for the 120ms teardown timeout to drop the sleep inhibitor FD
+        // while `set_fans_auto` is still held at `fans_auto_gate`.
+        let rx_file = case_a_inhibit_rx
+            .lock()
+            .unwrap()
+            .take()
+            .expect("sleep inhibitor pipe rx must be present");
+        let eof_bytes = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let mut f = rx_file;
+                let mut buf = [0u8; 8];
+                f.read(&mut buf)
+            }),
+        )
+        .await
+        .expect("timed out waiting for PrepareForSleep teardown timeout to release inhibitor")
+        .expect("spawn_blocking join")
+        .expect("read inhibitor pipe");
+        assert_eq!(
+            eof_bytes, 0,
+            "sleep inhibitor pipe must reach EOF once teardown timeout releases inhibitor"
+        );
         assert!(
             !h.backend.set_webcam(false),
             "P0 suspend fence must remain active after PrepareForSleep(true) teardown timeout"
         );
+        {
+            let (lock, cvar) = &*fans_auto_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
 
         rt.shutdown(Duration::from_secs(2)).await;
         let _ = login_conn.release_name("org.freedesktop.login1").await;
@@ -1126,6 +1155,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
                 Wave4MockLogin1 {
                     lid_closed: AtomicBool::new(true),
                     inhibit_calls: Arc::new(AtomicUsize::new(0)),
+                    inhibit_rx: Arc::new(Mutex::new(None)),
                 },
             )
             .await
@@ -1176,6 +1206,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
                 Wave4MockLogin1 {
                     lid_closed: AtomicBool::new(false),
                     inhibit_calls: case_c_inhibit_calls.clone(),
+                    inhibit_rx: Arc::new(Mutex::new(None)),
                 },
             )
             .await
@@ -1252,6 +1283,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
                 Wave4MockLogin1 {
                     lid_closed: AtomicBool::new(true),
                     inhibit_calls: Arc::new(AtomicUsize::new(0)),
+                    inhibit_rx: Arc::new(Mutex::new(None)),
                 },
             )
             .await

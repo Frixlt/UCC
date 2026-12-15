@@ -1062,7 +1062,13 @@ fn charging_direct_u8_write_fail_settings_fail_and_journal_block_under_lock() {
         entered.wait();
 
         let b2 = Arc::clone(&backend);
-        let t2 = std::thread::spawn(move || b2.set_charge_start_threshold(50));
+        let t2_ready = Arc::new(Barrier::new(2));
+        let t2_ready_c = Arc::clone(&t2_ready);
+        let t2 = std::thread::spawn(move || {
+            t2_ready_c.wait();
+            b2.set_charge_start_threshold(50)
+        });
+        t2_ready.wait();
         std::thread::sleep(Duration::from_millis(25));
         release.wait();
 
@@ -1143,7 +1149,13 @@ fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
         entered.wait();
 
         let b2 = Arc::clone(&backend);
-        let t2 = std::thread::spawn(move || b2.set_charge_type("Custom"));
+        let t2_ready = Arc::new(Barrier::new(2));
+        let t2_ready_c = Arc::clone(&t2_ready);
+        let t2 = std::thread::spawn(move || {
+            t2_ready_c.wait();
+            b2.set_charge_type("Custom")
+        });
+        t2_ready.wait();
         std::thread::sleep(Duration::from_millis(25));
         release.wait();
 
@@ -1180,7 +1192,13 @@ fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
                 let n = writes_c.fetch_add(1, Ordering::SeqCst);
                 if n == 1 {
                     let b_sup = Arc::clone(&b_clone);
-                    let handle = std::thread::spawn(move || b_sup.set_charge_type("Fast"));
+                    let sup_ready = Arc::new(Barrier::new(2));
+                    let sup_ready_c = Arc::clone(&sup_ready);
+                    let handle = std::thread::spawn(move || {
+                        sup_ready_c.wait();
+                        b_sup.set_charge_type("Fast")
+                    });
+                    sup_ready.wait();
                     std::thread::sleep(Duration::from_millis(15));
                     b_clone.mark_suspending_immediate();
                     *sup_handle_c.lock().unwrap() = Some(handle);
@@ -1242,7 +1260,13 @@ fn charging_platform_profile_journal_block_under_lock_and_reconcile_ec_poisoned(
         entered.wait();
 
         let b2 = Arc::clone(&backend);
-        let t2 = std::thread::spawn(move || b2.set_charging_profile("stationary"));
+        let t2_ready = Arc::new(Barrier::new(2));
+        let t2_ready_c = Arc::clone(&t2_ready);
+        let t2 = std::thread::spawn(move || {
+            t2_ready_c.wait();
+            b2.set_charging_profile("stationary")
+        });
+        t2_ready.wait();
         std::thread::sleep(Duration::from_millis(25));
         release.wait();
 
@@ -1306,7 +1330,10 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
         entered.wait();
 
         let b2 = Arc::clone(&backend);
+        let t2_ready = Arc::new(Barrier::new(2));
+        let t2_ready_c = Arc::clone(&t2_ready);
         let t2 = std::thread::spawn(move || {
+            t2_ready_c.wait();
             exec_core_cmd(
                 &b2,
                 CoreCommand::SetChargeThresholds {
@@ -1316,6 +1343,7 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
                 ":1.40",
             )
         });
+        t2_ready.wait();
         std::thread::sleep(Duration::from_millis(25));
         release.wait();
 
@@ -1368,8 +1396,18 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
                     if !spawned_c.swap(true, Ordering::SeqCst) {
                         let b_s = Arc::clone(&b_sup);
                         let b_e = Arc::clone(&b_sup);
-                        let h1 = std::thread::spawn(move || b_s.set_charge_start_threshold(45));
-                        let h2 = std::thread::spawn(move || b_e.set_charge_end_threshold(85));
+                        let sup_ready = Arc::new(Barrier::new(3));
+                        let r1 = Arc::clone(&sup_ready);
+                        let r2 = Arc::clone(&sup_ready);
+                        let h1 = std::thread::spawn(move || {
+                            r1.wait();
+                            b_s.set_charge_start_threshold(45)
+                        });
+                        let h2 = std::thread::spawn(move || {
+                            r2.wait();
+                            b_e.set_charge_end_threshold(85)
+                        });
+                        sup_ready.wait();
                         std::thread::sleep(Duration::from_millis(25));
                         sup_handles_c.lock().unwrap().push(h1);
                         sup_handles_c.lock().unwrap().push(h2);
@@ -1590,9 +1628,19 @@ fn dbus_webcam_brightness_lightbar_wc_under_lock_gates_and_rollback_errors() {
         entered.wait();
 
         let b_disp = Arc::clone(&backend);
-        let t_disp = std::thread::spawn(move || b_disp.set_display_brightness(45));
         let b_wc = Arc::clone(&backend);
-        let t_wc = std::thread::spawn(move || b_wc.enable_water_cooler(false));
+        let ready = Arc::new(Barrier::new(3));
+        let r_disp = Arc::clone(&ready);
+        let r_wc = Arc::clone(&ready);
+        let t_disp = std::thread::spawn(move || {
+            r_disp.wait();
+            b_disp.set_display_brightness(45)
+        });
+        let t_wc = std::thread::spawn(move || {
+            r_wc.wait();
+            b_wc.enable_water_cooler(false)
+        });
+        ready.wait();
         std::thread::sleep(Duration::from_millis(25));
         release.wait();
 

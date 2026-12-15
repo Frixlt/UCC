@@ -813,37 +813,51 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_is_x11_impl(&self) -> bool {
-        let sessions_dir = self.sys_root.join("run/systemd/sessions");
-        if let Ok(mut entries) = self.sysfs.read_dir(&sessions_dir) {
-            entries.sort();
-            for entry in entries {
-                if entry
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".ref"))
-                {
-                    continue;
-                }
-                let Ok(content) = self.sysfs.read(&entry) else {
-                    continue;
-                };
-                let mut active = false;
-                let mut session_type = None::<String>;
-                for line in content.lines() {
-                    let line = line.trim();
-                    if let Some(val) = line.strip_prefix("ACTIVE=") {
-                        active |= val.trim() == "1";
-                    } else if let Some(val) = line.strip_prefix("STATE=") {
-                        active |= val.trim() == "active";
-                    } else if let Some(val) = line.strip_prefix("TYPE=") {
-                        session_type = Some(val.trim().to_ascii_lowercase());
-                    }
-                }
-                if active {
-                    match session_type.as_deref() {
-                        Some("x11") => return true,
-                        Some("wayland") => return false,
-                        _ => {}
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if !sysfs_blocked() {
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                if !sysfs_blocked() {
+                    let sessions_dir = self.sys_root.join("run/systemd/sessions");
+                    if let Ok(mut entries) = self.sysfs.read_dir(&sessions_dir) {
+                        entries.sort();
+                        for entry in entries {
+                            if sysfs_blocked() {
+                                break;
+                            }
+                            if entry
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.ends_with(".ref"))
+                            {
+                                continue;
+                            }
+                            let Ok(content) = self.sysfs.read(&entry) else {
+                                continue;
+                            };
+                            let mut active = false;
+                            let mut session_type = None::<String>;
+                            for line in content.lines() {
+                                let line = line.trim();
+                                if let Some(val) = line.strip_prefix("ACTIVE=") {
+                                    active |= val.trim() == "1";
+                                } else if let Some(val) = line.strip_prefix("STATE=") {
+                                    active |= val.trim() == "active";
+                                } else if let Some(val) = line.strip_prefix("TYPE=") {
+                                    session_type = Some(val.trim().to_ascii_lowercase());
+                                }
+                            }
+                            if active {
+                                match session_type.as_deref() {
+                                    Some("x11") => return true,
+                                    Some("wayland") => return false,
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1266,6 +1280,7 @@ impl LiveUccdBackend {
                 });
                 let deadline = self.clock.now() + PRIME_SELECT_TIMEOUT;
                 let mut exit_status = None;
+                let mut prime_cmd_failed = false;
                 loop {
                     match child.try_wait() {
                         Ok(Some(status)) => {
@@ -1273,14 +1288,13 @@ impl LiveUccdBackend {
                             break;
                         }
                         Ok(None) => {
-                            if self.write_aborted_by_shutdown()
-                                || self.cooler_suspending.load(Ordering::SeqCst)
-                            {
+                            if sysfs_blocked() {
                                 let _ = child.kill();
                                 let _ = child.wait();
                                 return "-1".to_string();
                             }
                             if self.clock.now() >= deadline {
+                                prime_cmd_failed = true;
                                 let _ = child.kill();
                                 let _ = child.wait();
                                 break;
@@ -1288,6 +1302,7 @@ impl LiveUccdBackend {
                             std::thread::sleep(Duration::from_millis(15));
                         }
                         Err(_) => {
+                            prime_cmd_failed = true;
                             let _ = child.kill();
                             let _ = child.wait();
                             break;
@@ -1303,6 +1318,7 @@ impl LiveUccdBackend {
                             Some(bytes)
                         }
                         Err(_) => {
+                            prime_cmd_failed = true;
                             tracing::warn!(
                                 "Timed out draining prime-select stdout reader thread; detaching"
                             );
@@ -1317,11 +1333,23 @@ impl LiveUccdBackend {
                     if status.success() {
                         let stdout = String::from_utf8_lossy(&bytes);
                         if let Some(mapped) = Self::map_prime_token(&stdout) {
-                            *self.lock_mutex(&self.prime_state_cache) =
-                                Some((self.clock.now(), mapped.clone()));
+                            if !sysfs_blocked() {
+                                *self.lock_mutex(&self.prime_state_cache) =
+                                    Some((self.clock.now(), mapped.clone()));
+                            }
                             return mapped;
                         }
                     }
+                }
+                if prime_cmd_failed {
+                    if sysfs_blocked() {
+                        return "-1".to_string();
+                    }
+                    let prime_file = self.sys_root.join("etc/prime-discrete");
+                    if let Ok(raw) = self.sysfs.read(&prime_file) {
+                        return Self::map_prime_token(&raw).unwrap_or_else(|| "-1".to_string());
+                    }
+                    return "-1".to_string();
                 }
             }
         }
@@ -1339,7 +1367,7 @@ impl LiveUccdBackend {
         } else {
             ("-1".to_string(), true)
         };
-        if should_cache {
+        if should_cache && !sysfs_blocked() {
             *self.lock_mutex(&self.prime_state_cache) = Some((self.clock.now(), result.clone()));
         }
         result

@@ -503,6 +503,10 @@ impl LiveUccdBackend {
                     }
                     let mut changed = false;
                     let active_lease_target = self.facade.active_temp_profile_lease_target();
+                    let lease_mismatches_committed =
+                        active_lease_target.as_deref().is_some_and(|t| {
+                            self.resolve_temp_profile_alias(t) != committed_profile.id
+                        });
                     if allow_clear_degraded && active_lease_target.is_none() {
                         if st.desired.active_profile_id != committed_profile.id {
                             active_changed_in_publish = true;
@@ -516,7 +520,7 @@ impl LiveUccdBackend {
                             changed = true;
                         }
                     }
-                    let effective_pending = (allow_clear_degraded && active_lease_target.is_some())
+                    let effective_pending = (allow_clear_degraded && lease_mismatches_committed)
                         || reapply_pending
                         || self.mode_reapply_pending.load(Ordering::SeqCst)
                         || st.applied.durability_unknown
@@ -541,7 +545,7 @@ impl LiveUccdBackend {
                             changed = true;
                         }
                     } else if allow_clear_degraded
-                        && active_lease_target.is_none()
+                        && !lease_mismatches_committed
                         && *st.transition_status
                             == ucc_daemon_core::TransitionStatus::PartialDegraded
                         && self.facade.can_converge_status_preconditions(
