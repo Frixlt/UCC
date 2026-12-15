@@ -1038,19 +1038,19 @@ fn incomplete_rollback_marks_partial_degraded_and_records_compensation_failed() 
     assert_eq!(snap.transition_status, TransitionStatus::PartialDegraded);
     assert!(snap.applied.mode_reapply_pending);
 
-    // Durable journal must contain a CompensationFailed terminal record.
-    let journal_raw = std::fs::read_to_string(rig.backend.tx_journal().path()).unwrap();
+    // Durable journal must contain a CompensationFailed terminal record and mark the tx unresolved.
+    let report = rig.backend.tx_journal().replay_and_recover().unwrap();
     assert!(
-        journal_raw.contains("CompensationFailed")
-            || journal_raw.contains("compensation_failed")
-            || rig
-                .backend
-                .tx_journal()
-                .replay_and_recover()
-                .unwrap()
-                .unresolved_tx_ids
-                .is_empty(),
-        "Journal must persist CompensationFailed cleanly"
+        report
+            .valid_entries
+            .iter()
+            .any(|(_, e)| e.state == WriteState::CompensationFailed),
+        "Journal must persist a CompensationFailed terminal record; entries={:?}",
+        report.valid_entries
+    );
+    assert!(
+        !report.unresolved_tx_ids.is_empty(),
+        "CompensationFailed transaction must remain unresolved until subsequent convergence"
     );
 
     // Clear faults and commit a clean profile -> converges back out of PartialDegraded.
