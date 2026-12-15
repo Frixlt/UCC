@@ -1615,7 +1615,7 @@ impl UccdBackend for LiveUccdBackend {
             let key = parsed.as_str().to_string();
             if profile_id.trim().is_empty() {
                 let mut base_changed = false;
-                let mut pending_base_sync: Option<(String, u64)> = None;
+                let mut pending_base_sync: Option<(String, u64, u64)> = None;
                 let (cleared_opt, dur_unknown) = self.update_settings_with_commit_deferred(
                     |s| {
                         if self.is_tx_journal_blocked()
@@ -1636,9 +1636,11 @@ impl UccdBackend for LiveUccdBackend {
                                 || self.read_rw(&self.temp_profile_name).is_some()
                                 || pre_snap.desired.active_profile_id
                                     != pre_snap.desired.base_profile_id;
+                        let sync_seq =
+                            self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
                         if base_changed && has_active_override && !self.is_tx_journal_blocked() {
                             let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
-                            pending_base_sync = Some((next_base, commit_epoch));
+                            pending_base_sync = Some((next_base, commit_epoch, sync_seq));
                         }
                     },
                 );
@@ -1647,13 +1649,15 @@ impl UccdBackend for LiveUccdBackend {
                 }
                 let cleared = cleared_opt.is_some() && !dur_unknown;
                 if cleared {
-                    if let Some((next_base, commit_epoch)) = pending_base_sync {
+                    if let Some((next_base, commit_epoch, sync_seq)) = pending_base_sync {
                         if !self.is_tx_journal_blocked() {
                             let _ = self.facade.state_store().try_commit_transition_result(
                                 None,
                                 |st| {
                                     if self.profile_commit_epoch.load(Ordering::SeqCst)
                                         != commit_epoch
+                                        || self.base_profile_sync_seq.load(Ordering::SeqCst)
+                                            != sync_seq
                                     {
                                         return Err(());
                                     }
@@ -1726,7 +1730,7 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 } else {
                     let mut base_changed = false;
-                    let mut pending_base_sync: Option<(String, u64)> = None;
+                    let mut pending_base_sync: Option<(String, u64, u64)> = None;
                     let (updated_opt, dur_unknown) = self.update_settings_with_commit_deferred(
                         |s| {
                             if self.is_tx_journal_blocked()
@@ -1748,10 +1752,12 @@ impl UccdBackend for LiveUccdBackend {
                                     || self.read_rw(&self.temp_profile_name).is_some()
                                     || pre_snap.desired.active_profile_id
                                         != pre_snap.desired.base_profile_id;
+                            let sync_seq =
+                                self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
                             if base_changed && has_active_override && !self.is_tx_journal_blocked()
                             {
                                 let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
-                                pending_base_sync = Some((next_base, commit_epoch));
+                                pending_base_sync = Some((next_base, commit_epoch, sync_seq));
                             }
                         },
                     );
@@ -1760,13 +1766,15 @@ impl UccdBackend for LiveUccdBackend {
                     }
                     let updated = updated_opt.is_some() && !dur_unknown;
                     if updated {
-                        if let Some((next_base, commit_epoch)) = pending_base_sync {
+                        if let Some((next_base, commit_epoch, sync_seq)) = pending_base_sync {
                             if !self.is_tx_journal_blocked() {
                                 let _ = self.facade.state_store().try_commit_transition_result(
                                     None,
                                     |st| {
                                         if self.profile_commit_epoch.load(Ordering::SeqCst)
                                             != commit_epoch
+                                            || self.base_profile_sync_seq.load(Ordering::SeqCst)
+                                                != sync_seq
                                         {
                                             return Err(());
                                         }
@@ -1907,7 +1915,7 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 } else {
                     let mut base_changed = false;
-                    let mut pending_base_sync: Option<(String, u64)> = None;
+                    let mut pending_base_sync: Option<(String, u64, u64)> = None;
                     let (updated_opt, dur_unknown) = self.update_settings_with_commit_deferred(
                         |s| {
                             if self.is_tx_journal_blocked()
@@ -1937,10 +1945,12 @@ impl UccdBackend for LiveUccdBackend {
                                     || self.read_rw(&self.temp_profile_name).is_some()
                                     || pre_snap.desired.active_profile_id
                                         != pre_snap.desired.base_profile_id;
+                            let sync_seq =
+                                self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
                             if base_changed && has_active_override && !self.is_tx_journal_blocked()
                             {
                                 let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
-                                pending_base_sync = Some((next_base, commit_epoch));
+                                pending_base_sync = Some((next_base, commit_epoch, sync_seq));
                             }
                         },
                     );
@@ -1949,13 +1959,15 @@ impl UccdBackend for LiveUccdBackend {
                     }
                     let updated = updated_opt.is_some() && !dur_unknown;
                     if updated {
-                        if let Some((next_base, commit_epoch)) = pending_base_sync {
+                        if let Some((next_base, commit_epoch, sync_seq)) = pending_base_sync {
                             if !self.is_tx_journal_blocked() {
                                 let _ = self.facade.state_store().try_commit_transition_result(
                                     None,
                                     |st| {
                                         if self.profile_commit_epoch.load(Ordering::SeqCst)
                                             != commit_epoch
+                                            || self.base_profile_sync_seq.load(Ordering::SeqCst)
+                                                != sync_seq
                                         {
                                             return Err(());
                                         }
@@ -2993,7 +3005,7 @@ impl UccdBackend for LiveUccdBackend {
         }
         let domain = self.nvidia_power_offset_domain();
         self.run_arbited_write(domain, ArbiterPriority::P2Interactive, || {
-            self.set_nvidia_power_offset_impl(offset)
+            self.set_nvidia_power_offset_impl_for_domain(offset, Some(domain))
         })
         .unwrap_or(false)
     }
@@ -3705,12 +3717,17 @@ impl UccdBackend for LiveUccdBackend {
                 }) {
                 Ok(h) => h,
                 Err(err) => {
+                    tracing::error!(
+                        correlation_id,
+                        error = %err,
+                        "failed spawning action executor worker"
+                    );
                     return ExecuteActionResponseDto {
                         contract_version: CONTRACT_VERSION,
                         correlation_id,
                         outcome: ActionOutcome::Rejected(ActionError::retryable(
                             ActionErrorCode::HardwareUnavailable,
-                            format!("failed spawning action executor worker: {err}"),
+                            "action executor worker unavailable",
                         )),
                     };
                 }
@@ -4190,7 +4207,11 @@ impl LiveUccdBackend {
                             reapply_pending,
                             Some((&self.profile_commit_epoch, commit_epoch)),
                         );
-                    self.emit_profile_changed(&committed);
+                    if self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
+                        && !self.is_tx_journal_blocked()
+                    {
+                        self.emit_profile_changed(&committed);
+                    }
                     if self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
                         && self.detect_physical_power_source() == committed_phys_src
                     {

@@ -265,6 +265,7 @@ struct ScriptedTransport<C: NamedPipeConnection> {
     policy: PipeAclPolicy,
     queue: Mutex<VecDeque<C>>,
     shutdown_signaled: AtomicBool,
+    accepted_count: Arc<AtomicUsize>,
 }
 
 impl<C: NamedPipeConnection> ScriptedTransport<C> {
@@ -273,7 +274,12 @@ impl<C: NamedPipeConnection> ScriptedTransport<C> {
             policy: PipeAclPolicy::default_policy(),
             queue: Mutex::new(VecDeque::from(conns)),
             shutdown_signaled: AtomicBool::new(false),
+            accepted_count: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn accepted_count(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.accepted_count)
     }
 }
 
@@ -289,7 +295,11 @@ impl<C: NamedPipeConnection + 'static> NamedPipeTransport for ScriptedTransport<
     }
 
     fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
-        Ok(self.queue.lock().unwrap().pop_front())
+        let next = self.queue.lock().unwrap().pop_front();
+        if next.is_some() {
+            self.accepted_count.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(next)
     }
 
     fn signal_shutdown(&self) {
@@ -494,6 +504,7 @@ fn named_pipe_worker_pool_saturation_drops_pre_identified_keyed_and_unidentified
     );
 
     let transport = ScriptedTransport::new(vec![c1, c2, c3, c4, c5, c6]);
+    let accepted = transport.accepted_count();
     let server = Arc::new(
         NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()))
             .with_worker_limits(2, Duration::from_millis(35), Duration::from_secs(5))
@@ -503,8 +514,12 @@ fn named_pipe_worker_pool_saturation_drops_pre_identified_keyed_and_unidentified
     let srv = Arc::clone(&server);
     let gate_release = gate.clone();
     let releaser = std::thread::spawn(move || {
-        // Wait enough for c2, c3, c4, c6 to time out (each <= 35ms), then release c1 & c5.
-        std::thread::sleep(Duration::from_millis(220));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while accepted.load(Ordering::SeqCst) < 6 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Wait for the final connection (c6) to hit its 35ms acquire timeout before releasing.
+        std::thread::sleep(Duration::from_millis(80));
         gate_release.release();
     });
 
@@ -544,6 +559,7 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
     );
 
     let transport = ScriptedTransport::new(vec![c1, c2]);
+    let accepted = transport.accepted_count();
     let server = Arc::new(
         NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()))
             .with_worker_limits(3, Duration::ZERO, Duration::from_secs(5))
@@ -552,7 +568,12 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
 
     let g = gate.clone();
     let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while accepted.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // c2 has worker_acquire_timeout == Duration::ZERO, so a short margin after accept suffices.
+        std::thread::sleep(Duration::from_millis(25));
         g.release();
     });
     let stats = server.run_until_shutdown().unwrap();

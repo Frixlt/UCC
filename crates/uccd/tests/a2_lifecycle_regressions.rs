@@ -4477,6 +4477,7 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
     {
         struct W17Platform {
             inner: Arc<MockPlatformBackend>,
+            wmi_polls: Arc<std::sync::atomic::AtomicUsize>,
         }
         impl PlatformBackend for W17Platform {
             fn kind(&self) -> PlatformBackendKind {
@@ -4552,6 +4553,17 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
             ) -> Result<(), ucc_hardware::PlatformError> {
                 Ok(())
             }
+            fn poll_wmi_event(
+                &self,
+            ) -> Result<Option<ucc_hardware::uwcc::UwccWmiEvent>, ucc_hardware::PlatformError>
+            {
+                self.wmi_polls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(ucc_hardware::uwcc::UwccWmiEvent {
+                    timestamp_ns: 1,
+                    code: 0x00B8,
+                    payload: 0,
+                }))
+            }
         }
         let tmp = tempfile::tempdir().expect("tempdir");
         let sysfs = Arc::new(MockSysfs::new());
@@ -4578,8 +4590,10 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
         let mut caps = default_uniwill_caps();
         caps.device.fan_control = true;
         let platform = Arc::new(MockPlatformBackend::new(caps));
+        let wmi_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let wrapped = Arc::new(W17Platform {
             inner: Arc::clone(&platform),
+            wmi_polls: Arc::clone(&wmi_polls),
         });
         let b = LiveUccdBackend::new(UccdDependencies {
             device_name: "TestW17Platform".into(),
@@ -4604,6 +4618,11 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
             !avail_healthy.is_empty(),
             "healthy baseline: platform charging profiles must be non-empty"
         );
+        assert!(
+            b.poll_uwcc_wmi_event().expect("healthy WMI poll").is_some(),
+            "W19-14: healthy baseline poll_uwcc_wmi_event must return Some(event)"
+        );
+        assert_eq!(wmi_polls.load(Ordering::SeqCst), 1);
 
         assert!(
             b.set_mux_boot_mode("dgpu_only"),
@@ -4807,14 +4826,28 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
             "W18-10: read_cpu_topology_cached_json must fail closed during suspend"
         );
         assert!(
-            b.poll_uwcc_wmi_event().ok().flatten().is_none(),
+            matches!(b.poll_uwcc_wmi_event(), Ok(None)),
             "W18-12: poll_uwcc_wmi_event must return Ok(None) during suspend"
+        );
+        assert_eq!(
+            wmi_polls.load(Ordering::SeqCst),
+            1,
+            "W19-14: poll_uwcc_wmi_event must not invoke underlying platform poll during suspend"
         );
         b.on_system_resume();
 
         b.facade()
             .arbiter()
             .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::Ec);
+        assert!(
+            matches!(b.poll_uwcc_wmi_event(), Ok(None)),
+            "W18-12: poll_uwcc_wmi_event must return Ok(None) when Ec is poisoned"
+        );
+        assert_eq!(
+            wmi_polls.load(Ordering::SeqCst),
+            1,
+            "W19-14: poll_uwcc_wmi_event must not invoke underlying platform poll when Ec is poisoned"
+        );
         assert_eq!(
             b.get_charging_profiles_available(),
             "[]",
@@ -4857,7 +4890,8 @@ fn w18_journal_unknown_ctgp_and_charging_arbiter_regressions() {
     b.facade().mark_running(false);
 
     // W18-10: Healthy SysfsDevice cTGP offset must remain writable when an unrelated domain
-    // (e.g. BleCooler) is poisoned, while failing closed once SysfsDevice itself is poisoned.
+    // (e.g. BleCooler; note Ec globally fences the arbiter in ucc-daemon-core) is poisoned,
+    // while failing closed once SysfsDevice itself is poisoned.
     b.facade()
         .arbiter()
         .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::BleCooler);
@@ -4875,17 +4909,172 @@ fn w18_journal_unknown_ctgp_and_charging_arbiter_regressions() {
     );
     assert_eq!(sysfs.read(&ctgp_path).unwrap().trim(), "10");
 
-    // W18-01: When journal durability is unknown/blocked, profile mutation must fail closed
-    // without publishing a new committed profile to StateStore.
-    let before_snap = b.facade().state_store().load();
-    b.facade().mark_journal_durability_unknown();
-    assert!(
-        !b.set_active_profile("__quiet__"),
-        "W18-01: set_active_profile must reject when journal durability is unknown"
-    );
-    let after_snap = b.facade().state_store().load();
-    assert_eq!(
-        after_snap.desired.active_profile_id, before_snap.desired.active_profile_id,
-        "W18-01: StateStore active_profile_id must not change while journal is blocked"
-    );
+    // W18-01 / W19-14: Trigger mark_journal_durability_unknown() *mid-transaction* (after
+    // PreLockWithJournal passes, inside apply_profile_internal -> platform.set_perf_profile)
+    // and verify profile_tx refuses to publish uncommitted state to StateStore.
+    {
+        type HookFn = Box<dyn Fn() + Send + Sync>;
+        struct MidTxJournalUnknownPlatform {
+            inner: Arc<MockPlatformBackend>,
+            trigger: Arc<std::sync::Mutex<Option<HookFn>>>,
+            armed: AtomicBool,
+        }
+        impl MidTxJournalUnknownPlatform {
+            fn fire_if_armed(&self) {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    if let Some(cb) = self.trigger.lock().unwrap().as_ref() {
+                        cb();
+                    }
+                }
+            }
+        }
+        impl PlatformBackend for MidTxJournalUnknownPlatform {
+            fn kind(&self) -> PlatformBackendKind {
+                self.inner.kind()
+            }
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn capabilities(&self) -> PlatformCapabilities {
+                self.inner.capabilities()
+            }
+            fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_fan_temp(fan_idx)
+            }
+            fn read_fan_speed_percent(
+                &self,
+                fan_idx: usize,
+            ) -> Result<u8, ucc_hardware::PlatformError> {
+                self.inner.read_fan_speed_percent(fan_idx)
+            }
+            fn set_fan_speed_percent(
+                &self,
+                fan_idx: usize,
+                percent: u8,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fan_speed_percent(fan_idx, percent)
+            }
+            fn set_fans_auto(&self) -> Result<(), ucc_hardware::PlatformError> {
+                let res = self.inner.set_fans_auto();
+                self.fire_if_armed();
+                res
+            }
+            fn read_tdp(&self, idx: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_tdp(idx)
+            }
+            fn set_tdp(&self, idx: usize, watts: i32) -> Result<(), ucc_hardware::PlatformError> {
+                let res = self.inner.set_tdp(idx, watts);
+                self.fire_if_armed();
+                res
+            }
+            fn read_tdp_limits(
+                &self,
+                idx: usize,
+            ) -> Result<(i32, i32), ucc_hardware::PlatformError> {
+                self.inner.read_tdp_limits(idx)
+            }
+            fn set_mode_enable(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_mode_enable(enabled)
+            }
+            fn set_mode(&self, mode: i32) -> Result<(), ucc_hardware::PlatformError> {
+                let res = self.inner.set_mode(mode);
+                self.fire_if_armed();
+                res
+            }
+            fn read_webcam(&self) -> Result<bool, ucc_hardware::PlatformError> {
+                self.inner.read_webcam()
+            }
+            fn set_webcam(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                let res = self.inner.set_webcam(enabled);
+                self.fire_if_armed();
+                res
+            }
+            fn set_perf_profile(&self, profile: i32) -> Result<(), ucc_hardware::PlatformError> {
+                let res = self.inner.set_perf_profile(profile);
+                self.fire_if_armed();
+                res
+            }
+            fn read_perf_profile(&self) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_perf_profile()
+            }
+            fn read_tcc_offset(&self) -> Result<u8, ucc_hardware::PlatformError> {
+                self.inner.read_tcc_offset()
+            }
+            fn set_tcc_offset(&self, offset_c: u8) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_tcc_offset(offset_c)
+            }
+        }
+
+        let tmp2 = tempfile::tempdir().expect("tempdir");
+        let sysfs2 = Arc::new(MockSysfs::new());
+        sysfs2.set_file(tmp2.path().join("sys/class/power_supply/AC/type"), "Mains");
+        sysfs2.set_file(tmp2.path().join("sys/class/power_supply/AC/online"), "1");
+        let inner_plat = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+        inner_plat.set_tdp_limits(0, (15, 90));
+        inner_plat.set_tdp_limits(1, (20, 120));
+        inner_plat.set_tdp_limits(2, (25, 140));
+        let trigger: Arc<std::sync::Mutex<Option<HookFn>>> = Arc::new(std::sync::Mutex::new(None));
+        let mid_plat = Arc::new(MidTxJournalUnknownPlatform {
+            inner: inner_plat,
+            trigger: Arc::clone(&trigger),
+            armed: AtomicBool::new(false),
+        });
+        let b2 = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestW18MidTx".into(),
+            platform: Arc::clone(&mid_plat) as Arc<dyn ucc_hardware::PlatformBackend>,
+            sysfs: Arc::clone(&sysfs2) as Arc<dyn Sysfs>,
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp2.path().join("settings.json")),
+            sys_root: tmp2.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp2.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp2.path().join("sys"),
+                tmp2.path().join("proc"),
+                default_process_runner(),
+                tmp2.path().join("bin"),
+            ),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        b2.activate_hardware();
+        b2.facade().mark_running(true);
+
+        let profiles_json = b2.get_profiles_json();
+        let profiles: Vec<serde_json::Value> =
+            serde_json::from_str(&profiles_json).expect("profiles json");
+        assert!(profiles.len() >= 2, "expected at least 2 default profiles");
+        let before_snap = b2.facade().state_store().load();
+        let target_id = profiles
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .find(|id| *id != before_snap.desired.active_profile_id.as_str())
+            .expect("alternate default profile id")
+            .to_string();
+
+        let facade_clone = Arc::clone(b2.facade());
+        *trigger.lock().unwrap() = Some(Box::new(move || {
+            facade_clone.mark_journal_durability_unknown();
+        }));
+        mid_plat.armed.store(true, Ordering::SeqCst);
+
+        assert!(
+            !b2.set_active_profile(&target_id),
+            "W18-01: mid-tx journal durability unknown must reject set_active_profile"
+        );
+        assert!(
+            !mid_plat.armed.load(Ordering::SeqCst),
+            "W19-14: mid-tx hook must have actually fired inside apply_profile_internal"
+        );
+        let after_snap = b2.facade().state_store().load();
+        assert_eq!(
+            after_snap.desired.active_profile_id, before_snap.desired.active_profile_id,
+            "W18-01: StateStore active_profile_id must not advance after mid-tx journal block"
+        );
+        assert!(
+            after_snap.applied.mode_reapply_pending,
+            "W18-01: mode_reapply_pending must be set after mid-tx journal block"
+        );
+    }
 }

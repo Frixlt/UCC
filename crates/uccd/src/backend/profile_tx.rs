@@ -863,21 +863,26 @@ impl LiveUccdBackend {
                             }
                             let pending_base_sync = if updates_base {
                                 *self.lock_mutex(&self.last_applied_profile_state) = None;
+                                let sync_seq =
+                                    self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
                                 Some((
                                     self.base_profile_id_for_current_power_state(),
                                     self.profile_commit_epoch.load(Ordering::SeqCst),
+                                    sync_seq,
                                 ))
                             } else {
                                 None
                             };
                             drop(_guard);
-                            if let Some((next_base, commit_epoch)) = pending_base_sync {
+                            if let Some((next_base, commit_epoch, sync_seq)) = pending_base_sync {
                                 if !self.is_tx_journal_blocked() {
                                     let _ = self.facade.state_store().try_commit_transition_result(
                                         None,
                                         |st| {
                                             if self.profile_commit_epoch.load(Ordering::SeqCst)
                                                 != commit_epoch
+                                                || self.base_profile_sync_seq.load(Ordering::SeqCst)
+                                                    != sync_seq
                                             {
                                                 return Err(());
                                             }
@@ -3750,19 +3755,24 @@ impl LiveUccdBackend {
                         }
                     }
                     let deferred_base_sync = updates_base_profile.then(|| {
+                        let sync_seq =
+                            self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
                         (
                             self.base_profile_id_for_current_power_state(),
                             self.profile_commit_epoch.load(Ordering::SeqCst),
+                            sync_seq,
                         )
                     });
                     drop(guard);
-                    if let Some((next_base, commit_epoch)) = deferred_base_sync {
+                    if let Some((next_base, commit_epoch, sync_seq)) = deferred_base_sync {
                         if !self.is_tx_journal_blocked() {
                             let _ = self.facade.state_store().try_commit_transition_result(
                                 None,
                                 |st| {
                                     if self.profile_commit_epoch.load(Ordering::SeqCst)
                                         != commit_epoch
+                                        || self.base_profile_sync_seq.load(Ordering::SeqCst)
+                                            != sync_seq
                                     {
                                         return Err(());
                                     }
@@ -4670,17 +4680,6 @@ impl LiveUccdBackend {
                                 *self.lock_mutex(&self.last_applied_profile_state) =
                                     Some(apply_state);
                                 applied_profile_now = true;
-                                if !self.is_vendor_unsupported()
-                                    && !self.facade.needs_temp_fan_curves_reconcile()
-                                    && (self.startup_degraded.load(Ordering::SeqCst)
-                                        || self.facade.is_started_degraded())
-                                {
-                                    drop(_pub_guard);
-                                    if self.facade.mark_reconciled().is_ok() {
-                                        self.mark_startup_degraded(false);
-                                    }
-                                    break;
-                                }
                             } else {
                                 *self.lock_mutex(&self.last_applied_profile_state) = None;
                                 let cur_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
@@ -4712,6 +4711,11 @@ impl LiveUccdBackend {
                             } else {
                                 target_profile.id.clone()
                             };
+                            let should_mark_reconciled = !reapply_pending
+                                && !self.is_vendor_unsupported()
+                                && !self.facade.needs_temp_fan_curves_reconcile()
+                                && (self.startup_degraded.load(Ordering::SeqCst)
+                                    || self.facade.is_started_degraded());
                             let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
                             drop(_pub_guard);
                             let _ = if retry_legacy_temp_profile {
@@ -4731,6 +4735,13 @@ impl LiveUccdBackend {
                                         Some((&self.profile_commit_epoch, commit_epoch)),
                                     )
                             };
+                            if should_mark_reconciled
+                                && !self.write_aborted_by_shutdown()
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                                && self.facade.mark_reconciled().is_ok()
+                            {
+                                self.mark_startup_degraded(false);
+                            }
                             break;
                         }
                         *self.lock_mutex(&self.reconcile_backoff) = None;
@@ -5442,6 +5453,7 @@ impl LiveUccdBackend {
                     Some(removed_name.as_str()),
                 );
                 let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                let sync_seq = self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
                 drop(_guard);
                 if let Some(next_base) = pending_base_sync {
                     if !self.is_tx_journal_blocked() {
@@ -5451,6 +5463,8 @@ impl LiveUccdBackend {
                                 .try_commit_transition_result(None, |st| {
                                     if self.profile_commit_epoch.load(Ordering::SeqCst)
                                         != commit_epoch
+                                        || self.base_profile_sync_seq.load(Ordering::SeqCst)
+                                            != sync_seq
                                     {
                                         return Err(());
                                     }

@@ -720,6 +720,7 @@ pub struct LiveUccdBackend {
     pub(super) cached_system_info: OnceLock<SystemInfoStaticCache>,
     pub(super) prime_state_cache: Mutex<Option<(Instant, String)>>,
     pub(super) profile_commit_epoch: AtomicU64,
+    pub(super) base_profile_sync_seq: AtomicU64,
     pub(super) next_profile_tx_id: AtomicU64,
     pub(super) last_committed_profile_gen: AtomicU64,
     pub(super) next_custom_profile_seq: AtomicU64,
@@ -1175,6 +1176,7 @@ impl LiveUccdBackend {
             cached_system_info: OnceLock::new(),
             prime_state_cache: Mutex::new(None),
             profile_commit_epoch: AtomicU64::new(0),
+            base_profile_sync_seq: AtomicU64::new(0),
             next_profile_tx_id: AtomicU64::new(0),
             last_committed_profile_gen: AtomicU64::new(0),
             next_custom_profile_seq: AtomicU64::new(0),
@@ -3300,9 +3302,10 @@ impl LiveUccdBackend {
                 cvar.notify_all();
             }
         }
-        if applied_profile && !self.is_vendor_unsupported() {
+        if !should_abort() && applied_profile && !self.is_vendor_unsupported() {
             self.reconcile_temp_fan_curves_leases();
-            if !self.facade.needs_temp_fan_curves_reconcile()
+            if !should_abort()
+                && !self.facade.needs_temp_fan_curves_reconcile()
                 && self.facade.mark_reconciled().is_ok()
             {
                 self.mark_startup_degraded(false);
@@ -3789,12 +3792,18 @@ impl LiveUccdBackend {
             if let Ok(Ok(())) = handle.join() {
                 if needs_fan
                     && !self.is_vendor_unsupported()
+                    && !self.write_aborted_by_shutdown()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.facade.needs_temp_fan_curves_reconcile()
                     && !self.mode_reapply_pending.load(Ordering::SeqCst)
+                    && self.lock_mutex(&self.last_applied_profile_state).is_some()
                     && (self.startup_degraded.load(Ordering::SeqCst)
                         || self.facade.is_started_degraded())
-                    && self.facade.state_store().load().transition_status
-                        == ucc_daemon_core::TransitionStatus::Converged
+                    && {
+                        let snap = self.facade.state_store().load();
+                        snap.transition_status != ucc_daemon_core::TransitionStatus::Unknown
+                            && snap.unknown_outcome_epoch == 0
+                    }
                     && self.facade.mark_reconciled().is_ok()
                 {
                     self.mark_startup_degraded(false);
@@ -4288,14 +4297,12 @@ impl LiveUccdBackend {
                     deferred
                 }
             };
-            if let Some(deferred) = self.run_arbited_write(
+            if let Some(Some(deferred)) = self.run_arbited_write(
                 ucc_daemon_core::HardwareDomain::HidLighting,
                 ucc_daemon_core::ArbiterPriority::P2Interactive,
                 || {
-                    let Some(_op_guard) = self.enter_hardware_op() else {
-                        return true;
-                    };
-                    run_early_lb_resume()
+                    let _op_guard = self.enter_hardware_op()?;
+                    Some(run_early_lb_resume())
                 },
             ) {
                 if deferred {
@@ -4354,18 +4361,17 @@ impl LiveUccdBackend {
                             self.keyboard_resume_pending.store(true, Ordering::SeqCst);
                         }
                     };
-                    if self
-                        .run_arbited_write(
-                            ucc_daemon_core::HardwareDomain::HidLighting,
-                            ucc_daemon_core::ArbiterPriority::P2Interactive,
-                            || {
-                                let Some(_op_guard) = self.enter_hardware_op() else {
-                                    return;
-                                };
-                                run_early_kb_resume();
-                            },
-                        )
-                        .is_none()
+                    if self.run_arbited_write(
+                        ucc_daemon_core::HardwareDomain::HidLighting,
+                        ucc_daemon_core::ArbiterPriority::P2Interactive,
+                        || {
+                            let Some(_op_guard) = self.enter_hardware_op() else {
+                                return false;
+                            };
+                            run_early_kb_resume();
+                            true
+                        },
+                    ) != Some(true)
                         && !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
                         && !self.is_hid_lighting_poisoned()
@@ -4552,6 +4558,9 @@ impl LiveUccdBackend {
             if applied_profile {
                 self.reconcile_temp_fan_curves_leases();
                 if !self.is_vendor_unsupported()
+                    && !self.write_aborted_by_shutdown()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                     && !self.facade.needs_temp_fan_curves_reconcile()
                     && self.facade.mark_reconciled().is_ok()
                 {

@@ -957,19 +957,21 @@ impl LiveUccdBackend {
             }
             self.set_lightbar_animating(lb.is_animating());
         };
-        if self.facade.allows_claimed_runtime_mutation().is_some() {
-            if self
-                .run_arbited_write(
-                    ucc_daemon_core::HardwareDomain::HidLighting,
-                    ucc_daemon_core::ArbiterPriority::P2Interactive,
-                    run_seed,
-                )
-                .is_none()
-            {
-                self.set_lightbar_animating(false);
-            }
-        } else {
-            run_seed();
+        if self
+            .run_arbited_write(
+                ucc_daemon_core::HardwareDomain::HidLighting,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                || {
+                    let Some(_op_guard) = self.enter_hardware_op() else {
+                        self.set_lightbar_animating(false);
+                        return;
+                    };
+                    run_seed();
+                },
+            )
+            .is_none()
+        {
+            self.set_lightbar_animating(false);
         }
     }
 

@@ -2876,6 +2876,9 @@ impl LiveUccdBackend {
             ucc_daemon_core::HardwareDomain::Ec,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
             || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
                 let _cooler_guard = self.lock_mutex(&self.cooler_controller);
                 if self.is_ec_poisoned()
                     || self.write_aborted_by_shutdown()

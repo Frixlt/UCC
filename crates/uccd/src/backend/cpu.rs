@@ -599,8 +599,13 @@ impl LiveUccdBackend {
                 own_write_seq_bumps: 0,
             });
         }
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) {
-            return Err(("CPU sysfs domain is poisoned".to_string(), Vec::new()));
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        {
+            return Err((
+                "CPU sysfs write aborted by suspend or domain poison".to_string(),
+                Vec::new(),
+            ));
         }
         let enabled = self
             .read_rw(&self.settings)
