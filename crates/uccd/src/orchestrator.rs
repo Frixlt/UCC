@@ -2110,26 +2110,36 @@ impl DaemonRuntime {
         }
         let _ = self.stop_tx.send(true);
 
-        let mut handles = self.tasks;
+        let mut handles: Vec<Option<tokio::task::JoinHandle<()>>> =
+            self.tasks.into_iter().map(Some).collect();
         let graceful_budget = (timeout / 2).min(Duration::from_secs(2));
         let graceful_deadline =
             (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
                 + graceful_budget)
                 .min(deadline);
         let _ = tokio::time::timeout_at(graceful_deadline, async {
-            for handle in &mut handles {
-                if let Err(err) = handle.await {
-                    if err.is_panic() {
-                        error!(error = %err, "Background async worker panicked before shutdown");
+            for slot in &mut handles {
+                if let Some(handle) = slot.as_mut() {
+                    if let Err(err) = handle.await {
+                        if err.is_panic() {
+                            error!(error = %err, "Background async worker panicked before shutdown");
+                        }
                     }
+                    *slot = None;
                 }
             }
         })
         .await;
 
         let mut remaining = Vec::new();
-        for handle in handles {
-            if !handle.is_finished() {
+        for handle in handles.into_iter().flatten() {
+            if handle.is_finished() {
+                if let Err(err) = handle.await {
+                    if err.is_panic() {
+                        error!(error = %err, "Background async worker panicked before shutdown");
+                    }
+                }
+            } else {
                 handle.abort();
                 remaining.push(handle);
             }
@@ -2141,7 +2151,14 @@ impl DaemonRuntime {
                 .min(deadline);
             let _ = tokio::time::timeout_at(abort_deadline, async {
                 for handle in &mut remaining {
-                    let _ = handle.await;
+                    if let Err(err) = handle.await {
+                        if err.is_panic() {
+                            error!(
+                                error = %err,
+                                "Background async worker panicked during shutdown abort"
+                            );
+                        }
+                    }
                 }
             })
             .await;

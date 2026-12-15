@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    process::{Command, Output},
+    process::Output,
     sync::{Arc, Mutex as StdMutex},
 };
 use ucc_dbus::{
@@ -81,7 +81,7 @@ async fn serve(
     conn
 }
 
-fn cpp(address: &str, args: &[&str]) -> Option<Output> {
+async fn cpp(address: &str, args: &[&str]) -> Option<Output> {
     let bin = std::env::var("UCC_AUDIT_CPP_CLI")
         .ok()
         .map(PathBuf::from)
@@ -113,11 +113,17 @@ fn cpp(address: &str, args: &[&str]) -> Option<Output> {
     };
 
     Some(
-        Command::new(bin)
-            .args(args)
-            .env("DBUS_SYSTEM_BUS_ADDRESS", address)
-            .output()
-            .unwrap(),
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(bin)
+                .args(args)
+                .env("DBUS_SYSTEM_BUS_ADDRESS", address)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("C++ baseline CLI timed out")
+        .unwrap(),
     )
 }
 
@@ -130,7 +136,7 @@ async fn fan_set_uses_baseline_apply_protocol() {
     let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(Backend::default());
     let _conn = serve(&daemon, backend.clone(), Arc::new(AllowAllAuthorizer)).await;
-    if let Some(cpp_output) = cpp(&daemon.address, &["fan", "set", "fixture"]) {
+    if let Some(cpp_output) = cpp(&daemon.address, &["fan", "set", "fixture"]).await {
         assert!(cpp_output.status.success(), "{cpp_output:?}");
         assert_eq!(backend.actions.lock().unwrap().as_slice(), ["apply:true"]);
         backend.actions.lock().unwrap().clear();
@@ -158,7 +164,7 @@ async fn status_decodes_baseline_nested_fan_sample() {
     assert_eq!(rust_json["cpu"]["fanPercent"], json!(65));
     assert_eq!(rust_json["cpu"]["temperature"], json!(72));
 
-    if let Some(cpp_output) = cpp(&daemon.address, &["status", "--json"]) {
+    if let Some(cpp_output) = cpp(&daemon.address, &["status", "--json"]).await {
         let cpp_json: Value =
             serde_json::from_slice(&cpp_output.stdout).unwrap_or_else(|_| panic!("{cpp_output:?}"));
         assert_eq!(

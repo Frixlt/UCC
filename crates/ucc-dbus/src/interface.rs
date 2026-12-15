@@ -414,6 +414,11 @@ impl OffloadWorkerPool {
                     st.queue.clear();
                     return Err(err);
                 }
+                tracing::warn!(
+                    error = %err,
+                    remaining_workers = st.total_workers,
+                    "Failed to spawn additional uccd-dbus-io worker; falling back to existing pool"
+                );
                 drop(st);
                 self.cvar.notify_one();
             }

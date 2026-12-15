@@ -7,7 +7,6 @@ mod common;
 use common::{connect_on_bus, run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend, DBUS_PATH};
 use zbus::zvariant::OwnedValue;
@@ -454,10 +453,16 @@ async fn t_cli_07_rpc_deadline_applies_to_non_status_subcommands() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_cli_08_version_subcommand_bools_negative_count_and_zero_timestamp_fans() {
-    let out_ver = Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
-        .arg("version")
-        .output()
-        .unwrap();
+    let out_ver = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
+            .arg("version")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("`ucc-cli version` timed out")
+    .unwrap();
     assert!(
         out_ver.status.success(),
         "`ucc-cli version` subcommand must succeed: {}",

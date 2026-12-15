@@ -1351,7 +1351,7 @@ struct PrivateDbusDaemon {
 }
 
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
+    async fn spawn() -> Self {
         let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(std::process::Stdio::piped())
@@ -1363,10 +1363,19 @@ impl PrivateDbusDaemon {
             address: String::new(),
         };
         let stdout = daemon.child.stdout.take().expect("piped stdout");
-        let mut reader = std::io::BufReader::new(stdout);
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut reader, &mut line)
-            .expect("failed reading dbus-daemon address");
+        let line = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut line)?;
+                Ok::<String, std::io::Error>(line)
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader task panicked")
+        .expect("failed reading dbus-daemon address");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -1399,7 +1408,7 @@ async fn orchestrator_primary_alt_bus_names_and_wmi_power_workers() {
         None,
         Some(PlatformBackendKind::Uwcc),
     );
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let conn = daemon.connect().await;
 
     // Pre-queue WMI events before starting workers:
@@ -1575,7 +1584,7 @@ async fn orchestrator_alias_already_owned_and_login1_upower_signals() {
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(tmp.path(), DeviceVendor::Uniwill, None, None);
 
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     // Hold DBUS_SERVICE_ALT on a separate connection so DaemonRuntime logs the alias warning.
     let holder_conn = daemon.connect().await;
     holder_conn

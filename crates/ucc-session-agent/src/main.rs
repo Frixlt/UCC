@@ -540,6 +540,7 @@ enum CompositorEvent {
     RefreshConfig {
         generation: u64,
         cfg: Option<Value>,
+        offers_enabled: bool,
     },
     LidConfig {
         generation: u64,
@@ -619,15 +620,20 @@ fn parse_refresh_rate_notifications_ini(content: &str) -> bool {
 }
 
 fn read_refresh_rate_notifications_pref(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(fd) = nix::fcntl::open(
+        path,
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    ) else {
+        return true;
+    };
+    let file = std::fs::File::from(fd);
+    let Ok(meta) = file.metadata() else {
         return true;
     };
     if !meta.is_file() {
         return true;
     }
-    let Ok(file) = std::fs::File::open(path) else {
-        return true;
-    };
     let mut buf = Vec::new();
     if std::io::Read::read_to_end(
         &mut std::io::Read::take(file, MAX_DESKTOP_CONF_BYTES),
@@ -641,10 +647,57 @@ fn read_refresh_rate_notifications_pref(path: &Path) -> bool {
     parse_refresh_rate_notifications_ini(&content)
 }
 
-fn refresh_rate_notifications_enabled() -> bool {
-    desktop_settings_conf_path()
-        .map(|path| read_refresh_rate_notifications_pref(&path))
-        .unwrap_or(true)
+async fn refresh_rate_notifications_enabled_async() -> bool {
+    let Some(path) = desktop_settings_conf_path() else {
+        return true;
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || read_refresh_rate_notifications_pref(&path)),
+    )
+    .await
+    {
+        Ok(Ok(enabled)) => enabled,
+        Ok(Err(err)) => {
+            warn!(
+                error = %err,
+                "Failed to read desktop-settings.conf in blocking worker; defaulting refreshRateNotifications=true"
+            );
+            true
+        }
+        Err(_) => {
+            warn!(
+                "Timed out reading desktop-settings.conf; defaulting refreshRateNotifications=true"
+            );
+            true
+        }
+    }
+}
+
+async fn plan_refresh_async(
+    cfg: Value,
+    policy_source: String,
+    drm_root: PathBuf,
+    requested_hz: i32,
+) -> Option<RefreshPlan> {
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            RefreshAdvisor::plan(&cfg, &policy_source, &drm_root, requested_hz)
+        }),
+    )
+    .await
+    {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(err)) => {
+            warn!(error = %err, "RefreshAdvisor::plan blocking worker failed");
+            None
+        }
+        Err(_) => {
+            warn!("Timed out computing display refresh plan");
+            None
+        }
+    }
 }
 
 impl SessionState {
@@ -662,14 +715,9 @@ impl SessionState {
         }
     }
 
+    #[cfg(test)]
     fn refresh_offers_enabled_for_path(&self, path: &Path) -> bool {
         read_refresh_rate_notifications_pref(path)
-    }
-
-    fn refresh_offers_enabled(&self) -> bool {
-        desktop_settings_conf_path()
-            .map(|path| self.refresh_offers_enabled_for_path(&path))
-            .unwrap_or(true)
     }
 
     fn schedule_refresh_check(
@@ -677,9 +725,6 @@ impl SessionState {
         comp_tx: &tokio::sync::mpsc::UnboundedSender<CompositorEvent>,
     ) {
         if self.backend == RefreshBackend::Unsupported {
-            return;
-        }
-        if !self.refresh_offers_enabled() && self.pending_refresh.is_none() {
             return;
         }
         if self.refresh_task.as_ref().is_some_and(|h| !h.is_finished()) {
@@ -697,9 +742,18 @@ impl SessionState {
         let backend = self.backend;
         let tx = comp_tx.clone();
         self.refresh_task = Some(tokio::spawn(async move {
-            let cfg = query_compositor_config(backend).await;
+            let offers_enabled = refresh_rate_notifications_enabled_async().await;
+            let cfg = if offers_enabled {
+                query_compositor_config(backend).await
+            } else {
+                None
+            };
             if tx
-                .send(CompositorEvent::RefreshConfig { generation, cfg })
+                .send(CompositorEvent::RefreshConfig {
+                    generation,
+                    cfg,
+                    offers_enabled,
+                })
                 .is_err()
             {
                 tracing::debug!("Compositor event channel closed before RefreshConfig delivery");
@@ -734,13 +788,14 @@ impl SessionState {
         }));
     }
 
+    #[cfg(test)]
     async fn apply_compositor_config_for_refresh(
         &mut self,
         cfg: Option<Value>,
         notif: Option<&NotificationsProxy<'_>>,
         shutdown_rx: Option<&watch::Receiver<bool>>,
     ) {
-        let offers_enabled = self.refresh_offers_enabled();
+        let offers_enabled = refresh_rate_notifications_enabled_async().await;
         self.apply_compositor_config_for_refresh_with_pref(cfg, notif, shutdown_rx, offers_enabled)
             .await;
     }
@@ -762,8 +817,13 @@ impl SessionState {
                 .await;
             return;
         };
-        let Some(plan) =
-            RefreshAdvisor::plan(&cfg, &self.policy_source, &self.drm_root, self.requested_hz)
+        let Some(plan) = plan_refresh_async(
+            cfg,
+            self.policy_source.clone(),
+            self.drm_root.clone(),
+            self.requested_hz,
+        )
+        .await
         else {
             self.invalidate_pending_refresh(notif, shutdown_rx, true)
                 .await;
@@ -818,11 +878,17 @@ impl SessionState {
         self.last_notified_refresh = None;
         let backend = self.backend;
         let drm_root = self.drm_root.clone();
-        while bg_tasks.try_join_next().is_some() {}
+        while let Some(res) = bg_tasks.try_join_next() {
+            if let Err(err) = res {
+                if !err.is_cancelled() {
+                    warn!("Background refresh task failed: {err}");
+                }
+            }
+        }
         bg_tasks.spawn(async move {
             close_notify(notif.as_ref(), None, id).await;
 
-            if !refresh_rate_notifications_enabled() {
+            if !refresh_rate_notifications_enabled_async().await {
                 warn!("Skipping stale refresh apply: refreshRateNotifications is disabled");
                 return;
             }
@@ -854,7 +920,7 @@ impl SessionState {
                 return;
             };
             let Some(fresh_plan) =
-                RefreshAdvisor::plan(&cfg, &policy_source, &drm_root, requested_hz)
+                plan_refresh_async(cfg, policy_source, drm_root, requested_hz).await
             else {
                 warn!("Skipping stale refresh apply: offer is no longer applicable");
                 return;
@@ -2354,17 +2420,22 @@ async fn main() {
             }
             Some(ev) = comp_rx.recv() => {
                 match ev {
-                    CompositorEvent::RefreshConfig { generation, cfg } => {
+                    CompositorEvent::RefreshConfig {
+                        generation,
+                        cfg,
+                        offers_enabled,
+                    } => {
                         if generation != state.refresh_gen {
                             continue;
                         }
                         state.refresh_task = None;
                         if uccd_conn.is_some() {
                             state
-                                .apply_compositor_config_for_refresh(
+                                .apply_compositor_config_for_refresh_with_pref(
                                     cfg,
                                     notif_proxy.as_ref(),
                                     Some(&shutdown_rx),
+                                    offers_enabled,
                                 )
                                 .await;
                             if std::mem::take(&mut state.refresh_queued) {
@@ -2390,7 +2461,11 @@ async fn main() {
                             state.lid_cmd_task = Some(tokio::spawn(async move {
                                 if let Some(prev) = prev {
                                     prev.abort();
-                                    let _ = prev.await;
+                                    if let Err(err) = prev.await {
+                                        if !err.is_cancelled() {
+                                            warn!("Superseded lid command task failed: {err}");
+                                        }
+                                    }
                                 }
                                 run_commands(cmds).await;
                             }));
@@ -3082,7 +3157,14 @@ async fn main() {
             }
         }
     }
-    bg_tasks.shutdown().await;
+    bg_tasks.abort_all();
+    while let Some(res) = bg_tasks.join_next().await {
+        if let Err(err) = res {
+            if !err.is_cancelled() {
+                warn!("Background refresh task failed during shutdown: {err}");
+            }
+        }
+    }
     shutdown_task.abort();
 }
 

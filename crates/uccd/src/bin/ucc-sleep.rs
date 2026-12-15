@@ -71,7 +71,7 @@ mod unix_impl {
         name: &'static str,
     ) -> Option<std::thread::JoinHandle<Vec<u8>>> {
         let mut reader = pipe?;
-        std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name(name.to_string())
             .spawn(move || {
                 let mut buf = Vec::new();
@@ -81,8 +81,15 @@ mod unix_impl {
                     .read_to_end(&mut buf);
                 let _ = std::io::copy(&mut reader, &mut std::io::sink());
                 buf
-            })
-            .ok()
+            }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                super::write_stderr_line(&format!(
+                    "Warning: failed to spawn {name} pipe reader thread: {err}"
+                ));
+                None
+            }
+        }
     }
 
     fn join_pipe_reader_with_timeout(
@@ -103,7 +110,13 @@ mod unix_impl {
             std::thread::sleep(sleep_dur);
             backoff_ms = (backoff_ms * 2).min(10);
         }
-        handle.join().unwrap_or_default()
+        match handle.join() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                super::write_stderr_line("Warning: systemctl pipe reader thread panicked");
+                Vec::new()
+            }
+        }
     }
 
     fn run_systemctl(verb: &str) -> Result<String, String> {

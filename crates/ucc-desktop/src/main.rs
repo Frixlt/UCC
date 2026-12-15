@@ -508,7 +508,14 @@ impl WriteTaskTracker {
         self.abort_category(WriteCategory::Fan);
         self.abort_category(WriteCategory::WaterCooler);
         self.note_snapshot_refresh();
-        self.tasks.shutdown().await;
+        self.tasks.abort_all();
+        while let Some(res) = self.tasks.join_next().await {
+            if let Err(err) = res {
+                if err.is_panic() {
+                    warn!(error = %err, "Tray write task panicked during abort");
+                }
+            }
+        }
     }
 }
 
@@ -2208,6 +2215,11 @@ async fn main() {
                     TrayAction::OpenGui(token) => {
                         if let Some(prev) = open_gui_task.take() {
                             prev.abort();
+                            if let Err(err) = prev.await {
+                                if err.is_panic() {
+                                    warn!(error = %err, "Previous OpenGui task panicked");
+                                }
+                            }
                         }
                         let mut open_stop_rx = shutdown_rx.clone();
                         open_gui_task = Some(tokio::spawn(async move {
@@ -2374,7 +2386,11 @@ async fn main() {
 
     if let Some(task) = open_gui_task.take() {
         task.abort();
-        let _ = task.await;
+        if let Err(err) = task.await {
+            if err.is_panic() {
+                warn!(error = %err, "OpenGui task panicked during shutdown");
+            }
+        }
     }
     write_tasks.abort_all().await;
     if tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
