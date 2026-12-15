@@ -565,7 +565,7 @@ async fn m8_7_case_6_queue_overload_rejects_excess_without_starving_independent_
     *signal.0.lock().unwrap() = true;
     signal.1.notify_all();
     for h in sat {
-        let _ = h.await;
+        let _ = h.await.unwrap();
     }
     runtime.shutdown(Duration::from_secs(1)).await;
 }
@@ -656,5 +656,5 @@ async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
         *open = true;
         signal.1.notify_all();
     }
-    let _ = inflight.await;
+    let _ = inflight.await.unwrap();
 }

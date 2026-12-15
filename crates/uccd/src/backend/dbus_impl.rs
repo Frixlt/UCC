@@ -127,7 +127,12 @@ impl LiveUccdBackend {
             || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
         {
             HardwareDomain::SysfsDevice
-        } else if self.platform.read_ctgp_limits().is_some() {
+        } else if self.is_ec_poisoned()
+            || (!self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.platform.read_ctgp_limits().is_some())
+            || self.is_ec_poisoned()
+        {
             HardwareDomain::Ec
         } else {
             HardwareDomain::Nvml
@@ -2503,6 +2508,7 @@ impl UccdBackend for LiveUccdBackend {
                     || self
                         .check_mutation_gate(MutationGatePolicy::PreLock)
                         .is_err()
+                    || self.is_ec_poisoned()
                 {
                     return false;
                 }

@@ -218,7 +218,7 @@ async fn deep_02_saturated_charging_lane_does_not_block_lighting_or_replay_timed
     *signal.0.lock().unwrap() = true;
     signal.1.notify_all();
     for h in stuck {
-        let _ = h.await;
+        let _ = h.await.unwrap();
     }
     assert_ne!(sysfs.get_file(&end_path).as_deref(), Some("91"));
     runtime.shutdown(Duration::from_secs(1)).await;

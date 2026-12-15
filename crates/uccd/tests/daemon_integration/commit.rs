@@ -345,7 +345,7 @@ async fn m8_commit_successor_captures_cpu_defaults_only_after_predecessor_restor
     let conn = session_conn().await;
     handoff_wait_name(&conn, name).await;
     let _ = release.send(());
-    let _ = request.await;
+    request.await.unwrap();
     let next = next.await.unwrap();
     next.shutdown(Duration::from_secs(1)).await;
     assert_eq!(shared.get_file(&governor).as_deref(), Some("powersave"));

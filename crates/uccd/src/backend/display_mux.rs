@@ -1210,6 +1210,20 @@ impl LiveUccdBackend {
                 }
             }
         }
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return "-1".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "-1".to_string();
+        };
+        if sysfs_blocked() {
+            return "-1".to_string();
+        }
         let prime_cmd = if self.sys_root == Path::new("/") {
             [
                 PathBuf::from("/usr/bin/prime-select"),
@@ -1259,6 +1273,13 @@ impl LiveUccdBackend {
                             break;
                         }
                         Ok(None) => {
+                            if self.write_aborted_by_shutdown()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                            {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return "-1".to_string();
+                            }
                             if self.clock.now() >= deadline {
                                 let _ = child.kill();
                                 let _ = child.wait();
@@ -1303,6 +1324,9 @@ impl LiveUccdBackend {
                     }
                 }
             }
+        }
+        if sysfs_blocked() {
+            return "-1".to_string();
         }
         let prime_file = self.sys_root.join("etc/prime-discrete");
         let (result, should_cache) = if let Ok(raw) = self.sysfs.read(&prime_file) {

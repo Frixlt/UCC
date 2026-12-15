@@ -642,7 +642,8 @@ impl LiveUccdBackend {
                 let w_res = self.sysfs.write(&ctgp_path, &offset.to_string());
                 self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                 if w_res.is_ok() {
-                    let readback_ok = !self.cooler_suspending.load(Ordering::SeqCst)
+                    let readback_ok = !aborted()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
                         && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
                         && self
                             .sysfs
@@ -697,7 +698,8 @@ impl LiveUccdBackend {
                 let res = self.platform.set_ctgp_watts(target_w);
                 self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                 if res.is_ok() {
-                    let verified = !self.cooler_suspending.load(Ordering::SeqCst)
+                    let verified = !aborted()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
                         && !self.is_ec_poisoned()
                         && match self.platform.read_ctgp_watts() {
                             Ok(actual_w) => actual_w == target_w,
@@ -812,7 +814,8 @@ impl LiveUccdBackend {
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                         match nv_res {
                             Ok(()) => {
-                                let verified = if self.cooler_suspending.load(Ordering::SeqCst)
+                                let verified = if aborted()
+                                    || self.cooler_suspending.load(Ordering::SeqCst)
                                     || self
                                         .is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml)
                                     || self.is_domain_poisoned(

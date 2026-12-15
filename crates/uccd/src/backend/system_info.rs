@@ -600,6 +600,7 @@ impl LiveUccdBackend {
         }
 
         let mut result = None;
+        let mut aborted = false;
         if let Some(bin) = MODINFO_BINS.into_iter().find(|p| Path::new(p).is_file()) {
             if let Ok(mut child) = std::process::Command::new(bin)
                 .args(["-k", kernel, "-F", "srcversion", module_name])
@@ -632,6 +633,14 @@ impl LiveUccdBackend {
                             break;
                         }
                         Ok(None) => {
+                            if self.write_aborted_by_shutdown()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                            {
+                                aborted = true;
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
                             if self.clock.now() >= deadline {
                                 let _ = child.kill();
                                 let _ = child.wait();
@@ -676,13 +685,15 @@ impl LiveUccdBackend {
             }
         }
 
-        let cached_at_ns = self.facade.clock().awake_now().as_nanos();
-        *self.lock_mutex(cache) = Some(ModinfoCacheEntry {
-            cached_at_ns,
-            kernel: kernel.to_string(),
-            module: module_name,
-            srcversion: result.clone(),
-        });
+        if !aborted {
+            let cached_at_ns = self.facade.clock().awake_now().as_nanos();
+            *self.lock_mutex(cache) = Some(ModinfoCacheEntry {
+                cached_at_ns,
+                kernel: kernel.to_string(),
+                module: module_name,
+                srcversion: result.clone(),
+            });
+        }
         result
     }
 
@@ -752,12 +763,12 @@ impl LiveUccdBackend {
                 );
             }
         } else if is_uwcc {
-            if is_host_root && !uwcc_module_exists && !uwcc_dev_exists {
+            if allow_sysfs() && is_host_root && !uwcc_module_exists && !uwcc_dev_exists {
                 issues.push(
                     "Не загружен аппаратный драйвер UWCC (/dev/uwcc): датчики и управление вентиляторами недоступны."
                         .to_string(),
                 );
-            } else if uwcc_module_exists && !uwcc_dev_exists {
+            } else if allow_sysfs() && uwcc_module_exists && !uwcc_dev_exists {
                 issues.push(
                     "Драйвер UWCC загружен, но аппаратный интерфейс /dev/uwcc отсутствует."
                         .to_string(),
@@ -774,7 +785,7 @@ impl LiveUccdBackend {
                     .sysfs
                     .exists(&self.sys_root.join("sys/module/tuxedo_io"));
             let dev_exists = dev_node_exists("dev/tuxedo_io");
-            if is_host_root {
+            if allow_sysfs() && is_host_root {
                 if !module_exists {
                     issues.push(
                         "Не загружен аппаратный драйвер TUXEDO: датчики, вентиляторы и часть управления недоступны. Проверьте сборку DKMS для текущего ядра."
@@ -791,7 +802,7 @@ impl LiveUccdBackend {
                             .to_string(),
                     );
                 }
-            } else if module_exists && !dev_exists {
+            } else if allow_sysfs() && module_exists && !dev_exists {
                 issues.push(
                     "Драйвер TUXEDO загружен, но аппаратный интерфейс /dev/tuxedo_io отсутствует."
                         .to_string(),
@@ -873,12 +884,15 @@ impl LiveUccdBackend {
         };
         // #50: Detect stale running `uccd` userspace or `uwcc_rs` kernel module after package upgrade.
         let running_uccd_version = env!("CARGO_PKG_VERSION").to_string();
-        let installed_uccd_version = self
-            .sysfs
-            .read(&self.sys_root.join("usr/share/ucc/installed_version"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let installed_uccd_version = if allow_sysfs() {
+            self.sysfs
+                .read(&self.sys_root.join("usr/share/ucc/installed_version"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         let exe_deleted = is_host_root
             && std::fs::read_link("/proc/self/exe")
                 .ok()

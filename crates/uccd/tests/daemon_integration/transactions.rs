@@ -377,7 +377,7 @@ async fn m8_tx_drained_shutdown_rolls_back_cancelled_tdp_write() {
     .await
     .unwrap();
     let _ = release.send(());
-    let _ = pending_call.await;
+    let _ = pending_call.await.unwrap();
     shutdown.await.unwrap();
     let actual: Vec<_> = (0..3).map(|i| platform.read_tdp(i).unwrap()).collect();
     assert_eq!(actual, vec![55, 80, 95]);

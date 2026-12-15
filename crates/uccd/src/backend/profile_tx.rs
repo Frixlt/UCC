@@ -502,9 +502,8 @@ impl LiveUccdBackend {
                         return Err(());
                     }
                     let mut changed = false;
-                    if allow_clear_degraded
-                        && self.facade.active_temp_profile_lease_target().is_none()
-                    {
+                    let active_lease_target = self.facade.active_temp_profile_lease_target();
+                    if allow_clear_degraded && active_lease_target.is_none() {
                         if st.desired.active_profile_id != committed_profile.id {
                             active_changed_in_publish = true;
                             st.desired.active_profile_id = committed_profile.id.clone();
@@ -517,12 +516,18 @@ impl LiveUccdBackend {
                             changed = true;
                         }
                     }
-                    let effective_pending = reapply_pending
+                    let effective_pending = (allow_clear_degraded && active_lease_target.is_some())
+                        || reapply_pending
                         || self.mode_reapply_pending.load(Ordering::SeqCst)
                         || st.applied.durability_unknown
                         || self.is_tx_journal_blocked();
-                    if st.applied.mode_reapply_pending != effective_pending {
-                        st.applied.mode_reapply_pending = effective_pending;
+                    if effective_pending {
+                        if !st.applied.mode_reapply_pending {
+                            st.applied.mode_reapply_pending = true;
+                            changed = true;
+                        }
+                    } else if allow_clear_degraded && st.applied.mode_reapply_pending {
+                        st.applied.mode_reapply_pending = false;
                         changed = true;
                     }
                     if effective_pending {
@@ -536,6 +541,7 @@ impl LiveUccdBackend {
                             changed = true;
                         }
                     } else if allow_clear_degraded
+                        && active_lease_target.is_none()
                         && *st.transition_status
                             == ucc_daemon_core::TransitionStatus::PartialDegraded
                         && self.facade.can_converge_status_preconditions(
