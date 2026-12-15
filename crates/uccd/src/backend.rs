@@ -4999,9 +4999,22 @@ impl LiveUccdBackend {
             return (true, false, false);
         }
         let mut degraded = false;
+        let log_panic = |op: &str, payload: &(dyn std::any::Any + Send)| {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                *s
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.as_str()
+            } else {
+                "non-string panic payload"
+            };
+            tracing::error!(operation = op, panic = %msg, "P0 shutdown hardware handoff callback panicked");
+        };
         let pwup_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.platform.set_pwup(false, 0)
         }));
+        if let Err(ref payload) = pwup_res {
+            log_panic("set_pwup", payload.as_ref());
+        }
         if !matches!(
             pwup_res,
             Ok(Ok(())) | Ok(Err(ucc_hardware::PlatformError::Unsupported(_)))
@@ -5011,6 +5024,9 @@ impl LiveUccdBackend {
         let mode_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.platform.set_mode_enable(false)
         }));
+        if let Err(ref payload) = mode_res {
+            log_panic("set_mode_enable", payload.as_ref());
+        }
         if !matches!(
             mode_res,
             Ok(Ok(())) | Ok(Err(ucc_hardware::PlatformError::Unsupported(_)))
@@ -5025,6 +5041,9 @@ impl LiveUccdBackend {
                 self.platform.set_fans_auto()
             }
         }));
+        if let Err(ref payload) = fans_res {
+            log_panic("set_fans_auto", payload.as_ref());
+        }
         let fans_auto_ok = match &fans_res {
             Ok(Ok(())) => true,
             Ok(Err(ucc_hardware::PlatformError::Unsupported(_)))

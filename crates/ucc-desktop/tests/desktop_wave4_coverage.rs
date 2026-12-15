@@ -268,7 +268,7 @@ fn spawn_tray(bus_addr: &str, timeout_ms: u64) -> ChildGuard {
     ChildGuard(child)
 }
 
-fn terminate_and_wait(mut guard: ChildGuard) {
+async fn terminate_and_wait(mut guard: ChildGuard) {
     let pid = nix::unistd::Pid::from_raw(guard.0.id() as i32);
     let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -281,7 +281,7 @@ fn terminate_and_wait(mut guard: ChildGuard) {
             std::time::Instant::now() < deadline,
             "tray did not exit promptly after SIGTERM"
         );
-        std::thread::sleep(Duration::from_millis(25));
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -360,7 +360,7 @@ async fn tray_owner_stream_connects_on_late_uccd_appearance_and_handles_owner_sw
         .unwrap();
 
     wait_for_menu_label(&client_conn, &sni_name, "Office", Duration::from_secs(6)).await;
-    terminate_and_wait(tray);
+    terminate_and_wait(tray).await;
 }
 
 #[tokio::test]
@@ -439,7 +439,7 @@ async fn tray_open_gui_outer_timeout_keeps_tray_responsive() {
         "tray must remain responsive after OpenGui timeout"
     );
 
-    terminate_and_wait(tray);
+    terminate_and_wait(tray).await;
 }
 
 #[tokio::test]
@@ -492,5 +492,5 @@ async fn tray_select_profile_fdo_disconnected_marks_service_unavailable() {
     )
     .await;
 
-    terminate_and_wait(tray);
+    terminate_and_wait(tray).await;
 }

@@ -941,6 +941,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
     #[cfg(unix)]
     {
         for (sig, expected_code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+            state.set_profile_calls.lock().unwrap().clear();
             state.set_write_outcomes(vec![Ok(true), Ok(true)]);
             let mut child = ChildGuard(
                 cli_command_on_bus(&daemon.address, &svc)
@@ -967,9 +968,10 @@ async fn profile_command_error_paths_and_signal_interrupts() {
                 "timed out waiting for profile set before SIG{sig}"
             );
             let pid = child.0.id().to_string();
-            let ks = std::process::Command::new("kill")
+            let ks = tokio::process::Command::new("kill")
                 .args(["-s", sig, &pid])
                 .status()
+                .await
                 .expect("kill signal");
             assert!(ks.success());
             let status = tokio::task::spawn_blocking(move || child.0.wait())

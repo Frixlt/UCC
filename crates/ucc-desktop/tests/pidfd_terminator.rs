@@ -217,7 +217,10 @@ async fn escalates_sigterm_to_sigkill_for_child_ignoring_sigterm() {
         report.errors
     );
 
-    let status = guard.child.wait().expect("wait for killed child");
+    let status = tokio::task::spawn_blocking(move || guard.child.wait())
+        .await
+        .expect("join wait")
+        .expect("wait for killed child");
     assert_eq!(
         status.signal(),
         Some(nix::libc::SIGKILL),

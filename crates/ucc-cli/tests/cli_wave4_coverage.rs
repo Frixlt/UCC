@@ -238,20 +238,23 @@ async fn cli_duration_missing_digits_and_non_utf8_arg_handling() {
     }
 
     // Hits `lib.rs:152` when an argument is non-UTF-8 `OsString` (`a.to_str()` is `None`)
-    #[cfg(unix)]
-    let non_utf8 = OsString::from_vec(vec![b'-', 0xff]);
-    #[cfg(windows)]
-    let non_utf8 = OsString::from_wide(&[u16::from(b'-'), 0xD800]);
-    let code = ucc_cli::run_cli(vec![
-        OsString::from("ucc-cli"),
-        non_utf8,
-        OsString::from("--version"),
-    ])
-    .await;
-    assert_ne!(
-        code, 0,
-        "invalid non-UTF-8 flag should return non-zero exit code"
-    );
+    #[cfg(any(unix, windows))]
+    {
+        #[cfg(unix)]
+        let non_utf8 = OsString::from_vec(vec![b'-', 0xff]);
+        #[cfg(windows)]
+        let non_utf8 = OsString::from_wide(&[u16::from(b'-'), 0xD800]);
+        let code = ucc_cli::run_cli(vec![
+            OsString::from("ucc-cli"),
+            non_utf8,
+            OsString::from("--version"),
+        ])
+        .await;
+        assert_ne!(
+            code, 0,
+            "invalid non-UTF-8 flag should return non-zero exit code"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

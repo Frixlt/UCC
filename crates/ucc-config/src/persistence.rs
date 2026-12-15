@@ -2360,6 +2360,7 @@ pub(crate) mod tests {
         assert!(!ConfigError::Io(std::io::Error::other("io")).is_durability_uncertain());
         assert!(!ConfigError::PermissionDenied("denied".into()).is_durability_uncertain());
 
+        #[cfg(any(unix, windows))]
         let target = dir.path().join("settings.json");
 
         #[cfg(unix)]
