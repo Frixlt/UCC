@@ -65,6 +65,9 @@ impl Vm {
         if self.draft.revision != revision {
             crate::changes::reconcile(self);
         }
+        if self.draft.dirty.is_empty() {
+            self.changes_open = false;
+        }
         call
     }
 

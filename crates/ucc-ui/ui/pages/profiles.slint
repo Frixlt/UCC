@@ -700,12 +700,12 @@ export component ProfilesPage inherits VerticalLayout {
                         spacing: 10px;
                         HorizontalLayout {
                             spacing: 10px;
-                            Text { text: "AC"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                            Text { text: "AC"; width: 96px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
                             DropdownPicker { horizontal-stretch: 1; label: "AC"; value: root.assign-ac; options: root.assign-ac-choices; disabled: !root.online; clicked => { root.action("cycle-state:ac"); } }
                         }
                         HorizontalLayout {
                             spacing: 10px;
-                            Text { text: "Type-C"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                            Text { text: "Type-C"; width: 96px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
                             DropdownPicker { horizontal-stretch: 1; label: "Type-C"; value: root.assign-tc; options: root.assign-tc-choices; disabled: !root.online; clicked => { root.action("cycle-state:type_c"); } }
                         }
                     }
@@ -714,12 +714,12 @@ export component ProfilesPage inherits VerticalLayout {
                         spacing: 10px;
                         HorizontalLayout {
                             spacing: 10px;
-                            Text { text: root.t.battery-word; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                            Text { text: root.t.battery-word; width: 96px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
                             DropdownPicker { horizontal-stretch: 1; label: root.t.battery-word; value: root.assign-bat; options: root.assign-bat-choices; disabled: !root.online; clicked => { root.action("cycle-state:bat"); } }
                         }
                         HorizontalLayout {
                             spacing: 10px;
-                            Text { text: root.t.ble-word + " · BLE"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                            Text { text: root.t.ble-word + " · BLE"; width: 96px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
                             DropdownPicker { horizontal-stretch: 1; label: root.t.ble-word + " · BLE"; value: root.assign-wc; options: root.assign-wc-choices; disabled: !root.online; clicked => { root.action("cycle-state:wc"); } }
                         }
                     }

@@ -93,8 +93,9 @@ export component CoolingPage inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 10px;
                 DropdownPicker {
-                    width: 240px;
-                    horizontal-stretch: 0;
+                    min-width: 140px;
+                    max-width: 240px;
+                    horizontal-stretch: 1;
                     label: root.t.cooling-preset;
                     value: root.current-fan-name + (root.dirty ? " *" : "");
                     options: root.preset-choices;

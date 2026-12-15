@@ -605,6 +605,9 @@ impl Vm {
         if self.draft.revision != revision {
             crate::changes::reconcile(self);
         }
+        if self.draft.dirty.is_empty() {
+            self.changes_open = false;
+        }
     }
 
     pub fn poll(&self, visible: bool) -> Option<u64> {
@@ -843,6 +846,9 @@ impl Vm {
                                     .any(|k| k.starts_with("rgb") || k.starts_with("level")))
                         {
                             self.draft.dirty.remove(&hub);
+                            if self.draft.dirty.is_empty() {
+                                self.changes_open = false;
+                            }
                         }
                         if n == "DeleteCustomFanProfile" && !self.draft.dirty.contains(&2) {
                             if let Some(rows) = u
