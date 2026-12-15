@@ -4274,7 +4274,7 @@ impl LiveUccdBackend {
                                         self.facade.active_temp_profile_lease_target()
                                     };
                                     let mut changed = false;
-                                    if st.desired.revisions.profile_gen == tx_generation {
+                                    if st.desired.revisions.profile_gen >= tx_generation {
                                         if self.base_profile_sync_seq.load(Ordering::SeqCst)
                                             == pre_exec_base_sync_seq
                                             && st.desired.base_profile_id == committed_profile.id
@@ -4365,7 +4365,7 @@ impl LiveUccdBackend {
                                         .active_temp_profile_lease_target()
                                         .unwrap_or_else(|| lease_target.clone());
                                     let mut changed = false;
-                                    if st.desired.revisions.profile_gen == tx_generation
+                                    if st.desired.revisions.profile_gen >= tx_generation
                                         && st.desired.active_profile_id == committed_profile.id
                                         && st.desired.active_profile_id != effective_lease
                                     {

@@ -26,6 +26,10 @@ enum NvmlApplyOutcome {
     Failed,
 }
 
+fn valid_positive_watts(v: Option<f64>) -> Option<f64> {
+    v.filter(|w| w.is_finite() && *w > 0.0)
+}
+
 impl LiveUccdBackend {
     /// Lazily retries `NvmlWrapper::new` (`UCC-14`) after startup deferred initialization due
     /// to `NvmlError::GpuSuspended` (D3cold). Because `NvmlWrapper::new` runs
@@ -238,9 +242,13 @@ impl LiveUccdBackend {
         let has_baseline = self
             .lock_mutex(&self.nvml_power_cache)
             .default_power_limit_w
-            .is_some()
+            .as_ref()
+            .is_some_and(|(_, w)| w.is_finite() && *w > 0.0)
             || snap.and_then(|s| s.dgpu.as_ref()).is_some_and(|d| {
-                d.default_power_limit_w.is_some() || d.max_power_limit_w.is_some()
+                valid_positive_watts(d.default_power_limit_w)
+                    .or_else(|| valid_positive_watts(d.max_power_limit_w))
+                    .or_else(|| valid_positive_watts(d.enforced_power_limit_w))
+                    .is_some()
             });
         let domain = self.nvidia_power_offset_domain();
         if self.is_domain_poisoned(domain) {
@@ -369,10 +377,9 @@ impl LiveUccdBackend {
         cache_epoch: u64,
     ) {
         if let Some(ref dgpu) = snap.dgpu {
-            let immutable_base = dgpu
-                .default_power_limit_w
-                .or(dgpu.max_power_limit_w)
-                .or(dgpu.enforced_power_limit_w);
+            let immutable_base = valid_positive_watts(dgpu.default_power_limit_w)
+                .or_else(|| valid_positive_watts(dgpu.max_power_limit_w))
+                .or_else(|| valid_positive_watts(dgpu.enforced_power_limit_w));
             if let (Some(ref bdf), Some(base_w)) = (&dgpu.bdf, immutable_base) {
                 let mut cache = self.lock_mutex(&self.nvml_power_cache);
                 if cache.cache_epoch != cache_epoch {
@@ -381,7 +388,7 @@ impl LiveUccdBackend {
                 if cache
                     .default_power_limit_w
                     .as_ref()
-                    .is_none_or(|(stored_bdf, _)| stored_bdf != bdf)
+                    .is_none_or(|(stored_bdf, w)| stored_bdf != bdf || !w.is_finite() || *w <= 0.0)
                 {
                     cache.default_power_limit_w = Some((bdf.clone(), base_w));
                 }
@@ -751,9 +758,9 @@ impl LiveUccdBackend {
                     .map(|d| {
                         (
                             d.bdf.clone(),
-                            d.default_power_limit_w
-                                .or(d.max_power_limit_w)
-                                .or(d.enforced_power_limit_w),
+                            valid_positive_watts(d.default_power_limit_w)
+                                .or_else(|| valid_positive_watts(d.max_power_limit_w))
+                                .or_else(|| valid_positive_watts(d.enforced_power_limit_w)),
                         )
                     })
                     .unwrap_or((None, None));
@@ -767,7 +774,7 @@ impl LiveUccdBackend {
                             return NvmlApplyOutcome::Failed;
                         }
                         if let Some((ref stored_bdf, val)) = cache.default_power_limit_w {
-                            if stored_bdf == bdf {
+                            if stored_bdf == bdf && val.is_finite() && val > 0.0 {
                                 Some(val)
                             } else {
                                 if let Some(v) = immutable_base {
@@ -931,7 +938,13 @@ impl LiveUccdBackend {
                                 .lock_mutex(&self.nvml_power_cache)
                                 .default_power_limit_w
                                 .as_ref()
-                                .and_then(|(sb, w)| if sb == bdf { Some(*w) } else { None });
+                                .and_then(|(sb, w)| {
+                                    if sb == bdf && w.is_finite() && *w > 0.0 {
+                                        Some(*w)
+                                    } else {
+                                        None
+                                    }
+                                });
                             if let Some(base_w) = stored_base {
                                 return Some(((cur_mw as f64 / 1000.0) - base_w).round() as i32);
                             }
@@ -947,8 +960,9 @@ impl LiveUccdBackend {
             let latest = self.read_rw(&self.latest_telemetry);
             let dgpu = latest.as_ref().and_then(|s| s.dgpu.as_ref())?;
             (
-                dgpu.default_power_limit_w.or(dgpu.max_power_limit_w)?,
-                dgpu.enforced_power_limit_w?,
+                valid_positive_watts(dgpu.default_power_limit_w)
+                    .or_else(|| valid_positive_watts(dgpu.max_power_limit_w))?,
+                valid_positive_watts(dgpu.enforced_power_limit_w)?,
             )
         };
         Some((cur_w - base_w).round() as i32)
