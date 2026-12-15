@@ -181,6 +181,7 @@ impl Client for Mock {
                     "dGpuModel":"NVIDIA GeForce RTX 5080 Laptop GPU",
                     "platformBackend":"uwcc",
                     "powerAdapter":{"dcConnected":true,"dcWatts":330,"usbPdConnected":false},
+                    "batteryEc":{"cellVoltagesMv":[4156,4160,4158,4157],"packVoltageMv":16631,"cycleCount":42,"tempC":29.4},
                     "dynamicBoostRangeW":[0,25],
                     "fansMinSpeed":20,
                     "fansOffAvailable":true
@@ -216,7 +217,7 @@ impl Client for Mock {
                 }
                 json!({
                     "gpuState":"active",
-                    "batteries":[{"capacity":76,"status":"Charging","name":"BAT0","powerWatts":24.2}],
+                    "batteries":[{"capacity":76,"status":"Charging","name":"BAT0","powerWatts":24.2,"voltageMv":16631,"voltageDesignMv":15480}],
                     "cpuLoad":{"t":1300000,"avg":34,"cores":cores},
                     "processes": if *processes {
                         json!([{"pid":2480,"name":"Blender · DEMO","startTime":168}])
@@ -865,13 +866,13 @@ fn dirty_strip() -> Result<()> {
     // Low anchor in a short window: the list must open above it.
     sample(&mut s.vm, Route(1, 0));
     s.vm.pro = true;
-    s.window.set_size(PhysicalSize::new(1200, 680));
+    s.window.set_size(PhysicalSize::new(1200, 573));
     s.view.update(&s.ui, &s.vm)?;
     s.ui.invoke_top();
     s.draw();
     s.draw();
-    s.click(1100., 550.);
-    s.click(1100., 512.);
+    s.click(1100., 443.);
+    s.click(1100., 405.);
     assert_eq!(clicked.borrow().as_str(), "set-fan:Freezy");
     curve_prompt_scroll_and_anchor(&mut s)?;
     Ok(())

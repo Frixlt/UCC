@@ -315,7 +315,7 @@ export struct SearchHit {
 }
 
 export struct DeltaRow {label:string,left:string,right:string,different:bool}
-export struct Comparison {kits:[Choice],options:[Choice],kit:bool,expanded:bool,title:string,other:string,rows:[DeltaRow],limits:[int],curve:string,other-curve:string}
+export struct Comparison {kits:[Choice],options:[Choice],kit:bool,expanded:bool,title:string,other:string,rows:[DeltaRow],limits:[int],other-limits:[int],curve:string,other-curve:string}
 export struct FxPreset {name:string,tones:[color],active:bool}
 export struct LightPanel {
  presets:[FxPreset], catalog:[Choice], current:string, code:int, speed:int, dir:int,
@@ -513,6 +513,7 @@ export struct Labels {
     charging-profile-desc: string,
     charging-priority-desc: string,
     more-below: string,
+    battery-cells: string,
     color-wheel-title: string,
     save-color: string,
     saved-colors: string,

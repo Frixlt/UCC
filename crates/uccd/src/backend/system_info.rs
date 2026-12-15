@@ -491,6 +491,20 @@ impl LiveUccdBackend {
                         }),
                     );
                 }
+                if let Ok(bat_ec) = self.platform.read_battery_ec_info() {
+                    let temp_c = bat_ec
+                        .temp_deci_k
+                        .map(|dk| ((f64::from(dk) * 0.1 - 273.15) * 10.0).round() / 10.0);
+                    obj.insert(
+                        "batteryEc".into(),
+                        json!({
+                            "cellVoltagesMv": bat_ec.cell_voltages_mv,
+                            "packVoltageMv": bat_ec.pack_voltage_mv,
+                            "cycleCount": bat_ec.cycle_count,
+                            "tempC": temp_c,
+                        }),
+                    );
+                }
             }
             let tcc_offset_res =
                 if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {

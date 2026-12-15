@@ -2125,3 +2125,16 @@ fn l2_clusters_order_by_logical_core_fallback_and_sysfs_enrichment() -> Result<(
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn comparison_defaults_to_other_profile_and_effects_titles_strip_hex_noise() {
+    assert_eq!(crate::effects::KEYS[0], (51, "UserMode"));
+    for tab in [0usize, 1usize] {
+        for &(code, _) in crate::effects::Scene::catalog(tab) {
+            let ru = crate::effects::effect_title(tab, code, false);
+            let en = crate::effects::effect_title(tab, code, true);
+            assert!(!ru.starts_with("0x") && !en.starts_with("0x"));
+        }
+    }
+    assert_ne!(crate::effects::theme_title(0, false), "Silent");
+}

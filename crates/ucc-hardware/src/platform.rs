@@ -83,6 +83,15 @@ pub enum PlatformWrite {
     ApplyRamFanCurve(Box<crate::uwcc::RamFanCurve>),
 }
 
+/// Per-cell battery voltages and pack metadata read from EC SMBus caches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatteryEcInfo {
+    pub cell_voltages_mv: Vec<u16>,
+    pub pack_voltage_mv: Option<u16>,
+    pub cycle_count: Option<u16>,
+    pub temp_deci_k: Option<u16>,
+}
+
 /// High-level domain abstraction over laptop EC/TDP/fan hardware.
 pub trait PlatformBackend: Send + Sync {
     /// Returns the backend flavor (`TuxedoIo`, `Uwcc`, `Mock`, `Unsupported`).
@@ -172,6 +181,13 @@ pub trait PlatformBackend: Send + Sync {
     fn read_power_adapter_info(&self) -> Result<crate::PowerAdapterInfo, PlatformError> {
         Err(PlatformError::Unsupported(
             "Power adapter telemetry unsupported",
+        ))
+    }
+
+    /// Optional read-only EC battery telemetry (per-cell voltages, cycle count, temperature).
+    fn read_battery_ec_info(&self) -> Result<BatteryEcInfo, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "Battery EC telemetry unsupported",
         ))
     }
 

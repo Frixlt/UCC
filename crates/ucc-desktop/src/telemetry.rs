@@ -55,6 +55,8 @@ pub struct BatterySample {
     pub status: String,
     pub power_watts: Option<f64>,
     pub voltage_mv: Option<u32>,
+    #[serde(default)]
+    pub voltage_design_mv: Option<u32>,
     pub wear_percent: Option<f64>,
     pub cycles: Option<u32>,
     pub remaining_minutes: Option<u32>,
@@ -358,6 +360,10 @@ impl SessionReader {
                 };
                 let volts = read("voltage_now").filter(|v| *v > 0.);
                 let voltage_mv = volts.map(|v| (v / 1000.).round() as u32);
+                let voltage_design_mv = read("voltage_min_design")
+                    .or_else(|| read("voltage_max_design"))
+                    .filter(|v| *v > 0.)
+                    .map(|v| (v / 1000.).round() as u32);
                 if watts.is_none() {
                     watts = read("current_now")
                         .zip(volts)
@@ -394,6 +400,7 @@ impl SessionReader {
                     .map(|(e, w)| (e * 60. / 1e6 / w).round() as u32);
                 batteries.push(BatterySample {
                     voltage_mv,
+                    voltage_design_mv,
                     wear_percent,
                     cycles,
                     remaining_minutes,
@@ -618,6 +625,8 @@ mod tests {
             fs::write(supplies.join("BAT0").join(attr), value).unwrap();
         }
 
+        fs::write(supplies.join("BAT0/voltage_now"), "16631000\n").unwrap();
+        fs::write(supplies.join("BAT0/voltage_min_design"), "15480000\n").unwrap();
         fs::write(supplies.join("BAT1/type"), "Battery\n").unwrap();
         fs::write(supplies.join("BAT1/capacity"), "90\n").unwrap();
         fs::write(supplies.join("BAT1/status"), "Charging\n").unwrap();
@@ -644,6 +653,8 @@ mod tests {
         assert_eq!(snap.batteries[0].name, "BAT0");
         assert_eq!(snap.batteries[0].power_watts, Some(12.5));
         assert_eq!(snap.batteries[0].cycles, Some(105));
+        assert_eq!(snap.batteries[0].voltage_mv, Some(16631));
+        assert_eq!(snap.batteries[0].voltage_design_mv, Some(15480));
         assert_eq!(snap.batteries[0].remaining_minutes, Some(240));
         assert_eq!(snap.batteries[0].wear_percent.map(f64::round), Some(20.));
         assert_eq!(snap.batteries[1].voltage_mv, Some(11500));

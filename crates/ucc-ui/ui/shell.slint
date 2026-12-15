@@ -482,6 +482,8 @@ export component Shell inherits Window {
     in property <string> battery-pct;
     in property <string> battery-state;
     in property <string> battery-details;
+    in property <[MetricStat]> battery-cells;
+    in property <string> battery-cells-meta;
     in property <[Choice]> charge-from-choices;
     in property <[Choice]> charge-to-choices;
     in property <bool> charge-from-slider;
@@ -1439,6 +1441,8 @@ export component Shell inherits Window {
                             battery-pct: root.battery-pct;
                             battery-state: root.battery-state;
                             battery-details: root.battery-details;
+                            battery-cells: root.battery-cells;
+                            battery-cells-meta: root.battery-cells-meta;
                             charge-from-choices: root.charge-from-choices;
                             charge-to-choices: root.charge-to-choices;
                             charge-from-slider: root.charge-from-slider;

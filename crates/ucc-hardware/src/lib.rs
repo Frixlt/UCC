@@ -74,9 +74,9 @@ pub use nvml::{
     NvmlError, NvmlMemory, NvmlTelemetry, NvmlTelemetrySnapshot, NvmlUtilization, NvmlWrapper,
 };
 pub use platform::{
-    MockPlatformBackend, PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError,
-    PlatformWrite, ThermalCycleEvidence, ThermalCycleProof, ThermalPolicyVerdict, TuxedoIoBackend,
-    DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+    BatteryEcInfo, MockPlatformBackend, PlatformBackend, PlatformBackendKind, PlatformCapabilities,
+    PlatformError, PlatformWrite, ThermalCycleEvidence, ThermalCycleProof, ThermalPolicyVerdict,
+    TuxedoIoBackend, DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
 };
 pub use sysfs::{
     format_cpu_range, parse_cpu_range, SysfsError, SysfsJournalEntry, SysfsNode, SysfsRoot,

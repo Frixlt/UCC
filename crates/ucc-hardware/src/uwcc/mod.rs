@@ -220,6 +220,16 @@ pub mod uwcc_ec_reg {
     pub const AP_OEM_6: u16 = 0x07C6;
     pub const AP_OEM_6_UNIVERSAL_FAN_BIT: u8 = 1 << 2;
 
+    /// Smart Battery EC RAM telemetry registers (`u16` LE on IT5571).
+    pub const BAT_PACK_VOLTAGE_LO: u16 = 0x0438;
+    pub const BAT_CELL_TOPOLOGY: u16 = 0x0491;
+    pub const BAT_CYCLE_COUNT_LO: u16 = 0x04A6;
+    pub const BAT_TEMP_DECI_K_LO: u16 = 0x0502;
+    pub const BAT_CELL4_MV_LO: u16 = 0x053A;
+    pub const BAT_CELL3_MV_LO: u16 = 0x053C;
+    pub const BAT_CELL2_MV_LO: u16 = 0x053E;
+    pub const BAT_CELL1_MV_LO: u16 = 0x0540;
+
     /// AC adapter detected voltage in `0.1 V` units (`0x0448`, RO, e.g. `200` = `20.0 V`).
     pub const ADAPTER_VOLTAGE_DECI_V: u16 = 0x0448;
     /// AC adapter current/power rating register (`0x0449`, RO).
@@ -1064,6 +1074,67 @@ impl UwccBackend {
             voltage_mv: decode_adapter_voltage_mv(raw_0448),
             epr_active,
             turbo_supported: (raw_049f & uwcc_ec_reg::ADAPTER_TURBO_SUPPORT_BIT) != 0,
+        })
+    }
+
+    fn read_ec_u16_le(&self, lo_addr: u16) -> Result<u16, PlatformError> {
+        let lo = self.transport.ec_read(lo_addr)?;
+        let hi = self.transport.ec_read(lo_addr + 1)?;
+        Ok(u16::from_le_bytes([lo, hi]))
+    }
+
+    /// Reads Smart Battery per-cell voltages (`0x053A..=0x0541`), cycle count, and temperature from EC RAM.
+    pub fn read_battery_ec_info(&self) -> Result<crate::BatteryEcInfo, PlatformError> {
+        self.require_ec()?;
+        let pack_voltage_mv = self
+            .read_ec_u16_le(uwcc_ec_reg::BAT_PACK_VOLTAGE_LO)
+            .ok()
+            .filter(|v| (5000..=22000).contains(v));
+
+        let topo = self
+            .transport
+            .ec_read(uwcc_ec_reg::BAT_CELL_TOPOLOGY)
+            .unwrap_or(0);
+        let n_cells = match topo >> 6 {
+            3 => 4,
+            2 => 3,
+            1 => 2,
+            _ => 4,
+        };
+        let cell_addrs = [
+            uwcc_ec_reg::BAT_CELL1_MV_LO,
+            uwcc_ec_reg::BAT_CELL2_MV_LO,
+            uwcc_ec_reg::BAT_CELL3_MV_LO,
+            uwcc_ec_reg::BAT_CELL4_MV_LO,
+        ];
+        let mut cells = Vec::with_capacity(n_cells);
+        for &addr in cell_addrs.iter().take(n_cells) {
+            if let Ok(mv) = self.read_ec_u16_le(addr) {
+                cells.push(mv);
+            }
+        }
+        let valid_cells = cells.len() == n_cells
+            && cells.iter().all(|v| (2500..=4550).contains(v))
+            && pack_voltage_mv.is_none_or(|p| {
+                let sum: i32 = cells.iter().map(|&c| i32::from(c)).sum();
+                (sum - i32::from(p)).abs() <= 450
+            });
+        let cell_voltages_mv = if valid_cells { cells } else { Vec::new() };
+
+        let cycle_count = self
+            .read_ec_u16_le(uwcc_ec_reg::BAT_CYCLE_COUNT_LO)
+            .ok()
+            .filter(|c| (1..=10_000).contains(c));
+        let temp_deci_k = self
+            .read_ec_u16_le(uwcc_ec_reg::BAT_TEMP_DECI_K_LO)
+            .ok()
+            .filter(|t| (2531..=3631).contains(t));
+
+        Ok(crate::BatteryEcInfo {
+            cell_voltages_mv,
+            pack_voltage_mv,
+            cycle_count,
+            temp_deci_k,
         })
     }
 
@@ -2674,6 +2745,15 @@ impl PlatformBackend for UwccBackend {
         UwccBackend::read_power_adapter_info(self)
     }
 
+    fn read_battery_ec_info(&self) -> Result<crate::BatteryEcInfo, PlatformError> {
+        if !self.is_chassis_0x1a() {
+            return Err(PlatformError::Unsupported(
+                "Unknown battery EC register layout",
+            ));
+        }
+        UwccBackend::read_battery_ec_info(self)
+    }
+
     fn read_ctgp_limits(&self) -> Option<(i32, i32)> {
         if self.is_available()
             && (self.info.flags & UWCC_FLAG_HAS_EC) != 0
@@ -4138,5 +4218,40 @@ mod tests {
             .set_keyboard_reactive_forwarding(false)
             .expect("disable reactive bit");
         assert_eq!(transport.get_reg(uwcc_ec_reg::AP_OEM), Some(0x01));
+    }
+
+    #[test]
+    fn decodes_4s_battery_cell_voltages_and_rejects_sum_mismatch() {
+        let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        let set_le = |addr: u16, val: u16| {
+            let [lo, hi] = val.to_le_bytes();
+            transport.set_reg(addr, lo);
+            transport.set_reg(addr + 1, hi);
+        };
+        transport.set_reg(uwcc_ec_reg::BAT_CELL_TOPOLOGY, 0xC0); // 4S
+        set_le(uwcc_ec_reg::BAT_PACK_VOLTAGE_LO, 16_631);
+        set_le(uwcc_ec_reg::BAT_CELL1_MV_LO, 4_156);
+        set_le(uwcc_ec_reg::BAT_CELL2_MV_LO, 4_160);
+        set_le(uwcc_ec_reg::BAT_CELL3_MV_LO, 4_158);
+        set_le(uwcc_ec_reg::BAT_CELL4_MV_LO, 4_157);
+        set_le(uwcc_ec_reg::BAT_CYCLE_COUNT_LO, 42);
+        set_le(uwcc_ec_reg::BAT_TEMP_DECI_K_LO, 3_025); // 29.4 C
+
+        let backend = UwccBackend::new(transport.clone() as _, None, None);
+        let info = PlatformBackend::read_battery_ec_info(&backend).expect("battery ec telemetry");
+        assert_eq!(info.cell_voltages_mv, vec![4_156, 4_160, 4_158, 4_157]);
+        assert_eq!(info.pack_voltage_mv, Some(16_631));
+        assert_eq!(info.cycle_count, Some(42));
+        assert_eq!(info.temp_deci_k, Some(3_025));
+
+        // Corrupt pack voltage -> sum mismatch rejects per-cell readings, and out-of-range cycles/temp are dropped.
+        set_le(uwcc_ec_reg::BAT_PACK_VOLTAGE_LO, 12_000);
+        set_le(uwcc_ec_reg::BAT_CYCLE_COUNT_LO, 0);
+        set_le(uwcc_ec_reg::BAT_TEMP_DECI_K_LO, 1_500);
+        let mismatched = PlatformBackend::read_battery_ec_info(&backend).expect("mismatch read");
+        assert!(mismatched.cell_voltages_mv.is_empty());
+        assert_eq!(mismatched.pack_voltage_mv, Some(12_000));
+        assert_eq!(mismatched.cycle_count, None);
+        assert_eq!(mismatched.temp_deci_k, None);
     }
 }

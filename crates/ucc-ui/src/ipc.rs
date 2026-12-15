@@ -318,6 +318,9 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
             gets.extend(["GetActiveProfileJSON", "GetActiveLeasesJSON"]);
         }
     }
+    if w.route == Route(3, 0) && !w.full {
+        gets.push("GetSystemInfoJSON");
+    }
     if matches!(w.route, Route(2, 0 | 2)) {
         gets.extend([
             "GetFanDataCPU",

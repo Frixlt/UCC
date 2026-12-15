@@ -212,6 +212,7 @@ pub fn labels(lang: Language) -> Labels {
         charging_profile_desc: Default::default(),
         charging_priority_desc: Default::default(),
         more_below: t(MoreBelow),
+        battery_cells: t(BatteryCells),
         color_wheel_title: t(ColorWheelTitle),
         save_color: t(SaveColor),
         saved_colors: t(SavedColors),

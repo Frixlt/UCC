@@ -29,11 +29,15 @@
 | `0x0476` | `BIOSFuncReg` | R/W | Регистр функций BIOS | Toggles |
 | `0x047D` | `ecOEM_SUB_VER2` | R | Суб-версия OEM EC 2 (`u8`) | Identification |
 | `0x0490` | `ecPowSource` | R | Бит 0 (`0x01`): fallback наличия AC barrel | Power |
+| `0x0491` | `ADDR_BATTERY_CELL_TOPOLOGY` *(EC IT5571)* | R | Биты `[7:6]` (`0xC0`): число последовательных ячеек АКБ (`0xC0`=4S, `0x80`=3S, `0x40`=2S) | Battery |
 | `0x0494` | `ADDR_BATTERY_ALERT_BYTE` | R | Предупреждения АКБ | Battery |
 | `0x049F` | `ADDR_BIOS_INFO_3_BYTE` | R | **[SHARED]** Бит 1 (`0x02`): Turbo support; Биты `[6:3]` (`0x78`): мощность БП (40–420 Вт) | Power |
 | `0x04A2` | `ecBt1Temperature` | R | Температура АКБ 1 | Battery |
-| `0x04A6..0x04A7` | `ADDR_EC_BT1CycleCount_BYTE1..2` | R | Счётчик циклов АКБ 1 (16-bit) | Battery |
+| `0x04A6..0x04A7` | `ADDR_EC_BT1CycleCount_BYTE1..2` | R | Счётчик циклов АКБ 1 (`u16` LE, SBS `0x17`) | Battery |
 | `0x04AB` | `ecBt1RSOC` | R | Заряд АКБ 1 (0–100%) | Battery |
+| `0x0502..0x0503` | `SBS_BT1_Temperature` *(EC IT5571)* | R | Температура АКБ 1 в `0.1 K` (`u16` LE, SBS `0x08`) | Battery |
+| `0x0506..0x0507` | `SBS_BT1_Voltage` *(EC IT5571)* | R | Напряжение сборки АКБ в `mV` (`u16` LE, SBS `0x09`) | Battery |
+| `0x053A..0x0541` | `SBS_BT1_CellVoltage4..1` *(EC IT5571)* | R | Поячеечные напряжения (`u16` LE, `mV`, SBS `0x3C..0x3F`): Cell 4 = `0x053A..0x053B`, Cell 3 = `0x053C..0x053D`, Cell 2 = `0x053E..0x053F`, Cell 1 = `0x0540..0x0541` | Battery |
 | `0x0706` | `ADDR_AP_BIOS_CONTROL_BYTE` | R/W | Custom Mode: `0x41` (ON) / `0x40` (OFF) | Toggles |
 | `0x0726` | `ADDR_AP_OEM_BYTE9` | R/W | Бит 3 (`0x08`): AC Recovery (`& 0xF7` сброс) | Power |
 | `0x0727` | `ADDR_AP_OEM_BYTE10_*` / `ADDR_ESHUTTER_STATUS` / `ADDR_CPU_DOUBLE_FLAG_SUPPORT` | R/W | **[SHARED, RMW!]** Бит 6 (`0x40`): сброс перф-режима; e-shutter; CPU double-flag | Toggles |

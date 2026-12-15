@@ -83,26 +83,53 @@ fn line(v: &Vm, p: &UccProfile) -> String {
     mini_curve_path(&cpu)
 }
 pub fn update(v: &Vm, ui: &Shell) {
+    let Some(a) = subject(v) else { return };
+    let active_prof = source(v, "");
+    let all_profiles = array(v.get("GetProfilesJSON"));
+
+    let b = source(v, &v.comparison)
+        .filter(|cand| cand.id != a.id || v.template.is_some())
+        .or_else(|| active_prof.filter(|p| p.id != a.id))
+        .or_else(|| {
+            all_profiles.iter().find_map(|row| {
+                let id = string(&row["id"]);
+                (id != a.id).then(|| source(v, &id)).flatten()
+            })
+        })
+        .or_else(|| (0..5).filter_map(|i| template(v, i)).find(|p| p.id != a.id))
+        .unwrap_or_else(|| a.clone());
+
     let mut kits = vec![];
-    let mut options = vec![choice(v.t(Active), "compare:", v.comparison.is_empty())];
     for (i, (s, _)) in PRESETS.iter().enumerate() {
         kits.push(choice(*s, format!("template:{i}"), v.template == Some(i)));
+    }
+    let mut options = vec![];
+    let active_id = v.get("GetActiveProfileJSON")["id"].as_str().unwrap_or("");
+    for row in all_profiles {
+        let id = string(&row["id"]);
+        if v.template.is_none() && id == a.id {
+            continue;
+        }
+        let name = string(&row["name"]);
+        let title = if id == active_id {
+            format!("{name} · {}", v.t(Active))
+        } else {
+            name
+        };
+        options.push(choice(title, format!("compare:{id}"), b.id == id));
+    }
+    for (i, (s, _)) in PRESETS.iter().take(5).enumerate() {
+        let kit_id = format!("template-{i}");
+        if a.id == kit_id {
+            continue;
+        }
         options.push(choice(
             format!("{} · {s}", v.t(Builtin)),
             format!("compare:kit:{i}"),
-            v.comparison == format!("kit:{i}"),
+            b.id == kit_id,
         ));
     }
-    for row in array(v.get("GetProfilesJSON")) {
-        let id = string(&row["id"]);
-        options.push(choice(
-            string(&row["name"]),
-            format!("compare:{id}"),
-            v.comparison == id,
-        ));
-    }
-    let Some(a) = subject(v) else { return };
-    let b = source(v, &v.comparison).unwrap_or_else(|| a.clone());
+
     let mut rows = vec![];
     let mut add = |name: &str, l: String, r: String| {
         rows.push(DeltaRow {
@@ -114,9 +141,11 @@ pub fn update(v: &Vm, ui: &Shell) {
     };
     let watts = |w: Option<i32>| w.map_or_else(|| v.t(Automatic).into(), |x| format!("{x} W"));
     let mut limits = vec![];
+    let mut other_limits = vec![];
     for (i, name) in ["PL1", "PL2", "PL4"].into_iter().enumerate() {
         let get = |p: &UccProfile| p.odm_power_limits.get(i).map(|w| *w as i32);
         limits.push(get(&a).unwrap_or(0));
+        other_limits.push(get(&b).unwrap_or(0));
         add(name, watts(get(&a)), watts(get(&b)));
     }
     let gpu = |p: &UccProfile| {
@@ -161,6 +190,7 @@ pub fn update(v: &Vm, ui: &Shell) {
         other: b.name.clone().into(),
         rows: list(rows),
         limits: list(limits),
+        other_limits: list(other_limits),
         curve: line(v, &a).into(),
         other_curve: line(v, &b).into(),
     });

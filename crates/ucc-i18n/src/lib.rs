@@ -258,6 +258,7 @@ catalog! {
     TargetWord: "Target", "Цель";
     BatteryWear: "Wear", "Износ";
     BatteryCycles: "Cycles", "Циклы";
+    BatteryCells: "Battery cells", "Ячейки батареи";
     BatteryTime: "Estimated time", "Оценка времени";
     BatteryAndCharge: "Battery and charging", "Батарея и зарядка";
     SleepAndWake: "Sleep and wake", "Сон и пробуждение";

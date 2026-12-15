@@ -1035,6 +1035,7 @@ impl Vm {
                 let key = crate::keyboard::suffix(self);
                 self.draft.scenes[self.route.1] = Default::default();
                 if self.route.1 == 0 {
+                    self.draft.scenes[0].code = 51;
                     crate::keyboard::reset(self);
                 }
                 self.draft.fields.remove(&format!("rgb{key}"));

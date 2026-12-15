@@ -32,8 +32,8 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
     let mut current = SharedString::default();
     let catalog = Scene::catalog(tab)
         .iter()
-        .map(|(code, name)| {
-            let title = format!("0x{code:02X} · {name}");
+        .map(|(code, _)| {
+            let title = crate::effects::effect_title(tab, *code, v.pref.english).to_owned();
             if s.code == *code {
                 current = title.clone().into()
             }
@@ -58,8 +58,8 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
             PRESETS
                 .iter()
                 .enumerate()
-                .map(|(i, (name, tones))| FxPreset {
-                    name: (*name).into(),
+                .map(|(i, (_, tones))| FxPreset {
+                    name: crate::effects::theme_title(i, v.pref.english).into(),
                     tones: list(tones.map(color).to_vec()),
                     active: v.draft.key_id == format!("preset:{i}"),
                 })
