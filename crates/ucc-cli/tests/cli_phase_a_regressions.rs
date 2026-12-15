@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(unix)]
+
 //! Regression tests for Phase A Round 1 hardening fixes in `ucc-cli`:
 //! 1. RPC timeouts (`DEFAULT_RPC_TIMEOUT = 12s`, `WRITE_RPC_TIMEOUT = 45s`)
 //! 2. Env parsing (`UCCD_DBUS_SESSION` / `UCCD_DBUS_SERVICE`), `BusName` validation, dynamic connect error

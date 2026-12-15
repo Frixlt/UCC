@@ -2397,6 +2397,7 @@ async fn main() {
                     if source_changed || (was_policy_dirty && !policy_dirty) {
                         state.schedule_refresh_check(&comp_tx);
                     }
+                    tracing::debug!(cached = state.policy_mode.is_some(), "Applied PowerPolicyChanged");
                 }
             }
             _ = state_tick.tick(), if uccd_conn.is_some()
@@ -2621,6 +2622,7 @@ async fn main() {
                         state.lightbar_notify = None;
                         mark_state_dirty!(lightbar_dirty);
                     }
+                    tracing::debug!(cached = state.lightbar_notify.is_some(), "Applied LightbarSettingsChanged");
                 }
             }
             sig_opt = next_optional_status(&mut action_stream) => {
@@ -2772,6 +2774,10 @@ async fn main() {
                                 match (state.lightbar_notify, state.policy_mode.as_deref()) {
                                     (Some(cfg), Some(mode)) => {
                                         if !cfg.enabled_for_mode(mode) {
+                                            tracing::debug!(
+                                                mode,
+                                                "Skipping lightbar notification (disabled for current power mode)"
+                                            );
                                             continue;
                                         }
                                         Some((cfg, mode.to_string()))

@@ -11,11 +11,13 @@ use zbus::connection::Builder;
 static SERVICE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Ephemeral isolated `dbus-daemon --session` instance per test.
+#[cfg(unix)]
 pub struct PrivateDbusDaemon {
     child: Child,
     pub address: String,
 }
 
+#[cfg(unix)]
 impl PrivateDbusDaemon {
     pub fn spawn() -> Self {
         let mut child = Command::new("dbus-daemon")
@@ -36,6 +38,7 @@ impl PrivateDbusDaemon {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -126,6 +129,7 @@ pub fn run_cli_on_bus(address: &str, bus_name: &str, args: &[&str]) -> Output {
         .expect("failed to spawn ucc-cli binary")
 }
 
+#[cfg(unix)]
 #[allow(dead_code)]
 pub fn run_cli_on_bus_timeout(
     address: &str,

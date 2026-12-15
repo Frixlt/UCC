@@ -19,24 +19,33 @@
 //!   (`Ok(true)`, `Ok(false)`, `Err(AccessDenied)`), and `forward_signal_and_wait` 5s SIGKILL
 //!   escalation when a wrapped child traps `SIGTERM`.
 
+#[cfg(unix)]
 mod common;
 
 use clap::Parser;
+#[cfg(unix)]
 use common::{
     cli_command_on_bus, connect_on_bus, run_cli_on_bus, unique_service_name, ChildGuard,
     PrivateDbusDaemon,
 };
 use serde_json::json;
+#[cfg(unix)]
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 use tokio::sync::Notify;
 use ucc_cli::cli::{Cli, ImportArgs};
 #[cfg(unix)]
 use ucc_cli::client::CliClient;
 use ucc_cli::commands::lifecycle::run_import;
+#[cfg(unix)]
 use ucc_dbus::DBUS_PATH;
 
 struct TempDir(PathBuf);
@@ -67,11 +76,13 @@ impl Drop for TempDir {
 }
 
 #[derive(Clone)]
+#[cfg(unix)]
 enum MockErr {
     AccessDenied(&'static str),
     Failed(&'static str),
 }
 
+#[cfg(unix)]
 impl MockErr {
     fn into_fdo(self) -> zbus::fdo::Error {
         match self {
@@ -81,6 +92,7 @@ impl MockErr {
     }
 }
 
+#[cfg(unix)]
 struct Wave3MockState {
     errors: Mutex<HashMap<String, MockErr>>,
     strings: Mutex<HashMap<String, String>>,
@@ -90,6 +102,7 @@ struct Wave3MockState {
     set_profile_outcomes: Mutex<VecDeque<Result<bool, MockErr>>>,
 }
 
+#[cfg(unix)]
 impl Wave3MockState {
     fn new() -> Self {
         let mut strings = HashMap::new();
@@ -215,10 +228,12 @@ impl Wave3MockState {
     }
 }
 
+#[cfg(unix)]
 struct Wave3MockUccd {
     state: Arc<Wave3MockState>,
 }
 
+#[cfg(unix)]
 #[zbus::interface(name = "com.uniwill.uccd")]
 impl Wave3MockUccd {
     #[zbus(name = "GetDeviceName")]
@@ -457,6 +472,7 @@ impl Wave3MockUccd {
     }
 }
 
+#[cfg(unix)]
 async fn start_mock_daemon(
     bus: &PrivateDbusDaemon,
     tag: &str,
@@ -498,6 +514,7 @@ fn cli_duration_parser_rejects_zero_overflow_bad_syntax_and_unknown_unit() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn cli_json_version_and_read_only_guards_for_import_and_run() {
     let bus = PrivateDbusDaemon::spawn();
@@ -558,6 +575,7 @@ fn cli_json_version_and_read_only_guards_for_import_and_run() {
 // 2. commands/charging.rs coverage
 // ===========================================================================
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn charging_status_non_array_errors_access_denied_and_invalid_thresholds() {
     let bus = PrivateDbusDaemon::spawn();
@@ -631,6 +649,7 @@ async fn charging_status_non_array_errors_access_denied_and_invalid_thresholds()
 // 3. commands/cpu.rs, fan.rs, gpu.rs coverage
 // ===========================================================================
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cpu_fan_gpu_access_denied_and_cpu_nonfatal_fallbacks() {
     let bus = PrivateDbusDaemon::spawn();
@@ -685,6 +704,7 @@ async fn cpu_fan_gpu_access_denied_and_cpu_nonfatal_fallbacks() {
 // 4. commands/keyboard.rs coverage
 // ===========================================================================
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyboard_status_text_table_and_profile_error_paths() {
     let bus = PrivateDbusDaemon::spawn();
@@ -816,6 +836,7 @@ fn lifecycle_import_v1_0_normalizes_nonexistent_dot_and_dotdot_config_path() {
     assert!(res.is_ok(), "dry-run v1.0 import should succeed: {res:?}");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes() {
     let bus = PrivateDbusDaemon::spawn();
@@ -899,6 +920,7 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
     let bus = PrivateDbusDaemon::spawn();

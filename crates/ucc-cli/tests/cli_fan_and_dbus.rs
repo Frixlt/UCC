@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(unix)]
+
 //! Reproduction tests for confirmed `ucc-cli` findings on commit `1d07126`:
 //! - R07: `charging set-thresholds` must filter `< 0` baseline sentinels and inspect/report rollback failure
 //! - N20: `monitor --json` must output `null` (not `0`) for unavailable GPU metrics

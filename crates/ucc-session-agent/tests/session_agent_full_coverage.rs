@@ -527,13 +527,39 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
         .env("UCC_LID_BUS_SESSION", "1")
         .env("UCC_HEALTH_POLL_MS", "30000")
         .env("UCC_DBUS_TIMEOUT_MS", "1500")
+        .env("RUST_LOG", "ucc_session_agent=debug")
         .env("PATH", format!("{}:{orig_path}", fake_bin_dir.display()))
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    let agent_stdout = agent.stdout.take().unwrap();
+    let (log_tx, mut stderr_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(agent_stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = log_tx.send(line);
+        }
+    });
+    async fn wait_for_log(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, needle: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for agent log: {needle}"
+            );
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(line)) if line.contains(needle) => return,
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("agent stdout closed before log: {needle}"),
+                Err(_) => panic!("timed out waiting for agent log: {needle}"),
+            }
+        }
+    }
 
     // Wait for initial hydration to complete.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -581,12 +607,13 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     assert_eq!(uccd_state.lock().unwrap().lightbar_notify_calls.len(), 3);
 
     // 4. Cached path: DND inhibited suppresses lid-logo-only lightbar notification
+    while stderr_rx.try_recv().is_ok() {}
     MockUccd::lightbar_settings_changed(uccd_iface.signal_emitter(), dnd_sensitive_lb)
         .await
         .unwrap();
     notif_state.lock().unwrap().inhibited = true;
     let prev_inhibited_calls = notif_state.lock().unwrap().inhibited_calls;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_log(&mut stderr_rx, "Applied LightbarSettingsChanged").await;
     append_external_notify_event(&feed_path, 4);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while notif_state.lock().unwrap().inhibited_calls <= prev_inhibited_calls
@@ -601,23 +628,28 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     assert_eq!(uccd_state.lock().unwrap().lightbar_notify_calls.len(), 3);
 
     // 5. Cached path: disabled for mode skips immediately (verified again after FIFO event 6 below)
+    while stderr_rx.try_recv().is_ok() {}
     MockUccd::lightbar_settings_changed(uccd_iface.signal_emitter(), disabled_lb)
         .await
         .unwrap();
     notif_state.lock().unwrap().inhibited = false;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_log(&mut stderr_rx, "Applied LightbarSettingsChanged").await;
     append_external_notify_event(&feed_path, 5);
-    // Allow FIFO event 5 to be consumed while cached_ctx still holds `disabled_lb`.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_log(
+        &mut stderr_rx,
+        "Skipping lightbar notification (disabled for current power mode)",
+    )
+    .await;
 
     // 6. Uncached path: clear cached_ctx via empty PowerPolicyChanged + LightbarSettingsChanged
     MockUccd::power_policy_changed(uccd_iface.signal_emitter(), "{}".to_string())
         .await
         .unwrap();
+    wait_for_log(&mut stderr_rx, "Applied PowerPolicyChanged").await;
     MockUccd::lightbar_settings_changed(uccd_iface.signal_emitter(), "{}".to_string())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_log(&mut stderr_rx, "Applied LightbarSettingsChanged").await;
 
     // 6a. Uncached path with UnknownMethod -> fallback to TriggerLightbarAnimation(false)
     uccd_state.lock().unwrap().lightbar_json = enabled_lb;

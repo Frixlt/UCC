@@ -19,13 +19,16 @@
 //!     missing previous profile ID),
 //!   - `run` post-spawn `SIGINT` and `SIGHUP` signal forwarding to a wrapped child.
 
+#[cfg(unix)]
 mod common;
 
 use clap::Parser;
+#[cfg(unix)]
 use common::{
     cli_command_on_bus, run_cli_on_bus, unique_service_name, ChildGuard, PrivateDbusDaemon,
 };
 use serde_json::json;
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::ffi::OsString;
 #[cfg(unix)]
@@ -33,12 +36,18 @@ use std::os::unix::ffi::OsStringExt;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 use tokio::sync::Notify;
 use ucc_cli::cli::{Cli, ExportArgs, ExportPlatformArg, ImportArgs};
 use ucc_cli::commands::lifecycle::{run_export, run_import};
+#[cfg(unix)]
 use ucc_dbus::DBUS_PATH;
 
 struct TempDir(PathBuf);
@@ -68,6 +77,7 @@ impl Drop for TempDir {
     }
 }
 
+#[cfg(unix)]
 struct Wave4MockState {
     strings: Mutex<HashMap<String, String>>,
     set_profile_delay_ms: Mutex<u64>,
@@ -75,6 +85,7 @@ struct Wave4MockState {
     set_profile_calls: Mutex<Vec<String>>,
 }
 
+#[cfg(unix)]
 impl Wave4MockState {
     fn new() -> Self {
         let mut strings = HashMap::new();
@@ -129,10 +140,12 @@ impl Wave4MockState {
     }
 }
 
+#[cfg(unix)]
 struct Wave4Mock {
     state: Arc<Wave4MockState>,
 }
 
+#[cfg(unix)]
 #[zbus::interface(name = "com.uniwill.uccd")]
 impl Wave4Mock {
     #[zbus(name = "GetDeviceName")]
@@ -180,6 +193,7 @@ impl Wave4Mock {
     }
 }
 
+#[cfg(unix)]
 async fn spawn_mock_bus() -> (
     PrivateDbusDaemon,
     String,
@@ -244,6 +258,7 @@ async fn cli_duration_missing_digits_and_non_utf8_arg_handling() {
 // 2. `lib.rs` `UCC_READ_ONLY=1` gating for `run` and `import`
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lib_read_only_mode_gates_mutating_run_and_import_and_allows_non_mutating() {
     let (daemon, svc, _conn, _state) = spawn_mock_bus().await;
@@ -319,6 +334,7 @@ async fn lib_read_only_mode_gates_mutating_run_and_import_and_allows_non_mutatin
 // 3. `charging.rs`, `keyboard.rs`, and `profile.rs` uncovered branches
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn charging_invalid_thresholds_keyboard_profiles_and_profile_power_limits_text() {
     let (daemon, svc, _conn, state) = spawn_mock_bus().await;
@@ -478,6 +494,7 @@ fn lifecycle_export_import_migration_errors_default_config_and_live_target_fail_
 // 5. `lifecycle.rs`: pre-spawn SIGINT / SIGHUP and post-spawn SIGINT / SIGHUP
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     let (daemon, svc, _conn, state) = spawn_mock_bus().await;

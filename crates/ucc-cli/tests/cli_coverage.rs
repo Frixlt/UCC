@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(unix)]
+
 mod common;
 
 use common::{connect_on_bus, run_cli_on_bus, unique_service_name, PrivateDbusDaemon};

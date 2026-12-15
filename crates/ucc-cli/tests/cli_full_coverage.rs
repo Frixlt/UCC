@@ -837,6 +837,7 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_command_error_paths_and_signal_interrupts() {
     let daemon = PrivateDbusDaemon::spawn();

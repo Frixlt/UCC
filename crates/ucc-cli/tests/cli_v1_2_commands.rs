@@ -110,26 +110,43 @@ fn cli_parses_profile_set_for_run_export_import_and_reset_safe() {
     ));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ucc_cli_run_executes_wrapped_command_and_propagates_exit_code() {
-    #[cfg(unix)]
-    {
-        let ok_code = run_cli(["ucc-cli", "run", "--", "sh", "-c", "exit 0"]).await;
-        assert_eq!(ok_code, 0);
+    let ok_code = run_cli(["ucc-cli", "run", "--", "sh", "-c", "exit 0"]).await;
+    assert_eq!(ok_code, 0);
 
-        let nonzero_code = run_cli(["ucc-cli", "run", "--", "sh", "-c", "exit 42"]).await;
-        assert_eq!(nonzero_code, 42);
+    let nonzero_code = run_cli(["ucc-cli", "run", "--", "sh", "-c", "exit 42"]).await;
+    assert_eq!(nonzero_code, 42);
 
-        // Missing executable must propagate exit code 127 (spawn failure).
-        let missing_code = run_cli([
-            "ucc-cli",
-            "run",
-            "--",
-            "/nonexistent-ucc-cli-test-binary-127",
-        ])
-        .await;
-        assert_eq!(missing_code, 127);
-    }
+    // Missing executable must propagate exit code 127 (spawn failure).
+    let missing_code = run_cli([
+        "ucc-cli",
+        "run",
+        "--",
+        "/nonexistent-ucc-cli-test-binary-127",
+    ])
+    .await;
+    assert_eq!(missing_code, 127);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn ucc_cli_run_executes_wrapped_command_and_propagates_exit_code_windows() {
+    let ok_code = run_cli(["ucc-cli", "run", "--", "cmd", "/C", "exit 0"]).await;
+    assert_eq!(ok_code, 0);
+
+    let nonzero_code = run_cli(["ucc-cli", "run", "--", "cmd", "/C", "exit 42"]).await;
+    assert_eq!(nonzero_code, 42);
+
+    let missing_code = run_cli([
+        "ucc-cli",
+        "run",
+        "--",
+        "nonexistent-ucc-cli-test-binary-127.exe",
+    ])
+    .await;
+    assert_eq!(missing_code, 127);
 }
 
 #[tokio::test]

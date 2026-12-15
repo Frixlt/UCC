@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(unix)]
+
 //! Live mock D-Bus tests covering:
 //! - `hotkeys list` and `hotkeys set` (typed `UccdProxy` methods, human & `--json`)
 //! - `--json` output for all write commands and `version --json`

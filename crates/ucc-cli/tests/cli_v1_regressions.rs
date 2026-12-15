@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(unix)]
+
 //! Regression tests for Subagent 3.5 (v1.0.0 release sprint) P0/P1 fixes in `ucc-cli`:
 //! - `#![forbid(unsafe_code)]` in `lib.rs` and `main.rs`
 //! - `clap` `value_parser` ranges (`0..=100`, `0..=255`, `>= 1` for `--interval`) and `ValueEnum` (`power mode`, `statemap`)
