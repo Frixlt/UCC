@@ -2129,11 +2129,37 @@ impl LiveUccdBackend {
 
     /// Best-effort charging wrapper used by shutdown/AC/resume restore (`ISSUE-08`, `ISSUE-24`).
     pub(super) fn apply_charging_settings_for_profile(&self, profile: &UccProfile) {
+        self.apply_charging_settings_for_profile_inner(profile, false);
+    }
+
+    pub(super) fn apply_charging_settings_for_profile_arbited(&self, profile: &UccProfile) {
+        let _ = self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::Ec,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
+                self.apply_charging_settings_for_profile_inner(profile, true);
+            },
+        );
+    }
+
+    fn apply_charging_settings_for_profile_inner(
+        &self,
+        profile: &UccProfile,
+        require_runtime_mutation: bool,
+    ) {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let lifecycle_ok = if require_runtime_mutation {
+            self.allows_runtime_mutation()
+        } else {
+            self.allows_runtime_resume_reconcile()
+        };
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_tx_journal_blocked()
-            || !self.allows_runtime_resume_reconcile()
+            || !lifecycle_ok
         {
             return;
         }
@@ -2532,11 +2558,8 @@ impl LiveUccdBackend {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
-                || if sysfs_paths.is_none() {
-                    self.is_ec_poisoned()
-                } else {
-                    self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
-                }
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                || (sysfs_paths.is_none() && self.is_ec_poisoned())
                 || !self.allows_runtime_mutation()
                 || self.is_tx_journal_blocked()
             {

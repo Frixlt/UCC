@@ -1652,6 +1652,27 @@ impl LiveUccdBackend {
     /// Synchronizes EC `0x0741 BIT(0)` (`AP_EXIST`) with `experimental.modeButton0x00b0Action`
     /// and `experimental.hotkeyActions["mode_button"]`.
     pub fn sync_mode_button_ec_enable(&self, force_write_disable: bool) {
+        self.sync_mode_button_ec_enable_inner(force_write_disable, false);
+    }
+
+    fn sync_mode_button_ec_enable_arbited(&self, force_write_disable: bool) {
+        let _ = self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::Ec,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
+                self.sync_mode_button_ec_enable_inner(force_write_disable, true);
+            },
+        );
+    }
+
+    fn sync_mode_button_ec_enable_inner(
+        &self,
+        force_write_disable: bool,
+        require_runtime_mutation: bool,
+    ) {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
@@ -1659,10 +1680,15 @@ impl LiveUccdBackend {
             return;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let lifecycle_ok = if require_runtime_mutation {
+            self.allows_runtime_mutation()
+        } else {
+            self.allows_runtime_resume_reconcile()
+        };
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || !self.allows_runtime_resume_reconcile()
+            || !lifecycle_ok
             || self.is_tx_journal_blocked()
         {
             return;
@@ -1755,7 +1781,7 @@ impl LiveUccdBackend {
                     "EC DC adapter change event received; restoring charging state and reconciling power profile"
                 );
                 if self.allows_runtime_mutation() && !self.is_tx_journal_blocked() {
-                    self.restore_usb_sleep_charging_from_settings();
+                    self.restore_usb_sleep_charging_from_settings_arbited();
                 }
                 self.invalidate_power_supply_cache();
                 let applied_profile = self.reconcile_power_state_checked(true, false);
@@ -1764,7 +1790,7 @@ impl LiveUccdBackend {
                     && !self.is_tx_journal_blocked()
                 {
                     let active = self.read_rw(&self.active_profile).clone();
-                    self.apply_charging_settings_for_profile(&active);
+                    self.apply_charging_settings_for_profile_arbited(&active);
                 }
             }
             "sync_fan_boost_from_ec" => {
@@ -1791,6 +1817,7 @@ impl LiveUccdBackend {
                     if self.write_aborted_by_shutdown()
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
+                        || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
                         || !self.allows_runtime_mutation()
                         || self.is_tx_journal_blocked()
                     {
@@ -1893,10 +1920,27 @@ impl LiveUccdBackend {
 
     /// Restores persisted `usbSleepCharging` (`0x0767 BIT(4)`) via `PlatformBackend::set_usb_sleep_charging`.
     pub(super) fn restore_usb_sleep_charging_from_settings(&self) {
-        self.restore_usb_sleep_charging_from_settings_inner(false);
+        self.restore_usb_sleep_charging_from_settings_inner(false, false);
     }
 
-    fn restore_usb_sleep_charging_from_settings_inner(&self, skip_if_client_mutated: bool) {
+    fn restore_usb_sleep_charging_from_settings_arbited(&self) {
+        let _ = self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::Ec,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
+                self.restore_usb_sleep_charging_from_settings_inner(false, true);
+            },
+        );
+    }
+
+    fn restore_usb_sleep_charging_from_settings_inner(
+        &self,
+        skip_if_client_mutated: bool,
+        require_runtime_mutation: bool,
+    ) {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
@@ -1909,10 +1953,15 @@ impl LiveUccdBackend {
             return;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let lifecycle_ok = if require_runtime_mutation {
+            self.allows_runtime_mutation()
+        } else {
+            self.allows_runtime_resume_reconcile()
+        };
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || !self.allows_runtime_resume_reconcile()
+            || !lifecycle_ok
             || self.is_tx_journal_blocked()
             || (skip_if_client_mutated
                 && self
@@ -2708,7 +2757,8 @@ impl LiveUccdBackend {
                 if ucc_config::is_read_only_preview() {
                     return Err("Daemon is running in read-only preview mode");
                 }
-                if !self.allows_runtime_mutation() {
+                if !self.allows_runtime_mutation() || self.cooler_suspending.load(Ordering::SeqCst)
+                {
                     return Err("daemon lifecycle does not permit mutations");
                 }
                 if self.write_aborted_by_shutdown() {
@@ -3078,8 +3128,8 @@ impl LiveUccdBackend {
             return;
         }
 
-        self.restore_fn_lock_from_settings_inner(true);
-        self.restore_usb_sleep_charging_from_settings_inner(true);
+        self.restore_fn_lock_from_settings_inner(true, false);
+        self.restore_usb_sleep_charging_from_settings_inner(true, false);
         if should_abort() {
             return;
         }
@@ -4534,19 +4584,19 @@ impl LiveUccdBackend {
                 && !self.write_aborted_by_shutdown()
                 && self.sleep_epoch.load(Ordering::SeqCst) == epoch
             {
-                self.restore_usb_sleep_charging_from_settings();
+                self.restore_usb_sleep_charging_from_settings_arbited();
             }
             if deferred_fn_lock
                 && !self.write_aborted_by_shutdown()
                 && self.sleep_epoch.load(Ordering::SeqCst) == epoch
             {
-                self.restore_fn_lock_from_settings();
+                self.restore_fn_lock_from_settings_arbited();
             }
             if deferred_mode_button_ec
                 && !self.write_aborted_by_shutdown()
                 && self.sleep_epoch.load(Ordering::SeqCst) == epoch
             {
-                self.sync_mode_button_ec_enable(false);
+                self.sync_mode_button_ec_enable_arbited(false);
             }
             if deferred_cooler_replay
                 && !self.write_aborted_by_shutdown()
@@ -4578,7 +4628,7 @@ impl LiveUccdBackend {
                 {
                     if self.allows_runtime_mutation() && !self.is_tx_journal_blocked() {
                         let active = self.read_rw(&self.active_profile).clone();
-                        self.apply_charging_settings_for_profile(&active);
+                        self.apply_charging_settings_for_profile_arbited(&active);
                     }
                     self.reconcile_expired_temp_profile_leases();
                 }
@@ -4589,10 +4639,35 @@ impl LiveUccdBackend {
     /// Restores persisted `settings.fnLockEnabled` via sysfs when present, falling back to
     /// `PlatformBackend::set_fn_lock`.
     pub(super) fn restore_fn_lock_from_settings(&self) {
-        self.restore_fn_lock_from_settings_inner(false);
+        self.restore_fn_lock_from_settings_inner(false, false);
     }
 
-    fn restore_fn_lock_from_settings_inner(&self, skip_if_client_mutated: bool) {
+    fn restore_fn_lock_from_settings_arbited(&self) {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return;
+        }
+        let domain = if self.discover_fn_lock_path().is_some() {
+            ucc_daemon_core::HardwareDomain::SysfsDevice
+        } else {
+            ucc_daemon_core::HardwareDomain::Ec
+        };
+        let _ = self.run_arbited_write(
+            domain,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
+                self.restore_fn_lock_from_settings_inner(false, true);
+            },
+        );
+    }
+
+    fn restore_fn_lock_from_settings_inner(
+        &self,
+        skip_if_client_mutated: bool,
+        require_runtime_mutation: bool,
+    ) {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
@@ -4601,10 +4676,16 @@ impl LiveUccdBackend {
             return;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let lifecycle_ok = if require_runtime_mutation {
+            self.allows_runtime_mutation()
+        } else {
+            self.allows_runtime_resume_reconcile()
+        };
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || !self.allows_runtime_resume_reconcile()
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            || !lifecycle_ok
             || self.is_tx_journal_blocked()
             || (skip_if_client_mutated && self.client_mutated_fn_lock.load(Ordering::SeqCst))
         {
@@ -4614,9 +4695,6 @@ impl LiveUccdBackend {
             return;
         };
         if let Some(path) = self.discover_fn_lock_path() {
-            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
-                return;
-            }
             if let Err(err) = self.sysfs.write(&path, if fn_lock { "1" } else { "0" }) {
                 tracing::warn!(
                     "Failed restoring fn_lock via sysfs ({}): {err}",

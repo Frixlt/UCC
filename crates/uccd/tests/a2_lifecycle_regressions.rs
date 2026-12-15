@@ -3536,7 +3536,133 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
             "powersave
 ",
         );
-        let platform = Arc::new(MockPlatformBackend::new(uniwill_caps(true)));
+        struct ChargingAndCtgpTrackingPlatform {
+            inner: MockPlatformBackend,
+            cp_state: std::sync::Mutex<String>,
+            cp_writes: std::sync::atomic::AtomicUsize,
+            fn_lock_writes: std::sync::atomic::AtomicUsize,
+            ctgp_watts: std::sync::atomic::AtomicI32,
+            ctgp_writes: std::sync::atomic::AtomicUsize,
+        }
+        impl ChargingAndCtgpTrackingPlatform {
+            fn new() -> Self {
+                let mut caps = uniwill_caps(true);
+                caps.device.ctgp_supported = true;
+                Self {
+                    inner: MockPlatformBackend::new(caps),
+                    cp_state: std::sync::Mutex::new("high_capacity".to_string()),
+                    cp_writes: std::sync::atomic::AtomicUsize::new(0),
+                    fn_lock_writes: std::sync::atomic::AtomicUsize::new(0),
+                    ctgp_watts: std::sync::atomic::AtomicI32::new(15),
+                    ctgp_writes: std::sync::atomic::AtomicUsize::new(0),
+                }
+            }
+            fn cp_writes(&self) -> usize {
+                self.cp_writes.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            fn fn_lock_writes(&self) -> usize {
+                self.fn_lock_writes
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            }
+            fn ctgp_writes(&self) -> usize {
+                self.ctgp_writes.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+        impl PlatformBackend for ChargingAndCtgpTrackingPlatform {
+            fn kind(&self) -> ucc_hardware::PlatformBackendKind {
+                self.inner.kind()
+            }
+            fn capabilities(&self) -> ucc_hardware::PlatformCapabilities {
+                self.inner.capabilities()
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn read_fan_speed_percent(
+                &self,
+                fan_index: usize,
+            ) -> Result<u8, ucc_hardware::PlatformError> {
+                self.inner.read_fan_speed_percent(fan_index)
+            }
+            fn set_fan_speed_percent(
+                &self,
+                fan_index: usize,
+                percent: u8,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fan_speed_percent(fan_index, percent)
+            }
+            fn set_fans_auto(&self) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fans_auto()
+            }
+            fn read_fan_temp(&self, fan_index: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_fan_temp(fan_index)
+            }
+            fn read_tdp(&self, idx: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_tdp(idx)
+            }
+            fn read_tdp_limits(
+                &self,
+                idx: usize,
+            ) -> Result<(i32, i32), ucc_hardware::PlatformError> {
+                self.inner.read_tdp_limits(idx)
+            }
+            fn set_tdp(&self, idx: usize, watts: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_tdp(idx, watts)
+            }
+            fn read_perf_profile(&self) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_perf_profile()
+            }
+            fn set_perf_profile(&self, code: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_perf_profile(code)
+            }
+            fn set_mode_enable(&self, enable: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_mode_enable(enable)
+            }
+            fn set_mode(&self, mode: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_mode(mode)
+            }
+            fn read_fn_lock(&self) -> Result<bool, ucc_hardware::PlatformError> {
+                self.inner.read_fn_lock()
+            }
+            fn set_fn_lock(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.fn_lock_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.set_fn_lock(enabled)
+            }
+            fn charging_profiles_available(&self) -> Vec<String> {
+                vec![
+                    "high_capacity".to_string(),
+                    "balanced".to_string(),
+                    "stationary".to_string(),
+                ]
+            }
+            fn read_charging_profile(&self) -> Result<String, ucc_hardware::PlatformError> {
+                Ok(self.cp_state.lock().unwrap().clone())
+            }
+            fn set_charging_profile(
+                &self,
+                profile: &str,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.cp_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *self.cp_state.lock().unwrap() = profile.to_string();
+                Ok(())
+            }
+            fn read_ctgp_limits(&self) -> Option<(i32, i32)> {
+                Some((15, 25))
+            }
+            fn read_ctgp_watts(&self) -> Result<i32, ucc_hardware::PlatformError> {
+                Ok(self.ctgp_watts.load(std::sync::atomic::Ordering::SeqCst))
+            }
+            fn set_ctgp_watts(&self, watts: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.ctgp_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.ctgp_watts
+                    .store(watts, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let platform = Arc::new(ChargingAndCtgpTrackingPlatform::new());
         let b = LiveUccdBackend::new(UccdDependencies {
             device_name: "TestW12PoisonGuards".into(),
             platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
@@ -3591,6 +3717,13 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
         );
         let pre_poison_ec_cp = platform.read_charging_profile().ok();
         let pre_poison_ec_fn = platform.read_fn_lock().ok();
+        assert_eq!(pre_poison_ec_cp.as_deref(), Some("high_capacity"));
+        assert_eq!(pre_poison_ec_fn, Some(false));
+        assert_eq!(platform.cp_writes(), 0);
+        assert_eq!(platform.fn_lock_writes(), 0);
+        assert!(b.get_fn_lock_supported());
+        assert!(b.get_fn_lock_status());
+        assert_eq!(b.get_current_charging_profile(), "balanced");
         use ucc_contracts::{
             ActionErrorCode, ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
             ExecuteActionResponseDto, CONTRACT_VERSION,
@@ -3654,18 +3787,50 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
             "post-SysfsDevice-poison set_charging_profile must fail closed without misrouting to EC"
         );
         assert_eq!(
+            platform.cp_writes(),
+            0,
+            "post-SysfsDevice-poison set_charging_profile must issue 0 EC writes"
+        );
+        assert_eq!(
             platform.read_charging_profile().ok(),
             pre_poison_ec_cp,
             "post-SysfsDevice-poison set_charging_profile must not mutate EC"
         );
         assert!(
-            b.set_fn_lock_status(false).is_err(),
+            b.set_fn_lock_status(true).is_err(),
             "post-SysfsDevice-poison set_fn_lock_status must fail closed without misrouting to EC"
+        );
+        assert_eq!(
+            platform.fn_lock_writes(),
+            0,
+            "post-SysfsDevice-poison set_fn_lock_status must issue 0 EC writes"
         );
         assert_eq!(
             platform.read_fn_lock().ok(),
             pre_poison_ec_fn,
             "post-SysfsDevice-poison set_fn_lock_status must not mutate EC"
+        );
+        assert!(
+            !b.get_fn_lock_supported(),
+            "post-SysfsDevice-poison get_fn_lock_supported must fail closed without reading EC"
+        );
+        assert!(
+            !b.get_fn_lock_status(),
+            "post-SysfsDevice-poison get_fn_lock_status must fail closed without reading EC"
+        );
+        assert_eq!(
+            b.get_current_charging_profile(),
+            "",
+            "post-SysfsDevice-poison get_current_charging_profile must fail closed without reading EC"
+        );
+        assert!(
+            !b.set_nvidia_power_offset(5),
+            "post-SysfsDevice-poison set_nvidia_power_offset must fail closed without misrouting to EC"
+        );
+        assert_eq!(
+            platform.ctgp_writes(),
+            0,
+            "post-SysfsDevice-poison set_nvidia_power_offset must issue 0 EC cTGP writes"
         );
         let post_pair_req = ActionRequest {
             id: ActionId::new("core.power.set_charge_thresholds"),
@@ -3810,6 +3975,130 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
                 .load()
                 .applied
                 .durability_unknown
+        );
+    }
+}
+
+#[test]
+fn w14_w15_suspend_fan_restore_durability_and_arbiter_regressions() {
+    // 1. W14-01 & W15-01: Deferred journal durability unknown flush preserves
+    //    `durability_unknown` and `mode_reapply_pending == true` across post-unlock
+    //    profile publications (`commit_reconciled_temp_profile` &
+    //    `sync_committed_base_profile_at_epoch_with_options`).
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (b, _platform) = build_test_backend(tmp.path());
+        b.activate_hardware();
+        b.facade().mark_running(true);
+        let active_val: serde_json::Value =
+            serde_json::from_str(&b.get_active_profile_json()).expect("active profile json");
+        let active_id = active_val["id"].as_str().expect("active id").to_string();
+        assert!(!b.facade().state_store().load().applied.durability_unknown);
+
+        b.facade().defer_journal_durability_unknown();
+        b.facade().flush_deferred_journal_durability_unknown();
+        let snap = b.facade().state_store().load();
+        assert!(snap.applied.durability_unknown);
+        assert!(snap.applied.mode_reapply_pending);
+        assert!(b.facade().is_profile_journal_blocked());
+
+        // Attempting to publish with `mode_reapply_pending = false` must NOT clear
+        // `st.applied.mode_reapply_pending` while durability is unknown / journal blocked.
+        let _ = b
+            .facade()
+            .sync_committed_base_profile_at_epoch_with_options(
+                &active_id, false, false, false, None,
+            );
+        let snap_after_base = b.facade().state_store().load();
+        assert!(
+            snap_after_base.applied.mode_reapply_pending,
+            "sync_committed_base_profile must not clear mode_reapply_pending while durability_unknown is latched"
+        );
+        let _ = b
+            .facade()
+            .commit_reconciled_temp_profile(&active_id, &active_id);
+        let snap_after_temp = b.facade().state_store().load();
+        assert!(
+            snap_after_temp.applied.mode_reapply_pending,
+            "commit_reconciled_temp_profile must not clear mode_reapply_pending while durability_unknown is latched"
+        );
+    }
+
+    // 2. W14-02 & W14-08/W15-08: Temporary fan profile override is restored on
+    //    `on_system_suspend()`, and suspended/cooler_suspending state blocks PreLock
+    //    charging setters fail-closed.
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (b, _platform) = build_test_backend(tmp.path());
+        b.activate_hardware();
+        b.facade().mark_running(true);
+
+        let before_json: serde_json::Value =
+            serde_json::from_str(&b.get_active_profile_json()).expect("active profile json");
+        let orig_fp = before_json["fan"]["fanProfile"]
+            .as_str()
+            .expect("orig fanProfile")
+            .to_string();
+        let override_fp = if orig_fp.eq_ignore_ascii_case("fan-silent")
+            || orig_fp.eq_ignore_ascii_case("Silent")
+        {
+            "fan-balanced"
+        } else {
+            "fan-silent"
+        };
+        let payload = serde_json::json!({ "fanProfileId": override_fp }).to_string();
+        assert!(
+            b.apply_fan_profiles(&payload),
+            "apply_fan_profiles with named fanProfile must succeed"
+        );
+        let during_json: serde_json::Value =
+            serde_json::from_str(&b.get_active_profile_json()).expect("active profile json");
+        assert_eq!(
+            during_json["fan"]["fanProfile"].as_str(),
+            Some(override_fp),
+            "temporary fanProfile override must be reflected in active_profile"
+        );
+
+        b.on_system_suspend();
+        let after_suspend_json: serde_json::Value =
+            serde_json::from_str(&b.get_active_profile_json()).expect("active profile json");
+        assert_eq!(
+            after_suspend_json["fan"]["fanProfile"].as_str(),
+            Some(orig_fp.as_str()),
+            "on_system_suspend must restore original active_profile.fan.fan_profile"
+        );
+        // While suspended, PreLock charging setters must fail closed.
+        assert!(!b.set_charging_profile("balanced"));
+        assert!(!b.set_charge_start_threshold(50));
+        assert!(!b.set_charge_end_threshold(80));
+    }
+
+    // 3. W14-03 & W15-02: Arbited EC WMI paths (`sync_fan_state_from_ec`,
+    //    `handle_wmi_system_event("dc_adapter_changed")`) are blocked when
+    //    `HardwareDomain::Ec` is poisoned.
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (b, platform) = build_test_backend(tmp.path());
+        b.activate_hardware();
+        b.facade().mark_running(true);
+        b.facade()
+            .arbiter()
+            .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::Ec);
+        let journal_before = platform.journal().len();
+        b.sync_fan_state_from_ec();
+        b.handle_wmi_system_event(
+            "dc_adapter_changed",
+            ucc_hardware::UwccWmiEvent {
+                code: 0x00AB,
+                timestamp_ns: 0,
+                payload: 0,
+            },
+            None,
+        );
+        assert_eq!(
+            platform.journal().len(),
+            journal_before,
+            "poisoned Ec domain must block arbited EC writes in sync_fan_state_from_ec and dc_adapter_changed"
         );
     }
 }

@@ -2188,6 +2188,11 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_current_charging_profile(&self) -> String {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        {
+            return String::new();
+        }
         if let Some((_, current_path)) = self.charging_profile_paths() {
             return self
                 .sysfs
@@ -2195,7 +2200,7 @@ impl UccdBackend for LiveUccdBackend {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
         }
-        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+        if self.is_ec_poisoned() {
             return String::new();
         }
         self.platform.read_charging_profile().unwrap_or_default()
@@ -2535,32 +2540,34 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fn_lock_supported(&self) -> bool {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        {
+            return false;
+        }
         if self.discover_fn_lock_path().is_some() {
             return true;
         }
-        if !self.platform.is_available()
-            || self.is_ec_poisoned()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-        {
+        if !self.platform.is_available() || self.is_ec_poisoned() {
             return false;
         }
         self.platform.read_fn_lock().is_ok()
     }
 
     fn get_fn_lock_status(&self) -> bool {
-        if !self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
-            if let Some(path) = self.discover_fn_lock_path() {
-                return self
-                    .sysfs
-                    .read(&path)
-                    .ok()
-                    .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"));
-            }
-        }
-        if !self.platform.is_available()
-            || self.is_ec_poisoned()
-            || self.cooler_suspending.load(Ordering::SeqCst)
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
         {
+            return false;
+        }
+        if let Some(path) = self.discover_fn_lock_path() {
+            return self
+                .sysfs
+                .read(&path)
+                .ok()
+                .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"));
+        }
+        if !self.platform.is_available() || self.is_ec_poisoned() {
             return false;
         }
         self.platform.read_fn_lock().unwrap_or(false)

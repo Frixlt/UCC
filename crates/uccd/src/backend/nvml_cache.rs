@@ -278,78 +278,90 @@ impl LiveUccdBackend {
                 }
             }
         }
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
-            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
-            || (!has_non_nvml_ctrl
-                && self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml))
-            || !self.allows_runtime_mutation()
-            || self.is_tx_journal_blocked()
-            || !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
-            || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
-        {
-            return;
-        }
-        let desired_offset = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
-        match desired_offset {
-            None => {
-                self.nvml_ctgp_reapply_pending
-                    .store(false, Ordering::SeqCst);
-                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-            }
-            Some(offset)
-                if self.lock_mutex(&self.nvml_power_cache).power_offset == Some(offset) =>
-            {
-                self.nvml_ctgp_reapply_pending
-                    .store(false, Ordering::SeqCst);
-                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-            }
-            Some(offset) => match self.set_nvidia_power_offset_internal_outcome(offset, false) {
-                NvmlApplyOutcome::Applied(_) => {
-                    self.nvml_ctgp_reapply_pending
-                        .store(false, Ordering::SeqCst);
-                    self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+        let domain = self.nvidia_power_offset_domain();
+        let _ = self.run_arbited_write(
+            domain,
+            ucc_daemon_core::ArbiterPriority::P4Telemetry,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                    || (!has_non_nvml_ctrl
+                        && self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml))
+                    || !self.allows_runtime_mutation()
+                    || self.is_tx_journal_blocked()
+                    || !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
+                    || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
+                {
+                    return;
                 }
-                NvmlApplyOutcome::AppliedStaleEpoch(_) => {
-                    self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-                    tracing::debug!(
-                            offset,
-                            "Deferred NVML cTGP offset reapply verified against stale cache epoch; keeping reapply pending"
-                        );
-                }
-                NvmlApplyOutcome::DeferredGpuSuspended => {
-                    tracing::debug!(
-                            offset,
-                            "Deferred NVML cTGP offset reapply skipped while dGPU is suspended; will retry"
-                        );
-                }
-                NvmlApplyOutcome::Failed => {
-                    let failures = self
-                        .nvml_ctgp_reapply_failures
-                        .fetch_add(1, Ordering::SeqCst)
-                        .saturating_add(1);
-                    if failures >= 5 {
+                let desired_offset = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
+                match desired_offset {
+                    None => {
                         self.nvml_ctgp_reapply_pending
                             .store(false, Ordering::SeqCst);
                         self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-                        tracing::warn!(
-                            offset,
-                            attempts = failures,
-                            "Deferred NVML cTGP offset reapply failed after {} attempts; giving up",
-                            failures
-                        );
-                    } else {
-                        tracing::debug!(
-                            offset,
-                            attempt = failures,
-                            "Deferred NVML cTGP offset reapply failed; will retry"
-                        );
+                    }
+                    Some(offset)
+                        if self.lock_mutex(&self.nvml_power_cache).power_offset == Some(offset) =>
+                    {
+                        self.nvml_ctgp_reapply_pending
+                            .store(false, Ordering::SeqCst);
+                        self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                    }
+                    Some(offset) => {
+                        match self.set_nvidia_power_offset_internal_outcome(offset, false) {
+                            NvmlApplyOutcome::Applied(_) => {
+                                self.nvml_ctgp_reapply_pending
+                                    .store(false, Ordering::SeqCst);
+                                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                            }
+                            NvmlApplyOutcome::AppliedStaleEpoch(_) => {
+                                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                                tracing::debug!(
+                                    offset,
+                                    "Deferred NVML cTGP offset reapply verified against stale cache epoch; keeping reapply pending"
+                                );
+                            }
+                            NvmlApplyOutcome::DeferredGpuSuspended => {
+                                tracing::debug!(
+                                    offset,
+                                    "Deferred NVML cTGP offset reapply skipped while dGPU is suspended; will retry"
+                                );
+                            }
+                            NvmlApplyOutcome::Failed => {
+                                let failures = self
+                                    .nvml_ctgp_reapply_failures
+                                    .fetch_add(1, Ordering::SeqCst)
+                                    .saturating_add(1);
+                                if failures >= 5 {
+                                    self.nvml_ctgp_reapply_pending
+                                        .store(false, Ordering::SeqCst);
+                                    self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                                    tracing::warn!(
+                                        offset,
+                                        attempts = failures,
+                                        "Deferred NVML cTGP offset reapply failed after {} attempts; giving up",
+                                        failures
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        offset,
+                                        attempt = failures,
+                                        "Deferred NVML cTGP offset reapply failed; will retry"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             },
-        }
+        );
     }
 
     pub(super) fn record_nvidia_baseline_if_needed(
@@ -748,15 +760,25 @@ impl LiveUccdBackend {
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                         match nv_res {
                             Ok(()) => {
-                                let verified = match nvml.get_power_limit_by_bdf(bdf) {
-                                    Ok(Some(actual_mw)) => {
-                                        (i64::from(actual_mw) - i64::from(target_mw)).abs() <= 500
+                                let verified = if self.cooler_suspending.load(Ordering::SeqCst)
+                                    || self
+                                        .is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml)
+                                    || self.is_domain_poisoned(
+                                        ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                    ) {
+                                    false
+                                } else {
+                                    match nvml.get_power_limit_by_bdf(bdf) {
+                                        Ok(Some(actual_mw)) => {
+                                            (i64::from(actual_mw) - i64::from(target_mw)).abs()
+                                                <= 500
+                                        }
+                                        Ok(None) => true,
+                                        Err(ucc_hardware::NvmlError::GpuSuspended) => {
+                                            return NvmlApplyOutcome::DeferredGpuSuspended;
+                                        }
+                                        Err(_) => false,
                                     }
-                                    Ok(None) => true,
-                                    Err(ucc_hardware::NvmlError::GpuSuspended) => {
-                                        return NvmlApplyOutcome::DeferredGpuSuspended;
-                                    }
-                                    Err(_) => false,
                                 };
                                 if verified {
                                     let mut cache = self.lock_mutex(&self.nvml_power_cache);
@@ -802,7 +824,9 @@ impl LiveUccdBackend {
             return None;
         }
         // Priority aligned with `set_nvidia_power_offset_internal`: sysfs -> platform -> NVML.
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
             return self.lock_mutex(&self.nvml_power_cache).power_offset;
         }
         if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {

@@ -1367,7 +1367,10 @@ impl UccdFacade {
         let base_stale =
             !base_profile_id.is_empty() && snap.desired.base_profile_id != base_profile_id;
         let committed_stale = snap.applied.committed_profile_id.as_deref() != expected_committed;
-        let snap_can_converge = !mode_reapply_pending
+        let snap_effective_pending = mode_reapply_pending
+            || snap.applied.durability_unknown
+            || self.is_profile_journal_blocked();
+        let snap_can_converge = !snap_effective_pending
             && matches!(
                 snap.transition_status,
                 TransitionStatus::PartialDegraded | TransitionStatus::Unknown
@@ -1380,11 +1383,11 @@ impl UccdFacade {
                 snap.applied.durability_unknown,
                 &snap.observed.domain_health,
             );
-        let snap_needs_degrade = mode_reapply_pending
+        let snap_needs_degrade = snap_effective_pending
             && snap.transition_status != TransitionStatus::Unknown
             && snap.transition_status != TransitionStatus::PartialDegraded;
         if snap.desired.active_profile_id == target_id
-            && snap.applied.mode_reapply_pending == mode_reapply_pending
+            && snap.applied.mode_reapply_pending == snap_effective_pending
             && !base_stale
             && !committed_stale
             && !snap_can_converge
@@ -1401,13 +1404,16 @@ impl UccdFacade {
                     return Err(());
                 }
             }
+            let effective_pending = mode_reapply_pending
+                || st.applied.durability_unknown
+                || self.is_profile_journal_blocked();
             let active_changed = st.desired.active_profile_id != target_id
-                || st.applied.mode_reapply_pending != mode_reapply_pending;
+                || st.applied.mode_reapply_pending != effective_pending;
             let base_changed =
                 !base_profile_id.is_empty() && st.desired.base_profile_id != base_profile_id;
             let committed_changed =
                 st.applied.committed_profile_id.as_deref() != expected_committed;
-            let can_converge_status = !mode_reapply_pending
+            let can_converge_status = !effective_pending
                 && matches!(
                     *st.transition_status,
                     TransitionStatus::PartialDegraded | TransitionStatus::Unknown
@@ -1419,7 +1425,7 @@ impl UccdFacade {
                     st.applied.durability_unknown,
                     &st.observed.domain_health,
                 );
-            let needs_degrade_status = mode_reapply_pending
+            let needs_degrade_status = effective_pending
                 && *st.transition_status != TransitionStatus::Unknown
                 && *st.transition_status != TransitionStatus::PartialDegraded;
             let status_changed = can_converge_status || needs_degrade_status;
@@ -1454,7 +1460,7 @@ impl UccdFacade {
             }
             if !active_changed {
                 if status_changed {
-                    if mode_reapply_pending {
+                    if effective_pending {
                         *st.transition_status = TransitionStatus::PartialDegraded;
                     } else if can_converge_status {
                         *st.transition_status = TransitionStatus::Converged;
@@ -1470,8 +1476,8 @@ impl UccdFacade {
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-            st.applied.mode_reapply_pending = mode_reapply_pending;
-            if mode_reapply_pending {
+            st.applied.mode_reapply_pending = effective_pending;
+            if effective_pending {
                 if *st.transition_status != TransitionStatus::Unknown {
                     *st.transition_status = TransitionStatus::PartialDegraded;
                 }
@@ -1639,9 +1645,12 @@ impl UccdFacade {
             let base_changed = st.desired.base_profile_id != profile_id;
             let active_changed =
                 active_lease_target.is_none() && st.desired.active_profile_id != profile_id;
-            let effective_pending = active_lease_target.is_some() || mode_reapply_pending;
+            let effective_pending = active_lease_target.is_some()
+                || mode_reapply_pending
+                || st.applied.durability_unknown
+                || self.is_profile_journal_blocked();
             let pending_changed = st.applied.mode_reapply_pending != effective_pending;
-            let can_converge_status = !mode_reapply_pending
+            let can_converge_status = !effective_pending
                 && active_lease_target.is_none()
                 && matches!(
                     *st.transition_status,
@@ -1654,7 +1663,7 @@ impl UccdFacade {
                     st.applied.durability_unknown,
                     &st.observed.domain_health,
                 );
-            let status_changed = ((active_lease_target.is_some() || mode_reapply_pending)
+            let status_changed = (effective_pending
                 && *st.transition_status != TransitionStatus::Unknown
                 && *st.transition_status != TransitionStatus::PartialDegraded)
                 || can_converge_status;
@@ -1673,8 +1682,8 @@ impl UccdFacade {
             if active_lease_target.is_none() {
                 st.desired.active_profile_id = profile_id.to_string();
                 st.applied.committed_profile_id = expected_committed.map(str::to_owned);
-                st.applied.mode_reapply_pending = mode_reapply_pending;
-                if mode_reapply_pending {
+                st.applied.mode_reapply_pending = effective_pending;
+                if effective_pending {
                     if *st.transition_status != TransitionStatus::Unknown {
                         *st.transition_status = TransitionStatus::PartialDegraded;
                     }

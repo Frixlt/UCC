@@ -268,7 +268,10 @@ impl LiveUccdBackend {
         self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
         let res = self.platform.set_tdp(idx, target_w);
         self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
-        res.is_ok() && matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
+        res.is_ok()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.is_ec_poisoned()
+            && matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
     }
 
     /// Reads current NVIDIA Dynamic Boost wattage via platform backend when supported.
@@ -793,7 +796,10 @@ impl LiveUccdBackend {
                 self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
                 let res = self.platform.set_perf_profile(code);
                 self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
-                if res.is_err() {
+                if res.is_err()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                {
                     ok = false;
                 } else {
                     match self.platform.read_perf_profile() {
@@ -827,6 +833,8 @@ impl LiveUccdBackend {
                     error = %err,
                     "Failed restoring TDP channel during rollback"
                 );
+                ok = false;
+            } else if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
                 ok = false;
             } else {
                 match self.platform.read_tdp(rb_idx) {
@@ -1039,10 +1047,14 @@ impl LiveUccdBackend {
                         repair_ok = false;
                     } else {
                         wrote_odm_here = true;
-                        match self.platform.read_perf_profile() {
-                            Ok(actual) if actual == code => {}
-                            Err(PlatformError::Unsupported(_)) => {}
-                            _ => repair_ok = false,
+                        if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+                            repair_ok = false;
+                        } else {
+                            match self.platform.read_perf_profile() {
+                                Ok(actual) if actual == code => {}
+                                Err(PlatformError::Unsupported(_)) => {}
+                                _ => repair_ok = false,
+                            }
                         }
                     }
                 } else {
@@ -1058,10 +1070,14 @@ impl LiveUccdBackend {
                     repair_ok = false;
                 } else {
                     wrote_odm_here = true;
-                    match self.platform.read_perf_profile() {
-                        Ok(actual) if actual == code => {}
-                        Err(PlatformError::Unsupported(_)) => {}
-                        _ => repair_ok = false,
+                    if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+                        repair_ok = false;
+                    } else {
+                        match self.platform.read_perf_profile() {
+                            Ok(actual) if actual == code => {}
+                            Err(PlatformError::Unsupported(_)) => {}
+                            _ => repair_ok = false,
+                        }
                     }
                 }
             } else {

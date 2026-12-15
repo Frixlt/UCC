@@ -424,7 +424,8 @@ impl LiveUccdBackend {
             .store(u64::MAX, Ordering::SeqCst);
         let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned();
+            || self.is_ec_poisoned()
+            || self.facade.is_profile_journal_blocked();
         if self.txn_updates_base_profile(
             temp_profile_op,
             persist_state_updates,
@@ -499,11 +500,14 @@ impl LiveUccdBackend {
                             changed = true;
                         }
                     }
-                    if st.applied.mode_reapply_pending != reapply_pending {
-                        st.applied.mode_reapply_pending = reapply_pending;
+                    let effective_pending = reapply_pending
+                        || st.applied.durability_unknown
+                        || self.facade.is_profile_journal_blocked();
+                    if st.applied.mode_reapply_pending != effective_pending {
+                        st.applied.mode_reapply_pending = effective_pending;
                         changed = true;
                     }
-                    if reapply_pending {
+                    if effective_pending {
                         if !matches!(
                             *st.transition_status,
                             ucc_daemon_core::TransitionStatus::Unknown
@@ -1395,7 +1399,9 @@ impl LiveUccdBackend {
                 return false;
             }
             if verify_readback {
-                return matches!(self.platform.read_perf_profile(), Ok(actual) if actual == code);
+                return !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
+                    && matches!(self.platform.read_perf_profile(), Ok(actual) if actual == code);
             }
             true
         };
