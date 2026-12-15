@@ -1255,102 +1255,113 @@ impl LiveUccdBackend {
             .find(|p| p.is_file())
         };
         if let Some(cmd) = prime_cmd {
-            if let Ok(mut child) = std::process::Command::new(cmd)
+            let mut prime_cmd_failed = false;
+            match std::process::Command::new(cmd)
                 .arg("query")
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
             {
-                const MAX_PRIME_SELECT_STDOUT_BYTES: u64 = 64 * 1024;
-                const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
-                let reader = child.stdout.take().and_then(|stdout| {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::Builder::new()
-                        .name("prime-select-read".into())
-                        .spawn(move || {
-                            let mut buf = Vec::new();
-                            let mut limited =
-                                std::io::Read::take(stdout, MAX_PRIME_SELECT_STDOUT_BYTES);
-                            let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
-                            drop(limited);
-                            let _ = tx.send(buf);
-                        })
-                        .ok()
-                        .map(|handle| (handle, rx))
-                });
-                let deadline = self.clock.now() + PRIME_SELECT_TIMEOUT;
-                let mut exit_status = None;
-                let mut prime_cmd_failed = false;
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            exit_status = Some(status);
-                            break;
-                        }
-                        Ok(None) => {
-                            if sysfs_blocked() {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return "-1".to_string();
+                Ok(mut child) => {
+                    const MAX_PRIME_SELECT_STDOUT_BYTES: u64 = 64 * 1024;
+                    const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+                    let reader = child.stdout.take().and_then(|stdout| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::Builder::new()
+                            .name("prime-select-read".into())
+                            .spawn(move || {
+                                let mut buf = Vec::new();
+                                let mut limited =
+                                    std::io::Read::take(stdout, MAX_PRIME_SELECT_STDOUT_BYTES);
+                                let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
+                                drop(limited);
+                                let _ = tx.send(buf);
+                            })
+                            .ok()
+                            .map(|handle| (handle, rx))
+                    });
+                    let deadline = self.clock.now() + PRIME_SELECT_TIMEOUT;
+                    let mut exit_status = None;
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                exit_status = Some(status);
+                                break;
                             }
-                            if self.clock.now() >= deadline {
+                            Ok(None) => {
+                                if sysfs_blocked() {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    return "-1".to_string();
+                                }
+                                if self.clock.now() >= deadline {
+                                    prime_cmd_failed = true;
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                            Err(_) => {
                                 prime_cmd_failed = true;
                                 let _ = child.kill();
                                 let _ = child.wait();
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(15));
-                        }
-                        Err(_) => {
-                            prime_cmd_failed = true;
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
                         }
                     }
-                }
-                // Only collect stdout when the child exited normally, and bound the wait so a
-                // grandchild holding the pipe fd open cannot block forever on `handle.join()`.
-                let stdout_bytes = if exit_status.is_some() {
-                    reader.and_then(|(handle, rx)| match rx.recv_timeout(READER_DRAIN_TIMEOUT) {
-                        Ok(bytes) => {
-                            let _ = handle.join();
-                            Some(bytes)
-                        }
-                        Err(_) => {
-                            prime_cmd_failed = true;
-                            tracing::warn!(
-                                "Timed out draining prime-select stdout reader thread; detaching"
-                            );
-                            None
-                        }
-                    })
-                } else {
-                    drop(reader);
-                    None
-                };
-                if let (Some(status), Some(bytes)) = (exit_status, stdout_bytes) {
-                    if status.success() {
-                        let stdout = String::from_utf8_lossy(&bytes);
-                        if let Some(mapped) = Self::map_prime_token(&stdout) {
-                            if !sysfs_blocked() {
-                                *self.lock_mutex(&self.prime_state_cache) =
-                                    Some((self.clock.now(), mapped.clone()));
+                    // Only collect stdout when the child exited normally, and bound the wait so a
+                    // grandchild holding the pipe fd open cannot block forever on `handle.join()`.
+                    let stdout_bytes = if exit_status.is_some() {
+                        match reader {
+                            Some((handle, rx)) => match rx.recv_timeout(READER_DRAIN_TIMEOUT) {
+                                Ok(bytes) => {
+                                    let _ = handle.join();
+                                    Some(bytes)
+                                }
+                                Err(_) => {
+                                    prime_cmd_failed = true;
+                                    tracing::warn!(
+                                        "Timed out draining prime-select stdout reader thread; detaching"
+                                    );
+                                    None
+                                }
+                            },
+                            None => {
+                                prime_cmd_failed = true;
+                                None
                             }
-                            return mapped;
+                        }
+                    } else {
+                        drop(reader);
+                        None
+                    };
+                    if let (Some(status), Some(bytes)) = (exit_status, stdout_bytes) {
+                        if status.success() {
+                            let stdout = String::from_utf8_lossy(&bytes);
+                            if let Some(mapped) = Self::map_prime_token(&stdout) {
+                                if !sysfs_blocked() {
+                                    *self.lock_mutex(&self.prime_state_cache) =
+                                        Some((self.clock.now(), mapped.clone()));
+                                }
+                                return mapped;
+                            }
                         }
                     }
                 }
-                if prime_cmd_failed {
-                    if sysfs_blocked() {
-                        return "-1".to_string();
-                    }
-                    let prime_file = self.sys_root.join("etc/prime-discrete");
-                    if let Ok(raw) = self.sysfs.read(&prime_file) {
-                        return Self::map_prime_token(&raw).unwrap_or_else(|| "-1".to_string());
-                    }
+                Err(_) => {
+                    prime_cmd_failed = true;
+                }
+            }
+            if prime_cmd_failed {
+                if sysfs_blocked() {
                     return "-1".to_string();
                 }
+                let prime_file = self.sys_root.join("etc/prime-discrete");
+                if let Ok(raw) = self.sysfs.read(&prime_file) {
+                    return Self::map_prime_token(&raw).unwrap_or_else(|| "-1".to_string());
+                }
+                return "-1".to_string();
             }
         }
         if sysfs_blocked() {

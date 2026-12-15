@@ -4283,17 +4283,21 @@ impl LiveUccdBackend {
                                             st.desired.base_profile_id = pre_exec_base_id.clone();
                                             changed = true;
                                         }
-                                        if revert_active_to_pre_tx
-                                            && !deleting_leased_profile
+                                        if !deleting_leased_profile
                                             && st.desired.active_profile_id == committed_profile.id
                                         {
-                                            let next_active =
-                                                live_lease_target.unwrap_or_else(|| {
+                                            let next_active = if revert_active_to_pre_tx {
+                                                Some(live_lease_target.unwrap_or_else(|| {
                                                     pre_tx_snap.desired.active_profile_id.clone()
-                                                });
-                                            if st.desired.active_profile_id != next_active {
-                                                st.desired.active_profile_id = next_active;
-                                                changed = true;
+                                                }))
+                                            } else {
+                                                live_lease_target
+                                            };
+                                            if let Some(next_active) = next_active {
+                                                if st.desired.active_profile_id != next_active {
+                                                    st.desired.active_profile_id = next_active;
+                                                    changed = true;
+                                                }
                                             }
                                         }
                                     }

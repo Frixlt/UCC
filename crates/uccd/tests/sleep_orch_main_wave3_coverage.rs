@@ -276,6 +276,8 @@ fn build_harness(
     platform.inner.set_fan_temp(1, 49);
     platform.inner.set_fan_speed(0, 40);
     platform.inner.set_fan_speed(1, 35);
+    platform.inner.set_fan_rpm(0, 2400);
+    platform.inner.set_fan_rpm(1, 2100);
     platform.inner.set_tdp_limits(0, (15, 90));
     platform.inner.set_tdp_limits(1, (20, 120));
     platform.inner.set_tdp_limits(2, (25, 140));
@@ -1460,12 +1462,24 @@ async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() 
     // polling cycle and record a thermal sample, then disable to exercise 0 Hz parking.
     h.backend.set_sensor_data_collection_status(true).unwrap();
     let tel_deadline = Instant::now() + Duration::from_secs(3);
-    while h.backend.latest_fan_rpm(0).is_none() && Instant::now() < tel_deadline {
+    let has_verified_temp = || {
+        matches!(
+            h.backend.facade().state_store().load().observed.cpu_temp_c,
+            ucc_daemon_core::Observation::Verified { .. }
+        )
+    };
+    while (h.backend.latest_fan_rpm(0).is_none() || !has_verified_temp())
+        && Instant::now() < tel_deadline
+    {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        h.backend.latest_fan_rpm(0).is_some() || !h.backend.get_fan_data_cpu().is_empty(),
-        "telemetry worker must record a fan/thermal sample while sensor collection is enabled"
+        h.backend.latest_fan_rpm(0).is_some(),
+        "fan worker must record a tachometer RPM sample"
+    );
+    assert!(
+        has_verified_temp(),
+        "telemetry worker must record a verified thermal sample while sensor collection is enabled"
     );
     h.backend.set_sensor_data_collection_status(false).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;

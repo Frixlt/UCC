@@ -690,8 +690,8 @@ impl LiveUccdBackend {
                     // Only collect stdout when the child exited normally, and bound the wait so a
                     // grandchild holding the pipe fd open cannot block forever on `handle.join()`.
                     let stdout_bytes = if exit_status.is_some() {
-                        reader.and_then(|(handle, rx)| {
-                            match rx.recv_timeout(READER_DRAIN_TIMEOUT) {
+                        match reader {
+                            Some((handle, rx)) => match rx.recv_timeout(READER_DRAIN_TIMEOUT) {
                                 Ok(bytes) => {
                                     let _ = handle.join();
                                     Some(bytes)
@@ -699,12 +699,16 @@ impl LiveUccdBackend {
                                 Err(_) => {
                                     aborted = true;
                                     tracing::warn!(
-                                "Timed out draining modinfo stdout reader thread; detaching"
-                            );
+                                        "Timed out draining modinfo stdout reader thread; detaching"
+                                    );
                                     None
                                 }
+                            },
+                            None => {
+                                aborted = true;
+                                None
                             }
-                        })
+                        }
                     } else {
                         drop(reader);
                         None
