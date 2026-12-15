@@ -41,6 +41,7 @@ fn check_deps(tbl: &dyn TableLike, pfx: &str, out: &mut Vec<String>) {
         }
     }
 }
+#[rustfmt::skip]
 pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
     let Ok(doc) = content.parse::<DocumentMut>() else {
         return vec![format!("{MAN}: TOML parse error")];
@@ -62,19 +63,8 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
         }
     }
     for k in ["lib", "bin", "test", "example", "bench"] {
-        let bad = root.get(k).is_some_and(|it| {
-            it.as_table_like().is_some_and(|t| t.contains_key("path"))
-                || it
-                    .as_array_of_tables()
-                    .is_some_and(|a| a.iter().any(|t| t.contains_key("path")))
-                || it.as_array().is_some_and(|a| {
-                    a.iter()
-                        .any(|v| v.as_inline_table().is_some_and(|t| t.contains_key("path")))
-                })
-        });
-        if bad {
-            out.push(format!("{MAN}: target `path` in `{k}`"));
-        }
+        let bad = root.get(k).is_some_and(|it| it.as_table_like().is_some_and(|t| t.contains_key("path")) || it.as_array_of_tables().is_some_and(|a| a.iter().any(|t| t.contains_key("path"))) || it.as_array().is_some_and(|a| a.iter().any(|v| v.as_inline_table().is_some_and(|t| t.contains_key("path")))));
+        if bad { out.push(format!("{MAN}: target `path` in `{k}`")); }
     }
     check_deps(root, "", &mut out);
     let tgts = root.get("target").and_then(TomlItem::as_table_like);
@@ -150,19 +140,13 @@ impl IsolationV<'_> {
     fn tokens_have_path_attr(ts: proc_macro2::TokenStream) -> bool {
         use proc_macro2::TokenTree as T;
         let toks: Vec<_> = ts.into_iter().collect();
-        match toks.first() {
-            Some(T::Ident(id)) if unraw_ident(&id.to_string()) == "path" => true,
-            Some(T::Ident(id)) if unraw_ident(&id.to_string()) == "cfg_attr" => toks.iter().any(|t| matches!(t, T::Group(g) if Self::cfg_attr_has_path(g.stream()))),
-            _ => false,
-        }
+        match toks.first() { Some(T::Ident(id)) if unraw_ident(&id.to_string()) == "path" => true, Some(T::Ident(id)) if unraw_ident(&id.to_string()) == "cfg_attr" => toks.iter().any(|t| matches!(t, T::Group(g) if Self::cfg_attr_has_path(g.stream()))), _ => false }
     }
     fn cfg_attr_has_path(ts: proc_macro2::TokenStream) -> bool {
         use proc_macro2::TokenTree as T;
         ts.into_iter().any(|t| match t { T::Ident(id) => unraw_ident(&id.to_string()) == "path", T::Group(g) => Self::cfg_attr_has_path(g.stream()), _ => false })
     }
-    fn attr_is_path(a: &syn::Attribute) -> bool {
-        a.path().is_ident("path") || (a.path().is_ident("cfg_attr") && matches!(&a.meta, syn::Meta::List(l) if Self::cfg_attr_has_path(l.tokens.clone())))
-    }
+    fn attr_is_path(a: &syn::Attribute) -> bool { a.path().is_ident("path") || (a.path().is_ident("cfg_attr") && matches!(&a.meta, syn::Meta::List(l) if Self::cfg_attr_has_path(l.tokens.clone()))) }
     fn walk_tokens(&mut self, ts: proc_macro2::TokenStream) {
         use proc_macro2::{Delimiter, TokenTree as T};
         let toks: Vec<_> = ts.into_iter().collect();
