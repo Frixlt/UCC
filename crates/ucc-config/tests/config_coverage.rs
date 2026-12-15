@@ -559,15 +559,14 @@ fn migration_revocation_floor_and_downgrade_edge_cases() {
 #[test]
 fn platform_paths_windows_unc_and_device_paths() {
     let paths = resolve_platform_paths(PathPlatform::Windows, |k| match k {
-        "ProgramData" => Some(r"\\?\C:\ProgramData".to_string()),
+        "PROGRAMDATA" => Some(r"\\?\C:\ProgramData".to_string()),
         "APPDATA" => Some(r"\\server\share\Roaming".to_string()),
-        "LOCALAPPDATA" => Some(r"\\.\C:\Local".to_string()),
         _ => None,
     });
     assert!(paths
         .system_config_dir
         .to_string_lossy()
-        .contains("ProgramData"));
+        .starts_with(r"\\?\C:\ProgramData"));
     assert!(paths.user_config_dir.to_string_lossy().contains("share"));
     assert!(paths.runtime_dir.to_string_lossy().contains("ProgramData"));
 }

@@ -2867,6 +2867,49 @@ impl LiveUccdBackend {
         });
     }
 
+    pub fn collect_resync_signal_events(&self) -> Vec<DbusSignalEvent> {
+        let profile = self.read_rw(&self.active_profile).clone();
+        let pending = self.mode_reapply_pending.load(Ordering::SeqCst);
+        let power_state = self
+            .current_decision_state_for(self.detect_physical_power_source())
+            .profile_state
+            .as_str()
+            .to_string();
+        let power_policy_json = self.current_decision().status.to_string();
+        let power_device_json = self.power_devices.status().to_string();
+        let lightbar_json = self
+            .lock_mutex(&self.lightbar_ctrl)
+            .settings_json()
+            .to_string();
+        let wc_status = if self.water_cooler_enabled.load(Ordering::SeqCst) {
+            "enabled"
+        } else {
+            "disabled"
+        }
+        .to_string();
+        vec![
+            DbusSignalEvent::ProfileChanged {
+                profile_id: profile.id,
+                keyboard_profile_id: profile
+                    .selected_keyboard_profile
+                    .unwrap_or(profile.keyboard.keyboard_profile_id),
+                fan_profile_id: profile.fan.fan_profile,
+            },
+            DbusSignalEvent::ModeReapplyPendingChanged { pending },
+            DbusSignalEvent::PowerStateChanged { state: power_state },
+            DbusSignalEvent::PowerPolicyChanged {
+                json: power_policy_json,
+            },
+            DbusSignalEvent::PowerDeviceStatusChanged {
+                json: power_device_json,
+            },
+            DbusSignalEvent::LightbarSettingsChanged {
+                json: lightbar_json,
+            },
+            DbusSignalEvent::WaterCoolerStatusChanged { status: wc_status },
+        ]
+    }
+
     pub fn was_hardware_activated(&self) -> bool {
         self.hardware_activated.load(Ordering::SeqCst)
     }

@@ -1158,15 +1158,13 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
     //    lines 785, 813, 832, 836, 911, 932, 980, 995, 1032.
     #[derive(Clone, Copy)]
     enum ReconcileStage {
-        PreLockAborted,       // 785
-        LockedEntryAborted,   // 813
-        CpuError,             // 832
-        AfterCpuAbort,        // 836
-        UnmanagedTdpAbort,    // 911
-        AfterTdpLoopAbort,    // 932
-        AfterWebcamAbort,     // 980
-        AfterBrightnessAbort, // 995
-        AfterChargingAbort,   // 1032
+        PreLockAborted,     // 785
+        LockedEntryAborted, // 813
+        CpuError,           // 832
+        AfterCpuAbort,      // 836
+        UnmanagedTdpAbort,  // 911
+        AfterTdpLoopAbort,  // 932
+        AfterChargingAbort, // 1032
     }
 
     for stage in [
@@ -1176,8 +1174,6 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
         ReconcileStage::AfterCpuAbort,
         ReconcileStage::UnmanagedTdpAbort,
         ReconcileStage::AfterTdpLoopAbort,
-        ReconcileStage::AfterWebcamAbort,
-        ReconcileStage::AfterBrightnessAbort,
         ReconcileStage::AfterChargingAbort,
     ] {
         let rig = build_rig(true);
@@ -1234,9 +1230,19 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
                 rig.backend.on_system_suspend();
             }
             ReconcileStage::CpuError => {
+                let gov_path = rig
+                    ._tmp
+                    .path()
+                    .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+                rig.sysfs.inner.set_file(gov_path, "powersave");
                 rig.sysfs.set_fail_write(Some("scaling_governor"));
             }
             ReconcileStage::AfterCpuAbort => {
+                let epp_path = rig
+                    ._tmp
+                    .path()
+                    .join("sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference");
+                rig.sysfs.inner.set_file(epp_path, "power");
                 let b = Arc::clone(&rig.backend);
                 rig.sysfs
                     .on_write_matching("energy_performance_preference", move |_, _| {
@@ -1274,11 +1280,6 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
                     }
                 }));
             }
-            ReconcileStage::AfterWebcamAbort => {
-                // Loser needs to have written webcam before parking; re-run using dynamic boost park
-                //? Wait: loser parked at TCC so didn't write webcam yet. Let's handle below cleanly!
-            }
-            ReconcileStage::AfterBrightnessAbort => {}
             ReconcileStage::AfterChargingAbort => {
                 // Perturb sysfs so apply_charging_settings_for_reconcile must write end_threshold.
                 let end_path = rig
@@ -1295,7 +1296,19 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
         }
 
         gate.release();
-        let _ = loser_handle.join().unwrap();
+        let loser_ok = loser_handle.join().unwrap();
+        assert!(!loser_ok, "superseded loser must return false");
+        let active: serde_json::Value =
+            serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
+        assert_eq!(active["id"], winner.id);
+        assert_eq!(
+            rig.backend
+                .facade()
+                .state_store()
+                .snapshot()
+                .transition_status,
+            ucc_daemon_core::TransitionStatus::PartialDegraded
+        );
         rig.platform.reset_faults();
         rig.sysfs.reset_faults();
     }
@@ -1341,7 +1354,19 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
         }
 
         gate.release();
-        let _ = loser_handle.join().unwrap();
+        let loser_ok = loser_handle.join().unwrap();
+        assert!(!loser_ok, "superseded loser must return false");
+        let active: serde_json::Value =
+            serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
+        assert_eq!(active["id"], winner.id);
+        assert_eq!(
+            rig.backend
+                .facade()
+                .state_store()
+                .snapshot()
+                .transition_status,
+            ucc_daemon_core::TransitionStatus::PartialDegraded
+        );
         rig.platform.reset_faults();
         rig.sysfs.reset_faults();
     }
@@ -1624,7 +1649,11 @@ fn phase1_and_phase2_remaining_aborts_supersedes_and_temp_finalize() {
         }
 
         gate.release();
-        let _ = handle.join().unwrap();
+        let loser_ok = handle.join().unwrap();
+        assert!(!loser_ok, "superseded loser must return false");
+        let active: serde_json::Value =
+            serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
+        assert_eq!(active["id"], winner.id);
         rig.platform.reset_faults();
         rig.sysfs.reset_faults();
         rig.lighting.reset_faults();
@@ -1900,14 +1929,16 @@ fn phase3_dirty_reverify_rollback_failures_and_snapshot_seq_mismatches() {
         let _ = h_r.join().unwrap();
     }
 
-    // D. Phase 3 snapshot seq mismatch for TDP (2545) and KB (2580, 2583).
+    // D. Rich profile commits cleanly with keyboard readback intact.
     {
         let rig = build_rig(true);
         let p = rich_profile("w4-snap-seq", "Wave4 Snap Seq");
         save_profile(&rig.backend, &p);
 
-        // Verify rich profile commits cleanly with keyboard readback intact.
         assert!(rig.backend.set_active_profile(&p.id));
+        let active: serde_json::Value =
+            serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
+        assert_eq!(active["id"], p.id);
         rig.lighting.reset_faults();
     }
 }
@@ -2262,9 +2293,14 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
         *rig.lighting.on_kb_write.lock().unwrap() = Some(Box::new(move || {
             waiter_done_c.store(true, Ordering::SeqCst);
         }));
+        let b_tid = Arc::new(std::sync::OnceLock::new());
+        let b_tid_set = Arc::clone(&b_tid);
         let b_b = Arc::clone(&rig.backend);
         let id_b = p_waiter.id.clone();
-        let h_b = std::thread::spawn(move || b_b.set_active_profile(&id_b));
+        let h_b = std::thread::spawn(move || {
+            let _ = b_tid_set.set(std::thread::current().id());
+            b_b.set_active_profile(&id_b)
+        });
 
         for _ in 0..200 {
             if waiter_done_p2.load(Ordering::SeqCst) {
@@ -2273,8 +2309,8 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(waiter_done_p2.load(Ordering::SeqCst));
-        // Give Thread B a moment to reach `lock_mutex(&self.hw_reconcile_lock)`.
-        std::thread::sleep(Duration::from_millis(15));
+        // Wait for Thread B to finish its KB Phase 2 call and park on `hw_reconcile_lock`.
+        std::thread::sleep(Duration::from_millis(25));
 
         // Release Thread A to finish rollback (bumping kb/cpu/charging/brightness seqs) and drop
         // `hw_reconcile_lock`, arming the exact Phase 3 hook for Thread B right before release.
@@ -2295,26 +2331,38 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
                     .store(true, Ordering::SeqCst);
             }
             ContentionMode::AbortAfterKb => {
+                let tid = Arc::clone(&b_tid);
                 *rig.lighting.on_kb_write.lock().unwrap() = Some(Box::new(move || {
-                    poison_ec(&b_arm);
+                    if tid.get().copied() == Some(std::thread::current().id()) {
+                        poison_ec(&b_arm);
+                    }
                 }));
             }
             ContentionMode::AbortAfterCharge => {
+                let tid = Arc::clone(&b_tid);
                 rig.sysfs
                     .on_write_matching("charge_control_end_threshold", move |_, _| {
-                        poison_ec(&b_arm);
+                        if tid.get().copied() == Some(std::thread::current().id()) {
+                            poison_ec(&b_arm);
+                        }
                     });
             }
             ContentionMode::AbortAfterCpu => {
+                let tid = Arc::clone(&b_tid);
                 rig.sysfs
                     .on_write_matching("energy_performance_preference", move |_, _| {
-                        poison_ec(&b_arm);
+                        if tid.get().copied() == Some(std::thread::current().id()) {
+                            poison_ec(&b_arm);
+                        }
                     });
             }
             ContentionMode::AbortAfterBright => {
+                let tid = Arc::clone(&b_tid);
                 rig.sysfs
                     .on_write_matching("intel_backlight/brightness", move |_, _| {
-                        poison_ec(&b_arm);
+                        if tid.get().copied() == Some(std::thread::current().id()) {
+                            poison_ec(&b_arm);
+                        }
                     });
             }
         }

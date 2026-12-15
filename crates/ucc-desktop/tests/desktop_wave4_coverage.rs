@@ -269,10 +269,7 @@ fn terminate_and_wait(mut guard: ChildGuard) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(Some(status)) = guard.0.try_wait() {
-            assert!(
-                status.success() || status.code().is_some(),
-                "unexpected tray exit status: {status:?}"
-            );
+            assert!(status.success(), "unexpected tray exit status: {status:?}");
             return;
         }
         assert!(
@@ -334,7 +331,7 @@ async fn tray_owner_stream_connects_on_late_uccd_appearance_and_handles_owner_sw
         .unwrap();
 
     // Tray must immediately refresh and display "Office" well before the 5s disconnected poll.
-    wait_for_menu_label(&client_conn, &sni_name, "Office", Duration::from_secs(7)).await;
+    wait_for_menu_label(&client_conn, &sni_name, "Office", Duration::from_secs(3)).await;
 
     // Drop uccd_conn1 and claim com.uniwill.uccd from a second connection to exercise owner
     // disappearance and subsequent re-acquisition.

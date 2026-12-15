@@ -690,8 +690,8 @@ async fn session_agent_state_tick_errors_health_access_denied_and_requested_hz_c
     let _ = MockUccd::power_device_status_changed(emitter, "{}".to_string()).await;
     let _ = MockUccd::lightbar_settings_changed(emitter, "{}".to_string()).await;
 
-    // Wait for state_tick (runs every ~1-2s) to poll the dirty endpoints while they return Err.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Wait for state_tick (runs every 5s) to poll the dirty endpoints while they return Err.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
         let all_polled = {
             let st = uccd_state.lock().unwrap();

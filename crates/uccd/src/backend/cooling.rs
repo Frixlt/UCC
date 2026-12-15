@@ -2214,7 +2214,7 @@ impl LiveUccdBackend {
             }
             return false;
         }
-        let (applied, updated, changed) = {
+        let applied_result = {
             let mut ctrl = self.lock_mutex(&self.cooler_controller);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
@@ -2223,7 +2223,7 @@ impl LiveUccdBackend {
                 || self.is_tx_journal_blocked()
                 || (!enabled && self.facade.is_manual_thermal_override_blocked())
             {
-                (false, None, false)
+                None
             } else {
                 let updated = {
                     let mut active = self.write_rw(&self.active_profile);
@@ -2239,10 +2239,10 @@ impl LiveUccdBackend {
                 let ch = ctrl.mode() != next_mode;
                 ctrl.set_mode(next_mode);
                 self.apply_active_cooler_targets_locked(&mut ctrl, &updated);
-                (true, Some(updated), ch)
+                Some((updated, ch))
             }
         };
-        if !applied {
+        let Some((updated, changed)) = applied_result else {
             if !self.write_aborted_by_shutdown() {
                 if !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_tx_journal_blocked()
@@ -2291,8 +2291,7 @@ impl LiveUccdBackend {
                 self.facade.mark_journal_durability_unknown();
             }
             return false;
-        }
-        let updated = updated.expect("applied branch always populates updated profile");
+        };
         if !durability_unknown && !self.is_tx_journal_blocked() {
             self.emit_profile_changed(&updated);
             if changed {

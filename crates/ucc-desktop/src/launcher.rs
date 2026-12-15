@@ -253,20 +253,26 @@ pub async fn activate_or_launch_gui(
     }
     let handle = tokio::runtime::Handle::current();
     if preview {
-        let bin = find_preview_gui_binary().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "Preview ucc-gui instance not running and no preview binary available",
-            )
-        })?;
+        let bin = tokio::task::spawn_blocking(find_preview_gui_binary)
+            .await
+            .map_err(|err| std::io::Error::other(format!("GUI lookup task failed: {err}")))?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Preview ucc-gui instance not running and no preview binary available",
+                )
+            })?;
         spawn_gui_binary_tokio(&handle, &bin, activation_token, true)
     } else {
-        let bin = find_gui_binary().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "ucc-gui executable not found in UCC_GUI_BIN, sibling directory, or PATH",
-            )
-        })?;
+        let bin = tokio::task::spawn_blocking(find_gui_binary)
+            .await
+            .map_err(|err| std::io::Error::other(format!("GUI lookup task failed: {err}")))?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "ucc-gui executable not found in UCC_GUI_BIN, sibling directory, or PATH",
+                )
+            })?;
         spawn_gui_binary_tokio(&handle, &bin, activation_token, false)
     }
 }

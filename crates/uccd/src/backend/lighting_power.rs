@@ -374,8 +374,8 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_mode_reapply_pending(&self, pending: bool) {
-        self.mode_reapply_pending.store(pending, Ordering::SeqCst);
         let mut notice = self.lock_mutex(&self.mode_reapply_notice_pending);
+        self.mode_reapply_pending.store(pending, Ordering::SeqCst);
         if *notice != pending {
             *notice = pending;
             self.emit_signal(DbusSignalEvent::ModeReapplyPendingChanged { pending });
@@ -2672,6 +2672,13 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        !self.is_tx_journal_blocked()
+        if self.is_tx_journal_blocked() {
+            return false;
+        }
+        self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
+            json: self.power_devices.status().to_string(),
+        });
+        self.notify_power_event();
+        true
     }
 }

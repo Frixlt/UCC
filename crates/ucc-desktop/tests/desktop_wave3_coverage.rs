@@ -447,7 +447,7 @@ async fn tray_connects_on_late_uccd_owner_appearance_and_handles_fan_wc_disconne
         .await
         .expect("start MockUccd");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let connected_items = loop {
         let items = get_visible_tray_menu_items(&client_conn, &sni_name).await;
         if !items

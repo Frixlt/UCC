@@ -550,6 +550,10 @@ fn charging_rollback_ec_poisoned_platform_profile_missing_end_and_start_ge_end()
         prof.charging.charging_priority = Some("performance".into());
         assert!(backend.save_custom_profile(&serde_json::to_string(&prof).unwrap()));
         assert!(!backend.set_active_profile(&prof.id));
+        assert_eq!(
+            backend.facade().state_store().snapshot().transition_status,
+            ucc_daemon_core::TransitionStatus::PartialDegraded
+        );
     }
 
     // 2. Battery directory lacks charge_control_end_threshold -> !has_end clears rb.end_op_seq (L565).
@@ -569,7 +573,7 @@ fn charging_rollback_ec_poisoned_platform_profile_missing_end_and_start_ge_end()
         );
         let platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
         seed_platform_defaults(&platform);
-        let backend = build_backend_with(tmp.path(), platform, sysfs, build_lighting());
+        let backend = build_backend_with(tmp.path(), platform, sysfs.clone(), build_lighting());
         backend.activate_hardware();
 
         let mut prof = default_office_profile();
@@ -578,6 +582,15 @@ fn charging_rollback_ec_poisoned_platform_profile_missing_end_and_start_ge_end()
         prof.charging.start_threshold = Some(50);
         assert!(backend.save_custom_profile(&serde_json::to_string(&prof).unwrap()));
         assert!(backend.set_active_profile(&prof.id));
+        assert_eq!(
+            sysfs
+                .read(
+                    &tmp.path()
+                        .join("sys/class/power_supply/BAT0/charge_control_start_threshold")
+                )
+                .unwrap(),
+            "50"
+        );
     }
 
     // 3. Global settings has charge_start_threshold=75 and profile sets end=70 (start >= end)
@@ -897,7 +910,6 @@ fn charging_apply_for_profile_rollback_and_unmanaged_baseline_restore() {
         prof_b.charging.end_threshold = None;
         assert!(backend.save_custom_profile(&serde_json::to_string(&prof_b).unwrap()));
 
-        assert!(backend.set_active_profile(&prof_a.id));
         assert!(backend.set_active_profile(&prof_b.id));
 
         let entered = Arc::new(Barrier::new(2));
@@ -951,14 +963,32 @@ fn charging_apply_for_profile_rollback_and_unmanaged_baseline_restore() {
         let final_profile: Value =
             serde_json::from_str(&backend.get_active_profile_json()).unwrap();
         let final_id = final_profile["id"].as_str().unwrap();
+        let cur_start = hook_sysfs
+            .read(
+                &tmp.path()
+                    .join("sys/class/power_supply/BAT0/charge_control_start_threshold"),
+            )
+            .unwrap();
+        let cur_end = hook_sysfs
+            .read(
+                &tmp.path()
+                    .join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
+            )
+            .unwrap();
         if r2 && !r1 {
             assert_eq!(final_id, prof_b.id);
+            assert_eq!((cur_start.as_str(), cur_end.as_str()), ("40", "95"));
         } else if r1 && !r2 {
             assert_eq!(final_id, prof_a.id);
+            assert_eq!((cur_start.as_str(), cur_end.as_str()), ("60", "80"));
         } else {
             assert!(
                 final_id == prof_a.id || final_id == prof_b.id,
                 "unexpected final active profile id: {final_id}"
+            );
+            assert!(
+                (cur_start.as_str(), cur_end.as_str()) == ("40", "95")
+                    || (cur_start.as_str(), cur_end.as_str()) == ("60", "80")
             );
         }
     }

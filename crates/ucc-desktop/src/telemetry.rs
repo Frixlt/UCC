@@ -83,6 +83,7 @@ pub struct TelemetrySnapshot {
     pub timestamp_ms: u64,
 }
 
+#[derive(Clone)]
 pub struct SessionReader {
     paths: SessionPaths,
 }

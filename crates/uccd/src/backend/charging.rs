@@ -3394,8 +3394,12 @@ impl LiveUccdBackend {
                 };
                 let res = {
                     match ec_set_res {
-                        Err(ucc_hardware::PlatformError::Unsupported(_))
-                        | Err(ucc_hardware::PlatformError::InvalidArgument(_)) => unreachable!(),
+                        Err(ucc_hardware::PlatformError::Unsupported(msg)) => Err(
+                            ActionError::non_retryable(ActionErrorCode::CapabilityUnavailable, msg),
+                        ),
+                        Err(ucc_hardware::PlatformError::InvalidArgument(msg)) => Err(
+                            ActionError::non_retryable(ActionErrorCode::ValidationError, msg),
+                        ),
                         Err(err) => {
                             if let Some((prev_start, prev_end)) = eff_prev_ec {
                                 let unchanged = !(self.is_ec_poisoned()

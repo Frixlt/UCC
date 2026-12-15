@@ -1119,6 +1119,7 @@ impl DaemonRuntime {
 
         // Always dispatch D-Bus signals emitted by backend methods (even when periodic workers are off).
         let sig_conn = connection.clone();
+        let b_sig = Arc::clone(&backend);
         let mut rx_sig_stop = stop_rx.clone();
         tasks.push(tokio::spawn(async move {
             loop {
@@ -1128,7 +1129,16 @@ impl DaemonRuntime {
                     recv = sig_rx.recv() => match recv {
                         Ok(event) => dispatch_signal_event(&sig_conn, &event).await,
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            warn!("D-Bus signal dispatcher lagged behind by {n} events");
+                            warn!("D-Bus signal dispatcher lagged behind by {n} events; resyncing authoritative state");
+                            let b = Arc::clone(&b_sig);
+                            if let Ok(events) =
+                                tokio::task::spawn_blocking(move || b.collect_resync_signal_events())
+                                    .await
+                            {
+                                for ev in events {
+                                    dispatch_signal_event(&sig_conn, &ev).await;
+                                }
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
