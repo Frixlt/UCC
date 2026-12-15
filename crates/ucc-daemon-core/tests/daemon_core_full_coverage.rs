@@ -3309,10 +3309,9 @@ fn extra_edge_branches_tx_lease_dispatch_and_sidecar() {
         );
     }
 
-    // F. idempotency.rs:279 (sidecar persist fails in read-only dir -> durability_unknown)
-    #[cfg(unix)]
+    // F. idempotency.rs:279 (sidecar persist fails when parent dir is removed -> durability_unknown;
+    //    works deterministically even under root/CAP_DAC_OVERRIDE and across Unix + Windows)
     {
-        use std::os::unix::fs::PermissionsExt;
         let ro_dir = dir.path().join("ro_sidecar");
         fs::create_dir(&ro_dir).unwrap();
         let sidecar = ro_dir.join("idem.json");
@@ -3347,25 +3346,19 @@ fn extra_edge_branches_tx_lease_dispatch_and_sidecar() {
         );
         ss.commit_transition(|st| st.observed.lifecycle = LifecycleState::Running);
 
-        // Make parent dir read-only during dispatch (after UCC-09 pre-dispatch reserve_in_flight)
-        // so post-IO commit_completed sidecar temp file creation fails with PermissionDenied.
+        // Remove parent dir during dispatch (after UCC-09 pre-dispatch reserve_in_flight)
+        // so post-IO commit_completed sidecar temp file creation fails deterministically.
         let ss_cb = Arc::clone(&ss);
         let ro_dir_cb = ro_dir.clone();
         *port.on_domain.lock().unwrap() = Some(Box::new(move |_| {
-            fs::set_permissions(&ro_dir_cb, fs::Permissions::from_mode(0o500)).unwrap();
+            fs::remove_dir_all(&ro_dir_cb).unwrap();
+            fs::write(&ro_dir_cb, b"not-a-dir").unwrap();
             ss_cb.commit_transition(|st| st.mark_unknown_outcome());
             Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "ambiguous",
             ))
         }));
-        struct RestoreDirModeGuard(std::path::PathBuf);
-        impl Drop for RestoreDirModeGuard {
-            fn drop(&mut self) {
-                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
-            }
-        }
-        let _restore_guard = RestoreDirModeGuard(ro_dir.clone());
         let out = exec
             .execute(make_action_env(
                 99,
@@ -3377,7 +3370,6 @@ fn extra_edge_branches_tx_lease_dispatch_and_sidecar() {
                 None,
             ))
             .outcome;
-        drop(_restore_guard);
         assert!(matches!(out, ActionOutcome::OutcomeUnknown { .. }));
         assert!(ss.load().applied.durability_unknown);
     }

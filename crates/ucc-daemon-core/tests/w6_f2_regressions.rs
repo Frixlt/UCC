@@ -270,11 +270,48 @@ fn w6_09_direct_fan_commands_blocked_by_active_lease_and_reset_applied_key_after
     assert!(matches!(ok_revert.outcome, ActionOutcome::Applied { .. }));
     exec.reconcile_expired_leases()
         .expect("reconcile after direct revert");
+    {
+        let ops = port.ops.lock().unwrap();
+        assert_eq!(
+            ops.iter().filter(|op| op.as_str() == "revert").count(),
+            1,
+            "reconcile must not issue duplicate RevertFanProfiles after direct RevertFanProfiles: {ops:?}"
+        );
+    }
+
+    // 8. Re-acquire, expire, inject failure on direct ApplyFanProfiles, then immediately run
+    //    reconcile_expired_leases() -> MUST still issue RevertFanProfiles, proving that a failed
+    //    direct ApplyFanProfiles does NOT clear applied_temp_fan_lease.
+    let acq3 = exec.execute(make_env(
+        8,
+        user_auth(1000),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(1_000),
+            payload: json!({ "fan_profiles_json": VALID_FAN_CURVE_A }),
+        }),
+        None,
+    ));
+    assert!(matches!(acq3.outcome, ActionOutcome::Applied { .. }));
+    clock.advance_awake(Duration::from_millis(2_000));
+    port.fail_next.store(true, Ordering::Release);
+    let failed_apply2 = exec.execute(make_env(
+        9,
+        user_auth(1000),
+        ActionPayload::Core(CoreCommand::ApplyFanProfiles {
+            fan_profiles_json: VALID_FAN_CURVE_B.to_owned(),
+        }),
+        None,
+    ));
+    assert!(matches!(failed_apply2.outcome, ActionOutcome::Rejected(_)));
+    exec.reconcile_expired_leases()
+        .expect("reconcile after failed direct ApplyFanProfiles");
     let ops = port.ops.lock().unwrap();
     assert_eq!(
         ops.iter().filter(|op| op.as_str() == "revert").count(),
-        1,
-        "reconcile must not issue duplicate RevertFanProfiles after direct RevertFanProfiles: {ops:?}"
+        2,
+        "failed direct ApplyFanProfiles must not clear applied_temp_fan_lease before reconcile: {ops:?}"
     );
 }
 
