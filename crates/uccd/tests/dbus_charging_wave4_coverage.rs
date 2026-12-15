@@ -1827,17 +1827,16 @@ fn dbus_m16_deadline_blank_temp_clear_fail_disconnect_in_flight_and_core_cmd_gua
             "in-flight session call after disconnect must settle cleanly, got: {:?}",
             resp.outcome
         );
-        let leases_val: Value =
+        let active: ucc_contracts::GetActiveLeasesResponseDto =
             serde_json::from_str(&backend.get_active_leases_json(":1.99", Some(0))).unwrap();
-        let leases = leases_val
-            .as_array()
-            .or_else(|| leases_val.get("leases").and_then(|v| v.as_array()))
-            .expect("active leases JSON must contain an array");
         assert!(
-            !leases
-                .iter()
-                .any(|l| l.get("owner").and_then(|o| o.as_str()) == Some(":1.99")),
-            "disconnected sender :1.99 must not retain an active session lease: {leases_val}"
+            !active.leases.iter().any(|l| {
+                l.session
+                    .as_ref()
+                    .is_some_and(|s| s.connection_id == ":1.99")
+            }),
+            "disconnected sender :1.99 must not retain an active session lease: {:?}",
+            active.leases
         );
     }
 
