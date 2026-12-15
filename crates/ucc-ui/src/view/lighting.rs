@@ -40,9 +40,9 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
             choice(title, format!("fx:{code}"), s.code == *code)
         })
         .collect();
-    let mut saved_name = v.t(FxSaved).into();
+    let mut saved_name = v.t(LightingProfiles).into();
     let mut saved_id = SharedString::default();
-    let saved = keyboard::saved(v)
+    let mut saved: Vec<_> = keyboard::saved(v)
         .map(|r| {
             let id = string(&r["id"]);
             let active = v.draft.key_id == id;
@@ -53,6 +53,18 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
             choice(string(&r["name"]), format!("led-load:{id}"), active)
         })
         .collect();
+    for i in 0..PRESETS.len() {
+        let title = format!(
+            "{} · {}",
+            v.t(Builtin),
+            crate::effects::theme_title(i, v.pref.english)
+        );
+        let active = v.draft.key_id == format!("preset:{i}");
+        if active {
+            saved_name = title.clone().into();
+        }
+        saved.push(choice(title, format!("led-preset:{i}"), active));
+    }
     ui.set_fx(LightPanel {
         presets: list(
             PRESETS

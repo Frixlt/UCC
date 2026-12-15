@@ -147,41 +147,6 @@ export component PeripheralsPage inherits VerticalLayout {
                     clicked => { root.action("led-save"); }
                 }
             }
-            if root.tab == 0 && !root.fx.preview: HorizontalLayout {
-                spacing: 6px;
-                for p[i] in root.fx.presets: Rectangle {
-                    height: 30px;
-                    horizontal-stretch: 1;
-                    border-width: 1px;
-                    border-radius: 7px;
-                    border-color: p.active || pick.has-hover ? Style.p.accent : Style.p.line;
-                    background: p.active ? Style.p.accent.with-alpha(0.10) : Style.p.solid;
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        spacing: 6px;
-                        alignment: center;
-                        VerticalLayout {
-                            alignment: center;
-                            width: 25px;
-                            HorizontalLayout {
-                                height: 12px;
-                                spacing: 2px;
-                                for c in p.tones: Rectangle { width: 7px; height: 12px; border-radius: 2px; background: c; }
-                            }
-                        }
-                        Text {
-                            text: p.name;
-                            font-size: 12px;
-                            font-weight: 600;
-                            color: p.active ? Style.p.accent : Style.p.ink;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-                    pick := TouchArea { mouse-cursor: pointer; clicked => { root.action("led-preset:" + i); } }
-                }
-            }
             if root.fx.preview: VerticalLayout {
                 spacing: 6px;
                 HorizontalLayout {
