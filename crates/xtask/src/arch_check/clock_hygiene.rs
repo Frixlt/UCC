@@ -103,7 +103,7 @@ impl ClockVisitor<'_> {
                         (Some(T::Punct(a)), Some(T::Punct(b)), Some(T::Ident(n))) if a.as_char() == ':' && b.as_char() == ':' && unraw_ident(&n.to_string()) == "now") {
                         self.record(id.span().start().line);
                     }
-                    if s == "elapsed" && matches!(toks.get(i + 1), Some(T::Group(g)) if g.delimiter() == Delimiter::Parenthesis && g.stream().is_empty()) {
+                    if s == "elapsed" && i > 0 && matches!(toks.get(i - 1), Some(T::Punct(p)) if p.as_char() == '.') && matches!(toks.get(i + 1), Some(T::Group(g)) if g.delimiter() == Delimiter::Parenthesis && g.stream().is_empty()) {
                         self.record(id.span().start().line);
                     }
                 }

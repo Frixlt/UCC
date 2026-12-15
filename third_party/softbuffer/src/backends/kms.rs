@@ -1,3 +1,4 @@
+// Modified by Uniwill Control Center (see third_party/softbuffer/UCC.md per Apache-2.0 §4(b)).
 //! Backend for DRM/KMS for raw rendering directly to the screen.
 //!
 //! This strategy uses dumb buffers for rendering.

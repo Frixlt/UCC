@@ -1,3 +1,4 @@
+// Modified by Uniwill Control Center (see third_party/softbuffer/UCC.md per Apache-2.0 §4(b)).
 //! Implementation of software buffering for X11.
 //!
 //! This module converts the input buffer into an XImage and then sends it over the wire to be
@@ -661,7 +662,7 @@ impl ShmBuffer {
     ) -> Result<(), PushBufferError> {
         // Register the guard.
         let new_id = conn.generate_id()?;
-        conn.shm_attach_fd(new_id, seg.as_fd().try_clone_to_owned().unwrap(), true)?
+        conn.shm_attach_fd(new_id, seg.as_fd().try_clone_to_owned()?, true)?
             .ignore_error();
 
         // Take out the old one and detach it.
@@ -882,8 +883,11 @@ fn is_shm_available(c: &impl Connection) -> bool {
         Err(_) => return false,
     };
 
+    let Ok(fd) = seg.as_fd().try_clone_to_owned() else {
+        return false;
+    };
     let (attach, detach) = {
-        let attach = c.shm_attach_fd(seg_id, seg.as_fd().try_clone_to_owned().unwrap(), false);
+        let attach = c.shm_attach_fd(seg_id, fd, false);
         let detach = c.shm_detach(seg_id);
 
         match (attach, detach) {

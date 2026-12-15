@@ -125,7 +125,7 @@ impl<'ast> Visit<'ast> for ModV<'_> {
         let dst = if next { &mut *self.3 } else { &mut *self.4 };
         let cands = match pattr {
             Some(r) => vec![norm_lex(&if self.2.is_empty() { parent.join(r) } else { base.join(r) })],
-            None => vec![base.join(format!("{name}.rs")), base.join(&name).join("mod.rs")],
+            None => vec![norm_lex(&base.join(format!("{name}.rs"))), norm_lex(&base.join(&name).join("mod.rs"))],
         };
         dst.extend(cands.into_iter().filter(|c| c.is_file()));
     }
@@ -140,28 +140,22 @@ pub(crate) fn parse_prod_rs_files(rs_files: &[PathBuf]) -> Vec<ParsedRs> {
             .map_err(|e| (true, e.to_string()))
             .and_then(|r| { let c = preprocess_rust_source(&r); syn::parse_file(&c).map(|f| (c, f)).map_err(|e| (false, e.to_string())) });
         if let Ok((_, f)) = &entry {
-            if has_cfg_test_attr(&f.attrs) { test_only.insert(p.clone()); continue; }
+            let np = norm_lex(p);
+            if has_cfg_test_attr(&f.attrs) { test_only.insert(np); continue; }
             let (mut t, mut pr) = (BTreeSet::new(), BTreeSet::new());
             ModV(p, false, Vec::new(), &mut t, &mut pr).visit_file(f);
-            edges.push((p.clone(), t, pr));
+            edges.push((np, t, pr));
         }
         out.push((p.clone(), entry));
     }
     loop {
         let (mut t_all, mut p_all) = (test_only.clone(), BTreeSet::new());
         for (src, t, pr) in &edges {
-            if test_only.contains(src) {
-                t_all.extend(t.iter().chain(pr.iter()).cloned());
-            } else {
-                t_all.extend(t.iter().cloned());
-                p_all.extend(pr.iter().cloned());
-            }
+            if test_only.contains(src) { t_all.extend(t.iter().chain(pr.iter()).cloned()); }
+            else { t_all.extend(t.iter().cloned()); p_all.extend(pr.iter().cloned()); }
         }
         let next: BTreeSet<_> = t_all.difference(&p_all).cloned().collect();
-        if next == test_only {
-            out.retain(|(p, _)| !test_only.contains(p));
-            return out;
-        }
+        if next == test_only { out.retain(|(p, _)| !test_only.contains(&norm_lex(p))); return out; }
         test_only = next;
     }
 }

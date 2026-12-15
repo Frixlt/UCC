@@ -157,7 +157,8 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
       # CARGO_BUILD_TARGET; preferring the newer of release and debug, with
       # release winning ties). Never search $PATH.
       if(NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
-        cmake_path(ABSOLUTE_PATH ENV{CARGO_TARGET_DIR} BASE_DIRECTORY "${CMAKE_SOURCE_DIR}" NORMALIZE OUTPUT_VARIABLE _ucc_cargo_target_dir)
+        set(_ucc_cargo_target_dir_raw "$ENV{CARGO_TARGET_DIR}")
+        cmake_path(ABSOLUTE_PATH _ucc_cargo_target_dir_raw BASE_DIRECTORY "${CMAKE_SOURCE_DIR}" NORMALIZE OUTPUT_VARIABLE _ucc_cargo_target_dir)
       else()
         set(_ucc_cargo_target_dir "${CMAKE_SOURCE_DIR}/target")
       endif()

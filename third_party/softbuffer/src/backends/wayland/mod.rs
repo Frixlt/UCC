@@ -1,3 +1,4 @@
+// Modified by Uniwill Control Center (see third_party/softbuffer/UCC.md per Apache-2.0 §4(b)).
 use crate::{
     backend_interface::*,
     error::{InitError, SwResultExt},

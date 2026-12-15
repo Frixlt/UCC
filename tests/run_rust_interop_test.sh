@@ -74,6 +74,7 @@ if [[ ! -f "$DAEMON_BIN" || ! -x "$DAEMON_BIN" ]]; then
 fi
 
 export UCC_INTEROP_DAEMON_BIN="$DAEMON_BIN"
+unset UCC_READ_ONLY_PREVIEW
 status=0
 "$TEST_BIN" "$@" || status=$?
 exit "$status"

@@ -289,7 +289,7 @@ export component OverviewSummaryView inherits VerticalLayout {
             spacing: 14px;
             for item in root.metrics: MetricTile {
                 horizontal-stretch: 1;
-                compact: root.compact;
+                compact: root.compact || root.width < 740px;
                 item: item;
             }
         }

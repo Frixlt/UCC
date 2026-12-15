@@ -1,3 +1,4 @@
+// Modified by Uniwill Control Center (see third_party/softbuffer/UCC.md per Apache-2.0 §4(b)).
 //! Implementation of software buffering for Windows.
 //!
 //! This module converts the input buffer into a bitmap and then stretches it to the window.

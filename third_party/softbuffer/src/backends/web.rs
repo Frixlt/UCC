@@ -1,3 +1,4 @@
+// Modified by Uniwill Control Center (see third_party/softbuffer/UCC.md per Apache-2.0 §4(b)).
 //! Implementation of software buffering for web targets.
 
 #![allow(clippy::uninlined_format_args)]

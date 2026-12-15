@@ -21,6 +21,132 @@ import {
     ToggleSwitch,
 } from "../widgets.slint";
 
+component ProfileCatalogCard inherits Card {
+    in property <Labels> t;
+    in property <bool> online;
+    in property <[ProfileListItem]> profile-items;
+    in property <string> catalog-count;
+    in property <string> profile-search;
+    in property <bool> has-hidden-builtins;
+    in property <bool> new-profile-open;
+    in property <string> new-profile-name;
+    in property <string> base-profile-name;
+    in property <[Choice]> base-profile-choices;
+    callback action(string);
+    callback edit(string, string);
+    callback hovered-tip(bool, string, length, length, bool);
+
+    dense: true;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        ActionButton {
+            text: "+ " + root.t.new-profile;
+            primary: true;
+            chosen: root.new-profile-open;
+            height: 36px;
+            horizontal-stretch: 1;
+            disabled: !root.online;
+            clicked => { root.action("new-profile-toggle"); }
+            hovered(on) => {
+                root.hovered-tip(on, root.t.new-profile, self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 6px, true);
+            }
+        }
+        if root.new-profile-open: Rectangle {
+            border-radius: 8px;
+            background: Style.p.solid;
+            border-width: 1px;
+            border-color: Style.p.accent;
+            VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+                InputBox {
+                    value: root.new-profile-name;
+                    placeholder: root.t.profile-name;
+                    edited(s) => { root.edit("new-profile-name", s); }
+                }
+                Text { text: root.t.based-on; font-size: 11px; color: Style.p.mut-fg; }
+                DropdownPicker {
+                    compact: true;
+                    label: root.t.based-on;
+                    value: root.base-profile-name;
+                    options: root.base-profile-choices;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    ActionButton {
+                        text: root.t.close;
+                        compact: true;
+                        horizontal-stretch: 1;
+                        clicked => { root.action("new-profile-toggle"); }
+                    }
+                    ActionButton {
+                        text: root.t.create-word;
+                        primary: true;
+                        compact: true;
+                        horizontal-stretch: 1;
+                        disabled: !root.online || root.new-profile-name == "";
+                        clicked => { root.action("create-profile"); }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            Text { text: root.t.catalog; font-size: 12px; color: Style.p.mut-fg; horizontal-stretch: 1; }
+            Text { text: root.catalog-count; font-size: 12px; color: Style.p.mut-fg; }
+        }
+        InputBox {
+            value: root.profile-search;
+            placeholder: root.t.search-profiles;
+            search-icon: true;
+            edited(s) => { root.edit("profile-search", s); }
+        }
+        VerticalLayout {
+            spacing: 5px;
+            for item in root.profile-items: Rectangle {
+                min-height: 50px;
+                border-radius: 8px;
+                background: Style.p.solid;
+                border-width: 1px;
+                border-color: item.selected ? Style.p.accent : item-area.has-hover ? Style.p.accent : Style.p.line;
+                accessible-role: list-item;
+                accessible-label: item.name + " · " + item.sub;
+                accessible-action-default => { root.action("pick:" + item.id); }
+                VerticalLayout {
+                    padding: 9px;
+                    spacing: 3px;
+                    Text {
+                        text: (item.pinned ? "★ " : "") + item.name;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: item.selected ? Style.p.accent : Style.p.ink;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: item.sub;
+                        font-size: 11px;
+                        color: item.active ? Style.p.accent : Style.p.mut-fg;
+                        overflow: elide;
+                    }
+                }
+                item-area := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action("pick:" + item.id); }
+                    changed has-hover => {
+                        root.hovered-tip(self.has-hover, item.name + " · " + item.sub, parent.absolute-position.x + parent.width + 8px, parent.absolute-position.y + parent.height / 2, false);
+                    }
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+        if root.has-hidden-builtins: ActionButton {
+            text: root.t.restore-builtins;
+            compact: true;
+            clicked => { root.action("restore-builtin-profiles"); }
+        }
+    }
+}
+
 export component ProfilesPage inherits VerticalLayout {
     in property <Labels> t;
     in property <int> tab;
@@ -105,124 +231,28 @@ export component ProfilesPage inherits VerticalLayout {
 
     spacing: 14px;
 
-    // Tab 0: Catalog (fixed readable catalog width + flexible editor)
+    // Tab 0: Catalog (stacks vertically on narrow widths, side-by-side otherwise)
+    if root.tab == 0 && root.width < 680px: ProfileCatalogCard {
+        t: root.t; online: root.online; profile-items: root.profile-items; catalog-count: root.catalog-count;
+        profile-search: root.profile-search; has-hidden-builtins: root.has-hidden-builtins;
+        new-profile-open: root.new-profile-open; new-profile-name: root.new-profile-name; base-profile-name: root.base-profile-name; base-profile-choices: root.base-profile-choices;
+        action(a) => { root.action(a); }
+        edit(k, v) => { root.edit(k, v); }
+        hovered-tip(on, txt, x, y, below) => { root.hovered-tip(on, txt, x, y, below); }
+    }
     if root.tab == 0: HorizontalLayout {
         spacing: 12px;
         alignment: stretch;
 
-        // Left Catalog Column
-        Card {
+        if root.width >= 680px: ProfileCatalogCard {
             width: 244px;
             horizontal-stretch: 0;
-            dense: true;
-            VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
-                ActionButton {
-                    text: "+ " + root.t.new-profile;
-                    primary: true;
-                    chosen: root.new-profile-open;
-                    height: 36px;
-                    horizontal-stretch: 1;
-                    disabled: !root.online;
-                    clicked => { root.action("new-profile-toggle"); }
-                    hovered(on) => {
-                        root.hovered-tip(on, root.t.new-profile, self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 6px, true);
-                    }
-                }
-                if root.new-profile-open: Rectangle {
-                    border-radius: 8px;
-                    background: Style.p.solid;
-                    border-width: 1px;
-                    border-color: Style.p.accent;
-                    VerticalLayout {
-                        padding: 8px;
-                        spacing: 6px;
-                        InputBox {
-                            value: root.new-profile-name;
-                            placeholder: root.t.profile-name;
-                            edited(s) => { root.edit("new-profile-name", s); }
-                        }
-                        Text { text: root.t.based-on; font-size: 11px; color: Style.p.mut-fg; }
-                        DropdownPicker {
-                            compact: true;
-                            label: root.t.based-on;
-                            value: root.base-profile-name;
-                            options: root.base-profile-choices;
-                        }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            ActionButton {
-                                text: root.t.close;
-                                compact: true;
-                                horizontal-stretch: 1;
-                                clicked => { root.action("new-profile-toggle"); }
-                            }
-                            ActionButton {
-                                text: root.t.create-word;
-                                primary: true;
-                                compact: true;
-                                horizontal-stretch: 1;
-                                disabled: !root.online || root.new-profile-name == "";
-                                clicked => { root.action("create-profile"); }
-                            }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    Text { text: root.t.catalog; font-size: 12px; color: Style.p.mut-fg; horizontal-stretch: 1; }
-                    Text { text: root.catalog-count; font-size: 12px; color: Style.p.mut-fg; }
-                }
-                InputBox {
-                    value: root.profile-search;
-                    placeholder: root.t.search-profiles;
-                    search-icon: true;
-                    edited(s) => { root.edit("profile-search", s); }
-                }
-                VerticalLayout {
-                    spacing: 5px;
-                    for item in root.profile-items: Rectangle {
-                        min-height: 50px;
-                        border-radius: 8px;
-                        background: Style.p.solid;
-                        border-width: 1px;
-                        border-color: item.selected ? Style.p.accent : item-area.has-hover ? Style.p.accent : Style.p.line;
-                        accessible-role: list-item;
-                        accessible-label: item.name + " · " + item.sub;
-                        accessible-action-default => { root.action("pick:" + item.id); }
-                        VerticalLayout {
-                            padding: 9px;
-                            spacing: 3px;
-                            Text {
-                                text: (item.pinned ? "★ " : "") + item.name;
-                                font-size: 13px;
-                                font-weight: 600;
-                                color: item.selected ? Style.p.accent : Style.p.ink;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: item.sub;
-                                font-size: 11px;
-                                color: item.active ? Style.p.accent : Style.p.mut-fg;
-                                overflow: elide;
-                            }
-                        }
-                        item-area := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.action("pick:" + item.id); }
-                            changed has-hover => {
-                                root.hovered-tip(self.has-hover, item.name + " · " + item.sub, parent.absolute-position.x + parent.width + 8px, parent.absolute-position.y + parent.height / 2, false);
-                            }
-                        }
-                    }
-                }
-                Rectangle { vertical-stretch: 1; }
-                if root.has-hidden-builtins: ActionButton {
-                    text: root.t.restore-builtins;
-                    compact: true;
-                    clicked => { root.action("restore-builtin-profiles"); }
-                }
-            }
+            t: root.t; online: root.online; profile-items: root.profile-items; catalog-count: root.catalog-count;
+            profile-search: root.profile-search; has-hidden-builtins: root.has-hidden-builtins;
+            new-profile-open: root.new-profile-open; new-profile-name: root.new-profile-name; base-profile-name: root.base-profile-name; base-profile-choices: root.base-profile-choices;
+            action(a) => { root.action(a); }
+            edit(k, v) => { root.edit(k, v); }
+            hovered-tip(on, txt, x, y, below) => { root.hovered-tip(on, txt, x, y, below); }
         }
 
         // Right Editor Column
@@ -459,8 +489,9 @@ export component ProfilesPage inherits VerticalLayout {
                         spacing: 12px;
                         Text { text: "Governor"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; preferred-width: 0px; overflow: elide; vertical-alignment: center; }
                         DropdownPicker {
-                            width: 240px;
-                            horizontal-stretch: 0;
+                            min-width: 120px;
+                            max-width: 240px;
+                            horizontal-stretch: 1;
                             label: "Governor";
                             value: root.governor-val;
                             options: root.governor-choices;
@@ -472,8 +503,9 @@ export component ProfilesPage inherits VerticalLayout {
                         spacing: 12px;
                         Text { text: "EPP"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; preferred-width: 0px; overflow: elide; vertical-alignment: center; }
                         DropdownPicker {
-                            width: 240px;
-                            horizontal-stretch: 0;
+                            min-width: 120px;
+                            max-width: 240px;
+                            horizontal-stretch: 1;
                             label: "EPP";
                             value: root.epp-val;
                             options: root.epp-choices;
@@ -493,14 +525,14 @@ export component ProfilesPage inherits VerticalLayout {
                         }
                         HorizontalLayout {
                             spacing: 6px;
-                            Text { text: ""; horizontal-stretch: 1; vertical-alignment: center; }
+                            Text { text: ""; horizontal-stretch: 1; preferred-width: 0px; vertical-alignment: center; }
                             Text { text: "AC"; min-width: 72px; max-width: 132px; horizontal-stretch: 1; font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; color: root.active-power-col == "ac" ? Style.p.accent : Style.p.sub; }
                             Text { text: "Type-C"; min-width: 72px; max-width: 132px; horizontal-stretch: 1; font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; color: root.active-power-col == "type_c" ? Style.p.accent : Style.p.sub; }
                             Text { text: root.t.battery-word; min-width: 72px; max-width: 132px; horizontal-stretch: 1; font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; color: root.active-power-col == "bat" ? Style.p.accent : Style.p.sub; }
                         }
                         for r in root.cpu-policy-rows: HorizontalLayout {
                             spacing: 6px;
-                            Text { text: r.label; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
+                            Text { text: r.label; horizontal-stretch: 1; preferred-width: 0px; font-size: 12px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
                             DropdownPicker { min-width: 72px; max-width: 132px; horizontal-stretch: 1; compact: true; label: r.label + " · AC"; value: r.val-ac; options: r.opts-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } }
                             DropdownPicker { min-width: 72px; max-width: 132px; horizontal-stretch: 1; compact: true; label: r.label + " · Type-C"; value: r.val-tc; options: r.opts-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } }
                             DropdownPicker { min-width: 72px; max-width: 132px; horizontal-stretch: 1; compact: true; label: r.label + " · " + root.t.battery-word; value: r.val-bat; options: r.opts-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } }
