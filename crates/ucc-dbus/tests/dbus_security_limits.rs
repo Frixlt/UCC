@@ -116,7 +116,7 @@ struct PrivateDbusDaemon {
 }
 
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
+    async fn spawn() -> Self {
         let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -128,11 +128,20 @@ impl PrivateDbusDaemon {
             address: String::new(),
         };
         let stdout = daemon.child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("failed reading dbus-daemon address");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("failed reading dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -177,7 +186,7 @@ impl MockPolkitAuthority {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_sec_05_polkit_uses_system_bus_name_subject_and_non_interactive_read() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let calls: Arc<Mutex<Vec<PolkitCallRecord>>> = Arc::new(Mutex::new(Vec::new()));
 
     let _authority_conn = Builder::address(daemon.address.as_str())
@@ -496,7 +505,7 @@ impl MockScopedPolkitAuthority {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t_sec_ipc03_per_sender_read_load_bounded_without_starving_other_clients() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let abusive_conn = Builder::address(daemon.address.as_str())
         .unwrap()
         .build()
@@ -666,7 +675,7 @@ impl MockFastPolkitAuthority {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t_sec_ipc03_fast_gui_reconnect_burst_of_32_reads_succeeds_without_false_denial() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let gui_conn = Builder::address(daemon.address.as_str())
         .unwrap()
         .build()
@@ -843,7 +852,7 @@ impl UccdBackend for LaneIsolationBackend {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn offload_lane_isolation_across_independent_lanes() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(LaneIsolationBackend {
         charging_in_flight: AtomicUsize::new(0),
         released: std::sync::atomic::AtomicBool::new(false),
@@ -934,7 +943,7 @@ async fn offload_lane_isolation_across_independent_lanes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_monitor_history_horizon_out_of_range_rejected_before_auth() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let auth = Arc::new(TrackingAuthorizer::new(true));
 
     let server_conn = Builder::address(daemon.address.as_str())

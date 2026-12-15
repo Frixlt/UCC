@@ -134,10 +134,18 @@ async fn r10_initial_dbus_monitor_spawn_failure_schedules_restart() {
             .spawn()
             .expect("spawn private dbus-daemon"),
     );
-    let mut bus_addr = String::new();
-    BufReader::new(dbus_guard.0.stdout.take().unwrap())
-        .read_line(&mut bus_addr)
-        .unwrap();
+    let stdout = dbus_guard.0.stdout.take().unwrap();
+    let bus_addr = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let mut bus_addr = String::new();
+            BufReader::new(stdout).read_line(&mut bus_addr).unwrap();
+            bus_addr
+        }),
+    )
+    .await
+    .expect("timed out reading dbus-daemon address")
+    .expect("dbus-daemon address reader panicked");
     let bus_addr = bus_addr.trim().to_string();
     let _monitor_guard = PidGuard(monitor_pid_file.clone());
 

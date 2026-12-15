@@ -22,7 +22,7 @@ struct DbusDaemonGuard {
 }
 
 impl DbusDaemonGuard {
-    fn spawn() -> Self {
+    async fn spawn() -> Self {
         let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -33,9 +33,19 @@ impl DbusDaemonGuard {
             child,
             address: String::new(),
         };
-        let mut reader = BufReader::new(daemon.child.stdout.take().unwrap());
-        let mut addr = String::new();
-        reader.read_line(&mut addr).unwrap();
+        let stdout = daemon.child.stdout.take().unwrap();
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut addr = String::new();
+                reader.read_line(&mut addr).unwrap();
+                addr
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -287,7 +297,7 @@ async fn terminate_and_wait(mut guard: ChildGuard) {
 
 #[tokio::test]
 async fn tray_owner_stream_connects_on_late_uccd_appearance_and_handles_owner_swap() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let client_conn = zbus::connection::Builder::address(bus.address.as_str())
         .unwrap()
         .build()
@@ -365,7 +375,7 @@ async fn tray_owner_stream_connects_on_late_uccd_appearance_and_handles_owner_sw
 
 #[tokio::test]
 async fn tray_open_gui_outer_timeout_keeps_tray_responsive() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let state = Arc::new(StdMutex::new(MockUccdState {
         profiles_json: r#"[{"id":"office","name":"Office"}]"#.to_string(),
         settings_json: r#"{"stateMap":{"power_ac":"office","power_bat":"office"}}"#.to_string(),
@@ -444,7 +454,7 @@ async fn tray_open_gui_outer_timeout_keeps_tray_responsive() {
 
 #[tokio::test]
 async fn tray_select_profile_fdo_disconnected_marks_service_unavailable() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let state = Arc::new(StdMutex::new(MockUccdState {
         profiles_json: r#"[{"id":"office","name":"Office"},{"id":"gaming","name":"Gaming"}]"#
             .to_string(),

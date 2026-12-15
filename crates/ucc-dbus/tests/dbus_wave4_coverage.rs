@@ -54,7 +54,7 @@ struct PrivateDbusDaemon {
 
 #[cfg(unix)]
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
+    async fn spawn() -> Self {
         let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -66,11 +66,20 @@ impl PrivateDbusDaemon {
             address: String::new(),
         };
         let stdout = daemon.child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("read dbus-daemon address");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("read dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -100,6 +109,19 @@ impl PrivateDbusDaemon {
         self.signal_sync("CONT");
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    async fn kill_and_wait_async(&mut self) {
+        self.signal("CONT").await;
+        let _ = self.child.kill();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if tokio::time::Instant::now() >= deadline => break,
+                Ok(None) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
     }
 }
 
@@ -504,7 +526,7 @@ fn ipc_execute_action_with_identity_validation_truncation_and_privilege_paths() 
 #[cfg(unix)]
 #[tokio::test]
 async fn dbus_direct_methods_and_execute_action_profile_escalation_matrix() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(Wave4Backend::new());
     let auth = Arc::new(TrackingAuthorizer::new(true));
     let iface = UccdInterface::new_with_backend_authorizer(backend.clone(), auth.clone());
@@ -695,7 +717,7 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
     // up, runs `sender_is_alive_with_timeout(..., 4s)` which times out, invalidates the D-Bus proxy,
     // and returns `busy (liveness check timed out)`.
     {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let entered = BlockingGate::new();
         let release = BlockingGate::new();
         let backend = Arc::new(Wave4Backend::with_misc_blocker(
@@ -837,7 +859,7 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
     // while SIGSTOP'd -> cached proxy hits `get_connection_unix_user` timeout (2s),
     // hitting `auth.rs` line 309 (`invalidate_dbus_proxy`).
     {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let arm = Arc::new(AtomicBool::new(true));
         let auth = Arc::new(StopDaemonOnAuthAuthorizer {
             daemon_pid: daemon.pid(),
@@ -933,7 +955,7 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
     // Subtest C: Closed-transport `PolkitAuthorizer::check_auth` -> hits non-MethodError
     // error path in `resolve_caller_unix_uid` (`auth.rs:301-302` / `266-268`).
     {
-        let mut daemon = PrivateDbusDaemon::spawn();
+        let mut daemon = PrivateDbusDaemon::spawn().await;
         let conn = zbus::connection::Builder::address(daemon.address.as_str())
             .unwrap()
             .build()
@@ -941,7 +963,7 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
             .unwrap();
         let sender = conn.unique_name().unwrap().as_str().to_string();
 
-        daemon.kill_and_wait();
+        daemon.kill_and_wait_async().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let allowed = PolkitAuthorizer

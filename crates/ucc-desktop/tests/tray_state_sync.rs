@@ -95,7 +95,7 @@ async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
     }
 
     impl DbusDaemonGuard {
-        fn spawn() -> Self {
+        async fn spawn() -> Self {
             let child = std::process::Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
                 .stdout(Stdio::piped())
@@ -106,9 +106,19 @@ async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
                 child,
                 address: String::new(),
             };
-            let mut reader = BufReader::new(daemon.child.stdout.take().unwrap());
-            let mut addr = String::new();
-            reader.read_line(&mut addr).unwrap();
+            let stdout = daemon.child.stdout.take().unwrap();
+            let addr = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    let mut reader = BufReader::new(stdout);
+                    let mut addr = String::new();
+                    reader.read_line(&mut addr).unwrap();
+                    addr
+                }),
+            )
+            .await
+            .expect("timed out reading dbus-daemon address")
+            .expect("dbus-daemon address reader panicked");
             let address = addr.trim().to_string();
             assert!(!address.is_empty(), "empty dbus-daemon address");
             daemon.address = address;
@@ -123,7 +133,7 @@ async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
         }
     }
 
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let call_entered = Arc::new(Notify::new());
 
     struct HungUccd {

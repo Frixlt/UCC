@@ -73,7 +73,7 @@ struct ChildGuard {
 }
 
 impl ChildGuard {
-    fn spawn_ignoring_sigterm(fake_nvidia_device: &Path) -> Self {
+    async fn spawn_ignoring_sigterm(fake_nvidia_device: &Path) -> Self {
         let mut guard = Self {
             child: Command::new("/bin/sh")
                 .args([
@@ -96,11 +96,20 @@ impl ChildGuard {
             .stdout
             .take()
             .expect("child stdout must be piped");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("failed waiting for child READY signal");
+        let line = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("failed waiting for child READY signal");
+                line
+            }),
+        )
+        .await
+        .expect("timed out waiting for child READY signal")
+        .expect("child READY signal reader panicked");
         assert_eq!(line.trim(), "READY", "child did not reach READY state");
         guard
     }
@@ -126,7 +135,7 @@ async fn blocks_termination_when_read_only_preview_enabled() {
     let fake_dev = tmp.path().join("fake_nvidia0");
     fs::write(&fake_dev, b"").expect("create fake nvidia device file");
 
-    let mut guard = ChildGuard::spawn_ignoring_sigterm(&fake_dev);
+    let mut guard = ChildGuard::spawn_ignoring_sigterm(&fake_dev).await;
     let pid = guard.pid();
 
     let paths = SessionPaths {
@@ -179,7 +188,7 @@ async fn escalates_sigterm_to_sigkill_for_child_ignoring_sigterm() {
     let fake_dev = tmp.path().join("fake_nvidia0");
     fs::write(&fake_dev, b"").expect("create fake nvidia device file");
 
-    let mut guard = ChildGuard::spawn_ignoring_sigterm(&fake_dev);
+    let mut guard = ChildGuard::spawn_ignoring_sigterm(&fake_dev).await;
     let pid = guard.pid();
 
     let paths = SessionPaths {

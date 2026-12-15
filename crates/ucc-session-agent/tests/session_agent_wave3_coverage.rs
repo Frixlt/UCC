@@ -55,7 +55,7 @@ struct DbusDaemonGuard {
 }
 
 impl DbusDaemonGuard {
-    fn spawn() -> Self {
+    async fn spawn() -> Self {
         let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -66,9 +66,19 @@ impl DbusDaemonGuard {
             child,
             address: String::new(),
         };
-        let mut reader = BufReader::new(daemon.child.stdout.take().unwrap());
-        let mut addr = String::new();
-        reader.read_line(&mut addr).unwrap();
+        let stdout = daemon.child.stdout.take().unwrap();
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut addr = String::new();
+                reader.read_line(&mut addr).unwrap();
+                addr
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -368,7 +378,7 @@ impl MockUPower {
 
 #[tokio::test]
 async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_timeout() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_sa_wave3_lb");
     let feed_path = tmp.path().join("dbus_monitor.feed");
     let _monitor_guard = create_fake_dbus_monitor(tmp.path(), &feed_path);
@@ -621,7 +631,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
 
 #[tokio::test]
 async fn session_agent_state_tick_errors_health_access_denied_and_requested_hz_changes() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_sa_wave3_state");
 
     // Start with refreshRate=144 (hits initial seed requested_hz change at lines 996-997),
@@ -758,7 +768,7 @@ async fn session_agent_state_tick_errors_health_access_denied_and_requested_hz_c
 
 #[tokio::test]
 async fn session_agent_lid_login1_late_activation_and_upower_error_paths() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_sa_wave3_lid");
 
     // Start both login1 and UPower failing initial lid reads so login1_active=false and lid_seeded=false.
@@ -939,7 +949,7 @@ async fn session_agent_lid_login1_late_activation_and_upower_error_paths() {
 
 #[tokio::test]
 async fn session_agent_refresh_backend_queues_concurrent_checks_with_fake_compositor() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_sa_wave3_refresh");
 
     // Create a slow fake kscreen-doctor so a second schedule_refresh_check arrives while the

@@ -441,15 +441,25 @@ impl OffloadWorkerPool {
                         st.total_workers += 1;
                         drop(st);
                         let pool = Arc::clone(&self.pool);
-                        if std::thread::Builder::new()
+                        if let Err(err) = std::thread::Builder::new()
                             .name("uccd-dbus-io".to_string())
                             .spawn(move || pool.worker_loop())
-                            .is_err()
                         {
                             let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
                             st.total_workers = st.total_workers.saturating_sub(1);
                             if st.total_workers == 0 {
+                                tracing::error!(
+                                    error = %err,
+                                    dropped_jobs = st.queue.len(),
+                                    "Failed to spawn replacement uccd-dbus-io worker; clearing pending queue"
+                                );
                                 st.queue.clear();
+                            } else {
+                                tracing::warn!(
+                                    error = %err,
+                                    remaining_workers = st.total_workers,
+                                    "Failed to spawn replacement uccd-dbus-io worker"
+                                );
                             }
                         }
                     } else {

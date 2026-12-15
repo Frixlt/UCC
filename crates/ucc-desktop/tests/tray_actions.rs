@@ -112,12 +112,19 @@ async fn r09_preview_tray_fallback_must_not_launch_production_gui_and_reaps_chil
             .spawn()
             .expect("spawn private dbus-daemon"),
     );
-    let mut addr = String::new();
-    std::io::BufRead::read_line(
-        &mut std::io::BufReader::new(bus_guard.0.stdout.take().unwrap()),
-        &mut addr,
+    let stdout = bus_guard.0.stdout.take().unwrap();
+    let addr = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let mut addr = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut addr)
+                .expect("read dbus address");
+            addr
+        }),
     )
-    .expect("read dbus address");
+    .await
+    .expect("timed out reading dbus address")
+    .expect("dbus address reader panicked");
     let addr = addr.trim().to_string();
 
     let _read_only_env = EnvVarGuard::remove("UCC_READ_ONLY_PREVIEW");

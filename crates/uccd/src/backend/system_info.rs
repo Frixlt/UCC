@@ -653,6 +653,13 @@ impl LiveUccdBackend {
                                 drop(limited);
                                 let _ = tx.send(buf);
                             })
+                            .map_err(|err| {
+                                tracing::warn!(
+                                    worker = "modinfo-read",
+                                    error = %err,
+                                    "Failed to spawn stdout reader thread"
+                                );
+                            })
                             .ok()
                             .map(|handle| (handle, rx))
                     });

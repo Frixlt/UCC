@@ -1420,7 +1420,7 @@ mod dbus_and_auth_tests {
     }
 
     impl PrivateDbusDaemon {
-        fn spawn() -> Self {
+        async fn spawn() -> Self {
             let child = Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
                 .stdout(Stdio::piped())
@@ -1432,11 +1432,20 @@ mod dbus_and_auth_tests {
                 address: String::new(),
             };
             let stdout = daemon.child.stdout.take().expect("piped stdout");
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            reader
-                .read_line(&mut line)
-                .expect("read dbus-daemon address");
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    let mut reader = BufReader::new(stdout);
+                    let mut line = String::new();
+                    reader
+                        .read_line(&mut line)
+                        .expect("read dbus-daemon address");
+                    line
+                }),
+            )
+            .await
+            .expect("timed out reading dbus-daemon address")
+            .expect("dbus-daemon address reader panicked");
             let address = line.trim().to_string();
             assert!(!address.is_empty());
             daemon.address = address;
@@ -1526,7 +1535,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_invalid_and_unknown_sender_and_cancel_guard_on_drop() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let cancel_calls = Arc::new(AtomicUsize::new(0));
         let check_entered = Arc::new(tokio::sync::Notify::new());
 
@@ -1603,7 +1612,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_polkit_cancel_guard_handles_cancel_method_error_and_primary_timeout() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let cancel_calls = Arc::new(AtomicUsize::new(0));
         let check_entered = Arc::new(tokio::sync::Notify::new());
 
@@ -1666,7 +1675,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_polkit_fallback_timeout_cancels_legacy_check() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let cancel_calls = Arc::new(AtomicUsize::new(0));
         let check_entered = Arc::new(tokio::sync::Notify::new());
 
@@ -2082,7 +2091,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn interface_execute_action_deadline_expiration_and_auth_denial_paths() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let client_conn = Builder::address(daemon.address.as_str())
             .unwrap()
             .build()
@@ -2319,7 +2328,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn interface_lane_busy_queue_full_and_disconnect_revocation() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(InterfaceCoverageBackend::new());
         backend.block_action.store(true, Ordering::SeqCst);
 
@@ -2595,7 +2604,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_polkit_cancel_guard_timeout_invalidates_proxy() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let check_entered = Arc::new(tokio::sync::Notify::new());
         let cancel_entered = Arc::new(tokio::sync::Notify::new());
         let check_calls = Arc::new(AtomicUsize::new(0));
@@ -2703,7 +2712,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn interface_countdown_clock_sweeps_every_deadline_checkpoint() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let lease_req = make_action_request_json(
             CoreCommand::AcquireLease {
                 resource: LeaseResource::TempProfile,
@@ -2808,7 +2817,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn interface_queued_disconnect_and_pre_lease_disconnect_checks() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
 
         // Part 1: Caller disconnects during Control auth before SessionBound liveness check (interface.rs 4171-4174).
         let auth_entered = Arc::new(tokio::sync::Notify::new());

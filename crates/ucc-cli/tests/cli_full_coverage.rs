@@ -662,7 +662,7 @@ fn client_helpers_and_profile_summary_coverage() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let state = Arc::new(MockDbusState::new());
     let svc = unique_service_name("cli_full_inproc");
     let conn = connect_on_bus(&daemon.address, &svc).await;
@@ -852,7 +852,7 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_command_error_paths_and_signal_interrupts() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let state = Arc::new(MockDbusState::new());
     let svc = unique_service_name("cli_full_prof");
     let conn = connect_on_bus(&daemon.address, &svc).await;
@@ -877,7 +877,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
         &["profile", "defaults"][..],
         &["profile", "customs"][..],
     ] {
-        let out = run_cli_on_bus(&daemon.address, &svc, args);
+        let out = run_cli_on_bus(&daemon.address, &svc, args).await;
         assert!(
             !out.status.success(),
             "expected failure for {args:?}, got success"
@@ -887,11 +887,13 @@ async fn profile_command_error_paths_and_signal_interrupts() {
     // Valid defaults, non-array customs -> hits profile.rs line 200
     *state.default_profiles_json.lock().unwrap() = "[]".to_string();
     assert!(!run_cli_on_bus(&daemon.address, &svc, &["profile", "list"])
+        .await
         .status
         .success());
     // Valid defaults & customs, non-array all -> hits profile.rs line 209
     *state.custom_profiles_json.lock().unwrap() = "[]".to_string();
     assert!(!run_cli_on_bus(&daemon.address, &svc, &["profile", "list"])
+        .await
         .status
         .success());
     *state.all_profiles_json.lock().unwrap() = "[]".to_string();
@@ -900,6 +902,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
     state.set_denied(&["GetCustomProfilesJSON"]);
     assert!(
         !run_cli_on_bus(&daemon.address, &svc, &["--json", "profile", "list"])
+            .await
             .status
             .success()
     );
@@ -917,6 +920,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
             "50ms"
         ]
     )
+    .await
     .status
     .success());
 
@@ -934,6 +938,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
             "20ms"
         ]
     )
+    .await
     .status
     .success());
 

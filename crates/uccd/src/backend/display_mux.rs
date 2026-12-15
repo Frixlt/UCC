@@ -1277,6 +1277,13 @@ impl LiveUccdBackend {
                                 drop(limited);
                                 let _ = tx.send(buf);
                             })
+                            .map_err(|err| {
+                                tracing::warn!(
+                                    worker = "prime-select-read",
+                                    error = %err,
+                                    "Failed to spawn stdout reader thread"
+                                );
+                            })
                             .ok()
                             .map(|handle| (handle, rx))
                     });

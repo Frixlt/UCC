@@ -14,7 +14,7 @@
 mod common;
 
 use common::{
-    cli_command_on_bus, connect_on_bus, run_cli_on_bus_timeout, unique_service_name,
+    cli_async_command_on_bus, connect_on_bus, run_cli_on_bus_timeout, unique_service_name,
     PrivateDbusDaemon,
 };
 use serde_json::{json, Value};
@@ -120,7 +120,7 @@ impl UccdBackend for ChargingOrderMockBackend {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn charging_threshold_ordering_fallback_and_rollback_status() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
 
     // 1. prev_start = 60, prev_end = -1 (None), target = (40, 50) -> writes start before end
     assert_eq!(
@@ -145,7 +145,8 @@ async fn charging_threshold_ordering_fallback_and_rollback_status() {
         &svc1,
         "10s",
         &["charging", "set-thresholds", "40", "50"],
-    );
+    )
+    .await;
     assert!(out1.status.success(), "{out1:?}");
     assert_eq!(b1.ops.lock().unwrap().as_slice(), ["start:40", "end:50"]);
 
@@ -168,7 +169,8 @@ async fn charging_threshold_ordering_fallback_and_rollback_status() {
         &svc2,
         "10s",
         &["charging", "set-thresholds", "40", "80"],
-    );
+    )
+    .await;
     assert!(out2.status.success(), "{out2:?}");
     assert_eq!(
         b2.ops.lock().unwrap().as_slice(),
@@ -194,7 +196,8 @@ async fn charging_threshold_ordering_fallback_and_rollback_status() {
         &svc3,
         "10s",
         &["charging", "set-thresholds", "40", "80", "--json"],
-    );
+    )
+    .await;
     assert!(!out3.status.success());
     let json3: Value = serde_json::from_slice(&out3.stdout).expect("JSON error payload");
     let err3 = json3["error"].as_str().unwrap_or("");
@@ -235,7 +238,7 @@ async fn keyboard_color_enforces_max_brightness_bounds() {
     );
     assert!(resolve_keyboard_brightness(&json!({"maxBrightness": 100}), Some(101)).is_err());
 
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
 
     // maxBrightness = 100: omitted brightness defaults to 100; explicit 150 is rejected.
     let kb100 = Arc::new(KeyboardMaxBrightnessBackend {
@@ -253,7 +256,8 @@ async fn keyboard_color_enforces_max_brightness_bounds() {
         &svc100,
         "10s",
         &["keyboard", "color", "10", "20", "30"],
-    );
+    )
+    .await;
     assert!(ok_default.status.success(), "{ok_default:?}");
     let payload: Value =
         serde_json::from_str(&kb100.written.lock().unwrap()[0]).expect("valid payload JSON");
@@ -264,7 +268,8 @@ async fn keyboard_color_enforces_max_brightness_bounds() {
         &svc100,
         "10s",
         &["keyboard", "color", "10", "20", "30", "150"],
-    );
+    )
+    .await;
     assert_eq!(too_high.status.code(), Some(1));
 
     // maxBrightness = 0: rejected as unsupported.
@@ -282,7 +287,8 @@ async fn keyboard_color_enforces_max_brightness_bounds() {
         &svc0,
         "10s",
         &["keyboard", "color", "10", "20", "30"],
-    );
+    )
+    .await;
     assert_eq!(unsupported.status.code(), Some(1));
     assert!(kb0.written.lock().unwrap().is_empty());
 }
@@ -309,7 +315,7 @@ impl UccdBackend for EmptyPowerAndBadCpuBackend {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_cpu_json() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
 
     // 1. AccessDenied (DenyAllAuthorizer) -> exit code 1 with permission/Polkit message
     let denied_svc = unique_service_name("denied");
@@ -326,7 +332,8 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
         &denied_svc,
         "10s",
         &["fnlock", "set", "on"],
-    );
+    )
+    .await;
     assert_eq!(
         denied_out.status.code(),
         Some(1),
@@ -340,7 +347,8 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
 
     // 2. Unreachable service -> exit code 2 with dynamic service name and session bus
     let missing_svc = unique_service_name("offline");
-    let offline_out = run_cli_on_bus_timeout(&daemon.address, &missing_svc, "10s", &["status"]);
+    let offline_out =
+        run_cli_on_bus_timeout(&daemon.address, &missing_svc, "10s", &["status"]).await;
     assert_eq!(offline_out.status.code(), Some(2));
     let offline_stderr = String::from_utf8_lossy(&offline_out.stderr);
     assert!(
@@ -349,9 +357,10 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
     );
 
     // 3. Invalid BusName -> rejected with exit code 2 before NameHasOwner
-    let invalid_name_out = cli_command_on_bus(&daemon.address, "not valid bus name!")
+    let invalid_name_out = cli_async_command_on_bus(&daemon.address, "not valid bus name!")
         .arg("status")
         .output()
+        .await
         .expect("run with invalid bus name");
     assert_eq!(invalid_name_out.status.code(), Some(2));
     assert!(
@@ -369,7 +378,8 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
     .await
     .unwrap();
 
-    let status_out = run_cli_on_bus_timeout(&daemon.address, &ok_svc, "10s", &["status", "--json"]);
+    let status_out =
+        run_cli_on_bus_timeout(&daemon.address, &ok_svc, "10s", &["status", "--json"]).await;
     assert!(status_out.status.success(), "{status_out:?}");
     let status_json: Value = serde_json::from_slice(&status_out.stdout).expect("valid status JSON");
     assert!(
@@ -389,7 +399,7 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
         &["cpu", "epp"][..],
         &["cpu", "status"][..],
     ] {
-        let out = run_cli_on_bus_timeout(&daemon.address, &ok_svc, "10s", args);
+        let out = run_cli_on_bus_timeout(&daemon.address, &ok_svc, "10s", args).await;
         assert_eq!(
             out.status.code(),
             Some(1),
@@ -585,7 +595,7 @@ impl MockFaultyUccd {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
 
     for (tag, mode, expected_code) in [
         ("denied", FaultMode::AccessDenied, 1),
@@ -621,7 +631,7 @@ async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
         ];
 
         for args in cases {
-            let out = run_cli_on_bus_timeout(&daemon.address, &svc, "10s", args);
+            let out = run_cli_on_bus_timeout(&daemon.address, &svc, "10s", args).await;
             assert_eq!(
                 out.status.code(),
                 Some(expected_code),
@@ -656,7 +666,8 @@ async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
             &ch_svc,
             "10s",
             &["charging", "set-thresholds", "30", "70"],
-        );
+        )
+        .await;
         assert_eq!(
             ch_out.status.code(),
             Some(expected_code),
@@ -685,7 +696,7 @@ async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
             )
             .await
             .unwrap();
-        let st_out = run_cli_on_bus_timeout(&daemon.address, &st_svc, "10s", &["status"]);
+        let st_out = run_cli_on_bus_timeout(&daemon.address, &st_svc, "10s", &["status"]).await;
         assert_eq!(
             st_out.status.code(),
             Some(expected_code),
@@ -796,7 +807,7 @@ async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_repor
         }
     }
 
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let addr = daemon.address.clone();
     let end_thr = Arc::new(AtomicI32::new(100));
     let start_writes = Arc::new(AtomicUsize::new(0));

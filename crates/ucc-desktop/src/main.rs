@@ -3059,10 +3059,19 @@ mod tests {
             address: String::new(),
         };
         let stdout = bus.child.stdout.take().expect("stdout");
-        let mut line = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut line)
-            .expect("read dbus address");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut line = String::new();
+                BufReader::new(stdout)
+                    .read_line(&mut line)
+                    .expect("read dbus address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus address")
+        .expect("dbus address reader panicked");
         bus.address = line.trim().to_string();
 
         struct MockModernUccd {
@@ -3337,10 +3346,18 @@ mod tests {
                 .spawn()
                 .expect("spawn dbus-daemon"),
         );
-        let mut line = String::new();
-        BufReader::new(bus_guard.0.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        let stdout = bus_guard.0.stdout.take().unwrap();
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut line = String::new();
+                BufReader::new(stdout).read_line(&mut line).unwrap();
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus address")
+        .expect("dbus address reader panicked");
         let addr = line.trim().to_string();
 
         let locked = Arc::new(AtomicBool::new(false));

@@ -62,7 +62,7 @@ struct DbusDaemonGuard {
 }
 
 impl DbusDaemonGuard {
-    fn spawn() -> Self {
+    async fn spawn() -> Self {
         let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -73,9 +73,19 @@ impl DbusDaemonGuard {
             child,
             address: String::new(),
         };
-        let mut reader = BufReader::new(daemon.child.stdout.take().unwrap());
-        let mut addr = String::new();
-        reader.read_line(&mut addr).unwrap();
+        let stdout = daemon.child.stdout.take().unwrap();
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut addr = String::new();
+                reader.read_line(&mut addr).unwrap();
+                addr
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -324,7 +334,7 @@ impl MockUpower {
 
 #[tokio::test]
 async fn session_agent_refresh_apply_aborts_on_empty_profile_json() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let dir = ExecTempDirGuard::new("ucc_sa_wave4_abort");
     let runtime_dir = dir.path().join("run");
     let drm_dir = dir.path().join("drm");
@@ -457,7 +467,7 @@ async fn session_agent_refresh_apply_aborts_on_empty_profile_json() {
 
 #[tokio::test]
 async fn session_agent_dirty_profile_requested_hz_change_invalidates_pending_refresh() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let dir = ExecTempDirGuard::new("ucc_sa_wave4_dirty_hz");
     let runtime_dir = dir.path().join("run");
     let drm_dir = dir.path().join("drm");
@@ -605,7 +615,7 @@ async fn session_agent_dirty_profile_requested_hz_change_invalidates_pending_ref
 
 #[tokio::test]
 async fn session_agent_login1_late_lid_seed_and_lightbar_false_return() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let dir = ExecTempDirGuard::new("ucc_sa_wave4_lid_lb");
     let runtime_dir = dir.path().join("run");
     let drm_dir = dir.path().join("drm");

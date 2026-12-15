@@ -588,7 +588,7 @@ struct PrivateDbusDaemon {
 }
 
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
+    async fn spawn() -> Self {
         let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(std::process::Stdio::piped())
@@ -600,10 +600,19 @@ impl PrivateDbusDaemon {
             address: String::new(),
         };
         let stdout = daemon.child.stdout.take().expect("piped stdout");
-        let mut reader = std::io::BufReader::new(stdout);
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut reader, &mut line)
-            .expect("failed reading dbus-daemon address");
+        let line = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut line)
+                    .expect("failed reading dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -628,7 +637,7 @@ impl Drop for PrivateDbusDaemon {
 
 #[tokio::test]
 async fn orchestrator_closed_connection_alias_contention_activate_panic_and_predecessor_cancel() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     init_tracing();
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -797,7 +806,7 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
 
 #[tokio::test]
 async fn orchestrator_uwcc_uinput_cancel_and_wmi_more_pending_shutdown() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     init_tracing();
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -884,7 +893,7 @@ async fn orchestrator_uwcc_uinput_cancel_and_wmi_more_pending_shutdown() {
 
 #[tokio::test]
 async fn orchestrator_worker_panic_isolation_power_coalescing_and_disconnect_stop() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     init_tracing();
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -1026,7 +1035,7 @@ async fn wait_for_counter_gt_zero(counter: &AtomicUsize, label: &str) {
 
 #[tokio::test]
 async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     init_tracing();
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -1558,8 +1567,9 @@ exec dbus-run-session -- "$DRIVER_SCRIPT"
 // SECTION 6: `main.rs` session-bus name contention & clean SIGTERM shutdown
 // ===========================================================================
 
-fn uccd_dbus_command_isolated_run(bin: &str, bus_addr: &str) -> Option<Command> {
+async fn uccd_dbus_command_isolated_run(bin: &str, bus_addr: &str) -> Option<Command> {
     use nix::unistd::{access, geteuid, AccessFlags};
+    static UNSHARE_OK: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
     let run_writable =
         access("/run/ucc", AccessFlags::W_OK).is_ok() || access("/run", AccessFlags::W_OK).is_ok();
     if !run_writable {
@@ -1568,10 +1578,15 @@ fn uccd_dbus_command_isolated_run(bin: &str, bus_addr: &str) -> Option<Command> 
     let bus_under_run = bus_addr.contains("=/run/");
     let can_unshare_ro_run = !bus_under_run
         && geteuid().is_root()
-        && Command::new("unshare")
-            .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
-            .status()
-            .is_ok_and(|s| s.success());
+        && *UNSHARE_OK
+            .get_or_init(|| async {
+                tokio::process::Command::new("unshare")
+                    .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success())
+            })
+            .await;
     if can_unshare_ro_run {
         let mut cmd = Command::new("unshare");
         cmd.args([
@@ -1592,9 +1607,9 @@ fn uccd_dbus_command_isolated_run(bin: &str, bus_addr: &str) -> Option<Command> 
 #[tokio::test]
 async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
     let _guard = dbus_name_lock().lock().await;
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let bin = env!("CARGO_BIN_EXE_uccd");
-    let Some(mut cmd1) = uccd_dbus_command_isolated_run(bin, &daemon.address) else {
+    let Some(mut cmd1) = uccd_dbus_command_isolated_run(bin, &daemon.address).await else {
         assert!(
             !common::require_run_isolation(),
             "/run is writable and unshare -r -m isolation is unavailable under CI/GITHUB_ACTIONS or UCC_REQUIRE_NON_ROOT_TESTS"
@@ -1605,6 +1620,7 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
         return;
     };
     let mut cmd2 = uccd_dbus_command_isolated_run(bin, &daemon.address)
+        .await
         .expect("isolated /run command for second uccd instance");
     let tmp1 = tempfile::tempdir().unwrap();
     let tmp2 = tempfile::tempdir().unwrap();

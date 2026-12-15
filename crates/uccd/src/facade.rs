@@ -311,7 +311,11 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             Ok(Err(err)) => Err(err.to_string()),
             Err(payload) => {
                 let msg = Self::panic_payload_message(payload.as_ref());
-                tracing::error!(panic = %msg, "platform P0 set_fans_auto callback panicked");
+                tracing::error!(
+                    operation = "set_fans_auto",
+                    panic = %msg,
+                    "platform P0 callback panicked"
+                );
                 self.panicked.store(true, Ordering::Release);
                 Err("platform P0 callback panicked".to_string())
             }

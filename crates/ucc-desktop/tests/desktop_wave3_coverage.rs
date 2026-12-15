@@ -53,7 +53,7 @@ struct DbusDaemonGuard {
 }
 
 impl DbusDaemonGuard {
-    fn spawn() -> Self {
+    async fn spawn() -> Self {
         let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -64,9 +64,19 @@ impl DbusDaemonGuard {
             child,
             address: String::new(),
         };
-        let mut reader = BufReader::new(daemon.child.stdout.take().unwrap());
-        let mut addr = String::new();
-        reader.read_line(&mut addr).unwrap();
+        let stdout = daemon.child.stdout.take().unwrap();
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut addr = String::new();
+                reader.read_line(&mut addr).unwrap();
+                addr
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -358,7 +368,7 @@ fn tray_startup_times_out_connecting_to_stalled_session_bus() {
 
 #[tokio::test]
 async fn tray_exits_cleanly_when_singleton_name_already_owned() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let conn = zbus::connection::Builder::address(dbus.address.as_str())
         .unwrap()
         .build()
@@ -392,7 +402,7 @@ async fn tray_exits_cleanly_when_singleton_name_already_owned() {
 
 #[tokio::test]
 async fn tray_connects_on_late_uccd_owner_appearance_and_handles_fan_wc_disconnect_errors() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let client_conn = zbus::connection::Builder::address(dbus.address.as_str())
         .unwrap()
         .build()
@@ -548,7 +558,7 @@ async fn tray_connects_on_late_uccd_owner_appearance_and_handles_fan_wc_disconne
 
 #[tokio::test]
 async fn tray_select_profile_resyncs_when_removed_mid_flight_and_open_gui_error_handled() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let state = Arc::new(StdMutex::new(MockUccdState {
         profiles_json: r#"[{"id":"office","name":"Office"},{"id":"gaming","name":"Gaming"}]"#
             .to_string(),

@@ -58,7 +58,7 @@ struct PrivateDbusDaemon {
 
 #[cfg(unix)]
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
+    async fn spawn() -> Self {
         let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -70,11 +70,20 @@ impl PrivateDbusDaemon {
             address: String::new(),
         };
         let stdout = daemon.child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("read dbus-daemon address");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("read dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -650,7 +659,7 @@ mod unix_dbus_tests {
 
     #[tokio::test]
     async fn dbus_offload_lane_zero_timeout_post_acquire_deadline_and_alive_liveness() {
-        let bus = PrivateDbusDaemon::spawn();
+        let bus = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(GatedDisplayBackend::new());
         let clock = Arc::new(ScriptedClock::new(vec![Duration::ZERO]));
         let auth = Arc::new(CountingAuthorizer::new());
@@ -987,7 +996,7 @@ mod unix_dbus_tests {
 
     #[tokio::test]
     async fn dbus_session_bound_liveness_disconnected_and_timeout_paths() {
-        let bus = PrivateDbusDaemon::spawn();
+        let bus = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(MinimalRecorderBackend::new());
         let auth = Arc::new(GatedAuthorizer::new());
         let clock = Arc::new(ScriptedClock::new(vec![Duration::ZERO]));
@@ -1197,7 +1206,7 @@ mod unix_dbus_tests {
 
     #[tokio::test]
     async fn auth_resolve_caller_unix_uid_lookup_timeout() {
-        let bus = PrivateDbusDaemon::spawn();
+        let bus = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(MinimalRecorderBackend::new());
         let auth = Arc::new(GatedAuthorizer::new());
         let req_1s = make_action_json(
@@ -1397,7 +1406,7 @@ mod unix_dbus_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_polkit_cancel_on_drop_and_primary_fallback_paths() {
-        let bus = PrivateDbusDaemon::spawn();
+        let bus = PrivateDbusDaemon::spawn().await;
         let state = Arc::new(MockPolkitState {
             mode: Mutex::new(PolkitMode::SleepAndCancelOk),
             check_entered: Arc::new(Notify::new()),
@@ -1490,7 +1499,7 @@ mod unix_dbus_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_polkit_primary_and_fallback_cancel_error_and_timeout() {
-        let bus = PrivateDbusDaemon::spawn();
+        let bus = PrivateDbusDaemon::spawn().await;
         let state = Arc::new(MockPolkitState {
             mode: Mutex::new(PolkitMode::PrimaryTimeoutAndCancelTimeout),
             check_entered: Arc::new(Notify::new()),

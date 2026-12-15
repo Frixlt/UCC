@@ -19,7 +19,7 @@ pub struct PrivateDbusDaemon {
 
 #[cfg(unix)]
 impl PrivateDbusDaemon {
-    pub fn spawn() -> Self {
+    pub async fn spawn() -> Self {
         let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -31,11 +31,20 @@ impl PrivateDbusDaemon {
             address: String::new(),
         };
         let stdout = daemon.child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("failed reading dbus-daemon address");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("failed reading dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -127,27 +136,37 @@ pub fn cli_command_on_bus(address: &str, bus_name: &str) -> Command {
 }
 
 #[allow(dead_code)]
-pub fn run_cli_on_bus(address: &str, bus_name: &str, args: &[&str]) -> Output {
-    cli_command_on_bus(address, bus_name)
+pub fn cli_async_command_on_bus(address: &str, bus_name: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-cli"));
+    cmd.env("DBUS_SESSION_BUS_ADDRESS", address)
+        .env("UCCD_DBUS_SERVICE", bus_name);
+    cmd
+}
+
+#[allow(dead_code)]
+pub async fn run_cli_on_bus(address: &str, bus_name: &str, args: &[&str]) -> Output {
+    cli_async_command_on_bus(address, bus_name)
         .args(args)
         .output()
+        .await
         .expect("failed to spawn ucc-cli binary")
 }
 
 #[cfg(unix)]
 #[allow(dead_code)]
-pub fn run_cli_on_bus_timeout(
+pub async fn run_cli_on_bus_timeout(
     address: &str,
     bus_name: &str,
     timeout_secs: &str,
     args: &[&str],
 ) -> Output {
-    Command::new("timeout")
+    tokio::process::Command::new("timeout")
         .arg(timeout_secs)
         .arg(env!("CARGO_BIN_EXE_ucc-cli"))
         .args(args)
         .env("DBUS_SESSION_BUS_ADDRESS", address)
         .env("UCCD_DBUS_SERVICE", bus_name)
         .output()
+        .await
         .expect("failed to spawn ucc-cli binary under timeout")
 }

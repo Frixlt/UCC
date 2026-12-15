@@ -443,11 +443,12 @@ async fn m8_life_failed_second_tdp_pass_after_odm_does_not_confirm_profile() {
 async fn m8_life_extreme_nvidia_offset_returns_false_without_panicking_and_keeps_dbus_responsive() {
     let root = tempfile::tempdir().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stand-fixtures/nvml.c");
-    let compiled = std::process::Command::new("cc")
+    let compiled = tokio::process::Command::new("cc")
         .args(["-shared", "-fPIC", "-o"])
         .arg(root.path().join("fixture_nvml.so"))
         .arg(source)
         .output()
+        .await
         .unwrap();
     assert!(
         compiled.status.success(),

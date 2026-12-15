@@ -396,11 +396,12 @@ async fn m8_handoff_nvidia_hardware_default_and_offset_survive_daemon_restart() 
     );
     assert!(source.contains("fprintf(f") && source.contains("fscanf(f"));
     std::fs::write(&c_source, format!("#include <stdio.h>\n{source}")).unwrap();
-    let result = std::process::Command::new("cc")
+    let result = tokio::process::Command::new("cc")
         .args(["-shared", "-fPIC", "-o"])
         .arg(root.path().join("fixture_nvml.so"))
         .arg(c_source)
         .output()
+        .await
         .unwrap();
     assert!(
         result.status.success(),

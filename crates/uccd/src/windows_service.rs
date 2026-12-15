@@ -358,6 +358,13 @@ impl PowerEventDispatcher {
                     }
                 }
             })
+            .map_err(|err| {
+                tracing::error!(
+                    worker = "uccd-win-power",
+                    error = %err,
+                    "Failed to spawn Windows SCM power event worker"
+                );
+            })
             .ok();
         Self {
             backend,
@@ -962,6 +969,13 @@ fn spawn_periodic_worker(backend: Arc<LiveUccdBackend>) -> PeriodicWorkerStopGua
                     );
                 }
             }
+        })
+        .map_err(|err| {
+            tracing::error!(
+                worker = "uccd-win-periodic",
+                error = %err,
+                "Failed to spawn Windows periodic worker"
+            );
         })
         .ok();
     PeriodicWorkerStopGuard {

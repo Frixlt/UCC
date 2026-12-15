@@ -598,7 +598,7 @@ impl UccdBackend for TempProfileMockBackend {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_map() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(TempProfileMockBackend::new("office"));
     let bus_name = unique_service_name("r10_1_temp_profile");
     let _conn = connect_on_bus(&daemon.address, &bus_name).await;
@@ -612,7 +612,8 @@ async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_m
         &bus_name,
         "10s",
         &["--json", "profile", "set", "performance", "--for", "100ms"],
-    );
+    )
+    .await;
     assert!(
         out.status.success(),
         "profile set --for must succeed: stderr={}",
@@ -641,7 +642,8 @@ async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_m
         &bus_name,
         "10s",
         &["--json", "profile", "set", "performance", "--for", "100ms"],
-    );
+    )
+    .await;
     assert!(
         out_unapplied.status.success(),
         "profile set --for must succeed when initial profile is 'unapplied': stderr={}",
@@ -673,7 +675,8 @@ async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_m
                 "-c",
                 "exit 0",
             ],
-        );
+        )
+        .await;
         assert_eq!(run_ok.status.code(), Some(0));
         assert!(
             backend.active_profile_calls.lock().unwrap().is_empty(),
@@ -698,7 +701,8 @@ async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_m
                 "-c",
                 "exit 42",
             ],
-        );
+        )
+        .await;
         assert_eq!(run_42.status.code(), Some(42));
         assert!(backend.active_profile_calls.lock().unwrap().is_empty());
         assert_eq!(
@@ -797,7 +801,7 @@ impl UccdBackend for M16LeaseMockBackend {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r6_2_profile_set_for_and_run_use_m16_session_bound_lease() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(M16LeaseMockBackend::new());
     let bus_name = unique_service_name("r6_2_m16_lease");
     let _conn = connect_on_bus(&daemon.address, &bus_name).await;
@@ -811,7 +815,8 @@ async fn r6_2_profile_set_for_and_run_use_m16_session_bound_lease() {
         &bus_name,
         "10s",
         &["--json", "profile", "set", "performance", "--for", "100ms"],
-    );
+    )
+    .await;
     assert!(
         out.status.success(),
         "profile set --for via M16 must succeed: stderr={}",
@@ -852,7 +857,8 @@ async fn r6_2_profile_set_for_and_run_use_m16_session_bound_lease() {
         &bus_name,
         "10s",
         &["--json", "profile", "set", "performance", "--for", "50ms"],
-    );
+    )
+    .await;
     assert!(
         out_expired.status.success(),
         "already-expired TTL lease must be tolerated: stderr={}",
@@ -879,7 +885,8 @@ async fn r6_2_profile_set_for_and_run_use_m16_session_bound_lease() {
                 "-c",
                 "exit 0",
             ],
-        );
+        )
+        .await;
         assert_eq!(run_ok.status.code(), Some(0));
         assert!(backend.legacy_temp_calls.lock().unwrap().is_empty());
         let actions = backend.actions.lock().unwrap();

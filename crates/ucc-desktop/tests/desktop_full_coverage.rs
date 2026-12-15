@@ -79,7 +79,7 @@ struct DbusDaemonGuard {
 }
 
 impl DbusDaemonGuard {
-    fn spawn() -> Self {
+    async fn spawn() -> Self {
         let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -90,9 +90,19 @@ impl DbusDaemonGuard {
             child,
             address: String::new(),
         };
-        let mut reader = BufReader::new(daemon.child.stdout.take().unwrap());
-        let mut addr = String::new();
-        reader.read_line(&mut addr).unwrap();
+        let stdout = daemon.child.stdout.take().unwrap();
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut addr = String::new();
+                reader.read_line(&mut addr).unwrap();
+                addr
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -330,7 +340,7 @@ async fn click_menu_item(conn: &zbus::Connection, sni_name: &str, id: i32) {
 async fn launcher_tokio_paths_launch_normal_and_preview_gui_binaries() {
     let _env_lock = ENV_LOCK.lock().await;
     let tmp = TempDirGuard::new("ucc_launcher_cov");
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
 
     let normal_marker = tmp.path().join("normal_gui.out");
     let normal_bin = tmp.path().join("fake-ucc-gui");
@@ -458,7 +468,7 @@ async fn tray_handles_sigint_and_sighup_cleanly() {
         nix::sys::signal::Signal::SIGINT,
         nix::sys::signal::Signal::SIGHUP,
     ] {
-        let dbus = DbusDaemonGuard::spawn();
+        let dbus = DbusDaemonGuard::spawn().await;
         let state = Arc::new(StdMutex::new(MockUccdState {
             active_id: "office".to_string(),
             ..Default::default()
@@ -519,7 +529,7 @@ async fn tray_handles_sigint_and_sighup_cleanly() {
 #[tokio::test]
 async fn tray_end_to_end_menu_actions_and_open_gui_lifecycle() {
     let _env_lock = ENV_LOCK.lock().await;
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_tray_e2e");
     let fake_gui = tmp.path().join("fake-gui");
     let gui_marker = tmp.path().join("gui_invoked");
@@ -736,7 +746,7 @@ async fn tray_end_to_end_menu_actions_and_open_gui_lifecycle() {
 #[tokio::test]
 async fn tray_reconnects_on_late_uccd_appearance_and_handles_disconnect_error() {
     let _env_lock = ENV_LOCK.lock().await;
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let svc = "org.test.uccd.tray.late";
 
     let client = zbus::connection::Builder::address(dbus.address.as_str())

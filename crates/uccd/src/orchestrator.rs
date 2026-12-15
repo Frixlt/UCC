@@ -1131,12 +1131,22 @@ impl DaemonRuntime {
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             warn!("D-Bus signal dispatcher lagged behind by {n} events; resyncing authoritative state");
                             let b = Arc::clone(&b_sig);
-                            if let Ok(events) =
-                                tokio::task::spawn_blocking(move || b.collect_resync_signal_events())
-                                    .await
+                            match tokio::task::spawn_blocking(move || {
+                                b.collect_resync_signal_events()
+                            })
+                            .await
                             {
-                                for ev in events {
-                                    dispatch_signal_event(&sig_conn, &ev).await;
+                                Ok(events) => {
+                                    for ev in events {
+                                        dispatch_signal_event(&sig_conn, &ev).await;
+                                    }
+                                }
+                                Err(err) => {
+                                    error!(
+                                        error = %err,
+                                        is_panic = err.is_panic(),
+                                        "D-Bus signal resync blocking task failed"
+                                    );
                                 }
                             }
                         }
@@ -2108,7 +2118,11 @@ impl DaemonRuntime {
                 .min(deadline);
         let _ = tokio::time::timeout_at(graceful_deadline, async {
             for handle in &mut handles {
-                let _ = handle.await;
+                if let Err(err) = handle.await {
+                    if err.is_panic() {
+                        error!(error = %err, "Background async worker panicked before shutdown");
+                    }
+                }
             }
         })
         .await;

@@ -49,7 +49,7 @@ struct PrivateDbusDaemon {
 
 #[cfg(unix)]
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
+    async fn spawn() -> Self {
         let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -61,11 +61,20 @@ impl PrivateDbusDaemon {
             address: String::new(),
         };
         let stdout = daemon.child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("failed reading dbus-daemon address");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("failed reading dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         daemon.address = address;
@@ -218,7 +227,7 @@ impl MockLogindManager {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n01_lid_close_on_battery_invokes_logind_suspend() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let lid_closed = Arc::new(AtomicBool::new(false));
     let inhibit_calls = Arc::new(AtomicUsize::new(0));
     let suspend_calls = Arc::new(AtomicUsize::new(0));
@@ -666,7 +675,7 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
     use std::time::Instant;
     use ucc_dbus::{UccdProxy, DBUS_PATH};
 
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let tmp = tempfile::tempdir().unwrap();
 
     // Place a slow fake `prime-select` helper under `<sys_root>/usr/bin/prime-select`.

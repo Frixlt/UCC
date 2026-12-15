@@ -25,7 +25,8 @@ mod common;
 use clap::Parser;
 #[cfg(unix)]
 use common::{
-    cli_command_on_bus, run_cli_on_bus, unique_service_name, ChildGuard, PrivateDbusDaemon,
+    cli_async_command_on_bus, cli_command_on_bus, run_cli_on_bus, unique_service_name, ChildGuard,
+    PrivateDbusDaemon,
 };
 use serde_json::json;
 #[cfg(unix)]
@@ -200,7 +201,7 @@ async fn spawn_mock_bus() -> (
     zbus::Connection,
     Arc<Wave4MockState>,
 ) {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let svc = unique_service_name("wave4");
     let state = Arc::new(Wave4MockState::new());
     let conn = zbus::connection::Builder::address(daemon.address.as_str())
@@ -284,7 +285,7 @@ async fn lib_read_only_mode_gates_mutating_run_and_import_and_allows_non_mutatin
     .expect("export valid bundle");
 
     // 1. `UCC_READ_ONLY=1` blocks `run --profile ...` (`lib.rs:88` -> true)
-    let out = cli_command_on_bus(&daemon.address, &svc)
+    let out = cli_async_command_on_bus(&daemon.address, &svc)
         .env("UCC_READ_ONLY_PREVIEW", "1")
         .args([
             "run",
@@ -294,19 +295,21 @@ async fn lib_read_only_mode_gates_mutating_run_and_import_and_allows_non_mutatin
             "/bin/true",
         ])
         .output()
+        .await
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
     // 2. `UCC_READ_ONLY=1` allows `run -- /bin/true` without `--profile` (`lib.rs:88` -> false)
-    let out = cli_command_on_bus(&daemon.address, &svc)
+    let out = cli_async_command_on_bus(&daemon.address, &svc)
         .env("UCC_READ_ONLY_PREVIEW", "1")
         .args(["run", "--", "/bin/true"])
         .output()
+        .await
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
 
     // 3. `UCC_READ_ONLY=1` blocks `import` without `--dry-run` (`lib.rs:89` -> true)
-    let out = cli_command_on_bus(&daemon.address, &svc)
+    let out = cli_async_command_on_bus(&daemon.address, &svc)
         .env("UCC_READ_ONLY_PREVIEW", "1")
         .args([
             "import",
@@ -315,11 +318,12 @@ async fn lib_read_only_mode_gates_mutating_run_and_import_and_allows_non_mutatin
             out_cfg.to_str().unwrap(),
         ])
         .output()
+        .await
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
     // 4. `UCC_READ_ONLY=1` allows `import --dry-run` (`lib.rs:89` -> false)
-    let out = cli_command_on_bus(&daemon.address, &svc)
+    let out = cli_async_command_on_bus(&daemon.address, &svc)
         .env("UCC_READ_ONLY_PREVIEW", "1")
         .args([
             "import",
@@ -329,6 +333,7 @@ async fn lib_read_only_mode_gates_mutating_run_and_import_and_allows_non_mutatin
             "--dry-run",
         ])
         .output()
+        .await
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
 }
@@ -347,7 +352,8 @@ async fn charging_invalid_thresholds_keyboard_profiles_and_profile_power_limits_
         &daemon.address,
         &svc,
         &["charging", "set-thresholds", "85", "50"],
-    );
+    )
+    .await;
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -356,7 +362,7 @@ async fn charging_invalid_thresholds_keyboard_profiles_and_profile_power_limits_
     );
 
     // 2. `keyboard profiles` in text mode with non-empty profiles (`keyboard.rs:296-304`)
-    let out = run_cli_on_bus(&daemon.address, &svc, &["keyboard", "profiles"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["keyboard", "profiles"]).await;
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -368,7 +374,7 @@ async fn charging_invalid_thresholds_keyboard_profiles_and_profile_power_limits_
     assert!(stdout.contains("kb_work"), "stdout: {stdout}");
 
     // 3. `profile get` in text mode with `odmPowerLimits.tdpValues` (`profile.rs:525-526`)
-    let out = run_cli_on_bus(&daemon.address, &svc, &["profile", "get"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["profile", "get"]).await;
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -386,7 +392,7 @@ async fn charging_invalid_thresholds_keyboard_profiles_and_profile_power_limits_
         })
         .to_string(),
     );
-    let out = run_cli_on_bus(&daemon.address, &svc, &["profile", "get"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["profile", "get"]).await;
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("Power limits (PL1/2/4):"));

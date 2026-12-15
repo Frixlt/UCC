@@ -138,7 +138,7 @@ async fn m8_prod_daemon_starts_under_the_packaged_system_bus_policy() {
     use std::process::{Command, Stdio};
 
     let root = tempfile::tempdir().unwrap();
-    let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+    let uid = nix::unistd::geteuid().as_raw().to_string();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../uccd/com.uniwill.uccd.conf");
     let service_policy = root.path().join("service.conf");
     std::fs::write(
@@ -178,10 +178,20 @@ async fn m8_prod_daemon_starts_under_the_packaged_system_bus_policy() {
             .spawn()
             .unwrap(),
     );
-    let mut address = String::new();
-    std::io::BufReader::new(daemon.0.stdout.take().unwrap())
-        .read_line(&mut address)
-        .unwrap();
+    let stdout = daemon.0.stdout.take().unwrap();
+    let address = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let mut address = String::new();
+            std::io::BufReader::new(stdout)
+                .read_line(&mut address)
+                .unwrap();
+            address
+        }),
+    )
+    .await
+    .expect("timed out reading private policy bus address")
+    .expect("private policy bus address reader panicked");
     assert!(!address.is_empty(), "private policy bus failed to start");
 
     let connection = zbus::connection::Builder::address(address.trim())
@@ -636,11 +646,12 @@ async fn m8_prod_repeating_the_same_nvidia_offset_does_not_compound_it() {
     );
     assert!(source.contains("fprintf(f") && source.contains("fscanf(f"));
     std::fs::write(&c_source, format!("#include <stdio.h>\n{source}")).unwrap();
-    let result = std::process::Command::new("cc")
+    let result = tokio::process::Command::new("cc")
         .args(["-shared", "-fPIC", "-o"])
         .arg(root.path().join("fixture_nvml.so"))
         .arg(c_source)
         .output()
+        .await
         .unwrap();
     assert!(
         result.status.success(),

@@ -121,13 +121,13 @@ fn cpp(address: &str, args: &[&str]) -> Option<Output> {
     )
 }
 
-fn rust(daemon: &PrivateDbusDaemon, args: &[&str]) -> Output {
-    run_cli_on_bus_timeout(&daemon.address, DBUS_SERVICE, "8s", args)
+async fn rust(daemon: &PrivateDbusDaemon, args: &[&str]) -> Output {
+    run_cli_on_bus_timeout(&daemon.address, DBUS_SERVICE, "8s", args).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fan_set_uses_baseline_apply_protocol() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(Backend::default());
     let _conn = serve(&daemon, backend.clone(), Arc::new(AllowAllAuthorizer)).await;
     if let Some(cpp_output) = cpp(&daemon.address, &["fan", "set", "fixture"]) {
@@ -135,7 +135,7 @@ async fn fan_set_uses_baseline_apply_protocol() {
         assert_eq!(backend.actions.lock().unwrap().as_slice(), ["apply:true"]);
         backend.actions.lock().unwrap().clear();
     }
-    let output = rust(&daemon, &["fan", "set", "fixture"]);
+    let output = rust(&daemon, &["fan", "set", "fixture"]).await;
     let journal = backend.actions.lock().unwrap();
     assert!(
         output.status.success() && journal.as_slice() == ["apply:true"],
@@ -145,14 +145,14 @@ async fn fan_set_uses_baseline_apply_protocol() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_decodes_baseline_nested_fan_sample() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let _conn = serve(
         &daemon,
         Arc::new(Backend::default()),
         Arc::new(AllowAllAuthorizer),
     )
     .await;
-    let rust_output = rust(&daemon, &["status", "--json"]);
+    let rust_output = rust(&daemon, &["status", "--json"]).await;
     let rust_json: Value =
         serde_json::from_slice(&rust_output.stdout).unwrap_or_else(|_| panic!("{rust_output:?}"));
     assert_eq!(rust_json["cpu"]["fanPercent"], json!(65));
@@ -174,7 +174,7 @@ async fn status_decodes_baseline_nested_fan_sample() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_cpu_mutations_do_not_report_success() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(Backend::default());
     let _conn = serve(&daemon, backend.clone(), Arc::new(AllowAllAuthorizer)).await;
     let mut false_success = Vec::new();
@@ -183,7 +183,7 @@ async fn unsupported_cpu_mutations_do_not_report_success() {
         ["cpu", "frequency", "800", "2500"].as_slice(),
     ] {
         backend.actions.lock().unwrap().clear();
-        let output = rust(&daemon, args);
+        let output = rust(&daemon, args).await;
         if output.status.success() && backend.actions.lock().unwrap().is_empty() {
             false_success.push((
                 args.to_vec(),
@@ -196,7 +196,7 @@ async fn unsupported_cpu_mutations_do_not_report_success() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn denied_fnlock_has_error_reply_and_cli_failure() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let _conn = serve(
         &daemon,
         Arc::new(Backend::default()),
@@ -210,7 +210,7 @@ async fn denied_fnlock_has_error_reply_and_cli_failure() {
         .unwrap();
     let proxy = ucc_dbus::UccdProxy::new(&client).await.unwrap();
     let response = proxy.set_fn_lock_status(true).await;
-    let output = rust(&daemon, &["fnlock", "set", "on"]);
+    let output = rust(&daemon, &["fnlock", "set", "on"]).await;
     assert!(
         response.is_err() && !output.status.success(),
         "D-Bus={response:?}, CLI={output:?}"
@@ -225,14 +225,14 @@ impl Unrelated {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_bus_name_without_api_is_not_connected_status() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let _conn = connect_on_bus(&daemon.address, DBUS_SERVICE).await;
     _conn
         .object_server()
         .at(ucc_dbus::DBUS_PATH, Unrelated)
         .await
         .unwrap();
-    let output = rust(&daemon, &["status", "--json"]);
+    let output = rust(&daemon, &["status", "--json"]).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.code().is_some(),
