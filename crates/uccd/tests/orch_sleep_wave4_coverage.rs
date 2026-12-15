@@ -14,10 +14,8 @@
 mod common;
 
 use std::collections::VecDeque;
-#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -455,7 +453,6 @@ struct TestHarness {
     platform: Arc<Wave4Platform>,
     sysfs: Arc<Wave4Sysfs>,
     clock: Arc<Wave4Clock>,
-    #[cfg(unix)]
     lighting: Arc<Wave4Lighting>,
 }
 
@@ -540,7 +537,6 @@ fn build_harness(
         platform,
         sysfs,
         clock,
-        #[cfg(unix)]
         lighting,
     }
 }
@@ -566,7 +562,6 @@ async fn wait_for_bus_name_owned(conn: &zbus::Connection, name: &str, timeout: D
     false
 }
 
-#[cfg(unix)]
 fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Option<i32> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -584,13 +579,11 @@ fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -
 // SECTION 1: `orchestrator.rs` startup/cleanup/alias/cancel edge paths
 // ===========================================================================
 
-#[cfg(unix)]
 struct PrivateDbusDaemon {
     child: std::process::Child,
     address: String,
 }
 
-#[cfg(unix)]
 impl PrivateDbusDaemon {
     fn spawn() -> Self {
         let child = std::process::Command::new("dbus-daemon")
@@ -623,7 +616,6 @@ impl PrivateDbusDaemon {
     }
 }
 
-#[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -631,7 +623,6 @@ impl Drop for PrivateDbusDaemon {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_closed_connection_alias_contention_activate_panic_and_predecessor_cancel() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -801,7 +792,6 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
 // SECTION 2: `orchestrator.rs` UWCC uinput cancel & WMI `more_pending` shutdown
 // ===========================================================================
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_uwcc_uinput_cancel_and_wmi_more_pending_shutdown() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -889,7 +879,6 @@ async fn orchestrator_uwcc_uinput_cancel_and_wmi_more_pending_shutdown() {
 // SECTION 3: `orchestrator.rs` worker panic isolation, power coalescing & stop
 // ===========================================================================
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_worker_panic_isolation_power_coalescing_and_disconnect_stop() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -988,14 +977,12 @@ async fn orchestrator_worker_panic_isolation_power_coalescing_and_disconnect_sto
 // SECTION 4: `orchestrator.rs` login1 PrepareForSleep timeout & lid-seed cancel
 // ===========================================================================
 
-#[cfg(unix)]
 struct Wave4MockLogin1 {
     lid_closed: AtomicBool,
     inhibit_calls: Arc<AtomicUsize>,
     inhibit_rx: Arc<Mutex<Option<std::fs::File>>>,
 }
 
-#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Wave4MockLogin1 {
     #[zbus(signal)]
@@ -1023,7 +1010,6 @@ impl Wave4MockLogin1 {
     }
 }
 
-#[cfg(unix)]
 async fn wait_for_counter_gt_zero(counter: &AtomicUsize, label: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while counter.load(Ordering::SeqCst) == 0 {
@@ -1035,8 +1021,6 @@ async fn wait_for_counter_gt_zero(counter: &AtomicUsize, label: &str) {
     }
 }
 
-#[cfg(unix)]
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -1392,7 +1376,6 @@ esac
 "#,
     )
     .unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1517,7 +1500,6 @@ FAKE_SYSTEMCTL_MODE=inactive "$UCC_SLEEP_BIN" resume
 "#,
     )
     .unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1573,7 +1555,6 @@ exec dbus-run-session -- "$DRIVER_SCRIPT"
 // SECTION 6: `main.rs` session-bus name contention & clean SIGTERM shutdown
 // ===========================================================================
 
-#[cfg(unix)]
 fn uccd_dbus_command_isolated_run(bin: &str, bus_addr: &str) -> Option<Command> {
     use nix::unistd::{access, geteuid, AccessFlags};
     let run_writable =
@@ -1605,7 +1586,6 @@ fn uccd_dbus_command_isolated_run(bin: &str, bus_addr: &str) -> Option<Command> 
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
     let _guard = dbus_name_lock().lock().await;

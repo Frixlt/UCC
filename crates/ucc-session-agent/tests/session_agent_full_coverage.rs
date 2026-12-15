@@ -591,6 +591,8 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
 
     // 2. Cached path: UnknownMethod -> falls back to TriggerLightbarAnimation(false)
     uccd_state.lock().unwrap().lightbar_mode = LightbarRpcMode::UnknownMethod;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 2);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while uccd_state.lock().unwrap().lightbar_anim_calls.is_empty()
@@ -602,6 +604,8 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
 
     // 3. Cached path: Failed RPC -> logs warning without panicking
     uccd_state.lock().unwrap().lightbar_mode = LightbarRpcMode::Failed;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 3);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while uccd_state.lock().unwrap().lightbar_notify_calls.len() < 3
@@ -619,6 +623,8 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     notif_state.lock().unwrap().inhibited = true;
     let prev_inhibited_calls = notif_state.lock().unwrap().inhibited_calls;
     wait_for_log(&mut stderr_rx, "Applied LightbarSettingsChanged").await;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 4);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while notif_state.lock().unwrap().inhibited_calls <= prev_inhibited_calls
@@ -639,6 +645,8 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
         .unwrap();
     notif_state.lock().unwrap().inhibited = false;
     wait_for_log(&mut stderr_rx, "Applied LightbarSettingsChanged").await;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 5);
     wait_for_log(
         &mut stderr_rx,
@@ -659,6 +667,8 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     // 6a. Uncached path with UnknownMethod -> fallback to TriggerLightbarAnimation(false)
     uccd_state.lock().unwrap().lightbar_json = enabled_lb;
     uccd_state.lock().unwrap().lightbar_mode = LightbarRpcMode::UnknownMethod;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 6);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while uccd_state.lock().unwrap().lightbar_anim_calls.len() < 2
@@ -674,6 +684,8 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
 
     // 6b. Uncached path with Failed RPC
     uccd_state.lock().unwrap().lightbar_mode = LightbarRpcMode::Failed;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 7);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while uccd_state.lock().unwrap().lightbar_notify_calls.len() < 5

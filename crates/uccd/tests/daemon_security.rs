@@ -928,7 +928,7 @@ fn sleep_state_store_rejects_symlink_and_oversized_file() {
     std::fs::create_dir(&state_dir).unwrap();
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let uid = unsafe { nix::libc::geteuid() };
+    let uid = nix::unistd::geteuid().as_raw();
 
     // 1. Symlink at snapshot path must be rejected by both load() and save().
     let target_path = state_dir.join("real-target.json");

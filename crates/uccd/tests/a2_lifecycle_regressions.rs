@@ -4394,7 +4394,13 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
         let sysfs = Arc::new(MockSysfs::new());
         let usb_wakeup = tmp
             .path()
-            .join("sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/power/wakeup");
+            .join("sys")
+            .join("devices")
+            .join("pci0000_00")
+            .join("usb1")
+            .join("1-1")
+            .join("power")
+            .join("wakeup");
         sysfs.set_file(&usb_wakeup, "enabled");
         let (b, _platform) =
             build_test_backend_with(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs));

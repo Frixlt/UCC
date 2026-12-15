@@ -1838,7 +1838,6 @@ fn display_mux_uniwill_oem_efi_var_written_unchanged_and_error_fallback() {
     assert!(platform.take_mux_boot_writes().is_empty());
 
     // 3. Read-only EFI var causes write Err -> logs warning and falls back to platform backend.
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&efivar_path, std::fs::Permissions::from_mode(0o444)).unwrap();

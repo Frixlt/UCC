@@ -13,13 +13,10 @@
 
 mod common;
 
-#[cfg(unix)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::Command;
-#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -36,7 +33,6 @@ use ucc_hardware::{
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
 use uccd::backend::{LiveUccdBackend, UccdDependencies};
-#[cfg(unix)]
 use uccd::PidLock;
 use uccd::{
     prepare_sleep, prepare_sleep_with_ec_handoff, resume_sleep, DaemonRuntime, LidPolicyConfig,
@@ -347,7 +343,6 @@ async fn wait_for_bus_name_owned(conn: &zbus::Connection, name: &str, timeout: D
     false
 }
 
-#[cfg(unix)]
 fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Option<i32> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -365,7 +360,6 @@ fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -
 // SECTION 1: `ucc-sleep` CLI, user-namespace root check & session D-Bus capture
 // ===========================================================================
 
-#[cfg(unix)]
 #[test]
 fn ucc_sleep_cli_preview_and_non_root_arg_validation() {
     let bin = env!("CARGO_BIN_EXE_ucc-sleep");
@@ -488,13 +482,11 @@ exec "$UCC_SLEEP_BIN" resume
     );
 }
 
-#[cfg(unix)]
 struct PrivateDbusDaemon {
     child: std::process::Child,
     address: String,
 }
 
-#[cfg(unix)]
 impl PrivateDbusDaemon {
     fn spawn() -> Self {
         let child = std::process::Command::new("dbus-daemon")
@@ -527,7 +519,6 @@ impl PrivateDbusDaemon {
     }
 }
 
-#[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -601,7 +592,6 @@ impl SleepOperations for SessionDbusSleepOps {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -639,7 +629,6 @@ async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
 
         // 1. Corrupted JSON snapshot is tolerated and overwritten during prepare_sleep.
         fs::write(&state_path_clone, "{corrupted-json").unwrap();
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&state_path_clone, fs::Permissions::from_mode(0o600)).unwrap();
@@ -699,7 +688,6 @@ async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
 // SECTION 2: `uccd` CLI flags, PID lock, `--stop`, signals & bus-loss
 // ===========================================================================
 
-#[cfg(unix)]
 #[test]
 fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     let bin = env!("CARGO_BIN_EXE_uccd");
@@ -798,7 +786,6 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     );
 }
 
-#[cfg(unix)]
 fn host_run_has_uccd_pid_or_is_writable() -> (bool, bool) {
     use nix::unistd::{access, geteuid, AccessFlags};
     let writable =
@@ -810,7 +797,6 @@ fn host_run_has_uccd_pid_or_is_writable() -> (bool, bool) {
     (writable, has_pid)
 }
 
-#[cfg(unix)]
 fn unshare_ro_run_supported() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
@@ -825,7 +811,6 @@ fn unshare_ro_run_supported() -> bool {
 /// `unshare -r -m` (for non-D-Bus CLI/PID tests), or directly when `/run` is already
 /// read-only and contains no host `uccd.pid`. Returns `None` if isolation is required but
 /// unavailable so tests never touch host `/run/uccd.pid` or signal a host `uccd`.
-#[cfg(unix)]
 fn uccd_cmd_isolated_run_no_dbus(bin: &str) -> Option<Command> {
     if unshare_ro_run_supported() {
         let mut cmd = Command::new("unshare");
@@ -852,7 +837,6 @@ fn uccd_cmd_isolated_run_no_dbus(bin: &str) -> Option<Command> {
 /// Uses direct execution when `/run` is non-writable (so `resolve_pid_file` uses
 /// `XDG_RUNTIME_DIR`), or `unshare -r -m` when running as root (`geteuid() == 0`, preserving
 /// UID 0 for D-Bus EXTERNAL auth) and the session bus socket is not under `/run/`.
-#[cfg(unix)]
 fn uccd_cmd_isolated_run_dbus(bin: &str, bus_addr: &str) -> Option<Command> {
     use nix::unistd::geteuid;
     let (writable, _) = host_run_has_uccd_pid_or_is_writable();
@@ -877,7 +861,6 @@ fn uccd_cmd_isolated_run_dbus(bin: &str, bus_addr: &str) -> Option<Command> {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
     let bin = env!("CARGO_BIN_EXE_uccd");
@@ -978,7 +961,6 @@ fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
     let _guard = dbus_name_lock().lock().await;
@@ -1182,7 +1164,6 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
 //            power-source switching, water-cooler reconnect & login1 restart
 // ===========================================================================
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_name() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -1301,7 +1282,6 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -1379,7 +1359,6 @@ async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -1489,14 +1468,12 @@ async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() 
     assert!(h.backend.is_shutting_down());
 }
 
-#[cfg(unix)]
 struct Wave3MockLogin1 {
     lid_closed: AtomicBool,
     lid_closed_reads: Arc<AtomicUsize>,
     inhibit_calls: Arc<AtomicUsize>,
 }
 
-#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Wave3MockLogin1 {
     #[zbus(signal)]
@@ -1524,10 +1501,8 @@ impl Wave3MockLogin1 {
     }
 }
 
-#[cfg(unix)]
 struct Wave3MockUPower;
 
-#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.UPower")]
 impl Wave3MockUPower {
     #[zbus(property)]
@@ -1536,8 +1511,6 @@ impl Wave3MockUPower {
     }
 }
 
-#[cfg(unix)]
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume() {
     let daemon = PrivateDbusDaemon::spawn();

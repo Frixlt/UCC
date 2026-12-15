@@ -588,7 +588,7 @@ async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let sleep_path = root.path().join("sleep-state.json");
     #[cfg(unix)]
-    let uid = unsafe { nix::libc::geteuid() };
+    let uid = nix::unistd::geteuid().as_raw();
     #[cfg(not(unix))]
     let uid = 0;
     let store = SleepStateStore::new(&sleep_path, uid);

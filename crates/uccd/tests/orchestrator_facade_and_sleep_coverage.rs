@@ -1345,13 +1345,11 @@ fn lighting_power_settings_rollback_passive_mode_and_guards() {
 // SECTION 7: orchestrator.rs coverage (private session bus)
 // ===========================================================================
 
-#[cfg(unix)]
 struct PrivateDbusDaemon {
     child: std::process::Child,
     address: String,
 }
 
-#[cfg(unix)]
 impl PrivateDbusDaemon {
     fn spawn() -> Self {
         let child = std::process::Command::new("dbus-daemon")
@@ -1384,7 +1382,6 @@ impl PrivateDbusDaemon {
     }
 }
 
-#[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -1392,7 +1389,6 @@ impl Drop for PrivateDbusDaemon {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_primary_alt_bus_names_and_wmi_power_workers() {
     let _guard = dbus_name_lock().lock().await;
@@ -1533,12 +1529,10 @@ async fn orchestrator_primary_alt_bus_names_and_wmi_power_workers() {
     );
 }
 
-#[cfg(unix)]
 struct MockLogin1 {
     inhibit_calls: Arc<AtomicU64>,
 }
 
-#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl MockLogin1 {
     #[zbus(signal)]
@@ -1565,10 +1559,8 @@ impl MockLogin1 {
     }
 }
 
-#[cfg(unix)]
 struct MockUPower;
 
-#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.UPower")]
 impl MockUPower {
     #[zbus(property)]
@@ -1577,7 +1569,6 @@ impl MockUPower {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_alias_already_owned_and_login1_upower_signals() {
     let _guard = dbus_name_lock().lock().await;
@@ -1776,7 +1767,6 @@ async fn orchestrator_alias_already_owned_and_login1_upower_signals() {
 // SECTION 8: bin/ucc-sleep.rs CLI & temp-dir sleep_state coverage
 // ===========================================================================
 
-#[cfg(unix)]
 #[test]
 fn ucc_sleep_cli_preview_and_usage_error_paths() {
     let bin = env!("CARGO_BIN_EXE_ucc-sleep");
@@ -1803,7 +1793,6 @@ fn ucc_sleep_cli_preview_and_usage_error_paths() {
     ];
     // Only test valid subcommands without isolation when running as non-root; as root,
     // ucc-sleep passes the euid == 0 gate and would touch real /sys, systemctl, and /run/ucc.
-    #[cfg(unix)]
     if !nix::unistd::geteuid().is_root() {
         usage_cases.push(&["prepare"][..]);
         usage_cases.push(&["resume"][..]);
@@ -1868,7 +1857,6 @@ fn ucc_sleep_temp_dir_state_store_and_handoff_paths() {
 
     // 1. Oversized snapshot (>4096 bytes) rejected cleanly.
     fs::write(&state_path, vec![b' '; 5000]).unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();

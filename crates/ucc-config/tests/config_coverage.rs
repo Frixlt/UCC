@@ -543,7 +543,6 @@ fn migration_revocation_floor_and_downgrade_edge_cases() {
         Some(11)
     );
 
-    #[cfg(unix)]
     {
         let link_path = tmp.path().join("link.json");
         std::os::unix::fs::symlink(&both_fields, &link_path).expect("symlink");

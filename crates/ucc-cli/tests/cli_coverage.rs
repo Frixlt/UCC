@@ -710,7 +710,6 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
     .expect("register service");
 
     // 1. Send SIGTERM to `ucc-cli run --profile ... -- sleep 10` to exercise signal forwarding & restore
-    #[cfg(unix)]
     {
         let mut child = common::ChildGuard(
             common::cli_command_on_bus(&daemon.address, &svc_ok)

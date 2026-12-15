@@ -6,11 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ucc_config::{create_default_settings, default_high_performance_profile, ConfigManager};
 use ucc_dbus::UccdBackend;
-#[cfg(unix)]
 use ucc_hardware::ScopedSysfs;
 use ucc_hardware::{CoolerPacketEncoder, PumpVoltage, RgbState, RgbTarget, BLE_WRITE_GAP, CMD_RGB};
 use uccd::LiveUccdBackend;
-#[cfg(unix)]
 use uccd::WakeupPolicy;
 
 #[tokio::test]
@@ -417,7 +415,6 @@ async fn full_27_01_sleep_state_survives_resume_until_daemon_consumes_it() {
     assert_eq!(store.load().unwrap(), None);
 }
 
-#[cfg(unix)]
 #[test]
 fn apply_wakeup_policy_skips_symlink_loops_and_non_dirs() {
     let tmp = tempfile::tempdir().unwrap();

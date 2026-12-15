@@ -483,7 +483,7 @@ fn r06_corrupted_sleep_state_file_can_be_overwritten_and_cleared() {
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     #[cfg(unix)]
-    let uid = unsafe { nix::libc::geteuid() };
+    let uid = nix::unistd::geteuid().as_raw();
     #[cfg(not(unix))]
     let uid = 0;
     let snapshot_path = state_dir.join("sleep-state.json");

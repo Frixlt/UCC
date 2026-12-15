@@ -499,7 +499,7 @@ fn v2_p2_02_prepare_sleep_recovers_from_corrupted_safe_snapshot() {
     std::fs::set_permissions(&snap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     #[cfg(unix)]
-    let uid = unsafe { nix::libc::geteuid() };
+    let uid = nix::unistd::geteuid().as_raw();
     #[cfg(not(unix))]
     let uid = 0;
     let store = SleepStateStore::new(&snap_path, uid);

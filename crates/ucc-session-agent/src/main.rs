@@ -638,8 +638,14 @@ impl SessionState {
         }
     }
 
+    fn refresh_offers_enabled_for_path(&self, path: &Path) -> bool {
+        read_refresh_rate_notifications_pref(path)
+    }
+
     fn refresh_offers_enabled(&self) -> bool {
-        self.requested_hz > 0 || refresh_rate_notifications_enabled()
+        desktop_settings_conf_path()
+            .map(|path| self.refresh_offers_enabled_for_path(&path))
+            .unwrap_or(true)
     }
 
     fn schedule_refresh_check(
@@ -791,6 +797,11 @@ impl SessionState {
         while bg_tasks.try_join_next().is_some() {}
         bg_tasks.spawn(async move {
             close_notify(notif.as_ref(), None, id).await;
+
+            if !refresh_rate_notifications_enabled() {
+                warn!("Skipping stale refresh apply: refreshRateNotifications is disabled");
+                return;
+            }
 
             let rpc_timeout = rpc_timeout_duration();
             let (prof_res, policy_res) = tokio::join!(
@@ -3068,6 +3079,7 @@ mod tests {
     #[test]
     fn single_instance_lock_uses_private_0700_dir_and_distinguishes_contention_vs_error() {
         let tmp = tempfile::tempdir().unwrap();
+        // SAFETY: `geteuid` takes no pointers and is always safe to call.
         let euid = unsafe { nix::libc::geteuid() };
         let private_dir = tmp.path().join(format!("ucc-session-agent-{euid}"));
 
@@ -3486,6 +3498,7 @@ mod tests {
             !shared_xdg.join("ucc-session-agent.lock").exists(),
             "must not create lock file inside world-writable XDG_RUNTIME_DIR"
         );
+        // SAFETY: `geteuid` takes no pointers and is always safe to call.
         let euid = unsafe { nix::libc::geteuid() };
         assert!(
             fallback_root
@@ -3655,8 +3668,18 @@ mod tests {
             lid_cmd_task: None,
         };
 
+        let conf_dir = tempfile::tempdir().expect("tempdir");
+        let conf = conf_dir.path().join("desktop.conf");
+        std::fs::write(&conf, "[General]\nrefreshRateNotifications=false\n")
+            .expect("write desktop.conf");
+        let offers_enabled = state.refresh_offers_enabled_for_path(&conf);
+        assert!(
+            !offers_enabled,
+            "refreshRateNotifications=false must suppress offers even when requested_hz > 0"
+        );
+
         state
-            .apply_compositor_config_for_refresh_with_pref(Some(cfg), None, None, false)
+            .apply_compositor_config_for_refresh_with_pref(Some(cfg), None, None, offers_enabled)
             .await;
 
         assert!(
