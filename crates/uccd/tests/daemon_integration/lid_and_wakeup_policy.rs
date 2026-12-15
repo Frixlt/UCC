@@ -219,6 +219,27 @@ fn backend_recovers_corrupt_config_and_enforces_lid_and_wakeup_policies() {
         sysfs.as_ref()
     ));
 
+    // Edge cases: traversal, empty device suffix, and deeper nested children must be rejected.
+    let traversal = dev_root.join("platform/../platform/PNP0C0D:00");
+    let empty_lid_suffix = dev_root.join("platform/PNP0C0D:");
+    let nested_lid = dev_root.join("platform/PNP0C0D:00/child");
+    let empty_serio = dev_root.join("platform/i8042/serio");
+    let nested_kbd = dev_root.join("platform/i8042/serio0/extra");
+    sysfs.set_file(empty_serio.join("description"), "i8042 KBD port");
+    for rejected in [
+        &traversal,
+        &empty_lid_suffix,
+        &nested_lid,
+        &empty_serio,
+        &nested_kbd,
+    ] {
+        assert!(
+            !is_allowed_wakeup_device(rejected, &dev_root, sysfs.as_ref()),
+            "expected wakeup path {} to be rejected",
+            rejected.display()
+        );
+    }
+
     let acpi_wakeup = tmp.path().join("proc/acpi/wakeup");
     sysfs.set_file(
         &acpi_wakeup,

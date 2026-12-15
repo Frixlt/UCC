@@ -694,7 +694,33 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
             entered.clone(),
             release.clone(),
         ));
-        let auth = Arc::new(TrackingAuthorizer::new(true));
+        struct SignalingAuthorizer {
+            inner: TrackingAuthorizer,
+            calls: AtomicUsize,
+            threshold: usize,
+            reached: BlockingGate,
+        }
+        impl Authorizer for SignalingAuthorizer {
+            fn check_auth<'a>(
+                &'a self,
+                conn: &'a zbus::Connection,
+                sender: Option<&'a str>,
+                action: AuthAction,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+            {
+                if self.calls.fetch_add(1, Ordering::SeqCst) + 1 >= self.threshold {
+                    self.reached.open();
+                }
+                self.inner.check_auth(conn, sender, action)
+            }
+        }
+        let ninth_arrived = BlockingGate::new();
+        let auth = Arc::new(SignalingAuthorizer {
+            inner: TrackingAuthorizer::new(true),
+            calls: AtomicUsize::new(0),
+            threshold: 9,
+            reached: ninth_arrived.clone(),
+        });
         let clock = Arc::new(ScriptedClock::new(vec![
             Duration::from_millis(0),
             Duration::from_millis(50),
@@ -755,10 +781,17 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
             "holders should occupy all 8 Misc lane permits"
         );
 
-        // Second call queues on the Misc lane semaphore.
+        // Second call queues on the Misc lane semaphore; wait deterministically until it
+        // reaches the interface's auth gate and yield so it parks on the semaphore acquire.
         let queued =
             tokio::spawn(async move { proxy2.set_sensor_data_collection_status(true).await });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            tokio::task::spawn_blocking(move || ninth_arrived.wait(Duration::from_secs(3)))
+                .await
+                .unwrap(),
+            "9th call should reach UccdInterface before freezing dbus-daemon"
+        );
+        tokio::task::yield_now().await;
 
         // SIGSTOP the daemon, then release the first call so the second call wakes up and
         // attempts the 4s `sender_is_alive_with_timeout` check against the frozen daemon.

@@ -105,6 +105,45 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
+#[cfg(any(windows, test))]
+fn classify_windows_dir_sync_error(parent: &Path, err: std::io::Error) -> std::io::Result<()> {
+    // Windows FlushFileBuffers on directory handles commonly returns
+    // ERROR_INVALID_FUNCTION (1), ERROR_ACCESS_DENIED (5), or
+    // ERROR_NOT_SUPPORTED (50); the staged file was already flushed with
+    // FILE_FLAG_WRITE_THROUGH + sync_all() prior to atomic rename.
+    if matches!(err.raw_os_error(), Some(1 | 5 | 50)) {
+        tracing::debug!(
+            path = %parent.display(),
+            error = %err,
+            "Directory FlushFileBuffers unsupported on Windows; file already flushed with WRITE_THROUGH"
+        );
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn map_windows_dir_sync_result(
+    parent: &Path,
+    sync_res: std::io::Result<()>,
+) -> Result<(), ConfigError> {
+    match sync_res {
+        Ok(()) => Ok(()),
+        Err(io_err) => {
+            tracing::warn!(
+                path = %parent.display(),
+                error = %io_err,
+                "Failed to flush parent directory after atomic Windows config replace"
+            );
+            Err(ConfigError::DurabilityUncertain {
+                path: parent.to_path_buf(),
+                source: io_err,
+            })
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod windows_io {
     use super::{is_reparse_point_or_symlink, ConfigError, FILE_FLAG_OPEN_REPARSE_POINT};
@@ -164,8 +203,10 @@ pub(crate) mod windows_io {
     /// Attempts to open the parent directory via `CreateFileW` with `FILE_FLAG_BACKUP_SEMANTICS`
     /// and flush directory metadata via `FlushFileBuffers` (`File::sync_all`).
     ///
-    /// Returns `Err(ConfigError::DurabilityUncertain)` whenever directory durability cannot be
-    /// proven after an atomic replacement (`UCC-23`).
+    /// Tolerates `ERROR_INVALID_FUNCTION` (1), `ERROR_ACCESS_DENIED` (5), and
+    /// `ERROR_NOT_SUPPORTED` (50) on directory handles (where the staged file was already
+    /// flushed with `FILE_FLAG_WRITE_THROUGH` + `sync_all()` before rename), and returns
+    /// `Err(ConfigError::DurabilityUncertain)` for all other errors (`UCC-23`).
     pub(crate) fn sync_parent_dir(parent: &Path) -> Result<(), ConfigError> {
         #[cfg(test)]
         if take_windows_io_fault(WindowsIoFault::DirSyncFailed) {
@@ -202,36 +243,11 @@ pub(crate) mod windows_io {
                 }
                 match dir_file.sync_all() {
                     Ok(()) => Ok(()),
-                    // Windows FlushFileBuffers on directory handles commonly returns
-                    // ERROR_INVALID_FUNCTION (1), ERROR_ACCESS_DENIED (5), or
-                    // ERROR_NOT_SUPPORTED (50); the staged file was already flushed with
-                    // FILE_FLAG_WRITE_THROUGH + sync_all() prior to atomic rename.
-                    Err(err) if matches!(err.raw_os_error(), Some(1 | 5 | 50)) => {
-                        tracing::debug!(
-                            path = %parent.display(),
-                            error = %err,
-                            "Directory FlushFileBuffers unsupported on Windows; file already flushed with WRITE_THROUGH"
-                        );
-                        Ok(())
-                    }
-                    Err(err) => Err(err),
+                    Err(err) => super::classify_windows_dir_sync_error(parent, err),
                 }
             });
 
-        match sync_res {
-            Ok(()) => Ok(()),
-            Err(io_err) => {
-                tracing::warn!(
-                    path = %parent.display(),
-                    error = %io_err,
-                    "Failed to flush parent directory after atomic Windows config replace"
-                );
-                Err(ConfigError::DurabilityUncertain {
-                    path: parent.to_path_buf(),
-                    source: io_err,
-                })
-            }
-        }
+        super::map_windows_dir_sync_result(parent, sync_res)
     }
 }
 
@@ -2380,6 +2396,29 @@ pub(crate) mod tests {
                     "Windows restore dir FlushFileBuffers failure must return DurabilityUncertain",
                 );
             assert!(restore_err.is_durability_uncertain(), "got {restore_err:?}");
+        }
+    }
+
+    #[test]
+    fn windows_dir_sync_error_classification_tolerates_expected_codes_only() {
+        let parent = Path::new("/tmp/ucc-win-dir-sync");
+        for code in [1, 5, 50] {
+            let res = super::classify_windows_dir_sync_error(
+                parent,
+                std::io::Error::from_raw_os_error(code),
+            );
+            super::map_windows_dir_sync_result(parent, res)
+                .unwrap_or_else(|e| panic!("raw_os_error {code} should be tolerated: {e}"));
+        }
+
+        for err in [
+            std::io::Error::from_raw_os_error(2),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unexpected"),
+        ] {
+            let res = super::classify_windows_dir_sync_error(parent, err);
+            let mapped = super::map_windows_dir_sync_result(parent, res)
+                .expect_err("non-tolerated error must return DurabilityUncertain");
+            assert!(mapped.is_durability_uncertain(), "got {mapped:?}");
         }
     }
 }

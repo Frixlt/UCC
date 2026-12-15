@@ -35,13 +35,26 @@ fn normalize_label(label: Option<String>) -> Option<String> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TrayAction {
     OpenGui(Option<String>),
     SelectProfile(String),
     ToggleFanAuto,
     ToggleWaterCooler,
     Quit,
+}
+
+impl std::fmt::Debug for TrayAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OpenGui(Some(_)) => f.debug_tuple("OpenGui").field(&Some("<redacted>")).finish(),
+            Self::OpenGui(None) => f.debug_tuple("OpenGui").field(&None::<&str>).finish(),
+            Self::SelectProfile(id) => f.debug_tuple("SelectProfile").field(id).finish(),
+            Self::ToggleFanAuto => f.write_str("ToggleFanAuto"),
+            Self::ToggleWaterCooler => f.write_str("ToggleWaterCooler"),
+            Self::Quit => f.write_str("Quit"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -523,5 +536,22 @@ pub async fn update_water_cooler_state(
         .is_none()
     {
         tracing::debug!("Tray handle closed while updating water_cooler_state");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TrayAction;
+
+    #[test]
+    fn tray_action_debug_redacts_xdg_activation_token() {
+        let action = TrayAction::OpenGui(Some("secret-activation-token-123".to_string()));
+        let formatted = format!("{action:?}");
+        assert!(
+            !formatted.contains("secret-activation-token-123"),
+            "Debug output must redact activation token: {formatted}"
+        );
+        assert!(formatted.contains("<redacted>"), "got {formatted}");
+        assert_eq!(format!("{:?}", TrayAction::OpenGui(None)), "OpenGui(None)");
     }
 }
