@@ -287,6 +287,24 @@ fn validate_pre_auth_covers_all_command_error_branches() {
     })
     .validate_pre_auth()
     .is_ok());
+    // RC-050: empty string clears a state-map entry; whitespace-only remains rejected.
+    assert!(ActionPayload::Core(CoreCommand::SetBatchStateMap {
+        entries: vec![
+            ("power_ac".to_string(), String::new()),
+            ("power_bat".to_string(), "balanced".to_string()),
+        ]
+    })
+    .validate_pre_auth()
+    .is_ok());
+    assert_eq!(
+        ActionPayload::Core(CoreCommand::SetBatchStateMap {
+            entries: vec![("power_ac".to_string(), "   ".to_string())]
+        })
+        .validate_pre_auth()
+        .unwrap_err()
+        .code,
+        ActionErrorCode::ValidationError
+    );
 
     // Profile & fan JSON object/malformed/oversized validation directly on ActionPayload
     let oversized = format!(r#"{{"x":"{}"}}"#, "a".repeat(MAX_ACTION_REQUEST_BYTES));
@@ -493,6 +511,23 @@ fn validate_pre_auth_covers_all_command_error_branches() {
     })
     .validate_pre_auth()
     .is_ok());
+    // RC-050: empty string clears a state-map entry; whitespace-only remains rejected.
+    assert!(ActionPayload::Core(CoreCommand::SetStateMap {
+        state_key: "power_ac".to_string(),
+        profile_id: String::new()
+    })
+    .validate_pre_auth()
+    .is_ok());
+    assert_eq!(
+        ActionPayload::Core(CoreCommand::SetStateMap {
+            state_key: "power_ac".to_string(),
+            profile_id: "   ".to_string()
+        })
+        .validate_pre_auth()
+        .unwrap_err()
+        .code,
+        ActionErrorCode::ValidationError
+    );
 }
 
 #[test]

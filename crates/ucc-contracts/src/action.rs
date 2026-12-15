@@ -474,7 +474,10 @@ impl ActionPayload {
                             format!("SetBatchStateMap state_key '{k}' is not a valid power state"),
                         ));
                     }
-                    validate_identifier(v, "SetBatchStateMap value")?;
+                    // Empty string clears/unmaps the power-state binding (matches uccd set_batch_state_map).
+                    if !v.is_empty() {
+                        validate_identifier(v, "SetBatchStateMap value")?;
+                    }
                 }
             }
             CoreCommand::ApplyProfile { profile_json }
@@ -619,7 +622,10 @@ impl ActionPayload {
                         format!("SetStateMap state_key '{state_key}' is not a valid power state"),
                     ));
                 }
-                validate_identifier(profile_id, "profile_id")?;
+                // Empty string clears/unmaps the power-state binding (matches uccd set_state_map).
+                if !profile_id.is_empty() {
+                    validate_identifier(profile_id, "profile_id")?;
+                }
             }
             CoreCommand::SetMuxBootMode { mode } => {
                 if *mode > 2 {
