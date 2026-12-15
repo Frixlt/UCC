@@ -4229,7 +4229,9 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
     //    gpu curve into Lease B.
     {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let (b, _platform) = build_test_backend(tmp.path());
+        let mut caps = default_uniwill_caps();
+        caps.device.fan_control = true;
+        let (b, platform) = build_test_backend_with(tmp.path(), caps, Arc::new(MockSysfs::new()));
         b.activate_hardware();
         b.facade().mark_running(false);
 
@@ -4283,8 +4285,23 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
                 false,
             )
             .expect("acquire Lease A");
+        platform.set_fan_temp(1, 40);
         b.reconcile_temp_fan_curves_leases();
         assert!(b.has_temporary_fan_curves());
+        let mut gpu_speed_a = 0;
+        for _ in 0..5 {
+            gpu_speed_a = b
+                .tick_fans_once()
+                .calculated_speeds
+                .get(1)
+                .copied()
+                .flatten()
+                .unwrap_or(0);
+        }
+        assert!(
+            gpu_speed_a >= 73,
+            "W16-12 baseline: Lease A GPU curve must drive GPU fan >= 73% at 40C, got {gpu_speed_a}"
+        );
         let during_a: serde_json::Value =
             serde_json::from_str(&b.get_active_profile_json()).expect("active profile during A");
         assert_eq!(during_a["fan"]["fanProfile"].as_str(), Some(lease_a_fp));
@@ -4326,6 +4343,20 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
             )
             .expect("acquire Lease B");
         b.reconcile_temp_fan_curves_leases();
+        let mut gpu_speed_b = 100;
+        for _ in 0..15 {
+            gpu_speed_b = b
+                .tick_fans_once()
+                .calculated_speeds
+                .get(1)
+                .copied()
+                .flatten()
+                .unwrap_or(100);
+        }
+        assert!(
+            gpu_speed_b < gpu_speed_a && gpu_speed_b <= 70,
+            "W16-12: Lease A's GPU curve (77%, observed {gpu_speed_a}%) must not bleed into CPU-only Lease B, got {gpu_speed_b}"
+        );
         let during_b: serde_json::Value =
             serde_json::from_str(&b.get_active_profile_json()).expect("active profile during B");
         assert_eq!(
@@ -4356,24 +4387,44 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
     }
 
     // 3. W16-06 & W16-05: Cross-domain `run_arbited_write` (SysfsCpu outer -> SysfsDevice inner)
-    //    inside `set_power_device_settings_json` succeeds when both domains are healthy and
-    //    cleanly blocks the inner SysfsDevice write when SysfsDevice is poisoned.
+    //    inside `set_power_device_settings_json` actually mutates sysfs wakeup when both domains
+    //    are healthy and blocks the inner SysfsDevice write when SysfsDevice is poisoned.
     {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let (b, _platform) = build_test_backend(tmp.path());
+        let sysfs = Arc::new(MockSysfs::new());
+        let usb_wakeup = tmp
+            .path()
+            .join("sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/power/wakeup");
+        sysfs.set_file(&usb_wakeup, "enabled");
+        let (b, _platform) =
+            build_test_backend_with(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs));
         b.activate_hardware();
         b.facade().mark_running(true);
-        let pd_json = b.get_power_device_settings_json();
+        let mut pd_val: serde_json::Value =
+            serde_json::from_str(&b.get_power_device_settings_json()).expect("power device json");
+        pd_val["lid"]["wakeOnlyLidAndKeyboard"] = serde_json::json!(true);
+        let pd_json = pd_val.to_string();
         assert!(
             b.set_power_device_settings_json(&pd_json),
             "W16-06: cross-domain set_power_device_settings_json must succeed when healthy"
         );
+        assert_eq!(
+            sysfs.read(&usb_wakeup).ok().as_deref().map(str::trim),
+            Some("disabled"),
+            "W16-06: healthy cross-domain SysfsCpu -> SysfsDevice write must disable USB wakeup"
+        );
+        sysfs.set_file(&usb_wakeup, "enabled");
         b.facade()
             .arbiter()
             .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
         assert!(
             b.set_power_device_settings_json(&pd_json),
-            "W16-06/W16-05: SysfsCpu outer path still completes while SysfsDevice inner apply is skipped when SysfsDevice is poisoned"
+            "W16-06/W16-05: SysfsCpu outer path still completes while SysfsDevice inner apply is skipped"
+        );
+        assert_eq!(
+            sysfs.read(&usb_wakeup).ok().as_deref().map(str::trim),
+            Some("enabled"),
+            "W16-05: poisoned SysfsDevice must block inner wakeup sysfs write"
         );
     }
 
@@ -4417,6 +4468,245 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
             sysfs.read(&fn_lock_path).ok().as_deref().map(str::trim),
             Some("0"),
             "W15-05: poisoned SysfsDevice must block sysfs fn_lock write on resume"
+        );
+    }
+
+    // 5. W16/W17: MUX boot mode EC poison/suspend fail-closed, display suspend fail-closed,
+    //    platform charging profiles EC poison fail-closed, W17-01 mark_reconciled gating,
+    //    and W17-05 expired TempFanCurves lease cleanup on legacy fan setter.
+    {
+        struct W17Platform {
+            inner: Arc<MockPlatformBackend>,
+        }
+        impl PlatformBackend for W17Platform {
+            fn kind(&self) -> PlatformBackendKind {
+                self.inner.kind()
+            }
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn capabilities(&self) -> PlatformCapabilities {
+                self.inner.capabilities()
+            }
+            fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_fan_temp(fan_idx)
+            }
+            fn read_fan_speed_percent(
+                &self,
+                fan_idx: usize,
+            ) -> Result<u8, ucc_hardware::PlatformError> {
+                self.inner.read_fan_speed_percent(fan_idx)
+            }
+            fn set_fan_speed_percent(
+                &self,
+                fan_idx: usize,
+                percent: u8,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fan_speed_percent(fan_idx, percent)
+            }
+            fn set_fans_auto(&self) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fans_auto()
+            }
+            fn read_tdp(&self, idx: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_tdp(idx)
+            }
+            fn set_tdp(&self, idx: usize, watts: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_tdp(idx, watts)
+            }
+            fn read_tdp_limits(
+                &self,
+                idx: usize,
+            ) -> Result<(i32, i32), ucc_hardware::PlatformError> {
+                self.inner.read_tdp_limits(idx)
+            }
+            fn set_mode_enable(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_mode_enable(enabled)
+            }
+            fn set_mode(&self, mode: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_mode(mode)
+            }
+            fn read_webcam(&self) -> Result<bool, ucc_hardware::PlatformError> {
+                self.inner.read_webcam()
+            }
+            fn set_webcam(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_webcam(enabled)
+            }
+            fn set_perf_profile(&self, profile: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_perf_profile(profile)
+            }
+            fn read_perf_profile(&self) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_perf_profile()
+            }
+            fn read_tcc_offset(&self) -> Result<u8, ucc_hardware::PlatformError> {
+                self.inner.read_tcc_offset()
+            }
+            fn set_tcc_offset(&self, offset_c: u8) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_tcc_offset(offset_c)
+            }
+            fn charging_profiles_available(&self) -> Vec<String> {
+                vec!["high_capacity".to_string(), "balanced".to_string()]
+            }
+            fn set_mux_boot_mode(
+                &self,
+                _mode: ucc_hardware::MuxBootMode,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                Ok(())
+            }
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sysfs = Arc::new(MockSysfs::new());
+        let mut caps = default_uniwill_caps();
+        caps.device.fan_control = true;
+        let platform = Arc::new(MockPlatformBackend::new(caps));
+        let wrapped = Arc::new(W17Platform {
+            inner: Arc::clone(&platform),
+        });
+        let b = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestW17Platform".into(),
+            platform: wrapped,
+            sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        b.activate_hardware();
+        b.facade().mark_running(false);
+
+        let avail_healthy: Vec<String> =
+            serde_json::from_str(&b.get_charging_profiles_available()).unwrap_or_default();
+        assert!(
+            !avail_healthy.is_empty(),
+            "healthy baseline: platform charging profiles must be non-empty"
+        );
+
+        assert!(
+            b.set_mux_boot_mode("dgpu_only"),
+            "healthy baseline: set_mux_boot_mode must succeed"
+        );
+
+        let orig_fp = serde_json::from_str::<serde_json::Value>(&b.get_active_profile_json())
+            .unwrap()["fan"]["fanProfile"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let lease_fp = if orig_fp == "fan-quiet" {
+            "fan-balanced"
+        } else {
+            "fan-quiet"
+        };
+        let exp_payload = serde_json::json!({
+            "fan_profiles_json": serde_json::json!({
+                "fanProfileId": lease_fp,
+                "gpu": [{ "temp": 40, "speed": 77 }, { "temp": 85, "speed": 99 }]
+            }).to_string()
+        });
+        let now_ns = b.facade().clock().awake_now().as_nanos();
+        let _exp_lease = b
+            .facade()
+            .lease_manager()
+            .acquire_with_deadline(
+                ucc_contracts::LeaseRequest {
+                    resource: ucc_contracts::LeaseResource::TempFanCurves,
+                    scope: ucc_contracts::LeaseScope::ExplicitOrProfileBound,
+                    priority: ucc_contracts::LeasePriority::Safety,
+                    principal: ucc_contracts::CallerPrincipal::unix_uid(
+                        1000,
+                        Some(":1.w17-exp".to_string()),
+                    ),
+                    session: None,
+                    ttl_ms: Some(30_000),
+                    revoke_on_power_state_change: false,
+                    is_active_console: true,
+                    payload: exp_payload,
+                },
+                now_ns.saturating_add(30_000_000_000),
+                ucc_core::clock::BootTimestamp::new([0; 16], 0),
+                false,
+            )
+            .expect("acquire short-TTL lease");
+        b.reconcile_temp_fan_curves_leases();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&b.get_active_profile_json()).unwrap()["fan"]
+                ["fanProfile"]
+                .as_str(),
+            Some(lease_fp)
+        );
+        assert!(!b
+            .facade()
+            .lease_manager()
+            .revoke_profile_bound(&ucc_contracts::LeaseResource::TempFanCurves)
+            .is_empty());
+        assert!(b.facade().needs_temp_fan_curves_reconcile());
+        assert!(
+            matches!(
+                b.facade().mark_reconciled(),
+                Err(ucc_daemon_core::lifecycle::LifecycleError::ReconciliationBlocked { .. })
+            ),
+            "W17-01: mark_reconciled must reject while TempFanCurves reconcile is pending"
+        );
+        let legacy_cpu_json = serde_json::json!({
+            "cpu": [{ "temp": 40, "speed": 50 }, { "temp": 85, "speed": 95 }]
+        })
+        .to_string();
+        assert!(b.apply_fan_profiles(&legacy_cpu_json));
+        platform.set_fan_temp(1, 40);
+        let mut legacy_gpu_speed = 100;
+        for _ in 0..15 {
+            legacy_gpu_speed = b
+                .tick_fans_once()
+                .calculated_speeds
+                .get(1)
+                .copied()
+                .flatten()
+                .unwrap_or(100);
+        }
+        assert!(
+            legacy_gpu_speed <= 70,
+            "W17-05: expired lease GPU curve (77%) must not leak into legacy ApplyFanProfiles, got {legacy_gpu_speed}"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&b.get_active_profile_json()).unwrap()["fan"]
+                ["fanProfile"]
+                .as_str(),
+            Some(orig_fp.as_str()),
+            "W17-05: expired lease fanProfileId must be restored on legacy ApplyFanProfiles"
+        );
+
+        b.on_system_suspend();
+        assert!(
+            !b.set_mux_boot_mode("mshybrid"),
+            "W16-09: set_mux_boot_mode must fail closed during suspend"
+        );
+        let dm: serde_json::Value =
+            serde_json::from_str(&b.get_display_modes_json()).expect("display modes json");
+        assert!(
+            dm["displayModes"].as_array().is_some_and(Vec::is_empty)
+                && dm["displayName"].as_str() == Some(""),
+            "W16-11: get_display_modes_json must fail closed during suspend, got {dm}"
+        );
+        assert!(
+            !b.get_force_yuv420_output_switch_available(),
+            "W16-11: get_force_yuv420_output_switch_available must fail closed during suspend"
+        );
+        b.on_system_resume();
+
+        b.facade()
+            .arbiter()
+            .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::Ec);
+        assert_eq!(
+            b.get_charging_profiles_available(),
+            "[]",
+            "W16-07: platform charging profiles fallback must fail closed when Ec is poisoned"
+        );
+        assert!(
+            !b.set_mux_boot_mode("mshybrid"),
+            "W16-09: set_mux_boot_mode must fail closed when Ec is poisoned"
         );
     }
 }

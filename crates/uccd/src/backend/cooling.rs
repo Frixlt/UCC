@@ -1803,17 +1803,28 @@ impl LiveUccdBackend {
         {
             return;
         }
-        let active = self.read_rw(&self.active_profile).clone();
-        let mut cooler = self.lock_mutex(&self.cooler_controller);
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
-            || self.is_ble_cooler_poisoned()
-            || !self.allows_runtime_mutation()
-        {
-            return;
+        let run_replay = || {
+            let active = self.read_rw(&self.active_profile).clone();
+            let mut cooler = self.lock_mutex(&self.cooler_controller);
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+                || self.is_ble_cooler_poisoned()
+                || !self.allows_runtime_mutation()
+            {
+                return;
+            }
+            self.apply_active_cooler_targets_locked(&mut cooler, &active);
+        };
+        if self.facade.allows_claimed_runtime_mutation().is_some() {
+            let _ = self.run_arbited_write(
+                ucc_daemon_core::HardwareDomain::BleCooler,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                run_replay,
+            );
+        } else {
+            run_replay();
         }
-        self.apply_active_cooler_targets_locked(&mut cooler, &active);
     }
 
     /// Loads persisted RGB preferences from `aquaris.json` if no explicit LED command was issued yet (`M5.9`).
@@ -2306,13 +2317,33 @@ impl LiveUccdBackend {
         {
             return false;
         }
+        let stale_lease_applied = self.facade.needs_temp_fan_curves_reconcile();
+        let restored_profile = if stale_lease_applied {
+            let prev_fp_id = self.lock_mutex(&self.temporary_saved_fan_profile_id).take();
+            prev_fp_id.map(|prev_fp_id| {
+                let mut active = self.write_rw(&self.active_profile);
+                active.fan.fan_profile = prev_fp_id;
+                active.clone()
+            })
+        } else {
+            None
+        };
         let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
-        let mut curves = self.resolve_base_temporary_fan_curves_locked(temp_curves.take(), None);
+        let base_existing = if stale_lease_applied {
+            let _ = temp_curves.take();
+            None
+        } else {
+            temp_curves.take()
+        };
+        let mut curves = self.resolve_base_temporary_fan_curves_locked(base_existing, None);
         curves.cpu = points;
         *temp_curves = Some(curves.clone());
         self.lock_mutex(&self.fan_controller)
             .apply_temporary_curves(curves);
         self.facade.clear_applied_temp_fan_lease();
+        if let Some(updated) = restored_profile {
+            self.emit_profile_changed(&updated);
+        }
         true
     }
 
@@ -2342,13 +2373,33 @@ impl LiveUccdBackend {
         {
             return false;
         }
+        let stale_lease_applied = self.facade.needs_temp_fan_curves_reconcile();
+        let restored_profile = if stale_lease_applied {
+            let prev_fp_id = self.lock_mutex(&self.temporary_saved_fan_profile_id).take();
+            prev_fp_id.map(|prev_fp_id| {
+                let mut active = self.write_rw(&self.active_profile);
+                active.fan.fan_profile = prev_fp_id;
+                active.clone()
+            })
+        } else {
+            None
+        };
         let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
-        let mut curves = self.resolve_base_temporary_fan_curves_locked(temp_curves.take(), None);
+        let base_existing = if stale_lease_applied {
+            let _ = temp_curves.take();
+            None
+        } else {
+            temp_curves.take()
+        };
+        let mut curves = self.resolve_base_temporary_fan_curves_locked(base_existing, None);
         curves.gpu = points;
         *temp_curves = Some(curves.clone());
         self.lock_mutex(&self.fan_controller)
             .apply_temporary_curves(curves);
         self.facade.clear_applied_temp_fan_lease();
+        if let Some(updated) = restored_profile {
+            self.emit_profile_changed(&updated);
+        }
         true
     }
 
@@ -2456,19 +2507,20 @@ impl LiveUccdBackend {
             {
                 return false;
             }
+            let stale_lease_applied = self.facade.needs_temp_fan_curves_reconcile();
+            let discard_stale = !clear_applied_lease || stale_lease_applied;
             let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
-            let restored_profile = if !clear_applied_lease && resolved_named.is_none() {
-                self.lock_mutex(&self.temporary_saved_fan_profile_id)
-                    .take()
-                    .map(|prev_fp_id| {
-                        let mut active = self.write_rw(&self.active_profile);
-                        active.fan.fan_profile = prev_fp_id;
-                        active.clone()
-                    })
+            let restored_profile = if discard_stale && resolved_named.is_none() {
+                let prev_fp_id = self.lock_mutex(&self.temporary_saved_fan_profile_id).take();
+                prev_fp_id.map(|prev_fp_id| {
+                    let mut active = self.write_rw(&self.active_profile);
+                    active.fan.fan_profile = prev_fp_id;
+                    active.clone()
+                })
             } else {
                 None
             };
-            let base_existing = if clear_applied_lease {
+            let base_existing = if !discard_stale {
                 temp_guard.take()
             } else {
                 let _ = temp_guard.take();
@@ -2731,9 +2783,6 @@ impl LiveUccdBackend {
                         }
                         let resolved = self.fan_profile_from_ucc_profile(&updated);
                         self.lock_mutex(&self.fan_controller).set_profile(resolved);
-                        if !lease_active && self.water_cooler_enabled.load(Ordering::SeqCst) {
-                            self.replay_active_cooler_profile();
-                        }
                         self.emit_profile_changed(&updated);
                         !lease_active
                     } else {
@@ -2756,6 +2805,9 @@ impl LiveUccdBackend {
                 });
         }
         if should_tick {
+            if self.water_cooler_enabled.load(Ordering::SeqCst) {
+                self.replay_active_cooler_profile();
+            }
             let _ = self.tick_fans_once();
         }
         if self.facade.needs_temp_fan_curves_reconcile() {

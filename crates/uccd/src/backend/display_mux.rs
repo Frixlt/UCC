@@ -85,7 +85,9 @@ impl LiveUccdBackend {
 
     /// Selects best backlight device using `DisplayBacklight.hpp` priority (DRM topology + `raw`>`platform`>`firmware`).
     pub(super) fn discover_backlight_device(&self) -> Option<(PathBuf, i32)> {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return None;
         }
         let bl_dir = self.sys_root.join("sys/class/backlight");
@@ -1107,6 +1109,7 @@ impl LiveUccdBackend {
             }
         }
 
+        drop(_reconcile_guard);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
@@ -1115,46 +1118,44 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let Some(ec_res) = self
-            .run_arbited_write(
-                ucc_daemon_core::HardwareDomain::Ec,
-                ucc_daemon_core::ArbiterPriority::P2Interactive,
-                || {
-                    if self.write_aborted_by_shutdown()
-                        || self.cooler_suspending.load(Ordering::SeqCst)
-                        || self.is_ec_poisoned()
-                        || !self.allows_runtime_mutation()
-                        || self.is_tx_journal_blocked()
-                    {
-                        return None;
-                    }
-                    Some(self.platform.set_mux_boot_mode(parsed))
-                },
-            )
-            .flatten()
-        else {
-            return false;
-        };
-        match ec_res {
-            Ok(()) => {
+        self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::Ec,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !self.allows_runtime_mutation()
+                    || self.is_tx_journal_blocked()
                 {
-                    let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
-                    *guard = match prev_boot_mode {
-                        Some(prev) if prev == parsed => None,
-                        _ => Some(super::PendingMuxChange {
-                            mode: parsed,
-                            cold_reboot_required: true,
-                        }),
-                    };
+                    return false;
                 }
-                *self.lock_mutex(&self.prime_state_cache) = None;
-                true
-            }
-            Err(err) => {
-                tracing::warn!(mode = %mode.trim(), error = %err, "Failed to set MUX boot mode");
-                false
-            }
-        }
+                let latest_prev_boot_mode =
+                    self.platform.read_mux_state().ok().map(|m| m.boot_mode);
+                match self.platform.set_mux_boot_mode(parsed) {
+                    Ok(()) => {
+                        {
+                            let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
+                            *guard = match latest_prev_boot_mode {
+                                Some(prev) if prev == parsed => None,
+                                _ => Some(super::PendingMuxChange {
+                                    mode: parsed,
+                                    cold_reboot_required: true,
+                                }),
+                            };
+                        }
+                        *self.lock_mutex(&self.prime_state_cache) = None;
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(mode = %mode.trim(), error = %err, "Failed to set MUX boot mode");
+                        false
+                    }
+                }
+            },
+        )
+        .unwrap_or(false)
     }
 
     pub(super) fn get_prime_state_impl(&self) -> String {

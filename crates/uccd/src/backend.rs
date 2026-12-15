@@ -4208,47 +4208,77 @@ impl LiveUccdBackend {
             && !self.cooler_suspending.load(Ordering::SeqCst)
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch
         {
-            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if self.write_aborted_by_shutdown()
-                || self.is_ec_poisoned()
-                || self.is_hid_lighting_poisoned()
-                || !self.allows_runtime_resume_reconcile()
-                || self.is_tx_journal_blocked()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.sleep_epoch.load(Ordering::SeqCst) != epoch
-            {
-                self.lightbar_animating.store(false, Ordering::SeqCst);
-                if !self.allows_runtime_resume_reconcile()
-                    && !self.write_aborted_by_shutdown()
-                    && !self.is_ec_poisoned()
-                    && !self.is_hid_lighting_poisoned()
-                    && !self.is_tx_journal_blocked()
-                    && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+            let run_early_lb_resume = || {
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if self.write_aborted_by_shutdown()
+                    || self.is_ec_poisoned()
+                    || self.is_hid_lighting_poisoned()
+                    || !self.allows_runtime_resume_reconcile()
+                    || self.is_tx_journal_blocked()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.sleep_epoch.load(Ordering::SeqCst) != epoch
                 {
-                    deferred_lightbar_resume = true;
-                    self.schedule_lightbar_recovery(epoch, true, !self.is_lid_closed());
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
+                    if !self.allows_runtime_resume_reconcile()
+                        && !self.write_aborted_by_shutdown()
+                        && !self.is_ec_poisoned()
+                        && !self.is_hid_lighting_poisoned()
+                        && !self.is_tx_journal_blocked()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                    {
+                        self.schedule_lightbar_recovery(epoch, true, !self.is_lid_closed());
+                        return true;
+                    }
+                    false
+                } else {
+                    let lid_closed = self.publish_current_lid_state_to_display();
+                    let lid_res = lb.set_lid_closed(lid_closed);
+                    let mut deferred = false;
+                    if !lid_closed {
+                        let resume_res = lb.on_resume();
+                        let needs_lid_open = lid_res.is_err();
+                        let needs_resume = resume_res.is_err();
+                        if needs_lid_open || needs_resume {
+                            tracing::warn!(
+                                lid_err = ?lid_res.err(),
+                                resume_err = ?resume_res.err(),
+                                "Lightbar resume restore failed; scheduling bounded retry"
+                            );
+                            self.schedule_lightbar_recovery(epoch, needs_resume, needs_lid_open);
+                        }
+                    } else {
+                        deferred = true;
+                        self.schedule_lightbar_recovery(epoch, true, false);
+                    }
+                    self.set_lightbar_animating(lb.is_animating());
+                    deferred
                 }
-            } else {
-                let lid_closed = self.publish_current_lid_state_to_display();
-                let lid_res = lb.set_lid_closed(lid_closed);
-                if !lid_closed {
-                    let resume_res = lb.on_resume();
-                    let needs_lid_open = lid_res.is_err();
-                    let needs_resume = resume_res.is_err();
-                    if needs_lid_open || needs_resume {
-                        tracing::warn!(
-                            lid_err = ?lid_res.err(),
-                            resume_err = ?resume_res.err(),
-                            "Lightbar resume restore failed; scheduling bounded retry"
-                        );
-                        self.schedule_lightbar_recovery(epoch, needs_resume, needs_lid_open);
+            };
+            if self.facade.allows_claimed_runtime_mutation().is_some() {
+                if let Some(deferred) = self.run_arbited_write(
+                    ucc_daemon_core::HardwareDomain::HidLighting,
+                    ucc_daemon_core::ArbiterPriority::P2Interactive,
+                    run_early_lb_resume,
+                ) {
+                    if deferred {
+                        deferred_lightbar_resume = true;
                     }
                 } else {
-                    deferred_lightbar_resume = true;
-                    self.schedule_lightbar_recovery(epoch, true, false);
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
+                    if !self.write_aborted_by_shutdown()
+                        && !self.is_ec_poisoned()
+                        && !self.is_hid_lighting_poisoned()
+                        && !self.is_tx_journal_blocked()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                    {
+                        deferred_lightbar_resume = true;
+                        self.schedule_lightbar_recovery(epoch, true, !self.is_lid_closed());
+                    }
                 }
-                self.set_lightbar_animating(lb.is_animating());
+            } else if run_early_lb_resume() {
+                deferred_lightbar_resume = true;
             }
         }
         if self.sleep_epoch.load(Ordering::SeqCst) == epoch {
@@ -4262,31 +4292,53 @@ impl LiveUccdBackend {
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                 {
-                    let mut kb = self.lock_mutex(&self.keyboard_ctrl);
-                    if !self.write_aborted_by_shutdown()
-                        && !self.is_ec_poisoned()
-                        && !self.is_hid_lighting_poisoned()
-                        && self.allows_runtime_resume_reconcile()
-                        && !self.is_tx_journal_blocked()
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-                    {
-                        if !self.is_lid_closed() {
-                            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-                            let _ = kb.on_resume();
-                            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-                        } else {
+                    let run_early_kb_resume = || {
+                        let mut kb = self.lock_mutex(&self.keyboard_ctrl);
+                        if !self.write_aborted_by_shutdown()
+                            && !self.is_ec_poisoned()
+                            && !self.is_hid_lighting_poisoned()
+                            && self.allows_runtime_resume_reconcile()
+                            && !self.is_tx_journal_blocked()
+                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                            && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                        {
+                            if !self.is_lid_closed() {
+                                self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                                let _ = kb.on_resume();
+                                self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                self.keyboard_resume_pending.store(true, Ordering::SeqCst);
+                            }
+                        } else if !self.allows_runtime_resume_reconcile()
+                            && !self.write_aborted_by_shutdown()
+                            && !self.is_ec_poisoned()
+                            && !self.is_hid_lighting_poisoned()
+                            && !self.is_tx_journal_blocked()
+                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                            && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                        {
                             self.keyboard_resume_pending.store(true, Ordering::SeqCst);
                         }
-                    } else if !self.allows_runtime_resume_reconcile()
-                        && !self.write_aborted_by_shutdown()
-                        && !self.is_ec_poisoned()
-                        && !self.is_hid_lighting_poisoned()
-                        && !self.is_tx_journal_blocked()
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-                    {
-                        self.keyboard_resume_pending.store(true, Ordering::SeqCst);
+                    };
+                    if self.facade.allows_claimed_runtime_mutation().is_some() {
+                        if self
+                            .run_arbited_write(
+                                ucc_daemon_core::HardwareDomain::HidLighting,
+                                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                                run_early_kb_resume,
+                            )
+                            .is_none()
+                            && !self.write_aborted_by_shutdown()
+                            && !self.is_ec_poisoned()
+                            && !self.is_hid_lighting_poisoned()
+                            && !self.is_tx_journal_blocked()
+                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                            && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                        {
+                            self.keyboard_resume_pending.store(true, Ordering::SeqCst);
+                        }
+                    } else {
+                        run_early_kb_resume();
                     }
                 }
                 if !self.is_lid_closed() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
@@ -4474,11 +4526,14 @@ impl LiveUccdBackend {
             {
                 self.wake_lightbar_worker();
             }
-            if applied_profile
-                && !self.is_vendor_unsupported()
-                && self.facade.mark_reconciled().is_ok()
-            {
-                self.mark_startup_degraded(false);
+            if applied_profile {
+                self.reconcile_temp_fan_curves_leases();
+                if !self.is_vendor_unsupported()
+                    && !self.facade.needs_temp_fan_curves_reconcile()
+                    && self.facade.mark_reconciled().is_ok()
+                {
+                    self.mark_startup_degraded(false);
+                }
             }
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -4641,7 +4696,10 @@ impl LiveUccdBackend {
                     applied_profile = self.reconcile_power_state_checked(true, true);
                     if applied_profile {
                         self.reconcile_temp_fan_curves_leases();
-                        if !self.is_vendor_unsupported() && self.facade.mark_reconciled().is_ok() {
+                        if !self.is_vendor_unsupported()
+                            && !self.facade.needs_temp_fan_curves_reconcile()
+                            && self.facade.mark_reconciled().is_ok()
+                        {
                             self.mark_startup_degraded(false);
                         }
                     }

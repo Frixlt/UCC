@@ -1960,6 +1960,13 @@ impl UccdFacade {
 
     /// Explicitly marks the core lifecycle `TransitionStatus::Converged` after full reconciliation (`F-13`).
     pub fn mark_reconciled(&self) -> Result<(), ucc_daemon_core::lifecycle::LifecycleError> {
+        if self.executor.needs_temp_fan_curves_reconcile() {
+            return Err(
+                ucc_daemon_core::lifecycle::LifecycleError::ReconciliationBlocked {
+                    reason: "TempFanCurves lease reconciliation pending".into(),
+                },
+            );
+        }
         // Capture `pre_epoch` BEFORE `lifecycle.mark_reconciled()` (`R2-W6-1`) so a delayed
         // reconciliation from an older epoch can never advance `reconciled_epoch` past a newer
         // degraded `Running` epoch claimed concurrently after `lifecycle.mark_reconciled()`.

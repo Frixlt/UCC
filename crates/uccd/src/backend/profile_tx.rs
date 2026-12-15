@@ -4180,10 +4180,17 @@ impl LiveUccdBackend {
             // W11-02: Publish transaction state to `StateStore` ONLY after releasing
             // `hw_reconcile_lock` (and `config_manager`), guarded by `new_epoch`.
             let mut tx_committed_active_rev: Option<u64> = None;
+            let mut post_unlock_tx_unknown = false;
             if self.profile_commit_epoch.load(Ordering::SeqCst) == new_epoch {
                 let tx_report = self
                     .facade
                     .execute_profile_tx(tx_req, || ucc_daemon_core::PersistOutcome::Durable);
+                if tx_report.durability_unknown
+                    || tx_report.outcome == ucc_contracts::TxOutcome::Unknown
+                    || self.is_tx_journal_blocked()
+                {
+                    post_unlock_tx_unknown = true;
+                }
                 if tx_report.outcome == ucc_contracts::TxOutcome::Committed {
                     if !updates_base_profile {
                         let revert_active_to_pre_tx = is_lease_apply;
@@ -4295,6 +4302,12 @@ impl LiveUccdBackend {
                     new_epoch,
                     tx_committed_active_rev,
                 );
+            }
+            if post_unlock_tx_unknown || self.is_tx_journal_blocked() {
+                self.set_mode_reapply_pending(true);
+                *self.lock_mutex(&self.last_applied_profile_state) = None;
+                let _ = self.tick_fans_once();
+                return ApplyOutcome::OutcomeUnknown;
             }
         }
         let _ = self.tick_fans_once();
@@ -4632,7 +4645,8 @@ impl LiveUccdBackend {
                         {
                             let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
                                 || self.cooler_suspending.load(Ordering::SeqCst)
-                                || self.is_ec_poisoned();
+                                || self.is_ec_poisoned()
+                                || self.is_tx_journal_blocked();
                             if !reapply_pending {
                                 *self.lock_mutex(&self.reconcile_backoff) = None;
                                 *self.lock_mutex(&self.last_applied_profile_state) =

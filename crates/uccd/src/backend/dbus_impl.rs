@@ -2400,8 +2400,10 @@ impl UccdBackend for LiveUccdBackend {
         if !ucc_dbus::CHARGE_START_THRESHOLD_RANGE.contains(&value) {
             return false;
         }
-        if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
-            || self.cooler_suspending.load(Ordering::SeqCst)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
         {
             return false;
         }
@@ -2458,8 +2460,10 @@ impl UccdBackend for LiveUccdBackend {
         if !ucc_dbus::CHARGE_END_THRESHOLD_RANGE.contains(&value) {
             return false;
         }
-        if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
-            || self.cooler_suspending.load(Ordering::SeqCst)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
         {
             return false;
         }
@@ -2645,7 +2649,15 @@ impl UccdBackend for LiveUccdBackend {
                 }
                 self.sysfs
                     .write(&path, if status { "1" } else { "0" })
-                    .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
+                    .map_err(|e| {
+                        tracing::warn!(
+                            path = %path.display(),
+                            status,
+                            error = %e,
+                            "set_fn_lock_status: failed writing sysfs value"
+                        );
+                        "Failed to write Fn-Lock status".to_string()
+                    })?;
                 let (persisted_opt, dur_unknown) = self.update_settings_with_commit_deferred(
                     |s| {
                         s.fn_lock_enabled = Some(status);
@@ -2704,7 +2716,14 @@ impl UccdBackend for LiveUccdBackend {
                     ucc_hardware::PlatformError::Unsupported(_) => {
                         "Fn-Lock control is not supported on this device".to_string()
                     }
-                    other => format!("Failed to write Fn-Lock status: {other}"),
+                    other => {
+                        tracing::warn!(
+                            status,
+                            error = %other,
+                            "set_fn_lock_status: failed writing platform Fn-Lock"
+                        );
+                        "Failed to write Fn-Lock status".to_string()
+                    }
                 })?;
                 let (persisted_opt, dur_unknown) = self.update_settings_with_commit_deferred(
                     |s| {
@@ -4059,7 +4078,8 @@ impl LiveUccdBackend {
                             .saturating_add(1);
                         let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
                             || self.cooler_suspending.load(Ordering::SeqCst)
-                            || self.is_ec_poisoned();
+                            || self.is_ec_poisoned()
+                            || self.is_tx_journal_blocked();
                         Some((
                             committed_phys_src,
                             wc_connected,

@@ -2139,16 +2139,38 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn apply_charging_settings_for_profile_arbited(&self, profile: &UccProfile) {
-        let _ = self.run_arbited_write(
-            ucc_daemon_core::HardwareDomain::Ec,
-            ucc_daemon_core::ArbiterPriority::P2Interactive,
-            || {
-                let Some(_op_guard) = self.enter_hardware_op() else {
-                    return;
-                };
-                self.apply_charging_settings_for_profile_inner(profile, true);
-            },
-        );
+        let needs_ec =
+            self.charging_profile_paths().is_none() && profile.charging.charging_profile.is_some();
+        let run_inner = || {
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return;
+            };
+            self.apply_charging_settings_for_profile_inner(profile, true);
+        };
+        let sysfs_admitted = self
+            .run_arbited_write(
+                ucc_daemon_core::HardwareDomain::SysfsDevice,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                || {
+                    if needs_ec && !self.is_ec_poisoned() {
+                        let _ = self.run_arbited_write(
+                            ucc_daemon_core::HardwareDomain::Ec,
+                            ucc_daemon_core::ArbiterPriority::P2Interactive,
+                            run_inner,
+                        );
+                    } else {
+                        run_inner();
+                    }
+                },
+            )
+            .is_some();
+        if !sysfs_admitted && needs_ec {
+            let _ = self.run_arbited_write(
+                ucc_daemon_core::HardwareDomain::Ec,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                run_inner,
+            );
+        }
     }
 
     fn apply_charging_settings_for_profile_inner(

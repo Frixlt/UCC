@@ -1528,24 +1528,30 @@ impl LiveUccdBackend {
         }
 
         if drifted {
-            let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.write_aborted_by_shutdown()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
-                || !self.allows_runtime_mutation()
-                || self.is_tx_journal_blocked()
-                || self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch
-                || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
-            {
-                return;
-            }
-            let attempt = self.cpu_reapply_attempts.fetch_add(1, Ordering::SeqCst) + 1;
-            if attempt <= MAX_REAPPLY_ATTEMPTS {
-                let active = self.read_rw(&self.active_profile).clone();
-                let _ = self.apply_cpu_settings_inner(&active, false, true, false, None);
-            }
-            drop(_guard);
-            self.flush_pending_facade_partial_degraded();
+            let _ = self.run_arbited_write(
+                ucc_daemon_core::HardwareDomain::SysfsCpu,
+                ucc_daemon_core::ArbiterPriority::P4Telemetry,
+                || {
+                    let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                    if self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+                        || !self.allows_runtime_mutation()
+                        || self.is_tx_journal_blocked()
+                        || self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch
+                        || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
+                    {
+                        return;
+                    }
+                    let attempt = self.cpu_reapply_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if attempt <= MAX_REAPPLY_ATTEMPTS {
+                        let active = self.read_rw(&self.active_profile).clone();
+                        let _ = self.apply_cpu_settings_inner(&active, false, true, false, None);
+                    }
+                    drop(_guard);
+                    self.flush_pending_facade_partial_degraded();
+                },
+            );
         }
     }
 }

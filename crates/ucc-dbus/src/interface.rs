@@ -618,20 +618,20 @@ where
             Ok(Err(panic_msg)) => {
                 tracing::error!("{label} offload worker panicked: {panic_msg}");
                 Err(zbus::fdo::Error::Failed(format!(
-                    "{label} offload worker panicked: {panic_msg}"
+                    "{label} offload worker panicked ({lane:?})"
                 )))
             }
             Err(_) => {
                 tracing::error!("{label} offload worker closed channel unexpectedly");
                 Err(zbus::fdo::Error::Failed(format!(
-                    "{label} offload worker terminated unexpectedly"
+                    "{label} offload worker terminated unexpectedly ({lane:?})"
                 )))
             }
         },
         Err(err) => {
             tracing::error!("Failed to dispatch {label} offload job: {err}");
             Err(zbus::fdo::Error::Failed(format!(
-                "Failed to dispatch {label} offload job: {err}"
+                "{label} offload worker unavailable ({lane:?})"
             )))
         }
     }
