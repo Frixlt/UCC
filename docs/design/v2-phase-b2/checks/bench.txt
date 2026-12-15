@@ -1,0 +1,5 @@
+1200 frames · damage (668, 171, 494, 100) · 209.11 µs/frame · 0.261% of one core at 12.5 fps (render time only)
+1200 frames · damage (668, 171, 494, 100) · 208.15 µs/frame · 0.260% of one core at 12.5 fps (render time only)
+1200 frames · damage (668, 171, 494, 100) · 211.56 µs/frame · 0.264% of one core at 12.5 fps (render time only)
+1200 frames · damage (668, 171, 494, 100) · 209.21 µs/frame · 0.262% of one core at 12.5 fps (render time only)
+1200 frames · damage (668, 171, 494, 100) · 209.35 µs/frame · 0.262% of one core at 12.5 fps (render time only)

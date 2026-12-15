@@ -1,0 +1,11 @@
+Cargo.toml: 1.2.0
+tools/Cargo.toml: 1.2.0
+CMakeLists.txt: 1.2.0
+libucc-dbus/CMakeLists.txt: 1.2.0
+PKGBUILD: 1.2.0
+ucc.spec: 1.2.0
+package.nix: 1.2.0
+debian/changelog: 1.2.0
+kernel/uwcc-rs/dkms.conf: 1.2.0
+kernel/uwcc-rs/packaging/arch/PKGBUILD: 1.2.0
+All 10 versioned manifests match 1.2.0

@@ -1,0 +1,7 @@
+PASS Hyprland ARGB8888 alpha=191 advertised=ext_background_effect_manager_v1 blur_request=True opaque_region suspend→resume→HC→dark
+PASS Hyprland ARGB8888 alpha=191 advertised=None blur_request=False opaque_region suspend→resume→HC→dark
+PASS KDE ARGB8888 alpha=191 advertised=org_kde_kwin_blur_manager blur_request=True opaque_region suspend→resume→HC→dark
+PASS GNOME ARGB8888 alpha=255 advertised=None blur_request=False opaque_region suspend→resume→HC→dark
+PASS GNOME ARGB8888 alpha=255 advertised=org_kde_kwin_blur_manager blur_request=False opaque_region suspend→resume→HC→dark
+PASS KDE ARGB8888 alpha=255 advertised=None blur_request=False opaque_region suspend→resume→HC→dark
+PASS unknown ARGB8888 alpha=255 advertised=None blur_request=False opaque_region suspend→resume→HC→dark

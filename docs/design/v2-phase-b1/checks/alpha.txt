@@ -1,0 +1,10 @@
+dark: sidebar alpha=191 window alpha=217 min=191 max=255
+light: sidebar alpha=191 window alpha=217 min=191 max=255
+hcDark: sidebar alpha=255 window alpha=255 min=255 max=255
+hcLight: sidebar alpha=255 window alpha=255 min=255 max=255
+compact.png 860x600 alpha[min,max] 140 255
+dark.png 1200x780 alpha[min,max] 191 255
+fallback.png 960x700 alpha[min,max] 255 255
+hcDark.png 1200x780 alpha[min,max] 255 255
+hcLight.png 1200x780 alpha[min,max] 255 255
+light.png 1200x780 alpha[min,max] 191 255

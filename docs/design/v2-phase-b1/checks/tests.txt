@@ -1,0 +1,28 @@
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+cargo 1.99.1 (5f94df478 2026-08-27)
+cargo fmt --all -- --check PASS
+cargo clippy --locked --offline -p ucc-i18n -p ucc-ui --all-targets -- -D warnings PASS
+cargo test --locked --offline -p ucc-i18n -p ucc-ui -- --nocapture
+running 2 tests
+test tests::catalogs_and_fallback ... ok
+test tests::cldr_cardinals ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 2 tests
+test threads::tests::exact_wrap_for_every_scanline ... ok
+AC: 36000 pixel pairs match x+1, 12270 changed, 100 dirty rows
+Battery, mode 0: 600 idle steps, 0 frames, 0 ticks, no deadline
+Battery, mode 1: 600 idle steps, 0 frames, 0 ticks, no deadline
+Battery, mode 2: 600 idle steps, 0 frames, 0 ticks, no deadline
+Hidden: 600 redraw requests, 0 frames, 0 ticks, resume at same phase
+test tests::software_shell ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ldd and selected cargo trees PASS (0 banned matches)
+uccd tree -e normal,build,features (workspace paths normalized)
+HEAD cce34235  22e0dd7d271b90b830068b8d6d7af750fc4431a4acff5248d925bc2b430142b0
+B1             22e0dd7d271b90b830068b8d6d7af750fc4431a4acff5248d925bc2b430142b0

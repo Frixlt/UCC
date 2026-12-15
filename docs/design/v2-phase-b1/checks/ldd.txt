@@ -1,0 +1,13 @@
+	linux-vdso.so.1
+	libfontconfig.so.1 => /usr/lib/libfontconfig.so.1
+	libgcc_s.so.1 => /usr/lib/libgcc_s.so.1
+	libm.so.6 => /usr/lib/libm.so.6
+	libc.so.6 => /usr/lib/libc.so.6
+	/lib64/ld-linux-x86-64.so.2 => /usr/lib64/ld-linux-x86-64.so.2
+	libfreetype.so.6 => /usr/lib/libfreetype.so.6
+	libexpat.so.1 => /usr/lib/libexpat.so.1
+	libz.so.1 => /usr/lib/libz.so.1
+	libbz2.so.1.0 => /usr/lib/libbz2.so.1.0
+	libpng16.so.16 => /usr/lib/libpng16.so.16
+	libbrotlidec.so.1 => /usr/lib/libbrotlidec.so.1
+	libbrotlicommon.so.1 => /usr/lib/libbrotlicommon.so.1

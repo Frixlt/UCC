@@ -1,0 +1,11 @@
+cargo fmt --all -- --check PASS
+cargo clippy --locked -p ucc-i18n -p ucc-ui --all-targets -- -D warnings PASS
+cargo clippy --locked -p ucc-i18n -p ucc-ui --all-targets --features render-png -- -D warnings PASS
+cargo test --locked -p ucc-i18n -p ucc-ui PASS
+uccd package list identical to B1
+Linux ldd and resolved cargo tree PASS
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings PASS
+xtask check-versions PASS
+uccd normal,build,features (normalized paths) cce34235 == B2, 681 lines
+22e0dd7d271b90b830068b8d6d7af750fc4431a4acff5248d925bc2b430142b0  base-tree
+22e0dd7d271b90b830068b8d6d7af750fc4431a4acff5248d925bc2b430142b0  now-tree

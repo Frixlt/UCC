@@ -1,0 +1,368 @@
+ab_glyph v0.2.32
+ab_glyph_rasterizer v0.1.10
+accesskit v0.25.2
+accesskit_atspi_common v0.21.1
+accesskit_consumer v0.39.2
+accesskit_unix v0.24.1
+accesskit_winit v0.34.2
+adler2 v2.0.1
+ahash v0.8.15
+allocator-api2 v0.2.22
+annotate-snippets v0.12.18
+anstyle v1.0.14
+arboard v3.7.0
+arc-swap v1.9.3
+arrayref v0.3.9
+arrayvec v0.7.9
+as-raw-xcb-connection v1.0.1
+async-broadcast v0.7.2
+async-channel v2.5.0
+async-executor v1.14.1
+async-io v2.6.0
+async-lock v3.5.0
+async-process v2.5.0
+async-recursion v1.2.0 (proc-macro)
+async-signal v0.2.14
+async-task v4.7.1
+async-trait v0.1.92 (proc-macro)
+atomic-waker v1.1.2
+atspi v0.29.0
+atspi-common v0.13.0
+atspi-proxies v0.13.0
+autocfg v1.5.1
+base64 v0.23.1
+bitflags v2.13.2
+blocking v1.7.0
+by_address v1.2.1
+bytemuck v1.25.2
+bytemuck_derive v1.12.1 (proc-macro)
+byteorder-lite v0.1.0
+bytes v1.12.1
+calloop v0.13.0
+calloop v0.14.5
+calloop-wayland-source v0.3.0
+calloop-wayland-source v0.4.1
+cc v1.12.0
+cfg-if v1.0.5
+cfg_aliases v0.2.2
+chrono v0.4.45
+clru v0.6.3
+color_quant v1.1.0
+concurrent-queue v2.5.0
+const-field-offset v0.2.1
+const-field-offset-macro v0.2.1 (proc-macro)
+convert_case v0.10.0
+countme v3.0.1
+crc32fast v1.5.6
+critical-section v1.2.0
+crossbeam-deque v0.8.8
+crossbeam-epoch v0.9.21
+crossbeam-queue v0.3.14
+crossbeam-utils v0.8.23
+ctor v0.10.1
+cursor-icon v1.2.0
+data-url v0.3.2
+derive_more v2.1.1
+derive_more-impl v2.1.1 (proc-macro)
+displaydoc v0.2.7 (proc-macro)
+dlib v0.5.3
+downcast-rs v1.2.1
+dpi v0.1.2
+either v1.19.0
+endi v1.1.1
+enumflags2 v0.7.12
+enumflags2_derive v0.7.12 (proc-macro)
+equivalent v1.0.3
+errno v0.3.14
+euclid v0.22.14
+event-listener v5.4.2
+event-listener-strategy v0.5.4
+fastrand v2.5.0
+fdeflate v0.3.7
+field-offset v0.3.6
+find-msvc-tools v0.1.16
+fixed_decimal v0.7.3
+flate2 v1.1.11
+float-cmp v0.9.0
+foldhash v0.2.0
+font-types v0.12.7
+fontdb v0.24.0
+fontique v0.12.0
+form_urlencoded v1.2.3
+futures v0.3.34
+futures-channel v0.3.34
+futures-core v0.3.34
+futures-executor v0.3.34
+futures-io v0.3.34
+futures-lite v2.6.1
+futures-macro v0.3.34 (proc-macro)
+futures-sink v0.3.34
+futures-task v0.3.34
+futures-util v0.3.34
+gethostname v1.1.0
+getrandom v0.4.3
+gif v0.14.2
+harfrust v0.12.0
+hashbrown v0.14.5
+hashbrown v0.16.1
+hashbrown v0.17.1
+heck v0.5.0
+hex v0.4.3
+htmlparser v0.2.1
+i-slint-backend-selector v1.19.1
+i-slint-backend-winit v1.19.1
+i-slint-common v1.19.1
+i-slint-compiler v1.19.1
+i-slint-core v1.19.1
+i-slint-core-macros v1.19.1 (proc-macro)
+i-slint-renderer-software v1.19.1
+iana-time-zone v0.1.65
+icu_collections v2.4.0
+icu_decimal v2.4.0
+icu_decimal_data v2.4.0
+icu_locale_core v2.4.0
+icu_locale_fallback v2.4.0
+icu_locale_fallback_data v2.4.0
+icu_normalizer v2.4.0
+icu_normalizer_data v2.4.0
+icu_plurals v2.4.0
+icu_plurals_data v2.4.0
+icu_properties v2.4.0
+icu_properties_data v2.4.0
+icu_provider v2.4.0
+icu_segmenter v2.4.0
+icu_segmenter_data v2.4.0
+idna v1.1.0
+idna_adapter v1.2.2
+image v0.25.10
+image-webp v0.2.4
+imagesize v0.15.0
+imgref v1.12.3
+indexmap v2.14.2
+itertools v0.15.0
+itoa v1.0.18
+ksni v0.3.8
+kurbo v0.13.1
+lazy_static v1.5.1
+libc v0.2.191
+libloading v0.8.9
+libm v0.2.16
+linebender_resource_handle v0.1.1
+linux-raw-sys v0.12.1
+linux-raw-sys v0.4.15
+litemap v0.8.3
+lock_api v0.4.14
+log v0.4.35
+lyon_algorithms v1.0.22
+lyon_extra v1.1.0
+lyon_geom v1.0.20
+lyon_path v1.0.19
+matchers v0.2.0
+memchr v2.8.3
+memmap2 v0.9.12
+memoffset v0.9.1
+miniz_oxide v0.8.9
+miniz_oxide v0.9.1
+mio v1.2.4
+moxcms v0.8.1
+natord v1.0.9
+nix v0.32.0
+nu-ansi-term v0.50.3
+num-traits v0.2.19
+num_enum v0.7.6
+num_enum_derive v0.7.6 (proc-macro)
+once_cell v1.21.4
+ordered-stream v0.2.0
+owned_ttf_parser v0.25.1
+parking v2.2.1
+parking_lot v0.12.5
+parking_lot_core v0.9.12
+parlance v0.1.1
+parley v0.12.0
+parley_data v0.12.0
+parley_emoji v0.12.0
+parley_engine v0.12.0
+pastey v0.2.3 (proc-macro)
+percent-encoding v2.3.2
+phf v0.14.0
+phf_generator v0.14.0
+phf_macros v0.14.0 (proc-macro)
+phf_shared v0.14.0
+pico-args v0.5.0
+pin-project v1.2.0
+pin-project-internal v1.2.0 (proc-macro)
+pin-project-lite v0.2.19
+pin-utils v0.1.1
+pin-weak v1.1.0
+piper v0.2.5
+pkg-config v0.3.34
+png v0.18.1
+polling v3.11.0
+polycool v0.4.0
+portable-atomic v1.15.0
+potential_utf v0.1.6
+proc-macro-crate v3.5.0
+proc-macro2 v1.0.107
+pulldown-cmark v0.13.6
+pxfm v0.1.30
+quick-error v2.0.1
+quick-xml v0.41.0
+quote v1.0.47
+raw-window-handle v0.6.2
+rayon v1.12.0
+rayon-core v1.13.0
+read-fonts v0.41.0
+regex-automata v0.4.18
+regex-syntax v0.8.11
+resvg v0.49.0
+rgb v0.8.53
+rowan v0.17.0
+roxmltree v0.21.2
+rspolib v0.1.2
+rustc-hash v1.1.0
+rustc_version v0.4.1
+rustix v0.38.44
+rustix v1.1.6
+rustversion v1.0.23 (proc-macro)
+scoped-tls v1.0.1
+scoped-tls-hkt v0.1.5
+scopeguard v1.2.0
+sctk-adwaita v0.10.1
+semver v1.0.28
+serde v1.0.230
+serde_core v1.0.230
+serde_derive v1.0.230 (proc-macro)
+serde_json v1.0.157
+serde_repr v0.1.21 (proc-macro)
+sharded-slab v0.1.7
+shlex v2.0.1
+signal-hook-registry v1.4.8
+simd-adler32 v0.3.10
+simplecss v0.2.2
+siphasher v1.0.4
+skrifa v0.44.0
+slab v0.4.12
+slint v1.19.1
+slint-build v1.19.1
+slint-macros v1.19.1 (proc-macro)
+slotmap v1.1.1
+smallvec v1.16.5
+smithay-client-toolkit v0.19.2
+smithay-client-toolkit v0.20.0
+smithay-clipboard v0.7.3
+smol_str v0.2.2
+smol_str v0.3.7
+snafu v0.8.9
+snafu-derive v0.8.9 (proc-macro)
+socket2 v0.6.5
+softbuffer v0.4.8 (third_party/softbuffer)
+spin_on v0.1.1
+stable_deref_trait v1.2.1
+static_assertions v1.1.0
+strict-num v0.1.1
+strum v0.28.0
+strum_macros v0.28.0 (proc-macro)
+svgtypes v0.16.2
+swash v0.2.10
+syn v2.0.119
+syn v3.0.10
+synstructure v0.14.0
+sys-locale v0.3.2
+taffy v0.15.1
+text-size v1.1.1
+thiserror v1.0.69
+thiserror v2.0.21
+thiserror-impl v1.0.69 (proc-macro)
+thiserror-impl v2.0.21 (proc-macro)
+thread_local v1.1.10
+tiny-skia v0.11.4
+tiny-skia v0.12.0
+tiny-skia-path v0.11.4
+tiny-skia-path v0.12.0
+tiny-xlib v0.2.5
+tinystr v0.8.5
+tinyvec v1.13.3
+tokio v1.54.1
+tokio-macros v2.7.2 (proc-macro)
+toml_datetime v1.1.3+spec-1.1.0
+toml_edit v0.25.19+spec-1.1.0
+toml_parser v1.1.5+spec-1.1.0
+toml_writer v1.2.0+spec-1.1.0
+tracing v0.1.44
+tracing-attributes v0.1.31 (proc-macro)
+tracing-core v0.1.36
+tracing-log v0.2.0
+tracing-subscriber v0.3.23
+ttf-parser v0.25.1
+typed-index-collections v3.5.0
+ucc-config v1.2.0 (crates/ucc-config)
+ucc-contracts v1.2.0 (crates/ucc-contracts)
+ucc-core v1.2.0 (crates/ucc-core)
+ucc-dbus v1.2.0 (crates/ucc-dbus)
+ucc-desktop v1.2.0 (crates/ucc-desktop)
+ucc-i18n v1.2.0 (crates/ucc-i18n)
+ucc-ui v1.2.0 (crates/ucc-ui)
+unicase v2.10.0
+unicode-bidi v0.3.18
+unicode-ident v1.0.27
+unicode-linebreak v0.1.5
+unicode-script v0.5.9
+unicode-segmentation v1.13.3
+unicode-vo v0.1.0
+unicode-width v0.2.3
+unicode-xid v0.2.6
+url v2.5.9
+usvg v0.49.0
+utf8_iter v1.1.0
+utf_types v1.0.0
+uuid v1.29.1
+version_check v0.9.5
+vtable v0.5.1
+vtable-macro v0.5.1 (proc-macro)
+wayland-backend v0.3.17
+wayland-client v0.31.15
+wayland-csd-frame v0.3.0
+wayland-cursor v0.31.14
+wayland-protocols v0.32.13
+wayland-protocols-experimental v20250721.0.1
+wayland-protocols-misc v0.3.12
+wayland-protocols-plasma v0.3.12
+wayland-protocols-wlr v0.3.12
+wayland-scanner v0.31.11 (proc-macro)
+wayland-sys v0.31.11
+webbrowser v1.2.8
+weezl v0.1.12
+winit v0.30.13
+winnow v1.0.5
+writeable v0.6.4
+x11-dl v2.21.0
+x11rb v0.13.2
+x11rb-protocol v0.13.2
+xcursor v0.3.11
+xkbcommon-dl v0.4.2
+xkeysym v0.2.1
+xmlwriter v0.1.0
+yazi v0.2.2
+yeslogic-fontconfig-sys v6.0.2
+yoke v0.8.4
+yoke-derive v0.8.4 (proc-macro)
+zbus v5.19.0
+zbus-lockstep v0.5.2
+zbus-lockstep-macros v0.5.2 (proc-macro)
+zbus_macros v5.19.0 (proc-macro)
+zbus_names v4.3.5
+zbus_xml v5.2.1
+zcheapstr v1.2.0
+zeno v0.3.3
+zerocopy v0.8.66
+zerofrom v0.1.8
+zerofrom-derive v0.1.8 (proc-macro)
+zerotrie v0.2.5
+zerovec v0.11.9
+zerovec-derive v0.11.7 (proc-macro)
+zmij v1.0.23
+zune-core v0.5.4
+zune-jpeg v0.5.15
+zvariant v5.15.1
+zvariant_derive v5.15.1 (proc-macro)
+zvariant_utils v4.2.0

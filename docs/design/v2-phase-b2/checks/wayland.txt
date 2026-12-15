@@ -1,0 +1,26 @@
+Error watching for xdg desktop settings: Failed to connect to address `unix:path=/nonexistent/ucc-b2-mock`: Operation not permitted (os error 1)
+Hyprland 0 ARGB 191 blur True damage [(0, 0, 1200, 780)]
+Hyprland 5 ARGB 191 blur True damage [(668, 171, 494, 100)]
+Hyprland 9 ARGB 191 blur True damage [(668, 171, 494, 100)]
+Error watching for xdg desktop settings: Failed to connect to address `unix:path=/nonexistent/ucc-b2-mock`: Operation not permitted (os error 1)
+Hyprland idle (unfocused): no frames
+Hyprland fractional scale 1.25 OK
+Hyprland total child CPU 0.0786s / 6.281s active = 1.25% of one core (includes start/stop, mock IPC)
+KDE 0 ARGB 191 blur True damage [(0, 0, 1200, 780)]
+KDE 5 ARGB 191 blur True damage [(668, 171, 494, 100)]
+KDE 9 ARGB 191 blur True damage [(668, 171, 494, 100)]
+Error watching for xdg desktop settings: Failed to connect to address `unix:path=/nonexistent/ucc-b2-mock`: Operation not permitted (os error 1)
+KDE idle (unfocused): no frames
+KDE fractional scale 1.25 OK
+KDE total child CPU 0.0861s / 6.348s active = 1.36% of one core (includes start/stop, mock IPC)
+GNOME 0 ARGB 255 blur False damage [(0, 0, 1200, 780)]
+GNOME 5 ARGB 255 blur False damage [(668, 171, 494, 100)]
+GNOME 9 ARGB 255 blur False damage [(668, 171, 494, 100)]
+Error watching for xdg desktop settings: Failed to connect to address `unix:path=/nonexistent/ucc-b2-mock`: Operation not permitted (os error 1)
+GNOME idle (unfocused): no frames
+GNOME fractional scale 1.25 OK
+GNOME total child CPU 0.0737s / 6.349s active = 1.16% of one core (includes start/stop, mock IPC)
+Hyprland 0 ARGB 191 blur True damage [(0, 0, 1200, 780)]
+Battery: 0 frames for 2.3s after initial data
+Hyprland idle (unfocused): no frames
+Hyprland fractional scale 1.25 OK

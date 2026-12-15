@@ -1,0 +1,14 @@
+   Compiling ucc-ui v1.2.0 (/home/frixit/Projects/ucc-rusted/crates/ucc-ui)
+error[E0453]: allow(unsafe_code) incompatible with previous forbid
+   --> OUT_DIR/shell.rs:158:10
+    |
+158 |          ItemTreeVTable_static ! (static VT for self :: InnerShell) ;
+    |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ overruled by previous forbid
+    |
+   ::: crates/ucc-ui/src/main.rs:1:11
+    |
+  1 | #![forbid(unsafe_code)]
+    |           ----------- `forbid` level set here
+    |
+    = note: this error originates in the macro `ItemTreeVTable_static` (in Nightly builds, run with -Z macro-backtrace for more info)
+

@@ -1,0 +1,15 @@
+ucc-ui v1.2.0 (crates/ucc-ui)
+├── i-slint-backend-winit v1.19.1
+│   [build-dependencies]
+├── serde v1.0.230
+├── serde_json v1.0.157
+├── slint v1.19.1
+├── tokio v1.54.1
+├── ucc-contracts v1.2.0 (crates/ucc-contracts)
+├── ucc-core v1.2.0 (crates/ucc-core)
+├── ucc-dbus v1.2.0 (crates/ucc-dbus)
+├── ucc-desktop v1.2.0 (crates/ucc-desktop)
+├── ucc-i18n v1.2.0 (crates/ucc-i18n)
+└── zbus v5.19.0
+[build-dependencies]
+└── slint-build v1.19.1

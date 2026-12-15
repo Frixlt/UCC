@@ -1,0 +1,14 @@
+Embedded palettes match tokens.json
+dark     #FFFFFF >=   3   min 3.591   border.strong / card 65% over 60%   (1190)
+dark     #FFFFFF >= 4.5   min 5.321   status.danger / card 65% over 60%   (2042)
+dark     #000000 >=   3   min 5.459   border.strong / card 100% over 100%   (1190)
+dark     #000000 >= 4.5   min 8.088   status.danger / card 100% over 100%   (2042)
+light    #FFFFFF >=   3   min 4.194   border.strong / sidebar 100%   (1190)
+light    #FFFFFF >= 4.5   min 6.645   accent.default / sidebar 100%   (2042)
+light    #000000 >=   3   min 3.203   border.strong / sidebar 55%   (1190)
+light    #000000 >= 4.5   min 5.075   accent.default / sidebar 55%   (2042)
+hcDark   #FFFFFF >=   7   min 9.176   status.danger / OSD   (439)
+hcDark   #000000 >=   7   min 9.176   status.danger / OSD   (439)
+hcLight  #FFFFFF >=   7   min 9.965   chart.cursor / OSD   (439)
+hcLight  #000000 >=   7   min 9.965   chart.cursor / OSD   (439)
+PASS
