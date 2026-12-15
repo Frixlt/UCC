@@ -13,9 +13,7 @@
 
 use serde_json::json;
 use std::collections::VecDeque;
-#[cfg(unix)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use ucc_contracts::{
@@ -148,6 +146,16 @@ struct ScriptedPipeConn {
     first_read_gate: Option<Gate>,
     after_first_read_gate: Option<Gate>,
     first_read_done: bool,
+    on_pre_read_caller: Option<Arc<AtomicBool>>,
+    on_drop: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for ScriptedPipeConn {
+    fn drop(&mut self) {
+        if let Some(ref flag) = self.on_drop {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl ScriptedPipeConn {
@@ -169,6 +177,8 @@ impl ScriptedPipeConn {
             first_read_gate: None,
             after_first_read_gate: None,
             first_read_done: false,
+            on_pre_read_caller: None,
+            on_drop: None,
         };
         (conn, outgoing)
     }
@@ -215,6 +225,9 @@ impl NamedPipeConnection for ScriptedPipeConn {
     }
 
     fn pre_read_caller_identity(&self) -> Option<CallerIdentity> {
+        if let Some(ref flag) = self.on_pre_read_caller {
+            flag.store(true, Ordering::SeqCst);
+        }
         if self.use_default_pre_methods {
             None
         } else {
@@ -551,12 +564,14 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
     );
     c1.first_read_gate = Some(gate.clone());
 
-    let (c2, o2) = ScriptedPipeConn::new(
+    let (mut c2, o2) = ScriptedPipeConn::new(
         None,
         Some("pid:9".to_string()),
         CallerIdentity::interactive("IU:sid:S-1-5-21-9"),
         vec![ping_frame(2)],
     );
+    let c2_dropped = Arc::new(AtomicBool::new(false));
+    c2.on_drop = Some(Arc::clone(&c2_dropped));
 
     let transport = ScriptedTransport::new(vec![c1, c2]);
     let accepted = transport.accepted_count();
@@ -569,11 +584,15 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
     let g = gate.clone();
     let releaser = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while accepted.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+        while (accepted.load(Ordering::SeqCst) < 2 || !c2_dropped.load(Ordering::SeqCst))
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
-        // c2 has worker_acquire_timeout == Duration::ZERO, so a short margin after accept suffices.
-        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            c2_dropped.load(Ordering::SeqCst),
+            "c2 must be rejected and dropped before releasing c1"
+        );
         g.release();
     });
     let stats = server.run_until_shutdown().unwrap();
@@ -592,12 +611,14 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
         vec![ping_frame(1)],
     );
     s1.first_read_gate = Some(gate2.clone());
-    let (s2, so2) = ScriptedPipeConn::new(
+    let (mut s2, so2) = ScriptedPipeConn::new(
         Some(CallerIdentity::privileged("SY")),
         None,
         CallerIdentity::privileged("SY"),
         vec![ping_frame(2)],
     );
+    let s2_pre_read = Arc::new(AtomicBool::new(false));
+    s2.on_pre_read_caller = Some(Arc::clone(&s2_pre_read));
     let transport2 = ScriptedTransport::new(vec![s1, s2]);
     let accepted2 = transport2.accepted_count();
     let server2 =
@@ -610,14 +631,16 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
     let acc2 = Arc::clone(&accepted2);
     let killer = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while acc2.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        while (acc2.load(Ordering::SeqCst) < 2 || !s2_pre_read.load(Ordering::SeqCst))
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(
-            acc2.load(Ordering::SeqCst) >= 2,
-            "s2 must be accepted and queued in worker-permit acquire before shutdown"
+            acc2.load(Ordering::SeqCst) >= 2 && s2_pre_read.load(Ordering::SeqCst),
+            "s2 must be accepted and enter acquire_worker_permit before shutdown"
         );
-        // Yield briefly so the accept loop enters acquire_worker_permit for s2.
+        // Yield briefly so the accept loop blocks inside acquire_worker_permit condvar wait.
         std::thread::sleep(Duration::from_millis(10));
         srv2.request_shutdown();
         g2.release();

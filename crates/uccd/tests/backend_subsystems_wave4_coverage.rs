@@ -1491,9 +1491,18 @@ fn backend_sync_fan_wmi_gates_activate_aborts_and_suspend_resume_paths() {
         }));
         backend.on_system_resume_epoch(epoch1);
         *hook_p.on_reset_deadman_lease.lock().unwrap() = None;
+        assert_ne!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            ucc_contracts::LifecycleState::Running,
+            "superseded resume epoch1 must not transition lifecycle to Running"
+        );
 
         // Recover back to Running cleanly, then test superseding sleep_epoch inside sync_mode_button_ec_enable().
         backend.on_system_resume();
+        assert_eq!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            ucc_contracts::LifecycleState::Running
+        );
         assert!(backend.set_mode_button_action("cycle_profiles".to_string()));
         backend.on_system_suspend();
         let epoch2 = backend.begin_sleep_epoch();
@@ -1508,6 +1517,15 @@ fn backend_sync_fan_wmi_gates_activate_aborts_and_suspend_resume_paths() {
         }));
         backend.on_system_resume_epoch(epoch2);
         *hook_p.on_set_mode_enable.lock().unwrap() = None;
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "hook must have fired on epoch2"
+        );
+        assert_eq!(
+            backend.begin_sleep_epoch(),
+            epoch2 + 2,
+            "superseded resume epoch2 hook must have incremented sleep_epoch"
+        );
     }
 
     // Case C: activate_hardware abort checkpoints + journal-blocked lightbar (line 2468).

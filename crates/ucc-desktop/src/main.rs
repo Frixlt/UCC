@@ -1613,7 +1613,17 @@ async fn main() {
         biased;
         _ = conn_rx.wait_for(|&stop| stop) => return,
         res = tokio::time::timeout(rpc_timeout_duration(), connect_uccd()) => {
-            res.ok().and_then(Result::ok)
+            match res {
+                Ok(Ok(pair)) => Some(pair),
+                Ok(Err(err)) => {
+                    warn!("Initial uccd D-Bus connection failed: {err}");
+                    None
+                }
+                Err(_) => {
+                    warn!("Initial uccd D-Bus connection timed out");
+                    None
+                }
+            }
         }
     };
     if let Some((ref conn, ref proxy)) = conn_pair {

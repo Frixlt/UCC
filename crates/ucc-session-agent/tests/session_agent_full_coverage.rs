@@ -559,7 +559,6 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     );
 
     // 2. Cached path: UnknownMethod -> falls back to TriggerLightbarAnimation(false)
-    tokio::time::sleep(Duration::from_millis(150)).await;
     uccd_state.lock().unwrap().lightbar_mode = LightbarRpcMode::UnknownMethod;
     append_external_notify_event(&feed_path, 2);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -571,7 +570,6 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     assert_eq!(uccd_state.lock().unwrap().lightbar_anim_calls, vec![false]);
 
     // 3. Cached path: Failed RPC -> logs warning without panicking
-    tokio::time::sleep(Duration::from_millis(150)).await;
     uccd_state.lock().unwrap().lightbar_mode = LightbarRpcMode::Failed;
     append_external_notify_event(&feed_path, 3);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -609,6 +607,8 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     notif_state.lock().unwrap().inhibited = false;
     tokio::time::sleep(Duration::from_millis(150)).await;
     append_external_notify_event(&feed_path, 5);
+    // Allow FIFO event 5 to be consumed while cached_ctx still holds `disabled_lb`.
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     // 6. Uncached path: clear cached_ctx via empty PowerPolicyChanged + LightbarSettingsChanged
     MockUccd::power_policy_changed(uccd_iface.signal_emitter(), "{}".to_string())
@@ -636,7 +636,6 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     assert_eq!(uccd_state.lock().unwrap().lightbar_notify_calls.len(), 4);
 
     // 6b. Uncached path with Failed RPC
-    tokio::time::sleep(Duration::from_millis(150)).await;
     uccd_state.lock().unwrap().lightbar_mode = LightbarRpcMode::Failed;
     append_external_notify_event(&feed_path, 7);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
