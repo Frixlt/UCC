@@ -807,80 +807,63 @@ fn write_rpc_timeout_duration() -> Duration {
 
 fn install_shutdown_watch() -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = watch::channel(false);
-    #[cfg(unix)]
-    let (mut sigint, mut sigterm, mut sighup) = {
-        // Register SIGINT/SIGTERM/SIGHUP handlers synchronously before spawning the background task
-        // and before acquiring the single-instance lock.
-        let sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-        {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGINT handler: {err}");
-                None
-            }
-        };
-        let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGTERM handler: {err}");
-                None
-            }
-        };
-        let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGHUP handler: {err}");
-                None
-            }
-        };
-        (sigint, sigterm, sighup)
+    // Register SIGINT/SIGTERM/SIGHUP handlers synchronously before spawning the background task
+    // and before acquiring the single-instance lock.
+    let mut sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+    {
+        Ok(s) => Some(s),
+        Err(err) => {
+            warn!("Failed to install SIGINT handler: {err}");
+            None
+        }
+    };
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        Ok(s) => Some(s),
+        Err(err) => {
+            warn!("Failed to install SIGTERM handler: {err}");
+            None
+        }
+    };
+    let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            warn!("Failed to install SIGHUP handler: {err}");
+            None
+        }
     };
     let task = tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            let sigint_fut = async {
-                match sigint.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Shutting down ucc-session-agent (SIGINT)");
-                    }
-                    None => std::future::pending::<()>().await,
+        let sigint_fut = async {
+            match sigint.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    info!("Shutting down ucc-session-agent (SIGINT)");
                 }
-            };
-            let sigterm_fut = async {
-                match sigterm.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Shutting down ucc-session-agent (SIGTERM)");
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let sighup_fut = async {
-                match sighup.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Shutting down ucc-session-agent (SIGHUP)");
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            tokio::select! {
-                _ = sigint_fut => {}
-                _ = sigterm_fut => {}
-                _ = sighup_fut => {}
+                None => std::future::pending::<()>().await,
             }
-        }
-        #[cfg(not(unix))]
-        {
-            match tokio::signal::ctrl_c().await {
-                Ok(()) => info!("Shutting down ucc-session-agent (SIGINT)"),
-                Err(err) => {
-                    warn!("SIGINT listener failed: {err}");
-                    std::future::pending::<()>().await;
+        };
+        let sigterm_fut = async {
+            match sigterm.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    info!("Shutting down ucc-session-agent (SIGTERM)");
                 }
+                None => std::future::pending::<()>().await,
             }
+        };
+        let sighup_fut = async {
+            match sighup.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    info!("Shutting down ucc-session-agent (SIGHUP)");
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = sigint_fut => {}
+            _ = sigterm_fut => {}
+            _ = sighup_fut => {}
         }
         tx.send_replace(true);
     });
