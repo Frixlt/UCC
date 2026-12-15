@@ -95,6 +95,20 @@ impl LeaseManager {
         (st.generation, st.leases.values().cloned().collect())
     }
 
+    /// Inspects a single active lease by `lease_id` after pruning expired leases without cloning
+    /// the full lease table.
+    pub(crate) fn inspect_active_lease_dual<R>(
+        &self,
+        lease_id: u64,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+        f: impl FnOnce(&LeaseHandle) -> R,
+    ) -> Option<R> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked_dual(&mut st, now_awake_ns, Some(now_boot));
+        st.leases.get(&lease_id).map(f)
+    }
+
     /// Returns the number of non-expired leases at `(now_awake_ns, now_boot)` without mutating state.
     #[must_use]
     pub fn active_count_dual(&self, now_awake_ns: u64, now_boot: BootTimestamp) -> usize {

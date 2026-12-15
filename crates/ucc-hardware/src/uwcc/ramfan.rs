@@ -718,19 +718,17 @@ impl RamFanController {
                     return Err(err);
                 }
             };
-            let m1 = match transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC1) {
-                Ok(v) => v,
-                Err(err) => {
-                    restore_prev(true, true, true);
-                    return Err(err);
+            if m0 != RAMFAN_HANDSHAKE_MAGIC0 && m0 != u8::MAX {
+                let m1 = match transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC1) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        restore_prev(true, true, true);
+                        return Err(err);
+                    }
+                };
+                if m1 != RAMFAN_HANDSHAKE_MAGIC1 && m1 != u8::MAX {
+                    return Ok(());
                 }
-            };
-            if m0 != RAMFAN_HANDSHAKE_MAGIC0
-                && m1 != RAMFAN_HANDSHAKE_MAGIC1
-                && m0 != u8::MAX
-                && m1 != u8::MAX
-            {
-                return Ok(());
             }
             if attempt < 5 {
                 std::thread::sleep(std::time::Duration::from_millis(1));

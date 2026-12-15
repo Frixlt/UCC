@@ -833,15 +833,49 @@ impl TelemetryCollector {
         let mut nvidia_devices = Vec::new();
         let mut amd_dgpu: Option<CachedAmdDgpu> = None;
 
-        for base in entries {
-            let vendor_raw = self.sysfs.read(&base.join("vendor")).ok();
-            if let Some(ref v_str) = vendor_raw {
-                if v_str.trim().eq_ignore_ascii_case(NVIDIA_PCI_VENDOR_ID) {
-                    let Ok(class) = self.sysfs.read(&base.join("class")) else {
-                        continue;
-                    };
-                    let cls = class.trim().to_ascii_lowercase();
-                    if !cls.starts_with("0x03") && !cls.starts_with("03") {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PciVendorKind {
+            Nvidia,
+            Amd,
+            Other,
+            Missing,
+        }
+        let is_display_class = |raw: &str| {
+            let t = raw.trim().as_bytes();
+            (t.len() >= 4
+                && t[0] == b'0'
+                && (t[1] == b'x' || t[1] == b'X')
+                && t[2] == b'0'
+                && t[3] == b'3')
+                || (t.len() >= 2 && t[0] == b'0' && t[1] == b'3')
+        };
+
+        for mut base in entries {
+            base.push("vendor");
+            let mut vendor_kind = PciVendorKind::Missing;
+            let _ = self.sysfs.read_with_str(&base, &mut |v_str| {
+                vendor_kind = if v_str.trim().eq_ignore_ascii_case(NVIDIA_PCI_VENDOR_ID) {
+                    PciVendorKind::Nvidia
+                } else if Self::parse_pci_hex_u16(v_str) == Some(0x1002) {
+                    PciVendorKind::Amd
+                } else {
+                    PciVendorKind::Other
+                };
+            });
+            base.pop();
+
+            match vendor_kind {
+                PciVendorKind::Nvidia => {
+                    base.push("class");
+                    let mut display_cls = false;
+                    let ok = self
+                        .sysfs
+                        .read_with_str(&base, &mut |class| {
+                            display_cls = is_display_class(class);
+                        })
+                        .is_ok();
+                    base.pop();
+                    if !ok || !display_cls {
                         continue;
                     }
                     let bdf_str = base
@@ -852,21 +886,21 @@ impl TelemetryCollector {
                     nvidia_devices.push(CachedNvidiaDevice::new(base, bdf_str));
                     continue;
                 }
-                if Self::parse_pci_hex_u16(v_str) != Some(0x1002) {
-                    continue;
-                }
+                PciVendorKind::Other => continue,
+                PciVendorKind::Amd | PciVendorKind::Missing => {}
             }
 
             if amd_dgpu.is_some() {
                 continue;
             }
 
-            let (vendor, dev_id) = if vendor_raw.is_some() {
-                let mut did = self
-                    .sysfs
-                    .read(&base.join("device"))
-                    .ok()
-                    .and_then(|s| Self::parse_pci_hex_u16(&s));
+            let (vendor, dev_id) = if vendor_kind == PciVendorKind::Amd {
+                base.push("device");
+                let mut did = None;
+                let _ = self.sysfs.read_with_str(&base, &mut |s| {
+                    did = Self::parse_pci_hex_u16(s);
+                });
+                base.pop();
                 if did.is_none() {
                     let (_, uevent_did) = Self::read_pci_vendor_device(self.sysfs.as_ref(), &base);
                     did = uevent_did;
@@ -879,29 +913,37 @@ impl TelemetryCollector {
             if vendor != Some(0x1002) {
                 continue;
             }
-            let Ok(class) = self.sysfs.read(&base.join("class")) else {
-                continue;
-            };
-            let cls = class.trim().to_ascii_lowercase();
-            if !cls.starts_with("0x03") && !cls.starts_with("03") {
+            base.push("class");
+            let mut display_cls = false;
+            let class_ok = self
+                .sysfs
+                .read_with_str(&base, &mut |class| {
+                    display_cls = is_display_class(class);
+                })
+                .is_ok();
+            base.pop();
+            if !class_ok || !display_cls {
                 continue;
             }
             if dev_id.is_some_and(|did| Self::AMD_IGPU_DEVICE_IDS.contains(&did)) {
                 continue;
             }
-            let is_boot_vga = self
-                .sysfs
-                .read(&base.join("boot_vga"))
-                .map(|v| v.trim() == "1")
-                .unwrap_or(false);
+            base.push("boot_vga");
+            let mut is_boot_vga = false;
+            let _ = self.sysfs.read_with_str(&base, &mut |v| {
+                is_boot_vga = v.trim() == "1";
+            });
+            base.pop();
             if dev_id.is_none() && is_boot_vga {
                 continue;
             }
             let mut hwmon_path = None;
-            if let Ok(mut hwmons) = self.sysfs.read_dir(&base.join("hwmon")) {
+            base.push("hwmon");
+            if let Ok(mut hwmons) = self.sysfs.read_dir(&base) {
                 hwmons.sort();
                 hwmon_path = hwmons.into_iter().next();
             }
+            base.pop();
             amd_dgpu = Some(CachedAmdDgpu::new(self.sysfs.as_ref(), base, hwmon_path));
         }
 
@@ -939,19 +981,29 @@ impl TelemetryCollector {
             } else {
                 None
             };
-            let mut first_active: Option<(usize, String)> = None;
+            let mut first_active: Option<(usize, &'static str)> = None;
             let mut disappeared = false;
 
             for (idx, dev) in devices.iter().enumerate() {
-                match self.sysfs.read(&dev.runtime_status_path) {
-                    Ok(status) => {
-                        if matches!(status.trim(), "active" | "unsupported") && !dev.bdf.is_empty()
-                        {
-                            if let Some(ref mut set) = active_bdfs {
-                                set.insert(dev.bdf.clone());
-                            }
-                            if first_active.is_none() {
-                                first_active = Some((idx, status));
+                let mut rt_kind: Option<&'static str> = None;
+                match self
+                    .sysfs
+                    .read_with_str(&dev.runtime_status_path, &mut |status| {
+                        rt_kind = match status.trim() {
+                            "active" => Some("active"),
+                            "unsupported" => Some("unsupported"),
+                            _ => None,
+                        };
+                    }) {
+                    Ok(()) => {
+                        if let Some(status) = rt_kind {
+                            if !dev.bdf.is_empty() {
+                                if let Some(ref mut set) = active_bdfs {
+                                    set.insert(dev.bdf.clone());
+                                }
+                                if first_active.is_none() {
+                                    first_active = Some((idx, status));
+                                }
                             }
                         }
                     }
@@ -1036,7 +1088,7 @@ impl TelemetryCollector {
             self.sysfs.as_ref(),
             self.cycle_counter,
             &active_dev.power_control_path,
-            &rt_status,
+            rt_status,
         ) {
             let curr_boottime = read_boottime();
             if let Some((cached, cached_bt)) = self.nvidia_cache.get(&active_dev.bdf) {
@@ -1152,12 +1204,21 @@ impl TelemetryCollector {
             amd
         };
 
-        let rt_status = self
-            .sysfs
-            .read(&amd.runtime_status_path)
-            .unwrap_or_default();
+        let mut rt_awake = false;
+        let mut rt_unsupported = false;
+        let _ = self.sysfs.read_with_str(
+            &amd.runtime_status_path,
+            &mut |status| match status.trim() {
+                "active" => rt_awake = true,
+                "unsupported" => {
+                    rt_awake = true;
+                    rt_unsupported = true;
+                }
+                _ => {}
+            },
+        );
         // Fail-closed: only treat AMD dGPU as awake when runtime_status explicitly confirms active/unsupported.
-        let is_sleeping = !matches!(rt_status.trim(), "active" | "unsupported");
+        let is_sleeping = !rt_awake;
         let bdf = amd.bdf.clone();
 
         if is_sleeping {
@@ -1178,12 +1239,13 @@ impl TelemetryCollector {
 
         // Respect runtime PM autosuspend cadence unless power/control is explicitly "on" or
         // runtime PM is "unsupported" so hwmon reads fail closed and do not block D3cold entry.
-        let amd_due = rt_status.trim() == "unsupported"
-            || self.cycle_counter.is_multiple_of(20)
-            || self
-                .sysfs
-                .read(&amd.power_control_path)
-                .is_ok_and(|c| c.trim() == "on");
+        let amd_due = rt_unsupported || self.cycle_counter.is_multiple_of(20) || {
+            let mut power_on = false;
+            let _ = self.sysfs.read_with_str(&amd.power_control_path, &mut |c| {
+                power_on = c.trim() == "on";
+            });
+            power_on
+        };
         if !amd_due {
             let curr_boottime = read_boottime();
             if let Some((ref cached, cached_bt)) = self.amd_cache {

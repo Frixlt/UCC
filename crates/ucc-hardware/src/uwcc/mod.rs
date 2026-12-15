@@ -1062,17 +1062,19 @@ impl UwccBackend {
             raw_0490 != u8::MAX && (raw_0490 & 0x01) != 0
         };
         let usb_pd_connected = (eff_07cc & uwcc_ec_reg::PD_TYPEC_ACTIVE_MASK) != 0;
-        let sanitize_pd_watts = |v: u8| if v == u8::MAX || v > 240 { 0 } else { v };
-        let pd1 = sanitize_pd_watts(self.transport.ec_read(uwcc_ec_reg::PD_PORT1_WATTS)?);
-        let pd2 = sanitize_pd_watts(self.transport.ec_read(uwcc_ec_reg::PD_PORT2_WATTS)?);
-        let pd_max = pd1.max(pd2);
-        let raw_07ac = self
-            .transport
-            .ec_read(uwcc_ec_reg::PD_HIGH_POWER_EPR)
-            .unwrap_or(0);
-        let epr_active = usb_pd_connected
-            && raw_07ac != u8::MAX
-            && (raw_07ac & uwcc_ec_reg::PD_EPR_ACTIVE_BIT) != 0;
+        let (pd_max, epr_active) = if usb_pd_connected {
+            let sanitize_pd_watts = |v: u8| if v == u8::MAX || v > 240 { 0 } else { v };
+            let pd1 = sanitize_pd_watts(self.transport.ec_read(uwcc_ec_reg::PD_PORT1_WATTS)?);
+            let pd2 = sanitize_pd_watts(self.transport.ec_read(uwcc_ec_reg::PD_PORT2_WATTS)?);
+            let raw_07ac = self
+                .transport
+                .ec_read(uwcc_ec_reg::PD_HIGH_POWER_EPR)
+                .unwrap_or(0);
+            let epr = raw_07ac != u8::MAX && (raw_07ac & uwcc_ec_reg::PD_EPR_ACTIVE_BIT) != 0;
+            (pd1.max(pd2), epr)
+        } else {
+            (0, false)
+        };
         Ok(PowerAdapterInfo {
             dc_connected,
             usb_pd_connected,
@@ -1338,30 +1340,30 @@ impl UwccBackend {
             }
             if !self.custom_mode_0706_unsupported.load(Ordering::Relaxed) {
                 let prev_0706 = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_0706).ok();
-                if let Err(err) = self.transport.ec_write(
-                    uwcc_ec_reg::CUSTOM_MODE_0706,
-                    uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE,
-                ) {
-                    let is_unsupported = matches!(
-                        &err,
-                        PlatformError::Unsupported(_) | PlatformError::InvalidArgument(_)
-                    ) || matches!(
-                        &err,
-                        PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
-                            if matches!(
-                                source.kind(),
-                                std::io::ErrorKind::PermissionDenied
-                                    | std::io::ErrorKind::InvalidInput
-                                    | std::io::ErrorKind::Unsupported
-                            )
-                    );
-                    if is_unsupported {
-                        self.custom_mode_0706_unsupported
-                            .store(true, Ordering::Relaxed);
-                    }
-                    tracing::debug!(%err, "Optional EC 0x0706 custom-mode latch skipped");
-                } else if let Some(prev) = prev_0706 {
-                    if prev != uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE {
+                if prev_0706 != Some(uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE) {
+                    if let Err(err) = self.transport.ec_write(
+                        uwcc_ec_reg::CUSTOM_MODE_0706,
+                        uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE,
+                    ) {
+                        let is_unsupported = matches!(
+                            &err,
+                            PlatformError::Unsupported(_) | PlatformError::InvalidArgument(_)
+                        ) || matches!(
+                            &err,
+                            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
+                                if matches!(
+                                    source.kind(),
+                                    std::io::ErrorKind::PermissionDenied
+                                        | std::io::ErrorKind::InvalidInput
+                                        | std::io::ErrorKind::Unsupported
+                                )
+                        );
+                        if is_unsupported {
+                            self.custom_mode_0706_unsupported
+                                .store(true, Ordering::Relaxed);
+                        }
+                        tracing::debug!(%err, "Optional EC 0x0706 custom-mode latch skipped");
+                    } else if let Some(prev) = prev_0706 {
                         mutated[mutated_len] = (uwcc_ec_reg::CUSTOM_MODE_0706, 0xFF, prev);
                         mutated_len += 1;
                     }

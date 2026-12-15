@@ -618,17 +618,24 @@ impl ActionExecutor {
                 let durability_unknown = self.state_store.load().applied.durability_unknown;
                 let now_ns = self.clock.awake_now().as_nanos();
                 let now_boot = self.clock.boot_now();
-                let (_, active) = self.lease_manager.active_leases_dual(now_ns, now_boot);
-                if let Some(h) = active.iter().find(|h| h.lease_id == lease_id) {
-                    if h.resource == LeaseResource::TempProfile && _profile_io.is_none() {
+                let lease_meta =
+                    self.lease_manager
+                        .inspect_active_lease_dual(lease_id, now_ns, now_boot, |h| {
+                            (
+                                h.resource.clone(),
+                                h.priority,
+                                h.principal == ctx.auth.principal.quota_key,
+                            )
+                        });
+                if let Some((resource, priority, is_owner)) = lease_meta {
+                    if resource == LeaseResource::TempProfile && _profile_io.is_none() {
                         Some(LeaseResource::TempProfile)
-                    } else if h.resource == LeaseResource::TempFanCurves && _fan_io.is_none() {
+                    } else if resource == LeaseResource::TempFanCurves && _fan_io.is_none() {
                         Some(LeaseResource::TempFanCurves)
                     } else {
-                        if durability_unknown && h.resource == LeaseResource::TempProfile {
-                            let safety_denied = h.priority == LeasePriority::Safety
+                        if durability_unknown && resource == LeaseResource::TempProfile {
+                            let safety_denied = priority == LeasePriority::Safety
                                 && ctx.auth.trust_zone != TrustZone::Zone1Core;
-                            let is_owner = h.principal == ctx.auth.principal.quota_key;
                             let is_admin = ctx.auth.trust_zone == TrustZone::Zone1Core
                                 || ctx.auth.principal.is_privileged_admin();
                             if safety_denied || (!is_owner && !is_admin) {

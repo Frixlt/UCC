@@ -465,8 +465,11 @@ impl LightingTransport for SysfsLedTransport {
         let Some(first) = paths.first() else {
             return Ok(None);
         };
-        let raw = self.sysfs.read(&first.brightness)?;
-        Ok(raw.trim().parse::<u32>().ok())
+        let mut parsed = None;
+        self.sysfs.read_with_str(&first.brightness, &mut |raw| {
+            parsed = raw.trim().parse::<u32>().ok();
+        })?;
+        Ok(parsed)
     }
 
     fn write_keyboard_brightness(&self, brightness: u32) -> Result<(), LightingError> {
@@ -547,9 +550,10 @@ impl LightingTransport for SysfsLedTransport {
                     break;
                 }
                 let before = out.len();
-                match self.sysfs.read(&p.multi_intensity) {
-                    Ok(text) => {
-                        Self::parse_rgb_triples_into(&text, &mut out);
+                match self.sysfs.read_with_str(&p.multi_intensity, &mut |text| {
+                    Self::parse_rgb_triples_into(text, &mut out);
+                }) {
+                    Ok(()) => {
                         if out.len() == before {
                             complete = false;
                             break;

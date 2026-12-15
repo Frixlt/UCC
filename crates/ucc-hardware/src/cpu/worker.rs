@@ -488,6 +488,7 @@ impl CpuWorker {
                 .unwrap_or_else(|e| e.into_inner())
         });
 
+        let mut first_online_core = None;
         for (i, core) in self.cpu_ctrl.cores.iter().enumerate() {
             let (controllable, online_opt) = core.read_online_state();
             let Some(is_online) = online_opt else {
@@ -508,6 +509,9 @@ impl CpuWorker {
 
             if !is_online {
                 continue;
+            }
+            if first_online_core.is_none() {
+                first_online_core = Some(core);
             }
 
             // Validate governor drift per C++ CpuWorker.hpp:482-494
@@ -626,35 +630,42 @@ impl CpuWorker {
             }
         }
 
-        if cur_no_turbo.is_none() && self.cpu_ctrl.has_boost() {
-            if let Some(first_core) = self.cpu_ctrl.first_online_core() {
-                if let Some(cur_boost) = self.cpu_ctrl.read_boost() {
-                    let driver = cached_driver
-                        .as_deref()
-                        .map(str::to_owned)
-                        .or_else(|| first_core.read_scaling_driver());
-                    let expected_boost = if cpu.no_turbo {
-                        false
-                    } else if driver.as_deref() == Some("acpi-cpufreq") {
-                        match cpu.max_freq_khz {
-                            None => true,
-                            Some(req) => {
-                                let snap = CoreFreqSnapshot::read(first_core, false);
-                                let max_freq = snap.cpuinfo_max.unwrap_or(0);
-                                let max_avail = snap
-                                    .available_freqs
-                                    .as_ref()
-                                    .and_then(|v| v.iter().copied().max())
-                                    .unwrap_or(max_freq);
-                                (req as i64) > max_avail as i64
-                            }
-                        }
+        if cur_no_turbo.is_none() {
+            if let (Some(first_core), Some(cur_boost)) =
+                (first_online_core, self.cpu_ctrl.read_boost())
+            {
+                let expected_boost = if cpu.no_turbo {
+                    false
+                } else if let Some(req) = cpu.max_freq_khz {
+                    let driver = cached_driver.or_else(|| first_core.read_scaling_driver());
+                    if driver.as_deref() == Some("acpi-cpufreq") {
+                        let max_avail = if let Some(ref mut cache) = freq_cache {
+                            let snap = cache
+                                .entries
+                                .entry((first_core.core_index, false))
+                                .or_insert_with(|| CoreFreqSnapshot::read(first_core, false));
+                            let max_freq = snap.cpuinfo_max.unwrap_or(0);
+                            snap.available_freqs
+                                .as_ref()
+                                .and_then(|v| v.iter().copied().max())
+                                .unwrap_or(max_freq)
+                        } else {
+                            let snap = CoreFreqSnapshot::read(first_core, false);
+                            let max_freq = snap.cpuinfo_max.unwrap_or(0);
+                            snap.available_freqs
+                                .as_ref()
+                                .and_then(|v| v.iter().copied().max())
+                                .unwrap_or(max_freq)
+                        };
+                        (req as i64) > max_avail as i64
                     } else {
                         true
-                    };
-                    if cur_boost != expected_boost {
-                        return false;
                     }
+                } else {
+                    true
+                };
+                if cur_boost != expected_boost {
+                    return false;
                 }
             }
         }

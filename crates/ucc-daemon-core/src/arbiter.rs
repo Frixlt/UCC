@@ -49,6 +49,7 @@ thread_local! {
 }
 
 #[derive(Debug)]
+#[repr(align(64))]
 pub(crate) struct FenceState {
     /// Atomically packs `(OwnershipState tag, p0_latch bit, 61-bit epoch)` (`F-02`).
     pub(super) ownership_epoch: AtomicU64,
@@ -670,6 +671,16 @@ impl HardwareArbiter {
         if self.domain_health(domain) == HardwareHealth::Poisoned {
             return Err(ArbiterError::DomainPoisoned { domain: dom });
         }
+        let (pre_ownership, pre_p0_latch, _) =
+            unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::Acquire));
+        if let Some(err) = check_admission(dom, priority, pre_ownership, pre_p0_latch) {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(op)));
+            return Err(err);
+        }
+        if self.fence.shutting_down.load(Ordering::Acquire) {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(op)));
+            return Err(ArbiterError::WorkerStopped { domain: dom });
+        }
 
         let exec = &self.executors[dom_idx];
         let slot = Arc::new(TaskSlot::<T>::new());
@@ -684,9 +695,16 @@ impl HardwareArbiter {
                     Ok((conflict_locks, in_flight, token)) => {
                         let res = {
                             let _bus_guard = conflict_locks.lock_for(domain);
-                            let (_, _, current_epoch) = unpack_ownership_epoch(
+                            let (ownership, p0_latch, current_epoch) = unpack_ownership_epoch(
                                 fence.ownership_epoch.load(Ordering::SeqCst),
                             );
+                            let cancelled = if priority == ArbiterPriority::P0Safety {
+                                matches!(ownership, OwnershipState::Free)
+                            } else {
+                                !matches!(ownership, OwnershipState::Claimed(_))
+                                    || p0_latch
+                                    || fence.p0_pending[dom_idx].load(Ordering::Acquire) > 0
+                            };
                             if fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
                                 Err(ArbiterError::DomainPoisoned { domain: dom })
                             } else if fence.shutting_down.load(Ordering::Acquire) {
@@ -696,7 +714,7 @@ impl HardwareArbiter {
                                     issued_epoch: token.issued_epoch,
                                     current_epoch,
                                 })
-                            } else if token.is_cancelled()
+                            } else if cancelled
                                 || slot_for_worker
                                     .state
                                     .compare_exchange(

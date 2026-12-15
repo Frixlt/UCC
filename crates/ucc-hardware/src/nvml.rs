@@ -2285,13 +2285,17 @@ impl NvmlWrapper {
 
     /// Clears cached static NVML metadata for a single PCI BDF (e.g. `"0000:01:00.0"`).
     pub fn invalidate_static_metadata_for_bdf(&self, bdf: &str) {
-        let bdf_key = bdf.to_ascii_lowercase();
+        let bdf_key: std::borrow::Cow<'_, str> = if bdf.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(bdf.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(bdf)
+        };
         let mut cache = self
             .static_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.static_metadata_epoch.fetch_add(1, Ordering::AcqRel);
-        cache.remove(&bdf_key);
+        cache.remove(bdf_key.as_ref());
     }
 
     unsafe fn resolve_static_metadata(
@@ -2300,14 +2304,19 @@ impl NvmlWrapper {
         target_bdf: &str,
         last_err: &mut Option<c_uint>,
     ) -> Result<StaticDeviceMetadata, c_uint> {
-        let bdf_key = target_bdf.to_ascii_lowercase();
+        let bdf_key: std::borrow::Cow<'_, str> =
+            if target_bdf.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(target_bdf.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(target_bdf)
+            };
         let (existing, epoch) = {
             let cache = self
                 .static_metadata
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             (
-                cache.get(&bdf_key).cloned(),
+                cache.get(bdf_key.as_ref()).cloned(),
                 self.static_metadata_epoch.load(Ordering::Acquire),
             )
         };
@@ -2431,9 +2440,9 @@ impl NvmlWrapper {
                 || meta.default_power_limit_mw.is_some()
                 || meta.max_core_clock_mhz.is_some()
             {
-                cache.insert(bdf_key, meta.clone());
+                cache.insert(bdf_key.into_owned(), meta.clone());
             } else {
-                cache.remove(&bdf_key);
+                cache.remove(bdf_key.as_ref());
             }
         }
         Ok(meta)
