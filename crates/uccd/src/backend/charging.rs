@@ -447,16 +447,42 @@ impl LiveUccdBackend {
         tx_id: Option<u64>,
         skip: ChargingSkipMask,
     ) -> Result<ChargingRollback, Box<ChargingRollback>> {
-        self.apply_charging_settings_for_reconcile(profile, start_epoch, tx_id, skip, false)
+        self.apply_charging_settings_for_reconcile_inner(
+            profile,
+            start_epoch,
+            tx_id,
+            skip,
+            false,
+            true,
+        )
     }
 
     pub(super) fn apply_charging_settings_for_reconcile(
+        &self,
+        profile: &UccProfile,
+        start_epoch: Option<u64>,
+        tx_id: Option<u64>,
+        skip: ChargingSkipMask,
+        allow_during_shutdown_rollback: bool,
+    ) -> Result<ChargingRollback, Box<ChargingRollback>> {
+        self.apply_charging_settings_for_reconcile_inner(
+            profile,
+            start_epoch,
+            tx_id,
+            skip,
+            allow_during_shutdown_rollback,
+            true,
+        )
+    }
+
+    fn apply_charging_settings_for_reconcile_inner(
         &self,
         profile: &UccProfile,
         _start_epoch: Option<u64>,
         tx_id: Option<u64>,
         skip: ChargingSkipMask,
         allow_during_shutdown_rollback: bool,
+        allow_ec_fallback: bool,
     ) -> Result<ChargingRollback, Box<ChargingRollback>> {
         let tx_baseline_key = tx_id.map(|id| id | (1u64 << 63));
         let mut rb = ChargingRollback::default();
@@ -829,7 +855,7 @@ impl LiveUccdBackend {
                 }
             } else if self.cooler_suspending.load(Ordering::SeqCst) {
                 return Err(Box::new(rb));
-            } else if self.is_ec_poisoned() {
+            } else if !allow_ec_fallback || self.is_ec_poisoned() {
                 if explicit_prof {
                     return Err(Box::new(rb));
                 }
@@ -2135,17 +2161,19 @@ impl LiveUccdBackend {
 
     /// Best-effort charging wrapper used by shutdown/AC/resume restore (`ISSUE-08`, `ISSUE-24`).
     pub(super) fn apply_charging_settings_for_profile(&self, profile: &UccProfile) {
-        self.apply_charging_settings_for_profile_inner(profile, false);
+        self.apply_charging_settings_for_profile_inner(profile, false, true);
     }
 
     pub(super) fn apply_charging_settings_for_profile_arbited(&self, profile: &UccProfile) {
-        let needs_ec =
-            self.charging_profile_paths().is_none() && profile.charging.charging_profile.is_some();
-        let run_inner = || {
+        let has_target_prof = profile.charging.charging_profile.is_some()
+            || (self.has_persisted_config.load(Ordering::Acquire)
+                && self.read_rw(&self.settings).charging_profile.is_some());
+        let needs_ec = self.charging_profile_paths().is_none() && has_target_prof;
+        let run_inner = |allow_ec_fallback: bool| {
             let Some(_op_guard) = self.enter_hardware_op() else {
                 return;
             };
-            self.apply_charging_settings_for_profile_inner(profile, true);
+            self.apply_charging_settings_for_profile_inner(profile, true, allow_ec_fallback);
         };
         let sysfs_admitted = self
             .run_arbited_write(
@@ -2153,13 +2181,18 @@ impl LiveUccdBackend {
                 ucc_daemon_core::ArbiterPriority::P2Interactive,
                 || {
                     if needs_ec && !self.is_ec_poisoned() {
-                        let _ = self.run_arbited_write(
-                            ucc_daemon_core::HardwareDomain::Ec,
-                            ucc_daemon_core::ArbiterPriority::P2Interactive,
-                            run_inner,
-                        );
+                        let ec_admitted = self
+                            .run_arbited_write(
+                                ucc_daemon_core::HardwareDomain::Ec,
+                                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                                || run_inner(true),
+                            )
+                            .is_some();
+                        if !ec_admitted {
+                            run_inner(false);
+                        }
                     } else {
-                        run_inner();
+                        run_inner(false);
                     }
                 },
             )
@@ -2168,7 +2201,7 @@ impl LiveUccdBackend {
             let _ = self.run_arbited_write(
                 ucc_daemon_core::HardwareDomain::Ec,
                 ucc_daemon_core::ArbiterPriority::P2Interactive,
-                run_inner,
+                || run_inner(true),
             );
         }
     }
@@ -2177,6 +2210,7 @@ impl LiveUccdBackend {
         &self,
         profile: &UccProfile,
         require_runtime_mutation: bool,
+        allow_ec_fallback: bool,
     ) {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let lifecycle_ok = if require_runtime_mutation {
@@ -2191,8 +2225,14 @@ impl LiveUccdBackend {
         {
             return;
         }
-        match self.apply_charging_settings_checked(profile, None, None, ChargingSkipMask::default())
-        {
+        match self.apply_charging_settings_for_reconcile_inner(
+            profile,
+            None,
+            None,
+            ChargingSkipMask::default(),
+            false,
+            allow_ec_fallback,
+        ) {
             Ok(rb) => self.record_committed_charging_for_profile(profile, Some(&rb)),
             Err(rb) => {
                 let _ = self.restore_charging_rollback(&rb, None);
@@ -2513,10 +2553,20 @@ impl LiveUccdBackend {
     /// Uses a hardware-safe write order (`end` first when raising `end`, `start` first otherwise),
     /// verifies readback of both sysfs nodes, persists both fields in one atomic settings commit,
     /// and rolls back BOTH hardware values if either write, readback, or persistence fails.
+    #[cfg(test)]
     pub(super) fn set_charge_thresholds_pair(
         &self,
         start: u8,
         end: u8,
+    ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
+        self.set_charge_thresholds_pair_for_domain(start, end, None)
+    }
+
+    pub(super) fn set_charge_thresholds_pair_for_domain(
+        &self,
+        start: u8,
+        end: u8,
+        arbitrated_domain: Option<ucc_daemon_core::HardwareDomain>,
     ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
         use ucc_contracts::{ActionError, ActionErrorCode};
 
@@ -2557,12 +2607,24 @@ impl LiveUccdBackend {
                 "charge threshold update aborted by SysfsDevice domain poison or suspend",
             ));
         }
-        let sysfs_paths = self.discover_battery_dir().and_then(|bat| {
-            let start_path = bat.join("charge_control_start_threshold");
-            let end_path = bat.join("charge_control_end_threshold");
-            (self.sysfs.exists(&start_path) && self.sysfs.exists(&end_path))
-                .then_some((start_path, end_path))
-        });
+        let sysfs_paths = if arbitrated_domain == Some(ucc_daemon_core::HardwareDomain::Ec) {
+            None
+        } else {
+            self.discover_battery_dir().and_then(|bat| {
+                let start_path = bat.join("charge_control_start_threshold");
+                let end_path = bat.join("charge_control_end_threshold");
+                (self.sysfs.exists(&start_path) && self.sysfs.exists(&end_path))
+                    .then_some((start_path, end_path))
+            })
+        };
+        if arbitrated_domain == Some(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            && sysfs_paths.is_none()
+        {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "charge threshold sysfs controls disappeared after SysfsDevice arbitration",
+            ));
+        }
         if sysfs_paths.is_none() && !self.platform.is_available() {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::CapabilityUnavailable,

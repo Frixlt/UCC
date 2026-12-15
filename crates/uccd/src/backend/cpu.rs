@@ -73,7 +73,9 @@ impl LiveUccdBackend {
 
     /// Returns the first online CPU directory without scanning all cores in the common `cpu0` case.
     pub(super) fn first_online_cpu_dir(&self) -> Option<PathBuf> {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        {
             return None;
         }
         let cpu0 = self.sys_root.join("sys/devices/system/cpu/cpu0");
@@ -104,7 +106,9 @@ impl LiveUccdBackend {
 
     /// Returns present CPU core count (`ISSUE-07`: reads `/sys/devices/system/cpu/present`, not merely online count).
     pub(super) fn read_present_cpu_count(&self) -> i32 {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        {
             return 0;
         }
         let cpu_root = self.sys_root.join("sys/devices/system/cpu");
@@ -121,7 +125,9 @@ impl LiveUccdBackend {
 
     /// Refreshes and returns cached CPU topology so P/E core labels survive offlining (`ISSUE-28`).
     pub(super) fn read_cpu_topology_cached_json(&self) -> String {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+        {
             return "[]".to_string();
         }
         if self.sys_root == Path::new("/") {
@@ -1061,6 +1067,7 @@ impl LiveUccdBackend {
     pub(super) fn write_sysfs_if_changed(&self, path: &Path, target: &str) -> bool {
         let aborted = || {
             self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
         };
         if aborted() {
@@ -1099,6 +1106,7 @@ impl LiveUccdBackend {
     fn write_sysfs_if_changed_allow_ebusy(&self, path: &Path, target: &str) -> bool {
         let aborted = || {
             self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
         };
         if aborted() {
@@ -1150,6 +1158,7 @@ impl LiveUccdBackend {
     pub(super) fn apply_cpu_defaults_snapshot(&self, defaults: &CpuDefaultsSnapshot) -> bool {
         let aborted = || {
             self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
         };
         if aborted() {
@@ -1308,6 +1317,7 @@ impl LiveUccdBackend {
     #[must_use]
     pub(super) fn restore_cpu_defaults(&self) -> bool {
         if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
         {
             return false;
@@ -1349,6 +1359,7 @@ impl LiveUccdBackend {
         if !ucc_config::is_read_only_preview()
             && !self.shutting_down.load(Ordering::SeqCst)
             && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+            && !self.cooler_suspending.load(Ordering::SeqCst)
         {
             let _ = self.apply_cpu_defaults_snapshot(&snapshot);
         }

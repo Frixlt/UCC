@@ -1803,28 +1803,26 @@ impl LiveUccdBackend {
         {
             return;
         }
-        let run_replay = || {
-            let active = self.read_rw(&self.active_profile).clone();
-            let mut cooler = self.lock_mutex(&self.cooler_controller);
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.is_ec_poisoned()
-                || self.is_ble_cooler_poisoned()
-                || !self.allows_runtime_mutation()
-            {
-                return;
-            }
-            self.apply_active_cooler_targets_locked(&mut cooler, &active);
-        };
-        if self.facade.allows_claimed_runtime_mutation().is_some() {
-            let _ = self.run_arbited_write(
-                ucc_daemon_core::HardwareDomain::BleCooler,
-                ucc_daemon_core::ArbiterPriority::P2Interactive,
-                run_replay,
-            );
-        } else {
-            run_replay();
-        }
+        let _ = self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::BleCooler,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
+                let active = self.read_rw(&self.active_profile).clone();
+                let mut cooler = self.lock_mutex(&self.cooler_controller);
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || self.is_ble_cooler_poisoned()
+                    || !self.allows_runtime_mutation()
+                {
+                    return;
+                }
+                self.apply_active_cooler_targets_locked(&mut cooler, &active);
+            },
+        );
     }
 
     /// Loads persisted RGB preferences from `aquaris.json` if no explicit LED command was issued yet (`M5.9`).
@@ -2616,11 +2614,6 @@ impl LiveUccdBackend {
                 let resolved = self.fan_profile_from_ucc_profile(&updated);
                 self.lock_mutex(&self.fan_controller).set_profile(resolved);
                 self.emit_profile_changed(&updated);
-            }
-            if self.water_cooler_enabled.load(Ordering::SeqCst) && !self.is_ble_cooler_poisoned() {
-                let active = self.read_rw(&self.active_profile).clone();
-                let mut cooler = self.lock_mutex(&self.cooler_controller);
-                self.apply_active_cooler_targets_locked(&mut cooler, &active);
             }
         }
         let _ = self.tick_fans_once();

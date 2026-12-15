@@ -391,7 +391,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn nvidia_ctgp_sysfs_path(&self) -> Option<PathBuf> {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return None;
         }
         for rel in [
@@ -443,7 +445,6 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
             || self.is_domain_poisoned(self.nvidia_power_offset_domain())
             || !self.allows_runtime_mutation()
             || self.is_tx_journal_blocked()

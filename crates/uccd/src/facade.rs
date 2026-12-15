@@ -1819,7 +1819,7 @@ impl UccdFacade {
     /// yet been superseded by explicit reconciliation or a subsequent non-degraded `Running`
     /// transition (`R2-W5-1`, `R2-W5-2`).
     #[inline]
-    fn is_started_degraded(&self) -> bool {
+    pub(crate) fn is_started_degraded(&self) -> bool {
         // Check `pending_degraded_starts` BEFORE reading `degraded_run_epoch` and
         // `reconciled_epoch` (`R2-W7-1`) so observing `pending_degraded_starts == 0`
         // (after `PendingDegradedGuard::drop` runs `fetch_sub(1, SeqCst)`) guarantees

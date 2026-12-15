@@ -1196,6 +1196,10 @@ impl LiveUccdBackend {
                 ucc_daemon_core::HardwareDomain::HidLighting,
                 ucc_daemon_core::ArbiterPriority::P2Interactive,
                 || {
+                    let Some(_op_guard) = self.enter_hardware_op() else {
+                        self.set_lightbar_animating(false);
+                        return;
+                    };
                     let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                     if self.write_aborted_by_shutdown()
                         || self.is_ec_poisoned()
@@ -1225,6 +1229,9 @@ impl LiveUccdBackend {
                 ucc_daemon_core::HardwareDomain::HidLighting,
                 ucc_daemon_core::ArbiterPriority::P2Interactive,
                 || {
+                    let Some(_op_guard) = self.enter_hardware_op() else {
+                        return;
+                    };
                     let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
@@ -1275,6 +1282,9 @@ impl LiveUccdBackend {
                 ucc_daemon_core::HardwareDomain::BleCooler,
                 ucc_daemon_core::ArbiterPriority::P2Interactive,
                 || {
+                    let Some(_op_guard) = self.enter_hardware_op() else {
+                        return;
+                    };
                     let mut cooler = self.lock_mutex(&self.cooler_controller);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ble_cooler_poisoned()
@@ -1383,6 +1393,9 @@ impl LiveUccdBackend {
             ucc_daemon_core::HardwareDomain::HidLighting,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
             || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                 if !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
@@ -1400,6 +1413,9 @@ impl LiveUccdBackend {
             ucc_daemon_core::HardwareDomain::HidLighting,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
             || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
                 let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
                 if !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
@@ -1438,6 +1454,9 @@ impl LiveUccdBackend {
             ucc_daemon_core::HardwareDomain::BleCooler,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
             || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 if !self.write_aborted_by_shutdown()
                     && !self.is_ble_cooler_poisoned()

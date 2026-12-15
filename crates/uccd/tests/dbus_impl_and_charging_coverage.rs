@@ -2163,7 +2163,7 @@ fn dbus_persistence_rollbacks_fnlock_webcam_metrics_wc_and_lightbar() {
         // Platform IoError.
         *fault_platform.fn_lock_mode.lock().unwrap() = FnLockMode::IoError;
         let err_io = backend.set_fn_lock_status(true).unwrap_err();
-        assert!(err_io.contains("Failed to write"));
+        assert_eq!(err_io, "Failed to write Fn-Lock status");
 
         // get_fn_lock_supported when EC poisoned -> false.
         *fault_platform.fn_lock_mode.lock().unwrap() = FnLockMode::Normal;

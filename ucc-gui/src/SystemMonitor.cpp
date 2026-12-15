@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <numeric>
 
 namespace ucc
 {
@@ -260,11 +261,11 @@ void SystemMonitor::applyMonitoringSnapshot( const QVariantMap &snapshot,
 
   const int gpu1 = hasGpuFan1 ? fanMapValue(gpuFan1Map, keySpeed) : -1;
   const int gpu2 = hasGpuFan2 ? fanMapValue(gpuFan2Map, keySpeed) : -1;
-  const int gpuFan = gpu1 < 0 ? gpu2 : gpu2 < 0 ? gpu1 : (gpu1 + gpu2) / 2;
+  const int gpuFan = gpu1 < 0 ? gpu2 : gpu2 < 0 ? gpu1 : std::midpoint(gpu1, gpu2);
   const int cpuRpmVal = hasCpuFan ? fanMapValue(cpuFanMap, keyRealRpm) : -1;
   const int gpu1Rpm = hasGpuFan1 ? fanMapValue(gpuFan1Map, keyRealRpm) : -1;
   const int gpu2Rpm = hasGpuFan2 ? fanMapValue(gpuFan2Map, keyRealRpm) : -1;
-  const int gpuRpmVal = gpu1Rpm < 0 ? gpu2Rpm : gpu2Rpm < 0 ? gpu1Rpm : (gpu1Rpm + gpu2Rpm) / 2;
+  const int gpuRpmVal = gpu1Rpm < 0 ? gpu2Rpm : gpu2Rpm < 0 ? gpu1Rpm : std::midpoint(gpu1Rpm, gpu2Rpm);
   const int cpuTempVal = hasCpuFan ? fanMapValue(cpuFanMap, keyTemp) : -1;
   const int gpu1Temp = hasGpuFan1 ? fanMapValue(gpuFan1Map, keyTemp) : -1;
   const int gpu2Temp = hasGpuFan2 ? fanMapValue(gpuFan2Map, keyTemp) : -1;

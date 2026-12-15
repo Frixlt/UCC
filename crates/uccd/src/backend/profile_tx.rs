@@ -425,7 +425,7 @@ impl LiveUccdBackend {
         let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || self.facade.is_profile_journal_blocked();
+            || self.is_tx_journal_blocked();
         if self.txn_updates_base_profile(
             temp_profile_op,
             persist_state_updates,
@@ -502,7 +502,7 @@ impl LiveUccdBackend {
                     }
                     let effective_pending = reapply_pending
                         || st.applied.durability_unknown
-                        || self.facade.is_profile_journal_blocked();
+                        || self.is_tx_journal_blocked();
                     if st.applied.mode_reapply_pending != effective_pending {
                         st.applied.mode_reapply_pending = effective_pending;
                         changed = true;
@@ -4181,17 +4181,23 @@ impl LiveUccdBackend {
             // `hw_reconcile_lock` (and `config_manager`), guarded by `new_epoch`.
             let mut tx_committed_active_rev: Option<u64> = None;
             let mut post_unlock_tx_unknown = false;
+            let mut tx_durability_unknown = false;
             if self.profile_commit_epoch.load(Ordering::SeqCst) == new_epoch {
                 let tx_report = self
                     .facade
                     .execute_profile_tx(tx_req, || ucc_daemon_core::PersistOutcome::Durable);
+                if tx_report.durability_unknown {
+                    tx_durability_unknown = true;
+                }
                 if tx_report.durability_unknown
                     || tx_report.outcome == ucc_contracts::TxOutcome::Unknown
                     || self.is_tx_journal_blocked()
                 {
                     post_unlock_tx_unknown = true;
                 }
-                if tx_report.outcome == ucc_contracts::TxOutcome::Committed {
+                if !post_unlock_tx_unknown
+                    && tx_report.outcome == ucc_contracts::TxOutcome::Committed
+                {
                     if !updates_base_profile {
                         let revert_active_to_pre_tx = is_lease_apply;
                         let _ =
@@ -4292,20 +4298,32 @@ impl LiveUccdBackend {
                         }
                     }
                 }
-                self.publish_committed_profile_unlocked(
-                    committed_profile,
-                    temp_profile_op,
-                    persist_state_updates,
-                    delete_profile_id,
-                    target_state_key,
-                    emit_signal,
-                    new_epoch,
-                    tx_committed_active_rev,
-                );
+                if !post_unlock_tx_unknown && !self.is_tx_journal_blocked() {
+                    self.publish_committed_profile_unlocked(
+                        committed_profile,
+                        temp_profile_op,
+                        persist_state_updates,
+                        delete_profile_id,
+                        target_state_key,
+                        emit_signal,
+                        new_epoch,
+                        tx_committed_active_rev,
+                    );
+                }
             }
             if post_unlock_tx_unknown || self.is_tx_journal_blocked() {
-                self.set_mode_reapply_pending(true);
-                *self.lock_mutex(&self.last_applied_profile_state) = None;
+                if tx_durability_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
+                {
+                    let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                    if self.profile_commit_epoch.load(Ordering::SeqCst) == new_epoch
+                        || self.is_tx_journal_blocked()
+                    {
+                        self.set_mode_reapply_pending(true);
+                        *self.lock_mutex(&self.last_applied_profile_state) = None;
+                    }
+                }
                 let _ = self.tick_fans_once();
                 return ApplyOutcome::OutcomeUnknown;
             }
@@ -4652,6 +4670,17 @@ impl LiveUccdBackend {
                                 *self.lock_mutex(&self.last_applied_profile_state) =
                                     Some(apply_state);
                                 applied_profile_now = true;
+                                if !self.is_vendor_unsupported()
+                                    && !self.facade.needs_temp_fan_curves_reconcile()
+                                    && (self.startup_degraded.load(Ordering::SeqCst)
+                                        || self.facade.is_started_degraded())
+                                {
+                                    drop(_pub_guard);
+                                    if self.facade.mark_reconciled().is_ok() {
+                                        self.mark_startup_degraded(false);
+                                    }
+                                    break;
+                                }
                             } else {
                                 *self.lock_mutex(&self.last_applied_profile_state) = None;
                                 let cur_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);

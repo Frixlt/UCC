@@ -1390,7 +1390,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.run_legacy_fan_curves_mutation(|| self.revert_fan_profiles_legacy_impl())
+        let reverted =
+            self.run_legacy_fan_curves_mutation(|| self.revert_fan_profiles_legacy_impl());
+        if reverted && self.water_cooler_enabled.load(Ordering::SeqCst) {
+            self.replay_active_cooler_profile();
+        }
+        reverted
     }
 
     fn has_temporary_fan_curves(&self) -> bool {
@@ -1610,42 +1615,70 @@ impl UccdBackend for LiveUccdBackend {
             let key = parsed.as_str().to_string();
             if profile_id.trim().is_empty() {
                 let mut base_changed = false;
-                let cleared = self
-                    .update_settings_with_commit(
-                        |s| {
-                            if self.is_tx_journal_blocked()
-                                || self.cooler_suspending.load(Ordering::SeqCst)
-                                || !self.allows_runtime_mutation()
-                            {
-                                return None;
-                            }
-                            s.state_map.remove(&key);
-                            Some(())
-                        },
-                        || {
-                            let next_base = self.base_profile_id_for_current_power_state();
-                            let pre_snap = self.facade.state_store().load();
-                            base_changed = next_base != pre_snap.desired.base_profile_id;
-                            let has_active_override =
-                                self.facade.active_temp_profile_lease_target().is_some()
-                                    || self.read_rw(&self.temp_profile_name).is_some()
-                                    || pre_snap.desired.active_profile_id
-                                        != pre_snap.desired.base_profile_id;
-                            if base_changed && has_active_override && !self.is_tx_journal_blocked()
-                            {
-                                self.facade.state_store().commit_transition(|st| {
-                                    st.desired.base_profile_id = next_base.clone();
+                let mut pending_base_sync: Option<(String, u64)> = None;
+                let (cleared_opt, dur_unknown) = self.update_settings_with_commit_deferred(
+                    |s| {
+                        if self.is_tx_journal_blocked()
+                            || self.cooler_suspending.load(Ordering::SeqCst)
+                            || !self.allows_runtime_mutation()
+                        {
+                            return None;
+                        }
+                        s.state_map.remove(&key);
+                        Some(())
+                    },
+                    || {
+                        let next_base = self.base_profile_id_for_current_power_state();
+                        let pre_snap = self.facade.state_store().load();
+                        base_changed = next_base != pre_snap.desired.base_profile_id;
+                        let has_active_override =
+                            self.facade.active_temp_profile_lease_target().is_some()
+                                || self.read_rw(&self.temp_profile_name).is_some()
+                                || pre_snap.desired.active_profile_id
+                                    != pre_snap.desired.base_profile_id;
+                        if base_changed && has_active_override && !self.is_tx_journal_blocked() {
+                            let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                            pending_base_sync = Some((next_base, commit_epoch));
+                        }
+                    },
+                );
+                if dur_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
+                let cleared = cleared_opt.is_some() && !dur_unknown;
+                if cleared {
+                    if let Some((next_base, commit_epoch)) = pending_base_sync {
+                        if !self.is_tx_journal_blocked() {
+                            let _ = self.facade.state_store().try_commit_transition_result(
+                                None,
+                                |st| {
+                                    if self.profile_commit_epoch.load(Ordering::SeqCst)
+                                        != commit_epoch
+                                    {
+                                        return Err(());
+                                    }
+                                    let mut changed = false;
+                                    if st.desired.base_profile_id != next_base {
+                                        st.desired.base_profile_id = next_base.clone();
+                                        changed = true;
+                                    }
                                     if let Some(live_lease) =
                                         self.facade.active_temp_profile_lease_target()
                                     {
-                                        st.desired.active_profile_id = live_lease;
+                                        if st.desired.active_profile_id != live_lease {
+                                            st.desired.active_profile_id = live_lease;
+                                            changed = true;
+                                        }
                                     }
-                                });
-                            }
-                        },
-                    )
-                    .is_some();
-                if cleared {
+                                    if changed {
+                                        Ok(())
+                                    } else {
+                                        Err(())
+                                    }
+                                },
+                            );
+                        }
+                    }
                     if self.expire_due_power_requests() {
                         self.notify_power_event();
                     }
@@ -1693,44 +1726,73 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 } else {
                     let mut base_changed = false;
-                    let updated = self
-                        .update_settings_with_commit(
-                            |s| {
-                                if self.is_tx_journal_blocked()
-                                    || self.cooler_suspending.load(Ordering::SeqCst)
-                                    || !self.allows_runtime_mutation()
-                                    || !s.profiles.contains_key(&prof.id)
-                                {
-                                    return None;
-                                }
-                                s.state_map.insert(key.clone(), prof.id.clone());
-                                Some(())
-                            },
-                            || {
-                                let next_base = self.base_profile_id_for_current_power_state();
-                                let pre_snap = self.facade.state_store().load();
-                                base_changed = next_base != pre_snap.desired.base_profile_id;
-                                let has_active_override =
-                                    self.facade.active_temp_profile_lease_target().is_some()
-                                        || self.read_rw(&self.temp_profile_name).is_some()
-                                        || pre_snap.desired.active_profile_id
-                                            != pre_snap.desired.base_profile_id;
-                                if base_changed
-                                    && has_active_override
-                                    && !self.is_tx_journal_blocked()
-                                {
-                                    self.facade.state_store().commit_transition(|st| {
-                                        st.desired.base_profile_id = next_base.clone();
+                    let mut pending_base_sync: Option<(String, u64)> = None;
+                    let (updated_opt, dur_unknown) = self.update_settings_with_commit_deferred(
+                        |s| {
+                            if self.is_tx_journal_blocked()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                                || !self.allows_runtime_mutation()
+                                || !s.profiles.contains_key(&prof.id)
+                            {
+                                return None;
+                            }
+                            s.state_map.insert(key.clone(), prof.id.clone());
+                            Some(())
+                        },
+                        || {
+                            let next_base = self.base_profile_id_for_current_power_state();
+                            let pre_snap = self.facade.state_store().load();
+                            base_changed = next_base != pre_snap.desired.base_profile_id;
+                            let has_active_override =
+                                self.facade.active_temp_profile_lease_target().is_some()
+                                    || self.read_rw(&self.temp_profile_name).is_some()
+                                    || pre_snap.desired.active_profile_id
+                                        != pre_snap.desired.base_profile_id;
+                            if base_changed && has_active_override && !self.is_tx_journal_blocked()
+                            {
+                                let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                                pending_base_sync = Some((next_base, commit_epoch));
+                            }
+                        },
+                    );
+                    if dur_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
+                    let updated = updated_opt.is_some() && !dur_unknown;
+                    if updated {
+                        if let Some((next_base, commit_epoch)) = pending_base_sync {
+                            if !self.is_tx_journal_blocked() {
+                                let _ = self.facade.state_store().try_commit_transition_result(
+                                    None,
+                                    |st| {
+                                        if self.profile_commit_epoch.load(Ordering::SeqCst)
+                                            != commit_epoch
+                                        {
+                                            return Err(());
+                                        }
+                                        let mut changed = false;
+                                        if st.desired.base_profile_id != next_base {
+                                            st.desired.base_profile_id = next_base.clone();
+                                            changed = true;
+                                        }
                                         if let Some(live_lease) =
                                             self.facade.active_temp_profile_lease_target()
                                         {
-                                            st.desired.active_profile_id = live_lease;
+                                            if st.desired.active_profile_id != live_lease {
+                                                st.desired.active_profile_id = live_lease;
+                                                changed = true;
+                                            }
                                         }
-                                    });
-                                }
-                            },
-                        )
-                        .is_some();
+                                        if changed {
+                                            Ok(())
+                                        } else {
+                                            Err(())
+                                        }
+                                    },
+                                );
+                            }
+                        }
+                    }
                     if updated && base_changed {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                         self.notify_power_event();
@@ -1845,53 +1907,80 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 } else {
                     let mut base_changed = false;
-                    let updated = self
-                        .update_settings_with_commit(
-                            |s| {
-                                if self.is_tx_journal_blocked()
-                                    || self.cooler_suspending.load(Ordering::SeqCst)
-                                    || !self.allows_runtime_mutation()
-                                    || updates.iter().any(|(_, prof_id)| {
-                                        !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
-                                    })
-                                {
-                                    return None;
+                    let mut pending_base_sync: Option<(String, u64)> = None;
+                    let (updated_opt, dur_unknown) = self.update_settings_with_commit_deferred(
+                        |s| {
+                            if self.is_tx_journal_blocked()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                                || !self.allows_runtime_mutation()
+                                || updates.iter().any(|(_, prof_id)| {
+                                    !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
+                                })
+                            {
+                                return None;
+                            }
+                            for (k, prof_id) in &updates {
+                                if prof_id.is_empty() {
+                                    s.state_map.remove(k);
+                                } else {
+                                    s.state_map.insert(k.clone(), prof_id.clone());
                                 }
-                                for (k, prof_id) in &updates {
-                                    if prof_id.is_empty() {
-                                        s.state_map.remove(k);
-                                    } else {
-                                        s.state_map.insert(k.clone(), prof_id.clone());
-                                    }
-                                }
-                                Some(())
-                            },
-                            || {
-                                let next_base = self.base_profile_id_for_current_power_state();
-                                let pre_snap = self.facade.state_store().load();
-                                base_changed = next_base != pre_snap.desired.base_profile_id;
-                                let has_active_override =
-                                    self.facade.active_temp_profile_lease_target().is_some()
-                                        || self.read_rw(&self.temp_profile_name).is_some()
-                                        || pre_snap.desired.active_profile_id
-                                            != pre_snap.desired.base_profile_id;
-                                if base_changed
-                                    && has_active_override
-                                    && !self.is_tx_journal_blocked()
-                                {
-                                    self.facade.state_store().commit_transition(|st| {
-                                        st.desired.base_profile_id = next_base.clone();
+                            }
+                            Some(())
+                        },
+                        || {
+                            let next_base = self.base_profile_id_for_current_power_state();
+                            let pre_snap = self.facade.state_store().load();
+                            base_changed = next_base != pre_snap.desired.base_profile_id;
+                            let has_active_override =
+                                self.facade.active_temp_profile_lease_target().is_some()
+                                    || self.read_rw(&self.temp_profile_name).is_some()
+                                    || pre_snap.desired.active_profile_id
+                                        != pre_snap.desired.base_profile_id;
+                            if base_changed && has_active_override && !self.is_tx_journal_blocked()
+                            {
+                                let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                                pending_base_sync = Some((next_base, commit_epoch));
+                            }
+                        },
+                    );
+                    if dur_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
+                    let updated = updated_opt.is_some() && !dur_unknown;
+                    if updated {
+                        if let Some((next_base, commit_epoch)) = pending_base_sync {
+                            if !self.is_tx_journal_blocked() {
+                                let _ = self.facade.state_store().try_commit_transition_result(
+                                    None,
+                                    |st| {
+                                        if self.profile_commit_epoch.load(Ordering::SeqCst)
+                                            != commit_epoch
+                                        {
+                                            return Err(());
+                                        }
+                                        let mut changed = false;
+                                        if st.desired.base_profile_id != next_base {
+                                            st.desired.base_profile_id = next_base.clone();
+                                            changed = true;
+                                        }
                                         if let Some(live_lease) =
                                             self.facade.active_temp_profile_lease_target()
                                         {
-                                            st.desired.active_profile_id = live_lease;
+                                            if st.desired.active_profile_id != live_lease {
+                                                st.desired.active_profile_id = live_lease;
+                                                changed = true;
+                                            }
                                         }
-                                    });
-                                }
-                            },
-                        )
-                        .is_some();
-                    if updated {
+                                        if changed {
+                                            Ok(())
+                                        } else {
+                                            Err(())
+                                        }
+                                    },
+                                );
+                            }
+                        }
                         let dec = self.current_decision();
                         let cleared_active = updates.iter().any(|(k, prof_id)| {
                             prof_id.is_empty()
@@ -4192,11 +4281,11 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
         if self.has_active_temp_fan_curves_lease() {
             return false;
         }
         self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
             if self.has_active_temp_fan_curves_lease() {
                 return false;
             }
@@ -4475,6 +4564,10 @@ impl LiveUccdBackend {
         }
         match persisted {
             Some(persisted_id) if !self.is_tx_journal_blocked() => {
+                *self.lock_mutex(&self.last_applied_profile_state) = None;
+                if self.facade.active_temp_profile_lease_target().is_none() {
+                    self.notify_power_event();
+                }
                 Ok(serde_json::json!({ "profile_id": persisted_id }))
             }
             _ => Err(ActionError::retryable(
@@ -4545,7 +4638,11 @@ impl LiveUccdBackend {
                     HardwareDomain::Ec
                 };
                 self.run_arbited_write(domain, ArbiterPriority::P2Interactive, || {
-                    self.set_charge_thresholds_pair(*start_percent, *end_percent)
+                    self.set_charge_thresholds_pair_for_domain(
+                        *start_percent,
+                        *end_percent,
+                        Some(domain),
+                    )
                 })
                 .unwrap_or_else(|| {
                     Err(ActionError::retryable(
@@ -4652,11 +4749,13 @@ impl LiveUccdBackend {
                         {
                             false
                         } else {
-                            let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
                             self.run_arbited_write(
                                 HardwareDomain::Ec,
                                 ArbiterPriority::P2Interactive,
-                                || self.apply_fan_profiles_impl(fan_profiles_json),
+                                || {
+                                    let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
+                                    self.apply_fan_profiles_impl(fan_profiles_json)
+                                },
                             )
                             .unwrap_or(false)
                         }
@@ -4668,13 +4767,20 @@ impl LiveUccdBackend {
                         {
                             false
                         } else {
-                            let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
-                            self.run_arbited_write(
-                                HardwareDomain::Ec,
-                                ArbiterPriority::P2Interactive,
-                                || self.revert_fan_profiles_impl(),
-                            )
-                            .unwrap_or(false)
+                            let reverted = self
+                                .run_arbited_write(
+                                    HardwareDomain::Ec,
+                                    ArbiterPriority::P2Interactive,
+                                    || {
+                                        let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
+                                        self.revert_fan_profiles_impl()
+                                    },
+                                )
+                                .unwrap_or(false);
+                            if reverted && self.water_cooler_enabled.load(Ordering::SeqCst) {
+                                self.replay_active_cooler_profile();
+                            }
+                            reverted
                         }
                     }
                     CoreCommand::SetNvidiaPowerOffset { offset_watts } => {

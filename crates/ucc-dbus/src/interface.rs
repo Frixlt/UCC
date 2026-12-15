@@ -569,7 +569,10 @@ where
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)));
             let _ = tx.send(res);
         }))
-        .map_err(|err| format!("{label} offload queue rejected ({lane:?}): {err}"))?;
+        .map_err(|err| {
+            tracing::error!(label, ?lane, %err, "D-Bus offload worker rejected task");
+            format!("{label} offload worker unavailable ({lane:?})")
+        })?;
     match rx.await {
         Ok(Ok(val)) => Ok(val),
         Ok(Err(payload)) => {

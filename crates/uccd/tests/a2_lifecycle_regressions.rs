@@ -4555,6 +4555,26 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
         }
         let tmp = tempfile::tempdir().expect("tempdir");
         let sysfs = Arc::new(MockSysfs::new());
+        let drm_dir = tmp.path().join("sys/class/drm/card0-eDP-1");
+        sysfs.set_file(drm_dir.join("status"), "connected\n");
+        sysfs.set_file(drm_dir.join("modes"), "1920x1080\n1280x720\n");
+        sysfs.set_file(drm_dir.join("force_yuv420_output"), "0\n");
+        let bl_dir = tmp.path().join("sys/class/backlight/intel_backlight");
+        sysfs.set_file(bl_dir.join("brightness"), "50\n");
+        sysfs.set_file(bl_dir.join("max_brightness"), "100\n");
+        let fn_lock_path = tmp
+            .path()
+            .join("sys/devices/platform/tuxedo_keyboard/fn_lock");
+        sysfs.set_file(fn_lock_path.clone(), "0\n");
+        let ac_dir = tmp.path().join("sys/class/power_supply/AC0");
+        sysfs.set_file(ac_dir.join("type"), "Mains\n");
+        sysfs.set_file(ac_dir.join("online"), "1\n");
+        let cpu0_dir = tmp.path().join("sys/devices/system/cpu/cpu0");
+        sysfs.set_file(tmp.path().join("sys/devices/system/cpu/present"), "0-3\n");
+        sysfs.set_file(cpu0_dir.join("online"), "1\n");
+        sysfs.set_file(cpu0_dir.join("cpufreq/scaling_governor"), "powersave\n");
+        sysfs.set_file(cpu0_dir.join("cpufreq/cpuinfo_min_freq"), "800000\n");
+        sysfs.set_file(cpu0_dir.join("cpufreq/cpuinfo_max_freq"), "4800000\n");
         let mut caps = default_uniwill_caps();
         caps.device.fan_control = true;
         let platform = Arc::new(MockPlatformBackend::new(caps));
@@ -4623,7 +4643,7 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
                     ttl_ms: Some(30_000),
                     revoke_on_power_state_change: false,
                     is_active_console: true,
-                    payload: exp_payload,
+                    payload: exp_payload.clone(),
                 },
                 now_ns.saturating_add(30_000_000_000),
                 ucc_core::clock::BootTimestamp::new([0; 16], 0),
@@ -4678,6 +4698,84 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
             "W17-05: expired lease fanProfileId must be restored on legacy ApplyFanProfiles"
         );
 
+        // W18-14: Verify healthy non-empty baselines BEFORE suspend so suspend assertions are non-vacuous.
+        let dm_healthy: serde_json::Value =
+            serde_json::from_str(&b.get_display_modes_json()).expect("healthy display modes json");
+        assert!(
+            dm_healthy["displayModes"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty())
+                && dm_healthy["displayName"].as_str() == Some("eDP-1"),
+            "healthy baseline: displayModes must be non-empty before suspend, got {dm_healthy}"
+        );
+        assert!(
+            b.get_force_yuv420_output_switch_available(),
+            "healthy baseline: force_yuv420_output switch must be available before suspend"
+        );
+        assert_eq!(
+            b.get_display_brightness(),
+            50,
+            "healthy baseline: backlight brightness must read 50 before suspend"
+        );
+        assert!(
+            b.get_fn_lock_supported(),
+            "healthy baseline: fn_lock must be supported before suspend"
+        );
+        assert_eq!(
+            b.get_power_state(),
+            "power_ac",
+            "healthy baseline: power_ac must be detected before suspend"
+        );
+        let topo_healthy: serde_json::Value =
+            serde_json::from_str(&b.get_cpu_topology_json()).expect("healthy cpu topology");
+        assert!(
+            topo_healthy.as_array().is_some_and(|arr| !arr.is_empty()),
+            "healthy baseline: cpu topology must be non-empty before suspend"
+        );
+
+        // W18-14 (W17-05 sibling): verify set_temporary_cpu_fan_curve also clears expired lease GPU curve & restores fanProfileId.
+        let _exp_lease_2 = b
+            .facade()
+            .lease_manager()
+            .acquire_with_deadline(
+                ucc_contracts::LeaseRequest {
+                    resource: ucc_contracts::LeaseResource::TempFanCurves,
+                    scope: ucc_contracts::LeaseScope::ExplicitOrProfileBound,
+                    priority: ucc_contracts::LeasePriority::Safety,
+                    principal: ucc_contracts::CallerPrincipal::unix_uid(
+                        1000,
+                        Some(":1.w18-exp-cpu".to_string()),
+                    ),
+                    session: None,
+                    ttl_ms: Some(30_000),
+                    revoke_on_power_state_change: false,
+                    is_active_console: true,
+                    payload: exp_payload.clone(),
+                },
+                b.facade()
+                    .clock()
+                    .awake_now()
+                    .as_nanos()
+                    .saturating_add(30_000_000_000),
+                ucc_core::clock::BootTimestamp::new([0; 16], 0),
+                false,
+            )
+            .expect("acquire second short-TTL lease");
+        b.reconcile_temp_fan_curves_leases();
+        assert!(!b
+            .facade()
+            .lease_manager()
+            .revoke_profile_bound(&ucc_contracts::LeaseResource::TempFanCurves)
+            .is_empty());
+        assert!(b.set_fan_profile_cpu(r#"[{"temp":40,"speed":50},{"temp":85,"speed":95}]"#));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&b.get_active_profile_json()).unwrap()["fan"]
+                ["fanProfile"]
+                .as_str(),
+            Some(orig_fp.as_str()),
+            "W18-14: set_temporary_cpu_fan_curve must restore expired lease fanProfileId"
+        );
+
         b.on_system_suspend();
         assert!(
             !b.set_mux_boot_mode("mshybrid"),
@@ -4694,6 +4792,24 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
             !b.get_force_yuv420_output_switch_available(),
             "W16-11: get_force_yuv420_output_switch_available must fail closed during suspend"
         );
+        assert_eq!(
+            b.get_display_brightness(),
+            -1,
+            "W18-14: discover_backlight_device must fail closed during suspend"
+        );
+        assert!(
+            !b.get_fn_lock_supported(),
+            "W18-14: discover_fn_lock_path must fail closed during suspend"
+        );
+        assert_eq!(
+            b.get_cpu_topology_json(),
+            "[]",
+            "W18-10: read_cpu_topology_cached_json must fail closed during suspend"
+        );
+        assert!(
+            b.poll_uwcc_wmi_event().ok().flatten().is_none(),
+            "W18-12: poll_uwcc_wmi_event must return Ok(None) during suspend"
+        );
         b.on_system_resume();
 
         b.facade()
@@ -4709,4 +4825,67 @@ fn w16_cross_domain_arbiter_temp_fan_lease_and_sysfs_poison_regressions() {
             "W16-09: set_mux_boot_mode must fail closed when Ec is poisoned"
         );
     }
+}
+
+#[test]
+fn w18_journal_unknown_ctgp_and_charging_arbiter_regressions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sysfs = Arc::new(MockSysfs::new());
+    let ctgp_path = tmp
+        .path()
+        .join("sys/devices/platform/tuxedo_nvidia_power_ctrl/ctgp_offset");
+    sysfs.set_file(ctgp_path.clone(), "0\n");
+    let mut caps = default_uniwill_caps();
+    caps.device.ctgp_supported = true;
+    caps.device.fan_control = true;
+    let platform = Arc::new(MockPlatformBackend::new(caps));
+    let b = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestW18".into(),
+        platform: Arc::clone(&platform) as Arc<dyn ucc_hardware::PlatformBackend>,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    b.activate_hardware();
+    b.facade().mark_running(false);
+
+    // W18-10: Healthy SysfsDevice cTGP offset must remain writable when an unrelated domain
+    // (e.g. BleCooler) is poisoned, while failing closed once SysfsDevice itself is poisoned.
+    b.facade()
+        .arbiter()
+        .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::BleCooler);
+    assert!(
+        b.set_nvidia_power_offset(10),
+        "W18-10: set_nvidia_power_offset via SysfsDevice must succeed when only BleCooler is poisoned"
+    );
+    assert_eq!(sysfs.read(&ctgp_path).unwrap().trim(), "10");
+    b.facade()
+        .arbiter()
+        .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
+    assert!(
+        !b.set_nvidia_power_offset(15),
+        "W18-10: set_nvidia_power_offset must fail closed when SysfsDevice is poisoned"
+    );
+    assert_eq!(sysfs.read(&ctgp_path).unwrap().trim(), "10");
+
+    // W18-01: When journal durability is unknown/blocked, profile mutation must fail closed
+    // without publishing a new committed profile to StateStore.
+    let before_snap = b.facade().state_store().load();
+    b.facade().mark_journal_durability_unknown();
+    assert!(
+        !b.set_active_profile("__quiet__"),
+        "W18-01: set_active_profile must reject when journal durability is unknown"
+    );
+    let after_snap = b.facade().state_store().load();
+    assert_eq!(
+        after_snap.desired.active_profile_id, before_snap.desired.active_profile_id,
+        "W18-01: StateStore active_profile_id must not change while journal is blocked"
+    );
 }
