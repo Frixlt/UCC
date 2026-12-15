@@ -3,7 +3,7 @@
 #include "PowerDevicesTab.hpp"
 
 void GuiAudit::standaloneTrayShowsModesAndHonorsCommandFailures() {
-    control("TestVisualFixture");QTemporaryDir root;ucc::SessionPaths paths{root.path()+"/sys",root.path()+"/pci",root.path()+"/proc",root.path()+"/nvidia"};ucc::DesktopTray tray(client.get(),paths);
+    control("TestVisualFixture");QTemporaryDir root;QVERIFY(root.isValid());ucc::SessionPaths paths{root.path()+"/sys",root.path()+"/pci",root.path()+"/proc",root.path()+"/nvidia"};ucc::DesktopTray tray(client.get(),paths);
     QAction *automatic=nullptr,*battery=nullptr;
     for(auto *action:tray.menu()->findChildren<QAction*>()) {if(action->data()==QString("auto")) automatic=action;if(action->data()==QString("bat")) battery=action;}
     QVERIFY(automatic);QVERIFY(battery);QTRY_VERIFY(automatic->isChecked());

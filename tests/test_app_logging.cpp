@@ -89,7 +89,7 @@ int main(int argc,char **argv) {
   const rlimit coreLimit{0,0};setrlimit(RLIMIT_CORE,&coreLimit);
 #endif
   QCoreApplication app(argc,argv);app.setOrganizationName("UniwillControlCenter");app.setApplicationName("test_app_logging");if(!AppLogging::setEnabled(true)) return 2;qFatal("fatal-probe-marker");}
- QTemporaryDir home; qputenv("HOME",home.path().toUtf8());qputenv("XDG_DATA_HOME",(home.path()+"/data").toUtf8());qputenv("XDG_CONFIG_HOME",(home.path()+"/config").toUtf8());
+ QTemporaryDir home; if(!home.isValid()) return 1; qputenv("HOME",home.path().toUtf8());qputenv("XDG_DATA_HOME",(home.path()+"/data").toUtf8());qputenv("XDG_CONFIG_HOME",(home.path()+"/config").toUtf8());
  QCoreApplication app(argc,argv);app.setOrganizationName("UniwillControlCenter");app.setApplicationName("test_app_logging");
  TestAppLogging test;return QTest::qExec(&test,argc,argv);
 }

@@ -1556,22 +1556,35 @@ export component Shell inherits Window {
         }
     }
 
-    if root.remove-prompt != "": Rectangle {
+    if root.remove-prompt != "": FocusScope {
         z: 400;
         width: root.width;
         height: root.height;
-        background: #00000066;
-        TouchArea { clicked => { root.action("cancel"); } }
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.action("cancel");
+            }
+            return accept;
+        }
         Rectangle {
-            width: min(440px, parent.width - 40px);
-            height: confirm-layout.preferred-height;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            border-radius: 14px;
-            border-width: 1px;
-            border-color: Style.p.strong;
-            background: Style.p.solid.with-alpha(1.0);
-            TouchArea {}
+            width: 100%;
+            height: 100%;
+            background: #00000066;
+            TouchArea {
+                clicked => { root.action("cancel"); }
+                scroll-event(e) => { return accept; }
+            }
+            Rectangle {
+                width: min(440px, parent.width - 40px);
+                height: confirm-layout.preferred-height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: Style.p.strong;
+                background: Style.p.solid.with-alpha(1.0);
+                TouchArea { scroll-event(e) => { return accept; } }
             confirm-layout := VerticalLayout {
                 padding: 18px;
                 spacing: 18px;
@@ -1591,6 +1604,7 @@ export component Shell inherits Window {
                     ActionButton { text: root.remove-action; danger: true; clicked => { root.action("confirm"); } }
                 }
             }
+            }
         }
     }
 
@@ -1608,29 +1622,40 @@ export component Shell inherits Window {
         cancelled => { root.action("curve-prompt-cancel"); }
     }
 
-    if root.changes-open && root.pending-changes.length > 0: Rectangle {
+    if root.changes-open && root.pending-changes.length > 0: FocusScope {
         z: 250;
         width: root.width;
         height: root.height;
-        background: transparent;
-        TouchArea {
-            pointer-event(e) => {
-                if e.kind == PointerEventKind.down {
-                    root.action("toggle-changes");
-                }
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape || event.text == Key.Tab {
+                root.action("toggle-changes");
             }
+            return accept;
         }
         Rectangle {
-            width: min(560px, root.width - root.side-w - 24px);
-            height: min(changes-header.preferred-height + changes-list-layout.preferred-height + 49px, root.height - 80px);
-            x: clamp(root.width - self.width - root.pad, root.side-w + 12px, root.width - self.width - 8px);
-            y: 58px;
-            border-radius: 12px;
-            background: Style.p.solid.with-alpha(1.0);
-            border-width: 1px;
-            border-color: Style.p.accent;
-            clip: true;
-            TouchArea {}
+            width: 100%;
+            height: 100%;
+            background: transparent;
+            TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        root.action("toggle-changes");
+                    }
+                }
+                scroll-event(e) => { return accept; }
+            }
+            Rectangle {
+                width: min(560px, root.width - root.side-w - 24px);
+                height: min(changes-header.preferred-height + changes-list-layout.preferred-height + 49px, root.height - 80px);
+                x: clamp(root.width - self.width - root.pad, root.side-w + 12px, root.width - self.width - 8px);
+                y: 58px;
+                border-radius: 12px;
+                background: Style.p.solid.with-alpha(1.0);
+                border-width: 1px;
+                border-color: Style.p.accent;
+                clip: true;
+                TouchArea { scroll-event(e) => { return accept; } }
             changes-layout := VerticalLayout {
                 padding: 14px;
                 spacing: 10px;
@@ -1707,6 +1732,7 @@ export component Shell inherits Window {
                         }
                     }
                 }
+            }
             }
         }
     }

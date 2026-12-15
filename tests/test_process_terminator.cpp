@@ -17,6 +17,7 @@ class TestProcessTerminator:public QObject {
   }
   ucc::SessionPaths paths() {ucc::SessionPaths p;p.nvidiaPrefix=root.path()+"/nvidia";return p;}
 private slots:
+  void initTestCase() { QVERIFY(root.isValid()); }
   void gracefulTerminationAndRepeatedJobs() {
     QProcess child;const auto cleanup=qScopeGuard([&]{if(child.state()!=QProcess::NotRunning){child.kill();child.waitForFinished();}});launch(child);if(QTest::currentTestFailed()) return;
     ucc::SessionReader reader(paths());const auto token=reader.processIdentity(child.processId());QVERIFY(!token.isEmpty());QVERIFY(reader.holdsNvidiaDevice(child.processId()));
