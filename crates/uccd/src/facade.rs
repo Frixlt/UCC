@@ -397,6 +397,7 @@ struct FacadeAtomics {
     session_epoch: AtomicU64,
     journal_recovery_blocked: Arc<AtomicBool>,
     pending_journal_durability_publish: AtomicBool,
+    tx_engine_id_exhausted: AtomicBool,
     degraded_run_epoch: AtomicU64,
     reconciled_epoch: AtomicU64,
     pending_degraded_starts: std::sync::atomic::AtomicUsize,
@@ -548,6 +549,7 @@ impl UccdFacade {
                 session_epoch: AtomicU64::new(1),
                 journal_recovery_blocked,
                 pending_journal_durability_publish: AtomicBool::new(false),
+                tx_engine_id_exhausted: AtomicBool::new(false),
                 degraded_run_epoch: AtomicU64::new(0),
                 reconciled_epoch: AtomicU64::new(0),
                 pending_degraded_starts: std::sync::atomic::AtomicUsize::new(0),
@@ -632,6 +634,20 @@ impl UccdFacade {
         {
             self.mark_journal_durability_unknown();
         }
+    }
+
+    /// Returns `true` when `ProfileTxEngine` has consumed `tx_id == u64::MAX` (`W12-02`).
+    #[must_use]
+    pub fn is_tx_engine_id_exhausted(&self) -> bool {
+        self.atomics.tx_engine_id_exhausted.load(Ordering::Acquire)
+    }
+
+    /// Latches `tx_engine_id_exhausted` so subsequent lock-held preflights fail closed without
+    /// calling `ProfileTxEngine::execute` (which would acquire `StateStore::writer_lock`) (`W12-02`).
+    pub fn mark_tx_engine_id_exhausted(&self) {
+        self.atomics
+            .tx_engine_id_exhausted
+            .store(true, Ordering::Release);
     }
 
     /// Latches `journal_recovery_blocked` and marks `StateStore` durability unknown when a
@@ -2222,6 +2238,9 @@ impl UccdFacade {
             }
             persist_fn()
         });
+        if report.tx_id == u64::MAX {
+            self.mark_tx_engine_id_exhausted();
+        }
         self.event_bus
             .notify_stream(self.state_store.load().published_revision);
         report

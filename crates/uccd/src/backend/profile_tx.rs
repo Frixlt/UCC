@@ -3326,13 +3326,29 @@ impl LiveUccdBackend {
                 delete_profile_id,
                 target_state_key,
             );
-            let tx_generation = pre_tx_snap
+            // W12-01: Allocate `tx_generation` strictly monotonically via CAS on
+            // `next_profile_tx_id` so two consecutive transactions can never compute the same
+            // generation even while post-unlock `StateStore` publication is in flight.
+            let base_gen = pre_tx_snap
                 .desired
                 .revisions
                 .profile_gen
-                .max(pre_tx_snap.applied.committed_profile_gen)
-                .max(self.next_profile_tx_id.fetch_add(1, Ordering::SeqCst))
-                .saturating_add(1);
+                .max(pre_tx_snap.applied.committed_profile_gen);
+            let tx_generation = {
+                let mut cur = self.next_profile_tx_id.load(Ordering::SeqCst);
+                loop {
+                    let next = cur.max(base_gen).saturating_add(1);
+                    match self.next_profile_tx_id.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break next,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            };
             let tx_req = ucc_daemon_core::TxRequest {
                 target_profile_id: committed_profile.id.clone(),
                 generation: tx_generation,
@@ -3342,16 +3358,46 @@ impl LiveUccdBackend {
                 software_only: true,
                 steps: Vec::new(),
             };
-            // W11-01/W11-02: Run a lock-free-to-StateStore preflight fence through
-            // `ProfileTxEngine` before persisting settings so supersession
-            // (`latest_profile_gen > tx_generation`), `p0_latch` cancellation,
-            // `read_only_preview`, or `startup_journal_error` roll back cleanly under
-            // `hw_reconcile_lock` without ever acquiring `StateStore::writer_lock`
-            // (`PersistOutcome::NotApplied` only reads `StateStore::load()`).
+            // W11-01/W11-02/W12-02/W12-03: Run a lock-free-to-StateStore preflight fence
+            // through `ProfileTxEngine` before persisting settings:
+            // - Short-circuit on `is_tx_engine_id_exhausted()` so `ProfileTxEngine::execute`
+            //   can never reach its `next_tx_id == None` `StateStore::writer_lock` path while
+            //   `hw_reconcile_lock` + `config_manager` are held (W12-02).
+            // - Short-circuit on `is_p0_latched()` without consuming a `tx_id` (W12-02).
+            // - Pass `generation = tx_generation.saturating_sub(1)` so a failed/rolled-back
+            //   transaction never raises `latest_profile_gen` above an already-committed
+            //   predecessor's deferred post-unlock `execute_profile_tx` (W12-03).
+            if self.facade.is_tx_engine_id_exhausted() {
+                if !self.facade.is_profile_journal_blocked() {
+                    self.facade.defer_journal_durability_unknown();
+                }
+                drop(cfg_mgr_guard);
+                return ApplyOutcome::OutcomeUnknown;
+            }
+            if !tx_req.read_only_preview && self.facade.tx_engine().is_p0_latched() {
+                if self.is_tx_journal_blocked() {
+                    drop(cfg_mgr_guard);
+                    return ApplyOutcome::OutcomeUnknown;
+                }
+                drop(cfg_mgr_guard);
+                if let Some(aborted) = self.check_phase3_abort_locked(
+                    allow_during_resume,
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                ) {
+                    return aborted;
+                }
+                if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                    *rollback_failed = true;
+                }
+                return ApplyOutcome::Failed;
+            }
             {
                 let preflight_req = ucc_daemon_core::TxRequest {
                     target_profile_id: tx_req.target_profile_id.clone(),
-                    generation: tx_req.generation,
+                    generation: tx_req.generation.saturating_sub(1),
                     expected_resource_rev: tx_req.expected_resource_rev,
                     now_awake_ns: tx_req.now_awake_ns,
                     read_only_preview: tx_req.read_only_preview,
@@ -3365,6 +3411,14 @@ impl LiveUccdBackend {
                         reason: "preflight-fence".to_string(),
                     }
                 });
+                if preflight_report.tx_id == u64::MAX {
+                    self.facade.mark_tx_engine_id_exhausted();
+                    if !self.facade.is_profile_journal_blocked() {
+                        self.facade.defer_journal_durability_unknown();
+                    }
+                    drop(cfg_mgr_guard);
+                    return ApplyOutcome::OutcomeUnknown;
+                }
                 if !preflight_ran {
                     match preflight_report.outcome {
                         ucc_contracts::TxOutcome::Unknown
@@ -4101,6 +4155,11 @@ impl LiveUccdBackend {
             } else {
                 self.set_mode_reapply_pending(true);
             }
+            // W12-01/W12-03: Advance `ProfileTxEngine::latest_profile_gen` ONLY on commit
+            // (before releasing `hw_reconcile_lock`) so any stale predecessor preempted before
+            // its post-unlock `execute_profile_tx` is deterministically rejected as superseded,
+            // while failed/rolled-back transactions never raise `latest_profile_gen`.
+            self.facade.tx_engine().advance_profile_gen(tx_generation);
             drop(guard);
 
             // W11-02: Publish transaction state to `StateStore` ONLY after releasing

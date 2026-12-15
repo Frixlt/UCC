@@ -73,6 +73,9 @@ impl LiveUccdBackend {
 
     /// Returns the first online CPU directory without scanning all cores in the common `cpu0` case.
     pub(super) fn first_online_cpu_dir(&self) -> Option<PathBuf> {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) {
+            return None;
+        }
         let cpu0 = self.sys_root.join("sys/devices/system/cpu/cpu0");
         let cpu0_present = self.sysfs.exists(&cpu0)
             || self.sysfs.exists(&cpu0.join("cpufreq/scaling_governor"))
@@ -101,6 +104,9 @@ impl LiveUccdBackend {
 
     /// Returns present CPU core count (`ISSUE-07`: reads `/sys/devices/system/cpu/present`, not merely online count).
     pub(super) fn read_present_cpu_count(&self) -> i32 {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) {
+            return 0;
+        }
         let cpu_root = self.sys_root.join("sys/devices/system/cpu");
         for node in ["present", "possible"] {
             if let Ok(raw) = self.sysfs.read(&cpu_root.join(node)) {
@@ -115,6 +121,9 @@ impl LiveUccdBackend {
 
     /// Refreshes and returns cached CPU topology so P/E core labels survive offlining (`ISSUE-28`).
     pub(super) fn read_cpu_topology_cached_json(&self) -> String {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) {
+            return "[]".to_string();
+        }
         if self.sys_root == Path::new("/") {
             let mut topo = self.lock_mutex(&self.cached_real_topology);
             let t = topo.get_or_insert_with(CpuTopology::default);

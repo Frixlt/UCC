@@ -4450,7 +4450,9 @@ impl LiveUccdBackend {
                 start_percent,
                 end_percent,
             } => {
-                let domain = if self.has_charge_threshold_sysfs_pair() {
+                let domain = if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+                    || self.has_charge_threshold_sysfs_pair()
+                {
                     HardwareDomain::SysfsDevice
                 } else {
                     HardwareDomain::Ec

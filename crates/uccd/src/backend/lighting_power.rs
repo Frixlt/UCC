@@ -337,19 +337,6 @@ impl LiveUccdBackend {
 
     /// Persists a mutation to the currently active non-temporary profile in `settings.json`,
     /// optionally updating global `UccSettings` fields in the same atomic write.
-    pub(super) fn persist_active_profile_and_settings(
-        &self,
-        mutate_global: impl FnOnce(&mut UccSettings),
-        mutate_profile: impl FnOnce(&mut UccProfile),
-    ) -> bool {
-        let (ok, durability_unknown) =
-            self.persist_active_profile_and_settings_deferred(mutate_global, mutate_profile);
-        if durability_unknown {
-            self.facade.mark_journal_durability_unknown();
-        }
-        ok
-    }
-
     /// Variant of `persist_active_profile_and_settings` safe to call while holding
     /// `hw_reconcile_lock`. Returns `(persisted, durability_unknown)`; the caller must invoke
     /// `self.facade.mark_journal_durability_unknown()` after dropping `hw_reconcile_lock` when
@@ -565,7 +552,12 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn snapshot_keyboard_rollback(&self) -> Option<KeyboardRollbackSnapshot> {
-        if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+        if self.is_vendor_unsupported()
+            || ucc_config::is_read_only_preview()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::HidLighting)
+            || self.is_ec_poisoned()
+        {
             return None;
         }
         let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
@@ -2395,7 +2387,11 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if !self.allows_runtime_mutation() || self.cooler_suspending.load(Ordering::SeqCst) {
+        if !self.allows_runtime_mutation()
+            || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return false;
         }
         let scanned = self.power_devices.scan();

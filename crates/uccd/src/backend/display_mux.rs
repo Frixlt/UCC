@@ -142,6 +142,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_display_brightness_impl(&self) -> i32 {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return -1;
+        }
         let Some((dev, max_val)) = self.discover_backlight_device() else {
             return -1;
         };
@@ -444,6 +447,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_display_modes_json_impl(&self) -> String {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return EMPTY_DISPLAY_MODES_JSON.to_string();
+        }
         let drm_dir = self.sys_root.join("sys/class/drm");
         let Ok(mut entries) = self.sysfs.read_dir(&drm_dir) else {
             return EMPTY_DISPLAY_MODES_JSON.to_string();
@@ -872,6 +878,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_force_yuv420_output_switch_available_impl(&self) -> bool {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return false;
+        }
         let targets = self.configured_ycbcr_targets();
         if !targets.is_empty() {
             return targets.into_iter().any(|(card, port)| {

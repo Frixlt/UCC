@@ -1793,19 +1793,28 @@ impl LiveUccdBackend {
                     if let Some(live) = live_fn_lock {
                         let prev = self.read_rw(&self.settings).fn_lock_enabled;
                         if prev != Some(live) {
+                            let mut deferred_durability_unknown = false;
                             if ucc_config::is_read_only_preview() {
                                 self.write_rw(&self.settings).fn_lock_enabled = Some(live);
                             } else {
-                                let _ = self.update_settings(|s| {
-                                    s.fn_lock_enabled = Some(live);
-                                    Some(())
-                                });
+                                let (_, dur_unknown) = self.update_settings_with_commit_deferred(
+                                    |s| {
+                                        s.fn_lock_enabled = Some(live);
+                                        Some(())
+                                    },
+                                    || {},
+                                );
+                                deferred_durability_unknown = dur_unknown;
                             }
                             self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
                             tracing::info!(
                                 fn_lock = live,
                                 "Synchronized fn_lock state from EC WMI 0x00B8"
                             );
+                            drop(_reconcile_guard);
+                            if deferred_durability_unknown {
+                                self.facade.mark_journal_durability_unknown();
+                            }
                         }
                     }
                 }
@@ -2193,13 +2202,15 @@ impl LiveUccdBackend {
                         // advance `webcam_write_seq` so any concurrent Phase 3 profile tx
                         // observes the state change instead of skipping reconciliation.
                         self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
-                        if self.persist_active_profile_and_settings(
-                            |_| {},
-                            |prof| {
-                                prof.webcam.use_status = true;
-                                prof.webcam.status = enabled;
-                            },
-                        ) {
+                        let (persisted, durability_unknown) = self
+                            .persist_active_profile_and_settings_deferred(
+                                |_| {},
+                                |prof| {
+                                    prof.webcam.use_status = true;
+                                    prof.webcam.status = enabled;
+                                },
+                            );
+                        if persisted {
                             let updated = {
                                 let mut active = self.write_rw(&self.active_profile);
                                 active.webcam.use_status = true;
@@ -2223,7 +2234,15 @@ impl LiveUccdBackend {
                                 }
                             }
                             drop(_reconcile_guard);
+                            if durability_unknown {
+                                self.facade.mark_journal_durability_unknown();
+                            }
                             self.emit_profile_changed(&updated);
+                        } else {
+                            drop(_reconcile_guard);
+                            if durability_unknown {
+                                self.facade.mark_journal_durability_unknown();
+                            }
                         }
                     }
                 } else {
@@ -3413,11 +3432,14 @@ impl LiveUccdBackend {
                     }
                 }
                 if mark_journal_blocked {
-                    self.facade.mark_journal_durability_unknown();
+                    self.facade.latch_journal_recovery_blocked();
                 }
                 self.startup_tx_journal_recovered
                     .store(true, Ordering::Release);
             }
+        }
+        if mark_journal_blocked {
+            self.facade.mark_journal_durability_unknown();
         }
     }
 
@@ -3748,8 +3770,8 @@ impl LiveUccdBackend {
                 cur_target = latest;
                 continue;
             }
-            self.set_mode_reapply_pending(true);
             if self.profile_commit_epoch.load(Ordering::SeqCst) == start_epoch {
+                let mut epoch_matched = false;
                 let _ = self
                     .facade
                     .state_store()
@@ -3757,6 +3779,7 @@ impl LiveUccdBackend {
                         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                             return Err(());
                         }
+                        epoch_matched = true;
                         let mut changed = false;
                         if !st.applied.mode_reapply_pending {
                             st.applied.mode_reapply_pending = true;
@@ -3777,6 +3800,10 @@ impl LiveUccdBackend {
                             Err(())
                         }
                     });
+                if epoch_matched && self.profile_commit_epoch.load(Ordering::SeqCst) == start_epoch
+                {
+                    self.set_mode_reapply_pending(true);
+                }
             }
             return false;
         }

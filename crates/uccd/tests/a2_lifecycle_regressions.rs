@@ -3137,14 +3137,125 @@ fn w9_w10_domain_poison_and_deferred_durability_regressions() {
         "poisoned HidLighting must block hydrate_from_hardware() even when ctrl.is_available() == true"
     );
 
-    // W11-12: Poisoned SysfsDevice must mark get_mux_state_json writable == false.
-    let mux_json: serde_json::Value =
-        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux json");
-    assert_eq!(
-        mux_json.get("writable").and_then(|v| v.as_bool()),
-        Some(false),
-        "poisoned SysfsDevice must report MUX writable=false, got: {mux_json}"
-    );
+    // W11-12 / W12-15: Real non-vacuous MUX SysfsDevice poison check (healthy available=true,
+    // writable=true -> poisoned SysfsDevice -> available=true, writable=false).
+    {
+        struct MuxAvailablePlatform {
+            inner: MockPlatformBackend,
+        }
+        impl PlatformBackend for MuxAvailablePlatform {
+            fn kind(&self) -> ucc_hardware::PlatformBackendKind {
+                self.inner.kind()
+            }
+            fn capabilities(&self) -> ucc_hardware::PlatformCapabilities {
+                self.inner.capabilities()
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn read_mux_state(
+                &self,
+            ) -> Result<ucc_hardware::MuxState, ucc_hardware::PlatformError> {
+                Ok(ucc_hardware::MuxState {
+                    active_gpu: ucc_hardware::MuxActiveGpu::Igpu,
+                    boot_mode: ucc_hardware::MuxBootMode::MsHybrid,
+                })
+            }
+            fn set_mux_boot_mode(
+                &self,
+                _mode: ucc_hardware::MuxBootMode,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                Ok(())
+            }
+            fn read_fan_speed_percent(
+                &self,
+                fan_index: usize,
+            ) -> Result<u8, ucc_hardware::PlatformError> {
+                self.inner.read_fan_speed_percent(fan_index)
+            }
+            fn set_fan_speed_percent(
+                &self,
+                fan_index: usize,
+                percent: u8,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fan_speed_percent(fan_index, percent)
+            }
+            fn set_fans_auto(&self) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fans_auto()
+            }
+            fn read_fan_temp(&self, fan_index: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_fan_temp(fan_index)
+            }
+            fn read_tdp(&self, idx: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_tdp(idx)
+            }
+            fn read_tdp_limits(
+                &self,
+                idx: usize,
+            ) -> Result<(i32, i32), ucc_hardware::PlatformError> {
+                self.inner.read_tdp_limits(idx)
+            }
+            fn set_tdp(&self, idx: usize, watts: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_tdp(idx, watts)
+            }
+            fn set_perf_profile(&self, profile: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_perf_profile(profile)
+            }
+            fn set_mode_enable(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_mode_enable(enabled)
+            }
+            fn set_mode(&self, mode: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_mode(mode)
+            }
+        }
+        let tmp_mux = tempfile::tempdir().unwrap();
+        let mux_backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestMuxPoison".into(),
+            platform: Arc::new(MuxAvailablePlatform {
+                inner: MockPlatformBackend::new(uniwill_caps(true)),
+            }),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp_mux.path().join("settings.json")),
+            sys_root: tmp_mux.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp_mux.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        mux_backend.activate_hardware();
+        mux_backend.facade().mark_running(true);
+        let healthy_mux: serde_json::Value =
+            serde_json::from_str(&mux_backend.get_mux_state_json()).expect("valid mux json");
+        assert_eq!(
+            healthy_mux.get("available").and_then(|v| v.as_bool()),
+            Some(true),
+            "healthy MUX backend must report available=true, got: {healthy_mux}"
+        );
+        assert_eq!(
+            healthy_mux.get("writable").and_then(|v| v.as_bool()),
+            Some(true),
+            "healthy MUX backend must report writable=true, got: {healthy_mux}"
+        );
+        mux_backend
+            .facade()
+            .arbiter()
+            .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
+        let poisoned_mux: serde_json::Value =
+            serde_json::from_str(&mux_backend.get_mux_state_json()).expect("valid mux json");
+        assert_eq!(
+            poisoned_mux.get("available").and_then(|v| v.as_bool()),
+            Some(true),
+            "poisoned SysfsDevice must keep MUX available=true, got: {poisoned_mux}"
+        );
+        assert_eq!(
+            poisoned_mux.get("writable").and_then(|v| v.as_bool()),
+            Some(false),
+            "poisoned SysfsDevice must report MUX writable=false, got: {poisoned_mux}"
+        );
+    }
 
     // 4. Deferred DurabilityUncertain Lock-DAG coverage for W9/W10 setters (fn_lock, webcam, enable_water_cooler, mode_button).
     for case in ["fn_lock", "webcam", "enable_water_cooler", "mode_button"] {
@@ -3202,5 +3313,256 @@ fn w9_w10_domain_poison_and_deferred_durability_regressions() {
             b.facade().state_store().load().applied.durability_unknown,
             "W9/W10 case {case}: durability_unknown must be flushed after dropping hw_reconcile_lock"
         );
+    }
+}
+
+#[test]
+fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
+    use std::sync::atomic::AtomicU64;
+
+    // 1. W11-01/W11-02: defer_journal_durability_unknown + flush_deferred_journal_durability_unknown.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestDeferredDurability".into(),
+            platform: Arc::new(MockPlatformBackend::new(uniwill_caps(true))),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        b.activate_hardware();
+        b.facade().mark_running(true);
+        assert!(!b.facade().is_profile_journal_blocked());
+        assert!(!b.facade().state_store().load().applied.durability_unknown);
+        b.facade().defer_journal_durability_unknown();
+        assert!(
+            b.facade().is_profile_journal_blocked(),
+            "defer_journal_durability_unknown must immediately latch journal_recovery_blocked"
+        );
+        assert!(
+            !b.facade().state_store().load().applied.durability_unknown,
+            "defer_journal_durability_unknown must NOT acquire StateStore::writer_lock before flush"
+        );
+        b.facade().flush_deferred_journal_durability_unknown();
+        assert!(
+            b.facade().state_store().load().applied.durability_unknown,
+            "flush_deferred_journal_durability_unknown must publish durability_unknown to StateStore"
+        );
+    }
+
+    // 2. W11-01/W11-02: charging.rs deferred DurabilityUncertain flush.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        let bat = tmp.path().join("sys/class/power_supply/BAT0");
+        sysfs.set_file(
+            bat.join("type"),
+            "Battery
+",
+        );
+        sysfs.set_file(
+            bat.join("charge_control_start_threshold"),
+            "40
+",
+        );
+        sysfs.set_file(
+            bat.join("charge_control_end_threshold"),
+            "80
+",
+        );
+        let b = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestChargingDurability".into(),
+            platform: Arc::new(MockPlatformBackend::new(uniwill_caps(true))),
+            sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        b.activate_hardware();
+        b.facade().mark_running(true);
+        b.inject_next_settings_durability_uncertain_for_test();
+        assert!(
+            !b.set_charge_start_threshold(50),
+            "charging threshold write must fail closed on DurabilityUncertain"
+        );
+        assert!(b.facade().is_profile_journal_blocked());
+        assert!(
+            b.facade().state_store().load().applied.durability_unknown,
+            "charging.rs must flush durability_unknown to StateStore after dropping hw_reconcile_lock"
+        );
+    }
+
+    // 3. W11-08: commit_reconciled_legacy_temp_profile_with_pending_at_epoch respects epoch guard.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestLegacyTempEpoch".into(),
+            platform: Arc::new(MockPlatformBackend::new(uniwill_caps(true))),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        b.activate_hardware();
+        b.facade().mark_running(true);
+        let epoch = AtomicU64::new(7);
+        let stale_ok = b
+            .facade()
+            .commit_reconciled_legacy_temp_profile_with_pending_at_epoch(
+                "stale_temp_id",
+                "__default_custom_profile__",
+                false,
+                Some((&epoch, 6)),
+            );
+        assert!(
+            !stale_ok,
+            "stale epoch must reject commit_reconciled_legacy_temp_profile_with_pending_at_epoch"
+        );
+        let match_ok = b
+            .facade()
+            .commit_reconciled_legacy_temp_profile_with_pending_at_epoch(
+                "fresh_temp_id",
+                "__default_custom_profile__",
+                false,
+                Some((&epoch, 7)),
+            );
+        assert!(
+            match_ok,
+            "matching epoch must commit legacy temp profile to StateStore"
+        );
+        assert_eq!(
+            b.facade().state_store().load().desired.active_profile_id,
+            "fresh_temp_id"
+        );
+    }
+
+    // 4. W12-09/W12-12/W12-13/W12-14: SysfsDevice and SysfsCpu poison guards on getters/scanners.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        let bl = tmp.path().join("sys/class/backlight/intel_backlight");
+        sysfs.set_file(
+            bl.join("max_brightness"),
+            "100
+",
+        );
+        sysfs.set_file(
+            bl.join("brightness"),
+            "60
+",
+        );
+        let bat = tmp.path().join("sys/class/power_supply/BAT0");
+        sysfs.set_file(
+            bat.join("type"),
+            "Battery
+",
+        );
+        sysfs.set_file(
+            bat.join("charge_control_start_threshold"),
+            "40
+",
+        );
+        sysfs.set_file(
+            bat.join("charge_control_end_threshold"),
+            "80
+",
+        );
+        let drm = tmp.path().join("sys/class/drm/card0-eDP-1");
+        sysfs.set_file(
+            drm.join("status"),
+            "connected
+",
+        );
+        sysfs.set_file(
+            drm.join("modes"),
+            "1920x1080
+",
+        );
+        sysfs.set_file(
+            drm.join("force_yuv420_output"),
+            "0
+",
+        );
+        let cpu0 = tmp.path().join("sys/devices/system/cpu/cpu0");
+        sysfs.set_file(
+            tmp.path().join("sys/devices/system/cpu/present"),
+            "0-3
+",
+        );
+        sysfs.set_file(
+            cpu0.join("online"),
+            "1
+",
+        );
+        sysfs.set_file(
+            cpu0.join("cpufreq/scaling_available_governors"),
+            "powersave performance
+",
+        );
+        sysfs.set_file(
+            cpu0.join("cpufreq/scaling_governor"),
+            "powersave
+",
+        );
+        let b = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestW12PoisonGuards".into(),
+            platform: Arc::new(MockPlatformBackend::new(uniwill_caps(true))),
+            sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        b.activate_hardware();
+        b.facade().mark_running(true);
+
+        // Pre-poison healthy baselines
+        assert_eq!(b.get_display_brightness(), 60);
+        assert!(b.get_force_yuv420_output_switch_available());
+        assert_ne!(b.get_charge_start_available_thresholds(), "[]");
+        assert_ne!(b.get_charge_end_available_thresholds(), "[]");
+        assert_eq!(b.get_cpu_core_count(), 4);
+        assert_ne!(b.get_cpu_topology_json(), "[]");
+
+        // Poison SysfsDevice
+        b.facade()
+            .arbiter()
+            .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
+        assert_eq!(b.get_display_brightness(), -1);
+        assert!(!b.get_force_yuv420_output_switch_available());
+        assert_eq!(b.get_charge_start_available_thresholds(), "[]");
+        assert_eq!(b.get_charge_end_available_thresholds(), "[]");
+        assert!(!b.scan_power_devices());
+
+        // Poison SysfsCpu
+        b.facade()
+            .arbiter()
+            .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu);
+        assert_eq!(b.get_cpu_core_count(), 0);
+        assert_eq!(b.get_cpu_topology_json(), "[]");
     }
 }

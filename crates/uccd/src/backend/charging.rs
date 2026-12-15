@@ -314,51 +314,62 @@ impl LiveUccdBackend {
                     .as_deref()
                     .and_then(|s| s.trim().parse::<u8>().ok())
             });
-            let cur_end = self
-                .sysfs
-                .read(&end_path)
-                .ok()
-                .and_then(|s| s.trim().parse::<u8>().ok());
-            let restore_end_first =
-                matches!((prev_start_u8, cur_end), (Some(ps), Some(ce)) if ps >= ce);
-
-            if restore_end_first {
-                if rb.wrote_end {
-                    if let Some(val) = prev_end_u8 {
-                        if !self.write_charging_u8_checked(&end_path, val, true) {
-                            ok = false;
-                        }
-                    }
-                }
-                if rb.wrote_start && !superseded() {
-                    if let Some(val) = prev_start_u8 {
-                        if !self.write_charging_u8_checked(&start_path, val, true) {
-                            ok = false;
-                        }
-                    }
+            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+                if rb.wrote_start || rb.wrote_end || rb.wrote_type {
+                    ok = false;
                 }
             } else {
-                if rb.wrote_start {
-                    if let Some(val) = prev_start_u8 {
-                        if !self.write_charging_u8_checked(&start_path, val, true) {
-                            ok = false;
-                        }
-                    }
-                }
-                if rb.wrote_end && !superseded() {
-                    if let Some(val) = prev_end_u8 {
-                        if !self.write_charging_u8_checked(&end_path, val, true) {
-                            ok = false;
-                        }
-                    }
-                }
-            }
+                let cur_end = self
+                    .sysfs
+                    .read(&end_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u8>().ok());
+                let restore_end_first =
+                    matches!((prev_start_u8, cur_end), (Some(ps), Some(ce)) if ps >= ce);
 
-            if rb.wrote_type && !superseded() {
-                if let Some(prev_ct) = committed.charge_type.as_deref().or(rb.prev_type.as_deref())
-                {
-                    if !self.write_charging_token_checked(&bat.join("charge_type"), prev_ct, true) {
-                        ok = false;
+                if restore_end_first {
+                    if rb.wrote_end {
+                        if let Some(val) = prev_end_u8 {
+                            if !self.write_charging_u8_checked(&end_path, val, true) {
+                                ok = false;
+                            }
+                        }
+                    }
+                    if rb.wrote_start && !superseded() {
+                        if let Some(val) = prev_start_u8 {
+                            if !self.write_charging_u8_checked(&start_path, val, true) {
+                                ok = false;
+                            }
+                        }
+                    }
+                } else {
+                    if rb.wrote_start {
+                        if let Some(val) = prev_start_u8 {
+                            if !self.write_charging_u8_checked(&start_path, val, true) {
+                                ok = false;
+                            }
+                        }
+                    }
+                    if rb.wrote_end && !superseded() {
+                        if let Some(val) = prev_end_u8 {
+                            if !self.write_charging_u8_checked(&end_path, val, true) {
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+
+                if rb.wrote_type && !superseded() {
+                    if let Some(prev_ct) =
+                        committed.charge_type.as_deref().or(rb.prev_type.as_deref())
+                    {
+                        if !self.write_charging_token_checked(
+                            &bat.join("charge_type"),
+                            prev_ct,
+                            true,
+                        ) {
+                            ok = false;
+                        }
                     }
                 }
             }
@@ -507,7 +518,14 @@ impl LiveUccdBackend {
         let mut _prio_in_flight = None;
 
         if start.is_some() || end.is_some() || target_ct.is_some() {
-            if let Some(bat) = self.discover_battery_dir() {
+            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+                if explicit_end || explicit_start {
+                    return Err(Box::new(rb));
+                }
+                rb.start_op_seq = None;
+                rb.end_op_seq = None;
+                rb.type_op_seq = None;
+            } else if let Some(bat) = self.discover_battery_dir() {
                 let start_path = bat.join("charge_control_start_threshold");
                 let end_path = bat.join("charge_control_end_threshold");
                 let ct_path = bat.join("charge_type");
@@ -726,7 +744,11 @@ impl LiveUccdBackend {
 
         if let Some(prof_desc) = target_prof {
             let desc = prof_desc.trim();
-            if let Some((avail_path, cur_path)) = self.charging_profile_paths() {
+            if let Some((avail_path, cur_path)) = (!self
+                .is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice))
+            .then(|| self.charging_profile_paths())
+            .flatten()
+            {
                 let avail = self.read_whitespace_tokens(&avail_path);
                 if avail.iter().any(|p| p == desc) {
                     rb.profile_path = Some(cur_path.clone());
@@ -859,7 +881,11 @@ impl LiveUccdBackend {
         }
         if let Some(prio_desc) = target_prio {
             let desc = prio_desc.trim();
-            if let Some((avail_path, cur_path)) = self.charging_priority_paths() {
+            if let Some((avail_path, cur_path)) = (!self
+                .is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice))
+            .then(|| self.charging_priority_paths())
+            .flatten()
+            {
                 let avail = self.read_whitespace_tokens(&avail_path);
                 if avail.iter().any(|p| p == desc) {
                     rb.priority_path = Some(cur_path.clone());
@@ -941,6 +967,11 @@ impl LiveUccdBackend {
                 .find(|(k, _)| Some(*k) != self_key)
                 .map(|(_, v)| v.to_string())
         };
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
+            return (lookup_inflight(), None);
+        }
         for _ in 0..4 {
             let seq_before = self.charging_write_seq.load(Ordering::SeqCst);
             let inflight_before = lookup_inflight();
@@ -973,6 +1004,11 @@ impl LiveUccdBackend {
                 .find(|(k, _)| Some(*k) != self_key)
                 .map(|(_, v)| v.clone())
         };
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
+            return (lookup_inflight(), None);
+        }
         for _ in 0..4 {
             let seq_before = self.charging_write_seq.load(Ordering::SeqCst);
             let inflight_before = lookup_inflight();
@@ -1105,10 +1141,16 @@ impl LiveUccdBackend {
             )
         };
         let mut ok = true;
-        if let Some(bat) =
-            (unmanaged_start.is_some() || unmanaged_end.is_some() || unmanaged_type.is_some())
-                .then(|| self.discover_battery_dir())
-                .flatten()
+        let sysfs_poisoned = self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
+        if sysfs_poisoned
+            && (unmanaged_start.is_some() || unmanaged_end.is_some() || unmanaged_type.is_some())
+        {
+            ok = false;
+        }
+        if let Some(bat) = (!sysfs_poisoned
+            && (unmanaged_start.is_some() || unmanaged_end.is_some() || unmanaged_type.is_some()))
+        .then(|| self.discover_battery_dir())
+        .flatten()
         {
             let start_path = bat.join("charge_control_start_threshold");
             let end_path = bat.join("charge_control_end_threshold");
@@ -1153,7 +1195,10 @@ impl LiveUccdBackend {
             }
         }
         if let Some(prof) = unmanaged_prof {
-            if let Some((_, cur_path)) = self.charging_profile_paths() {
+            if let Some((_, cur_path)) = (!sysfs_poisoned)
+                .then(|| self.charging_profile_paths())
+                .flatten()
+            {
                 if !self.write_charging_token_checked(&cur_path, &prof, false) {
                     ok = false;
                 }
@@ -2312,6 +2357,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_charge_start_available_thresholds_impl(&self) -> String {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return "[]".to_string();
+        }
         let Some(bat) = self.discover_battery_dir() else {
             return "[]".to_string();
         };
@@ -2338,6 +2386,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_charge_end_available_thresholds_impl(&self) -> String {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return "[]".to_string();
+        }
         let Some(bat) = self.discover_battery_dir() else {
             return "[]".to_string();
         };
@@ -2365,6 +2416,9 @@ impl LiveUccdBackend {
     /// Returns `true` when both battery charge-threshold sysfs nodes exist and
     /// `set_charge_thresholds_pair` will target sysfs rather than the platform EC backend.
     pub(super) fn has_charge_threshold_sysfs_pair(&self) -> bool {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return false;
+        }
         self.discover_battery_dir().is_some_and(|bat| {
             self.sysfs
                 .exists(&bat.join("charge_control_start_threshold"))
@@ -2412,6 +2466,12 @@ impl LiveUccdBackend {
                 format!(
                     "invalid charge threshold pair start={start} ({CHARGE_START_THRESHOLD_MIN}..={CHARGE_START_THRESHOLD_MAX}), end={end} ({CHARGE_END_THRESHOLD_MIN}..={CHARGE_END_THRESHOLD_MAX}), start < end required"
                 ),
+            ));
+        }
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "charge threshold update aborted by SysfsDevice domain poison",
             ));
         }
         let sysfs_paths = self.discover_battery_dir().and_then(|bat| {
@@ -2493,94 +2553,98 @@ impl LiveUccdBackend {
                     } else {
                         self.write_charging_u8_checked(&start_path, start, false)
                     };
-                    let rollback_pair_respecting_seq =
-                        |check_unchanged_first: bool,
-                         reason: &'static str|
-                         -> (Option<&'static str>, Option<&'static str>) {
-                            let start_sup =
-                                start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
-                            let end_sup = end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
-                            if start_sup && end_sup {
-                                return (None, None);
-                            }
-                            if start_sup != end_sup {
-                                let (rb_path, rb_val, peer_ok) = if !start_sup {
-                                    let cur_end = self
-                                        .sysfs
-                                        .read(&end_path)
-                                        .ok()
-                                        .and_then(|v| v.trim().parse::<u8>().ok());
-                                    (
-                                        &start_path,
-                                        prev_start,
-                                        cur_end.is_some_and(|ce| prev_start < ce),
-                                    )
-                                } else {
-                                    let cur_start = self
-                                        .sysfs
-                                        .read(&start_path)
-                                        .ok()
-                                        .and_then(|v| v.trim().parse::<u8>().ok());
-                                    (
-                                        &end_path,
-                                        prev_end,
-                                        cur_start.is_some_and(|cs| cs < prev_end),
-                                    )
-                                };
-                                let already_at_prev = self
-                                    .sysfs
-                                    .read(rb_path)
-                                    .ok()
-                                    .and_then(|v| v.trim().parse::<u8>().ok())
-                                    == Some(rb_val);
-                                let restored = already_at_prev
-                                    || (peer_ok
-                                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                                        && self.write_charging_u8_checked(rb_path, rb_val, true)
-                                        && self
-                                            .sysfs
-                                            .read(rb_path)
-                                            .ok()
-                                            .and_then(|v| v.trim().parse::<u8>().ok())
-                                            == Some(rb_val));
-                                return if restored
-                                    || self.shutdown_wait_expired.load(Ordering::SeqCst)
-                                    || self.cooler_suspending.load(Ordering::SeqCst)
-                                {
-                                    (None, None)
-                                } else {
-                                    (None, Some(reason))
-                                };
-                            }
-                            let unchanged = check_unchanged_first
-                                && self
-                                    .sysfs
-                                    .read(&start_path)
-                                    .ok()
-                                    .and_then(|s| s.trim().parse::<u8>().ok())
-                                    == Some(prev_start)
-                                && self
+                    let rollback_pair_respecting_seq = |check_unchanged_first: bool,
+                                                        reason: &'static str|
+                     -> (
+                        Option<&'static str>,
+                        Option<&'static str>,
+                    ) {
+                        let start_sup = start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
+                        let end_sup = end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
+                        if start_sup && end_sup {
+                            return (None, None);
+                        }
+                        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+                            return (None, Some(reason));
+                        }
+                        if start_sup != end_sup {
+                            let (rb_path, rb_val, peer_ok) = if !start_sup {
+                                let cur_end = self
                                     .sysfs
                                     .read(&end_path)
                                     .ok()
-                                    .and_then(|s| s.trim().parse::<u8>().ok())
-                                    == Some(prev_end);
-                            let restored = unchanged
-                                || self.restore_charge_pair_hardware(
+                                    .and_then(|v| v.trim().parse::<u8>().ok());
+                                (
                                     &start_path,
-                                    &end_path,
                                     prev_start,
+                                    cur_end.is_some_and(|ce| prev_start < ce),
+                                )
+                            } else {
+                                let cur_start = self
+                                    .sysfs
+                                    .read(&start_path)
+                                    .ok()
+                                    .and_then(|v| v.trim().parse::<u8>().ok());
+                                (
+                                    &end_path,
                                     prev_end,
-                                    !raise_end_first,
-                                    true,
-                                );
-                            if restored {
-                                (Some(reason), None)
+                                    cur_start.is_some_and(|cs| cs < prev_end),
+                                )
+                            };
+                            let already_at_prev = self
+                                .sysfs
+                                .read(rb_path)
+                                .ok()
+                                .and_then(|v| v.trim().parse::<u8>().ok())
+                                == Some(rb_val);
+                            let restored = already_at_prev
+                                || (peer_ok
+                                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                    && self.write_charging_u8_checked(rb_path, rb_val, true)
+                                    && self
+                                        .sysfs
+                                        .read(rb_path)
+                                        .ok()
+                                        .and_then(|v| v.trim().parse::<u8>().ok())
+                                        == Some(rb_val));
+                            return if restored
+                                || self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                            {
+                                (None, None)
                             } else {
                                 (None, Some(reason))
-                            }
-                        };
+                            };
+                        }
+                        let unchanged = check_unchanged_first
+                            && self
+                                .sysfs
+                                .read(&start_path)
+                                .ok()
+                                .and_then(|s| s.trim().parse::<u8>().ok())
+                                == Some(prev_start)
+                            && self
+                                .sysfs
+                                .read(&end_path)
+                                .ok()
+                                .and_then(|s| s.trim().parse::<u8>().ok())
+                                == Some(prev_end);
+                        let restored = unchanged
+                            || self.restore_charge_pair_hardware(
+                                &start_path,
+                                &end_path,
+                                prev_start,
+                                prev_end,
+                                !raise_end_first,
+                                true,
+                            );
+                        if restored {
+                            (Some(reason), None)
+                        } else {
+                            (None, Some(reason))
+                        }
+                    };
                     if !first_ok {
                         // W-R3 P2-2 / W3-R3 P2-1 / R17-R4-01: Respect superseding charging_op_seq
                         // updates before rolling back hardware, and only mark degraded if restore fails.
@@ -2617,7 +2681,12 @@ impl LiveUccdBackend {
                             let start_sup =
                                 start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
                             let end_sup = end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
-                            if start_sup != end_sup {
+                            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                            {
+                                degraded_rollback = Some(
+                                    "superseded charge threshold rollback aborted by SysfsDevice poison",
+                                );
+                            } else if start_sup != end_sup {
                                 let (rb_path, rb_val, peer_ok) = if !start_sup {
                                     let cur_end = self
                                         .sysfs
@@ -3378,7 +3447,9 @@ impl LiveUccdBackend {
         restore_end_first: bool,
         allow_during_shutdown_rollback: bool,
     ) -> bool {
-        if self.cooler_suspending.load(Ordering::SeqCst) {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return false;
         }
         let cur_end = self
@@ -3406,7 +3477,7 @@ impl LiveUccdBackend {
                 self.write_charging_u8_checked(end_path, prev_end, allow_during_shutdown_rollback),
             )
         };
-        if !a_ok || !b_ok {
+        if !a_ok || !b_ok || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
             return false;
         }
         let obs_start = self
