@@ -585,13 +585,39 @@ async fn tray_select_profile_resyncs_when_removed_mid_flight_and_open_gui_error_
         .env("UCC_DBUS_TIMEOUT_MS", "300")
         .env("UCC_DBUS_WRITE_TIMEOUT_MS", "1000")
         .env("UCC_GUI_BIN", "/nonexistent/ucc-gui-wave3-missing")
+        .env("RUST_LOG", "warn")
         .env("PATH", "")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .expect("spawn ucc-desktop-tray");
+    let tray_stdout = tray.stdout.take().expect("tray stdout");
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(tray_stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = log_tx.send(line);
+        }
+    });
+    async fn wait_for_log(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, needle: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for tray log: {needle}"
+            );
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(line)) if line.contains(needle) => return,
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("tray stdout closed before log: {needle}"),
+                Err(_) => panic!("timed out waiting for tray log: {needle}"),
+            }
+        }
+    }
 
     let sni_name = wait_for_bus_name_prefix(
         &client_conn,
@@ -640,8 +666,6 @@ async fn tray_select_profile_resyncs_when_removed_mid_flight_and_open_gui_error_
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Give SetActiveProfile time to complete and hit the "no longer in cached profile list; resyncing" arm.
-    tokio::time::sleep(Duration::from_millis(350)).await;
 
     // 2. Click "Open Control Center" with missing GUI binary -> hits lines 1958-1959 cleanly.
     let refreshed_items = get_visible_tray_menu_items(&client_conn, &sni_name).await;
@@ -651,7 +675,7 @@ async fn tray_select_profile_resyncs_when_removed_mid_flight_and_open_gui_error_
         .map(|(id, _)| *id)
         .expect("Open Control Center menu item");
     click_menu_item(&client_conn, &sni_name, open_id).await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_log(&mut log_rx, "Failed to activate or launch ucc-gui").await;
 
     // Tray must remain responsive after OpenGui failure.
     let after_items = get_visible_tray_menu_items(&client_conn, &sni_name).await;

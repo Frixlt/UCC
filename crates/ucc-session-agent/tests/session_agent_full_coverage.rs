@@ -574,7 +574,11 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(uccd_state.lock().unwrap().lightbar_settings_calls > 0);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let monitor_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !monitor_pid_file.exists() && tokio::time::Instant::now() < monitor_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(monitor_pid_file.exists(), "fake dbus-monitor never started");
 
     // 1. Cached path: Success
     append_external_notify_event(&feed_path, 1);

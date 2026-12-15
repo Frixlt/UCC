@@ -34,13 +34,6 @@ impl EnvVarGuard {
         std::env::remove_var(key);
         Self { key, prev }
     }
-
-    pub fn set_opt<V: AsRef<OsStr>>(key: &'static str, val: Option<V>) -> Self {
-        match val {
-            Some(v) => Self::set(key, v),
-            None => Self::remove(key),
-        }
-    }
 }
 
 impl Drop for EnvVarGuard {

@@ -435,10 +435,10 @@ fn t_sec_08_dbus_policy_conf_allows_legacy_alias_and_restricts_method_call() {
     }
 }
 
-// Re-export check helper to keep UccdInterface directly constructible
-#[allow(dead_code)]
-fn _ensure_interface_type_constructible() -> UccdInterface<DefaultUccdBackend> {
-    UccdInterface::new(DefaultUccdBackend::new())
+// Re-export check to keep UccdInterface directly constructible.
+#[test]
+fn ensure_interface_type_constructible() {
+    let _iface: UccdInterface<DefaultUccdBackend> = UccdInterface::new(DefaultUccdBackend::new());
 }
 
 struct ReadEnabledBackend;

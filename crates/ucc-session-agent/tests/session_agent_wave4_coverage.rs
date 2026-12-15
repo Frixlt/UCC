@@ -131,7 +131,7 @@ fn write_fake_dbus_monitor(bin_dir: &Path, feed_path: &Path) -> PidGuard {
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho $$ > \"{}\"\nexec tail -n 0 -f \"{}\"\n",
+            "#!/bin/sh\necho $$ > \"{}\"\nexec tail -f -n +1 \"{}\"\n",
             pid_file.display(),
             feed_path.display()
         ),
@@ -788,7 +788,13 @@ async fn session_agent_login1_late_lid_seed_and_lightbar_false_return() {
 
     // 2. Feed an external notification via fake dbus-monitor so TriggerLightbarNotification
     //    is called and returns Ok(false) (hits main.rs:2773).
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        poll_until(Duration::from_secs(4), || bin_dir
+            .join("dbus-monitor.pid")
+            .exists())
+        .await,
+        "fake dbus-monitor must start before feeding external notification"
+    );
     append_external_notify_event(&feed_path, 42);
     assert!(
         poll_until(Duration::from_secs(4), || {

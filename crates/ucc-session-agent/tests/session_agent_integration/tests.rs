@@ -967,7 +967,6 @@ async fn sub34_reconnects_and_resubscribes_after_uccd_starts_late_and_restarts()
     );
 
     // 3. Emit PowerPolicyChanged signal on restarted uccd and verify resubscribed stream delivers it.
-    tokio::time::sleep(Duration::from_millis(150)).await;
     let bat_policy =
         json!({"real_power_source": "bat", "current_mode": "bat", "effective_source": "bat"})
             .to_string();
@@ -977,12 +976,13 @@ async fn sub34_reconnects_and_resubscribes_after_uccd_starts_late_and_restarts()
         .interface::<_, FakeUccd>("/com/uniwill/uccd")
         .await
         .unwrap();
-    FakeUccd::power_policy_changed(iface_ref.signal_emitter(), &bat_policy)
-        .await
-        .unwrap();
-
-    assert!(
-        poll_until(Duration::from_secs(4), || {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut delivered = false;
+    while tokio::time::Instant::now() < deadline {
+        FakeUccd::power_policy_changed(iface_ref.signal_emitter(), &bat_policy)
+            .await
+            .unwrap();
+        if poll_until(Duration::from_millis(150), || {
             notif_state
                 .notifies
                 .lock()
@@ -990,7 +990,14 @@ async fn sub34_reconnects_and_resubscribes_after_uccd_starts_late_and_restarts()
                 .iter()
                 .any(|n| n.icon == "battery")
         })
-        .await,
+        .await
+        {
+            delivered = true;
+            break;
+        }
+    }
+    assert!(
+        delivered,
         "expected resubscribed PowerPolicyChanged stream to deliver battery transition notification after uccd restart"
     );
 
