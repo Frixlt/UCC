@@ -2138,3 +2138,30 @@ fn comparison_defaults_to_other_profile_and_effects_titles_strip_hex_noise() {
     }
     assert_ne!(crate::effects::theme_title(0, false), "Silent");
 }
+
+#[test]
+fn builtin_lighting_presets_can_be_hidden_undone_and_restored() {
+    let mut v = vm(4, 0);
+    v.command("led-preset:3");
+    assert_eq!(v.draft.key_id, "preset:3");
+    v.command("led-delete:preset:3");
+    assert!(v
+        .confirm_removal
+        .as_ref()
+        .is_some_and(|r| r.builtin && r.keyboard));
+    assert!(v.command("confirm").is_none());
+    assert_eq!(v.pref.hidden_builtin_lighting_presets, vec!["preset:3"]);
+    assert!(v.draft.key_id.is_empty());
+
+    assert!(v.command("undo-removal").is_none());
+    assert!(v.pref.hidden_builtin_lighting_presets.is_empty());
+
+    v.command("led-preset:0");
+    v.command("led-delete:preset:0");
+    v.command("confirm");
+    assert_eq!(v.pref.hidden_builtin_lighting_presets, vec!["preset:0"]);
+    assert!(v.command("led-delete:preset:0").is_none());
+    assert!(v.confirm_removal.is_none());
+    v.command("restore-builtin-lights");
+    assert!(v.pref.hidden_builtin_lighting_presets.is_empty());
+}

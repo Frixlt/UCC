@@ -49,6 +49,27 @@ impl Removal {
     }
 
     fn keyboard(v: &Vm, id: &str) -> Option<Self> {
+        if let Some(idx) = id
+            .strip_prefix("preset:")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&i| i < crate::effects::PRESETS.len())
+        {
+            if v.pref
+                .hidden_builtin_lighting_presets
+                .iter()
+                .any(|h| h == id)
+            {
+                return None;
+            }
+            return Some(Self {
+                fan: false,
+                keyboard: true,
+                builtin: true,
+                id: id.into(),
+                name: crate::effects::theme_title(idx, v.pref.english).into(),
+                entry: Value::Null,
+            });
+        }
         let row = crate::keyboard::saved(v).find(|r| r["id"] == id)?;
         let item = Self {
             fan: false,
@@ -225,7 +246,9 @@ impl Vm {
             *call = Some(Call::Catalog { item, restore });
             return Some(());
         }
-        let hidden = if item.fan {
+        let hidden = if item.keyboard {
+            &mut self.pref.hidden_builtin_lighting_presets
+        } else if item.fan {
             &mut self.pref.hidden_builtin_fan_profiles
         } else {
             &mut self.pref.hidden_builtin_profiles
@@ -242,6 +265,9 @@ impl Vm {
     }
 
     pub fn after_removal(&mut self, item: Removal) {
+        if item.keyboard && self.draft.key_id == item.id {
+            self.draft.key_id.clear();
+        }
         if !item.fan
             && !item.keyboard
             && !self.draft.dirty.contains(&1)

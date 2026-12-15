@@ -147,6 +147,14 @@ export component PeripheralsPage inherits VerticalLayout {
                     clicked => { root.action("led-save"); }
                 }
             }
+            if root.tab == 0 && root.fx.has-hidden-builtins: HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton {
+                    text: root.t.restore-builtins;
+                    compact: true;
+                    clicked => { root.action("restore-builtin-lights"); }
+                }
+            }
             if root.fx.preview: VerticalLayout {
                 spacing: 6px;
                 HorizontalLayout {

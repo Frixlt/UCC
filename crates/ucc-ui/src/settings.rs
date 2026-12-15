@@ -59,6 +59,7 @@ pub struct Preferences {
     pub custom_colors: Vec<String>,
     pub hidden_builtin_profiles: Vec<String>,
     pub hidden_builtin_fan_profiles: Vec<String>,
+    pub hidden_builtin_lighting_presets: Vec<String>,
 }
 
 // IDs 0..6 are persisted in appearance.json. Split the old sensor group
@@ -141,6 +142,7 @@ impl Default for Preferences {
             custom_colors: Vec::new(),
             hidden_builtin_profiles: Vec::new(),
             hidden_builtin_fan_profiles: Vec::new(),
+            hidden_builtin_lighting_presets: Vec::new(),
         }
     }
 }

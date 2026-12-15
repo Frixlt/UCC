@@ -576,6 +576,7 @@ impl Vm {
                 self.ask_removal(false, &id)?;
             }
             "restore-builtin-profiles" => self.pref.hidden_builtin_profiles.clear(),
+            "restore-builtin-lights" => self.pref.hidden_builtin_lighting_presets.clear(),
             "toggle-wc" => {
                 let p = self.draft.profile.as_mut()?;
                 p.fan.auto_control_wc = !p.fan.auto_control_wc;

@@ -54,14 +54,23 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
         })
         .collect();
     for i in 0..PRESETS.len() {
+        let id = format!("preset:{i}");
+        if v.pref
+            .hidden_builtin_lighting_presets
+            .iter()
+            .any(|h| h == &id)
+        {
+            continue;
+        }
         let title = format!(
             "{} · {}",
             v.t(Builtin),
             crate::effects::theme_title(i, v.pref.english)
         );
-        let active = v.draft.key_id == format!("preset:{i}");
+        let active = v.draft.key_id == id;
         if active {
             saved_name = title.clone().into();
+            saved_id = id.clone().into();
         }
         saved.push(choice(title, format!("led-preset:{i}"), active));
     }
@@ -103,6 +112,7 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
             !matches!(s.code, 1 | 255)
         },
         notice: v.t(if tab == 0 { FxPreview } else { FxBarPreview }).into(),
+        has_hidden_builtins: !v.pref.hidden_builtin_lighting_presets.is_empty(),
     });
     view.frame = Some(frame);
     view.advance_light(ui)

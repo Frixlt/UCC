@@ -479,6 +479,7 @@ impl Desktop {
                         | "renderer-battery"
                         | "restore-builtin-profiles"
                         | "restore-builtin-fans"
+                        | "restore-builtin-lights"
                         | "pin"
                         | "save-swatch"
                         | "remove-swatch"
