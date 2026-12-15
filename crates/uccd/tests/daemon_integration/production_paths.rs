@@ -646,13 +646,18 @@ async fn m8_prod_repeating_the_same_nvidia_offset_does_not_compound_it() {
     );
     assert!(source.contains("fprintf(f") && source.contains("fscanf(f"));
     std::fs::write(&c_source, format!("#include <stdio.h>\n{source}")).unwrap();
-    let result = tokio::process::Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
-        .arg(root.path().join("fixture_nvml.so"))
-        .arg(c_source)
-        .output()
-        .await
-        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(root.path().join("fixture_nvml.so"))
+            .arg(c_source)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("cc fixture_nvml.so timed out")
+    .unwrap();
     assert!(
         result.status.success(),
         "{}",

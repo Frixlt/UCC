@@ -67,6 +67,43 @@ pub const DBUS_PATH_ALT: &str = "/de/uniwill/uccd";
 pub const DBUS_INTERFACE: &str = "com.uniwill.uccd";
 pub const DBUS_INTERFACE_ALT: &str = "de.uniwill.uccd";
 
+/// Returns `true` if `err` is a D-Bus or Polkit authorization failure.
+pub fn is_access_denied(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => {
+            let s = name.as_str();
+            s == "org.freedesktop.DBus.Error.AccessDenied"
+                || s == "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
+                || s == "org.freedesktop.DBus.Error.AuthFailed"
+                || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
+                || s.ends_with(".AccessDenied")
+        }
+        zbus::Error::FDO(fdo) => matches!(
+            **fdo,
+            zbus::fdo::Error::AccessDenied(_)
+                | zbus::fdo::Error::InteractiveAuthorizationRequired(_)
+                | zbus::fdo::Error::AuthFailed(_)
+        ),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `err` indicates the remote object does not implement the method/interface.
+pub fn is_unknown_method(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.UnknownMethod"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+        ),
+        zbus::Error::FDO(fdo) => matches!(
+            **fdo,
+            zbus::fdo::Error::UnknownMethod(_) | zbus::fdo::Error::UnknownInterface(_)
+        ),
+        _ => false,
+    }
+}
+
 fn is_dbus_access_denied(err: &zbus::Error) -> bool {
     matches!(
         err,

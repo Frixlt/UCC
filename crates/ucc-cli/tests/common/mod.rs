@@ -139,17 +139,22 @@ pub fn cli_command_on_bus(address: &str, bus_name: &str) -> Command {
 pub fn cli_async_command_on_bus(address: &str, bus_name: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-cli"));
     cmd.env("DBUS_SESSION_BUS_ADDRESS", address)
-        .env("UCCD_DBUS_SERVICE", bus_name);
+        .env("UCCD_DBUS_SERVICE", bus_name)
+        .kill_on_drop(true);
     cmd
 }
 
 #[allow(dead_code)]
 pub async fn run_cli_on_bus(address: &str, bus_name: &str, args: &[&str]) -> Output {
-    cli_async_command_on_bus(address, bus_name)
-        .args(args)
-        .output()
-        .await
-        .expect("failed to spawn ucc-cli binary")
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(address, bus_name)
+            .args(args)
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("failed to spawn ucc-cli binary")
 }
 
 #[cfg(unix)]
@@ -160,13 +165,23 @@ pub async fn run_cli_on_bus_timeout(
     timeout_secs: &str,
     args: &[&str],
 ) -> Output {
-    tokio::process::Command::new("timeout")
-        .arg(timeout_secs)
-        .arg(env!("CARGO_BIN_EXE_ucc-cli"))
-        .args(args)
-        .env("DBUS_SESSION_BUS_ADDRESS", address)
-        .env("UCCD_DBUS_SERVICE", bus_name)
-        .output()
-        .await
-        .expect("failed to spawn ucc-cli binary under timeout")
+    let secs: u64 = timeout_secs
+        .trim_end_matches('s')
+        .parse::<u64>()
+        .unwrap_or(10)
+        .saturating_add(5);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(secs),
+        tokio::process::Command::new("timeout")
+            .arg(timeout_secs)
+            .arg(env!("CARGO_BIN_EXE_ucc-cli"))
+            .args(args)
+            .env("DBUS_SESSION_BUS_ADDRESS", address)
+            .env("UCCD_DBUS_SERVICE", bus_name)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("ucc-cli timeout wrapper timed out")
+    .expect("failed to spawn ucc-cli binary under timeout")
 }

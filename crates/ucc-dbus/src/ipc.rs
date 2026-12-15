@@ -1614,14 +1614,14 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            if let Err(resp) = check_payload_size(req.id, "id", id) {
-                return resp;
+            if id.len() > 128 || id.chars().any(char::is_control) {
+                return IpcResponse::failure(req.id, "invalid or oversized 'id'");
             }
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if let Err(resp) = check_payload_size(req.id, "name", name) {
-                return resp;
+            if name.len() > 128 || name.chars().any(char::is_control) {
+                return IpcResponse::failure(req.id, "invalid or oversized 'name'");
             }
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");
@@ -1652,14 +1652,14 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            if let Err(resp) = check_payload_size(req.id, "id", id) {
-                return resp;
+            if id.len() > 128 || id.chars().any(char::is_control) {
+                return IpcResponse::failure(req.id, "invalid or oversized 'id'");
             }
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if let Err(resp) = check_payload_size(req.id, "name", name) {
-                return resp;
+            if name.len() > 128 || name.chars().any(char::is_control) {
+                return IpcResponse::failure(req.id, "invalid or oversized 'name'");
             }
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");

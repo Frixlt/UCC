@@ -337,7 +337,10 @@ async fn ta_18_fan_get_missing_profile_fails_in_text_and_json_modes() {
         let mut cmd = cli_async_command_on_bus(&daemon.address, &bus_name);
         cmd.args(["fan", "get", "nonexistent-profile"]);
         cmd.args(extra_args);
-        let out = cmd.output().await.expect("run ucc-cli fan get missing");
+        let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+            .await
+            .expect("ucc-cli fan get missing timed out")
+            .expect("run ucc-cli fan get missing");
 
         assert!(
             !out.status.success(),

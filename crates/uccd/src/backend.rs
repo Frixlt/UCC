@@ -898,17 +898,22 @@ impl LiveUccdBackend {
             None => {
                 let read_path = deps.config_manager.resolve_read_path();
                 match read_path {
-                    Some(path) => match ConfigManager::load_with_recovery(&path) {
-                        Ok((s, was_rec)) => (s, was_rec, true),
-                        Err(err) => {
-                            tracing::warn!(
-                                path = %path.display(),
-                                error = %err,
-                                "Failed to load persisted config; falling back to default settings"
-                            );
-                            (create_default_settings(), true, false)
+                    Some(path) => {
+                        if let Some(dir) = path.parent() {
+                            let _ = ucc_config::cleanup_temp_files(dir);
                         }
-                    },
+                        match ConfigManager::load_with_recovery(&path) {
+                            Ok((s, was_rec)) => (s, was_rec, true),
+                            Err(err) => {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    error = %err,
+                                    "Failed to load persisted config; falling back to default settings"
+                                );
+                                (create_default_settings(), true, false)
+                            }
+                        }
+                    }
                     None => (create_default_settings(), false, false),
                 }
             }
@@ -1254,17 +1259,22 @@ impl LiveUccdBackend {
         let config_manager = ConfigManager::new();
         let read_path = config_manager.resolve_read_path();
         let (settings, recovered, has_persisted_config) = match read_path {
-            Some(path) => match ConfigManager::load_with_recovery(&path) {
-                Ok((s, was_rec)) => (s, was_rec, true),
-                Err(err) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "Failed to load persisted config; falling back to default settings"
-                    );
-                    (create_default_settings(), true, false)
+            Some(path) => {
+                if let Some(dir) = path.parent() {
+                    let _ = ucc_config::cleanup_temp_files(dir);
                 }
-            },
+                match ConfigManager::load_with_recovery(&path) {
+                    Ok((s, was_rec)) => (s, was_rec, true),
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "Failed to load persisted config; falling back to default settings"
+                        );
+                        (create_default_settings(), true, false)
+                    }
+                }
+            }
             None => (create_default_settings(), false, false),
         };
         let settings_choice = settings.platform_backend.clone();

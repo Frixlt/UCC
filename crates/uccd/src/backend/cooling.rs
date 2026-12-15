@@ -81,7 +81,13 @@ fn parse_custom_fan_profile_only(id: &str, outer_name: &str, raw: &Value) -> Opt
         "pump",
     ];
     let raw_obj = raw.as_object()?;
-    if id.trim().is_empty() {
+    let id_trimmed = id.trim();
+    if id_trimmed.is_empty()
+        || id_trimmed.len() > 128
+        || id.chars().any(char::is_control)
+        || outer_name.trim().len() > 128
+        || outer_name.chars().any(char::is_control)
+    {
         return None;
     }
     if !raw_obj.keys().all(|k| ALLOWED_KEYS.contains(&k.as_str())) {
@@ -106,6 +112,9 @@ fn parse_custom_fan_profile_only(id: &str, outer_name: &str, raw: &Value) -> Opt
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         })
         .unwrap_or_else(|| id.to_string());
+    if resolved_name.len() > 128 || resolved_name.chars().any(char::is_control) {
+        return None;
+    }
     obj.insert("name".to_string(), Value::String(resolved_name.clone()));
 
     for (target, alias) in [
@@ -2686,7 +2695,13 @@ impl LiveUccdBackend {
             return false;
         }
         let id = id.trim();
-        if id.is_empty() || json_str.trim().is_empty() {
+        if id.is_empty()
+            || id.len() > 128
+            || id.chars().any(char::is_control)
+            || name.trim().len() > 128
+            || name.chars().any(char::is_control)
+            || json_str.trim().is_empty()
+        {
             return false;
         }
         if self.is_builtin_fan_profile_key(id) || self.is_builtin_fan_profile_key(name) {
@@ -3051,40 +3066,81 @@ impl LiveUccdBackend {
     }
 }
 
-async fn sync_wc_power_and_targets(backend: &Arc<LiveUccdBackend>, replay_targets: bool) {
+async fn sync_wc_power_and_targets(
+    backend: &Arc<LiveUccdBackend>,
+    replay_targets: bool,
+    stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+) {
     let b = Arc::clone(backend);
-    if let Err(err) = crate::orchestrator::run_detached_blocking("uccd-wc-sync", move || {
-        if let Some(_g) = b.enter_worker_hw_op() {
-            if !b.cooler_suspending.load(Ordering::SeqCst) {
-                b.reconcile_power_state(false);
-                if replay_targets {
-                    b.replay_active_cooler_profile();
-                }
+    let res = tokio::select! {
+        biased;
+        changed = stop_rx.changed() => {
+            if changed.is_err() || *stop_rx.borrow() {
+                return;
             }
+            return;
         }
-    })
-    .await
-    {
-        warn!("sync_wc_power_and_targets blocking task failed: {err}");
+        r = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::orchestrator::run_detached_blocking("uccd-wc-sync", move || {
+                if let Some(_g) = b.enter_worker_hw_op() {
+                    if !b.cooler_suspending.load(Ordering::SeqCst) {
+                        b.reconcile_power_state(false);
+                        if replay_targets {
+                            b.replay_active_cooler_profile();
+                        }
+                    }
+                }
+            }),
+        ) => r,
+    };
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!("sync_wc_power_and_targets blocking task failed: {err}"),
+        Err(_) => warn!("sync_wc_power_and_targets blocking task timed out"),
     }
 }
 
-async fn sync_wc_pwup_blocking(backend: &Arc<LiveUccdBackend>, enabled: bool) {
+async fn sync_wc_pwup_blocking(
+    backend: &Arc<LiveUccdBackend>,
+    enabled: bool,
+    stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+) {
     let b = Arc::clone(backend);
-    if let Err(err) = crate::orchestrator::run_detached_blocking("uccd-wc-pwup", move || {
-        if let Some(_guard) = b.enter_worker_hw_op() {
-            b.sync_water_cooler_pwup(enabled);
+    let res = tokio::select! {
+        biased;
+        changed = stop_rx.changed() => {
+            if changed.is_err() || *stop_rx.borrow() {
+                return;
+            }
+            return;
         }
-    })
-    .await
-    {
-        if !enabled && !backend.water_cooler_connected.load(Ordering::SeqCst) {
-            backend.pwup_disable_pending.store(true, Ordering::SeqCst);
+        r = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::orchestrator::run_detached_blocking("uccd-wc-pwup", move || {
+                if let Some(_guard) = b.enter_worker_hw_op() {
+                    b.sync_water_cooler_pwup(enabled);
+                }
+            }),
+        ) => r,
+    };
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            if !enabled && !backend.water_cooler_connected.load(Ordering::SeqCst) {
+                backend.pwup_disable_pending.store(true, Ordering::SeqCst);
+            }
+            warn!(
+                enabled,
+                "sync_water_cooler_pwup blocking task failed: {err}"
+            );
         }
-        warn!(
-            enabled,
-            "sync_water_cooler_pwup blocking task failed: {err}"
-        );
+        Err(_) => {
+            if !enabled && !backend.water_cooler_connected.load(Ordering::SeqCst) {
+                backend.pwup_disable_pending.store(true, Ordering::SeqCst);
+            }
+            warn!(enabled, "sync_water_cooler_pwup blocking task timed out");
+        }
     }
 }
 
@@ -3234,11 +3290,11 @@ pub async fn run_water_cooler_ble_loop(
                 }
             }
             if backend.water_cooler_connected.swap(false, Ordering::SeqCst) {
-                sync_wc_pwup_blocking(&backend, false).await;
+                sync_wc_pwup_blocking(&backend, false, &mut stop_rx).await;
                 backend.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                     status: "disconnected".to_string(),
                 });
-                sync_wc_power_and_targets(&backend, false).await;
+                sync_wc_power_and_targets(&backend, false, &mut stop_rx).await;
                 had_activity = true;
             }
         } else if active_session.is_none()
@@ -3260,14 +3316,31 @@ pub async fn run_water_cooler_ble_loop(
                 None => Some(BLE_DISCOVER_CONNECT_TIMEOUT),
             };
             if let Some(connect_timeout) = connect_timeout {
-                let saved = crate::orchestrator::run_detached_blocking_value("uccd-wc-cfg", || {
-                    load_saved_cooler_identity(&default_aquaris_config_path())
-                })
-                .await
-                .unwrap_or_else(|err| {
-                    warn!("load_saved_cooler_identity blocking task failed: {err}");
-                    None
-                });
+                let saved = tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                        None
+                    }
+                    res = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        crate::orchestrator::run_detached_blocking_value("uccd-wc-cfg", || {
+                            load_saved_cooler_identity(&default_aquaris_config_path())
+                        }),
+                    ) => match res {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(err)) => {
+                            warn!("load_saved_cooler_identity blocking task failed: {err}");
+                            None
+                        }
+                        Err(_) => {
+                            warn!("load_saved_cooler_identity blocking task timed out");
+                            None
+                        }
+                    },
+                };
                 let connect_res = tokio::select! {
                     biased;
                     changed = stop_rx.changed() => {
@@ -3387,7 +3460,7 @@ pub async fn run_water_cooler_ble_loop(
                         && !backend.is_ble_cooler_poisoned()
                         && !backend.water_cooler_connected.swap(true, Ordering::SeqCst)
                     {
-                        sync_wc_pwup_blocking(&backend, true).await;
+                        sync_wc_pwup_blocking(&backend, true, &mut stop_rx).await;
                         if backend.cooler_suspending.load(Ordering::SeqCst)
                             || !backend.water_cooler_enabled.load(Ordering::SeqCst)
                             || *stop_rx.borrow()
@@ -3398,7 +3471,7 @@ pub async fn run_water_cooler_ble_loop(
                         backend.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                             status: "connected".to_string(),
                         });
-                        sync_wc_power_and_targets(&backend, true).await;
+                        sync_wc_power_and_targets(&backend, true, &mut stop_rx).await;
                         if backend.cooler_suspending.load(Ordering::SeqCst)
                             || !backend.water_cooler_enabled.load(Ordering::SeqCst)
                             || *stop_rx.borrow()
@@ -3511,11 +3584,11 @@ pub async fn run_water_cooler_ble_loop(
             if backend.clock.elapsed_since(since) >= WC_DISCONNECT_DEBOUNCE
                 && backend.water_cooler_connected.swap(false, Ordering::SeqCst)
             {
-                sync_wc_pwup_blocking(&backend, false).await;
+                sync_wc_pwup_blocking(&backend, false, &mut stop_rx).await;
                 backend.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                     status: "disconnected".to_string(),
                 });
-                sync_wc_power_and_targets(&backend, false).await;
+                sync_wc_power_and_targets(&backend, false, &mut stop_rx).await;
             }
         }
 

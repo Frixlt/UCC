@@ -622,7 +622,11 @@ fn parse_refresh_rate_notifications_ini(content: &str) -> bool {
 fn read_refresh_rate_notifications_pref(path: &Path) -> bool {
     let Ok(fd) = nix::fcntl::open(
         path,
-        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::fcntl::OFlag::O_RDONLY
+            | nix::fcntl::OFlag::O_NONBLOCK
+            | nix::fcntl::OFlag::O_CLOEXEC
+            | nix::fcntl::OFlag::O_NOCTTY
+            | nix::fcntl::OFlag::O_NOFOLLOW,
         nix::sys::stat::Mode::empty(),
     ) else {
         return true;
@@ -661,14 +665,12 @@ async fn refresh_rate_notifications_enabled_async() -> bool {
         Ok(Err(err)) => {
             warn!(
                 error = %err,
-                "Failed to read desktop-settings.conf in blocking worker; defaulting refreshRateNotifications=true"
+                "Failed to read desktop.conf in blocking worker; defaulting refreshRateNotifications=true"
             );
             true
         }
         Err(_) => {
-            warn!(
-                "Timed out reading desktop-settings.conf; defaulting refreshRateNotifications=true"
-            );
+            warn!("Timed out reading desktop.conf; defaulting refreshRateNotifications=true");
             true
         }
     }
@@ -1090,30 +1092,11 @@ enum RpcCallError<E> {
 
 impl RpcCallError<zbus::Error> {
     fn is_access_denied(&self) -> bool {
-        match self {
-            Self::Call(zbus::Error::MethodError(name, _, _)) => {
-                let s = name.as_str();
-                s == "org.freedesktop.DBus.Error.AccessDenied"
-                    || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
-                    || s.ends_with(".AccessDenied")
-            }
-            Self::Call(zbus::Error::FDO(err)) => {
-                matches!(err.as_ref(), zbus::fdo::Error::AccessDenied(_))
-            }
-            _ => false,
-        }
+        matches!(self, Self::Call(err) if ucc_dbus::is_access_denied(err))
     }
 
     fn is_unknown_method(&self) -> bool {
-        match self {
-            Self::Call(zbus::Error::MethodError(name, _, _)) => {
-                name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
-            }
-            Self::Call(zbus::Error::FDO(err)) => {
-                matches!(err.as_ref(), zbus::fdo::Error::UnknownMethod(_))
-            }
-            _ => false,
-        }
+        matches!(self, Self::Call(err) if ucc_dbus::is_unknown_method(err))
     }
 }
 
@@ -2173,10 +2156,20 @@ async fn main() {
             uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
             if let Some(t) = state.refresh_task.take() {
                 t.abort();
+                if let Err(err) = t.await {
+                    if err.is_panic() {
+                        warn!("refresh_task panicked on disconnect: {err}");
+                    }
+                }
             }
             state.refresh_gen = state.refresh_gen.wrapping_add(1);
             if let Some(t) = lightbar_task.take() {
                 t.abort();
+                if let Err(err) = t.await {
+                    if err.is_panic() {
+                        warn!("lightbar_task panicked on disconnect: {err}");
+                    }
+                }
             }
             state.refresh_queued = false;
             state
@@ -2996,6 +2989,13 @@ async fn main() {
                                     "Coalescing lightbar notification trigger while previous RPC is in flight"
                                 );
                                 continue;
+                            }
+                            if let Some(prev) = lightbar_task.take() {
+                                if let Err(err) = prev.await {
+                                    if err.is_panic() {
+                                        warn!("Previous lightbar_task panicked: {err}");
+                                    }
+                                }
                             }
                             let lightbar_proxy = proxy.clone();
                             let lightbar_notif_proxy = notif_proxy.clone();

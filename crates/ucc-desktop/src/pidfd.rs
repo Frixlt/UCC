@@ -122,82 +122,95 @@ impl ProcessTerminator {
 
         let reader = self.reader.clone();
         let targets_owned = targets.to_vec();
-        let (mut report, mut open_targets) = match tokio::task::spawn_blocking(move || {
-            let mut report = TerminationReport::default();
-            let self_pid = i64::from(std::process::id());
-            let mut seen = HashSet::with_capacity(targets_owned.len());
-            let mut open_targets = Vec::with_capacity(targets_owned.len());
+        let (mut report, mut open_targets) = match tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut report = TerminationReport::default();
+                let self_pid = i64::from(std::process::id());
+                let mut seen = HashSet::with_capacity(targets_owned.len());
+                let mut open_targets = Vec::with_capacity(targets_owned.len());
 
-            for target in targets_owned {
-                if !seen.insert(target.pid) {
-                    continue;
-                }
-                let Some(before_start_time) = reader.process_start_time(target.pid, euid, self_pid)
-                else {
-                    report.errors.push(format!(
-                        "PID {} ended or no longer matches the selected GPU process",
-                        target.pid
-                    ));
-                    continue;
-                };
-                if before_start_time != target.start_time || !reader.holds_nvidia_device(target.pid)
-                {
-                    report.errors.push(format!(
-                        "PID {} ended or no longer matches the selected GPU process",
-                        target.pid
-                    ));
-                    continue;
-                }
-
-                let fd = match Self::pidfd_open(target.pid) {
-                    Ok(fd) => fd,
-                    Err(msg) => {
-                        report.errors.push(msg);
+                for target in targets_owned {
+                    if !seen.insert(target.pid) {
                         continue;
                     }
-                };
-
-                // Re-verify identity AFTER opening pidfd so reused PIDs cannot be signaled.
-                let Some(after_start_time) = reader.process_start_time(target.pid, euid, self_pid)
-                else {
-                    report
-                        .errors
-                        .push(format!("PID {} changed before termination", target.pid));
-                    continue;
-                };
-                if after_start_time != before_start_time || !reader.holds_nvidia_device(target.pid)
-                {
-                    report
-                        .errors
-                        .push(format!("PID {} changed before termination", target.pid));
-                    continue;
-                }
-
-                if let Err(err) = Self::pidfd_send_signal(&fd, nix::libc::SIGTERM) {
-                    if err.raw_os_error() == Some(nix::libc::ESRCH) {
-                        report.terminated += 1;
-                    } else {
-                        report.errors.push(format!("PID {}: {err}", target.pid));
+                    let Some(before_start_time) =
+                        reader.process_start_time(target.pid, euid, self_pid)
+                    else {
+                        report.errors.push(format!(
+                            "PID {} ended or no longer matches the selected GPU process",
+                            target.pid
+                        ));
+                        continue;
+                    };
+                    if before_start_time != target.start_time
+                        || !reader.holds_nvidia_device(target.pid)
+                    {
+                        report.errors.push(format!(
+                            "PID {} ended or no longer matches the selected GPU process",
+                            target.pid
+                        ));
+                        continue;
                     }
-                    continue;
-                }
 
-                open_targets.push(OpenTarget {
-                    pid: target.pid,
-                    fd,
-                    killed: false,
-                    done: false,
-                });
-            }
-            (report, open_targets)
-        })
+                    let fd = match Self::pidfd_open(target.pid) {
+                        Ok(fd) => fd,
+                        Err(msg) => {
+                            report.errors.push(msg);
+                            continue;
+                        }
+                    };
+
+                    // Re-verify identity AFTER opening pidfd so reused PIDs cannot be signaled.
+                    let Some(after_start_time) =
+                        reader.process_start_time(target.pid, euid, self_pid)
+                    else {
+                        report
+                            .errors
+                            .push(format!("PID {} changed before termination", target.pid));
+                        continue;
+                    };
+                    if after_start_time != before_start_time
+                        || !reader.holds_nvidia_device(target.pid)
+                    {
+                        report
+                            .errors
+                            .push(format!("PID {} changed before termination", target.pid));
+                        continue;
+                    }
+
+                    if let Err(err) = Self::pidfd_send_signal(&fd, nix::libc::SIGTERM) {
+                        if err.raw_os_error() == Some(nix::libc::ESRCH) {
+                            report.terminated += 1;
+                        } else {
+                            report.errors.push(format!("PID {}: {err}", target.pid));
+                        }
+                        continue;
+                    }
+
+                    open_targets.push(OpenTarget {
+                        pid: target.pid,
+                        fd,
+                        killed: false,
+                        done: false,
+                    });
+                }
+                (report, open_targets)
+            }),
+        )
         .await
         {
-            Ok(res) => res,
-            Err(err) => {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
                 report
                     .errors
                     .push(format!("Process termination worker failed: {err}"));
+                return report;
+            }
+            Err(_) => {
+                report
+                    .errors
+                    .push("Process termination worker timed out".to_string());
                 return report;
             }
         };
@@ -413,6 +426,10 @@ mod tests {
             report.errors
         );
 
-        let _ = tokio::task::spawn_blocking(move || child.0.wait()).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || child.0.wait()),
+        )
+        .await;
     }
 }

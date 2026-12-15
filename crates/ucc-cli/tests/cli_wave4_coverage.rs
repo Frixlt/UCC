@@ -536,10 +536,14 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
         .args(["-s", "INT", &child.0.id().to_string()])
         .status()
         .await;
-    let status = tokio::task::spawn_blocking(move || child.0.wait())
-        .await
-        .unwrap()
-        .unwrap();
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || child.0.wait()),
+    )
+    .await
+    .expect("wait child timed out")
+    .unwrap()
+    .unwrap();
     assert_eq!(status.code(), Some(130));
     let calls = state.set_profile_calls.lock().unwrap().clone();
     assert_eq!(
@@ -574,10 +578,14 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
         .args(["-s", "HUP", &child.0.id().to_string()])
         .status()
         .await;
-    let status = tokio::task::spawn_blocking(move || child.0.wait())
-        .await
-        .unwrap()
-        .unwrap();
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || child.0.wait()),
+    )
+    .await
+    .expect("wait child timed out")
+    .unwrap()
+    .unwrap();
     assert_eq!(status.code(), Some(129));
     let calls = state.set_profile_calls.lock().unwrap().clone();
     assert_eq!(
@@ -622,10 +630,14 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
             status.success(),
             "failed to send SIG{sig} to child: {status}"
         );
-        let status = tokio::task::spawn_blocking(move || child.0.wait())
-            .await
-            .unwrap()
-            .unwrap();
+        let status = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || child.0.wait()),
+        )
+        .await
+        .expect("wait child timed out")
+        .unwrap()
+        .unwrap();
         assert_eq!(
             status.code(),
             Some(expected_code),

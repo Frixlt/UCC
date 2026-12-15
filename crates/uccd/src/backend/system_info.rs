@@ -700,14 +700,31 @@ impl LiveUccdBackend {
                         match reader {
                             Some((handle, rx)) => match rx.recv_timeout(READER_DRAIN_TIMEOUT) {
                                 Ok(bytes) => {
-                                    let _ = handle.join();
+                                    if let Err(err) = handle.join() {
+                                        tracing::warn!(
+                                            ?err,
+                                            "modinfo stdout reader thread panicked"
+                                        );
+                                    }
                                     Some(bytes)
                                 }
-                                Err(_) => {
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                     aborted = true;
                                     tracing::warn!(
                                         "Timed out draining modinfo stdout reader thread; detaching"
                                     );
+                                    None
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    aborted = true;
+                                    if let Err(err) = handle.join() {
+                                        tracing::warn!(
+                                            ?err,
+                                            "modinfo stdout reader thread panicked"
+                                        );
+                                    } else {
+                                        tracing::warn!("modinfo stdout reader thread disconnected unexpectedly");
+                                    }
                                     None
                                 }
                             },
@@ -729,7 +746,8 @@ impl LiveUccdBackend {
                         }
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    tracing::warn!(error = %err, module = %module_name, "Failed to spawn modinfo");
                     aborted = true;
                 }
             }

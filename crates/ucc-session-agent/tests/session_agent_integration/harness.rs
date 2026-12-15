@@ -228,12 +228,17 @@ pub(crate) async fn spawn_isolated_dbus() -> (tempfile::TempDir, String, tokio::
         .expect("dbus-daemon must be installed for integration tests");
 
     let addr = format!("unix:path={}", sock.display());
-    for _ in 0..50 {
+    for _ in 0..250 {
         if sock.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(
+        sock.exists(),
+        "dbus-daemon socket did not appear at {} within 5s",
+        sock.display()
+    );
     (dir, addr, child)
 }
 

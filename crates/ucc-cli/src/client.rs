@@ -89,23 +89,7 @@ pub fn daemon_connect_error(service_name: &str, use_session: bool) -> String {
 
 /// Returns `true` if `err` is a D-Bus or Polkit `AccessDenied` authorization error.
 pub fn is_access_denied(err: &zbus::Error) -> bool {
-    match err {
-        zbus::Error::MethodError(name, _, _) => {
-            let s = name.as_str();
-            s == "org.freedesktop.DBus.Error.AccessDenied"
-                || s == "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
-                || s == "org.freedesktop.DBus.Error.AuthFailed"
-                || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
-                || s.ends_with(".AccessDenied")
-        }
-        zbus::Error::FDO(fdo) => matches!(
-            **fdo,
-            zbus::fdo::Error::AccessDenied(_)
-                | zbus::fdo::Error::InteractiveAuthorizationRequired(_)
-                | zbus::fdo::Error::AuthFailed(_)
-        ),
-        _ => false,
-    }
+    ucc_dbus::is_access_denied(err)
 }
 
 /// Returns `true` if `err` represents a D-Bus transport or connection failure.
@@ -668,18 +652,7 @@ pub enum TempProfileLeaseHandle {
 
 /// Returns `true` if `err` indicates the daemon does not implement a newer M16 D-Bus/IPC method.
 pub fn is_unknown_method(err: &zbus::Error) -> bool {
-    match err {
-        zbus::Error::MethodError(name, _, _) => matches!(
-            name.as_str(),
-            "org.freedesktop.DBus.Error.UnknownMethod"
-                | "org.freedesktop.DBus.Error.UnknownInterface"
-        ),
-        zbus::Error::FDO(fdo) => matches!(
-            **fdo,
-            zbus::fdo::Error::UnknownMethod(_) | zbus::fdo::Error::UnknownInterface(_)
-        ),
-        _ => false,
-    }
+    ucc_dbus::is_unknown_method(err)
 }
 
 impl CliClient {

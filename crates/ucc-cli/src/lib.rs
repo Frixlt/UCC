@@ -297,6 +297,11 @@ where
 
     match &command {
         Commands::Profile {
+            action: Some(cli::ProfileAction::Set { id, .. }),
+        } if id.trim().is_empty() => {
+            return format::err_json("Profile ID cannot be empty", cli.json, 1);
+        }
+        Commands::Profile {
             action: Some(cli::ProfileAction::Apply { json } | cli::ProfileAction::Save { json }),
         } => {
             let val = match serde_json::from_str::<serde_json::Value>(json) {

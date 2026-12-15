@@ -1580,11 +1580,15 @@ async fn uccd_dbus_command_isolated_run(bin: &str, bus_addr: &str) -> Option<Com
         && geteuid().is_root()
         && *UNSHARE_OK
             .get_or_init(|| async {
-                tokio::process::Command::new("unshare")
-                    .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
-                    .status()
-                    .await
-                    .is_ok_and(|s| s.success())
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio::process::Command::new("unshare")
+                        .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
+                        .kill_on_drop(true)
+                        .status(),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok_and(|s| s.success()))
             })
             .await;
     if can_unshare_ro_run {
@@ -1681,10 +1685,14 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
         .env("XDG_RUNTIME_DIR", tmp2.path())
         .env("XDG_CONFIG_HOME", tmp2.path())
         .env("HOME", tmp2.path());
-    let out2 = tokio::task::spawn_blocking(move || cmd2.output())
-        .await
-        .expect("join second uccd instance")
-        .expect("spawn second uccd instance");
+    let out2 = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || cmd2.output()),
+    )
+    .await
+    .expect("second uccd instance timed out")
+    .expect("join second uccd instance")
+    .expect("spawn second uccd instance");
     assert!(
         !out2.status.success(),
         "second uccd instance should fail when DBUS_SERVICE is already owned"

@@ -121,11 +121,26 @@ mod unix_impl {
 
     fn run_systemctl(verb: &str) -> Result<String, String> {
         let mut cmd = Command::new(systemctl_bin());
-        cmd.arg(verb).arg("uccd.service");
+        cmd.env_remove("LD_PRELOAD")
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_AUDIT")
+            .env_remove("SYSTEMD_PAGER")
+            .env_remove("SYSTEMD_LESS")
+            .env_remove("PAGER")
+            .env(
+                "PATH",
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            )
+            .env("LANG", "C")
+            .arg(verb)
+            .arg("uccd.service")
+            .arg("--no-pager")
+            .arg("--no-ask-password");
         if verb == "show" {
             cmd.arg("--property=ActiveState").arg("--value");
         }
         let mut child = cmd
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -227,7 +242,7 @@ mod unix_impl {
 
         fn capture_runtime_state(&self) -> Result<SleepState, String> {
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name("ucc-sleep-dbus".to_string())
                 .spawn(move || {
                     let res = (|| -> Result<SleepState, String> {
@@ -308,8 +323,26 @@ mod unix_impl {
                     let _ = tx.send(res);
                 })
                 .map_err(|e| format!("Cannot spawn D-Bus state capture thread: {e}"))?;
-            rx.recv_timeout(Duration::from_secs(5))
-                .map_err(|_| "Timed out capturing daemon runtime state over D-Bus".to_string())?
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(res) => {
+                    if let Err(err) = handle.join() {
+                        super::write_stderr_line(&format!(
+                            "Warning: ucc-sleep-dbus thread panicked: {err:?}"
+                        ));
+                    }
+                    res
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Err("Timed out capturing daemon runtime state over D-Bus".to_string())
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
+                    Ok(()) => Err(
+                        "D-Bus state capture thread disconnected without sending result"
+                            .to_string(),
+                    ),
+                    Err(_) => Err("D-Bus state capture thread panicked".to_string()),
+                },
+            }
         }
 
         fn stop_daemon(&self) -> Result<(), String> {

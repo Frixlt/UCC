@@ -453,7 +453,23 @@ impl LiveUccdBackend {
 
     fn read_connector_edid_bytes(path: &Path) -> Option<Vec<u8>> {
         use std::io::Read as _;
-        let file = std::fs::File::open(path).ok()?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(
+                (nix::fcntl::OFlag::O_NONBLOCK
+                    | nix::fcntl::OFlag::O_CLOEXEC
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_NOCTTY)
+                    .bits(),
+            );
+        }
+        let file = opts.open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
         let mut buf = Vec::new();
         file.take(4096).read_to_end(&mut buf).ok()?;
         if buf.len() >= 128 {
@@ -1323,14 +1339,31 @@ impl LiveUccdBackend {
                         match reader {
                             Some((handle, rx)) => match rx.recv_timeout(READER_DRAIN_TIMEOUT) {
                                 Ok(bytes) => {
-                                    let _ = handle.join();
+                                    if let Err(err) = handle.join() {
+                                        tracing::warn!(
+                                            ?err,
+                                            "prime-select stdout reader thread panicked"
+                                        );
+                                    }
                                     Some(bytes)
                                 }
-                                Err(_) => {
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                     prime_cmd_failed = true;
                                     tracing::warn!(
                                         "Timed out draining prime-select stdout reader thread; detaching"
                                     );
+                                    None
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    prime_cmd_failed = true;
+                                    if let Err(err) = handle.join() {
+                                        tracing::warn!(
+                                            ?err,
+                                            "prime-select stdout reader thread panicked"
+                                        );
+                                    } else {
+                                        tracing::warn!("prime-select stdout reader thread disconnected unexpectedly");
+                                    }
                                     None
                                 }
                             },
@@ -1356,7 +1389,8 @@ impl LiveUccdBackend {
                         }
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to spawn prime-select");
                     prime_cmd_failed = true;
                 }
             }

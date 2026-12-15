@@ -191,37 +191,17 @@ fn is_transport_disconnect_error(err: &RpcError) -> bool {
     }
 }
 
+#[cfg(test)]
 fn is_disconnect_error(err: &RpcError) -> bool {
     is_service_absent_error(err) || is_transport_disconnect_error(err)
 }
 
 fn is_access_denied(err: &RpcError) -> bool {
-    match err {
-        RpcError::Timeout => false,
-        RpcError::Dbus(zbus::Error::MethodError(name, _, _)) => {
-            let s = name.as_str();
-            s == "org.freedesktop.DBus.Error.AccessDenied"
-                || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
-                || s.ends_with(".AccessDenied")
-        }
-        RpcError::Dbus(zbus::Error::FDO(fdo)) => {
-            matches!(**fdo, zbus::fdo::Error::AccessDenied(_))
-        }
-        RpcError::Dbus(_) => false,
-    }
+    matches!(err, RpcError::Dbus(e) if ucc_dbus::is_access_denied(e))
 }
 
 fn is_unknown_method(err: &RpcError) -> bool {
-    match err {
-        RpcError::Timeout => false,
-        RpcError::Dbus(zbus::Error::MethodError(name, _, _)) => {
-            name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
-        }
-        RpcError::Dbus(zbus::Error::FDO(fdo)) => {
-            matches!(**fdo, zbus::fdo::Error::UnknownMethod(_))
-        }
-        RpcError::Dbus(_) => false,
-    }
+    matches!(err, RpcError::Dbus(e) if ucc_dbus::is_unknown_method(e))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1928,7 +1908,7 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Stale SelectProfile({id}) failed: {err}");
-                                if is_disconnect_error(&err) {
+                                if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
                                 }
                             }
@@ -1953,7 +1933,7 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Stale ToggleFanAuto failed: {err}");
-                                if is_disconnect_error(&err) {
+                                if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
                                 }
                             }
@@ -1973,7 +1953,7 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Stale EnableWaterCooler({target}) failed: {err}");
-                                if is_disconnect_error(&err) {
+                                if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
                                 }
                             }
@@ -2035,7 +2015,7 @@ async fn main() {
                                 }
                                 Some(Err(err)) => {
                                     warn!("Failed to switch profile to {id}: {err}");
-                                    if is_disconnect_error(&err) {
+                                    if is_transport_disconnect_error(&err) {
                                         mark_disconnected!(err);
                                     } else {
                                         let current_idx = state.active_idx;
@@ -2069,7 +2049,7 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle fan Auto/Max: {err}");
-                                if is_disconnect_error(&err) {
+                                if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
                                 } else {
                                     update_fan_auto(&handle, fan_auto).await;
@@ -2100,7 +2080,7 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle EnableWaterCooler({target}): {err}");
-                                if is_disconnect_error(&err) {
+                                if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
                                 } else {
                                     update_water_cooler_state(

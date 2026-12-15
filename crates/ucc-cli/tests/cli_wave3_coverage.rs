@@ -904,10 +904,14 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
         // Remove delay for the restore call so exit is immediate.
         *state.set_profile_delay_ms.lock().unwrap() = 0;
 
-        let output = tokio::task::spawn_blocking(move || child.wait_with_output())
-            .await
-            .unwrap()
-            .expect("wait ucc-cli");
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || child.wait_with_output()),
+        )
+        .await
+        .expect("wait ucc-cli timed out")
+        .unwrap()
+        .expect("wait ucc-cli");
         assert_eq!(output.status.code(), Some(143));
 
         let calls = state.set_profile_calls.lock().unwrap().clone();
@@ -968,9 +972,13 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
         "failed to send SIGTERM to pid {pid}: {status}"
     );
 
-    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
-        .await
-        .unwrap()
-        .expect("wait ucc-cli");
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || child.wait_with_output()),
+    )
+    .await
+    .expect("wait ucc-cli timed out")
+    .unwrap()
+    .expect("wait ucc-cli");
     assert_eq!(output.status.code(), Some(143));
 }

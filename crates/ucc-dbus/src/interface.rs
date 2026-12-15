@@ -442,33 +442,29 @@ impl OffloadWorkerPool {
                 let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.total_workers = st.total_workers.saturating_sub(1);
                 if st.total_workers == 0 && !st.queue.is_empty() {
-                    if st.total_workers < MAX_OFFLOAD_WORKERS {
-                        st.total_workers += 1;
-                        drop(st);
-                        let pool = Arc::clone(&self.pool);
-                        if let Err(err) = std::thread::Builder::new()
-                            .name("uccd-dbus-io".to_string())
-                            .spawn(move || pool.worker_loop())
-                        {
-                            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.total_workers = st.total_workers.saturating_sub(1);
-                            if st.total_workers == 0 {
-                                tracing::error!(
-                                    error = %err,
-                                    dropped_jobs = st.queue.len(),
-                                    "Failed to spawn replacement uccd-dbus-io worker; clearing pending queue"
-                                );
-                                st.queue.clear();
-                            } else {
-                                tracing::warn!(
-                                    error = %err,
-                                    remaining_workers = st.total_workers,
-                                    "Failed to spawn replacement uccd-dbus-io worker"
-                                );
-                            }
+                    st.total_workers += 1;
+                    drop(st);
+                    let pool = Arc::clone(&self.pool);
+                    if let Err(err) = std::thread::Builder::new()
+                        .name("uccd-dbus-io".to_string())
+                        .spawn(move || pool.worker_loop())
+                    {
+                        let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.total_workers = st.total_workers.saturating_sub(1);
+                        if st.total_workers == 0 {
+                            tracing::error!(
+                                error = %err,
+                                dropped_jobs = st.queue.len(),
+                                "Failed to spawn replacement uccd-dbus-io worker; clearing pending queue"
+                            );
+                            st.queue.clear();
+                        } else {
+                            tracing::warn!(
+                                error = %err,
+                                remaining_workers = st.total_workers,
+                                "Failed to spawn replacement uccd-dbus-io worker"
+                            );
                         }
-                    } else {
-                        st.queue.clear();
                     }
                 } else if !st.queue.is_empty() {
                     drop(st);
@@ -2663,8 +2659,10 @@ macro_rules! impl_uccd_methods {
                 name: &str,
                 json: &str,
             ) -> bool {
-                if !payload_within_limit("SaveCustomKeyboardProfile", id)
-                    || !payload_within_limit("SaveCustomKeyboardProfile", name)
+                if id.len() > 128
+                    || name.len() > 128
+                    || id.chars().any(char::is_control)
+                    || name.chars().any(char::is_control)
                     || !payload_within_limit("SaveCustomKeyboardProfile", json)
                 {
                     return false;
@@ -2745,8 +2743,10 @@ macro_rules! impl_uccd_methods {
                 name: &str,
                 json: &str,
             ) -> bool {
-                if !payload_within_limit("SaveCustomFanProfile", id)
-                    || !payload_within_limit("SaveCustomFanProfile", name)
+                if id.len() > 128
+                    || name.len() > 128
+                    || id.chars().any(char::is_control)
+                    || name.chars().any(char::is_control)
                     || !payload_within_limit("SaveCustomFanProfile", json)
                 {
                     return false;

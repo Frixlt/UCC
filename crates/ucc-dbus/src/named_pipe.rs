@@ -1354,7 +1354,9 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
              workers: &mut HashMap<usize, std::thread::JoinHandle<()>>| {
                 while let Ok(worker_id) = done_rx.try_recv() {
                     if let Some(handle) = workers.remove(&worker_id) {
-                        let _ = handle.join();
+                        if let Err(err) = handle.join() {
+                            tracing::error!(?err, "Named pipe worker thread panicked");
+                        }
                     }
                 }
             };
@@ -1521,14 +1523,18 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
             match done_rx.recv_timeout(remaining.min(WORKER_JOIN_POLL_SLICE)) {
                 Ok(worker_id) => {
                     if let Some(handle) = active_workers.remove(&worker_id) {
-                        let _ = handle.join();
+                        if let Err(err) = handle.join() {
+                            tracing::error!(?err, "Named pipe worker thread panicked");
+                        }
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     reap_completed(&done_rx, &mut active_workers);
                     for (_, handle) in active_workers.drain() {
-                        let _ = handle.join();
+                        if let Err(err) = handle.join() {
+                            tracing::error!(?err, "Named pipe worker thread panicked");
+                        }
                     }
                     break;
                 }

@@ -979,10 +979,14 @@ async fn profile_command_error_paths_and_signal_interrupts() {
                 .await
                 .expect("kill signal");
             assert!(ks.success());
-            let status = tokio::task::spawn_blocking(move || child.0.wait())
-                .await
-                .expect("join wait profile set")
-                .expect("wait profile set");
+            let status = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::task::spawn_blocking(move || child.0.wait()),
+            )
+            .await
+            .expect("wait profile set timed out")
+            .expect("join wait profile set")
+            .expect("wait profile set");
             assert_eq!(status.code(), Some(expected_code));
         }
 
@@ -1046,10 +1050,14 @@ async fn profile_command_error_paths_and_signal_interrupts() {
                 .expect("kill signal");
             assert!(ks.success(), "kill -s {sig} failed");
 
-            let output = tokio::task::spawn_blocking(move || child.wait_with_output())
-                .await
-                .expect("spawn_blocking wait_with_output panicked")
-                .expect("wait run output");
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::task::spawn_blocking(move || child.wait_with_output()),
+            )
+            .await
+            .expect("wait run output timed out")
+            .expect("spawn_blocking wait_with_output panicked")
+            .expect("wait run output");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(
                 output.status.code(),

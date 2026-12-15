@@ -737,6 +737,7 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
         tokio::spawn(async move {
             tokio::select! {
                 _ = sigint.recv() => {
@@ -744,6 +745,9 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ = sigterm.recv() => {
                     info!("Received SIGTERM, initiating bounded shutdown");
+                }
+                _ = sighup.recv() => {
+                    info!("Received SIGHUP, initiating bounded shutdown");
                 }
             }
             let _ = early_stop_tx.send(true);
@@ -835,11 +839,20 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
     let mut lost_bus = false;
     tokio::select! {
         _ = run_stop_rx.wait_for(|&stopped| stopped) => {
-            let _ = signal_watcher.await;
+            if let Err(err) = signal_watcher.await {
+                if err.is_panic() {
+                    tracing::error!(error = %err, "Signal watcher task panicked");
+                }
+            }
         }
         _ = dbus_lost => {
             lost_bus = true;
             signal_watcher.abort();
+            if let Err(err) = signal_watcher.await {
+                if err.is_panic() {
+                    tracing::error!(error = %err, "Signal watcher task panicked");
+                }
+            }
         }
     }
 

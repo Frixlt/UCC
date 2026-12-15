@@ -480,19 +480,23 @@ async fn m8_tx_display_brightness_failure_aborts_profile_apply() {
 #[tokio::test]
 async fn m8_tx_preview_mode_blocks_brightness_and_hardware_writes() {
     if std::env::var_os("UCC_TEST_PREVIEW_REG_CHILD").is_none() {
-        let out = tokio::task::spawn_blocking(|| {
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "transactions::m8_tx_preview_mode_blocks_brightness_and_hardware_writes",
-                    "--nocapture",
-                ])
-                .env("UCC_TEST_PREVIEW_REG_CHILD", "1")
-                .env("UCC_READ_ONLY_PREVIEW", "1")
-                .output()
-                .unwrap()
-        })
+        let out = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::task::spawn_blocking(|| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "transactions::m8_tx_preview_mode_blocks_brightness_and_hardware_writes",
+                        "--nocapture",
+                    ])
+                    .env("UCC_TEST_PREVIEW_REG_CHILD", "1")
+                    .env("UCC_READ_ONLY_PREVIEW", "1")
+                    .output()
+                    .unwrap()
+            }),
+        )
         .await
+        .expect("preview child test timed out")
         .unwrap();
         assert!(out.status.success(), "{out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);

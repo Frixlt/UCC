@@ -716,14 +716,26 @@ impl DaemonRuntime {
         let mut shutdown_fut = std::pin::pin!(shutdown_fut);
 
         // Reject early with ZERO hardware writes if another owner already holds the public name.
-        if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&connection).await {
-            if let Ok(wb) = zbus::names::WellKnownName::try_from(bus_name.as_str()) {
-                if dbus_proxy.name_has_owner(wb.into()).await.unwrap_or(false) {
-                    return Err(zbus::Error::Failure(format!(
-                        "Refusing to start: bus name '{bus_name}' already owned"
-                    )));
-                }
+        let initial_owner_check = tokio::select! {
+            biased;
+            _ = &mut shutdown_fut => {
+                backend.begin_shutdown();
+                return Ok(None);
             }
+            res = tokio::time::timeout(Duration::from_secs(5), async {
+                let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&connection).await else {
+                    return Ok(false);
+                };
+                let Ok(wb) = zbus::names::WellKnownName::try_from(bus_name.as_str()) else {
+                    return Ok(false);
+                };
+                Ok::<bool, zbus::Error>(dbus_proxy.name_has_owner(wb.into()).await.unwrap_or(false))
+            }) => res,
+        };
+        if matches!(initial_owner_check, Ok(Ok(true))) {
+            return Err(zbus::Error::Failure(format!(
+                "Refusing to start: bus name '{bus_name}' already owned"
+            )));
         }
 
         // Mark activation pending BEFORE exporting D-Bus endpoints so premature write RPCs
@@ -739,53 +751,33 @@ impl DaemonRuntime {
                 + Duration::from_secs(5);
             backend.begin_shutdown();
             backend.set_activation_pending(false);
+            async fn release_dbus(
+                conn: &zbus::Connection,
+                name: &str,
+                deadline: tokio::time::Instant,
+            ) {
+                let now = tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now());
+                let dbus_remaining = deadline.saturating_duration_since(now);
+                let step_cap = (dbus_remaining / 4).min(Duration::from_secs(1));
+                let _ = tokio::time::timeout(step_cap, unregister_uccd_paths(conn)).await;
+                let _ = tokio::time::timeout(step_cap, conn.release_name(name)).await;
+                if name == ucc_dbus::DBUS_SERVICE {
+                    let _ = tokio::time::timeout(
+                        step_cap,
+                        conn.release_name(ucc_dbus::DBUS_SERVICE_ALT),
+                    )
+                    .await;
+                }
+            }
             if !hw_cleanup_needed && !backend.was_hardware_activated() {
                 if release_name {
-                    let cap =
-                        (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                            + Duration::from_secs(2))
-                        .min(deadline);
-                    let _ = tokio::time::timeout_at(cap, unregister_uccd_paths(&conn)).await;
-                    let cap =
-                        (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                            + Duration::from_secs(2))
-                        .min(deadline);
-                    let _ = tokio::time::timeout_at(cap, conn.release_name(name.as_str())).await;
-                    if name == ucc_dbus::DBUS_SERVICE {
-                        let cap_alt =
-                            (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                                + Duration::from_secs(1))
-                            .min(deadline);
-                        let _ = tokio::time::timeout_at(
-                            cap_alt,
-                            conn.release_name(ucc_dbus::DBUS_SERVICE_ALT),
-                        )
-                        .await;
-                    }
+                    release_dbus(&conn, &name, deadline).await;
                 }
                 return;
             }
             let handoff_guard = register_in_flight_shutdown(&name);
             if release_name {
-                let cap = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                    + Duration::from_secs(2))
-                .min(deadline);
-                let _ = tokio::time::timeout_at(cap, unregister_uccd_paths(&conn)).await;
-                let cap = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                    + Duration::from_secs(2))
-                .min(deadline);
-                let _ = tokio::time::timeout_at(cap, conn.release_name(name.as_str())).await;
-                if name == ucc_dbus::DBUS_SERVICE {
-                    let cap_alt =
-                        (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                            + Duration::from_secs(1))
-                        .min(deadline);
-                    let _ = tokio::time::timeout_at(
-                        cap_alt,
-                        conn.release_name(ucc_dbus::DBUS_SERVICE_ALT),
-                    )
-                    .await;
-                }
+                release_dbus(&conn, &name, deadline).await;
             }
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let backend_timeout = Arc::clone(&backend);
@@ -921,24 +913,39 @@ impl DaemonRuntime {
         // immediately so >64 bus signals during startup cannot fill zbus's bounded queue and
         // stall socket-reader for subsequent NameHasOwner / RequestName calls.
         debug!(bus_name = %bus_name, "Daemon startup: subscribing to NameOwnerChanged");
-        let early_noc_stream = match zbus::fdo::DBusProxy::new(&connection).await {
-            Err(err) => {
-                warn!("Failed to create DBusProxy for NameOwnerChanged watcher: {err}");
-                None
+        let early_noc_stream = tokio::select! {
+            biased;
+            _ = &mut shutdown_fut => {
+                abort_startup(connection, bus_name, backend, false, false).await;
+                return Ok(None);
             }
-            Ok(dbus_proxy) => match dbus_proxy
-                .receive_name_owner_changed_with_args(&[(2, "")])
-                .await
-            {
-                Err(err) => {
-                    warn!(
-                        "Failed to subscribe to NameOwnerChanged; D-Bus SessionBound leases remain degraded: {err}"
-                    );
-                    None
+            res = tokio::time::timeout(Duration::from_secs(5), async {
+                match zbus::fdo::DBusProxy::new(&connection).await {
+                    Err(err) => {
+                        warn!("Failed to create DBusProxy for NameOwnerChanged watcher: {err}");
+                        None
+                    }
+                    Ok(dbus_proxy) => match dbus_proxy
+                        .receive_name_owner_changed_with_args(&[(2, "")])
+                        .await
+                    {
+                        Err(err) => {
+                            warn!(
+                                "Failed to subscribe to NameOwnerChanged; D-Bus SessionBound leases remain degraded: {err}"
+                            );
+                            None
+                        }
+                        Ok(stream) => {
+                            backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
+                            Some(stream)
+                        }
+                    },
                 }
-                Ok(stream) => {
-                    backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
-                    Some(stream)
+            }) => match res {
+                Ok(stream) => stream,
+                Err(_) => {
+                    warn!("Timed out subscribing to NameOwnerChanged during startup");
+                    None
                 }
             },
         };
@@ -954,23 +961,56 @@ impl DaemonRuntime {
         }
 
         debug!(bus_name = %bus_name, "Daemon startup: registering D-Bus service objects");
-        if let Err(err) = register_uccd_service(&connection, Arc::clone(&backend), authorizer).await
-        {
-            backend.set_activation_pending(false);
-            return Err(err);
+        let register_res = tokio::select! {
+            biased;
+            _ = &mut shutdown_fut => {
+                abort_startup(connection, bus_name, backend, true, false).await;
+                return Ok(None);
+            }
+            res = tokio::time::timeout(
+                Duration::from_secs(5),
+                register_uccd_service(&connection, Arc::clone(&backend), authorizer),
+            ) => res,
+        };
+        match register_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                backend.set_activation_pending(false);
+                return Err(err);
+            }
+            Err(_) => {
+                abort_startup(connection, bus_name, backend, true, false).await;
+                return Err(zbus::Error::Failure(
+                    "Timed out registering uccd D-Bus service objects".to_string(),
+                ));
+            }
         }
 
         // Re-check right before acquiring public name to avoid any race while priming.
-        if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&connection).await {
-            if let Ok(wb) = zbus::names::WellKnownName::try_from(bus_name.as_str()) {
-                if dbus_proxy.name_has_owner(wb.into()).await.unwrap_or(false) {
-                    unregister_uccd_paths(&connection).await;
-                    backend.set_activation_pending(false);
-                    return Err(zbus::Error::Failure(format!(
-                        "Refusing to start: bus name '{bus_name}' acquired by another owner during startup"
-                    )));
-                }
+        let recheck_owner = tokio::select! {
+            biased;
+            _ = &mut shutdown_fut => {
+                abort_startup(connection, bus_name, backend, true, false).await;
+                return Ok(None);
             }
+            res = tokio::time::timeout(Duration::from_secs(5), async {
+                let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&connection).await else {
+                    return false;
+                };
+                let Ok(wb) = zbus::names::WellKnownName::try_from(bus_name.as_str()) else {
+                    return false;
+                };
+                dbus_proxy.name_has_owner(wb.into()).await.unwrap_or(false)
+            }) => res.unwrap_or(false),
+        };
+        if recheck_owner {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), unregister_uccd_paths(&connection))
+                    .await;
+            backend.set_activation_pending(false);
+            return Err(zbus::Error::Failure(format!(
+                "Refusing to start: bus name '{bus_name}' acquired by another owner during startup"
+            )));
         }
 
         debug!(bus_name = %bus_name, "Daemon startup: requesting primary bus name");
@@ -1131,22 +1171,30 @@ impl DaemonRuntime {
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             warn!("D-Bus signal dispatcher lagged behind by {n} events; resyncing authoritative state");
                             let b = Arc::clone(&b_sig);
-                            match tokio::task::spawn_blocking(move || {
-                                b.collect_resync_signal_events()
-                            })
-                            .await
-                            {
-                                Ok(events) => {
+                            let resync_res = tokio::select! {
+                                biased;
+                                _ = rx_sig_stop.changed() => break,
+                                res = tokio::time::timeout(
+                                    Duration::from_secs(4),
+                                    run_detached_blocking_value("uccd-sig-resync", move || {
+                                        b.collect_resync_signal_events()
+                                    }),
+                                ) => res,
+                            };
+                            match resync_res {
+                                Ok(Ok(events)) => {
                                     for ev in events {
                                         dispatch_signal_event(&sig_conn, &ev).await;
                                     }
                                 }
-                                Err(err) => {
+                                Ok(Err(err)) => {
                                     error!(
                                         error = %err,
-                                        is_panic = err.is_panic(),
                                         "D-Bus signal resync blocking task failed"
                                     );
+                                }
+                                Err(_) => {
+                                    warn!("D-Bus signal resync blocking task timed out after 4s");
                                 }
                             }
                         }

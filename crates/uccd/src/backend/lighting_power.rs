@@ -550,19 +550,29 @@ impl LiveUccdBackend {
         val: &Value,
     ) -> Option<(Vec<KeyboardBacklightState>, Option<String>)> {
         if let Some(arr) = val.as_array() {
+            if arr.len() > 256 {
+                return None;
+            }
             let states: Vec<KeyboardBacklightState> =
                 serde_json::from_value(Value::Array(arr.clone())).ok()?;
             return (!states.is_empty()).then_some((states, None));
         }
         let obj = val.as_object()?;
         let default_brightness = obj.get("brightness").and_then(|v| v.as_i64());
-        let kb_profile_id = obj
-            .get("keyboardProfileId")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let kb_profile_id = match obj.get("keyboardProfileId") {
+            Some(v) => {
+                let s = v.as_str()?.trim();
+                if s.len() > 128 || s.chars().any(char::is_control) {
+                    return None;
+                }
+                (!s.is_empty()).then(|| s.to_string())
+            }
+            None => None,
+        };
         let raw_states = obj.get("states")?.as_array()?;
+        if raw_states.len() > 256 {
+            return None;
+        }
         let mut normalized_arr = Vec::with_capacity(raw_states.len());
         for entry in raw_states {
             let mut item = entry.as_object()?.clone();
@@ -1912,7 +1922,12 @@ impl LiveUccdBackend {
             return false;
         }
         let trimmed_id = id.trim();
-        if trimmed_id.is_empty() {
+        if trimmed_id.is_empty()
+            || trimmed_id.len() > 128
+            || trimmed_id.chars().any(char::is_control)
+            || name.trim().len() > 128
+            || name.chars().any(char::is_control)
+        {
             return false;
         }
         let Ok(parsed) = serde_json::from_str::<Value>(json_str) else {

@@ -2858,6 +2858,16 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
+        let trimmed = type_val.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+            || ucc_core::ChargeType::parse(trimmed).is_none()
+        {
+            return false;
+        }
         self.run_arbited_write(
             HardwareDomain::SysfsDevice,
             ArbiterPriority::P2Interactive,
@@ -2865,15 +2875,6 @@ impl UccdBackend for LiveUccdBackend {
                 let Some(_op_guard) = self.enter_hardware_op() else {
                     return false;
                 };
-                let trimmed = type_val.trim();
-                if trimmed.is_empty()
-                    || trimmed.len() > 64
-                    || !trimmed
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
-                {
-                    return false;
-                }
                 if self
                     .check_mutation_gate(MutationGatePolicy::PreLock)
                     .is_err()
