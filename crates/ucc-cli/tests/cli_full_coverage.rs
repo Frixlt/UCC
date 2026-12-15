@@ -5,15 +5,21 @@
 //! - `crates/ucc-cli/src/client.rs`
 //! - `crates/ucc-cli/src/commands/profile.rs`
 
+#[cfg(unix)]
 mod common;
 
 #[cfg(unix)]
-use common::{cli_command_on_bus, ChildGuard};
-use common::{connect_on_bus, run_cli_on_bus, unique_service_name, PrivateDbusDaemon};
+use common::{
+    cli_command_on_bus, connect_on_bus, run_cli_on_bus, unique_service_name, ChildGuard,
+    PrivateDbusDaemon,
+};
 use serde_json::json;
+#[cfg(unix)]
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use ucc_cli::cli::{ExportArgs, ExportPlatformArg, ImportArgs};
 #[cfg(unix)]
@@ -27,7 +33,9 @@ use ucc_cli::commands::lifecycle::{
     run_reset, run_wrapped_command, run_wrapped_command_with_bus_and_service,
 };
 use ucc_cli::commands::profile::print_profile_summary;
+#[cfg(unix)]
 use ucc_dbus::DBUS_PATH;
+#[cfg(unix)]
 use zbus::zvariant::OwnedValue;
 
 struct TempDir(PathBuf);
@@ -59,6 +67,7 @@ impl Drop for TempDir {
 
 /// Shared mutable state for our real zbus `com.uniwill.uccd` mock service supporting
 /// exact per-method `AccessDenied` injection and scripted `SetActiveProfile` outcomes.
+#[cfg(unix)]
 struct MockDbusState {
     denied_methods: Mutex<HashSet<String>>,
     active_profile_json: Mutex<String>,
@@ -72,6 +81,7 @@ struct MockDbusState {
     set_profile_count: AtomicUsize,
 }
 
+#[cfg(unix)]
 impl MockDbusState {
     fn new() -> Self {
         Self {
@@ -138,10 +148,12 @@ impl MockDbusState {
     }
 }
 
+#[cfg(unix)]
 struct ErrorInjectingUccd {
     state: Arc<MockDbusState>,
 }
 
+#[cfg(unix)]
 #[zbus::interface(name = "com.uniwill.uccd")]
 impl ErrorInjectingUccd {
     #[zbus(name = "GetDeviceName")]

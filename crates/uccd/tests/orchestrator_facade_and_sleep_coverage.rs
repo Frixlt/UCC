@@ -1528,10 +1528,12 @@ async fn orchestrator_primary_alt_bus_names_and_wmi_power_workers() {
     );
 }
 
+#[cfg(unix)]
 struct MockLogin1 {
     inhibit_calls: Arc<AtomicU64>,
 }
 
+#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl MockLogin1 {
     #[zbus(signal)]
@@ -1558,8 +1560,10 @@ impl MockLogin1 {
     }
 }
 
+#[cfg(unix)]
 struct MockUPower;
 
+#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.UPower")]
 impl MockUPower {
     #[zbus(property)]
@@ -1840,7 +1844,10 @@ impl SleepOperations for MockSleepOps {
 #[test]
 fn ucc_sleep_temp_dir_state_store_and_handoff_paths() {
     let tmp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
     let uid = nix::unistd::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let uid = 0u32;
     let state_dir = tmp.path().join("sleep-state");
     fs::create_dir_all(&state_dir).unwrap();
     #[cfg(unix)]
