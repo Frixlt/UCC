@@ -80,5 +80,5 @@ fn snapping_max_frequency_cannot_exceed_no_turbo_ceiling() {
     }
     let c = CpuController::new(dir.path());
     let max = c.compute_effective_max_freq(&c.cores[0], Some(2_000_000), false);
-    assert!(max.is_none_or(|f| f <= 2_000_000), "chosen={max:?}");
+    assert!(matches!(max, Some(f) if f <= 2_000_000), "chosen={max:?}");
 }
