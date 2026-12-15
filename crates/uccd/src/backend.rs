@@ -3695,6 +3695,13 @@ impl LiveUccdBackend {
         {
             crate::sleep_state::create_windows_dir_all_no_reparse(parent)
         }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "transaction journal directory verification unsupported on this target",
+            ))
+        }
         #[cfg(unix)]
         {
             use nix::errno::Errno;

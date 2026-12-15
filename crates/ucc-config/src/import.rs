@@ -2595,13 +2595,14 @@ pub fn write_offline_import_bundle(
     }
     #[cfg(all(not(unix), not(windows)))]
     {
-        return Err(ConfigError::DurabilityUncertain {
+        Err(ConfigError::DurabilityUncertain {
             path: parent.to_path_buf(),
             source: std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "parent directory durability cannot be verified on this target",
             ),
-        });
+        })
     }
+    #[cfg(any(unix, windows))]
     Ok(())
 }

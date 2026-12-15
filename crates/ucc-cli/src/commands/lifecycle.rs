@@ -411,6 +411,8 @@ fn is_live_system_config_target(custom_config: Option<&PathBuf>) -> bool {
         .cloned()
         .unwrap_or_else(|| ConfigManager::new().resolve_write_path());
     let norm_target = normalize_abs_path(&target);
+    #[cfg(not(any(unix, windows)))]
+    let _ = &norm_target;
     #[cfg(unix)]
     {
         let etc_ucc = normalize_abs_path(std::path::Path::new("/etc/ucc"));
@@ -1584,6 +1586,12 @@ mod tests {
     #[test]
     fn r1_03_normalize_abs_path_resolves_symlink_with_nonexistent_and_parent_dir(
     ) -> Result<(), String> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let base = std::env::temp_dir().join(format!(
             "ucc_cli_r1_03_norm_test_{}_{}",
             std::process::id(),
@@ -1591,6 +1599,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
+        let _tmp_guard = TempDirGuard(base.clone());
         let real_dir = base.join("real_target");
         let real_sub = real_dir.join("sub");
         let link_dir = base.join("link_to_target");
@@ -1647,7 +1656,6 @@ mod tests {
             .join("settings.json");
         assert!(is_live_system_config_target(Some(&disguised)));
 
-        let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
 }

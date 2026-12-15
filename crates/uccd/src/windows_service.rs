@@ -232,6 +232,14 @@ impl std::fmt::Debug for PowerEventDispatcher {
     }
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
 impl PowerEventDispatcher {
     fn new(backend: Arc<LiveUccdBackend>) -> Self {
         let queue = Arc::new((
@@ -342,8 +350,11 @@ impl PowerEventDispatcher {
                         }
                         cvar.notify_all();
                     }
-                    if res.is_err() {
-                        tracing::error!("Windows SCM power event worker caught panic");
+                    if let Err(payload) = res {
+                        tracing::error!(
+                            "Windows SCM power event worker caught panic: {}",
+                            panic_payload_message(payload.as_ref())
+                        );
                     }
                 }
             })
@@ -944,8 +955,11 @@ fn spawn_periodic_worker(backend: Arc<LiveUccdBackend>) -> PeriodicWorkerStopGua
                         }
                     }
                 }));
-                if res.is_err() {
-                    tracing::error!("Windows periodic worker caught panic");
+                if let Err(payload) = res {
+                    tracing::error!(
+                        "Windows periodic worker caught panic: {}",
+                        panic_payload_message(payload.as_ref())
+                    );
                 }
             }
         })
@@ -1323,11 +1337,17 @@ mod win32_scm {
             }
             res
         }))
-        .unwrap_or(ERROR_CALL_NOT_IMPLEMENTED)
+        .unwrap_or_else(|payload| {
+            tracing::error!(
+                "Windows SCM service control handler panicked: {}",
+                super::panic_payload_message(payload.as_ref())
+            );
+            ERROR_CALL_NOT_IMPLEMENTED
+        })
     }
 
     extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let reporter = Win32ServiceStatusReporter::new_unbound();
             let (config, runner, lifecycle) = {
                 let mut guard = active_service_slot()
@@ -1400,12 +1420,10 @@ mod win32_scm {
                 })) {
                     Ok(code) => code,
                     Err(payload) => {
-                        let msg = payload
-                            .downcast_ref::<&str>()
-                            .copied()
-                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                            .unwrap_or("non-string panic payload");
-                        tracing::error!("Windows SCM service runner panicked: {msg}");
+                        tracing::error!(
+                            "Windows SCM service runner panicked: {}",
+                            super::panic_payload_message(payload.as_ref())
+                        );
                         1
                     }
                 },
@@ -1425,7 +1443,12 @@ mod win32_scm {
             if stop_failed {
                 let _ = guard.force_mark_stopped(exit_code);
             }
-        }));
+        })) {
+            tracing::error!(
+                "Windows SCM service_main panicked: {}",
+                super::panic_payload_message(payload.as_ref())
+            );
+        }
     }
 
     /// RAII guard that binds a [`LiveUccdBackend`] to the active Windows SCM lifecycle

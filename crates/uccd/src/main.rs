@@ -28,14 +28,19 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(any(unix, windows))]
 use std::sync::Arc;
+#[cfg(any(unix, windows))]
 use std::time::Duration;
-use tracing::{error, info, warn};
+use tracing::info;
+#[cfg(any(unix, windows))]
+use tracing::{error, warn};
 use tracing_subscriber::EnvFilter;
 #[cfg(unix)]
 use ucc_dbus::PolkitAuthorizer;
 #[cfg(unix)]
 use ucc_hardware::traits::Clock;
+#[cfg(any(unix, windows))]
 use uccd::LiveUccdBackend;
 #[cfg(unix)]
 use uccd::{DaemonRuntime, PidLock};

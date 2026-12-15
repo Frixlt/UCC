@@ -1477,9 +1477,14 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                                 "Named Pipe client session terminated with error: {err}"
                             );
                         }
-                        Err(_) => {
+                        Err(payload) => {
+                            let msg = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("non-string panic payload");
                             tracing::error!(
-                                "Named Pipe worker thread panicked while serving client session"
+                                "Named Pipe worker thread panicked while serving client session: {msg}"
                             );
                         }
                     }

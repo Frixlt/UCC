@@ -345,11 +345,18 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system time")
             .as_nanos();
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let tmp_root = std::env::temp_dir().join(format!(
             "ucc_pidfd_max_timeout_{}_{}",
             std::process::id(),
             nanos
         ));
+        let _tmp_guard = TempDirGuard(tmp_root.clone());
         let proc_dir = tmp_root.join("proc");
         std::fs::create_dir_all(&proc_dir).expect("create mock proc");
 
@@ -398,9 +405,6 @@ mod tests {
             }])
             .await;
 
-        let _ = child.0.wait();
-        let _ = std::fs::remove_dir_all(&tmp_root);
-
         assert_eq!(report.terminated, 1);
         assert_eq!(report.killed, 0);
         assert!(
@@ -408,5 +412,7 @@ mod tests {
             "unexpected errors: {:?}",
             report.errors
         );
+
+        let _ = tokio::task::spawn_blocking(move || child.0.wait()).await;
     }
 }
