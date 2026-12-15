@@ -125,6 +125,8 @@ impl LiveUccdBackend {
             HardwareDomain::SysfsDevice
         } else if self.platform.read_ctgp_limits().is_some() {
             HardwareDomain::Ec
+        } else if self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
+            HardwareDomain::SysfsDevice
         } else {
             HardwareDomain::Nvml
         }
@@ -808,6 +810,7 @@ impl UccdBackend for LiveUccdBackend {
         let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
         if !ctrl.is_available()
             && !self.is_hid_lighting_poisoned()
+            && !self.is_ec_poisoned()
             && !self.cooler_suspending.load(Ordering::SeqCst)
         {
             let _ = ctrl.init();
@@ -1956,6 +1959,7 @@ impl UccdBackend for LiveUccdBackend {
         if ctrl.current_states().is_empty()
             && ctrl.is_available()
             && !self.is_hid_lighting_poisoned()
+            && !self.is_ec_poisoned()
             && !self.cooler_suspending.load(Ordering::SeqCst)
         {
             ctrl.hydrate_from_hardware();
@@ -2204,8 +2208,13 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let paths = self.charging_profile_paths();
-        let domain = if paths.is_some() {
+        let sysfs_poisoned = self.is_domain_poisoned(HardwareDomain::SysfsDevice);
+        let paths = if sysfs_poisoned {
+            None
+        } else {
+            self.charging_profile_paths()
+        };
+        let domain = if sysfs_poisoned || paths.is_some() {
             HardwareDomain::SysfsDevice
         } else {
             HardwareDomain::Ec
@@ -2363,6 +2372,9 @@ impl UccdBackend for LiveUccdBackend {
         if !ucc_dbus::CHARGE_START_THRESHOLD_RANGE.contains(&value) {
             return false;
         }
+        if self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
+            return false;
+        }
         let Some(bat) = self.discover_battery_dir() else {
             return false;
         };
@@ -2414,6 +2426,9 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         };
         if !ucc_dbus::CHARGE_END_THRESHOLD_RANGE.contains(&value) {
+            return false;
+        }
+        if self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
             return false;
         }
         let Some(bat) = self.discover_battery_dir() else {
@@ -2529,12 +2544,14 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fn_lock_status(&self) -> bool {
-        if let Some(path) = self.discover_fn_lock_path() {
-            return self
-                .sysfs
-                .read(&path)
-                .ok()
-                .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"));
+        if !self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
+            if let Some(path) = self.discover_fn_lock_path() {
+                return self
+                    .sysfs
+                    .read(&path)
+                    .ok()
+                    .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"));
+            }
         }
         if !self.platform.is_available()
             || self.is_ec_poisoned()
@@ -2548,8 +2565,13 @@ impl UccdBackend for LiveUccdBackend {
     fn set_fn_lock_status(&self, status: bool) -> Result<(), String> {
         self.check_mutation_gate(MutationGatePolicy::PreLock)
             .map_err(str::to_string)?;
-        let path = self.discover_fn_lock_path();
-        let domain = if path.is_some() {
+        let sysfs_poisoned = self.is_domain_poisoned(HardwareDomain::SysfsDevice);
+        let path = if sysfs_poisoned {
+            None
+        } else {
+            self.discover_fn_lock_path()
+        };
+        let domain = if sysfs_poisoned || path.is_some() {
             HardwareDomain::SysfsDevice
         } else {
             HardwareDomain::Ec

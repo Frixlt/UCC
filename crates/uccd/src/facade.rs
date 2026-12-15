@@ -2219,7 +2219,10 @@ impl UccdFacade {
     where
         FP: FnOnce() -> ucc_daemon_core::PersistOutcome,
     {
-        if self.is_profile_journal_blocked() {
+        if self.is_profile_journal_blocked() || self.is_tx_engine_id_exhausted() {
+            if self.is_tx_engine_id_exhausted() && !self.is_profile_journal_blocked() {
+                self.mark_journal_durability_unknown();
+            }
             return ucc_daemon_core::TxExecutionReport {
                 tx_id: 0,
                 outcome: ucc_contracts::TxOutcome::Unknown,
@@ -2238,7 +2241,11 @@ impl UccdFacade {
             }
             persist_fn()
         });
-        if report.tx_id == u64::MAX {
+        if report.tx_id == u64::MAX
+            || (report.tx_id == 0
+                && report.durability_unknown
+                && report.detail.contains("tx_id space exhausted"))
+        {
             self.mark_tx_engine_id_exhausted();
         }
         self.event_bus

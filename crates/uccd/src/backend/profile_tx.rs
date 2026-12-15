@@ -3326,28 +3326,26 @@ impl LiveUccdBackend {
                 delete_profile_id,
                 target_state_key,
             );
-            // W12-01: Allocate `tx_generation` strictly monotonically via CAS on
-            // `next_profile_tx_id` so two consecutive transactions can never compute the same
-            // generation even while post-unlock `StateStore` publication is in flight.
+            // W12-01/W13-02: Derive `tx_generation` strictly monotonically from
+            // `last_committed_profile_gen` (updated ONLY on commit under `hw_reconcile_lock`),
+            // decoupled from `next_profile_tx_id`. That ensures `prev_gen == tx_generation - 1`
+            // never exceeds an already-committed predecessor's generation even when post-unlock
+            // `StateStore` publication is still in flight.
             let base_gen = pre_tx_snap
                 .desired
                 .revisions
                 .profile_gen
                 .max(pre_tx_snap.applied.committed_profile_gen);
-            let tx_generation = {
-                let mut cur = self.next_profile_tx_id.load(Ordering::SeqCst);
-                loop {
-                    let next = cur.max(base_gen).saturating_add(1);
-                    match self.next_profile_tx_id.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    ) {
-                        Ok(_) => break next,
-                        Err(actual) => cur = actual,
-                    }
+            let prev_gen = self
+                .last_committed_profile_gen
+                .load(Ordering::SeqCst)
+                .max(base_gen);
+            let Some(tx_generation) = prev_gen.checked_add(1) else {
+                if !self.facade.is_profile_journal_blocked() {
+                    self.facade.defer_journal_durability_unknown();
                 }
+                drop(cfg_mgr_guard);
+                return ApplyOutcome::OutcomeUnknown;
             };
             let tx_req = ucc_daemon_core::TxRequest {
                 target_profile_id: committed_profile.id.clone(),
@@ -3358,16 +3356,16 @@ impl LiveUccdBackend {
                 software_only: true,
                 steps: Vec::new(),
             };
-            // W11-01/W11-02/W12-02/W12-03: Run a lock-free-to-StateStore preflight fence
-            // through `ProfileTxEngine` before persisting settings:
-            // - Short-circuit on `is_tx_engine_id_exhausted()` so `ProfileTxEngine::execute`
-            //   can never reach its `next_tx_id == None` `StateStore::writer_lock` path while
-            //   `hw_reconcile_lock` + `config_manager` are held (W12-02).
-            // - Short-circuit on `is_p0_latched()` without consuming a `tx_id` (W12-02).
-            // - Pass `generation = tx_generation.saturating_sub(1)` so a failed/rolled-back
-            //   transaction never raises `latest_profile_gen` above an already-committed
-            //   predecessor's deferred post-unlock `execute_profile_tx` (W12-03).
-            if self.facade.is_tx_engine_id_exhausted() {
+            // W11-01/W11-02/W12-02/W12-03/W13-01/W13-02: Run a lock-free-to-StateStore preflight
+            // fence through `ProfileTxEngine` before persisting settings:
+            // - Short-circuit on `is_tx_engine_id_exhausted() || is_profile_journal_blocked()` so
+            //   `ProfileTxEngine::execute` can never reach its `next_tx_id == None`
+            //   `StateStore::writer_lock` path while `hw_reconcile_lock` + `config_manager` are held.
+            // - Short-circuit on `is_p0_latched()` without consuming a `tx_id`.
+            // - Pass `generation = prev_gen` so a failed/rolled-back transaction never raises
+            //   `latest_profile_gen` above an already-committed predecessor's deferred post-unlock
+            //   `execute_profile_tx`.
+            if self.facade.is_tx_engine_id_exhausted() || self.facade.is_profile_journal_blocked() {
                 if !self.facade.is_profile_journal_blocked() {
                     self.facade.defer_journal_durability_unknown();
                 }
@@ -3397,7 +3395,7 @@ impl LiveUccdBackend {
             {
                 let preflight_req = ucc_daemon_core::TxRequest {
                     target_profile_id: tx_req.target_profile_id.clone(),
-                    generation: tx_req.generation.saturating_sub(1),
+                    generation: prev_gen,
                     expected_resource_rev: tx_req.expected_resource_rev,
                     now_awake_ns: tx_req.now_awake_ns,
                     read_only_preview: tx_req.read_only_preview,
@@ -3411,7 +3409,15 @@ impl LiveUccdBackend {
                         reason: "preflight-fence".to_string(),
                     }
                 });
-                if preflight_report.tx_id == u64::MAX {
+                // W13-01: Reserve `u64::MAX` exclusively for an already-in-flight post-unlock
+                // `execute_profile_tx` by latching exhaustion at `>= u64::MAX - 1` while still
+                // holding `hw_reconcile_lock`, eliminating the TOCTOU window where a concurrent
+                // preflight could observe `next_tx_id == None`.
+                if preflight_report.tx_id >= u64::MAX - 1
+                    || (preflight_report.tx_id == 0
+                        && preflight_report.durability_unknown
+                        && preflight_report.detail.contains("tx_id space exhausted"))
+                {
                     self.facade.mark_tx_engine_id_exhausted();
                     if !self.facade.is_profile_journal_blocked() {
                         self.facade.defer_journal_durability_unknown();
@@ -4159,6 +4165,8 @@ impl LiveUccdBackend {
             // (before releasing `hw_reconcile_lock`) so any stale predecessor preempted before
             // its post-unlock `execute_profile_tx` is deterministically rejected as superseded,
             // while failed/rolled-back transactions never raise `latest_profile_gen`.
+            self.last_committed_profile_gen
+                .fetch_max(tx_generation, Ordering::SeqCst);
             self.facade.tx_engine().advance_profile_gen(tx_generation);
             drop(guard);
 
@@ -5656,7 +5664,26 @@ impl LiveUccdBackend {
         target_profile_id: &str,
         settings_only: bool,
     ) -> Option<DurableProfileJournalGuard<'_>> {
-        let tx_id = self.next_journal_tx_id.fetch_add(1, Ordering::AcqRel);
+        let tx_id = {
+            let mut cur = self.next_journal_tx_id.load(Ordering::Acquire);
+            loop {
+                let Some(next) = (cur != u64::MAX).then(|| cur.checked_add(1)).flatten() else {
+                    if !self.facade.is_profile_journal_blocked() {
+                        self.facade.defer_journal_durability_unknown();
+                    }
+                    return None;
+                };
+                match self.next_journal_tx_id.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break cur,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
         let prev_profile_id = self.read_rw(&self.active_profile).id.clone();
         let expected_rev = self.facade.state_store().load().published_revision;
         let entries = if settings_only {

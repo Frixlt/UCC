@@ -85,6 +85,9 @@ impl LiveUccdBackend {
 
     /// Selects best backlight device using `DisplayBacklight.hpp` priority (DRM topology + `raw`>`platform`>`firmware`).
     pub(super) fn discover_backlight_device(&self) -> Option<(PathBuf, i32)> {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return None;
+        }
         let bl_dir = self.sys_root.join("sys/class/backlight");
         let Ok(mut entries) = self.sysfs.read_dir(&bl_dir) else {
             return None;

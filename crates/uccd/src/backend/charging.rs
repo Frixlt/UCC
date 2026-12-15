@@ -146,6 +146,9 @@ pub(super) struct ChargingSkipMask {
 
 impl LiveUccdBackend {
     pub(super) fn charging_profile_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return None;
+        }
         let base = self
             .sys_root
             .join("sys/devices/platform/tuxedo_keyboard/charging_profile");
@@ -159,6 +162,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn charging_priority_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return None;
+        }
         let base = self
             .sys_root
             .join("sys/devices/platform/tuxedo_keyboard/charging_priority");
@@ -176,6 +182,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn discover_battery_dir(&self) -> Option<PathBuf> {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return None;
+        }
         let ps_dir = self.sys_root.join("sys/class/power_supply");
         let Ok(mut entries) = self.sysfs.read_dir(&ps_dir) else {
             return None;
@@ -1221,7 +1230,9 @@ impl LiveUccdBackend {
             }
         }
         if let Some(prio) = unmanaged_prio {
-            if let Some((_, cur_path)) = self.charging_priority_paths() {
+            if sysfs_poisoned {
+                ok = false;
+            } else if let Some((_, cur_path)) = self.charging_priority_paths() {
                 if !self.write_charging_token_checked(&cur_path, &prio, false) {
                     ok = false;
                 }
@@ -3138,8 +3149,10 @@ impl LiveUccdBackend {
                         | Err(ucc_hardware::PlatformError::InvalidArgument(_)) => unreachable!(),
                         Err(err) => {
                             if let Some((prev_start, prev_end)) = eff_prev_ec {
-                                let unchanged = self.platform.read_charge_thresholds().ok()
-                                    == Some((prev_start, prev_end));
+                                let unchanged = !(self.is_ec_poisoned()
+                                    || self.cooler_suspending.load(Ordering::SeqCst))
+                                    && self.platform.read_charge_thresholds().ok()
+                                        == Some((prev_start, prev_end));
                                 let restored = unchanged
                                     || self.restore_ec_charge_pair_hardware(
                                         prev_start, prev_end, true,
@@ -3158,10 +3171,18 @@ impl LiveUccdBackend {
                             ))
                         }
                         Ok(()) => {
-                            let readback_ok = match self.platform.read_charge_thresholds() {
-                                Ok((obs_start, obs_end)) => obs_start == start && obs_end == end,
-                                Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
-                                Err(_) => false,
+                            let readback_ok = if self.is_ec_poisoned()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                            {
+                                false
+                            } else {
+                                match self.platform.read_charge_thresholds() {
+                                    Ok((obs_start, obs_end)) => {
+                                        obs_start == start && obs_end == end
+                                    }
+                                    Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
+                                    Err(_) => false,
+                                }
                             };
                             if !readback_ok {
                                 if let Some((prev_start, prev_end)) = eff_prev_ec {
@@ -3192,7 +3213,11 @@ impl LiveUccdBackend {
                                 if start_sup != end_sup {
                                     let restored = if let Some((prev_start, prev_end)) = eff_prev_ec
                                     {
-                                        if let Ok((cur_s, cur_e)) =
+                                        if self.is_ec_poisoned()
+                                            || self.cooler_suspending.load(Ordering::SeqCst)
+                                        {
+                                            false
+                                        } else if let Ok((cur_s, cur_e)) =
                                             self.platform.read_charge_thresholds()
                                         {
                                             let (rb_s, rb_e) = if !start_sup {
@@ -3267,7 +3292,11 @@ impl LiveUccdBackend {
                                     if start_sup != end_sup {
                                         let restored =
                                             if let Some((prev_start, prev_end)) = eff_prev_ec {
-                                                if let Ok((cur_s, cur_e)) =
+                                                if self.is_ec_poisoned()
+                                                    || self.cooler_suspending.load(Ordering::SeqCst)
+                                                {
+                                                    false
+                                                } else if let Ok((cur_s, cur_e)) =
                                                     self.platform.read_charge_thresholds()
                                                 {
                                                     let (rb_s, rb_e) = if !start_sup {

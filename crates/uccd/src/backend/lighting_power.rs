@@ -158,6 +158,9 @@ pub fn select_lighting_transport_with_platform(
 
 impl LiveUccdBackend {
     pub(super) fn discover_fn_lock_path(&self) -> Option<PathBuf> {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return None;
+        }
         let base = self.sys_root.join("sys/devices/platform");
         for rel in [
             "tuxedo_keyboard/fn_lock",
@@ -456,6 +459,9 @@ impl LiveUccdBackend {
             }
             guard.0
         };
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return None;
+        }
         let ps_dir = self.sys_root.join("sys/class/power_supply");
         let entries: Arc<[PathBuf]> = self.sysfs.read_dir(&ps_dir).ok()?.into();
         let mut guard = self.lock_mutex(&self.power_supply_dir_cache);
@@ -472,6 +478,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn detect_physical_power_source(&self) -> ProfileState {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return ProfileState::Ac;
+        }
         if self.uses_real_sysfs_root() {
             match self.read_power_supply_entries_cached_arc() {
                 Some(entries) => {

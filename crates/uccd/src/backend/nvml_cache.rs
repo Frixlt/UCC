@@ -382,6 +382,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn nvidia_ctgp_sysfs_path(&self) -> Option<PathBuf> {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+            return None;
+        }
         for rel in [
             "sys/devices/platform/tuxedo_nvidia_power_ctrl/ctgp_offset",
             "sys/devices/platform/tuxedo_nvidia_ctgp/ctgp_offset",

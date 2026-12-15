@@ -3534,19 +3534,75 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
                 sys_root: tmp.path().to_path_buf(),
                 ..Default::default()
             },
-            power_devices: PowerDeviceController::default(),
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
             lid_policy: LidPolicyConfig::default(),
         });
         b.activate_hardware();
         b.facade().mark_running(true);
 
-        // Pre-poison healthy baselines
+        // Pre-poison healthy baselines (W13-10 / W13-12)
         assert_eq!(b.get_display_brightness(), 60);
         assert!(b.get_force_yuv420_output_switch_available());
+        let modes_json: serde_json::Value =
+            serde_json::from_str(&b.get_display_modes_json()).expect("valid display modes json");
+        assert_eq!(modes_json["displayName"], "eDP-1");
+        assert_eq!(modes_json["displayModes"][0]["xResolution"], 1920);
+        assert_eq!(modes_json["displayModes"][0]["yResolution"], 1080);
+        assert!(
+            b.scan_power_devices(),
+            "pre-poison scan_power_devices must succeed on isolated fixture"
+        );
         assert_ne!(b.get_charge_start_available_thresholds(), "[]");
         assert_ne!(b.get_charge_end_available_thresholds(), "[]");
+        assert!(
+            b.set_charge_start_threshold(50),
+            "pre-poison set_charge_start_threshold must succeed"
+        );
+        assert!(
+            b.set_charge_end_threshold(85),
+            "pre-poison set_charge_end_threshold must succeed"
+        );
+        use ucc_contracts::{
+            ActionErrorCode, ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
+            ExecuteActionResponseDto, CONTRACT_VERSION,
+        };
+        use ucc_dbus::PrivilegeLevel;
+        let pre_pair_req = ActionRequest {
+            id: ActionId::new("core.power.set_charge_thresholds"),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: Some("w13-pre-pair".to_string()),
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::SetChargeThresholds {
+                start_percent: 45,
+                end_percent: 80,
+            }),
+            lease: None,
+        };
+        let pre_pair_resp: ExecuteActionResponseDto = serde_json::from_str(&b.execute_action_json(
+            &serde_json::to_string(&pre_pair_req).unwrap(),
+            ":1.950",
+            Some(0),
+            PrivilegeLevel::ManageHardware,
+            false,
+        ))
+        .expect("valid action result json");
+        assert!(
+            matches!(pre_pair_resp.outcome, ActionOutcome::Applied { .. }),
+            "pre-poison SetChargeThresholds must succeed via sysfs: {:?}",
+            pre_pair_resp.outcome
+        );
         assert_eq!(b.get_cpu_core_count(), 4);
         assert_ne!(b.get_cpu_topology_json(), "[]");
+        assert!(
+            b.get_available_governors().contains("powersave"),
+            "pre-poison available governors must read cpufreq fixture"
+        );
 
         // Poison SysfsDevice
         b.facade()
@@ -3554,8 +3610,44 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
             .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
         assert_eq!(b.get_display_brightness(), -1);
         assert!(!b.get_force_yuv420_output_switch_available());
+        assert!(
+            !b.get_display_modes_json().contains("1920x1080"),
+            "post-poison display modes must fail closed without reading DRM sysfs"
+        );
         assert_eq!(b.get_charge_start_available_thresholds(), "[]");
         assert_eq!(b.get_charge_end_available_thresholds(), "[]");
+        assert!(!b.set_charge_start_threshold(55));
+        assert!(!b.set_charge_end_threshold(90));
+        let post_pair_req = ActionRequest {
+            id: ActionId::new("core.power.set_charge_thresholds"),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: Some("w13-post-pair".to_string()),
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::SetChargeThresholds {
+                start_percent: 50,
+                end_percent: 85,
+            }),
+            lease: None,
+        };
+        let post_pair_resp: ExecuteActionResponseDto =
+            serde_json::from_str(&b.execute_action_json(
+                &serde_json::to_string(&post_pair_req).unwrap(),
+                ":1.950",
+                Some(0),
+                PrivilegeLevel::ManageHardware,
+                false,
+            ))
+            .expect("valid action result json");
+        assert!(
+            matches!(
+                post_pair_resp.outcome,
+                ActionOutcome::Rejected(ref error)
+                    if error.code == ActionErrorCode::HardwareUnavailable
+            ),
+            "post-SysfsDevice-poison SetChargeThresholds must fail closed with HardwareUnavailable without misrouting to EC: {:?}",
+            post_pair_resp.outcome
+        );
         assert!(!b.scan_power_devices());
 
         // Poison SysfsCpu
@@ -3564,5 +3656,65 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
             .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu);
         assert_eq!(b.get_cpu_core_count(), 0);
         assert_eq!(b.get_cpu_topology_json(), "[]");
+        assert_eq!(b.get_available_governors(), "[]");
+    }
+
+    // 5. W12-01/W12-02/W12-03/W13-01/W13-02: ProfileTxEngine exhaustion short-circuit
+    //    and non-advancing preflight generation on failed/rolled-back profile apply.
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (b, _platform) = build_test_backend(tmp.path());
+        b.activate_hardware();
+        b.facade().mark_running(true);
+
+        let profiles_json = b.get_profiles_json();
+        let profiles: Vec<serde_json::Value> =
+            serde_json::from_str(&profiles_json).expect("profiles json");
+        assert!(profiles.len() >= 2, "expected at least 2 default profiles");
+        let first_id = profiles[0]["id"].as_str().expect("first id").to_string();
+        let second_id = profiles[1]["id"].as_str().expect("second id").to_string();
+
+        // Commit first profile normally; capture its committed profile generation.
+        assert!(b.set_active_profile(&first_id));
+        let committed_gen = b
+            .facade()
+            .state_store()
+            .load()
+            .applied
+            .committed_profile_gen;
+        assert!(committed_gen >= 1);
+
+        // Simulate a failed/rolled-back apply (via P0 latch on tx_engine): must fail
+        // without advancing `latest_profile_gen` above `committed_gen`.
+        b.facade().tx_engine().set_p0_latch(true);
+        assert!(!b.set_active_profile(&second_id));
+        b.facade().tx_engine().set_p0_latch(false);
+
+        // A deferred post-unlock `execute_profile_tx` for `committed_gen` must still
+        // commit cleanly rather than being falsely rejected as `Superseded`.
+        let deferred_req = ucc_daemon_core::TxRequest {
+            target_profile_id: first_id.clone(),
+            generation: committed_gen,
+            expected_resource_rev: b.facade().state_store().load().published_revision,
+            now_awake_ns: b.facade().clock().awake_now().as_nanos(),
+            read_only_preview: false,
+            software_only: true,
+            steps: Vec::new(),
+        };
+        let deferred_report = b
+            .facade()
+            .execute_profile_tx(deferred_req, || ucc_daemon_core::PersistOutcome::Durable);
+        assert_eq!(
+            deferred_report.outcome,
+            ucc_contracts::TxOutcome::Committed,
+            "failed apply must not advance latest_profile_gen above committed predecessor"
+        );
+
+        // Exhaustion latch must short-circuit `set_active_profile` and `execute_profile_tx`
+        // fail-closed without deadlocking StateStore, latching journal durability unknown.
+        b.facade().mark_tx_engine_id_exhausted();
+        assert!(!b.set_active_profile(&second_id));
+        assert!(b.facade().is_profile_journal_blocked());
+        assert!(b.facade().state_store().load().applied.durability_unknown);
     }
 }
