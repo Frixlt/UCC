@@ -1238,6 +1238,7 @@ mod win32_scm {
             // SAFETY: `raw` was obtained from `RegisterServiceCtrlHandlerExW`.
             let ok = unsafe { SetServiceStatus(raw as *mut c_void, &native) };
             if ok == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                 let code = unsafe { GetLastError() };
                 return Err(ServiceError::ScmError {
                     code,
@@ -1520,6 +1521,7 @@ mod win32_scm {
         // and `wide_name` remains alive until the dispatcher returns.
         let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
         let last_err = if ok == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             unsafe { GetLastError() }
         } else {
             0

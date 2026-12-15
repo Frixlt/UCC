@@ -1720,6 +1720,7 @@ mod win32 {
         // SAFETY: Valid null-name manual-reset event creation.
         let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
         Win32Handle::new(raw).ok_or_else(|| {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             NamedPipeError::Io(format!("CreateEventW failed (Win32 error {err})"))
         })
@@ -1754,6 +1755,7 @@ mod win32 {
         // SAFETY: `handles[..count]` are valid kernel event handles.
         let wait_res =
             unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, bounded_timeout_ms) };
+        // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
         let wait_err = unsafe { GetLastError() };
         if wait_res == WAIT_OBJECT_0 {
             let mut transferred: u32 = 0;
@@ -1762,6 +1764,7 @@ mod win32 {
             if ok != 0 {
                 return OverlappedWait::Completed(transferred);
             }
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return match err {
                 ERROR_MORE_DATA => OverlappedWait::MoreData(transferred),
@@ -1799,6 +1802,7 @@ mod win32 {
         loop {
             // SAFETY: `handles` are valid kernel event handles.
             let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, poll_ms) };
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let wait_err = unsafe { GetLastError() };
             if wait_res == WAIT_OBJECT_0 {
                 let mut transferred: u32 = 0;
@@ -1807,6 +1811,7 @@ mod win32 {
                 if ok != 0 {
                     return OverlappedWait::Completed(transferred);
                 }
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                 let err = unsafe { GetLastError() };
                 return match err {
                     ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_OPERATION_ABORTED => {
@@ -2232,7 +2237,9 @@ mod win32 {
         }
         // SAFETY: `TOKEN_MANDATORY_LABEL` starts with `SID_AND_ATTRIBUTES`.
         let label = unsafe { &*(buf.as_ptr().cast::<SidAndAttributes>()) };
-        if label.sid.is_null() || unsafe { IsValidSid(label.sid) } == 0 {
+        // SAFETY: `label.sid` is checked non-null and points into the live `buf` filled by `GetTokenInformation`.
+        let sid_valid = !label.sid.is_null() && unsafe { IsValidSid(label.sid) } != 0;
+        if !sid_valid {
             return Err(NamedPipeError::Io(
                 "TokenIntegrityLevel returned an invalid SID".to_string(),
             ));
@@ -2429,6 +2436,7 @@ mod win32 {
     ) -> Result<VerifiedPipeClient, NamedPipeError> {
         // SAFETY: `handle` is an active connected named pipe handle.
         if unsafe { ImpersonateNamedPipeClient(handle) } == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return Err(NamedPipeError::Io(format!(
                 "ImpersonateNamedPipeClient failed (Win32 error {err})"
@@ -2439,6 +2447,7 @@ mod win32 {
         let mut raw_token: *mut c_void = ptr::null_mut();
         // SAFETY: Querying the current thread's impersonation token opened as self.
         if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut raw_token) } == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return Err(NamedPipeError::Io(format!(
                 "OpenThreadToken failed (Win32 error {err})"
@@ -2559,7 +2568,7 @@ mod win32 {
             };
             if ok != 0 {
                 if overlapped {
-                    // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
+                    // SAFETY: `handle` is an open overlapped pipe handle, `ov_raw` points to a live `Overlapped` struct, and the byte-count out-pointer is valid.
                     let got = unsafe { GetOverlappedResult(handle, ov_raw, &mut bytes_read, 0) };
                     if got == 0 {
                         // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
@@ -2714,7 +2723,7 @@ mod win32 {
             };
             if ok != 0 {
                 if overlapped {
-                    // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
+                    // SAFETY: `handle` is an open overlapped pipe handle, `ov_raw` points to a live `Overlapped` struct, and the byte-count out-pointer is valid.
                     let got = unsafe { GetOverlappedResult(handle, ov_raw, &mut written, 0) };
                     if got == 0 {
                         // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
@@ -3075,7 +3084,7 @@ mod win32 {
                 let mut ov = Overlapped::with_event(io_event.as_raw());
                 let ov_raw: *mut Overlapped = &mut ov;
                 let connected =
-                    // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
+                    // SAFETY: `handle` is a valid overlapped server named-pipe handle and `ov_raw` points to a live `Overlapped` struct drained before drop.
                     unsafe { ConnectNamedPipe(handle.as_raw(), ov_raw.cast::<c_void>()) };
                 if connected != 0 {
                     break;

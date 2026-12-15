@@ -116,7 +116,6 @@ pub(crate) mod windows_io {
     const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
     const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
     const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
 
     #[cfg(test)]
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,7 +185,7 @@ pub(crate) mod windows_io {
         }
 
         let sync_res = fs::OpenOptions::new()
-            .access_mode(GENERIC_READ | GENERIC_WRITE)
+            .access_mode(GENERIC_READ)
             .share_mode(FILE_SHARE_ALL)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(parent)
@@ -201,7 +200,22 @@ pub(crate) mod windows_io {
                         ),
                     ));
                 }
-                dir_file.sync_all()
+                match dir_file.sync_all() {
+                    Ok(()) => Ok(()),
+                    // Windows FlushFileBuffers on directory handles commonly returns
+                    // ERROR_INVALID_FUNCTION (1), ERROR_ACCESS_DENIED (5), or
+                    // ERROR_NOT_SUPPORTED (50); the staged file was already flushed with
+                    // FILE_FLAG_WRITE_THROUGH + sync_all() prior to atomic rename.
+                    Err(err) if matches!(err.raw_os_error(), Some(1 | 5 | 50)) => {
+                        tracing::debug!(
+                            path = %parent.display(),
+                            error = %err,
+                            "Directory FlushFileBuffers unsupported on Windows; file already flushed with WRITE_THROUGH"
+                        );
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
             });
 
         match sync_res {
