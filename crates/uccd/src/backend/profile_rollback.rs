@@ -521,14 +521,27 @@ impl LiveUccdBackend {
                 .facade
                 .state_store()
                 .try_commit_transition_result(None, |st| {
-                    if self.profile_commit_epoch.load(Ordering::SeqCst) == pending_epoch {
-                        st.applied.mode_reapply_pending = true;
-                        if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
-                            *st.transition_status =
-                                ucc_daemon_core::TransitionStatus::PartialDegraded;
-                        }
+                    if self.profile_commit_epoch.load(Ordering::SeqCst) != pending_epoch {
+                        return Err(());
                     }
-                    Ok::<_, ()>(())
+                    let mut changed = false;
+                    if !st.applied.mode_reapply_pending {
+                        st.applied.mode_reapply_pending = true;
+                        changed = true;
+                    }
+                    if !matches!(
+                        *st.transition_status,
+                        ucc_daemon_core::TransitionStatus::Unknown
+                            | ucc_daemon_core::TransitionStatus::PartialDegraded
+                    ) {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                        changed = true;
+                    }
+                    if changed {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
                 });
         }
         let _ = self.pending_facade_partial_degraded_epoch.compare_exchange(
@@ -964,35 +977,41 @@ impl LiveUccdBackend {
                     .flatten()
             })
             .collect();
-        let cpu_rb: Vec<(std::path::PathBuf, String)> = raw_cpu_rb
-            .into_iter()
-            .filter(|(p, _)| {
-                let fname = p.file_name().and_then(|n| n.to_str());
-                if latest_manages_freq
-                    && matches!(fname, Some("scaling_min_freq" | "scaling_max_freq"))
-                {
-                    return false;
-                }
-                if let Some(cpufreq_dir) = p.parent() {
-                    if cpufreq_dir.file_name().and_then(|n| n.to_str()) == Some("cpufreq") {
-                        if let Some(cpu_dir) = cpufreq_dir.parent() {
-                            if !onlining_dirs.contains(cpu_dir)
-                                && self
-                                    .sysfs
-                                    .read(&cpu_dir.join("online"))
-                                    .ok()
-                                    .is_some_and(|v| v.trim() == "0")
-                            {
-                                return false;
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) {
+            if !raw_cpu_rb.is_empty() {
+                repair_ok = false;
+            }
+        } else {
+            let cpu_rb: Vec<(std::path::PathBuf, String)> = raw_cpu_rb
+                .into_iter()
+                .filter(|(p, _)| {
+                    let fname = p.file_name().and_then(|n| n.to_str());
+                    if latest_manages_freq
+                        && matches!(fname, Some("scaling_min_freq" | "scaling_max_freq"))
+                    {
+                        return false;
+                    }
+                    if let Some(cpufreq_dir) = p.parent() {
+                        if cpufreq_dir.file_name().and_then(|n| n.to_str()) == Some("cpufreq") {
+                            if let Some(cpu_dir) = cpufreq_dir.parent() {
+                                if !onlining_dirs.contains(cpu_dir)
+                                    && self
+                                        .sysfs
+                                        .read(&cpu_dir.join("online"))
+                                        .ok()
+                                        .is_some_and(|v| v.trim() == "0")
+                                {
+                                    return false;
+                                }
                             }
                         }
                     }
-                }
-                true
-            })
-            .collect();
-        if !self.rollback_cpu_writes(cpu_rb) {
-            repair_ok = false;
+                    true
+                })
+                .collect();
+            if !self.rollback_cpu_writes(cpu_rb) {
+                repair_ok = false;
+            }
         }
         if aborted() {
             return self.abort_reconcile();

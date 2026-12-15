@@ -186,6 +186,11 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn capture_initial_cpu_defaults(&self) {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            return;
+        }
         if self.lock_mutex(&self.initial_cpu_defaults).is_some() {
             return;
         }
@@ -421,6 +426,8 @@ impl LiveUccdBackend {
             if let Err(e) = write_res {
                 let is_ebusy = is_ebusy_error(&e);
                 let gov_is_performance = is_epp
+                    && !self.rollback_aborted()
+                    && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
                     && path
                         .parent()
                         .and_then(|cpufreq| self.sysfs.read(&cpufreq.join("scaling_governor")).ok())
@@ -434,6 +441,11 @@ impl LiveUccdBackend {
                     warn!("Failed rolling back CPU sysfs node {}: {e}", path.display());
                     *ok = false;
                 }
+            } else if self.rollback_aborted()
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+            {
+                *ok = false;
+                return false;
             } else if let Ok(actual) = self.sysfs.read(&path) {
                 if actual.trim() != prev.trim() {
                     warn!(

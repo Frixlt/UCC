@@ -664,7 +664,9 @@ impl LiveUccdBackend {
             return NvmlApplyOutcome::Failed;
         }
 
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml) {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return NvmlApplyOutcome::Failed;
         }
         if let Some(nvml) = self.nvml_wrapper() {
@@ -765,6 +767,9 @@ impl LiveUccdBackend {
                                         && !self.cooler_suspending.load(Ordering::SeqCst)
                                         && !self.is_domain_poisoned(
                                             ucc_daemon_core::HardwareDomain::Nvml,
+                                        )
+                                        && !self.is_domain_poisoned(
+                                            ucc_daemon_core::HardwareDomain::SysfsDevice,
                                         )
                                     {
                                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);

@@ -263,6 +263,7 @@ impl LiveUccdBackend {
         if !allow_during_shutdown_rollback
             && !self.shutdown_wait_expired.load(Ordering::SeqCst)
             && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
         {
             if let Some(prev) = prev_raw {
                 self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -929,6 +930,7 @@ impl LiveUccdBackend {
         let writable = !ucc_config::is_read_only_preview()
             && !self.is_vendor_unsupported()
             && !self.is_ec_poisoned()
+            && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
             && !self.write_aborted_by_shutdown()
             && !self.cooler_suspending.load(Ordering::SeqCst)
             && !self.is_tx_journal_blocked()
@@ -951,6 +953,9 @@ impl LiveUccdBackend {
                     // Keep GetMuxStateJSON read-only with respect to `pending_mux_boot_mode` so an
                     // unverified OEM byte never poisons `prev_pending` in `set_mux_boot_mode_impl`.
                     tracked.or_else(|| {
+                        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+                            return None;
+                        }
                         ucc_hardware::read_uniwill_oem_mux_mode(&self.sys_root).and_then(
                             |oem_mode| {
                                 (!ucc_hardware::oem_mux_mode_matches_boot_mode(

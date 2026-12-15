@@ -396,6 +396,7 @@ struct FacadeAtomics {
     next_correlation_id: AtomicU64,
     session_epoch: AtomicU64,
     journal_recovery_blocked: Arc<AtomicBool>,
+    pending_journal_durability_publish: AtomicBool,
     degraded_run_epoch: AtomicU64,
     reconciled_epoch: AtomicU64,
     pending_degraded_starts: std::sync::atomic::AtomicUsize,
@@ -546,6 +547,7 @@ impl UccdFacade {
                 next_correlation_id: AtomicU64::new(1),
                 session_epoch: AtomicU64::new(1),
                 journal_recovery_blocked,
+                pending_journal_durability_publish: AtomicBool::new(false),
                 degraded_run_epoch: AtomicU64::new(0),
                 reconciled_epoch: AtomicU64::new(0),
                 pending_degraded_starts: std::sync::atomic::AtomicUsize::new(0),
@@ -609,12 +611,38 @@ impl UccdFacade {
             .store(true, Ordering::Release);
     }
 
+    /// Lock-free deferred durability-unknown latch (`W11-01`).
+    /// Latches `journal_recovery_blocked` immediately and marks a pending `StateStore`
+    /// publication to be flushed by [`Self::flush_deferred_journal_durability_unknown`]
+    /// once outer locks (`hw_reconcile_lock` / `config_manager`) are dropped.
+    pub fn defer_journal_durability_unknown(&self) {
+        self.latch_journal_recovery_blocked();
+        self.atomics
+            .pending_journal_durability_publish
+            .store(true, Ordering::Release);
+    }
+
+    /// Publishes any deferred durability-unknown latch to `StateStore` (`W11-01`).
+    /// Must only be called when `hw_reconcile_lock` and `config_manager` are NOT held.
+    pub fn flush_deferred_journal_durability_unknown(&self) {
+        if self
+            .atomics
+            .pending_journal_durability_publish
+            .swap(false, Ordering::AcqRel)
+        {
+            self.mark_journal_durability_unknown();
+        }
+    }
+
     /// Latches `journal_recovery_blocked` and marks `StateStore` durability unknown when a
     /// live durable journal commit fails (`W2-R2 P2-4`).
     pub fn mark_journal_durability_unknown(&self) {
         self.atomics
             .journal_recovery_blocked
             .store(true, Ordering::Release);
+        self.atomics
+            .pending_journal_durability_publish
+            .store(false, Ordering::Release);
         let (rev, _) = self.state_store.commit_transition(|st| {
             st.applied.durability_unknown = true;
             st.applied.mode_reapply_pending = true;
@@ -1266,6 +1294,23 @@ impl UccdFacade {
             base_profile_id,
             mode_reapply_pending,
             None,
+            true,
+        )
+    }
+
+    /// Epoch-guarded variant of `commit_reconciled_legacy_temp_profile_with_pending` (`W11-08`).
+    pub fn commit_reconciled_legacy_temp_profile_with_pending_at_epoch(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+    ) -> bool {
+        self.commit_reconciled_temp_profile_inner(
+            target_id,
+            base_profile_id,
+            mode_reapply_pending,
+            commit_epoch_guard,
             true,
         )
     }

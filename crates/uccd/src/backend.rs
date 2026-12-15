@@ -3681,6 +3681,7 @@ impl LiveUccdBackend {
         }
         let mut cur_target = target_id.to_string();
         for _attempt in 0..2 {
+            let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
             // Check live effective TempProfile lease to avoid TOCTOU clobbering a concurrent
             // SetTempProfile/AcquireLease AND to avoid calling `set_temp_profile("")` when a
             // surviving lease happens to match `base_id` (which would recurse into
@@ -3723,6 +3724,7 @@ impl LiveUccdBackend {
                 let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned();
+                drop(_reconcile_guard);
                 let committed = self
                     .facade
                     .commit_reconciled_temp_profile_with_pending_at_epoch(
@@ -3731,7 +3733,6 @@ impl LiveUccdBackend {
                         reapply_pending,
                         Some((&self.profile_commit_epoch, commit_epoch)),
                     );
-                drop(_reconcile_guard);
                 if committed {
                     return true;
                 }
@@ -3748,16 +3749,35 @@ impl LiveUccdBackend {
                 continue;
             }
             self.set_mode_reapply_pending(true);
-            let _ = self
-                .facade
-                .state_store()
-                .try_commit_transition_result(None, |st| {
-                    st.applied.mode_reapply_pending = true;
-                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
-                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
-                    }
-                    Ok::<_, ()>(())
-                });
+            if self.profile_commit_epoch.load(Ordering::SeqCst) == start_epoch {
+                let _ = self
+                    .facade
+                    .state_store()
+                    .try_commit_transition_result(None, |st| {
+                        if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
+                            return Err(());
+                        }
+                        let mut changed = false;
+                        if !st.applied.mode_reapply_pending {
+                            st.applied.mode_reapply_pending = true;
+                            changed = true;
+                        }
+                        if !matches!(
+                            *st.transition_status,
+                            ucc_daemon_core::TransitionStatus::Unknown
+                                | ucc_daemon_core::TransitionStatus::PartialDegraded
+                        ) {
+                            *st.transition_status =
+                                ucc_daemon_core::TransitionStatus::PartialDegraded;
+                            changed = true;
+                        }
+                        if changed {
+                            Ok(())
+                        } else {
+                            Err(())
+                        }
+                    });
+            }
             return false;
         }
         false
@@ -4513,6 +4533,9 @@ impl LiveUccdBackend {
             return;
         };
         if let Some(path) = self.discover_fn_lock_path() {
+            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+                return;
+            }
             if let Err(err) = self.sysfs.write(&path, if fn_lock { "1" } else { "0" }) {
                 tracing::warn!(
                     "Failed restoring fn_lock via sysfs ({}): {err}",

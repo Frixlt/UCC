@@ -219,7 +219,8 @@ impl LiveUccdBackend {
             self.shutdown_wait_expired.load(Ordering::SeqCst)
         } else {
             self.write_aborted_by_shutdown()
-        } || self.cooler_suspending.load(Ordering::SeqCst);
+        } || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
         if aborted {
             return false;
         }
@@ -267,7 +268,8 @@ impl LiveUccdBackend {
             self.shutdown_wait_expired.load(Ordering::SeqCst)
         } else {
             self.write_aborted_by_shutdown()
-        } || self.cooler_suspending.load(Ordering::SeqCst);
+        } || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
         if aborted {
             return false;
         }
@@ -1530,6 +1532,7 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
             || !self.allows_runtime_mutation()
             || self.is_tx_journal_blocked()
         {
@@ -1547,6 +1550,7 @@ impl LiveUccdBackend {
             'reconcile: {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
                     || !self.allows_runtime_mutation()
                     || self.is_tx_journal_blocked()
                 {
@@ -1809,6 +1813,7 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
             || !self.allows_runtime_mutation()
             || self.is_tx_journal_blocked()
         {
@@ -1827,6 +1832,7 @@ impl LiveUccdBackend {
             'reconcile: {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
                     || !self.allows_runtime_mutation()
                     || self.is_tx_journal_blocked()
                 {
@@ -2430,13 +2436,18 @@ impl LiveUccdBackend {
         let mut degraded_rollback: Option<&'static str> = None;
         let mut force_degraded = false;
         let mut clean_rollback: Option<&'static str> = None;
+        let mut needs_durability_unknown = false;
         let (result, my_start_seq, my_end_seq) = {
             let _start_in_flight = ChargingFieldInFlightGuard::enter(start_seq_ctl);
             let _end_in_flight = ChargingFieldInFlightGuard::enter(end_seq_ctl);
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
-                || (sysfs_paths.is_none() && self.is_ec_poisoned())
+                || if sysfs_paths.is_none() {
+                    self.is_ec_poisoned()
+                } else {
+                    self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                }
                 || !self.allows_runtime_mutation()
                 || self.is_tx_journal_blocked()
             {
@@ -2669,8 +2680,8 @@ impl LiveUccdBackend {
                             ))
                         } else {
                             let mut superseded_during_commit = false;
-                            let persisted = self
-                                .update_settings_with_commit(
+                            let (persisted_opt, durability_unknown) = self
+                                .update_settings_with_commit_deferred(
                                     |s| {
                                         if start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq
                                             || end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq
@@ -2690,8 +2701,9 @@ impl LiveUccdBackend {
                                         committed.start_seq = committed.start_seq.max(my_start_seq);
                                         committed.end_seq = committed.end_seq.max(my_end_seq);
                                     },
-                                )
-                                .is_some();
+                                );
+                            needs_durability_unknown |= durability_unknown;
+                            let persisted = persisted_opt.is_some();
                             if superseded_during_commit {
                                 let start_sup =
                                     start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
@@ -3151,8 +3163,8 @@ impl LiveUccdBackend {
                                 ))
                             } else {
                                 let mut superseded_during_commit = false;
-                                let persisted = self
-                                    .update_settings_with_commit(
+                                let (persisted_opt, durability_unknown) = self
+                                    .update_settings_with_commit_deferred(
                                         |s| {
                                             if start_seq_ctl.seq.load(Ordering::SeqCst)
                                                 != my_start_seq
@@ -3175,8 +3187,9 @@ impl LiveUccdBackend {
                                                 committed.start_seq.max(my_start_seq);
                                             committed.end_seq = committed.end_seq.max(my_end_seq);
                                         },
-                                    )
-                                    .is_some();
+                                    );
+                                needs_durability_unknown |= durability_unknown;
+                                let persisted = persisted_opt.is_some();
                                 if superseded_during_commit {
                                     let start_sup =
                                         start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
@@ -3310,6 +3323,9 @@ impl LiveUccdBackend {
             }
         }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
 
+        if needs_durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
         let start_seq = start_seq_ctl.seq.load(Ordering::SeqCst);
         let end_seq = end_seq_ctl.seq.load(Ordering::SeqCst);
         let is_latest_pair = start_seq == my_start_seq && end_seq == my_end_seq;

@@ -3067,6 +3067,85 @@ fn w9_w10_domain_poison_and_deferred_durability_regressions() {
         "poisoned HidLighting must skip ctrl.init()/hydrate in get_keyboard_backlight_states_json"
     );
 
+    // W11-11: Verify `get_keyboard_backlight_states_json()` specifically blocks `hydrate_from_hardware()`
+    // when `ctrl.is_available() == true`, `current_states().is_empty()`, and colors are seeded on transport.
+    let make_seeded_hid_backend = |tmp_dir: &std::path::Path| {
+        let transport = Arc::new(MockLightingTransport::default());
+        transport.set_keyboard_caps(Some(ucc_lighting::KeyboardCapabilities {
+            zones: 1,
+            max_brightness: 255,
+            max_red: 255,
+            max_green: 255,
+            max_blue: 255,
+            led_ids: vec![0],
+        }));
+        transport.set_keyboard_colors(vec![ucc_lighting::RgbColor {
+            r: 10,
+            g: 20,
+            b: 30,
+        }]);
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestW11HidHydrate".into(),
+            platform: Arc::new(MockPlatformBackend::uniwill_default()),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::clone(&transport) as Arc<dyn ucc_lighting::LightingTransport>,
+            config_manager: ConfigManager::with_custom_path(tmp_dir.join("settings.json")),
+            sys_root: tmp_dir.to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp_dir.to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        })
+    };
+    let tmp_hid_healthy = tempfile::tempdir().unwrap();
+    let backend_hydrate_ok = make_seeded_hid_backend(tmp_hid_healthy.path());
+    assert!(
+        backend_hydrate_ok.get_keyboard_backlight_control_supported(),
+        "healthy control must initialize and report available"
+    );
+    let hydrated_json = backend_hydrate_ok.get_keyboard_backlight_states_json();
+    let hydrated_val: serde_json::Value =
+        serde_json::from_str(&hydrated_json).expect("valid keyboard backlight states json");
+    let first_zone = hydrated_val
+        .as_array()
+        .and_then(|arr| arr.first())
+        .expect("healthy unhydrated control must hydrate at least one zone");
+    assert_eq!(
+        (
+            first_zone.get("red").and_then(|v| v.as_u64()),
+            first_zone.get("green").and_then(|v| v.as_u64()),
+            first_zone.get("blue").and_then(|v| v.as_u64()),
+        ),
+        (Some(10), Some(20), Some(30)),
+        "healthy unhydrated control must hydrate seeded RGB values, got: {hydrated_json}"
+    );
+    let tmp_hid_poisoned = tempfile::tempdir().unwrap();
+    let backend_hydrate_poisoned = make_seeded_hid_backend(tmp_hid_poisoned.path());
+    assert!(
+        backend_hydrate_poisoned.get_keyboard_backlight_control_supported(),
+        "initialize ctrl while healthy so ctrl.is_available() == true with empty current_states"
+    );
+    backend_hydrate_poisoned
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::HidLighting);
+    assert_eq!(
+        backend_hydrate_poisoned.get_keyboard_backlight_states_json(),
+        "[]",
+        "poisoned HidLighting must block hydrate_from_hardware() even when ctrl.is_available() == true"
+    );
+
+    // W11-12: Poisoned SysfsDevice must mark get_mux_state_json writable == false.
+    let mux_json: serde_json::Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux json");
+    assert_eq!(
+        mux_json.get("writable").and_then(|v| v.as_bool()),
+        Some(false),
+        "poisoned SysfsDevice must report MUX writable=false, got: {mux_json}"
+    );
+
     // 4. Deferred DurabilityUncertain Lock-DAG coverage for W9/W10 setters (fn_lock, webcam, enable_water_cooler, mode_button).
     for case in ["fn_lock", "webcam", "enable_water_cooler", "mode_button"] {
         let tmp_d = tempfile::tempdir().unwrap();
