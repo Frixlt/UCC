@@ -50,7 +50,12 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
                 saved_name = string(&r["name"]).into();
                 saved_id = id.clone().into();
             }
-            choice(string(&r["name"]), format!("led-load:{id}"), active)
+            choice_removable(
+                string(&r["name"]),
+                format!("led-load:{id}"),
+                active,
+                format!("led-delete:{id}"),
+            )
         })
         .collect();
     for i in 0..PRESETS.len() {
@@ -72,7 +77,12 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
             saved_name = title.clone().into();
             saved_id = id.clone().into();
         }
-        saved.push(choice(title, format!("led-preset:{i}"), active));
+        saved.push(choice_removable(
+            title,
+            format!("led-preset:{i}"),
+            active,
+            format!("led-delete:{id}"),
+        ));
     }
     ui.set_fx(LightPanel {
         presets: list(

@@ -45,6 +45,24 @@ fn choice(title: impl Into<SharedString>, id: impl Into<SharedString>, active: b
         disabled: false,
         danger: false,
         tip: Default::default(),
+        remove_cmd: Default::default(),
+    }
+}
+
+pub(crate) fn choice_removable(
+    title: impl Into<SharedString>,
+    id: impl Into<SharedString>,
+    active: bool,
+    remove_cmd: impl Into<SharedString>,
+) -> Choice {
+    Choice {
+        title: title.into(),
+        id: id.into(),
+        active,
+        disabled: false,
+        danger: false,
+        tip: Default::default(),
+        remove_cmd: remove_cmd.into(),
     }
 }
 
@@ -61,6 +79,7 @@ fn choice_tip(
         disabled: false,
         danger: false,
         tip: tip.into(),
+        remove_cmd: Default::default(),
     }
 }
 
