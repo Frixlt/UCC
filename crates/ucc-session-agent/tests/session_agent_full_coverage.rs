@@ -93,6 +93,7 @@ impl Drop for DbusDaemonGuard {
 struct MockNotifState {
     inhibited: bool,
     stall_inhibited: bool,
+    inhibited_calls: usize,
     next_id: u32,
     notified_summaries: Vec<String>,
     closed_ids: Vec<u32>,
@@ -107,7 +108,8 @@ impl MockNotifications {
     #[zbus(property)]
     async fn inhibited(&self) -> bool {
         let (inhibited, stall) = {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            st.inhibited_calls += 1;
             (st.inhibited, st.stall_inhibited)
         };
         if stall {
@@ -585,20 +587,28 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
         .await
         .unwrap();
     notif_state.lock().unwrap().inhibited = true;
+    let prev_inhibited_calls = notif_state.lock().unwrap().inhibited_calls;
     tokio::time::sleep(Duration::from_millis(150)).await;
     append_external_notify_event(&feed_path, 4);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while notif_state.lock().unwrap().inhibited_calls <= prev_inhibited_calls
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        notif_state.lock().unwrap().inhibited_calls > prev_inhibited_calls,
+        "expected DND-inhibited lightbar notification check for event 4"
+    );
     assert_eq!(uccd_state.lock().unwrap().lightbar_notify_calls.len(), 3);
 
-    // 5. Cached path: disabled for mode skips immediately
+    // 5. Cached path: disabled for mode skips immediately (verified again after FIFO event 6 below)
     MockUccd::lightbar_settings_changed(uccd_iface.signal_emitter(), disabled_lb)
         .await
         .unwrap();
     notif_state.lock().unwrap().inhibited = false;
     tokio::time::sleep(Duration::from_millis(150)).await;
     append_external_notify_event(&feed_path, 5);
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(uccd_state.lock().unwrap().lightbar_notify_calls.len(), 3);
 
     // 6. Uncached path: clear cached_ctx via empty PowerPolicyChanged + LightbarSettingsChanged
     MockUccd::power_policy_changed(uccd_iface.signal_emitter(), "{}".to_string())
@@ -623,6 +633,7 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
         uccd_state.lock().unwrap().lightbar_anim_calls,
         vec![false, false]
     );
+    assert_eq!(uccd_state.lock().unwrap().lightbar_notify_calls.len(), 4);
 
     // 6b. Uncached path with Failed RPC
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -764,6 +775,10 @@ async fn session_agent_dirty_state_polling_health_errors_and_notification_closed
     assert!(uccd_state.lock().unwrap().profile_calls > calls_before);
 
     // Emit ProfileChanged and PowerDeviceStatusChanged with valid JSON, then empty JSON.
+    let (prev_prof, prev_dev) = {
+        let st = uccd_state.lock().unwrap();
+        (st.profile_calls, st.dev_calls)
+    };
     MockUccd::profile_changed(
         uccd_iface.signal_emitter(),
         "gaming".into(),
@@ -775,9 +790,28 @@ async fn session_agent_dirty_state_polling_health_errors_and_notification_closed
     MockUccd::power_device_status_changed(uccd_iface.signal_emitter(), "{}".into())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while {
+        let st = uccd_state.lock().unwrap();
+        st.profile_calls <= prev_prof || st.dev_calls <= prev_dev
+    } && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let st = uccd_state.lock().unwrap();
+        assert!(st.profile_calls > prev_prof, "expected ProfileChanged RPC");
+        assert!(
+            st.dev_calls > prev_dev,
+            "expected PowerDeviceStatusChanged RPC"
+        );
+    }
 
     uccd_state.lock().unwrap().state_mode = StateRpcMode::Empty;
+    let (prev_prof, prev_dev) = {
+        let st = uccd_state.lock().unwrap();
+        (st.profile_calls, st.dev_calls)
+    };
     MockUccd::profile_changed(
         uccd_iface.signal_emitter(),
         "gaming".into(),
@@ -789,7 +823,25 @@ async fn session_agent_dirty_state_polling_health_errors_and_notification_closed
     MockUccd::power_device_status_changed(uccd_iface.signal_emitter(), "{}".into())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while {
+        let st = uccd_state.lock().unwrap();
+        st.profile_calls <= prev_prof || st.dev_calls <= prev_dev
+    } && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let st = uccd_state.lock().unwrap();
+        assert!(
+            st.profile_calls > prev_prof,
+            "expected ProfileChanged RPC (empty)"
+        );
+        assert!(
+            st.dev_calls > prev_dev,
+            "expected PowerDeviceStatusChanged RPC (empty)"
+        );
+    }
 
     // Exit cleanly via SIGHUP
     let pid = nix::unistd::Pid::from_raw(agent.id().unwrap() as i32);
@@ -958,6 +1010,7 @@ async fn session_agent_upower_and_login1_lid_property_streams() {
 #[tokio::test]
 async fn session_agent_handles_unreachable_session_bus_gracefully() {
     let tmp = TempDirGuard::new("ucc_sa_nobus");
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let mut agent = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-session-agent"))
         .env("XDG_RUNTIME_DIR", tmp.path())
         .env(
@@ -974,7 +1027,15 @@ async fn session_agent_handles_unreachable_session_bus_gracefully() {
         .spawn()
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let lock_path = tmp.path().join("ucc-session-agent.lock");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !lock_path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        lock_path.exists(),
+        "expected lockfile after shutdown watch setup"
+    );
     let pid = nix::unistd::Pid::from_raw(agent.id().unwrap() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
     let status = tokio::time::timeout(Duration::from_secs(3), agent.wait())

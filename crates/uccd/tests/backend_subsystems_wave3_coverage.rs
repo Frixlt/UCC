@@ -728,7 +728,7 @@ fn lighting_power_keyboard_apply_failure_rolls_back_and_notifies_lightbar() {
     backend.mark_suspending_immediate();
     let mut prof = default_office_profile();
     prof.keyboard.keyboard_profile_data = initial.to_string();
-    let _ = backend.apply_profile(&serde_json::to_string(&prof).unwrap());
+    assert!(!backend.apply_profile(&serde_json::to_string(&prof).unwrap()));
 }
 
 #[test]
