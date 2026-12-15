@@ -235,22 +235,6 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W> fo
             (geometry_token, window_attrs_token)
         };
 
-        // Create a new graphics context to draw to.
-        let gc = display
-            .connection()
-            .generate_id()
-            .swbuf_err("Failed to generate GC ID")?;
-        display
-            .connection()
-            .create_gc(
-                gc,
-                window,
-                &xproto::CreateGCAux::new().graphics_exposures(0),
-            )
-            .swbuf_err("Failed to send GC creation request")?
-            .check()
-            .swbuf_err("Failed to create GC")?;
-
         // Finish getting the depth of the window.
         let (geometry_reply, visual_id) = {
             let (geometry_token, window_attrs_token) = tokens;
@@ -279,6 +263,22 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W> fo
             )
             .into());
         }
+
+        // Create a new graphics context to draw to.
+        let gc = display
+            .connection()
+            .generate_id()
+            .swbuf_err("Failed to generate GC ID")?;
+        display
+            .connection()
+            .create_gc(
+                gc,
+                window,
+                &xproto::CreateGCAux::new().graphics_exposures(0),
+            )
+            .swbuf_err("Failed to send GC creation request")?
+            .check()
+            .swbuf_err("Failed to create GC")?;
 
         // See if SHM is available.
         let buffer = if display.is_shm_available {
@@ -460,10 +460,10 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle + ?Sized> BufferInterface
                 // SAFETY: We know that we called finish_wait() before this.
                 // Put the image into the window.
                 if let Some((_, segment_id)) = shm.seg {
-                    damage
+                    let validated = damage
                         .iter()
-                        .try_for_each(|rect| {
-                            let (src_x, src_y, dst_x, dst_y, width, height) = (|| {
+                        .map(|rect| {
+                            (|| {
                                 Some((
                                     u16::try_from(rect.x).ok()?,
                                     u16::try_from(rect.y).ok()?,
@@ -472,9 +472,13 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle + ?Sized> BufferInterface
                                     u16::try_from(rect.width.get()).ok()?,
                                     u16::try_from(rect.height.get()).ok()?,
                                 ))
-                            })(
-                            )
-                            .ok_or(SoftBufferError::DamageOutOfRange { rect: *rect })?;
+                            })()
+                            .ok_or(SoftBufferError::DamageOutOfRange { rect: *rect })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    validated
+                        .into_iter()
+                        .try_for_each(|(src_x, src_y, dst_x, dst_y, width, height)| {
                             imp.display
                                 .connection()
                                 .shm_put_image(

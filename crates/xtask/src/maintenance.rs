@@ -100,20 +100,23 @@ fn copy_p(src: &Path, dst: &Path) -> Res<()> {
     if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(err)?; }
     fs::copy(src, dst).map(|_| ()).map_err(err)
 }
+#[rustfmt::skip]
 fn safe_join(root: &Path, raw: &str) -> Res<PathBuf> {
     let rel = Path::new(raw);
-    let ok = !raw.is_empty()
-        && !rel.is_absolute()
-        && rel
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-    let out = root.join(rel);
-    let sym = fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink());
-    if ok && !sym {
-        Ok(out)
-    } else {
-        Err(format!("unsafe path: {raw}"))
+    let (mut cur, mut has_normal) = (root.to_path_buf(), false);
+    if raw.is_empty() || rel.is_absolute() { return Err(format!("unsafe path: {raw}")); }
+    for c in rel.components() {
+        match c {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                has_normal = true;
+                cur.push(seg);
+                if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) { return Err(format!("unsafe path: {raw}")); }
+            }
+            _ => return Err(format!("unsafe path: {raw}")),
+        }
     }
+    if has_normal { Ok(cur) } else { Err(format!("unsafe path: {raw}")) }
 }
 pub fn run_import_offline_cli(args: &[String]) -> Res<Value> {
     let fl = "--data-dir --data --output-dir --output --capabilities --settings --tcc-dir --tcc-archive --brightness";

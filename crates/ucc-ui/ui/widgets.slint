@@ -242,7 +242,7 @@ export component ToggleSwitch inherits Rectangle {
 export component RangeSlider inherits Rectangle {
     in property <int> low: 0;
     in property <int> high: 100;
-    in-out property <int> value: 50;
+    in property <int> value: 50;
     in property <string> suffix: "%";
     in property <bool> disabled: false;
     in property <length> bar-width: 126px;
@@ -262,20 +262,17 @@ export component RangeSlider inherits Rectangle {
     accessible-enabled: !root.disabled;
     accessible-action-increment => {
         if !root.disabled && root.value < root.high {
-            root.value = min(root.high, root.value + 1);
-            root.changed(root.value);
+            root.changed(min(root.high, root.value + 1));
         }
     }
     accessible-action-decrement => {
         if !root.disabled && root.value > root.low {
-            root.value = max(root.low, root.value - 1);
-            root.changed(root.value);
+            root.changed(max(root.low, root.value - 1));
         }
     }
     accessible-action-set-value(val) => {
         if !root.disabled && val.is-float() {
-            root.value = clamp(round(val.to-float()), root.low, root.high);
-            root.changed(root.value);
+            root.changed(clamp(round(val.to-float()), root.low, root.high));
         }
     }
 
@@ -320,7 +317,6 @@ export component RangeSlider inherits Rectangle {
                     let frac = clamp(self.mouse-x / max(1px, self.width), 0, 1);
                     let next = clamp(root.low + round(frac * (root.high - root.low)), root.low, root.high);
                     if next != root.value {
-                        root.value = next;
                         root.changed(next);
                     }
                 }
@@ -722,12 +718,17 @@ export component Card inherits Rectangle {
 }
 
 export component InputBox inherits Rectangle {
-    in-out property <string> value;
+    in property <string> value;
     in property <string> placeholder: "";
     in property <bool> search-icon: false;
     in property <bool> disabled: false;
     callback edited(string);
     callback submitted();
+    changed value => {
+        if edit.text != root.value {
+            edit.text = root.value;
+        }
+    }
 
     height: 38px;
     vertical-stretch: 0;
@@ -752,7 +753,7 @@ export component InputBox inherits Rectangle {
             horizontal-stretch: 1;
             clip: true;
             background: transparent;
-            if root.value == "" && root.placeholder != "": Text {
+            if edit.text == "" && root.placeholder != "": Text {
                 x: 0px;
                 width: parent.width;
                 height: parent.height;
@@ -766,7 +767,7 @@ export component InputBox inherits Rectangle {
                 x: 0px;
                 width: parent.width;
                 height: parent.height;
-                text <=> root.value;
+                text: root.value;
                 enabled: !root.disabled;
                 font-size: 13px;
                 color: root.disabled ? Style.p.mut-fg : Style.p.ink;

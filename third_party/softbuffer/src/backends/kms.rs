@@ -94,6 +94,12 @@ pub(crate) struct BufferImpl<'a, D: ?Sized, W: ?Sized> {
     /// The mapping of the dump buffer.
     mapping: DumbMapping<'a>,
 
+    /// Optional tightly-packed staging buffer when `pitch > width * 4`.
+    staging: Option<Vec<u32>>,
+
+    /// Row stride in bytes of the dumb buffer.
+    pitch: u32,
+
     /// The framebuffer object of the current front buffer.
     front_fb: framebuffer::Handle,
 
@@ -230,12 +236,20 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W> fo
 
         // Create a new buffer set.
         let front_buffer = SharedBuffer::new(&self.display, width, height)?;
-        let back_buffer = SharedBuffer::new(&self.display, width, height)?;
+        let back_buffer = match SharedBuffer::new(&self.display, width, height) {
+            Ok(b) => b,
+            Err(e) => {
+                front_buffer.destroy(&self.display);
+                return Err(e);
+            }
+        };
 
-        self.buffer = Some(Buffers {
+        if let Some(old) = self.buffer.replace(Buffers {
             first_is_front: true,
             buffers: [front_buffer, back_buffer],
-        });
+        }) {
+            old.destroy(&self.display);
+        }
 
         Ok(())
     }
@@ -263,6 +277,7 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W> fo
         };
 
         let front_fb = front_buffer.fb;
+        let pitch = front_buffer.db.pitch();
         let front_age = &mut front_buffer.age;
         let back_age = &mut back_buffer.age;
 
@@ -271,8 +286,28 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W> fo
             .map_dumb_buffer(&mut front_buffer.db)
             .swbuf_err("failed to map dumb buffer")?;
 
+        let row_bytes = (size.0.get() as usize) * 4;
+        let staging = if (pitch as usize) != row_bytes {
+            let w = size.0.get() as usize;
+            let h = size.1.get() as usize;
+            let mut buf = vec![0u32; w * h];
+            if *front_age != 0 {
+                let raw = mapping.as_ref();
+                let stride = pitch as usize;
+                for y in 0..h {
+                    let src = &raw[y * stride..y * stride + row_bytes];
+                    buf[y * w..(y + 1) * w].copy_from_slice(bytemuck::cast_slice(src));
+                }
+            }
+            Some(buf)
+        } else {
+            None
+        };
+
         Ok(BufferImpl {
             mapping,
+            staging,
+            pitch,
             size,
             first_is_front: &mut set.first_is_front,
             front_fb,
@@ -297,6 +332,9 @@ impl<D: ?Sized, W: ?Sized> Drop for KmsImpl<D, W> {
                 self.crtc.mode(),
             )
             .ok();
+        if let Some(old) = self.buffer.take() {
+            old.destroy(&self.display);
+        }
     }
 }
 
@@ -311,12 +349,22 @@ impl<D: ?Sized, W: ?Sized> BufferInterface for BufferImpl<'_, D, W> {
 
     #[inline]
     fn pixels(&self) -> &[u32] {
-        bytemuck::cast_slice(self.mapping.as_ref())
+        if let Some(staging) = &self.staging {
+            staging.as_slice()
+        } else {
+            let bytes = (self.size.0.get() as usize) * (self.size.1.get() as usize) * 4;
+            bytemuck::cast_slice(&self.mapping.as_ref()[..bytes])
+        }
     }
 
     #[inline]
     fn pixels_mut(&mut self) -> &mut [u32] {
-        bytemuck::cast_slice_mut(self.mapping.as_mut())
+        if let Some(staging) = &mut self.staging {
+            staging.as_mut_slice()
+        } else {
+            let bytes = (self.size.0.get() as usize) * (self.size.1.get() as usize) * 4;
+            bytemuck::cast_slice_mut(&mut self.mapping.as_mut()[..bytes])
+        }
     }
 
     #[inline]
@@ -325,7 +373,18 @@ impl<D: ?Sized, W: ?Sized> BufferInterface for BufferImpl<'_, D, W> {
     }
 
     #[inline]
-    fn present_with_damage(self, damage: &[crate::Rect]) -> Result<(), SoftBufferError> {
+    fn present_with_damage(mut self, damage: &[crate::Rect]) -> Result<(), SoftBufferError> {
+        if let Some(staging) = &self.staging {
+            let w = self.size.0.get() as usize;
+            let h = self.size.1.get() as usize;
+            let row_bytes = w * 4;
+            let stride = self.pitch as usize;
+            let raw = self.mapping.as_mut();
+            for y in 0..h {
+                let src = bytemuck::cast_slice(&staging[y * w..(y + 1) * w]);
+                raw[y * stride..y * stride + row_bytes].copy_from_slice(src);
+            }
+        }
         let rectangles = damage
             .iter()
             .map(|&rect| {
@@ -399,14 +458,37 @@ impl SharedBuffer {
         width: NonZeroU32,
         height: NonZeroU32,
     ) -> Result<Self, SoftBufferError> {
+        let row_bytes = width
+            .get()
+            .checked_mul(4)
+            .ok_or(SoftBufferError::SizeOutOfRange { width, height })?;
         let db = display
             .create_dumb_buffer((width.get(), height.get()), DrmFourcc::Xrgb8888, 32)
             .swbuf_err("failed to create dumb buffer")?;
-        let fb = display
+        if db.pitch() < row_bytes || db.pitch() % 4 != 0 {
+            let _ = display.destroy_dumb_buffer(db);
+            return Err(SoftBufferError::PlatformError(
+                Some("DRM dumb buffer pitch is invalid for 32-bit pixels".into()),
+                None,
+            ));
+        }
+        let fb = match display
             .add_framebuffer(&db, 24, 32)
-            .swbuf_err("failed to add framebuffer")?;
+            .swbuf_err("failed to add framebuffer")
+        {
+            Ok(fb) => fb,
+            Err(e) => {
+                let _ = display.destroy_dumb_buffer(db);
+                return Err(e);
+            }
+        };
 
         Ok(SharedBuffer { fb, db, age: 0 })
+    }
+
+    pub(crate) fn destroy<D: ?Sized>(self, display: &KmsDisplayImpl<D>) {
+        let _ = display.destroy_framebuffer(self.fb);
+        let _ = display.destroy_dumb_buffer(self.db);
     }
 
     /// Get the size of this buffer.
@@ -423,5 +505,11 @@ impl Buffers {
     /// Get the size of this buffer.
     pub(crate) fn size(&self) -> (NonZeroU32, NonZeroU32) {
         self.buffers[0].size()
+    }
+
+    pub(crate) fn destroy<D: ?Sized>(self, display: &KmsDisplayImpl<D>) {
+        let [a, b] = self.buffers;
+        a.destroy(display);
+        b.destroy(display);
     }
 }

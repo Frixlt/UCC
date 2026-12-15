@@ -19,8 +19,9 @@ import { Sparkline, TimeSeriesChart } from "../charts.slint";
 
 component MetricTile inherits Card {
     in property <MetricTileData> item;
+    in property <bool> compact: false;
     VerticalLayout {
-        padding: 16px;
+        padding: root.compact ? 12px : 16px;
         spacing: 6px;
         HorizontalLayout {
             spacing: 8px;
@@ -70,7 +71,7 @@ component MetricTile inherits Card {
                 }
             }
             Rectangle { horizontal-stretch: 1; background: transparent; }
-            if !item.sleeping && (item.spark-line != ""): Sparkline {
+            if !root.compact && !item.sleeping && (item.spark-line != ""): Sparkline {
                 width: 96px;
                 height: 44px;
                 fill-path: item.spark-fill;
@@ -288,6 +289,7 @@ export component OverviewSummaryView inherits VerticalLayout {
             spacing: 14px;
             for item in root.metrics: MetricTile {
                 horizontal-stretch: 1;
+                compact: root.compact;
                 item: item;
             }
         }

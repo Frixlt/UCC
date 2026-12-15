@@ -4,8 +4,8 @@ use super::{collect_rs_files_sorted, gate_json, to_repo_rel};
 use proc_macro2::{TokenStream, TokenTree};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::mem;
 use std::path::{Path, PathBuf};
-use std::{fs, mem};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, ImplItem, Item, Lit, LitInt, Meta, Stmt, Token, TraitItem};
@@ -87,70 +87,62 @@ macro_rules! skip_cfg_test_visits {
     };
 }
 pub(crate) use skip_cfg_test_visits;
-struct ModV<'a>(
-    &'a Path,
-    bool,
-    &'a mut BTreeSet<PathBuf>,
-    &'a mut BTreeSet<PathBuf>,
-);
+#[rustfmt::skip]
+fn norm_lex(p: &Path) -> PathBuf {
+    use std::path::Component as C;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c { C::CurDir => {} C::ParentDir => { out.pop(); } _ => out.push(c.as_os_str()), }
+    }
+    out
+}
+#[rustfmt::skip]
+struct ModV<'a>(&'a Path, bool, Vec<String>, &'a mut BTreeSet<PathBuf>, &'a mut BTreeSet<PathBuf>);
+#[rustfmt::skip]
 impl<'ast> Visit<'ast> for ModV<'_> {
     fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
         let next = self.1 || has_cfg_test_attr(&m.attrs);
+        let name = unraw_ident(&m.ident.to_string()).to_string();
         if m.content.is_some() {
             let prev = mem::replace(&mut self.1, next);
+            self.2.push(name);
             visit::visit_item_mod(self, m);
+            self.2.pop();
             self.1 = prev;
             return;
         }
         let parent = self.0.parent().unwrap_or(Path::new(""));
-        let name = unraw_ident(&m.ident.to_string()).to_string();
         let pattr = m.attrs.iter().find_map(|a| match &a.meta {
             Meta::NameValue(nv) if is_ident(&nv.path, "path") => match &nv.value {
-                Expr::Lit(el) => match &el.lit {
-                    Lit::Str(s) => Some(s.value()),
-                    _ => None,
-                },
+                Expr::Lit(el) => match &el.lit { Lit::Str(s) => Some(s.value()), _ => None },
                 _ => None,
             },
             _ => None,
         });
         let stem = self.0.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let base = if matches!(stem, "lib" | "main" | "mod" | "build") {
-            parent.to_path_buf()
-        } else {
-            parent.join(stem)
-        };
-        let dst = if next { &mut *self.2 } else { &mut *self.3 };
+        let mut base = if matches!(stem, "lib" | "main" | "mod" | "build") { parent.to_path_buf() } else { parent.join(stem) };
+        for seg in &self.2 { base.push(seg); }
+        let dst = if next { &mut *self.3 } else { &mut *self.4 };
         let cands = match pattr {
-            Some(r) => vec![parent.join(r)],
-            None => vec![
-                base.join(format!("{name}.rs")),
-                base.join(&name).join("mod.rs"),
-            ],
+            Some(r) => vec![norm_lex(&if self.2.is_empty() { parent.join(r) } else { base.join(r) })],
+            None => vec![base.join(format!("{name}.rs")), base.join(&name).join("mod.rs")],
         };
         dst.extend(cands.into_iter().filter(|c| c.is_file()));
     }
 }
 pub(crate) type ParsedRs = (PathBuf, Result<(String, syn::File), (bool, String)>);
+#[rustfmt::skip]
 pub(crate) fn parse_prod_rs_files(rs_files: &[PathBuf]) -> Vec<ParsedRs> {
     let (mut edges, mut test_only) = (Vec::new(), BTreeSet::new());
     let mut out = Vec::with_capacity(rs_files.len());
     for p in rs_files {
-        let entry = fs::read_to_string(p)
+        let entry = crate::read_regular_to_string_nofollow(p)
             .map_err(|e| (true, e.to_string()))
-            .and_then(|r| {
-                let c = preprocess_rust_source(&r);
-                syn::parse_file(&c)
-                    .map(|f| (c, f))
-                    .map_err(|e| (false, e.to_string()))
-            });
+            .and_then(|r| { let c = preprocess_rust_source(&r); syn::parse_file(&c).map(|f| (c, f)).map_err(|e| (false, e.to_string())) });
         if let Ok((_, f)) = &entry {
-            if has_cfg_test_attr(&f.attrs) {
-                test_only.insert(p.clone());
-                continue;
-            }
+            if has_cfg_test_attr(&f.attrs) { test_only.insert(p.clone()); continue; }
             let (mut t, mut pr) = (BTreeSet::new(), BTreeSet::new());
-            ModV(p, false, &mut t, &mut pr).visit_file(f);
+            ModV(p, false, Vec::new(), &mut t, &mut pr).visit_file(f);
             edges.push((p.clone(), t, pr));
         }
         out.push((p.clone(), entry));
@@ -253,6 +245,7 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::TempDir;
 
     #[test]

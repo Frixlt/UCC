@@ -506,10 +506,13 @@ impl Vm {
             }
             "toggle-profile-kb" => {
                 if self.draft.value("keys").is_empty() {
-                    let cap = keyboard::max_brightness(self);
+                    let cap = self.get("GetKeyboardBacklightCapabilitiesJSON")["maxBrightness"]
+                        .as_i64()
+                        .unwrap_or(255)
+                        .clamp(1, 255) as i32;
                     self.draft
                         .fields
-                        .insert("keys".into(), ((cap * 50) / 100).to_string());
+                        .insert("keys".into(), ((cap * 50 + 50) / 100).max(1).to_string());
                 } else {
                     self.draft.fields.insert("keys".into(), String::new());
                 }
@@ -556,8 +559,8 @@ impl Vm {
             }
             "toggle-pl" => {
                 let hw = self.hw_power_limits();
-                let p = self.draft.profile.as_ref()?;
-                if p.odm_power_limits.is_empty() {
+                self.draft.profile.as_ref()?;
+                if self.draft.value("pl0").is_empty() {
                     let v0 = 45u32.min(hw[0]);
                     let v1 = 75u32.max(v0).min(hw[1]);
                     let v2 = 115u32.max(v1).min(hw[2]);

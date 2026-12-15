@@ -931,7 +931,7 @@ impl Vm {
         }
         if let Some(Value::Array(rows)) = u.data.remove("GetMonitorDataSince") {
             if self.route != Route(0, 1) || !self.paused {
-                chart_changed = self.merge_history(rows, sleeping(&u.data));
+                chart_changed |= self.merge_history(rows, sleeping(&u.data));
             }
         }
         let temp_curves_cleared = u.data.get("HasTemporaryFanCurves") == Some(&Value::Bool(false));

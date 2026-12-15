@@ -294,7 +294,9 @@ export component ProfilesPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.profile-name; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
                         InputBox {
-                            width: 240px;
+                            min-width: 120px;
+                            max-width: 240px;
+                            horizontal-stretch: 1;
                             value: root.edit-name;
                             disabled: root.edit-builtin;
                             edited(s) => { root.edit("name", s); }
@@ -379,7 +381,7 @@ export component ProfilesPage inherits VerticalLayout {
                         RangeSlider {
                             horizontal-stretch: 1;
                             label: root.t.brightness-colon;
-                            bar-width: 220px;
+                            bar-width: root.width < 640px ? 140px : 220px;
                             low: 0;
                             high: 100;
                             value: root.kb-pct;
@@ -492,16 +494,16 @@ export component ProfilesPage inherits VerticalLayout {
                         HorizontalLayout {
                             spacing: 6px;
                             Text { text: ""; horizontal-stretch: 1; vertical-alignment: center; }
-                            Text { text: "AC"; width: 132px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; vertical-alignment: center; color: root.active-power-col == "ac" ? Style.p.accent : Style.p.sub; }
-                            Text { text: "Type-C"; width: 132px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; vertical-alignment: center; color: root.active-power-col == "type_c" ? Style.p.accent : Style.p.sub; }
-                            Text { text: root.t.battery-word; width: 132px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; vertical-alignment: center; color: root.active-power-col == "bat" ? Style.p.accent : Style.p.sub; }
+                            Text { text: "AC"; min-width: 72px; max-width: 132px; horizontal-stretch: 1; font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; color: root.active-power-col == "ac" ? Style.p.accent : Style.p.sub; }
+                            Text { text: "Type-C"; min-width: 72px; max-width: 132px; horizontal-stretch: 1; font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; color: root.active-power-col == "type_c" ? Style.p.accent : Style.p.sub; }
+                            Text { text: root.t.battery-word; min-width: 72px; max-width: 132px; horizontal-stretch: 1; font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; color: root.active-power-col == "bat" ? Style.p.accent : Style.p.sub; }
                         }
                         for r in root.cpu-policy-rows: HorizontalLayout {
                             spacing: 6px;
                             Text { text: r.label; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
-                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: r.label + " · AC"; value: r.val-ac; options: r.opts-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } }
-                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: r.label + " · Type-C"; value: r.val-tc; options: r.opts-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } }
-                            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: r.label + " · " + root.t.battery-word; value: r.val-bat; options: r.opts-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } }
+                            DropdownPicker { min-width: 72px; max-width: 132px; horizontal-stretch: 1; compact: true; label: r.label + " · AC"; value: r.val-ac; options: r.opts-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } }
+                            DropdownPicker { min-width: 72px; max-width: 132px; horizontal-stretch: 1; compact: true; label: r.label + " · Type-C"; value: r.val-tc; options: r.opts-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } }
+                            DropdownPicker { min-width: 72px; max-width: 132px; horizontal-stretch: 1; compact: true; label: r.label + " · " + root.t.battery-word; value: r.val-bat; options: r.opts-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } }
                         }
                     }
 
@@ -593,13 +595,14 @@ export component ProfilesPage inherits VerticalLayout {
 
             if root.e-clusters.length > 0: VerticalLayout {
                 spacing: 8px;
+                property <int> cluster-cols: root.width < 740px ? 2 : 4;
                 Text { text: root.t.shared-l2; font-size: 14px; font-weight: 600; color: Style.p.ink; }
-                for r in Math.ceil(root.e-clusters.length / 4): HorizontalLayout {
+                for r in Math.ceil(root.e-clusters.length / cluster-cols): HorizontalLayout {
                     spacing: 10px;
-                    for c in 4: Rectangle {
+                    for c in cluster-cols: Rectangle {
                         horizontal-stretch: 1;
                         height: 114px;
-                        property <int> idx: r * 4 + c;
+                        property <int> idx: r * cluster-cols + c;
                         if idx < root.e-clusters.length: Rectangle {
                             width: 100%;
                             height: 100%;

@@ -60,6 +60,8 @@ jobs:
           workspaces: |
             . -> target
             tools -> tools/target
+            crates/ucc-ui -> crates/ucc-ui/target
+            crates/ucc-i18n -> crates/ucc-i18n/target
       - name: IPC & Named Pipe framing contract tests
         run: cargo test -p ucc-dbus --locked --test named_pipe_ipc --test ipc_framing
       - name: Windows WMI, power/display/lid, and WinRT BLE contract tests

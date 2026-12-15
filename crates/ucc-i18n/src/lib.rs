@@ -16,7 +16,7 @@ pub enum Language {
 
 impl Language {
     pub fn from_tag(tag: &str) -> Self {
-        match tag.split(['-', '_', '.']).next() {
+        match tag.trim().split(['-', '_', '.', '@']).next() {
             Some(s) if s.eq_ignore_ascii_case("ru") => Self::Ru,
             _ => Self::En,
         }

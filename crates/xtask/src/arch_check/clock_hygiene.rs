@@ -50,93 +50,95 @@ pub(crate) fn check_clock_hygiene_with(repo_root: &Path, cached: Option<&[Parsed
                 in_real_clock: false, instants: BTreeSet::from(["Instant".into()]),
                 seen: BTreeSet::new(), violations: &mut violations,
             };
+            v.precollect(&file.items);
             v.visit_file(file);
         }
     }
     g(n, Value::Array(violations), None)
 }
-struct ClockVisitor<'a> {
-    rel: &'a str,
-    lines: &'a [&'a str],
-    is_adapter: bool,
-    in_real_clock: bool,
-    instants: BTreeSet<String>,
-    seen: BTreeSet<usize>,
-    violations: &'a mut Vec<Value>,
-}
+#[rustfmt::skip]
+struct ClockVisitor<'a> { rel: &'a str, lines: &'a [&'a str], is_adapter: bool, in_real_clock: bool, instants: BTreeSet<String>, seen: BTreeSet<usize>, violations: &'a mut Vec<Value> }
+#[rustfmt::skip]
 impl ClockVisitor<'_> {
     fn record(&mut self, line: usize) {
-        if self.is_adapter && self.in_real_clock {
-            return;
-        }
-        let cur = self
-            .lines
-            .get(line.saturating_sub(1))
-            .copied()
-            .unwrap_or("");
-        let prev = line
-            .checked_sub(2)
-            .and_then(|i| self.lines.get(i))
-            .copied()
-            .unwrap_or("");
-        if cur.contains(CLOCK_HYGIENE_ALLOW_MARKER) || prev.contains(CLOCK_HYGIENE_ALLOW_MARKER) {
-            return;
-        }
-        if self.seen.insert(line) {
-            self.violations
-                .push(json!({ "file": self.rel, "line": line, "snippet": cur.trim() }));
-        }
+        if self.is_adapter && self.in_real_clock { return; }
+        let cur = self.lines.get(line.saturating_sub(1)).copied().unwrap_or("");
+        let prev = line.checked_sub(2).and_then(|i| self.lines.get(i)).copied().unwrap_or("");
+        if cur.contains(CLOCK_HYGIENE_ALLOW_MARKER) || prev.contains(CLOCK_HYGIENE_ALLOW_MARKER) { return; }
+        if self.seen.insert(line) { self.violations.push(json!({ "file": self.rel, "line": line, "snippet": cur.trim() })); }
     }
+    #[rustfmt::skip]
     fn collect_use(&mut self, t: &UseTree) {
         match t {
             UseTree::Path(p) => self.collect_use(&p.tree),
             UseTree::Group(g) => g.items.iter().for_each(|i| self.collect_use(i)),
             UseTree::Rename(r) => {
                 let (os, as_) = (r.ident.to_string(), r.rename.to_string());
-                if self.instants.contains(unraw_ident(&os)) {
-                    self.instants.insert(unraw_ident(&as_).into());
-                }
+                if self.instants.contains(unraw_ident(&os)) { self.instants.insert(unraw_ident(&as_).into()); }
             }
             _ => {}
         }
     }
+    #[rustfmt::skip]
+    fn precollect(&mut self, items: &[Item]) {
+        for i in items {
+            if super::rust_ast::item_is_cfg_test(i) { continue; }
+            match i {
+                Item::Use(u) => self.collect_use(&u.tree),
+                Item::Mod(m) => if let Some((_, inner)) = &m.content { self.precollect(inner); },
+                _ => {}
+            }
+        }
+    }
+    #[rustfmt::skip]
+    fn walk_tokens(&mut self, ts: proc_macro2::TokenStream) {
+        use proc_macro2::{Delimiter, TokenTree as T};
+        let toks: Vec<_> = ts.into_iter().collect();
+        for (i, tt) in toks.iter().enumerate() {
+            match tt {
+                T::Group(g) => self.walk_tokens(g.stream()),
+                T::Ident(id) => {
+                    let s = unraw_ident(&id.to_string()).to_string();
+                    if self.instants.contains(&s) && matches!((toks.get(i + 1), toks.get(i + 2), toks.get(i + 3)),
+                        (Some(T::Punct(a)), Some(T::Punct(b)), Some(T::Ident(n))) if a.as_char() == ':' && b.as_char() == ':' && unraw_ident(&n.to_string()) == "now") {
+                        self.record(id.span().start().line);
+                    }
+                    if s == "elapsed" && matches!(toks.get(i + 1), Some(T::Group(g)) if g.delimiter() == Delimiter::Parenthesis && g.stream().is_empty()) {
+                        self.record(id.span().start().line);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
+#[rustfmt::skip]
 impl<'ast> Visit<'ast> for ClockVisitor<'_> {
     skip_cfg_test_visits!(no_item);
     fn visit_item(&mut self, i: &'ast Item) {
-        if super::rust_ast::item_is_cfg_test(i) {
-            return;
-        }
-        if let Item::Use(u) = i {
-            self.collect_use(&u.tree);
-        }
+        if super::rust_ast::item_is_cfg_test(i) { return; }
+        if let Item::Use(u) = i { self.collect_use(&u.tree); }
         visit::visit_item(self, i);
     }
     fn visit_item_impl(&mut self, imp: &'ast ItemImpl) {
         let is_rc = matches!(&*imp.self_ty, syn::Type::Path(tp) if tp.path.segments.last().is_some_and(|s| s.ident == "RealClock"));
-        let next = self.in_real_clock || is_rc;
-        let prev = std::mem::replace(&mut self.in_real_clock, next);
+        let next = self.in_real_clock || is_rc; let prev = std::mem::replace(&mut self.in_real_clock, next);
         visit::visit_item_impl(self, imp);
         self.in_real_clock = prev;
     }
     fn visit_expr_path(&mut self, ep: &'ast ExprPath) {
         let s = &ep.path.segments;
-        let is_now = s.len() >= 2 && unraw_ident(&s[s.len() - 1].ident.to_string()) == "now";
-        if is_now
-            && self
-                .instants
-                .contains(unraw_ident(&s[s.len() - 2].ident.to_string()))
-        {
-            self.record(ep.path.span().start().line);
-        }
+        let last_now = s.last().is_some_and(|x| unraw_ident(&x.ident.to_string()) == "now");
+        let direct = s.len() >= 2 && last_now && self.instants.contains(unraw_ident(&s[s.len() - 2].ident.to_string()));
+        let qself = last_now && matches!(&ep.qself, Some(q) if matches!(&*q.ty, syn::Type::Path(tp) if tp.path.segments.last().is_some_and(|x| self.instants.contains(unraw_ident(&x.ident.to_string())))));
+        if direct || qself { self.record(ep.path.span().start().line); }
         visit::visit_expr_path(self, ep);
     }
     fn visit_expr_method_call(&mut self, mc: &'ast ExprMethodCall) {
-        if unraw_ident(&mc.method.to_string()) == "elapsed" && mc.args.is_empty() {
-            self.record(mc.method.span().start().line);
-        }
+        if unraw_ident(&mc.method.to_string()) == "elapsed" && mc.args.is_empty() { self.record(mc.method.span().start().line); }
         visit::visit_expr_method_call(self, mc);
     }
+    fn visit_macro(&mut self, m: &'ast syn::Macro) { visit::visit_macro(self, m); self.walk_tokens(m.tokens.clone()); }
 }
 
 #[cfg(test)]

@@ -581,6 +581,7 @@ export component SearchOverlayView inherits Card {
                 value: root.query;
                 placeholder: root.t.search-hint;
                 search-icon: true;
+                disabled: !root.visible;
                 edited(s) => { root.edited(s); }
                 submitted => { root.action("first"); }
             }

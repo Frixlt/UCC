@@ -6,10 +6,7 @@ use super::{
     SAFETY_CONTRACT_MANIFEST_REL_PATH as MAN, SAFETY_CONTRACT_SRC_REL_PATH,
 };
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprStruct, Lit, Member};
@@ -132,6 +129,10 @@ impl<'ast> Visit<'ast> for IsolationV<'_> {
         if path_segs(p).windows(2).any(|w| w == ["std", "fs"]) { self.1.push(format!("{}:{}: forbidden `std::fs`", self.0, p.span().start().line)); }
         visit::visit_path(self, p);
     }
+    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        if m.attrs.iter().any(|a| a.path().is_ident("path")) { self.1.push(format!("{}:{}: forbidden `#[path]`", self.0, m.span().start().line)); }
+        visit::visit_item_mod(self, m);
+    }
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
         if let Some(last) = m.path.segments.last() {
             let n = last.ident.to_string();
@@ -171,7 +172,7 @@ impl IsolationV<'_> {
 }
 pub fn check_safety_contract_isolation(repo_root: &Path) -> Value {
     const R: &str = "SAFETY_CONTRACT_EPISTEMIC_ISOLATION";
-    let Ok(manifest) = fs::read_to_string(repo_root.join(MAN)) else {
+    let Ok(manifest) = crate::read_regular_to_string_nofollow(&repo_root.join(MAN)) else {
         return gate_json(R, None, json!([]), Some("Read manifest failed".into()));
     };
     let mut violations = check_safety_contract_manifest_content(&manifest);

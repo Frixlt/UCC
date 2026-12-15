@@ -10,6 +10,312 @@ import {
     SegmentedControl,
 } from "../widgets.slint";
 
+component ColorControlCard inherits Card {
+    in property <Labels> t;
+    in property <bool> online;
+    in property <string> current-hex;
+    in property <color> current-color;
+    in property <int> red-val;
+    in property <int> green-val;
+    in property <int> blue-val;
+    in property <[ColorSwatchItem]> custom-swatches;
+    in property <image> sv-image;
+    in property <image> hue-image;
+    in property <float> sv-x;
+    in property <float> sv-y;
+    in property <float> hue-x;
+    callback action(string);
+    callback edit(string, string);
+
+    horizontal-stretch: 1;
+    dense: true;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        alignment: start;
+        Text { text: root.t.color-label; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+        ColorSwatchBar {
+            current-hex: root.current-hex;
+            custom-swatches: root.custom-swatches;
+            save-label: root.t.save-color;
+            disabled: !root.online;
+            picked(hex) => { root.action("swatch:" + hex); }
+            save-current() => { root.action("save-swatch"); }
+            remove-custom(hex) => { root.action("remove-swatch:" + hex); }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: "R"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.bad; vertical-alignment: center; }
+            RangeSlider { horizontal-stretch: 1; label: "R"; low: 0; high: 255; value: root.red-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:r:" + v); } }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: "G"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.ok; vertical-alignment: center; }
+            RangeSlider { horizontal-stretch: 1; label: "G"; low: 0; high: 255; value: root.green-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:g:" + v); } }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: "B"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.info; vertical-alignment: center; }
+            RangeSlider { horizontal-stretch: 1; label: "B"; low: 0; high: 255; value: root.blue-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:b:" + v); } }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            preview-box := Rectangle {
+                width: 34px;
+                height: 34px;
+                border-radius: 8px;
+                background: root.current-color;
+                border-width: preview-area.has-hover ? 2px : 1px;
+                border-color: preview-area.has-hover ? Style.p.accent : Style.p.strong;
+                accessible-role: button;
+                accessible-label: root.t.color-wheel-title;
+                accessible-enabled: root.online;
+                accessible-action-default => { if root.online { color-popup.show(); } }
+
+                color-popup := PopupWindow {
+                    x: 0px;
+                    y: preview-box.absolute-position.y < 222px ? parent.height + 8px : -214px;
+                    width: 248px;
+                    height: 206px;
+                    close-policy: close-on-click-outside;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 248px;
+                        height: 206px;
+                        border-radius: 12px;
+                        background: Style.p.solid.with-alpha(1.0);
+                        border-width: 1px;
+                        border-color: Style.p.strong;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+
+                            // 2D Saturation/Value box
+                            Rectangle {
+                                height: 124px;
+                                border-radius: 8px;
+                                clip: true;
+                                border-width: 1px;
+                                border-color: Style.p.line;
+                                Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    image-fit: fill;
+                                    source: root.sv-image;
+                                }
+                                Rectangle {
+                                    x: clamp(root.sv-x * parent.width - 7px, 0px, parent.width - 14px);
+                                    y: clamp(root.sv-y * parent.height - 7px, 0px, parent.height - 14px);
+                                    width: 14px;
+                                    height: 14px;
+                                    border-radius: 7px;
+                                    background: root.current-color;
+                                    border-width: 2px;
+                                    border-color: #FFFFFF;
+                                }
+                                sv-area := TouchArea {
+                                    property <bool> dragging: false;
+                                    enabled: root.online;
+                                    mouse-cursor: crosshair;
+                                    pointer-event(e) => {
+                                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                            self.dragging = true;
+                                            root.action("sv-pick:" + (self.mouse-x / max(1px, self.width)) + ":" + (self.mouse-y / max(1px, self.height)));
+                                        } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                                            self.dragging = false;
+                                        }
+                                    }
+                                    moved => {
+                                        if self.dragging {
+                                            root.action("sv-pick:" + (self.mouse-x / max(1px, self.width)) + ":" + (self.mouse-y / max(1px, self.height)));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Hue spectrum bar
+                            Rectangle {
+                                height: 14px;
+                                border-radius: 7px;
+                                clip: true;
+                                border-width: 1px;
+                                border-color: Style.p.line;
+                                Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    image-fit: fill;
+                                    source: root.hue-image;
+                                }
+                                Rectangle {
+                                    x: clamp(root.hue-x * parent.width - 7px, 0px, parent.width - 14px);
+                                    y: 0px;
+                                    width: 14px;
+                                    height: 14px;
+                                    border-radius: 7px;
+                                    background: transparent;
+                                    border-width: 2px;
+                                    border-color: #FFFFFF;
+                                }
+                                hue-area := TouchArea {
+                                    property <bool> dragging: false;
+                                    enabled: root.online;
+                                    mouse-cursor: pointer;
+                                    pointer-event(e) => {
+                                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                            self.dragging = true;
+                                            root.action("hue-pick:" + (self.mouse-x / max(1px, self.width)));
+                                        } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                                            self.dragging = false;
+                                        }
+                                    }
+                                    moved => {
+                                        if self.dragging {
+                                            root.action("hue-pick:" + (self.mouse-x / max(1px, self.width)));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Footer: preview swatch + hex + save swatch
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 24px;
+                                    height: 24px;
+                                    border-radius: 6px;
+                                    background: root.current-color;
+                                    border-width: 1px;
+                                    border-color: Style.p.strong;
+                                }
+                                Text {
+                                    text: root.current-hex;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: Style.p.ink;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                ActionButton {
+                                    text: "+";
+                                    a11y-label: root.t.save-color;
+                                    compact: true;
+                                    clicked => { root.action("save-swatch"); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                preview-area := TouchArea {
+                    enabled: root.online;
+                    mouse-cursor: pointer;
+                    clicked => { color-popup.show(); }
+                }
+            }
+            InputBox {
+                width: 112px;
+                value: root.current-hex;
+                disabled: !root.online;
+                edited(s) => { root.edit("rgb-hex", s); }
+            }
+            ActionButton {
+                text: root.t.color-wheel-title;
+                compact: true;
+                disabled: !root.online;
+                clicked => { color-popup.show(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+}
+
+component BacklightControlCard inherits Card {
+    in property <Labels> t;
+    in property <int> tab;
+    in property <bool> online;
+    in property <bool> dirty;
+    in property <int> selected-count;
+    in property <string> current-hex;
+    in property <color> current-color;
+    in property <int> level-val;
+    in property <int> max-level;
+    callback action(string);
+
+    horizontal-stretch: 1;
+    dense: true;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        alignment: start;
+        HorizontalLayout {
+            Text { text: root.t.backlight; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+            Text { text: round(root.level-val * 100 / max(1, root.max-level)) + "%"; font-size: 13px; font-weight: 600; color: Style.p.accent; vertical-alignment: center; }
+        }
+        HorizontalLayout {
+            Text { text: root.t.brightness; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+            RangeSlider {
+                label: root.t.brightness;
+                low: 0;
+                high: root.max-level;
+                value: root.level-val;
+                suffix: "";
+                disabled: !root.online;
+                changed(v) => { root.action("brightness-slider:" + v); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            for pct in [0, 25, 50, 75, 100]: ActionButton {
+                text: pct + "%";
+                compact: true;
+                chosen: abs(round(root.level-val * 100 / max(1, root.max-level)) - pct) <= 2;
+                disabled: !root.online;
+                clicked => { root.action("brightness-slider:" + round(root.max-level * pct / 100)); }
+            }
+        }
+        Rectangle {
+            border-radius: 8px;
+            background: Style.p.window;
+            border-width: 1px;
+            border-color: Style.p.line;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.t.backlight-preview; font-size: 12px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    Text { text: root.current-hex + " · " + root.level-val + " / " + root.max-level; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
+                }
+                Rectangle {
+                    height: 10px;
+                    border-radius: 5px;
+                    background: Style.p.solid;
+                    border-width: 1px;
+                    border-color: Style.p.line;
+                    Rectangle {
+                        x: 1px;
+                        y: 1px;
+                        height: parent.height - 2px;
+                        width: max(0px, (parent.width - 2px) * root.level-val / max(1, root.max-level));
+                        border-radius: 4px;
+                        background: root.current-color.with-alpha(clamp(root.level-val / max(1, root.max-level), 0.15, 1.0));
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Style.p.line; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            ActionButton { text: root.t.discard; disabled: !root.dirty; clicked => { root.action("discard"); } }
+            ActionButton { text: root.t.apply; primary: true; disabled: !root.online || (root.tab == 0 && root.selected-count == 0); clicked => { root.action("lights"); } }
+        }
+    }
+}
+
 export component PeripheralsPage inherits VerticalLayout {
     in property <Labels> t;
     in property <int> tab;
@@ -170,288 +476,39 @@ export component PeripheralsPage inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
+        if root.width >= 640px: HorizontalLayout {
             spacing: 14px;
             alignment: stretch;
-            // Left: Color Swatches, HSV Wheel & RGB sliders
-            Card {
-                horizontal-stretch: 1;
-                dense: true;
-                VerticalLayout {
-                    padding: 16px;
-                    spacing: 10px;
-                    alignment: start;
-                    Text { text: root.t.color-label; font-size: 14px; font-weight: 600; color: Style.p.ink; }
-                    ColorSwatchBar {
-                        current-hex: root.current-hex;
-                        custom-swatches: root.custom-swatches;
-                        save-label: root.t.save-color;
-                        disabled: !root.online;
-                        picked(hex) => { root.action("swatch:" + hex); }
-                        save-current() => { root.action("save-swatch"); }
-                        remove-custom(hex) => { root.action("remove-swatch:" + hex); }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { text: "R"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.bad; vertical-alignment: center; }
-                        RangeSlider { horizontal-stretch: 1; label: "R"; low: 0; high: 255; value: root.red-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:r:" + v); } }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { text: "G"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.ok; vertical-alignment: center; }
-                        RangeSlider { horizontal-stretch: 1; label: "G"; low: 0; high: 255; value: root.green-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:g:" + v); } }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { text: "B"; width: 16px; font-size: 12px; font-weight: 600; color: Style.p.info; vertical-alignment: center; }
-                        RangeSlider { horizontal-stretch: 1; label: "B"; low: 0; high: 255; value: root.blue-val; suffix: ""; bar-width: 140px; disabled: !root.online; changed(v) => { root.action("rgb-slider:b:" + v); } }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        preview-box := Rectangle {
-                            width: 34px;
-                            height: 34px;
-                            border-radius: 8px;
-                            background: root.current-color;
-                            border-width: preview-area.has-hover ? 2px : 1px;
-                            border-color: preview-area.has-hover ? Style.p.accent : Style.p.strong;
-                            accessible-role: button;
-                            accessible-label: root.t.color-wheel-title;
-                            accessible-enabled: root.online;
-                            accessible-action-default => { if root.online { color-popup.show(); } }
-
-                            color-popup := PopupWindow {
-                                x: 0px;
-                                y: preview-box.absolute-position.y < 222px ? parent.height + 8px : -214px;
-                                width: 248px;
-                                height: 206px;
-                                close-policy: close-on-click-outside;
-
-                                Rectangle {
-                                    x: 0px;
-                                    y: 0px;
-                                    width: 248px;
-                                    height: 206px;
-                                    border-radius: 12px;
-                                    background: Style.p.solid.with-alpha(1.0);
-                                    border-width: 1px;
-                                    border-color: Style.p.strong;
-
-                                    VerticalLayout {
-                                        padding: 12px;
-                                        spacing: 10px;
-
-                                        // 2D Saturation/Value box
-                                        Rectangle {
-                                            height: 124px;
-                                            border-radius: 8px;
-                                            clip: true;
-                                            border-width: 1px;
-                                            border-color: Style.p.line;
-                                            Image {
-                                                width: 100%;
-                                                height: 100%;
-                                                image-fit: fill;
-                                                source: root.sv-image;
-                                            }
-                                            Rectangle {
-                                                x: clamp(root.sv-x * parent.width - 7px, 0px, parent.width - 14px);
-                                                y: clamp(root.sv-y * parent.height - 7px, 0px, parent.height - 14px);
-                                                width: 14px;
-                                                height: 14px;
-                                                border-radius: 7px;
-                                                background: root.current-color;
-                                                border-width: 2px;
-                                                border-color: #FFFFFF;
-                                            }
-                                            sv-area := TouchArea {
-                                                property <bool> dragging: false;
-                                                enabled: root.online;
-                                                mouse-cursor: crosshair;
-                                                pointer-event(e) => {
-                                                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
-                                                        self.dragging = true;
-                                                        root.action("sv-pick:" + (self.mouse-x / max(1px, self.width)) + ":" + (self.mouse-y / max(1px, self.height)));
-                                                    } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
-                                                        self.dragging = false;
-                                                    }
-                                                }
-                                                moved => {
-                                                    if self.dragging {
-                                                        root.action("sv-pick:" + (self.mouse-x / max(1px, self.width)) + ":" + (self.mouse-y / max(1px, self.height)));
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        // Hue spectrum bar
-                                        Rectangle {
-                                            height: 14px;
-                                            border-radius: 7px;
-                                            clip: true;
-                                            border-width: 1px;
-                                            border-color: Style.p.line;
-                                            Image {
-                                                width: 100%;
-                                                height: 100%;
-                                                image-fit: fill;
-                                                source: root.hue-image;
-                                            }
-                                            Rectangle {
-                                                x: clamp(root.hue-x * parent.width - 7px, 0px, parent.width - 14px);
-                                                y: 0px;
-                                                width: 14px;
-                                                height: 14px;
-                                                border-radius: 7px;
-                                                background: transparent;
-                                                border-width: 2px;
-                                                border-color: #FFFFFF;
-                                            }
-                                            hue-area := TouchArea {
-                                                property <bool> dragging: false;
-                                                enabled: root.online;
-                                                mouse-cursor: pointer;
-                                                pointer-event(e) => {
-                                                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
-                                                        self.dragging = true;
-                                                        root.action("hue-pick:" + (self.mouse-x / max(1px, self.width)));
-                                                    } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
-                                                        self.dragging = false;
-                                                    }
-                                                }
-                                                moved => {
-                                                    if self.dragging {
-                                                        root.action("hue-pick:" + (self.mouse-x / max(1px, self.width)));
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        // Footer: preview swatch + hex + save swatch
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            Rectangle {
-                                                width: 24px;
-                                                height: 24px;
-                                                border-radius: 6px;
-                                                background: root.current-color;
-                                                border-width: 1px;
-                                                border-color: Style.p.strong;
-                                            }
-                                            Text {
-                                                text: root.current-hex;
-                                                font-size: 12px;
-                                                font-weight: 600;
-                                                color: Style.p.ink;
-                                                horizontal-stretch: 1;
-                                                vertical-alignment: center;
-                                            }
-                                            ActionButton {
-                                                text: "+";
-                                                a11y-label: root.t.save-color;
-                                                compact: true;
-                                                clicked => { root.action("save-swatch"); }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            preview-area := TouchArea {
-                                enabled: root.online;
-                                mouse-cursor: pointer;
-                                clicked => { color-popup.show(); }
-                            }
-                        }
-                        InputBox {
-                            width: 112px;
-                            value: root.current-hex;
-                            disabled: !root.online;
-                            edited(s) => { root.edit("rgb-hex", s); }
-                        }
-                        ActionButton {
-                            text: root.t.color-wheel-title;
-                            compact: true;
-                            disabled: !root.online;
-                            clicked => { color-popup.show(); }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                }
+            ColorControlCard {
+                t: root.t; online: root.online; current-hex: root.current-hex; current-color: root.current-color;
+                red-val: root.red-val; green-val: root.green-val; blue-val: root.blue-val;
+                custom-swatches: root.custom-swatches; sv-image: root.sv-image; hue-image: root.hue-image;
+                sv-x: root.sv-x; sv-y: root.sv-y; hue-x: root.hue-x;
+                action(a) => { root.action(a); }
+                edit(k, v) => { root.edit(k, v); }
             }
-
-            // Right: Brightness, Quick Presets, Preview & Apply
-            Card {
-                horizontal-stretch: 1;
-                dense: true;
-                VerticalLayout {
-                    padding: 16px;
-                    spacing: 12px;
-                    alignment: start;
-                    HorizontalLayout {
-                        Text { text: root.t.backlight; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
-                        Text { text: round(root.level-val * 100 / max(1, root.max-level)) + "%"; font-size: 13px; font-weight: 600; color: Style.p.accent; vertical-alignment: center; }
-                    }
-                    HorizontalLayout {
-                        Text { text: root.t.brightness; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
-                        RangeSlider {
-                            label: root.t.brightness;
-                            low: 0;
-                            high: root.max-level;
-                            value: root.level-val;
-                            suffix: "";
-                            disabled: !root.online;
-                            changed(v) => { root.action("brightness-slider:" + v); }
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        for pct in [0, 25, 50, 75, 100]: ActionButton {
-                            text: pct + "%";
-                            compact: true;
-                            chosen: abs(round(root.level-val * 100 / max(1, root.max-level)) - pct) <= 2;
-                            disabled: !root.online;
-                            clicked => { root.action("brightness-slider:" + round(root.max-level * pct / 100)); }
-                        }
-                    }
-                    Rectangle {
-                        border-radius: 8px;
-                        background: Style.p.window;
-                        border-width: 1px;
-                        border-color: Style.p.line;
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 6px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text { text: root.t.backlight-preview; font-size: 12px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
-                                Text { text: root.current-hex + " · " + root.level-val + " / " + root.max-level; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
-                            }
-                            Rectangle {
-                                height: 10px;
-                                border-radius: 5px;
-                                background: Style.p.solid;
-                                border-width: 1px;
-                                border-color: Style.p.line;
-                                Rectangle {
-                                    x: 1px;
-                                    y: 1px;
-                                    height: parent.height - 2px;
-                                    width: max(0px, (parent.width - 2px) * root.level-val / max(1, root.max-level));
-                                    border-radius: 4px;
-                                    background: root.current-color.with-alpha(clamp(root.level-val / max(1, root.max-level), 0.15, 1.0));
-                                }
-                            }
-                        }
-                    }
-                    Rectangle { height: 1px; background: Style.p.line; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: end;
-                        ActionButton { text: root.t.discard; disabled: !root.dirty; clicked => { root.action("discard"); } }
-                        ActionButton { text: root.t.apply; primary: true; disabled: !root.online || (root.tab == 0 && root.selected-count == 0); clicked => { root.action("lights"); } }
-                    }
-                }
+            BacklightControlCard {
+                t: root.t; tab: root.tab; online: root.online; dirty: root.dirty;
+                selected-count: root.selected-count; current-hex: root.current-hex; current-color: root.current-color;
+                level-val: root.level-val; max-level: root.max-level;
+                action(a) => { root.action(a); }
+            }
+        }
+        if root.width < 640px: VerticalLayout {
+            spacing: 14px;
+            ColorControlCard {
+                t: root.t; online: root.online; current-hex: root.current-hex; current-color: root.current-color;
+                red-val: root.red-val; green-val: root.green-val; blue-val: root.blue-val;
+                custom-swatches: root.custom-swatches; sv-image: root.sv-image; hue-image: root.hue-image;
+                sv-x: root.sv-x; sv-y: root.sv-y; hue-x: root.hue-x;
+                action(a) => { root.action(a); }
+                edit(k, v) => { root.edit(k, v); }
+            }
+            BacklightControlCard {
+                t: root.t; tab: root.tab; online: root.online; dirty: root.dirty;
+                selected-count: root.selected-count; current-hex: root.current-hex; current-color: root.current-color;
+                level-val: root.level-val; max-level: root.max-level;
+                action(a) => { root.action(a); }
             }
         }
     }

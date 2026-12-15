@@ -29,6 +29,7 @@ const ZERO_QUAD: Gdi::RGBQUAD = Gdi::RGBQUAD {
 struct Buffer {
     dc: Gdi::HDC,
     bitmap: Gdi::HBITMAP,
+    old_bitmap: Gdi::HGDIOBJ,
     pixels: NonNull<u32>,
     width: NonZeroI32,
     height: NonZeroI32,
@@ -40,6 +41,9 @@ unsafe impl Send for Buffer {}
 impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
+            if !self.old_bitmap.is_null() {
+                Gdi::SelectObject(self.dc, self.old_bitmap);
+            }
             Gdi::DeleteObject(self.bitmap);
         }
 
@@ -100,13 +104,12 @@ impl Buffer {
         assert!(!bitmap.is_null());
         let pixels = NonNull::new(pixels).unwrap();
 
-        unsafe {
-            Gdi::SelectObject(dc, bitmap);
-        }
+        let old_bitmap = unsafe { Gdi::SelectObject(dc, bitmap) };
 
         Self {
             dc,
             bitmap,
+            old_bitmap,
             width,
             height,
             pixels,

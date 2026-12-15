@@ -37,6 +37,7 @@ struct Desktop {
     refresh: Cell<bool>,
     blur: Cell<Option<bool>>,
     power_stale: Cell<bool>,
+    stale_paint: Cell<bool>,
 }
 fn compositor() -> &'static str {
     if cfg!(windows) {
@@ -45,7 +46,10 @@ fn compositor() -> &'static str {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if desktop.contains("gnome") || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if desktop.contains("gnome")
+        || (std::env::var_os("WAYLAND_DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_SOCKET").is_none())
+    {
         ""
     } else if desktop.contains("hyprland") {
         "Hyprland"
@@ -96,13 +100,17 @@ fn curve_shortcut(mods: ModifiersState, code: PhysicalKey, key: &Key) -> Option<
         Key::Character(s) => s.as_str(),
         _ => "",
     };
-    if code == PhysicalKey::Code(KeyCode::KeyZ) || matches!(letter, "z" | "Z" | "я" | "Я") {
+    let ascii_alpha = letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic();
+    if matches!(letter, "z" | "Z" | "я" | "Я")
+        || (!ascii_alpha && code == PhysicalKey::Code(KeyCode::KeyZ))
+    {
         Some(if mods.shift_key() {
             "curve-redo"
         } else {
             "curve-undo"
         })
-    } else if code == PhysicalKey::Code(KeyCode::KeyY) || matches!(letter, "y" | "Y" | "н" | "Н")
+    } else if matches!(letter, "y" | "Y" | "н" | "Н")
+        || (!ascii_alpha && code == PhysicalKey::Code(KeyCode::KeyY))
     {
         Some("curve-redo")
     } else {
@@ -115,6 +123,7 @@ impl Desktop {
         self.focused.get() && !self.covered.get()
     }
     fn paint(&self, ui: &Shell) {
+        self.stale_paint.set(false);
         {
             let vm = self.vm.borrow();
             let mut view = self.view.borrow_mut();
@@ -130,14 +139,19 @@ impl Desktop {
                 win.set_blur(glass);
                 #[cfg(windows)]
                 {
-                    !ucc_ui::dwm::backdrop(win, glass) && glass
+                    let fallback = !ucc_ui::dwm::backdrop(win, glass) && glass;
+                    if fallback {
+                        win.set_transparent(false);
+                        win.set_blur(false);
+                    }
+                    fallback
                 }
                 #[cfg(not(windows))]
                 {
                     false
                 }
             });
-            self.blur.set(applied.map(|_| glass));
+            self.blur.set(applied.map(|fallback| glass && !fallback));
             if applied == Some(true) {
                 let vm = self.vm.borrow();
                 let mut view = self.view.borrow_mut();
@@ -246,6 +260,9 @@ impl Desktop {
                 self.vm.borrow_mut().ctrl_held = false;
                 ui.set_ctrl_held(false);
                 if *on {
+                    if self.visible() && self.stale_paint.replace(false) {
+                        self.paint(ui);
+                    }
                     self.request(true, None)
                 } else {
                     self.poll.stop();
@@ -259,6 +276,9 @@ impl Desktop {
                     self.poll.stop();
                     self.wave.stop()
                 } else {
+                    if self.visible() && self.stale_paint.replace(false) {
+                        self.paint(ui);
+                    }
                     self.request(true, None)
                 }
             }
@@ -641,6 +661,7 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
         refresh: Cell::default(),
         blur: Cell::default(),
         power_stale: Cell::default(),
+        stale_paint: Cell::default(),
     });
     let c = controller.clone();
     ui.on_received(move || {
@@ -661,13 +682,19 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
             let redraw = redraw || chart_changed || prev != vm.power;
             drop(vm);
             if c.visible() {
-                if redraw && c.vm.borrow().search.is_none() {
-                    c.paint(&ui)
+                if redraw {
+                    if c.vm.borrow().search.is_none() {
+                        c.paint(&ui)
+                    } else {
+                        c.stale_paint.set(true);
+                    }
                 }
                 if c.refresh.get() {
                     c.request(true, None)
                 }
                 c.schedule(&ui);
+            } else if redraw {
+                c.stale_paint.set(true);
             }
         }
     });

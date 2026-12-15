@@ -79,9 +79,13 @@ pub fn walk_files_sorted(dir: &Path, ext: &str, skip_hidden: bool) -> Result<Vec
             let n = nm.to_string_lossy();
             let skip = (skip_hidden && n.starts_with('.'))
                 || matches!(n.as_ref(), "target" | "build" | "node_modules");
-            let Some(ft) = e.file_type().ok().filter(|ft| !skip && !ft.is_symlink()) else {
+            if skip {
                 continue;
-            };
+            }
+            let ft = e.file_type().map_err(|er| er.to_string())?;
+            if ft.is_symlink() {
+                return Err(format!("symlink forbidden: {}", e.path().display()));
+            }
             if ft.is_dir() {
                 stack.push(e.path());
             } else if ft.is_file() && Path::new(&nm).extension().is_some_and(|x| x == ext) {

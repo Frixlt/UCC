@@ -29,18 +29,18 @@ TARGET_DIR="$(ucc_resolve_cargo_target_dir "$SOURCE_DIR")"
 TRIPLE_SUB="$(ucc_cargo_triple_sub)"
 
 if [[ -n "${UCC_INTEROP_DAEMON_BIN:-}" ]]; then
-  if [[ ! -x "$UCC_INTEROP_DAEMON_BIN" ]]; then
+  if [[ ! -f "$UCC_INTEROP_DAEMON_BIN" || ! -x "$UCC_INTEROP_DAEMON_BIN" ]]; then
     echo "ERROR: UCC_INTEROP_DAEMON_BIN is set to '$UCC_INTEROP_DAEMON_BIN', which is not an executable file." >&2
     exit 1
   fi
   DAEMON_BIN="$UCC_INTEROP_DAEMON_BIN"
 else
   DAEMON_BIN="$TARGET_DIR${TRIPLE_SUB}/debug/examples/interop_daemon"
-  if [[ ! -x "$DAEMON_BIN" ]]; then
+  if [[ ! -f "$DAEMON_BIN" || ! -x "$DAEMON_BIN" ]]; then
     if command -v cargo >/dev/null 2>&1; then
       mkdir -p "$TARGET_DIR"
       build_daemon() {
-        if [[ ! -x "$DAEMON_BIN" ]]; then
+        if [[ ! -f "$DAEMON_BIN" || ! -x "$DAEMON_BIN" ]]; then
           local cargo_args=(build --manifest-path "$SOURCE_DIR/Cargo.toml" --target-dir "$TARGET_DIR" -p uccd --example interop_daemon --locked)
           if [[ "${UCC_CARGO_OFFLINE:-1}" == "1" ]]; then
             cargo_args+=(--offline)
@@ -68,7 +68,7 @@ else
   fi
 fi
 
-if [[ ! -x "$DAEMON_BIN" ]]; then
+if [[ ! -f "$DAEMON_BIN" || ! -x "$DAEMON_BIN" ]]; then
   echo "Missing executable interop_daemon at: $DAEMON_BIN" >&2
   exit 1
 fi

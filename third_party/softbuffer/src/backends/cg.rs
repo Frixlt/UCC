@@ -121,6 +121,7 @@ impl<D, W> Drop for CGImpl<D, W> {
             self.root_layer
                 .removeObserver_forKeyPath(&self.observer, ns_string!("bounds"));
         }
+        self.layer.removeFromSuperlayer();
     }
 }
 

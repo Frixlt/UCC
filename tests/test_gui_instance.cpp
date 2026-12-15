@@ -3,6 +3,7 @@
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
 #include "GuiInstance.hpp"
@@ -150,7 +151,17 @@ private slots:
     QTemporaryDir homeDir;
     QVERIFY(homeDir.isValid());
     auto sessionBus = QDBusConnection::sessionBus();
+    auto stopProc = [](QProcess &p) {
+      if (p.state() != QProcess::NotRunning) {
+        p.terminate();
+        if (!p.waitForFinished(2000)) {
+          p.kill();
+          p.waitForFinished(2000);
+        }
+      }
+    };
     QProcess uccdStub;
+    const auto uccdGuard = qScopeGuard([&] { stopProc(uccdStub); });
     uccdStub.start(QCoreApplication::applicationFilePath(), {QStringLiteral("--serve-uccd")});
     QVERIFY(uccdStub.waitForStarted(4000));
     QVERIFY(uccdStub.waitForReadyRead(4000));
@@ -168,6 +179,7 @@ private slots:
 #ifdef UCC_PACKAGE_RUST_RUNTIME
     {
       QProcess minimizedGui;
+      const auto minimizedGuard = qScopeGuard([&] { stopProc(minimizedGui); });
       minimizedGui.setProcessEnvironment(env);
       minimizedGui.start(guiBin, {QStringLiteral("--minimized")});
       QVERIFY(minimizedGui.waitForStarted(4000));
@@ -182,6 +194,7 @@ private slots:
     QElapsedTimer timer;
     timer.start();
     QProcess realGui;
+    const auto realGuiGuard = qScopeGuard([&] { stopProc(realGui); });
     realGui.setProcessEnvironment(env);
     realGui.start(guiBin, {QStringLiteral("--show")});
     QVERIFY(realGui.waitForStarted(4000));
@@ -199,6 +212,7 @@ private slots:
 
     // Repeating launch with XDG_ACTIVATION_TOKEN activates existing owner and exits cleanly.
     QProcess second;
+    const auto secondGuard = qScopeGuard([&] { stopProc(second); });
     QProcessEnvironment secondEnv = env;
     secondEnv.insert(QStringLiteral("XDG_ACTIVATION_TOKEN"), QStringLiteral("real-gui-token-1"));
     second.setProcessEnvironment(secondEnv);
@@ -217,6 +231,7 @@ private slots:
         4000);
 
     QProcess relaunched;
+    const auto relaunchedGuard = qScopeGuard([&] { stopProc(relaunched); });
     relaunched.setProcessEnvironment(env);
     relaunched.start(guiBin, {QStringLiteral("--show")});
     QVERIFY(relaunched.waitForStarted(4000));
@@ -235,7 +250,7 @@ private slots:
     uccdStub.terminate();
     QVERIFY(uccdStub.waitForFinished(4000));
   }
-  void cleanup() { primary.terminate(); primary.waitForFinished(); }
+  void cleanup() { if (primary.state() != QProcess::NotRunning) { primary.terminate(); if (!primary.waitForFinished(2000)) { primary.kill(); primary.waitForFinished(2000); } } }
 };
 
 int main(int argc,char **argv) {

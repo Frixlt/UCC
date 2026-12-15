@@ -193,10 +193,13 @@ void GuiAudit::sparseKeyboardZonesKeepSavedPhysicalIndices() {
     const auto buttons=keyboard.findChildren<QPushButton *>();
     int count=0;for(auto *button:buttons) count+=button->property("ledId").isValid();
     QCOMPARE(count,4);
+    bool found56=false;
     for(auto *button:buttons) if(button->property("ledId").toInt()==56) {
+      found56=true;
       QCOMPARE(button->property("zoneId").toInt(),2);
       QCOMPARE(button->text(),QString("Enter"));
     }
+    QVERIFY(found56);
   }
 void GuiAudit::deviceMatrixKeepsThreeIndependentModes() {
     control("TestVisualFixture");ucc::MainWindow window;window.resize(1280,900);window.show();

@@ -24,8 +24,9 @@ def exercise(binary, desktop, extension, alpha):
     sock, client = socket.socketpair()
     sock.settimeout(4)
     env = dict(os.environ, XDG_CURRENT_DESKTOP=desktop, WAYLAND_SOCKET=str(client.fileno()),
+               WAYLAND_DISPLAY="ucc-mock", DISPLAY="",
                DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent/ucc-b1-mock")
-    proc = subprocess.Popen([binary], pass_fds=(client.fileno(),), env=env)
+    proc = subprocess.Popen([binary, "--mock-window"], pass_fds=(client.fileno(),), env=env)
     client.close()
     objects = {1: "wl_display"}
     globals_ = {"wl_compositor": 4, "wl_shm": 1, "xdg_wm_base": 6, "wl_seat": 5}
@@ -140,12 +141,15 @@ def exercise(binary, desktop, extension, alpha):
         return False
 
     def check_frame(expected):
+        nonlocal frame
         while not process():
             pass
+        assert buffer is not None, "no buffer attached before commit"
         pixels = os.pread(buffers[buffer], 4800 * 780, 0)
         assert len(pixels) == 4800 * 780
         assert pixels[4 * (1200*64 + 6) + 3] == expected
         assert requested == (expected != 255 and extension is not None)
+        assert opaque is not None, "opaque region was never committed"
         x, y, w, h = opaque
         assert w > 0 and h > 0
         if expected == 255:
@@ -157,8 +161,10 @@ def exercise(binary, desktop, extension, alpha):
             start = (1200 * row + x)*4
             assert min(pixels[start+3:start+w*4:4]) == 255
         send(buffer, 0)
-        send(frame, 0, words(0))
-        send(1, 1, words(frame))
+        if frame is not None:
+            send(frame, 0, words(0))
+            send(1, 1, words(frame))
+            frame = None
 
     try:
         check_frame(alpha)
@@ -193,5 +199,5 @@ if __name__ == "__main__":
     exercise(sys.argv[1], "KDE", "org_kde_kwin_blur_manager", 191)
     exercise(sys.argv[1], "GNOME", None, 255)
     exercise(sys.argv[1], "GNOME", "org_kde_kwin_blur_manager", 255)
-    exercise(sys.argv[1], "KDE", None, 255)
+    exercise(sys.argv[1], "KDE", None, 191)
     exercise(sys.argv[1], "unknown", None, 255)

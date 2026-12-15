@@ -1,4 +1,7 @@
+// Modified by Uniwill Control Center (see third_party/softbuffer/UCC.md per Apache-2.0 §4(b)).
+use crate::SoftBufferError;
 use memmap2::MmapMut;
+use std::num::NonZeroU32;
 use std::{
     ffi::CStr,
     fs::File,
@@ -59,12 +62,27 @@ fn create_memfile() -> File {
 }
 
 // Round size to use for pool for given dimensions, rounding up to power of 2
-fn get_pool_size(width: i32, height: i32) -> i32 {
-    ((width * height * 4) as u32).next_power_of_two() as i32
+fn get_pool_size(width: i32, height: i32) -> Result<i32, SoftBufferError> {
+    let err = || SoftBufferError::SizeOutOfRange {
+        width: NonZeroU32::new(width.max(1) as u32).unwrap(),
+        height: NonZeroU32::new(height.max(1) as u32).unwrap(),
+    };
+    let bytes = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(err)?;
+    let bytes_u32 = u32::try_from(bytes).map_err(|_| err())?;
+    let rounded = bytes_u32.checked_next_power_of_two().ok_or_else(err)?;
+    i32::try_from(rounded).map_err(|_| err())
 }
 
-unsafe fn map_file(file: &File) -> MmapMut {
-    unsafe { MmapMut::map_mut(file.as_raw_fd()).expect("Failed to map shared memory") }
+unsafe fn map_file(file: &File) -> Result<MmapMut, SoftBufferError> {
+    unsafe { MmapMut::map_mut(file.as_raw_fd()) }.map_err(|e| {
+        SoftBufferError::PlatformError(
+            Some("Failed to map shared memory".to_string()),
+            Some(Box::new(e)),
+        )
+    })
 }
 
 #[derive(Debug)]
@@ -82,14 +100,28 @@ pub(super) struct WaylandBuffer {
 }
 
 impl WaylandBuffer {
-    pub fn new(shm: &wl_shm::WlShm, width: i32, height: i32, qh: &QueueHandle<State>) -> Self {
+    pub fn new(
+        shm: &wl_shm::WlShm,
+        width: i32,
+        height: i32,
+        qh: &QueueHandle<State>,
+    ) -> Result<Self, SoftBufferError> {
         // Calculate size to use for shm pool
-        let pool_size = get_pool_size(width, height);
+        let pool_size = get_pool_size(width, height)?;
+        let stride = width.checked_mul(4).ok_or_else(|| SoftBufferError::SizeOutOfRange {
+            width: NonZeroU32::new(width.max(1) as u32).unwrap(),
+            height: NonZeroU32::new(height.max(1) as u32).unwrap(),
+        })?;
 
         // Create an `mmap` shared memory
         let tempfile = create_memfile();
-        let _ = tempfile.set_len(pool_size as u64);
-        let map = unsafe { map_file(&tempfile) };
+        tempfile.set_len(pool_size as u64).map_err(|e| {
+            SoftBufferError::PlatformError(
+                Some("Failed to size shared memory file".to_string()),
+                Some(Box::new(e)),
+            )
+        })?;
+        let map = unsafe { map_file(&tempfile)? };
 
         // Create wayland shm pool and buffer
         let pool = shm.create_pool(tempfile.as_fd(), pool_size, qh, ());
@@ -98,13 +130,13 @@ impl WaylandBuffer {
             0,
             width,
             height,
-            width * 4,
+            stride,
             wl_shm::Format::Argb8888,
             qh,
             released.clone(),
         );
 
-        Self {
+        Ok(Self {
             qh: qh.clone(),
             map,
             tempfile,
@@ -115,37 +147,47 @@ impl WaylandBuffer {
             height,
             released,
             age: 0,
-        }
+        })
     }
 
-    pub fn resize(&mut self, width: i32, height: i32) {
+    pub fn resize(&mut self, width: i32, height: i32) -> Result<(), SoftBufferError> {
         // If size is the same, there's nothing to do
         if self.width != width || self.height != height {
-            // Destroy old buffer
-            self.buffer.destroy();
-
-            // Grow pool, if needed
-            let size = ((width * height * 4) as u32).next_power_of_two() as i32;
+            // Grow pool, if needed, before destroying the existing buffer
+            let size = get_pool_size(width, height)?;
+            let stride = width.checked_mul(4).ok_or_else(|| SoftBufferError::SizeOutOfRange {
+                width: NonZeroU32::new(width.max(1) as u32).unwrap(),
+                height: NonZeroU32::new(height.max(1) as u32).unwrap(),
+            })?;
             if size > self.pool_size {
-                let _ = self.tempfile.set_len(size as u64);
+                self.tempfile.set_len(size as u64).map_err(|e| {
+                    SoftBufferError::PlatformError(
+                        Some("Failed to resize shared memory file".to_string()),
+                        Some(Box::new(e)),
+                    )
+                })?;
+                let new_map = unsafe { map_file(&self.tempfile)? };
                 self.pool.resize(size);
                 self.pool_size = size;
-                self.map = unsafe { map_file(&self.tempfile) };
+                self.map = new_map;
             }
 
-            // Create buffer with correct size
+            // Destroy old buffer and create buffer with new size
+            self.buffer.destroy();
             self.buffer = self.pool.create_buffer(
                 0,
                 width,
                 height,
-                width * 4,
+                stride,
                 wl_shm::Format::Argb8888,
                 &self.qh,
                 self.released.clone(),
             );
             self.width = width;
             self.height = height;
+            self.age = 0;
         }
+        Ok(())
     }
 
     pub fn attach(&self, surface: &wl_surface::WlSurface) {
