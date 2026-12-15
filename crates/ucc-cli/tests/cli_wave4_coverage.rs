@@ -526,9 +526,10 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     tokio::time::timeout(Duration::from_secs(5), entered_fut)
         .await
         .expect("SetActiveProfile should be entered");
-    let _ = std::process::Command::new("/bin/kill")
+    let _ = tokio::process::Command::new("/bin/kill")
         .args(["-s", "INT", &child.0.id().to_string()])
-        .status();
+        .status()
+        .await;
     let status = tokio::task::spawn_blocking(move || child.0.wait())
         .await
         .unwrap()
@@ -563,9 +564,10 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     tokio::time::timeout(Duration::from_secs(5), entered_fut)
         .await
         .expect("SetActiveProfile should be entered");
-    let _ = std::process::Command::new("/bin/kill")
+    let _ = tokio::process::Command::new("/bin/kill")
         .args(["-s", "HUP", &child.0.id().to_string()])
-        .status();
+        .status()
+        .await;
     let status = tokio::task::spawn_blocking(move || child.0.wait())
         .await
         .unwrap()
@@ -590,14 +592,25 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
         );
 
         // Wait until child prints "ready" so we know it is spawned and running.
-        let mut stdout = std::io::BufReader::new(child.0.stdout.take().unwrap());
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+        let child_stdout = child.0.stdout.take().unwrap();
+        let line = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut stdout = std::io::BufReader::new(child_stdout);
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+                line
+            }),
+        )
+        .await
+        .expect("timed out waiting for child ready line")
+        .expect("join ready line reader");
         assert_eq!(line.trim(), "ready");
 
-        let status = std::process::Command::new("/bin/kill")
+        let status = tokio::process::Command::new("/bin/kill")
             .args(["-s", sig, &child.0.id().to_string()])
             .status()
+            .await
             .expect("invoke /bin/kill");
         assert!(
             status.success(),

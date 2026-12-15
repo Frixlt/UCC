@@ -193,7 +193,7 @@ fn platform_paths_structural_invariants_hold_for_both_platforms() {
 
 #[test]
 fn host_default_helpers_match_host_platform_convention() {
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
         assert_eq!(PathPlatform::host(), PathPlatform::Unix);
         assert_eq!(

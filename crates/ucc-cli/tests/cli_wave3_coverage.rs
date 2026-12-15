@@ -891,9 +891,10 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
             .await
             .expect("SetActiveProfile should be called");
         let pid = child.0.id().to_string();
-        let _ = std::process::Command::new("/bin/kill")
+        let _ = tokio::process::Command::new("/bin/kill")
             .args(["-s", "TERM", &pid])
-            .status();
+            .status()
+            .await;
 
         // Remove delay for the restore call so exit is immediate.
         *state.set_profile_delay_ms.lock().unwrap() = 0;
@@ -952,9 +953,10 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
     assert!(ready_file.exists(), "wrapped child did not become ready");
 
     let pid = child.0.id().to_string();
-    let status = std::process::Command::new("/bin/kill")
+    let status = tokio::process::Command::new("/bin/kill")
         .args(["-s", "TERM", &pid])
         .status()
+        .await
         .expect("invoke /bin/kill");
     assert!(
         status.success(),

@@ -247,7 +247,7 @@ impl PlatformP0SafetyPort {
         }
     }
 
-    fn run_guarded<F>(&self, allow_unsupported: bool, f: F) -> Result<(), String>
+    fn run_guarded<F>(&self, op: &'static str, allow_unsupported: bool, f: F) -> Result<(), String>
     where
         F: FnOnce() -> Result<(), PlatformError>,
     {
@@ -257,7 +257,7 @@ impl PlatformP0SafetyPort {
             Ok(Err(err)) => Err(err.to_string()),
             Err(payload) => {
                 let msg = Self::panic_payload_message(payload.as_ref());
-                tracing::error!(panic = %msg, "platform P0 callback panicked");
+                tracing::error!(operation = op, panic = %msg, "platform P0 callback panicked");
                 self.panicked.store(true, Ordering::Release);
                 Err("platform P0 callback panicked".to_string())
             }
@@ -271,7 +271,9 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             return Ok(());
         }
         self.ran_p0_port.store(true, Ordering::Release);
-        let res = self.run_guarded(true, || self.platform.set_pwup(enable, u32::from(level)));
+        let res = self.run_guarded("set_pwup", true, || {
+            self.platform.set_pwup(enable, u32::from(level))
+        });
         if res.is_ok() {
             self.pwup_ok.store(true, Ordering::Release);
         }
@@ -283,7 +285,9 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             return Ok(());
         }
         self.ran_p0_port.store(true, Ordering::Release);
-        let res = self.run_guarded(true, || self.platform.set_mode_enable(enable));
+        let res = self.run_guarded("set_mode_enable", true, || {
+            self.platform.set_mode_enable(enable)
+        });
         if res.is_ok() {
             self.mode_enable_ok.store(true, Ordering::Release);
         }

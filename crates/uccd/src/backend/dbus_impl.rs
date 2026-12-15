@@ -4213,13 +4213,25 @@ impl UccdBackend for LiveUccdBackend {
                 let _ = envelope.reply.send(res);
             }
 
-            handle.join().unwrap_or_else(|_| ExecuteActionResponseDto {
-                contract_version: CONTRACT_VERSION,
-                correlation_id,
-                outcome: ActionOutcome::Rejected(ActionError::retryable(
-                    ActionErrorCode::HardwareUnavailable,
-                    "action executor worker panicked",
-                )),
+            handle.join().unwrap_or_else(|payload| {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                tracing::error!(
+                    correlation_id,
+                    panic = %msg,
+                    "action executor worker panicked"
+                );
+                ExecuteActionResponseDto {
+                    contract_version: CONTRACT_VERSION,
+                    correlation_id,
+                    outcome: ActionOutcome::Rejected(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "action executor worker panicked",
+                    )),
+                }
             })
         });
 

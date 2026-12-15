@@ -738,9 +738,10 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
             "timed out waiting for temporary profile switch before SIGTERM"
         );
         let pid = child.0.id().to_string();
-        let kill_status = std::process::Command::new("kill")
+        let kill_status = tokio::process::Command::new("kill")
             .args(["-s", "TERM", &pid])
             .status()
+            .await
             .expect("kill -TERM");
         assert!(kill_status.success());
         let exit = tokio::task::spawn_blocking(move || child.0.wait())

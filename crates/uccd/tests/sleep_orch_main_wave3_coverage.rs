@@ -343,13 +343,16 @@ async fn wait_for_bus_name_owned(conn: &zbus::Connection, name: &str, timeout: D
     false
 }
 
-fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Option<i32> {
+async fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<i32> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             return Some(status.code().unwrap_or(-1));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -1026,11 +1029,12 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
             "uccd failed to acquire {DBUS_SERVICE} on session bus"
         );
 
-        let stop_out = uccd_cmd_isolated_run_dbus(bin, &daemon.address)
-            .expect("isolated /run command")
-            .arg("--stop")
-            .env("XDG_RUNTIME_DIR", tmp.path())
-            .output()
+        let mut stop_cmd =
+            uccd_cmd_isolated_run_dbus(bin, &daemon.address).expect("isolated /run command");
+        stop_cmd.arg("--stop").env("XDG_RUNTIME_DIR", tmp.path());
+        let stop_out = tokio::task::spawn_blocking(move || stop_cmd.output())
+            .await
+            .expect("join uccd --stop")
             .expect("run uccd --stop");
         assert!(
             stop_out.status.success(),
@@ -1039,7 +1043,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
             String::from_utf8_lossy(&stop_out.stderr)
         );
 
-        let code = wait_child_with_timeout(child.as_mut(), Duration::from_secs(5));
+        let code = wait_child_with_timeout(child.as_mut(), Duration::from_secs(5)).await;
         assert_eq!(code, Some(0), "uccd should exit 0 on SIGTERM from --stop");
         assert!(!tmp.path().join("uccd.pid").exists());
     }
@@ -1079,7 +1083,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
         )
         .expect("send SIGINT to uccd");
 
-        let code = wait_child_with_timeout(child.as_mut(), Duration::from_secs(5));
+        let code = wait_child_with_timeout(child.as_mut(), Duration::from_secs(5)).await;
         assert_eq!(code, Some(0), "uccd should exit 0 on SIGINT");
     }
 
@@ -1135,7 +1139,8 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
                 // Kill private dbus-daemon -> uccd observes NameLost stream close and exits non-zero.
                 drop(bus_child);
 
-                let code = wait_child_with_timeout(uccd_child.as_mut(), Duration::from_secs(5));
+                let code =
+                    wait_child_with_timeout(uccd_child.as_mut(), Duration::from_secs(5)).await;
                 assert!(
                     matches!(code, Some(c) if c != 0),
                     "uccd should exit non-zero when D-Bus connection is lost; got {code:?}"

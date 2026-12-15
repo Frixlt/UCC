@@ -81,15 +81,23 @@ impl PrivateDbusDaemon {
         self.child.id()
     }
 
-    fn signal(&self, sig: &str) {
+    fn signal_sync(&self, sig: &str) {
         let _ = Command::new("/bin/kill")
             .args(["-s", sig, &self.pid().to_string()])
             .stderr(Stdio::null())
             .status();
     }
 
+    async fn signal(&self, sig: &str) {
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-s", sig, &self.pid().to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+
     fn kill_and_wait(&mut self) {
-        self.signal("CONT");
+        self.signal_sync("CONT");
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -309,9 +317,10 @@ impl Authorizer for StopDaemonOnAuthAuthorizer {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             if self.arm.swap(false, Ordering::SeqCst) {
-                let _ = Command::new("/bin/kill")
+                let _ = tokio::process::Command::new("/bin/kill")
                     .args(["-s", "STOP", &self.daemon_pid.to_string()])
-                    .status();
+                    .status()
+                    .await;
             }
             true
         })
@@ -795,15 +804,16 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
 
         // SIGSTOP the daemon, then release the first call so the second call wakes up and
         // attempts the 4s `sender_is_alive_with_timeout` check against the frozen daemon.
-        daemon.signal("STOP");
+        daemon.signal("STOP").await;
         release.open();
 
         let pid = daemon.pid();
         let resume_task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(4500)).await;
-            let _ = Command::new("/bin/kill")
+            let _ = tokio::process::Command::new("/bin/kill")
                 .args(["-s", "CONT", &pid.to_string()])
-                .status();
+                .status()
+                .await;
         });
 
         let err = queued
@@ -863,9 +873,10 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
         let pid = daemon.pid();
         let resume1 = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(4500)).await;
-            let _ = Command::new("/bin/kill")
+            let _ = tokio::process::Command::new("/bin/kill")
                 .args(["-s", "CONT", &pid.to_string()])
-                .status();
+                .status()
+                .await;
         });
 
         let err1 = proxy1
@@ -901,9 +912,10 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
         arm.store(true, Ordering::SeqCst);
         let resume2 = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(4500)).await;
-            let _ = Command::new("/bin/kill")
+            let _ = tokio::process::Command::new("/bin/kill")
                 .args(["-s", "CONT", &pid.to_string()])
-                .status();
+                .status()
+                .await;
         });
 
         let err2 = proxy2

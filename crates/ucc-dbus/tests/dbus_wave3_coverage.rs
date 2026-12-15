@@ -88,17 +88,24 @@ impl PrivateDbusDaemon {
         self.child.id()
     }
 
-    fn signal(&self, sig: &str) {
+    fn signal_sync(&self, sig: &str) {
         let _ = Command::new("/bin/kill")
             .args(["-s", sig, &self.pid().to_string()])
             .status();
+    }
+
+    async fn signal(&self, sig: &str) {
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-s", sig, &self.pid().to_string()])
+            .status()
+            .await;
     }
 }
 
 #[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
-        self.signal("CONT");
+        self.signal_sync("CONT");
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -841,10 +848,10 @@ mod unix_dbus_tests {
                 Duration::from_millis(990),
                 Duration::from_millis(1_500),
             ]);
-            bus.signal("STOP");
+            bus.signal("STOP").await;
             gate.release();
             tokio::time::sleep(Duration::from_millis(80)).await;
-            bus.signal("CONT");
+            bus.signal("CONT").await;
 
             for h in blockers {
                 let _ = h.await.unwrap().expect("blocker finished");
@@ -1110,16 +1117,16 @@ mod unix_dbus_tests {
             tokio::time::timeout(Duration::from_secs(2), entered)
                 .await
                 .expect("authorizer should be entered in Subcase B");
-            bus.signal("STOP");
+            bus.signal("STOP").await;
             auth.resume.notify_waiters();
             let resp_expired = match tokio::time::timeout(Duration::from_millis(300), &mut h).await
             {
                 Ok(res) => {
-                    bus.signal("CONT");
+                    bus.signal("CONT").await;
                     res.unwrap().expect("session liveness expired")
                 }
                 Err(_) => {
-                    bus.signal("CONT");
+                    bus.signal("CONT").await;
                     tokio::time::timeout(Duration::from_secs(5), h)
                         .await
                         .expect("session liveness expired rpc should finish after SIGCONT")
@@ -1155,15 +1162,15 @@ mod unix_dbus_tests {
             tokio::time::timeout(Duration::from_secs(2), entered)
                 .await
                 .expect("authorizer should be entered in Subcase C");
-            bus.signal("STOP");
+            bus.signal("STOP").await;
             auth.resume.notify_waiters();
             let resp_queue = match tokio::time::timeout(Duration::from_millis(300), &mut h).await {
                 Ok(res) => {
-                    bus.signal("CONT");
+                    bus.signal("CONT").await;
                     res.unwrap().expect("session liveness queue full")
                 }
                 Err(_) => {
-                    bus.signal("CONT");
+                    bus.signal("CONT").await;
                     tokio::time::timeout(Duration::from_secs(5), h)
                         .await
                         .expect("session liveness queue full rpc should finish after SIGCONT")
@@ -1249,15 +1256,15 @@ mod unix_dbus_tests {
         tokio::time::timeout(Duration::from_secs(2), entered)
             .await
             .expect("authorizer should be entered in uid lookup timeout test");
-        bus.signal("STOP");
+        bus.signal("STOP").await;
         auth.resume.notify_waiters();
         let resp = match tokio::time::timeout(Duration::from_millis(300), &mut h).await {
             Ok(res) => {
-                bus.signal("CONT");
+                bus.signal("CONT").await;
                 res.unwrap().expect("rpc ok")
             }
             Err(_) => {
-                bus.signal("CONT");
+                bus.signal("CONT").await;
                 tokio::time::timeout(Duration::from_secs(5), h)
                     .await
                     .expect("uid lookup timeout rpc should finish after SIGCONT")

@@ -83,7 +83,7 @@ pub(crate) fn join_thread_with_deadline(
             .map(|s| (*s).to_string())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "panic payload".to_string());
-        tracing::warn!("OS worker thread '{name}' panicked before join: {msg}");
+        tracing::error!(worker = name, panic = %msg, "OS worker thread panicked before join");
     }
 }
 
@@ -3868,7 +3868,10 @@ impl LiveUccdBackend {
                     facade.reconcile_temp_fan_curves_only()
                 }) {
                 Ok(h) => h,
-                Err(_) => return,
+                Err(err) => {
+                    tracing::error!(error = %err, "failed spawning fan lease reconciler worker");
+                    return;
+                }
             };
             while let Ok(envelope) = req_rx.recv() {
                 let res = match envelope.req {
@@ -3928,7 +3931,23 @@ impl LiveUccdBackend {
                 };
                 let _ = envelope.reply.send(res);
             }
-            if let Ok(Ok(())) = handle.join() {
+            let join_ok = match handle.join() {
+                Ok(Ok(())) => true,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = ?err, "fan lease reconciliation failed");
+                    false
+                }
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("non-string panic payload");
+                    tracing::error!(panic = %msg, "fan lease reconciler worker panicked");
+                    false
+                }
+            };
+            if join_ok {
                 if needs_fan
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()

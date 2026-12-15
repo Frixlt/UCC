@@ -562,13 +562,16 @@ async fn wait_for_bus_name_owned(conn: &zbus::Connection, name: &str, timeout: D
     false
 }
 
-fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Option<i32> {
+async fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<i32> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             return Some(status.code().unwrap_or(-1));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -1650,8 +1653,7 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
     );
 
     // Second instance with its own runtime dir must fail cleanly due to exclusive bus ownership.
-    let out2 = cmd2
-        .arg("--start")
+    cmd2.arg("--start")
         .env("UCC_READ_ONLY_PREVIEW", "1")
         .env("UCC_ALLOW_SESSION_BUS", "1")
         .env("DBUS_SESSION_BUS_ADDRESS", &daemon.address)
@@ -1662,8 +1664,10 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
         )
         .env("XDG_RUNTIME_DIR", tmp2.path())
         .env("XDG_CONFIG_HOME", tmp2.path())
-        .env("HOME", tmp2.path())
-        .output()
+        .env("HOME", tmp2.path());
+    let out2 = tokio::task::spawn_blocking(move || cmd2.output())
+        .await
+        .expect("join second uccd instance")
         .expect("spawn second uccd instance");
     assert!(
         !out2.status.success(),
@@ -1680,10 +1684,11 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
     );
 
     // Cleanly stop first instance via SIGTERM.
-    let _ = Command::new("kill")
+    let _ = tokio::process::Command::new("kill")
         .args(["-TERM", &child1.as_mut().id().to_string()])
-        .status();
-    let code = wait_child_with_timeout(child1.as_mut(), Duration::from_secs(5));
+        .status()
+        .await;
+    let code = wait_child_with_timeout(child1.as_mut(), Duration::from_secs(5)).await;
     assert_eq!(
         code,
         Some(0),
