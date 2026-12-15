@@ -44,7 +44,7 @@ use ucc_dbus::{
     DefaultUccdBackend, IpcRequest, UccdBackend, MAX_JSON_PAYLOAD_BYTES,
 };
 #[cfg(unix)]
-use ucc_dbus::{AllowAllAuthorizer, MonotonicClock, UccdInterface, UccdProxy, DBUS_PATH};
+use ucc_dbus::{MonotonicClock, UccdInterface, UccdProxy, DBUS_PATH};
 
 // ---------------------------------------------------------------------------
 // Shared test helpers
@@ -593,14 +593,58 @@ mod unix_dbus_tests {
         }
     }
 
+    struct CountingAuthorizer {
+        calls: Arc<AtomicUsize>,
+        notify: Arc<Notify>,
+    }
+
+    impl CountingAuthorizer {
+        fn new() -> Self {
+            Self {
+                calls: Arc::new(AtomicUsize::new(0)),
+                notify: Arc::new(Notify::new()),
+            }
+        }
+
+        async fn wait_calls(&self, target: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = self.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.calls.load(Ordering::SeqCst) >= target {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("CountingAuthorizer must reach target call count");
+        }
+    }
+
+    impl Authorizer for CountingAuthorizer {
+        fn check_auth<'a>(
+            &'a self,
+            _conn: &'a zbus::Connection,
+            _sender: Option<&'a str>,
+            _action: AuthAction,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.notify.notify_waiters();
+            Box::pin(async { true })
+        }
+    }
+
     #[tokio::test]
     async fn dbus_offload_lane_zero_timeout_post_acquire_deadline_and_alive_liveness() {
         let bus = PrivateDbusDaemon::spawn();
         let backend = Arc::new(GatedDisplayBackend::new());
         let clock = Arc::new(ScriptedClock::new(vec![Duration::ZERO]));
+        let auth = Arc::new(CountingAuthorizer::new());
         let iface = UccdInterface::new_with_backend_authorizer(
             Arc::clone(&backend),
-            Arc::new(AllowAllAuthorizer),
+            Arc::clone(&auth) as Arc<dyn Authorizer>,
         )
         .with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
 
@@ -709,12 +753,14 @@ mod unix_dbus_tests {
             }
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
+            let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
             let proxy_c2 = proxy.clone();
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
-            // Give h2 time to block inside semaphore.acquire_owned().
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Deterministically wait for h2 to pass auth (ingress_now already sampled at 0ms).
+            auth.wait_calls(target_calls).await;
+            tokio::task::yield_now().await;
             // Advance clock past dl=1000ms before releasing the blockers.
             clock.set_offset(Duration::from_millis(1_500));
             gate.release();
@@ -742,11 +788,13 @@ mod unix_dbus_tests {
             }
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
+            let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
             let proxy_c2 = proxy.clone();
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            auth.wait_calls(target_calls).await;
+            tokio::task::yield_now().await;
             // Advance clock by 50ms (> 25ms liveness threshold, < 1000ms deadline).
             clock.set_offset(Duration::from_millis(50));
             gate.release();
@@ -774,11 +822,13 @@ mod unix_dbus_tests {
             }
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
+            let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
             let proxy_c2 = proxy.clone();
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            auth.wait_calls(target_calls).await;
+            tokio::task::yield_now().await;
             // Set clock to 10ms before dl=1000ms so alive_timeout = 10ms, and pause private dbus-daemon
             // for 40ms so NameHasOwner deterministically hits SenderLiveness::TimedOut.
             clock.set_sequence(vec![
@@ -834,9 +884,11 @@ mod unix_dbus_tests {
             }
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
+            let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy2.execute_action_json(&req_c2).await });
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            auth.wait_calls(target_calls).await;
+            tokio::task::yield_now().await;
 
             // Disconnect client2 while h2 is queued on the Display offload lane.
             let _ = client2.close().await;
@@ -855,12 +907,16 @@ mod unix_dbus_tests {
                 let _ = h.await.unwrap().expect("blocker finished");
             }
             let _ = h2.await;
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            // FIFO Display-lane barrier RPC on persistent proxy ensures h2's queued task has drained.
+            let _ = proxy
+                .execute_action_json(&display_req_no_dl)
+                .await
+                .expect("Subcase E barrier RPC");
             let executed = backend.executed_senders.lock().unwrap();
             assert_eq!(
                 executed.len(),
-                DISPLAY_PERMITS,
-                "Subcase E: only the {DISPLAY_PERMITS} active blockers should execute in backend, got {executed:?}"
+                DISPLAY_PERMITS + 1,
+                "Subcase E: only the {DISPLAY_PERMITS} active blockers + 1 barrier RPC should execute in backend, got {executed:?}"
             );
             assert!(
                 !executed.iter().any(|s| s == &client2_unique),

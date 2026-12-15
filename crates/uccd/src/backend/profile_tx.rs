@@ -5426,11 +5426,9 @@ impl LiveUccdBackend {
                             || self.read_rw(&self.temp_profile_name).is_some()
                             || pre_snap.desired.active_profile_id
                                 != pre_snap.desired.base_profile_id;
+                    let sync_seq = self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
                     if base_changed && has_active_override && !self.is_tx_journal_blocked() {
-                        pending_base_sync = Some((
-                            next_base,
-                            self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1,
-                        ));
+                        pending_base_sync = Some((next_base, sync_seq));
                     }
                 },
             );

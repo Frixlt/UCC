@@ -554,20 +554,26 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
-        let ec_blocked = self.is_ec_poisoned()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.write_aborted_by_shutdown();
+        let ec_blocked = || {
+            self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.write_aborted_by_shutdown()
+        };
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
                 if !rpms.is_empty() {
                     rpms[0]
-                } else if ec_blocked {
+                } else if ec_blocked() {
                     None
                 } else {
                     drop(rpms);
                     if let Some(_op_guard) = self.enter_hardware_op() {
-                        self.platform.read_fan_rpm(0).ok()
+                        if ec_blocked() {
+                            None
+                        } else {
+                            self.platform.read_fan_rpm(0).ok()
+                        }
                     } else {
                         None
                     }
@@ -575,12 +581,15 @@ impl UccdBackend for LiveUccdBackend {
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
-        if ec_blocked {
+        if ec_blocked() {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         };
+        if ec_blocked() {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        }
         let temp = self.platform.read_fan_temp(0).unwrap_or(-1);
         let speed = self
             .platform
@@ -603,20 +612,26 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
-        let ec_blocked = self.is_ec_poisoned()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.write_aborted_by_shutdown();
+        let ec_blocked = || {
+            self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.write_aborted_by_shutdown()
+        };
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
                 if rpms.len() > 1 {
                     rpms[1]
-                } else if ec_blocked || self.capabilities.device.number_of_fans <= 1 {
+                } else if ec_blocked() || self.capabilities.device.number_of_fans <= 1 {
                     None
                 } else {
                     drop(rpms);
                     if let Some(_op_guard) = self.enter_hardware_op() {
-                        self.platform.read_fan_rpm(1).ok()
+                        if ec_blocked() {
+                            None
+                        } else {
+                            self.platform.read_fan_rpm(1).ok()
+                        }
                     } else {
                         None
                     }
@@ -624,12 +639,15 @@ impl UccdBackend for LiveUccdBackend {
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
-        if ec_blocked {
+        if ec_blocked() {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         };
+        if ec_blocked() {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        }
         let temp = self.platform.read_fan_temp(1).unwrap_or(-1);
         let speed = self
             .platform
@@ -652,20 +670,26 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
-        let ec_blocked = self.is_ec_poisoned()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.write_aborted_by_shutdown();
+        let ec_blocked = || {
+            self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.write_aborted_by_shutdown()
+        };
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
                 if rpms.len() > 2 {
                     rpms[2]
-                } else if ec_blocked || self.capabilities.device.number_of_fans <= 2 {
+                } else if ec_blocked() || self.capabilities.device.number_of_fans <= 2 {
                     None
                 } else {
                     drop(rpms);
                     if let Some(_op_guard) = self.enter_hardware_op() {
-                        self.platform.read_fan_rpm(2).ok()
+                        if ec_blocked() {
+                            None
+                        } else {
+                            self.platform.read_fan_rpm(2).ok()
+                        }
                     } else {
                         None
                     }
@@ -673,12 +697,15 @@ impl UccdBackend for LiveUccdBackend {
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
-        if ec_blocked {
+        if ec_blocked() {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         };
+        if ec_blocked() {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        }
         let temp = self.platform.read_fan_temp(2).unwrap_or(-1);
         let speed = self
             .platform
@@ -694,10 +721,23 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_webcam_sw_status(&self) -> bool {
-        self.webcam_sw_available_impl()
-            && !self.is_ec_poisoned()
-            && !self.cooler_suspending.load(Ordering::SeqCst)
-            && self.platform.read_webcam().unwrap_or(false)
+        if !self.webcam_sw_available_impl()
+            || self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+        {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return false;
+        };
+        if self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+        {
+            return false;
+        }
+        self.platform.read_webcam().unwrap_or(false)
     }
 
     fn set_webcam(&self, enabled: bool) -> bool {
@@ -839,15 +879,31 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_keyboard_backlight_control_supported(&self) -> bool {
-        let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-        if !ctrl.is_available()
-            && !self.is_hid_lighting_poisoned()
+        {
+            let ctrl = self.lock_mutex(&self.keyboard_ctrl);
+            if ctrl.is_available() {
+                return true;
+            }
+        }
+        if !self.is_hid_lighting_poisoned()
             && !self.is_ec_poisoned()
             && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.write_aborted_by_shutdown()
         {
-            let _ = ctrl.init();
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+                if !ctrl.is_available()
+                    && !self.is_hid_lighting_poisoned()
+                    && !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.write_aborted_by_shutdown()
+                {
+                    let _ = ctrl.init();
+                }
+                return ctrl.is_available();
+            }
         }
-        ctrl.is_available()
+        self.lock_mutex(&self.keyboard_ctrl).is_available()
     }
 
     fn set_display_brightness(&self, brightness: i32) -> bool {
@@ -944,30 +1000,38 @@ impl UccdBackend for LiveUccdBackend {
         if self.platform.is_available()
             && !self.is_ec_poisoned()
             && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.write_aborted_by_shutdown()
         {
-            let ch = self.capabilities.tdp_channels;
-            if ch > 0 {
-                payload.pl1_w = self.platform.read_tdp(0).ok();
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                if !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.write_aborted_by_shutdown()
+                {
+                    let ch = self.capabilities.tdp_channels;
+                    if ch > 0 {
+                        payload.pl1_w = self.platform.read_tdp(0).ok();
+                    }
+                    if ch > 1 {
+                        payload.pl2_w = self.platform.read_tdp(1).ok();
+                    }
+                    if ch > 2 {
+                        payload.pl4_w = self.platform.read_tdp(2).ok();
+                    }
+                    if let Ok(tcc_offset) = self.platform.read_tcc_offset() {
+                        payload.tcc_limit_c = Some(i32::from(105u8.saturating_sub(tcc_offset)));
+                    }
+                    payload.pmsc_mode = self.read_pmsc_mode_label();
+                }
             }
-            if ch > 1 {
-                payload.pl2_w = self.platform.read_tdp(1).ok();
-            }
-            if ch > 2 {
-                payload.pl4_w = self.platform.read_tdp(2).ok();
-            }
-            if let Ok(tcc_offset) = self.platform.read_tcc_offset() {
-                payload.tcc_limit_c = Some(i32::from(105u8.saturating_sub(tcc_offset)));
-            }
-            payload.pmsc_mode = self.read_pmsc_mode_label();
         }
         serde_json::to_string(&payload).unwrap_or_else(|_| DISABLED_CPU_POWER_JSON.to_string())
     }
 
     fn consume_mode_reapply_pending(&self) -> bool {
-        let prev = self
-            .mode_reapply_notice_pending
-            .swap(false, Ordering::SeqCst);
+        let mut notice = self.lock_mutex(&self.mode_reapply_notice_pending);
+        let prev = *notice;
         if prev {
+            *notice = false;
             self.emit_signal(DbusSignalEvent::ModeReapplyPendingChanged { pending: false });
         }
         prev
@@ -2082,19 +2146,34 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_keyboard_backlight_states_json(&self) -> String {
-        let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-        if ctrl.current_states().is_empty()
-            && ctrl.is_available()
+        let needs_hydrate = {
+            let ctrl = self.lock_mutex(&self.keyboard_ctrl);
+            if !ctrl.current_states().is_empty() || !ctrl.is_available() {
+                return ctrl.current_states_json();
+            }
+            true
+        };
+        if needs_hydrate
             && !self.is_hid_lighting_poisoned()
             && !self.is_ec_poisoned()
             && !self.cooler_suspending.load(Ordering::SeqCst)
             && !self.write_aborted_by_shutdown()
         {
-            if let Some(_op_guard) = self.enter_hardware_op() {
-                ctrl.hydrate_from_hardware();
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+                if ctrl.current_states().is_empty()
+                    && ctrl.is_available()
+                    && !self.is_hid_lighting_poisoned()
+                    && !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.write_aborted_by_shutdown()
+                {
+                    ctrl.hydrate_from_hardware();
+                }
+                return ctrl.current_states_json();
             }
         }
-        ctrl.current_states_json()
+        self.lock_mutex(&self.keyboard_ctrl).current_states_json()
     }
 
     fn set_keyboard_backlight_states_json(&self, keyboard_backlight_states_json: &str) -> bool {
@@ -3148,7 +3227,11 @@ impl UccdBackend for LiveUccdBackend {
                 {
                     self.emit_profile_changed(&updated);
                 }
-                if prev_enabled != enable {
+                if prev_enabled != enable
+                    && self.water_cooler_enabled.load(Ordering::SeqCst) == enable
+                    && self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
+                    && !self.is_tx_journal_blocked()
+                {
                     self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                         status: if enable { "enabled" } else { "disabled" }.to_string(),
                     });
@@ -4589,31 +4672,35 @@ impl LiveUccdBackend {
             .as_str()
             .to_string();
         let mut validation_err: Option<ActionError> = None;
-        let persisted = self.update_settings(|s| {
-            if self.is_tx_journal_blocked()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || !self.allows_runtime_mutation()
-            {
-                return None;
-            }
-            let Some(live_prof) = s.get_profile(&prof.id).cloned() else {
-                validation_err = Some(ActionError::non_retryable(
-                    ActionErrorCode::ValidationError,
-                    format!("unknown profile_id: {trimmed}"),
-                ));
-                return None;
-            };
-            if let Err(err) = live_prof.validate() {
-                validation_err = Some(ActionError::non_retryable(
-                    ActionErrorCode::ValidationError,
-                    format!("invalid profile {trimmed}: {err}"),
-                ));
-                return None;
-            }
-            s.state_map.insert(state_key.clone(), live_prof.id.clone());
-            self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst);
-            Some(live_prof.id)
-        });
+        let persisted = self.update_settings_with_commit(
+            |s| {
+                if self.is_tx_journal_blocked()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.allows_runtime_mutation()
+                {
+                    return None;
+                }
+                let Some(live_prof) = s.get_profile(&prof.id).cloned() else {
+                    validation_err = Some(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("unknown profile_id: {trimmed}"),
+                    ));
+                    return None;
+                };
+                if let Err(err) = live_prof.validate() {
+                    validation_err = Some(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("invalid profile {trimmed}: {err}"),
+                    ));
+                    return None;
+                }
+                s.state_map.insert(state_key.clone(), live_prof.id.clone());
+                Some(live_prof.id)
+            },
+            || {
+                self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst);
+            },
+        );
         if let Some(err) = validation_err {
             return Err(err);
         }

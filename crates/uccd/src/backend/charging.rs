@@ -859,7 +859,10 @@ impl LiveUccdBackend {
                 }
             } else if self.cooler_suspending.load(Ordering::SeqCst) {
                 return Err(Box::new(rb));
-            } else if !allow_ec_fallback || self.is_ec_poisoned() {
+            } else if !allow_ec_fallback
+                || self.is_ec_poisoned()
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            {
                 if explicit_prof {
                     return Err(Box::new(rb));
                 }
@@ -2172,7 +2175,9 @@ impl LiveUccdBackend {
         let has_target_prof = profile.charging.charging_profile.is_some()
             || (self.has_persisted_config.load(Ordering::Acquire)
                 && self.read_rw(&self.settings).charging_profile.is_some());
-        let needs_ec = self.charging_profile_paths().is_none() && has_target_prof;
+        let sysfs_poisoned = self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
+        let needs_ec =
+            !sysfs_poisoned && self.charging_profile_paths().is_none() && has_target_prof;
         let run_inner = |allow_sysfs: bool, allow_ec_fallback: bool| {
             let Some(_op_guard) = self.enter_hardware_op() else {
                 return;

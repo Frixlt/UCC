@@ -711,7 +711,7 @@ pub struct LiveUccdBackend {
     pub(super) primed_read_only: AtomicBool,
     nvml_power_cache: Mutex<nvml_cache::NvmlPowerCache>,
     pub(super) mode_reapply_pending: AtomicBool,
-    pub(super) mode_reapply_notice_pending: AtomicBool,
+    pub(super) mode_reapply_notice_pending: Mutex<bool>,
     pub(super) initial_cpu_defaults: Mutex<Option<CpuDefaultsSnapshot>>,
     pub(super) initial_tdp_defaults: Mutex<Option<Vec<Option<i32>>>>,
     pub(super) pending_delete_tdp_restore: Mutex<Option<Vec<Option<u32>>>>,
@@ -1167,7 +1167,7 @@ impl LiveUccdBackend {
             primed_read_only: AtomicBool::new(false),
             nvml_power_cache: Mutex::new(nvml_cache::NvmlPowerCache::default()),
             mode_reapply_pending: AtomicBool::new(false),
-            mode_reapply_notice_pending: AtomicBool::new(false),
+            mode_reapply_notice_pending: Mutex::new(false),
             initial_cpu_defaults: Mutex::new(None),
             initial_tdp_defaults: Mutex::new(None),
             pending_delete_tdp_restore: Mutex::new(None),
@@ -3025,7 +3025,13 @@ impl LiveUccdBackend {
 
     /// Primes telemetry, CPU topology cache, and fan snapshots strictly read-only (`M8-PROD-02`).
     pub fn prime_read_only(&self) {
+        if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return;
+        }
         let _ = self.read_cpu_topology_cached_json();
+        if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return;
+        }
         if self.sensor_data_collection.load(Ordering::SeqCst)
             && self.read_rw(&self.latest_telemetry).is_none()
         {
@@ -3035,12 +3041,19 @@ impl LiveUccdBackend {
         if self.read_rw(&self.latest_fans).is_none()
             && !self.is_ec_poisoned()
             && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.write_aborted_by_shutdown()
         {
             let num_fans = self.capabilities.device.number_of_fans;
             let mut temps = Vec::with_capacity(num_fans);
             let mut speeds = Vec::with_capacity(num_fans);
             let mut rpms = Vec::with_capacity(num_fans);
             for i in 0..num_fans {
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                {
+                    return;
+                }
                 temps.push(self.platform.read_fan_temp(i).ok());
                 speeds.push(self.platform.read_fan_speed_percent(i).ok());
                 rpms.push(self.platform.read_fan_rpm(i).ok());
@@ -3054,7 +3067,9 @@ impl LiveUccdBackend {
                 fallback_auto: !self.fan_control_enabled.load(Ordering::SeqCst),
             });
         }
-        self.primed_read_only.store(true, Ordering::SeqCst);
+        if !self.write_aborted_by_shutdown() {
+            self.primed_read_only.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Applies saved lighting, initial profile, charging settings, wakeup policy, and fan control
@@ -3085,11 +3100,10 @@ impl LiveUccdBackend {
                     .wait_quiescent_until(std::time::Duration::from_millis(250), should_abort);
                 let (lock, cvar) = &*self.activation_wait;
                 let mut pending = self.lock_mutex(lock);
-                {
+                if !should_abort() {
                     let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
                     let lifecycle = self.facade.state_store().load().observed.lifecycle;
-                    if !self.write_aborted_by_shutdown()
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    if !should_abort()
                         && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
                         && lifecycle == ucc_contracts::LifecycleState::Starting
                     {
@@ -3099,8 +3113,7 @@ impl LiveUccdBackend {
                         );
                         if !marked
                             && !self.is_ec_poisoned()
-                            && !self.write_aborted_by_shutdown()
-                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                            && !should_abort()
                             && self.facade.state_store().load().observed.lifecycle
                                 == ucc_contracts::LifecycleState::Starting
                         {
@@ -3114,9 +3127,7 @@ impl LiveUccdBackend {
                         }
                     }
                 }
-                if !self.write_aborted_by_shutdown()
-                    && !self.cooler_suspending.load(Ordering::SeqCst)
-                {
+                if !should_abort() {
                     self.hardware_activation_pending
                         .store(false, Ordering::SeqCst);
                     *pending = false;
@@ -3203,8 +3214,7 @@ impl LiveUccdBackend {
             let lb_val = self.read_rw(&self.settings).lightbar.clone();
             if let Some(ref lb_cfg) = lb_val {
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-                if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst)
-                {
+                if should_abort() {
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -3272,46 +3282,49 @@ impl LiveUccdBackend {
             }
             let (lock, cvar) = &*self.activation_wait;
             let mut pending = self.lock_mutex(lock);
-            let start_degraded = self.startup_degraded.load(Ordering::SeqCst) || !applied_profile;
-            if start_degraded {
-                self.mark_startup_degraded(true);
-            } else {
-                let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
-                let lifecycle = self.facade.state_store().load().observed.lifecycle;
-                if !self.write_aborted_by_shutdown()
-                    && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
-                    && lifecycle == ucc_contracts::LifecycleState::Starting
-                {
-                    let marked = if !self.facade.is_manual_thermal_override_blocked()
-                        && self.current_resume_safety_check()
-                            != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
+            if !should_abort() {
+                let start_degraded =
+                    self.startup_degraded.load(Ordering::SeqCst) || !applied_profile;
+                if start_degraded {
+                    self.mark_startup_degraded(true);
+                } else {
+                    let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+                    let lifecycle = self.facade.state_store().load().observed.lifecycle;
+                    if !should_abort()
+                        && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                        && lifecycle == ucc_contracts::LifecycleState::Starting
                     {
-                        self.facade.try_mark_running(false)
-                    } else {
-                        false
-                    };
-                    if !marked
-                        && !self.is_ec_poisoned()
-                        && !self.is_vendor_unsupported()
-                        && !self.write_aborted_by_shutdown()
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && self.facade.state_store().load().observed.lifecycle
-                            == ucc_contracts::LifecycleState::Starting
-                    {
-                        let _ = self
-                            .facade
-                            .arbiter()
-                            .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
-                        self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+                        let marked = if !self.facade.is_manual_thermal_override_blocked()
+                            && self.current_resume_safety_check()
+                                != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
+                        {
+                            self.facade.try_mark_running(false)
+                        } else {
+                            false
+                        };
+                        if !marked
+                            && !self.is_ec_poisoned()
+                            && !self.is_vendor_unsupported()
+                            && !should_abort()
+                            && self.facade.state_store().load().observed.lifecycle
+                                == ucc_contracts::LifecycleState::Starting
+                        {
+                            let _ = self
+                                .facade
+                                .arbiter()
+                                .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                            self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
-            }
-            if !self.write_aborted_by_shutdown() && !self.cooler_suspending.load(Ordering::SeqCst) {
-                self.hardware_activation_pending
-                    .store(false, Ordering::SeqCst);
-                *pending = false;
-                cvar.notify_all();
+                if !should_abort() {
+                    self.hardware_activation_pending
+                        .store(false, Ordering::SeqCst);
+                    *pending = false;
+                    cvar.notify_all();
+                } else if self.write_aborted_by_shutdown() {
+                    cvar.notify_all();
+                }
             } else if self.write_aborted_by_shutdown() {
                 cvar.notify_all();
             }
@@ -3705,6 +3718,7 @@ impl LiveUccdBackend {
     /// Reconciles `TempFanCurves` leases (applying the next winning lease or reverting hardware
     /// fan curves when leases expire or are revoked on disconnect/power-state change).
     pub fn reconcile_temp_fan_curves_leases(&self) {
+        let start_sleep_epoch = self.sleep_epoch.load(Ordering::SeqCst);
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
@@ -3808,6 +3822,7 @@ impl LiveUccdBackend {
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.sleep_epoch.load(Ordering::SeqCst) == start_sleep_epoch
                     && !self.facade.needs_temp_fan_curves_reconcile()
                     && !self.mode_reapply_pending.load(Ordering::SeqCst)
                     && self.lock_mutex(&self.last_applied_profile_state).is_some()

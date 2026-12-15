@@ -5144,6 +5144,10 @@ fn w20_02_poll_telemetry_once_respects_suspend_and_domain_poison() {
         s_susp.timestamp_ms, s1.timestamp_ms,
         "W20-02: poll_telemetry_once during suspend must return cached snapshot without polling"
     );
+    assert_eq!(
+        s_susp.collected_at, s1.collected_at,
+        "W20-02: poll_telemetry_once during suspend must not advance collected_at"
+    );
     assert_eq!(s_susp.cpu.power_w, s1.cpu.power_w);
 
     // After resume, poisoning SysfsCpu must also block live telemetry polling.
@@ -5157,11 +5161,208 @@ fn w20_02_poll_telemetry_once_respects_suspend_and_domain_poison() {
         backend.is_telemetry_poll_blocked(),
         "is_telemetry_poll_blocked() must be true when SysfsCpu is poisoned"
     );
+    clock.advance(std::time::Duration::from_millis(25));
     let s_poison = backend.poll_telemetry_once();
     assert_eq!(
         s_poison.timestamp_ms, s1.timestamp_ms,
         "W20-02: poll_telemetry_once with poisoned SysfsCpu must return cached snapshot"
     );
+    assert_eq!(
+        s_poison.collected_at, s1.collected_at,
+        "W20-02: poll_telemetry_once with poisoned SysfsCpu must not advance collected_at"
+    );
+    assert_eq!(
+        s_poison.cpu.power_w, s1.cpu.power_w,
+        "W20-02: poll_telemetry_once with poisoned SysfsCpu must keep cached cpu.power_w"
+    );
+}
+
+#[test]
+fn w21_05_charging_reconcile_fails_closed_on_sysfs_device_poison_without_ec_fallback() {
+    struct EcChargingTrackingPlatform {
+        inner: MockPlatformBackend,
+        cp_writes: std::sync::atomic::AtomicUsize,
+        cp_state: std::sync::Mutex<String>,
+    }
+
+    impl PlatformBackend for EcChargingTrackingPlatform {
+        fn kind(&self) -> ucc_hardware::PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn capabilities(&self) -> ucc_hardware::PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn read_fan_speed_percent(
+            &self,
+            fan_index: usize,
+        ) -> Result<u8, ucc_hardware::PlatformError> {
+            self.inner.read_fan_speed_percent(fan_index)
+        }
+        fn set_fan_speed_percent(
+            &self,
+            fan_index: usize,
+            percent: u8,
+        ) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_fan_speed_percent(fan_index, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_fan_temp(&self, fan_index: usize) -> Result<i32, ucc_hardware::PlatformError> {
+            self.inner.read_fan_temp(fan_index)
+        }
+        fn read_tdp(&self, idx: usize) -> Result<i32, ucc_hardware::PlatformError> {
+            self.inner.read_tdp(idx)
+        }
+        fn read_tdp_limits(&self, idx: usize) -> Result<(i32, i32), ucc_hardware::PlatformError> {
+            self.inner.read_tdp_limits(idx)
+        }
+        fn set_tdp(&self, idx: usize, watts: i32) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_tdp(idx, watts)
+        }
+        fn read_perf_profile(&self) -> Result<i32, ucc_hardware::PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn set_perf_profile(&self, code: i32) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_perf_profile(code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn charging_profiles_available(&self) -> Vec<String> {
+            vec![
+                "high_capacity".to_string(),
+                "balanced".to_string(),
+                "stationary".to_string(),
+            ]
+        }
+        fn read_charging_profile(&self) -> Result<String, ucc_hardware::PlatformError> {
+            Ok(self.cp_state.lock().unwrap().clone())
+        }
+        fn set_charging_profile(&self, profile: &str) -> Result<(), ucc_hardware::PlatformError> {
+            self.cp_writes.fetch_add(1, Ordering::SeqCst);
+            *self.cp_state.lock().unwrap() = profile.to_string();
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let cp_dir = tmp
+        .path()
+        .join("sys/devices/platform/tuxedo_keyboard/charging_profile");
+    sysfs.set_file(
+        cp_dir.join("charging_profiles_available"),
+        "high_capacity balanced stationary\n",
+    );
+    sysfs.set_file(cp_dir.join("charging_profile"), "high_capacity\n");
+
+    let platform = Arc::new(EcChargingTrackingPlatform {
+        inner: MockPlatformBackend::new(default_uniwill_caps()),
+        cp_writes: std::sync::atomic::AtomicUsize::new(0),
+        cp_state: std::sync::Mutex::new("high_capacity".to_string()),
+    });
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestW21ChargingPoison".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            tmp.path().join("sys"),
+            tmp.path().join("proc"),
+            default_process_runner(),
+            tmp.path().join("bin"),
+        ),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+    backend.facade().mark_running(true);
+
+    // Save a charging profile into settings while healthy (must use sysfs, 0 EC writes).
+    assert!(backend.set_charging_profile("balanced"));
+    assert_eq!(backend.get_current_charging_profile(), "balanced");
+    assert_eq!(platform.cp_writes.load(Ordering::SeqCst), 0);
+
+    // Poison SysfsDevice and trigger both resume reconcile and profile-apply paths.
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
+
+    backend.on_system_suspend();
+    backend.on_system_resume();
+    let _ = backend.set_temp_profile("__default_custom_profile__");
+
+    assert_eq!(
+        platform.cp_writes.load(Ordering::SeqCst),
+        0,
+        "W21-05: poisoned SysfsDevice must issue 0 EC charging_profile fallback writes on reconcile/profile-apply"
+    );
+    assert_eq!(
+        platform.read_charging_profile().unwrap(),
+        "high_capacity",
+        "W21-05: EC charging_profile state must remain untouched when SysfsDevice is poisoned"
+    );
+}
+#[test]
+fn w21_06_and_w21_08_shutdown_blocks_live_hardware_readers_and_prime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, _platform) =
+        build_test_backend_with_clock(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs), None);
+    backend.activate_hardware();
+    backend.facade().mark_running(true);
+
+    // Shutdown must prevent live hardware reads in fan/webcam/display/cpu-power/kbd/prime paths.
+    backend.begin_shutdown();
+    backend.prime_read_only();
+    assert!(!backend.get_webcam_sw_status());
+    assert_eq!(backend.get_display_brightness(), -1);
+    let cpu_power: serde_json::Value =
+        serde_json::from_str(&backend.get_cpu_power_values_json()).unwrap();
+    assert!(
+        cpu_power.get("pl1W").is_none(),
+        "W21-08: get_cpu_power_values_json must not read live EC TDP during shutdown"
+    );
+    let kbd_states = backend.get_keyboard_backlight_states_json();
+    assert!(
+        !kbd_states.is_empty(),
+        "W21-06: get_keyboard_backlight_states_json must return cleanly during shutdown"
+    );
+}
+
+#[test]
+fn w21_01_and_w21_10_activate_hardware_and_signals_respect_epochs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, _platform) =
+        build_test_backend_with_clock(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs), None);
+    // Start a sleep epoch before activate_hardware: activate_hardware must respect suspend/shutdown abort.
+    backend.on_system_suspend();
+    backend.activate_hardware();
+    assert!(
+        backend.is_cooler_suspending(),
+        "W21-01: activate_hardware during suspend must abort without clearing suspend state"
+    );
+    backend.on_system_resume();
+    backend.activate_hardware();
+    backend.facade().mark_running(true);
+
+    // W21-10 & W21-11: enable_water_cooler and consume_mode_reapply_pending work cleanly without deadlock.
+    let _ = backend.enable_water_cooler(false);
+    assert!(!backend.consume_mode_reapply_pending());
 }
 
 #[test]

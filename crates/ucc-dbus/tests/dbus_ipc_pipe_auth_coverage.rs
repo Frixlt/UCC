@@ -2222,6 +2222,67 @@ mod dbus_and_auth_tests {
         drop(srv_d);
     }
 
+    async fn wait_name_unowned(conn: &zbus::Connection, unique: &str) {
+        let dbus_proxy = zbus::fdo::DBusProxy::new(conn).await.unwrap();
+        let bus_name = zbus::names::BusName::try_from(unique).unwrap();
+        let dl = Instant::now() + Duration::from_secs(2);
+        while dbus_proxy
+            .name_has_owner(bus_name.clone())
+            .await
+            .unwrap_or(true)
+            && Instant::now() < dl
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !dbus_proxy.name_has_owner(bus_name).await.unwrap_or(true),
+            "caller {unique} must be unowned on bus after disconnect"
+        );
+    }
+
+    struct CountingAuthorizer {
+        calls: Arc<AtomicUsize>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl CountingAuthorizer {
+        fn new() -> Self {
+            Self {
+                calls: Arc::new(AtomicUsize::new(0)),
+                notify: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+
+        async fn wait_calls(&self, target: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = self.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.calls.load(Ordering::SeqCst) >= target {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("CountingAuthorizer must reach target call count");
+        }
+    }
+
+    impl Authorizer for CountingAuthorizer {
+        fn check_auth<'a>(
+            &'a self,
+            _conn: &'a zbus::Connection,
+            _sender: Option<&'a str>,
+            _action: AuthAction,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.notify.notify_waiters();
+            Box::pin(async { true })
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn interface_lane_busy_queue_full_and_disconnect_revocation() {
         let daemon = PrivateDbusDaemon::spawn();
@@ -2337,10 +2398,10 @@ mod dbus_and_auth_tests {
         tokio::time::timeout(Duration::from_secs(2), entered_fut)
             .await
             .expect("RegisterPowerRequest must enter blocking backend");
-        // Drop ephemeral1 connection while RegisterPowerRequest is blocked in backend!
+        // Close ephemeral1 connection and deterministically wait until unowned on bus.
         h_reg.abort();
-        drop(ephemeral1);
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = ephemeral1.close().await;
+        wait_name_unowned(&_server, &eph1_sender).await;
         backend.action_released.store(true, Ordering::SeqCst);
         backend.action_gate.notify_waiters();
 
@@ -2399,8 +2460,8 @@ mod dbus_and_auth_tests {
             .await
             .expect("SessionBound ExecuteActionJSON must enter blocking backend");
         h_lease.abort();
-        drop(ephemeral2);
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = ephemeral2.close().await;
+        wait_name_unowned(&_server, &eph2_sender).await;
         backend.action_released.store(true, Ordering::SeqCst);
         backend.action_gate.notify_waiters();
 
@@ -2748,7 +2809,7 @@ mod dbus_and_auth_tests {
             .unwrap();
         let eph_pre_sender = eph_pre.unique_name().unwrap().as_str().to_string();
         let proxy_pre = UccdProxy::builder(&eph_pre)
-            .destination(bus_pre)
+            .destination(bus_pre.clone())
             .unwrap()
             .path(DBUS_PATH)
             .unwrap()
@@ -2773,29 +2834,26 @@ mod dbus_and_auth_tests {
         tokio::time::timeout(Duration::from_secs(2), auth_entered_fut)
             .await
             .expect("GatedAuthorizer must enter Control auth for eph_pre");
-        let wait_unowned = |conn: zbus::Connection, unique: String| async move {
-            let dbus_proxy = zbus::fdo::DBusProxy::new(&conn).await.unwrap();
-            let bus_name = zbus::names::BusName::try_from(unique.as_str()).unwrap();
-            let dl = Instant::now() + Duration::from_secs(2);
-            while dbus_proxy
-                .name_has_owner(bus_name.clone())
-                .await
-                .unwrap_or(true)
-                && Instant::now() < dl
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            assert!(
-                !dbus_proxy.name_has_owner(bus_name).await.unwrap_or(true),
-                "caller {unique} must be unowned on bus after disconnect"
-            );
-        };
         h_pre.abort();
         let _ = eph_pre.close().await;
-        wait_unowned(_srv_pre.clone(), eph_pre_sender.clone()).await;
+        wait_name_unowned(&_srv_pre, &eph_pre_sender).await;
         auth_released.store(true, Ordering::SeqCst);
         auth_gate.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Barrier RPC on the same service to ensure the post-auth disconnect check has completed.
+        let barrier_conn = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let barrier_proxy = UccdProxy::builder(&barrier_conn)
+            .destination(bus_pre)
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let _ = barrier_proxy.get_power_state().await;
         {
             let executed_pre = backend_pre.executed_actions.lock().unwrap();
             assert!(
@@ -2809,6 +2867,7 @@ mod dbus_and_auth_tests {
         for with_deadline in [Some(2_000u64), None] {
             let backend = Arc::new(InterfaceCoverageBackend::new());
             backend.block_action.store(true, Ordering::SeqCst);
+            let auth_q = Arc::new(CountingAuthorizer::new());
             let bus_q = unique_bus_name(if with_deadline.is_some() { "qd" } else { "qn" });
             let _srv_q = Builder::address(daemon.address.as_str())
                 .unwrap()
@@ -2818,7 +2877,7 @@ mod dbus_and_auth_tests {
                     DBUS_PATH,
                     UccdInterface::new_with_backend_authorizer(
                         backend.clone(),
-                        Arc::new(AllowAllAuthorizer),
+                        Arc::clone(&auth_q) as Arc<dyn Authorizer>,
                     ),
                 )
                 .unwrap()
@@ -2881,13 +2940,16 @@ mod dbus_and_auth_tests {
                 CoreCommand::SetDisplayBrightness { percent: 60 },
                 with_deadline,
             );
+            let target_auth_calls = auth_q.calls.load(Ordering::SeqCst) + 1;
             let h_q = tokio::spawn(async move {
                 let _ = eph_proxy.execute_action_json(&q_req).await;
             });
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            auth_q.wait_calls(target_auth_calls).await;
+            // Ensure queued waiter stays >25ms in Display lane before disconnect.
+            tokio::time::sleep(Duration::from_millis(30)).await;
             h_q.abort();
             let _ = eph_q.close().await;
-            wait_unowned(_srv_q.clone(), eph_q_sender.clone()).await;
+            wait_name_unowned(&_srv_q, &eph_q_sender).await;
 
             // Release blockers so the queued call wakes up and runs sender_is_alive_with_timeout!
             backend.action_released.store(true, Ordering::SeqCst);
@@ -2899,13 +2961,18 @@ mod dbus_and_auth_tests {
                     .expect("active holder Display-lane RPC must succeed");
                 assert!(!res.is_empty());
             }
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            // FIFO Display-lane barrier RPC: guarantees any earlier queued waiter on the semaphore has drained.
+            let barrier_res = holder_proxy
+                .execute_action_json(&disp_req)
+                .await
+                .expect("Display-lane barrier RPC must succeed");
+            assert!(!barrier_res.is_empty());
             {
                 let executed = backend.executed_actions.lock().unwrap();
                 assert_eq!(
                     executed.len(),
-                    4,
-                    "only the 4 active holder requests should reach backend (with_deadline={with_deadline:?}), got {executed:?}"
+                    5,
+                    "only the 4 active holder requests + 1 barrier RPC should reach backend (with_deadline={with_deadline:?}), got {executed:?}"
                 );
                 assert!(
                     !executed.iter().any(|(caller, req)| {

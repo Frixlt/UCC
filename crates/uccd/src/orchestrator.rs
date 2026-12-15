@@ -880,6 +880,9 @@ impl DaemonRuntime {
             prime_res = tokio::time::timeout(
                 prime_timeout,
                 run_detached_blocking("uccd-prime", move || {
+                    let Some(_op_guard) = prime_backend.enter_worker_hw_op() else {
+                        return;
+                    };
                     prime_backend.prime_read_only();
                 }),
             ) => {

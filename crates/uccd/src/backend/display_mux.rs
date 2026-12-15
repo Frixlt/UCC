@@ -147,7 +147,17 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_display_brightness_impl(&self) -> i32 {
-        if self.cooler_suspending.load(Ordering::SeqCst)
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
+            return -1;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return -1;
+        };
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
         {
             return -1;
